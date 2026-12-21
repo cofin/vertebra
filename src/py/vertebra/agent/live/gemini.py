@@ -77,6 +77,8 @@ _DEV_LIVE_ENDPOINT = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
+_UPSTREAM_CONTROL_STR_TOKENS = ("toolCall", "sessionResumptionUpdate", "goAway", "turnComplete")
+_UPSTREAM_CONTROL_BYTES_TOKENS = (b"toolCall", b"sessionResumptionUpdate", b"goAway", b"turnComplete")
 
 
 @runtime_checkable
@@ -846,6 +848,11 @@ class GeminiLiveBridge:
 
     @staticmethod
     def _decode_upstream_frame(raw_frame: str | bytes) -> Mapping[str, Any] | None:
+        if isinstance(raw_frame, str):
+            if "\\" not in raw_frame and not any(token in raw_frame for token in _UPSTREAM_CONTROL_STR_TOKENS):
+                return None
+        elif b"\\" not in raw_frame and not any(token in raw_frame for token in _UPSTREAM_CONTROL_BYTES_TOKENS):
+            return None
         try:
             decoded = decode_json(raw_frame)
         except (msgspec.DecodeError, UnicodeDecodeError):
@@ -977,6 +984,11 @@ class GeminiLiveBridge:
 
     @staticmethod
     def _is_client_setup_frame(raw_frame: str | bytes) -> bool:
+        if isinstance(raw_frame, str):
+            if "\\" not in raw_frame and "setup" not in raw_frame:
+                return False
+        elif b"\\" not in raw_frame and b"setup" not in raw_frame:
+            return False
         try:
             decoded = decode_json(raw_frame)
         except (msgspec.DecodeError, UnicodeDecodeError):

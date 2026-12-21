@@ -3,7 +3,7 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, NotRequired, Self, TypedDict, final, type_check_only
 
-from vertebra._vertebra import ArrowCursor
+from vertebra._vertebra import ArrowCursor, RawJsonResponse, RawMsgPackResponse
 
 @type_check_only
 class BigQueryFieldSchema(TypedDict):
@@ -153,6 +153,48 @@ class SyncBigQueryClient:
         labels: dict[str, str] | None = None,
     ) -> BigQueryQueryResult:
         """Execute a GoogleSQL query via `jobs.query` and paginate through `jobs.getQueryResults`."""
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        session_id: str | None = None,
+        *,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+        labels: dict[str, str] | None = None,
+        status: int = 200,
+    ) -> RawJsonResponse: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        session_id: str | None = None,
+        *,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+        labels: dict[str, str] | None = None,
+        status: int = 200,
+    ) -> RawMsgPackResponse: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        session_id: str | None = None,
+        *,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+        labels: dict[str, str] | None = None,
+        status: int = 200,
+    ) -> RawJsonResponse | None: ...
     def dry_run(
         self,
         sql: str,
@@ -245,10 +287,14 @@ class SyncBigQueryCursor:
     def __exit__(
         self,
         exc_type: object = None,
-        exc_value: object = None,
-        traceback: object = None,
+        exc_val: object = None,
+        exc_tb: object = None,
     ) -> bool:
         """Close the cursor on context manager exit."""
+    def __iter__(self) -> Self:
+        """Return this cursor as a row iterator."""
+    def __next__(self) -> tuple[Any, ...]:
+        """Return the next buffered row or raise `StopIteration`."""
 
 @final
 class AsyncBigQueryClient:
@@ -320,6 +366,48 @@ class AsyncBigQueryClient:
         labels: dict[str, str] | None = None,
     ) -> Awaitable[BigQueryQueryResult]:
         """Execute a GoogleSQL query asynchronously on the shared Tokio runtime."""
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        session_id: str | None = None,
+        *,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+        labels: dict[str, str] | None = None,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse]: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        session_id: str | None = None,
+        *,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+        labels: dict[str, str] | None = None,
+        status: int = 200,
+    ) -> Awaitable[RawMsgPackResponse]: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        session_id: str | None = None,
+        *,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+        labels: dict[str, str] | None = None,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse | None]: ...
     def dry_run(
         self,
         sql: str,
@@ -412,7 +500,7 @@ class AsyncBigQueryCursor:
     def __aexit__(
         self,
         exc_type: type[BaseException] | None = None,
-        exc_value: BaseException | None = None,
-        traceback: Any | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: Any | None = None,
     ) -> Awaitable[bool]:
         """Exit an async context manager block and close this cursor."""

@@ -163,26 +163,15 @@ class SQLiteSyncConnectionContext(_SyncConnectionBase):
         if callable(getattr(conn, "execute", None)) and not _is_unopened_native_driver(conn, check_closed=True):
             if callable(getattr(conn, "select", None)):
                 try:
-                    for row in conn.select("PRAGMA database_list"):
-                        db_name = row.get("name") if isinstance(row, Mapping) else None
-                        if isinstance(db_name, str) and db_name not in {"main", "temp"}:
-                            escaped = db_name.replace('"', '""')
-                            conn.execute(f'DETACH DATABASE "{escaped}"')
+                    for stmt in _collect_detach_statements(conn.select("PRAGMA database_list")):
+                        conn.execute(stmt)
                 except BaseException as exc:
                     _logger.debug("SQLite database detach failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, "SQLite database detach failed")
                 try:
-                    temp_rows = conn.select("SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'")
-                    for obj_type in _TEMP_OBJECT_DROP_ORDER:
-                        for row in temp_rows:
-                            if not isinstance(row, Mapping):
-                                continue
-                            if str(row.get("type", "")).lower() != obj_type:
-                                continue
-                            obj_name = row.get("name")
-                            if isinstance(obj_name, str) and obj_name:
-                                escaped = obj_name.replace('"', '""')
-                                conn.execute(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
+                    temp_rows = conn.select(_SQLITE_TEMP_OBJECTS_SQL)
+                    for stmt in _collect_temp_drop_statements(temp_rows):
+                        conn.execute(stmt)
                 except BaseException as exc:
                     _logger.debug("SQLite temp object cleanup failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, "SQLite temp object cleanup failed")
@@ -234,32 +223,21 @@ class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
                     db_rows = conn.select("PRAGMA database_list")
                     if inspect.isawaitable(db_rows):
                         db_rows = await shield_cleanup(db_rows)
-                    for row in db_rows:
-                        db_name = row.get("name") if isinstance(row, Mapping) else None
-                        if isinstance(db_name, str) and db_name not in {"main", "temp"}:
-                            escaped = db_name.replace('"', '""')
-                            exec_res = conn.execute(f'DETACH DATABASE "{escaped}"')
-                            if inspect.isawaitable(exec_res):
-                                await shield_cleanup(exec_res)
+                    for stmt in _collect_detach_statements(db_rows):
+                        exec_res = conn.execute(stmt)
+                        if inspect.isawaitable(exec_res):
+                            await shield_cleanup(exec_res)
                 except BaseException as exc:
                     _logger.debug("SQLite async database detach failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async database detach failed")
                 try:
-                    temp_rows = conn.select("SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+                    temp_rows = conn.select(_SQLITE_TEMP_OBJECTS_SQL)
                     if inspect.isawaitable(temp_rows):
                         temp_rows = await shield_cleanup(temp_rows)
-                    for obj_type in _TEMP_OBJECT_DROP_ORDER:
-                        for row in temp_rows:
-                            if not isinstance(row, Mapping):
-                                continue
-                            if str(row.get("type", "")).lower() != obj_type:
-                                continue
-                            obj_name = row.get("name")
-                            if isinstance(obj_name, str) and obj_name:
-                                escaped = obj_name.replace('"', '""')
-                                exec_res = conn.execute(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
-                                if inspect.isawaitable(exec_res):
-                                    await shield_cleanup(exec_res)
+                    for stmt in _collect_temp_drop_statements(temp_rows):
+                        exec_res = conn.execute(stmt)
+                        if inspect.isawaitable(exec_res):
+                            await shield_cleanup(exec_res)
                 except BaseException as exc:
                     _logger.debug("SQLite async temp object cleanup failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async temp object cleanup failed")
@@ -299,6 +277,30 @@ class SQLiteAsyncSessionContext(_AsyncSessionBase):
 
 
 _TEMP_OBJECT_DROP_ORDER: tuple[str, ...] = ("view", "trigger", "index", "table")
+_SQLITE_TEMP_OBJECTS_SQL = "SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+
+
+def _collect_detach_statements(db_rows: Sequence[Any]) -> list[str]:
+    statements: list[str] = []
+    for row in db_rows:
+        db_name = row.get("name") if isinstance(row, Mapping) else None
+        if isinstance(db_name, str) and db_name not in {"main", "temp"}:
+            escaped = db_name.replace('"', '""')
+            statements.append(f'DETACH DATABASE "{escaped}"')
+    return statements
+
+
+def _collect_temp_drop_statements(temp_rows: Sequence[Any]) -> list[str]:
+    statements: list[str] = []
+    for obj_type in _TEMP_OBJECT_DROP_ORDER:
+        for row in temp_rows:
+            if not isinstance(row, Mapping) or str(row.get("type", "")).lower() != obj_type:
+                continue
+            obj_name = row.get("name")
+            if isinstance(obj_name, str) and obj_name:
+                escaped = obj_name.replace('"', '""')
+                statements.append(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
+    return statements
 
 
 def _build_connection_pragmas(config: Any) -> list[str]:

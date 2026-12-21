@@ -612,3 +612,61 @@ async fn jwks_ingress_respects_refresh_cooldown_on_unknown_kid() {
     ingress.shutdown().await;
     mock_jwks.shutdown().await;
 }
+
+#[tokio::test]
+async fn jwks_ingress_rejects_non_object_payload_and_preserves_unpadded_claims_segment() {
+    let (ec_enc, ec_jwk) = ec_keypair_jwk("ec-nonobj");
+    let static_jwks = serde_json::json!({ "keys": [ec_jwk] }).to_string();
+
+    let ingress = IngressHarness::start(JwksConfig {
+        static_jwks_json: Some(static_jwks),
+        ..JwksConfig::default()
+    })
+    .await;
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = ingress.base_url();
+
+    // Non-object JSON array payload must be rejected with 401 and never dispatched
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some("ec-nonobj".to_owned());
+    let array_token = encode(
+        &header,
+        &serde_json::json!(["not", "an", "object"]),
+        &ec_enc,
+    )
+    .unwrap();
+    let resp = client
+        .get(format!("{base}/api/me"))
+        .bearer_auth(&array_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(ingress.dispatched_count.load(Ordering::SeqCst), 0);
+
+    // Valid token emits exact unpadded base64url payload segment without re-encoding
+    let valid_token = sign_token(
+        Algorithm::ES256,
+        "ec-nonobj",
+        &ec_enc,
+        "dave",
+        "https://auth.example.com",
+        "vertebra-api",
+        now_secs() + 300,
+    );
+    let expected_segment = valid_token.split('.').nth(1).unwrap().trim_end_matches('=');
+    let resp = client
+        .get(format!("{base}/api/me"))
+        .bearer_auth(&valid_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["sub_header"], "dave");
+    assert_eq!(body["claims_header"].as_str(), Some(expected_segment));
+    assert_eq!(ingress.dispatched_count.load(Ordering::SeqCst), 1);
+
+    ingress.shutdown().await;
+}

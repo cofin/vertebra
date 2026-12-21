@@ -2,11 +2,9 @@
 
 use chrono::{Datelike, Timelike};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDateTime, PyDict, PyList, PyString, PyTzInfo};
 
-use crate::bson_encode::{
-    check_depth, checked_scope, datetime_type, utc_tz, uuid_type, validate_raw_depth,
-};
+use crate::bson_encode::{check_depth, checked_scope, uuid_type, validate_raw_depth};
 use crate::bson_markers::{
     BsonBinary, BsonJavaScript, BsonRegex, BsonSymbol, BsonTimestamp, BsonUndefined, MaxKey, MinKey,
 };
@@ -37,22 +35,20 @@ fn bson_datetime_to_py<'py>(py: Python<'py>, dt: bson::DateTime) -> PyResult<Bou
     let utc_dt = chrono::DateTime::from_timestamp_millis(millis).ok_or_else(|| {
         MongoError::data(format!("BSON datetime {millis} ms out of range")).to_py_err(py)
     })?;
-    let dt_cls = datetime_type(py)?;
-    let utc = utc_tz(py)?;
-    dt_cls
-        .call1((
-            utc_dt.year(),
-            utc_dt.month(),
-            utc_dt.day(),
-            utc_dt.hour(),
-            utc_dt.minute(),
-            utc_dt.second(),
-            utc_dt.timestamp_subsec_micros(),
-            utc,
-        ))
-        .map_err(|e| {
-            MongoError::data(format!("BSON datetime out of Python range: {e}")).to_py_err(py)
-        })
+    let utc = PyTzInfo::utc(py)?;
+    PyDateTime::new(
+        py,
+        utc_dt.year(),
+        utc_dt.month() as u8,
+        utc_dt.day() as u8,
+        utc_dt.hour() as u8,
+        utc_dt.minute() as u8,
+        utc_dt.second() as u8,
+        utc_dt.timestamp_subsec_micros(),
+        Some(&utc),
+    )
+    .map(Bound::into_any)
+    .map_err(|e| MongoError::data(format!("BSON datetime out of Python range: {e}")).to_py_err(py))
 }
 
 fn decode_binary_to_py<'py>(
@@ -63,17 +59,20 @@ fn decode_binary_to_py<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let subtype_byte = u8::from(subtype);
     if opts.uuid_standard && subtype_byte == 4 && bytes.len() == 16 {
-        let uuid_cls = uuid_type(py)?;
-        return uuid_cls.call1((py.None(), PyBytes::new(py, bytes)));
+        return uuid_type(py)?.call1((py.None(), PyBytes::new(py, bytes)));
     }
     if !opts.preserve_binary && subtype_byte == 0 {
         return Ok(PyBytes::new(py, bytes).into_any());
     }
-    Ok(
-        Py::new(py, BsonBinary::from_parts(bytes.to_vec(), subtype_byte))?
-            .into_bound(py)
-            .into_any(),
-    )
+    wrap_py(py, BsonBinary::from_parts(bytes.to_vec(), subtype_byte))
+}
+
+#[inline]
+fn wrap_py<'py, T>(py: Python<'py>, value: T) -> PyResult<Bound<'py, PyAny>>
+where
+    T: pyo3::PyClass + Into<pyo3::PyClassInitializer<T>>,
+{
+    Ok(Py::new(py, value)?.into_bound(py).into_any())
 }
 
 fn raw_bson_ref_to_py_depth<'py>(
@@ -90,8 +89,7 @@ fn raw_bson_ref_to_py_depth<'py>(
             let list = PyList::empty(py);
             for item_res in arr {
                 let item = item_res.map_err(|e| MongoError::from(e).to_py_err(py))?;
-                let py_item = raw_bson_ref_to_py_depth(py, item, opts, depth + 1)?;
-                list.append(py_item)?;
+                list.append(raw_bson_ref_to_py_depth(py, item, opts, depth + 1)?)?;
             }
             Ok(list.into_any())
         }
@@ -100,64 +98,37 @@ fn raw_bson_ref_to_py_depth<'py>(
         }
         bson::RawBsonRef::Boolean(b) => Ok(PyBool::new(py, b).to_owned().into_any()),
         bson::RawBsonRef::Null => Ok(py.None().into_bound(py)),
-        bson::RawBsonRef::RegularExpression(re) => Ok(Py::new(
+        bson::RawBsonRef::RegularExpression(re) => wrap_py(
             py,
             BsonRegex::from_parts(
                 re.pattern.as_str().to_string(),
                 re.options.as_str().to_string(),
             ),
-        )?
-        .into_bound(py)
-        .into_any()),
-        bson::RawBsonRef::JavaScriptCode(code) => Ok(Py::new(
-            py,
-            BsonJavaScript::from_parts(code.to_string(), None),
-        )?
-        .into_bound(py)
-        .into_any()),
+        ),
+        bson::RawBsonRef::JavaScriptCode(code) => {
+            wrap_py(py, BsonJavaScript::from_parts(code.to_string(), None))
+        }
         bson::RawBsonRef::JavaScriptCodeWithScope(js) => {
             validate_raw_depth(bson::RawBsonRef::Document(js.scope), depth + 1)
                 .map_err(|e| e.to_py_err(py))?;
-            Ok(Py::new(
+            wrap_py(
                 py,
                 BsonJavaScript::from_parts(js.code.to_string(), Some(js.scope.as_bytes().to_vec())),
-            )?
-            .into_bound(py)
-            .into_any())
+            )
         }
-        bson::RawBsonRef::Int32(v) => {
-            if opts.preserve_int_types {
-                Ok(Py::new(py, Int32::from_inner(v))?.into_bound(py).into_any())
-            } else {
-                Ok(v.into_pyobject(py)?.into_any())
-            }
-        }
-        bson::RawBsonRef::Int64(v) => {
-            if opts.preserve_int_types {
-                Ok(Py::new(py, Int64::from_inner(v))?.into_bound(py).into_any())
-            } else {
-                Ok(v.into_pyobject(py)?.into_any())
-            }
-        }
-        bson::RawBsonRef::Timestamp(ts) => Ok(Py::new(py, BsonTimestamp::from_inner(ts))?
-            .into_bound(py)
-            .into_any()),
+        bson::RawBsonRef::Int32(v) if opts.preserve_int_types => wrap_py(py, Int32::from_inner(v)),
+        bson::RawBsonRef::Int32(v) => Ok(v.into_pyobject(py)?.into_any()),
+        bson::RawBsonRef::Int64(v) if opts.preserve_int_types => wrap_py(py, Int64::from_inner(v)),
+        bson::RawBsonRef::Int64(v) => Ok(v.into_pyobject(py)?.into_any()),
+        bson::RawBsonRef::Timestamp(ts) => wrap_py(py, BsonTimestamp::from_inner(ts)),
         bson::RawBsonRef::Binary(bin) => decode_binary_to_py(py, bin.bytes, bin.subtype, opts),
-        bson::RawBsonRef::ObjectId(oid) => Ok(Py::new(py, ObjectId::from_inner(oid))?
-            .into_bound(py)
-            .into_any()),
+        bson::RawBsonRef::ObjectId(oid) => wrap_py(py, ObjectId::from_inner(oid)),
         bson::RawBsonRef::DateTime(dt) => bson_datetime_to_py(py, dt),
-        bson::RawBsonRef::Symbol(s) => Ok(Py::new(py, BsonSymbol::new(s.to_string()))?
-            .into_bound(py)
-            .into_any()),
-        bson::RawBsonRef::Decimal128(d) => Ok(Py::new(py, Decimal128::from_inner(d))?
-            .into_bound(py)
-            .into_any()),
-        bson::RawBsonRef::Undefined => {
-            Ok(Py::new(py, BsonUndefined::new())?.into_bound(py).into_any())
-        }
-        bson::RawBsonRef::MaxKey => Ok(Py::new(py, MaxKey::new())?.into_bound(py).into_any()),
-        bson::RawBsonRef::MinKey => Ok(Py::new(py, MinKey::new())?.into_bound(py).into_any()),
+        bson::RawBsonRef::Symbol(s) => wrap_py(py, BsonSymbol::new(s.to_string())),
+        bson::RawBsonRef::Decimal128(d) => wrap_py(py, Decimal128::from_inner(d)),
+        bson::RawBsonRef::Undefined => wrap_py(py, BsonUndefined::new()),
+        bson::RawBsonRef::MaxKey => wrap_py(py, MaxKey::new()),
+        bson::RawBsonRef::MinKey => wrap_py(py, MinKey::new()),
         bson::RawBsonRef::DbPointer(_) => {
             Err(MongoError::data("deprecated BSON DbPointer type is not supported").to_py_err(py))
         }
@@ -174,8 +145,10 @@ fn raw_document_to_py_dict_depth<'py>(
     let dict = PyDict::new(py);
     for entry_res in raw_doc.iter() {
         let (key, val) = entry_res.map_err(|e| MongoError::from(e).to_py_err(py))?;
-        let py_val = raw_bson_ref_to_py_depth(py, val, opts, depth + 1)?;
-        dict.set_item(key.as_str(), py_val)?;
+        dict.set_item(
+            key.as_str(),
+            raw_bson_ref_to_py_depth(py, val, opts, depth + 1)?,
+        )?;
     }
     Ok(dict)
 }
@@ -207,35 +180,25 @@ fn bson_to_py_depth<'py>(
     depth: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
     check_depth(depth).map_err(|e| e.to_py_err(py))?;
-    match value {
-        bson::Bson::Double(v) => Ok(v.into_pyobject(py)?.into_any()),
-        bson::Bson::String(s) => Ok(PyString::new(py, s).into_any()),
+    let raw_scalar = match value {
         bson::Bson::Array(arr) => {
             let list = PyList::empty(py);
             for item in arr {
-                let py_item = bson_to_py_depth(py, item, opts, depth + 1)?;
-                list.append(py_item)?;
+                list.append(bson_to_py_depth(py, item, opts, depth + 1)?)?;
             }
-            Ok(list.into_any())
+            return Ok(list.into_any());
         }
         bson::Bson::Document(doc) => {
-            Ok(document_to_py_dict_depth(py, doc, opts, depth)?.into_any())
+            return Ok(document_to_py_dict_depth(py, doc, opts, depth)?.into_any());
         }
-        bson::Bson::Boolean(b) => Ok(PyBool::new(py, *b).to_owned().into_any()),
-        bson::Bson::Null => Ok(py.None().into_bound(py)),
-        bson::Bson::RegularExpression(re) => Ok(Py::new(
-            py,
-            BsonRegex::from_parts(
-                re.pattern.as_str().to_string(),
-                re.options.as_str().to_string(),
-            ),
-        )?
-        .into_bound(py)
-        .into_any()),
-        bson::Bson::JavaScriptCode(code) => {
-            Ok(Py::new(py, BsonJavaScript::from_parts(code.clone(), None))?
-                .into_bound(py)
-                .into_any())
+        bson::Bson::RegularExpression(re) => {
+            return wrap_py(
+                py,
+                BsonRegex::from_parts(
+                    re.pattern.as_str().to_string(),
+                    re.options.as_str().to_string(),
+                ),
+            );
         }
         bson::Bson::JavaScriptCodeWithScope(js) => {
             let scope_bytes = js
@@ -243,52 +206,36 @@ fn bson_to_py_depth<'py>(
                 .to_vec()
                 .map_err(|e| MongoError::from(e).to_py_err(py))?;
             checked_scope(&scope_bytes, depth + 1).map_err(|e| e.to_py_err(py))?;
-            Ok(Py::new(
+            return wrap_py(
                 py,
                 BsonJavaScript::from_parts(js.code.clone(), Some(scope_bytes)),
-            )?
-            .into_bound(py)
-            .into_any())
+            );
         }
-        bson::Bson::Int32(v) => {
-            if opts.preserve_int_types {
-                Ok(Py::new(py, Int32::from_inner(*v))?
-                    .into_bound(py)
-                    .into_any())
-            } else {
-                Ok(v.into_pyobject(py)?.into_any())
-            }
+        bson::Bson::Binary(bin) => {
+            return decode_binary_to_py(py, &bin.bytes, bin.subtype, opts);
         }
-        bson::Bson::Int64(v) => {
-            if opts.preserve_int_types {
-                Ok(Py::new(py, Int64::from_inner(*v))?
-                    .into_bound(py)
-                    .into_any())
-            } else {
-                Ok(v.into_pyobject(py)?.into_any())
-            }
-        }
-        bson::Bson::Timestamp(ts) => Ok(Py::new(py, BsonTimestamp::from_inner(*ts))?
-            .into_bound(py)
-            .into_any()),
-        bson::Bson::Binary(bin) => decode_binary_to_py(py, &bin.bytes, bin.subtype, opts),
-        bson::Bson::ObjectId(oid) => Ok(Py::new(py, ObjectId::from_inner(*oid))?
-            .into_bound(py)
-            .into_any()),
-        bson::Bson::DateTime(dt) => bson_datetime_to_py(py, *dt),
-        bson::Bson::Symbol(s) => Ok(Py::new(py, BsonSymbol::new(s.clone()))?
-            .into_bound(py)
-            .into_any()),
-        bson::Bson::Decimal128(d) => Ok(Py::new(py, Decimal128::from_inner(*d))?
-            .into_bound(py)
-            .into_any()),
-        bson::Bson::Undefined => Ok(Py::new(py, BsonUndefined::new())?.into_bound(py).into_any()),
-        bson::Bson::MaxKey => Ok(Py::new(py, MaxKey::new())?.into_bound(py).into_any()),
-        bson::Bson::MinKey => Ok(Py::new(py, MinKey::new())?.into_bound(py).into_any()),
         bson::Bson::DbPointer(_) => {
-            Err(MongoError::data("deprecated BSON DbPointer type is not supported").to_py_err(py))
+            return Err(
+                MongoError::data("deprecated BSON DbPointer type is not supported").to_py_err(py),
+            );
         }
-    }
+        bson::Bson::Double(v) => bson::RawBsonRef::Double(*v),
+        bson::Bson::String(s) => bson::RawBsonRef::String(s),
+        bson::Bson::Boolean(b) => bson::RawBsonRef::Boolean(*b),
+        bson::Bson::Null => bson::RawBsonRef::Null,
+        bson::Bson::JavaScriptCode(code) => bson::RawBsonRef::JavaScriptCode(code),
+        bson::Bson::Int32(v) => bson::RawBsonRef::Int32(*v),
+        bson::Bson::Int64(v) => bson::RawBsonRef::Int64(*v),
+        bson::Bson::Timestamp(ts) => bson::RawBsonRef::Timestamp(*ts),
+        bson::Bson::ObjectId(oid) => bson::RawBsonRef::ObjectId(*oid),
+        bson::Bson::DateTime(dt) => bson::RawBsonRef::DateTime(*dt),
+        bson::Bson::Symbol(s) => bson::RawBsonRef::Symbol(s),
+        bson::Bson::Decimal128(d) => bson::RawBsonRef::Decimal128(*d),
+        bson::Bson::Undefined => bson::RawBsonRef::Undefined,
+        bson::Bson::MaxKey => bson::RawBsonRef::MaxKey,
+        bson::Bson::MinKey => bson::RawBsonRef::MinKey,
+    };
+    raw_bson_ref_to_py_depth(py, raw_scalar, opts, depth)
 }
 
 fn document_to_py_dict_depth<'py>(
@@ -299,14 +246,14 @@ fn document_to_py_dict_depth<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     check_depth(depth).map_err(|e| e.to_py_err(py))?;
     let dict = PyDict::new(py);
-    for (k, v) in doc {
-        let py_val = bson_to_py_depth(py, v, opts, depth + 1)?;
-        dict.set_item(k.as_str(), py_val)?;
+    for (key, val) in doc {
+        dict.set_item(key.as_str(), bson_to_py_depth(py, val, opts, depth + 1)?)?;
     }
     Ok(dict)
 }
 
-/// Convert an owned [`bson::Document`] into a Python `dict`.
+/// Convert an owned [`bson::Document`] directly into a Python `dict` without re-serializing to
+/// raw BSON bytes.
 pub fn document_to_py_dict<'py>(
     py: Python<'py>,
     doc: &bson::Document,

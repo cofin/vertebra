@@ -18,7 +18,7 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::Datelike;
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::ShmArrowStreamWriter;
+use vertebra_db::arrow_shm::{ArrowIpcDelivery, ShmArrowStreamWriter, write_batches_to_shm_ipc};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::codecs::{Db2ColumnMeta, Db2SqlType, parse_db2_date, parse_db2_timestamp};
@@ -562,32 +562,31 @@ pub async fn next_shm_batch<S: Db2RowStream>(
         }
     }
 
-    if rows_in_chunk == 0 {
+    let batch_storage;
+    let batches: &[RecordBatch] = if rows_in_chunk == 0 {
         if *emitted_any {
             return Ok(None);
         }
         *emitted_any = true;
-        let (_ipc_writer, shm_writer) = open_ipc_and_shm(schema)?;
-        let (shm_name, byte_len, region) = shm_writer
-            .finish_unregistered()
-            .map_err(Db2Error::internal)?;
-        return Ok(Some((shm_name, byte_len, 0, region)));
-    }
+        &[]
+    } else {
+        *emitted_any = true;
+        batch_storage = finish_record_batch(schema, builders)?;
+        std::slice::from_ref(&batch_storage)
+    };
+    let shm_name = next_shm_name(DB2_SHM_PREFIX, '-');
 
-    *emitted_any = true;
-    let batch = finish_record_batch(schema, builders)?;
-    let (mut ipc_writer, mut shm_writer) = open_ipc_and_shm(schema)?;
-    ipc_writer.write(&batch).map_err(|err| {
-        Db2Error::data(format!("failed to encode Arrow RecordBatch frame: {err}"))
-    })?;
-    let frame = std::mem::take(ipc_writer.get_mut());
-    shm_writer
-        .append_ipc_frame(&frame, rows_in_chunk)
-        .map_err(Db2Error::internal)?;
-    let (shm_name, byte_len, region) = shm_writer
-        .finish_unregistered()
-        .map_err(Db2Error::internal)?;
-    Ok(Some((shm_name, byte_len, rows_in_chunk, region)))
+    match write_batches_to_shm_ipc(&shm_name, schema, batches, 0).map_err(Db2Error::internal)? {
+        ArrowIpcDelivery::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        } => Ok(Some((shm_name, byte_len, row_count, region))),
+        ArrowIpcDelivery::Inline { .. } => {
+            unreachable!("inline_threshold == 0 always delivers Shm")
+        }
+    }
 }
 
 #[cfg(test)]

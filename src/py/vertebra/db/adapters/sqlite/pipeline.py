@@ -1,10 +1,8 @@
 """Delayed-commit synchronous and asynchronous query pipelines for the SQLite driver."""
 
-import itertools
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any
 
-from vertebra.utils.concurrency import shield_cleanup
+from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _QueuedOp, _SyncSQLPipelineBase
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.sqlite.driver import AsyncSQLiteDriver, SyncSQLiteDriver
@@ -15,162 +13,43 @@ __all__ = (
 )
 
 
-class _SQLitePipelineBase[DriverT]:
-    """Shared no-I/O state and operation queueing for SQLite pipelines."""
-
-    __slots__ = ("_driver", "_failed", "_ops", "_owns_tx", "_savepoint_name")
-
-    def __init__(self, driver: DriverT) -> None:
-        """Initialize a pipeline bound to the given SQLite driver."""
-        self._driver: DriverT = driver
-        self._ops: list[tuple[str, str, Sequence[Any] | Mapping[str, Any] | None]] = []
-        self._owns_tx: bool = False
-        self._savepoint_name: str | None = None
-        self._failed: bool = False
-
-    def execute(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> None:
-        """Queue a DML or DDL statement for batched execution."""
-        self._ops.append(("execute", sql, parameters))
-
-    def select(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> None:
-        """Queue a row-returning query for batched selection."""
-        self._ops.append(("select", sql, parameters))
-
-
-class SyncSQLitePipeline(_SQLitePipelineBase["SyncSQLiteDriver"]):
+class SyncSQLitePipeline(_SyncSQLPipelineBase["SyncSQLiteDriver"]):
     """Synchronous delayed-commit query pipeline batching operations on `SyncSQLiteDriver`."""
 
     __slots__ = ()
 
+    _savepoint_prefix = "_vtb_sp"
+    _lazy_scope = False
+    _release_savepoint_on_rollback = True
+    _rollback_on_results_error = False
+    _uses_raw_savepoint_sql = True
+
     _driver: "SyncSQLiteDriver"
 
-    def __enter__(self) -> Self:
-        """Enter the synchronous pipeline context, opening a transaction or nested savepoint."""
-        self._failed = False
-        if self._driver.in_transaction:
-            sp_name = f"_vtb_sp_{next(_PIPELINE_SAVEPOINT_COUNTER)}"
-            self._driver.execute(f'SAVEPOINT "{sp_name}"')
-            self._savepoint_name = sp_name
-            self._owns_tx = False
-        else:
-            self._driver.begin()
-            self._owns_tx = True
-            self._savepoint_name = None
-        return self
+    def __init__(self, driver: "SyncSQLiteDriver") -> None:
+        """Initialize a pipeline bound to the given SQLite driver."""
+        super().__init__(driver)
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        """Flush remaining operations and commit on clean exit, or roll back pipeline scope on error."""
-        if exc_type is not None or self._failed:
-            self._ops.clear()
-            self._rollback_scope()
-            return
-        if self._ops:
-            try:
-                self.results()
-            except BaseException:
-                self._ops.clear()
-                self._rollback_scope()
-                raise
-        self._commit_scope()
-
-    def results(self) -> list[Any]:
-        """Flush queued pipeline operations and return their ordered results."""
-        if not self._ops:
-            return []
-        queued = self._ops
-        self._ops = []
-        try:
-            return self._driver.execute_pipeline(queued)
-        except BaseException:
-            self._failed = True
-            raise
-
-    def _commit_scope(self) -> None:
-        if self._savepoint_name is not None:
-            sp_name = self._savepoint_name
-            self._savepoint_name = None
-            self._driver.execute(f'RELEASE SAVEPOINT "{sp_name}"')
-        elif self._owns_tx:
-            self._owns_tx = False
-            self._driver.commit()
-
-    def _rollback_scope(self) -> None:
-        if self._savepoint_name is not None:
-            sp_name = self._savepoint_name
-            self._savepoint_name = None
-            self._driver.execute(f'ROLLBACK TO SAVEPOINT "{sp_name}"')
-            self._driver.execute(f'RELEASE SAVEPOINT "{sp_name}"')
-        elif self._owns_tx:
-            self._owns_tx = False
-            self._driver.rollback()
+    def _execute_batch(self, queued: list[_QueuedOp]) -> list[Any]:
+        return self._driver.execute_pipeline([(kind, sql, params) for kind, sql, params, _ in queued])
 
 
-class AsyncSQLitePipeline(_SQLitePipelineBase["AsyncSQLiteDriver"]):
+class AsyncSQLitePipeline(_AsyncSQLPipelineBase["AsyncSQLiteDriver"]):
     """Asynchronous delayed-commit query pipeline batching operations on `AsyncSQLiteDriver`."""
 
     __slots__ = ()
 
+    _savepoint_prefix = "_vtb_sp"
+    _lazy_scope = False
+    _release_savepoint_on_rollback = True
+    _rollback_on_results_error = False
+    _uses_raw_savepoint_sql = True
+
     _driver: "AsyncSQLiteDriver"
 
-    async def __aenter__(self) -> Self:
-        """Enter the asynchronous pipeline context, opening a transaction or nested savepoint."""
-        self._failed = False
-        if self._driver.in_transaction:
-            sp_name = f"_vtb_sp_{next(_PIPELINE_SAVEPOINT_COUNTER)}"
-            await self._driver.execute(f'SAVEPOINT "{sp_name}"')
-            self._savepoint_name = sp_name
-            self._owns_tx = False
-        else:
-            await self._driver.begin()
-            self._owns_tx = True
-            self._savepoint_name = None
-        return self
+    def __init__(self, driver: "AsyncSQLiteDriver") -> None:
+        """Initialize a pipeline bound to the given SQLite driver."""
+        super().__init__(driver)
 
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        """Flush remaining operations and commit on clean exit, or roll back pipeline scope on error."""
-        if exc_type is not None or self._failed:
-            self._ops.clear()
-            await shield_cleanup(self._rollback_scope())
-            return
-        if self._ops:
-            try:
-                await self.results()
-            except BaseException:
-                self._ops.clear()
-                await shield_cleanup(self._rollback_scope())
-                raise
-        await self._commit_scope()
-
-    async def results(self) -> list[Any]:
-        """Flush queued pipeline operations asynchronously and return their ordered results."""
-        if not self._ops:
-            return []
-        queued = self._ops
-        self._ops = []
-        try:
-            return await self._driver.execute_pipeline(queued)
-        except BaseException:
-            self._failed = True
-            raise
-
-    async def _commit_scope(self) -> None:
-        if self._savepoint_name is not None:
-            sp_name = self._savepoint_name
-            self._savepoint_name = None
-            await self._driver.execute(f'RELEASE SAVEPOINT "{sp_name}"')
-        elif self._owns_tx:
-            self._owns_tx = False
-            await self._driver.commit()
-
-    async def _rollback_scope(self) -> None:
-        if self._savepoint_name is not None:
-            sp_name = self._savepoint_name
-            self._savepoint_name = None
-            await self._driver.execute(f'ROLLBACK TO SAVEPOINT "{sp_name}"')
-            await self._driver.execute(f'RELEASE SAVEPOINT "{sp_name}"')
-        elif self._owns_tx:
-            self._owns_tx = False
-            await self._driver.rollback()
-
-
-_PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)
+    async def _execute_batch(self, queued: list[_QueuedOp]) -> list[Any]:
+        return await self._driver.execute_pipeline([(kind, sql, params) for kind, sql, params, _ in queued])

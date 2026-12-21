@@ -204,11 +204,10 @@ impl Db2Connection {
 
     /// Commit the active transaction and restore auto-commit mode.
     pub async fn commit(&mut self) -> Result<(), Db2Error> {
-        let res = self.upstream.commit().await;
-        self.upstream.set_auto_commit(true);
-        self.in_transaction = false;
-        match res {
+        match self.upstream.commit().await {
             Ok(()) => {
+                self.upstream.set_auto_commit(true);
+                self.in_transaction = false;
                 self.sync_broken_from_upstream();
                 Ok(())
             }
@@ -218,11 +217,10 @@ impl Db2Connection {
 
     /// Roll back the active transaction and restore auto-commit mode.
     pub async fn rollback(&mut self) -> Result<(), Db2Error> {
-        let res = self.upstream.rollback().await;
-        self.upstream.set_auto_commit(true);
-        self.in_transaction = false;
-        match res {
+        match self.upstream.rollback().await {
             Ok(()) => {
+                self.upstream.set_auto_commit(true);
+                self.in_transaction = false;
                 self.sync_broken_from_upstream();
                 Ok(())
             }

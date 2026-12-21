@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyString};
 use vertebra_core::broker::{
     BrokerError, SHM_CACHE_MAX_KEY_BYTES, SharedCache as RsSharedCache,
     SharedCacheStats as RsSharedCacheStats, ShmStatementCache,
@@ -67,7 +67,7 @@ impl From<RsStatementCacheStats> for StatementCacheStats {
     }
 }
 
-#[pyclass(immutable_type)]
+#[pyclass(frozen, immutable_type)]
 #[derive(Clone)]
 pub struct StatementCache {
     cache: Arc<ShmStatementCache>,
@@ -246,9 +246,14 @@ impl StatementCache {
     pub fn capacity(&self) -> u32 {
         self.cache.capacity()
     }
+
+    #[getter]
+    pub fn invalidation_epoch(&self) -> u64 {
+        self.cache.invalidation_epoch()
+    }
 }
 
-#[pyclass(immutable_type)]
+#[pyclass(frozen, immutable_type)]
 #[derive(Debug, Clone, Copy)]
 pub struct SharedCacheStats {
     #[pyo3(get)]
@@ -314,7 +319,18 @@ fn parse_py_ttl(ttl: Option<f64>) -> PyResult<ParsedTtl> {
     }
 }
 
-#[pyclass(immutable_type)]
+fn with_key_bytes<R>(key: &Bound<'_, PyAny>, f: impl FnOnce(&[u8]) -> PyResult<R>) -> PyResult<R> {
+    if let Ok(b) = key.cast::<PyBytes>() {
+        return f(b.as_bytes());
+    }
+    if let Ok(s) = key.cast::<PyString>() {
+        return f(s.to_str()?.as_bytes());
+    }
+    let owned = key.extract::<Vec<u8>>()?;
+    f(&owned)
+}
+
+#[pyclass(frozen, immutable_type)]
 #[derive(Clone)]
 pub struct SharedCache {
     cache: Arc<RsSharedCache>,
@@ -371,9 +387,16 @@ impl SharedCache {
         py: Python<'py>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let key_bytes = extract_bytes_or_str(key)?;
-        let val = py.detach(|| self.cache.get(&key_bytes));
-        Ok(val.map(|b| PyBytes::new(py, &b)))
+        with_key_bytes(key, |key_bytes| {
+            if let Some(inline_result) = self
+                .cache
+                .try_get_inline_with(key_bytes, |slice| PyBytes::new(py, slice))
+            {
+                return Ok(inline_result);
+            }
+            let val = py.detach(|| self.cache.get(key_bytes));
+            Ok(val.map(|b| PyBytes::new(py, &b)))
+        })
     }
 
     #[pyo3(signature = (key, value, ttl=None))]
@@ -454,6 +477,18 @@ impl SharedCache {
     }
 
     #[pyo3(signature = (key, delta=1))]
+    pub fn incr_existing(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        delta: i64,
+    ) -> PyResult<Option<i64>> {
+        let key_bytes = extract_bytes_or_str(key)?;
+        py.detach(|| self.cache.incr_existing(&key_bytes, delta))
+            .map_err(broker_err_to_py)
+    }
+
+    #[pyo3(signature = (key, delta=1))]
     pub fn decr(&self, py: Python<'_>, key: &Bound<'_, PyAny>, delta: i64) -> PyResult<i64> {
         let key_bytes = extract_bytes_or_str(key)?;
         py.detach(|| self.cache.decr(&key_bytes, delta))
@@ -479,9 +514,12 @@ impl SharedCache {
 
     #[pyo3(signature = (key))]
     pub fn has_key(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let key_bytes = extract_bytes_or_str(key)?;
-        let ok = py.detach(|| self.cache.has_key(&key_bytes));
-        Ok(ok)
+        with_key_bytes(key, |key_bytes| {
+            if let Some(found) = self.cache.try_has_key(key_bytes) {
+                return Ok(found);
+            }
+            Ok(py.detach(|| self.cache.has_key(key_bytes)))
+        })
     }
 
     #[pyo3(signature = (prefix))]
@@ -539,5 +577,102 @@ impl SharedCache {
     #[getter]
     pub fn arena_bytes(&self) -> usize {
         self.cache.arena_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    static TEST_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct UnlinkGuard(Arc<RsSharedCache>);
+
+    impl Drop for UnlinkGuard {
+        fn drop(&mut self) {
+            let _ = self.0.unlink();
+        }
+    }
+
+    #[test]
+    fn shared_cache_py_inline_arena_miss_and_expired() {
+        Python::attach(|py| {
+            let seq = TEST_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let name = format!("vtb-pyc-{}-{seq}", std::process::id());
+            let cache = SharedCache::new(py, &name, 262_144, 64, 8192, 131_072).unwrap();
+            let guard = UnlinkGuard(Arc::clone(&cache.cache));
+            let k_miss = PyString::new(py, "missing");
+            assert!(cache.get(py, k_miss.as_any()).unwrap().is_none());
+            assert!(!cache.has_key(py, k_miss.as_any()).unwrap());
+
+            let k_inline = PyString::new(py, "inline");
+            let v_inline = PyBytes::new(py, &vec![b'i'; 856]);
+            assert!(
+                cache
+                    .set(py, k_inline.as_any(), v_inline.as_any(), None)
+                    .unwrap()
+            );
+            assert!(cache.has_key(py, k_inline.as_any()).unwrap());
+            let got_inline = cache.get(py, k_inline.as_any()).unwrap().unwrap();
+            assert_eq!(got_inline.as_bytes(), v_inline.as_bytes());
+
+            let k_arena = PyBytes::new(py, b"arena");
+            let v_arena = PyBytes::new(py, &vec![b'a'; 2048]);
+            assert!(
+                cache
+                    .set(py, k_arena.as_any(), v_arena.as_any(), None)
+                    .unwrap()
+            );
+            assert!(cache.has_key(py, k_arena.as_any()).unwrap());
+            let got_arena = cache.get(py, k_arena.as_any()).unwrap().unwrap();
+            assert_eq!(got_arena.as_bytes(), v_arena.as_bytes());
+
+            let k_exp = PyString::new(py, "exp");
+            let v_exp = PyBytes::new(py, b"soon");
+            assert!(
+                cache
+                    .set(py, k_exp.as_any(), v_exp.as_any(), Some(0.01))
+                    .unwrap()
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut expired = false;
+            while Instant::now() < deadline {
+                if cache.get(py, k_exp.as_any()).unwrap().is_none() {
+                    expired = true;
+                    break;
+                }
+                py.detach(|| std::thread::sleep(Duration::from_millis(5)));
+            }
+            assert!(expired, "expected cache entry to expire within deadline");
+            assert!(!cache.has_key(py, k_exp.as_any()).unwrap());
+
+            assert!(cache.unlink(py).unwrap());
+            drop(guard);
+        });
+    }
+
+    #[test]
+    fn statement_cache_exposes_invalidation_epoch() {
+        let req_size = ShmStatementCache::required_size(16);
+        let region = ShmRegion::create_in_process(req_size).unwrap();
+        let core = ShmStatementCache::from_region_at_offset(Arc::new(region), 0, 16, true).unwrap();
+        let cache = StatementCache::from_core(core);
+        assert_eq!(cache.invalidation_epoch(), 0);
+
+        assert!(cache.insert(1, b"SELECT 1", 0, b"SELECT 1", b""));
+        let after_insert = cache.invalidation_epoch();
+        assert_eq!(cache.invalidate(1, Some(b"SELECT missing")), 0);
+        let after_miss_invalidate = cache.invalidation_epoch();
+        assert!(after_miss_invalidate > after_insert);
+
+        assert!(cache.insert(1, b"SELECT 1", 0, b"SELECT 1 AS one", b""));
+        let after_overwrite = cache.invalidation_epoch();
+        assert!(after_overwrite > after_miss_invalidate);
+
+        cache.invalidate_all();
+        assert!(cache.invalidation_epoch() > after_overwrite);
     }
 }

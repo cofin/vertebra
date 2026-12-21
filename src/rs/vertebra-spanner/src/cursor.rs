@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
 use vertebra_db::py_async::{
-    ReadyAwaitable, TaskAwaitable, block_on_db, ready_ok, spawn_rust_db_task_with_attr,
+    ReadyAwaitable, TaskAwaitable, block_on_db, ready_err, ready_ok, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_cursor::{
     BufferedCursorState, BufferedExecutingGuard, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
@@ -929,38 +929,6 @@ impl SpannerCursorCore {
         &self.state
     }
 
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state().description(py)
-    }
-
-    fn rowcount(&self) -> i64 {
-        self.state().rowcount()
-    }
-
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state().lastrowid(py)
-    }
-
-    fn arraysize(&self) -> usize {
-        self.state().arraysize()
-    }
-
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state().set_arraysize(py, value)
-    }
-
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.state().fetchone(py)
-    }
-
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.state().fetchmany(py, size)
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.state().fetchall(py)
-    }
-
     fn close(&self) {
         self.state().close();
     }
@@ -1097,33 +1065,41 @@ impl SyncSpannerCursor {
     }
 }
 
-#[pymethods]
-impl SyncSpannerCursor {
-    #[getter]
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
+macro_rules! impl_spanner_cursor_props {
+    ($ty:ty, { $($extra:tt)* }) => {
+        #[pymethods]
+        impl $ty {
+            #[getter]
+            fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
+                self.core.state().description(py)
+            }
 
-    #[getter]
-    fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
+            #[getter]
+            fn rowcount(&self) -> i64 {
+                self.core.state().rowcount()
+            }
 
-    #[getter]
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
+            #[getter]
+            fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+                self.core.state().lastrowid(py)
+            }
 
-    #[getter]
-    fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
+            #[getter]
+            fn arraysize(&self) -> usize {
+                self.core.state().arraysize()
+            }
 
-    #[setter]
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
-    }
+            #[setter]
+            fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
+                self.core.state().set_arraysize(py, value)
+            }
 
+            $($extra)*
+        }
+    };
+}
+
+impl_spanner_cursor_props!(SyncSpannerCursor, {
     #[pyo3(signature = (sql, params=None), text_signature = "($self, sql, params=())")]
     fn execute<'py>(
         slf: &Bound<'py, Self>,
@@ -1157,16 +1133,16 @@ impl SyncSpannerCursor {
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.core.fetchone(py)
+        self.core.state().fetchone(py)
     }
 
     #[pyo3(signature = (size=None))]
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.core.fetchmany(py, size)
+        self.core.state().fetchmany(py, size)
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.core.fetchall(py)
+        self.core.state().fetchall(py)
     }
 
     fn commit(&self, py: Python<'_>) -> PyResult<()> {
@@ -1216,7 +1192,7 @@ impl SyncSpannerCursor {
         self.close(py);
         false
     }
-}
+});
 
 /// Asynchronous PEP 249 cursor backed by a Cloud Spanner client or read-write transaction.
 #[pyclass(
@@ -1287,33 +1263,7 @@ impl AsyncSpannerCursor {
     }
 }
 
-#[pymethods]
-impl AsyncSpannerCursor {
-    #[getter]
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
-
-    #[getter]
-    fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
-
-    #[getter]
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
-
-    #[getter]
-    fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
-
-    #[setter]
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
-    }
-
+impl_spanner_cursor_props!(AsyncSpannerCursor, {
     #[pyo3(signature = (sql, params=None), text_signature = "($self, sql, params=())")]
     fn execute<'py>(
         slf: &Bound<'py, Self>,
@@ -1346,19 +1296,28 @@ impl AsyncSpannerCursor {
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let row = self.core.fetchone(py)?;
-        ready_ok(py, row.map_or_else(|| py.None(), Py::into_any))
+        let res = self.core.state().fetchone(py);
+        match res {
+            Ok(row) => ready_ok(py, row.map_or_else(|| py.None(), Py::into_any)),
+            Err(err) => ready_err(py, err),
+        }
     }
 
     #[pyo3(signature = (size=None))]
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.core.fetchmany(py, size)?;
-        ready_ok(py, rows.into_any())
+        let res = self.core.state().fetchmany(py, size);
+        match res {
+            Ok(rows) => ready_ok(py, rows.into_any()),
+            Err(err) => ready_err(py, err),
+        }
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.core.fetchall(py)?;
-        ready_ok(py, rows.into_any())
+        let res = self.core.state().fetchall(py);
+        match res {
+            Ok(rows) => ready_ok(py, rows.into_any()),
+            Err(err) => ready_err(py, err),
+        }
     }
 
     fn commit(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
@@ -1458,7 +1417,7 @@ impl AsyncSpannerCursor {
         }
         Ok(ready_ok(py, PyBool::new(py, false).to_owned().into_any().unbind())?.into_any())
     }
-}
+});
 
 /// Register Spanner cursor classes on `vertebra.db.adapters.spanner._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -2142,5 +2101,70 @@ mod tests {
             classify_statement_uncached(incomplete_cycle),
             StatementKind::Query
         );
+    }
+
+    #[tokio::test]
+    async fn async_cursor_fetch_errors_return_failed_ready_awaitable() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::client::{SpannerBeginTransactionOptions, SpannerReadWriteTx};
+        use crate::codec::SpannerStaleness;
+        use crate::rw_tx::test_support::{LazyWireState, spawn_lazy_tx_wire_server};
+
+        use super::{AsyncSpannerCursor, CursorRpcOptions, CursorSource};
+
+        let state = Arc::new(Mutex::new(LazyWireState::default()));
+        let client = spawn_lazy_tx_wire_server(state).await;
+        let tx = SpannerReadWriteTx::new_lazy(&client, SpannerBeginTransactionOptions::default());
+        let source = CursorSource::ReadWriteTx(Box::new(tx));
+        let options = CursorRpcOptions {
+            staleness: SpannerStaleness::Strong,
+            request_tag: None,
+            transaction_tag: None,
+        };
+
+        Python::initialize();
+        Python::attach(|py| {
+            let cur = Py::new(py, AsyncSpannerCursor::new(source, options, None, false))
+                .expect("create AsyncSpannerCursor");
+            let cur_b = cur.bind(py);
+
+            let neg_aw = cur_b
+                .call_method1("fetchmany", (-1_i64,))
+                .expect("fetchmany(-1) must defer error into ReadyAwaitable");
+            let neg_err = neg_aw
+                .call_method0("__await__")
+                .expect("__await__")
+                .call_method0("__next__")
+                .expect_err("awaiting fetchmany(-1) must raise");
+            assert_eq!(
+                neg_err.get_type(py).name().unwrap().to_str().unwrap(),
+                "ProgrammingError"
+            );
+
+            let close_aw = cur_b.call_method0("close").expect("close awaitable");
+            let close_err = close_aw
+                .call_method0("__await__")
+                .expect("__await__")
+                .call_method0("__next__")
+                .expect_err("close ReadyAwaitable resolves with StopIteration");
+            assert!(close_err.is_instance_of::<pyo3::exceptions::PyStopIteration>(py));
+
+            for method in ["fetchone", "fetchmany", "fetchall"] {
+                let aw = cur_b
+                    .call_method0(method)
+                    .unwrap_or_else(|e| panic!("{method} raised synchronously: {e}"));
+                let err = aw
+                    .call_method0("__await__")
+                    .expect("__await__")
+                    .call_method0("__next__")
+                    .unwrap_err();
+                assert_eq!(
+                    err.get_type(py).name().unwrap().to_str().unwrap(),
+                    "InterfaceError",
+                    "unexpected error for closed {method}"
+                );
+            }
+        });
     }
 }

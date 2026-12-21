@@ -9,39 +9,18 @@ from sqlspec.core import ParameterStyle, StatementConfig
 from sqlspec.core.parameters import TypedParameter
 from sqlspec.exceptions import (
     CheckViolationError,
-    ConnectionTimeoutError,
-    DatabaseConnectionError,
-    DataError,
     DeadlockError,
-    DialectNotSupportedError,
     ForeignKeyViolationError,
-    IntegrityError,
     NotNullViolationError,
-    OperationalError,
-    OperationCancelledError,
-    PermissionDeniedError,
-    QueryTimeoutError,
     SerializationConflictError,
     SQLParsingError,
-    SQLSpecError,
     UniqueViolationError,
 )
 
-from vertebra._vertebra import (
-    ConnectionFailure,
-    DatabaseError,
-    GoogleCloudAuthError,
-    GoogleCloudError,
-    NotSupportedError,
-    PoolExhaustedError,
-    ProgrammingError,
-    QueryCancelledError,
-    SerializationFailure,
+from vertebra.extensions.sqlspec.driver._helpers import (
+    ensure_utc,
+    map_native_database_exception,
 )
-from vertebra._vertebra import DataError as NativeDataError
-from vertebra._vertebra import IntegrityError as NativeIntegrityError
-from vertebra._vertebra import NotFoundError as NativeNotFoundError
-from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.extensions.sqlspec.statement import native_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
@@ -104,77 +83,6 @@ def pg_index_name(prefix: str, table_name: str, suffix: str) -> str:
     raw = f"{prefix}_{bare}_{suffix}"
     clean = _PG_INDEX_SANITIZE_RE.sub("_", raw)
     return clean[:63]
-
-
-def map_native_database_exception(exc: BaseException) -> Exception | None:
-    """Map Vertebra native `DatabaseError` hierarchy exceptions to `sqlspec.exceptions.*`."""
-    if isinstance(exc, SQLSpecError):
-        return None
-    if not isinstance(exc, (DatabaseError, GoogleCloudError)):
-        return None
-
-    message = str(exc)
-    lower = message.lower()
-    sqlstate = str(getattr(exc, "sqlstate", "") or "").upper()
-
-    if (
-        isinstance(exc, GoogleCloudAuthError)
-        or sqlstate in {"42501", "28000", "28P01"}
-        or any(token in lower for token in ("permission denied", "unauthenticated", "forbidden", "access denied"))
-    ):
-        return PermissionDeniedError(message)
-
-    if isinstance(exc, QueryCancelledError) or any(
-        token in lower for token in ("cancelled", "canceled", "query was interrupted", "57014")
-    ):
-        return OperationCancelledError(message)
-
-    if (
-        isinstance(exc, SerializationFailure)
-        or sqlstate in {"40001", "40P01"}
-        or any(token in lower for token in ("deadlock", "serialization", "aborted"))
-    ):
-        if "deadlock" in lower or sqlstate == "40P01":
-            return DeadlockError(message)
-        return SerializationConflictError(message)
-
-    if isinstance(exc, NativeIntegrityError) or sqlstate.startswith("23"):
-        if "unique" in lower or "duplicate" in lower or sqlstate == "23505":
-            return UniqueViolationError(message)
-        if "foreign key" in lower or sqlstate == "23503":
-            return ForeignKeyViolationError(message)
-        if "check constraint" in lower or sqlstate == "23514":
-            return CheckViolationError(message)
-        if "not null" in lower or "not-null" in lower or sqlstate == "23502":
-            return NotNullViolationError(message)
-        return IntegrityError(message)
-
-    if isinstance(exc, (ConnectionFailure, PoolExhaustedError)) or sqlstate.startswith("08"):
-        if "timeout" in lower or "timed out" in lower:
-            return ConnectionTimeoutError(message)
-        return DatabaseConnectionError(message)
-
-    if isinstance(exc, (NativeDataError, NativeNotFoundError)) or sqlstate.startswith("22"):
-        return DataError(message)
-
-    if isinstance(exc, NotSupportedError):
-        return DialectNotSupportedError(message)
-
-    if isinstance(exc, NativeOperationalError) or "timeout" in lower or "deadline" in lower:
-        if any(token in lower for token in ("timeout", "timed out", "deadline", "57014")):
-            return QueryTimeoutError(message)
-        if "deadlock" in lower:
-            return DeadlockError(message)
-        if any(token in lower for token in ("connection", "refused", "unreachable", "reset by peer")):
-            return DatabaseConnectionError(message)
-        return OperationalError(message)
-
-    if isinstance(exc, ProgrammingError) or any(
-        token in lower for token in ("syntax", "parse error", "no such table", "does not exist", "undefined")
-    ):
-        return SQLParsingError(message)
-
-    return OperationalError(message)
 
 
 def build_postgres_statement_config(statement_config: StatementConfig | None = None) -> StatementConfig:
@@ -275,15 +183,8 @@ def pg_row_value(row: Any, key: str, index: int = 0) -> Any:
 
 def pg_ensure_utc(value: Any) -> datetime:
     """Normalize a database timestamp or ISO string into a timezone-aware UTC `datetime`."""
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            return value.replace(tzinfo=UTC)
-        return value.astimezone(UTC)
-    if isinstance(value, str):
-        parsed = datetime.fromisoformat(value)
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=UTC)
-        return parsed.astimezone(UTC)
+    if isinstance(value, (datetime, str)):
+        return ensure_utc(value)
     return datetime.now(UTC)
 
 

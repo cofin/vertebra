@@ -1595,3 +1595,141 @@ async def test_mysql_pipeline_exit_contract(
         await run_async_pipeline_exit(async_driver, scenario, sql)
     finally:
         await async_driver.close()
+
+
+async def test_mysql_auth_refresh_releases_lease_once_and_get_client_sync_no_coro_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Auth refresh releases broker lease exactly once, and `_get_client_sync` never drops unawaited close coroutines."""
+    sync_lease_releases: list[str] = []
+    async_lease_releases: list[str] = []
+    async_closed_clients: list[str] = []
+
+    class _RotatingProvider:
+        def __init__(self) -> None:
+            self.seq = 0
+
+        def resolve_sync(self, *, force_refresh: bool = False) -> str:
+            if force_refresh or self.seq == 0:
+                self.seq += 1
+            return f"tok-{self.seq}"
+
+        async def resolve_async(self, *, force_refresh: bool = False) -> str:
+            return self.resolve_sync(force_refresh=force_refresh)
+
+        def invalidate(self) -> None:
+            self.seq += 1
+
+    class _FakeSyncClient:
+        def __init__(self, label: str) -> None:
+            self.label = label
+            self.in_transaction = False
+            self.is_closed = False
+
+        def release_lease(self) -> None:
+            sync_lease_releases.append(self.label)
+
+        def close(self) -> None:
+            self.is_closed = True
+
+    class _FakeAsyncClient:
+        def __init__(self, label: str) -> None:
+            self.label = label
+            self.in_transaction = False
+            self.is_closed = False
+
+        def release_lease(self) -> None:
+            async_lease_releases.append(self.label)
+
+        async def close(self) -> None:
+            self.is_closed = True
+            async_closed_clients.append(self.label)
+
+    sync_idx = 0
+    async_idx = 0
+
+    class _FakeMod:
+        @staticmethod
+        def SyncMySQLClient(**kwargs: Any) -> _FakeSyncClient:
+            nonlocal sync_idx
+            _ = kwargs
+            sync_idx += 1
+            return _FakeSyncClient(f"sync-{sync_idx}")
+
+        @staticmethod
+        def AsyncMySQLClient(**kwargs: Any) -> _FakeAsyncClient:
+            nonlocal async_idx
+            _ = kwargs
+            async_idx += 1
+            return _FakeAsyncClient(f"async-{async_idx}")
+
+    monkeypatch.setattr(MySQLCore, "require_native_module", staticmethod(lambda: _FakeMod))
+    monkeypatch.setattr(SyncMySQLDriver, "_attach_checkout_lease", lambda self, client, timeout_ms=None: True)
+    monkeypatch.setattr(
+        AsyncMySQLDriver,
+        "_attach_checkout_lease",
+        lambda self, client, timeout_ms=None: True,
+    )
+
+    async def _attach_async(self: Any, client: Any, timeout_ms: int | None = None) -> bool:
+        _ = (self, client, timeout_ms)
+        return True
+
+    monkeypatch.setattr(AsyncMySQLDriver, "_attach_checkout_lease_async", _attach_async)
+
+    sync_drv = SyncMySQLDriver(MySQLConfig(token_provider=_RotatingProvider()), broker=RecordingBroker())
+    sync_drv.connect()
+    sync_drv._refresh_client_after_auth_error()
+    assert sync_lease_releases == ["sync-1"]
+    sync_drv.close()
+
+    async_drv = AsyncMySQLDriver(MySQLConfig(token_provider=_RotatingProvider()), broker=AsyncRecordingBroker())
+    await async_drv.connect()
+    await async_drv._refresh_client_after_auth_error()
+    assert async_lease_releases == ["async-1"]
+    assert async_closed_clients == ["async-1"]
+
+    rotated_client = async_drv._get_client_sync(force_refresh=True)
+    assert rotated_client is not None
+    await async_drv.close()
+    assert "async-2" in async_closed_clients
+    assert "async-3" in async_closed_clients
+
+
+def test_async_mysql_get_client_sync_rejects_rotation_without_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sync IAM rotation on an active AsyncMySQLDriver without a running loop raises OperationalError cleanly."""
+    close_called = False
+
+    class _RotatingProvider:
+        def __init__(self) -> None:
+            self.seq = 0
+
+        def resolve_sync(self, *, force_refresh: bool = False) -> str:
+            if force_refresh or self.seq == 0:
+                self.seq += 1
+            return f"tok-{self.seq}"
+
+    class _FakeAsyncClient:
+        in_transaction = False
+        is_closed = False
+
+        async def close(self) -> None:
+            nonlocal close_called
+            close_called = True
+
+    class _FakeMod:
+        @staticmethod
+        def AsyncMySQLClient(**kwargs: Any) -> _FakeAsyncClient:
+            _ = kwargs
+            return _FakeAsyncClient()
+
+    monkeypatch.setattr(MySQLCore, "require_native_module", staticmethod(lambda: _FakeMod))
+    drv = AsyncMySQLDriver(MySQLConfig(token_provider=_RotatingProvider()))
+    first = drv._get_client_sync()
+    assert first is not None
+    with pytest.raises(OperationalError, match="without a running event loop"):
+        drv._get_client_sync(force_refresh=True)
+    assert close_called is False
+    assert drv._client is first

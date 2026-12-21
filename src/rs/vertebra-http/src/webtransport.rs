@@ -90,20 +90,21 @@ pub fn decode_varint(buf: &mut impl Buf) -> Result<u64, WebTransportError> {
     Ok(acc)
 }
 
-/// Encode the `0x41 + SessionId` header prefix for a WebTransport bidirectional stream.
-pub fn encode_bidi_stream_header(session_id: u64) -> Result<Bytes, WebTransportError> {
+fn encode_stream_header(stream_type: u64, session_id: u64) -> Result<Bytes, WebTransportError> {
     let mut buf = BytesMut::with_capacity(16);
-    encode_varint(WEBTRANSPORT_BI_STREAM_TYPE, &mut buf)?;
+    encode_varint(stream_type, &mut buf)?;
     encode_varint(session_id, &mut buf)?;
     Ok(buf.freeze())
 }
 
+/// Encode the `0x41 + SessionId` header prefix for a WebTransport bidirectional stream.
+pub fn encode_bidi_stream_header(session_id: u64) -> Result<Bytes, WebTransportError> {
+    encode_stream_header(WEBTRANSPORT_BI_STREAM_TYPE, session_id)
+}
+
 /// Encode the `0x54 + SessionId` header prefix for a WebTransport unidirectional stream.
 pub fn encode_uni_stream_header(session_id: u64) -> Result<Bytes, WebTransportError> {
-    let mut buf = BytesMut::with_capacity(16);
-    encode_varint(WEBTRANSPORT_UNI_STREAM_TYPE, &mut buf)?;
-    encode_varint(session_id, &mut buf)?;
-    Ok(buf.freeze())
+    encode_stream_header(WEBTRANSPORT_UNI_STREAM_TYPE, session_id)
 }
 
 /// Encode an HTTP/3 datagram frame prefixed with `quarter_stream_id = session_id >> 2` (RFC 9297).
@@ -127,6 +128,22 @@ pub fn decode_quarter_stream_datagram(mut raw: Bytes) -> Result<(u64, Bytes), We
         )));
     }
     Ok((quarter_stream_id << 2, raw))
+}
+
+async fn recv_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Bytes, WebTransportError> {
+    if max_bytes == 0 {
+        return Ok(Bytes::new());
+    }
+    let mut buf = BytesMut::with_capacity(max_bytes.min(65_536));
+    reader
+        .take(max_bytes as u64)
+        .read_buf(&mut buf)
+        .await
+        .map_err(|e| WebTransportError::Stream(e.to_string()))?;
+    Ok(buf.freeze())
 }
 
 /// Bidirectional WebTransport stream backed by split buffered QUIC stream halves.
@@ -157,14 +174,8 @@ impl WebTransportStream {
         if max_bytes == 0 {
             return Ok(Bytes::new());
         }
-        let mut buf = vec![0u8; max_bytes];
         let mut guard = self.recv.lock().await;
-        let read = guard
-            .read(&mut buf)
-            .await
-            .map_err(|e| WebTransportError::Stream(e.to_string()))?;
-        buf.truncate(read);
-        Ok(Bytes::from(buf))
+        recv_bounded(&mut *guard, max_bytes).await
     }
 
     /// Write all bytes in `data` onto the send half of this stream.
@@ -223,14 +234,8 @@ impl WebTransportRecvStream {
         if max_bytes == 0 {
             return Ok(Bytes::new());
         }
-        let mut buf = vec![0u8; max_bytes];
         let mut guard = self.recv.lock().await;
-        let read = guard
-            .read(&mut buf)
-            .await
-            .map_err(|e| WebTransportError::Stream(e.to_string()))?;
-        buf.truncate(read);
-        Ok(Bytes::from(buf))
+        recv_bounded(&mut *guard, max_bytes).await
     }
 
     /// Send `STOP_SENDING` on this receive stream with `error_code`.
@@ -689,5 +694,32 @@ mod tests {
 
         let stale = encode_quarter_stream_datagram(0, b"after-close").unwrap();
         assert!(!registry.dispatch_datagram(stale));
+    }
+
+    #[tokio::test]
+    async fn test_recv_bounded_short_eof_and_large_cap() {
+        let mut slice: &[u8] = b"hello world";
+        assert_eq!(recv_bounded(&mut slice, 0).await.unwrap(), Bytes::new());
+        assert_eq!(
+            recv_bounded(&mut slice, 5).await.unwrap(),
+            Bytes::from_static(b"hello")
+        );
+        assert_eq!(
+            recv_bounded(&mut slice, 1024).await.unwrap(),
+            Bytes::from_static(b" world")
+        );
+        assert_eq!(recv_bounded(&mut slice, 16).await.unwrap(), Bytes::new());
+
+        let big = vec![0xab; 100_000];
+        let mut reader = big.as_slice();
+        let first = recv_bounded(&mut reader, 128 * 1024).await.unwrap();
+        assert_eq!(first.len(), 65_536);
+        assert!(first.iter().all(|&b| b == 0xab));
+        let rest = recv_bounded(&mut reader, 128 * 1024).await.unwrap();
+        assert_eq!(rest.len(), 100_000 - 65_536);
+        assert_eq!(
+            recv_bounded(&mut reader, 128 * 1024).await.unwrap(),
+            Bytes::new()
+        );
     }
 }

@@ -429,6 +429,7 @@ def start_runtime_mounts(worker: "Worker", runtime: _WorkerRuntime) -> None:
         not runtime.all_sync_native
         and not has_app_middleware
         and not worker._exception_context.has_custom_pipeline
+        and not worker._exception_context.has_header_emitting_observation_before_send
         and not worker._exception_context.type_encoders
         and loop_pool.size == 1
     )

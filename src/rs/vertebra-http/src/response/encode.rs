@@ -1,7 +1,5 @@
 use super::intercepts::error_response;
-use super::{
-    HDR_MCP_METHOD, HDR_MCP_NAME, HttpResponse, RequestBodySource, full_body, stream_body,
-};
+use super::{HDR_MCP_METHOD, HDR_MCP_NAME, HttpResponse, RequestBodySource, full_body};
 use crate::access_log::{
     AccessLogEntry, AccessLogger, StructuredLogContext, extract_request_id, extract_trace_context,
 };
@@ -12,7 +10,7 @@ use crate::grpc::{
     GRPC_HEADER_LEN, GrpcError, GrpcStatus, GrpcWireFormat, build_grpc_trailers_only_response,
 };
 use crate::mcp_bridge::extract_mcp_observability_headers;
-use crate::multipart::parse_multipart_body;
+use crate::multipart::validate_multipart_body;
 use crate::payload::{
     PayloadError, collect_bounded_body, decode_buffered_body, is_active_content_encoding,
 };
@@ -107,7 +105,7 @@ pub(super) async fn validate_multipart_request(
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())?;
-    let err = parse_multipart_body(body_bytes.clone(), ct, &state.config.multipart_limits)
+    let err = validate_multipart_body(body_bytes.clone(), ct, &state.config.multipart_limits)
         .await
         .err()?;
     warn!(error = %err, "multipart request rejected");
@@ -361,7 +359,7 @@ pub(super) fn build_response_with_offloads(
                 drop(stream_rx);
                 *response.body_mut() = full_body(Bytes::new());
             } else {
-                *response.body_mut() = stream_body(stream_rx.into_inner());
+                *response.body_mut() = Either::Right(stream_rx);
             }
         }
         None => {

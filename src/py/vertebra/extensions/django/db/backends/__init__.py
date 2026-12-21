@@ -2,22 +2,26 @@
 
 import contextlib
 import logging
-import os
 import threading
 import types
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Final
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import msgspec
 
 from vertebra._vertebra import AlloyDBDialer, CloudSQLDialer, LeaseBroker, LeaseGrant
+from vertebra.db.dbapi import SyncDBAPIConnection
 from vertebra.db.driver import BaseDatabaseConfig
+from vertebra.db.driver._common import cached_pid
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.django.db.backends._cursor import (
     _FormatCursorWrapper as _FormatCursorWrapper,
 )
 from vertebra.extensions.django.db.backends._cursor import (
     _NamedFormatCursorWrapper as _NamedFormatCursorWrapper,
+)
+from vertebra.extensions.django.db.backends._cursor import (
+    _QmarkFormatCursorWrapper as _QmarkFormatCursorWrapper,
 )
 from vertebra.extensions.django.db.backends._cursor import (
     bind_named_args as bind_named_args,
@@ -30,8 +34,6 @@ if TYPE_CHECKING:
     from django.db.utils import DatabaseErrorWrapper
     from django.utils.functional import cached_property
 
-    from vertebra.db.dbapi import SyncDBAPIConnection
-
 __all__ = (
     "BackendPoolerConfig",
     "DatabaseWrapperMixin",
@@ -40,6 +42,14 @@ __all__ = (
 )
 
 _logger = logging.getLogger(__name__)
+_DEFAULT_PORTS: Final[dict[str, int]] = {
+    "postgresql": 5432,
+    "mysql": 3306,
+    "oracle": 1521,
+    "mssql": 1433,
+    "sqlite": 0,
+    "duckdb": 0,
+}
 
 
 class BackendPoolerConfig(msgspec.Struct, frozen=True, gc=False):
@@ -77,27 +87,36 @@ class DatabaseWrapperMixin:
     ping_sql: str = "SELECT 1"
 
     if TYPE_CHECKING:
-        connection: "SyncDBAPIConnection | None"
+        connection: SyncDBAPIConnection | None
+        Database: Any
+        settings_dict: dict[str, Any]
+        pooler_config: BackendPoolerConfig
 
         @cached_property
         def wrap_database_errors(self) -> "DatabaseErrorWrapper": ...
 
     def __init__(self, settings_dict: dict[str, Any], alias: str = "default") -> None:
         normalized = dict(settings_dict)
-        normalized.setdefault("TIME_ZONE", None)
-        normalized.setdefault("AUTOCOMMIT", True)
-        normalized.setdefault("ATOMIC_REQUESTS", False)
-        normalized.setdefault("CONN_MAX_AGE", 0)
-        normalized.setdefault("CONN_HEALTH_CHECKS", False)
-        normalized.setdefault("OPTIONS", {})
-        normalized.setdefault("HOST", "")
-        normalized.setdefault("PORT", "")
-        normalized.setdefault("USER", "")
-        normalized.setdefault("PASSWORD", "")
-        self.settings_dict = normalized
+        for key, default in (
+            ("TIME_ZONE", None),
+            ("AUTOCOMMIT", True),
+            ("ATOMIC_REQUESTS", False),
+            ("CONN_MAX_AGE", 0),
+            ("CONN_HEALTH_CHECKS", False),
+            ("OPTIONS", {}),
+            ("HOST", ""),
+            ("PORT", ""),
+            ("USER", ""),
+            ("PASSWORD", ""),
+        ):
+            normalized.setdefault(key, default)
+        self._ddl_local = threading.local()
+        self._ddl_lock = threading.RLock()
+        self._lease_lock = threading.Lock()
+        self._base_settings_dict: dict[str, Any] = normalized
         self.alias = alias
-        options = dict(self.settings_dict.get("OPTIONS") or {})
-        self.pooler_config = BackendPoolerConfig(
+        options = dict(normalized.get("OPTIONS") or {})
+        self._base_pooler_config = BackendPoolerConfig(
             vendor=self.vendor,
             pooler_mode=str(options.get("pooler_mode", "transaction" if options.get("pgbouncer") else "session")),
             pgbouncer=bool(options.get("pgbouncer", False)),
@@ -112,18 +131,44 @@ class DatabaseWrapperMixin:
         )
         self._share_pool: bool = bool(options.get("share_pool", True))
         self._broker = (
-            DatabaseRegistry.default_broker(pool_size=self.pooler_config.max_connections)
+            DatabaseRegistry.default_broker(pool_size=self._base_pooler_config.max_connections)
             if self._share_pool
-            else LeaseBroker(pool_size=self.pooler_config.max_connections)
+            else LeaseBroker(pool_size=self._base_pooler_config.max_connections)
         )
         self._active_lease: LeaseGrant | None = None
         self._cloud_dialer: CloudSQLDialer | AlloyDBDialer | None = None
-        if self.pooler_config.cloud_sql_instance:
-            self._cloud_dialer = CloudSQLDialer(self.pooler_config.cloud_sql_instance)
-        elif self.pooler_config.alloydb_instance_uri:
-            self._cloud_dialer = AlloyDBDialer(self.pooler_config.alloydb_instance_uri)
+        if self._base_pooler_config.cloud_sql_instance:
+            self._cloud_dialer = CloudSQLDialer(self._base_pooler_config.cloud_sql_instance)
+        elif self._base_pooler_config.alloydb_instance_uri:
+            self._cloud_dialer = AlloyDBDialer(self._base_pooler_config.alloydb_instance_uri)
         self._native_driver: Any = None
         self._async_native_driver: Any = None
+
+    if not TYPE_CHECKING:
+
+        @property
+        def settings_dict(self) -> dict[str, Any]:
+            """Active Django settings dict, reflecting thread-local direct DDL overrides when active."""
+            ddl_local = getattr(self, "_ddl_local", None)
+            if ddl_local is not None and getattr(ddl_local, "active", False):
+                return cast("dict[str, Any]", ddl_local.settings_dict)
+            return self._base_settings_dict
+
+        @settings_dict.setter
+        def settings_dict(self, value: dict[str, Any]) -> None:
+            self._base_settings_dict = value
+
+        @property
+        def pooler_config(self) -> BackendPoolerConfig:
+            """Active pooler configuration, reflecting thread-local direct DDL overrides when active."""
+            ddl_local = getattr(self, "_ddl_local", None)
+            if ddl_local is not None and getattr(ddl_local, "active", False):
+                return cast("BackendPoolerConfig", ddl_local.pooler_config)
+            return self._base_pooler_config
+
+        @pooler_config.setter
+        def pooler_config(self, value: BackendPoolerConfig) -> None:
+            self._base_pooler_config = value
 
     @property
     def share_pool(self) -> bool:
@@ -190,16 +235,17 @@ class DatabaseWrapperMixin:
         return None
 
     def acquire_lease(self, timeout_ms: int = 5000) -> int:
-        """Acquire a connection slot lease from the Rust ``LeaseBroker`` and return the slot index."""
-        grant = self._broker.acquire(worker_pid=os.getpid(), timeout_ms=timeout_ms)
-        self._active_lease = grant
-        return int(grant.slot_index) if grant is not None else -1
+        """Acquire a connection slot lease from ``LeaseBroker``, releasing any prior held lease first."""
+        with self._lease_lock:
+            self._release_lease_locked()
+            grant = self._broker.acquire(worker_pid=cached_pid(), timeout_ms=timeout_ms)
+            self._active_lease = grant
+            return int(grant.slot_index) if grant is not None else -1
 
     def release_lease(self) -> None:
         """Release the currently held ``LeaseGrant`` if any."""
-        if self._active_lease is not None:
-            self._broker.release(self._active_lease.slot_index, self._active_lease.generation)
-            self._active_lease = None
+        with self._lease_lock:
+            self._release_lease_locked()
 
     def get_connection_params(self) -> dict[str, Any]:
         """Build driver connection parameters including Cloud Dialer port and PgBouncer flags."""
@@ -222,42 +268,64 @@ class DatabaseWrapperMixin:
             params["wallet_zip"] = self.pooler_config.wallet_zip
         return params
 
+    def get_new_connection(self, conn_params: Mapping[str, Any]) -> SyncDBAPIConnection:
+        """Open a native ``SyncDBAPIConnection`` with ``autocommit = True``."""
+        conn = SyncDBAPIConnection(conn_params["config"])
+        conn.autocommit = True
+        return conn
+
     def derive_direct_settings(self) -> dict[str, Any]:
         """Return a copy of ``settings_dict`` routed to the direct non-pooled endpoint for migrations."""
-        derived = dict(self.settings_dict)
+        derived = dict(self._base_settings_dict)
         opts = dict(derived.get("OPTIONS") or {})
         opts["pgbouncer"] = False
         opts["pooler_mode"] = "session"
         derived["OPTIONS"] = opts
-        if self.pooler_config.direct_host:
-            derived["HOST"] = self.pooler_config.direct_host
-        if self.pooler_config.direct_port is not None:
-            derived["PORT"] = self.pooler_config.direct_port
-        if self.pooler_config.direct_dsn:
-            opts["dsn"] = self.pooler_config.direct_dsn
+        if self._base_pooler_config.direct_host:
+            derived["HOST"] = self._base_pooler_config.direct_host
+        if self._base_pooler_config.direct_port is not None:
+            derived["PORT"] = self._base_pooler_config.direct_port
+        if self._base_pooler_config.direct_dsn:
+            opts["dsn"] = self._base_pooler_config.direct_dsn
         return derived
 
     def schema_editor(self, *args: Any, **kwargs: Any) -> Any:
-        """Delegate to Django's `BaseDatabaseWrapper.schema_editor`, routing DDL via direct session settings when pooled."""
+        """Delegate to Django's ``schema_editor``, isolating direct-DDL settings on the editor context.
+
+        ``settings_dict`` and ``pooler_config`` overrides are thread-local and nested calls
+        on an already-active direct-DDL thread reuse the open direct connection without
+        re-wrapping. ``self.connection`` itself remains per-wrapper, matching Django's
+        single-thread-per-``BaseDatabaseWrapper`` contract, so callers must not issue
+        concurrent queries on the same wrapper instance while a direct schema editor is open.
+        """
         super_schema_editor = getattr(super(), "schema_editor", None)
         if not callable(super_schema_editor):
             msg = f"{type(self).__name__} does not inherit a Django schema_editor() implementation"
             raise ImproperConfigurationError(msg)
-        if not self.pooler_config.needs_direct_for_ddl():
+        if getattr(self._ddl_local, "active", False) or not self.pooler_config.needs_direct_for_ddl():
             return super_schema_editor(*args, **kwargs)
-        orig_settings = self.settings_dict
-        orig_pooler = self.pooler_config
-        self.settings_dict = self.derive_direct_settings()
-        self.pooler_config = msgspec.structs.replace(
-            self.pooler_config,
+        direct_settings = self.derive_direct_settings()
+        direct_pooler = msgspec.structs.replace(
+            self._base_pooler_config,
             pooler_mode="session",
             pgbouncer=False,
+            direct_dsn=None,
+            direct_host=None,
+            direct_port=None,
         )
-        try:
-            editor: Any = super_schema_editor(*args, **kwargs)
-        finally:
-            self.settings_dict = orig_settings
-            self.pooler_config = orig_pooler
+        with self._ddl_lock:
+            prev_active = getattr(self._ddl_local, "active", False)
+            prev_settings = getattr(self._ddl_local, "settings_dict", None)
+            prev_pooler = getattr(self._ddl_local, "pooler_config", None)
+            self._ddl_local.settings_dict = direct_settings
+            self._ddl_local.pooler_config = direct_pooler
+            self._ddl_local.active = True
+            try:
+                editor: Any = super_schema_editor(*args, **kwargs)
+            finally:
+                self._ddl_local.active = prev_active
+                self._ddl_local.settings_dict = prev_settings
+                self._ddl_local.pooler_config = prev_pooler
         editor.__class__ = _direct_schema_editor_class(type(editor))
         editor._vtb_wrapper = self
         return editor
@@ -283,21 +351,16 @@ class DatabaseWrapperMixin:
             arrow_result: Any = native_arrow(sql, params) if params is not None else native_arrow(sql)
             if isinstance(arrow_result, pa.Table):
                 return arrow_result
-            to_table = getattr(arrow_result, "to_table", None)
-            if callable(to_table):
-                return to_table()
-            to_arrow = getattr(arrow_result, "to_arrow", None)
-            if callable(to_arrow):
-                return to_arrow()
+            for attr in ("to_table", "to_arrow"):
+                conv = getattr(arrow_result, attr, None)
+                if callable(conv):
+                    return conv()
             if hasattr(arrow_result, "__arrow_c_stream__") or hasattr(arrow_result, "__arrow_c_array__"):
                 return pa.table(arrow_result)
         tuple_rows, columns = self._execute_select_cursor(sql, params)
         if not tuple_rows:
-            if columns:
-                return pa.table({col: [] for col in columns})
-            return pa.Table.from_pylist([])
-        column_data = {col: [row[idx] for row in tuple_rows] for idx, col in enumerate(columns)}
-        return pa.table(column_data)
+            return pa.table({col: [] for col in columns}) if columns else pa.Table.from_pylist([])
+        return pa.table({col: [row[idx] for row in tuple_rows] for idx, col in enumerate(columns)})
 
     def select_to_schema[T](
         self,
@@ -307,7 +370,7 @@ class DatabaseWrapperMixin:
         schema_type: type[T],
         rows: Sequence[dict[str, Any] | Sequence[Any]] | None = None,
     ) -> list[T]:
-        """Execute `sql` via `self.cursor()` when `rows` is `None` and hydrate rows into `list[schema_type]`."""
+        """Execute ``sql`` via ``self.cursor()`` when ``rows`` is ``None`` and hydrate rows into ``list[schema_type]``."""
         if rows is not None:
             return rows_to_structs(list(rows), schema_type)
         tuple_rows, columns = self._execute_select_cursor(sql, params)
@@ -326,8 +389,19 @@ class DatabaseWrapperMixin:
         else:
             return True
 
+    def _open_cursor(self) -> Any:
+        """Return a raw DB-API cursor from ``self.connection``, raising ``InterfaceError`` when closed."""
+        if self.connection is None:
+            msg = "Database connection is not open"
+            raise self.Database.InterfaceError(msg)
+        return self.connection.cursor()
+
+    def _release_lease_locked(self) -> None:
+        if self._active_lease is not None:
+            self._broker.release(self._active_lease.slot_index, self._active_lease.generation)
+            self._active_lease = None
+
     def _build_native_config(self) -> BaseDatabaseConfig:
-        """Build native configuration from connection parameters."""
         params = self.get_connection_params()
         cfg = params.get("config")
         if isinstance(cfg, BaseDatabaseConfig):
@@ -340,7 +414,6 @@ class DatabaseWrapperMixin:
         sql: str,
         params: Sequence[Any] | None = None,
     ) -> tuple[list[tuple[Any, ...]], list[str]]:
-        """Execute `(sql, params)` through `self.cursor()` and return `(tuple_rows, column_names)`."""
         cursor_fn = getattr(self, "cursor", None)
         if not callable(cursor_fn):
             msg = f"{type(self).__name__} does not expose cursor() for SQL execution"
@@ -356,18 +429,9 @@ class DatabaseWrapperMixin:
         return fetched, cols
 
     def _default_port(self) -> int:
-        ports = {
-            "postgresql": 5432,
-            "mysql": 3306,
-            "oracle": 1521,
-            "mssql": 1433,
-            "sqlite": 0,
-            "duckdb": 0,
-        }
-        return ports.get(self.vendor, 0)
+        return _DEFAULT_PORTS.get(self.vendor, 0)
 
     def _set_autocommit(self, autocommit: bool) -> None:
-        """Set autocommit on the underlying connection."""
         if self.connection is None:
             return
         with self.wrap_database_errors:
@@ -379,13 +443,17 @@ def translate_format_placeholders(
     *,
     placeholder: str,
     indexed: bool = False,
+    index_start: int = 0,
     require_dash_ws: bool = False,
     allow_hash_comment: bool = False,
     string_quotes: tuple[str, ...] = ("'", '"'),
     identifier_quotes: tuple[str, ...] = (),
+    bracket_identifiers: bool = False,
+    triple_quotes: bool = False,
     backslash_escape: bool = False,
+    backslash_escape_identifiers: bool = False,
 ) -> tuple[str, int]:
-    """Translate unquoted ``%s`` placeholders and unescape ``%%``, skipping SQL comments and quotes."""
+    """Translate unquoted ``%s`` placeholders and unescape ``%%``, skipping SQL comments, quotes, and brackets."""
     if "%" not in sql:
         return sql, 0
     out: list[str] = []
@@ -418,25 +486,60 @@ def translate_format_placeholders(
             out.append(sql[idx:end])
             idx = end
             continue
-        if ch in all_quotes:
-            quote_ch = ch
-            is_string = quote_ch in string_quotes
-            out.append(quote_ch)
+        if bracket_identifiers and ch == "[":
+            out.append(ch)
             idx += 1
             while idx < length:
                 c = sql[idx]
-                if backslash_escape and is_string and c == "\\" and idx + 1 < length:
+                out.append(c)
+                if c == "]":
+                    if idx + 1 < length and sql[idx + 1] == "]":
+                        out.append("]")
+                        idx += 2
+                        continue
+                    idx += 1
+                    break
+                idx += 1
+            continue
+        if ch in all_quotes:
+            quote_ch = ch
+            is_string = quote_ch in string_quotes
+            if triple_quotes and is_string and sql[idx : idx + 3] == quote_ch * 3:
+                delim = quote_ch * 3
+                out.append(delim)
+                idx += 3
+                while idx < length:
+                    c = sql[idx]
+                    if backslash_escape and c == "\\" and idx + 1 < length:
+                        out.append(sql[idx : idx + 2])
+                        idx += 2
+                        continue
+                    if sql[idx : idx + 3] == delim:
+                        out.append(delim)
+                        idx += 3
+                        break
+                    if c == "%" and idx + 1 < length and sql[idx + 1] == "%":
+                        out.append("%")
+                        idx += 2
+                        continue
                     out.append(c)
                     idx += 1
-                    out.append(sql[idx])
-                    idx += 1
+                continue
+            out.append(quote_ch)
+            idx += 1
+            allow_bs = backslash_escape if is_string else backslash_escape_identifiers
+            allow_double_quote = is_string or not backslash_escape_identifiers
+            while idx < length:
+                c = sql[idx]
+                if allow_bs and c == "\\" and idx + 1 < length:
+                    out.append(sql[idx : idx + 2])
+                    idx += 2
                     continue
                 if c == quote_ch:
                     out.append(c)
-                    if idx + 1 < length and sql[idx + 1] == quote_ch:
-                        idx += 1
+                    if allow_double_quote and idx + 1 < length and sql[idx + 1] == quote_ch:
                         out.append(quote_ch)
-                        idx += 1
+                        idx += 2
                         continue
                     idx += 1
                     break
@@ -450,7 +553,7 @@ def translate_format_placeholders(
         if ch == "%" and idx + 1 < length:
             nxt = sql[idx + 1]
             if nxt == "s":
-                out.append(f"{placeholder}{arg_index}" if indexed else placeholder)
+                out.append(f"{placeholder}{arg_index + index_start}" if indexed else placeholder)
                 arg_index += 1
                 idx += 2
                 continue
@@ -469,7 +572,7 @@ _DIRECT_SCHEMA_EDITOR_CLASSES: dict[type[Any], type[Any]] = {}
 
 
 def _direct_schema_editor_class(base_cls: type[Any]) -> type[Any]:
-    """Return a subclass of `base_cls` that temporarily activates direct DDL settings on enter/exit."""
+    """Return a subclass of ``base_cls`` activating thread-isolated direct DDL settings under lock."""
     global _DIRECT_SCHEMA_EDITOR_CLASSES
     cached = _DIRECT_SCHEMA_EDITOR_CLASSES.get(base_cls)
     if cached is not None:
@@ -482,22 +585,40 @@ def _direct_schema_editor_class(base_cls: type[Any]) -> type[Any]:
 
         def _enter(self: Any) -> Any:
             wrapper = getattr(self, "_vtb_wrapper", None)
-            if wrapper is not None:
-                direct_settings = wrapper.derive_direct_settings()
-                self._vtb_saved_state = (
-                    wrapper.settings_dict,
-                    wrapper.pooler_config,
-                    getattr(wrapper, "connection", None),
-                )
-                wrapper.settings_dict = direct_settings
-                wrapper.pooler_config = msgspec.structs.replace(
-                    wrapper.pooler_config,
-                    pooler_mode="session",
-                    pgbouncer=False,
-                )
-                if hasattr(wrapper, "connection"):
-                    wrapper.connection = None
-            return base_cls.__enter__(self)
+            if wrapper is None:
+                return base_cls.__enter__(self)
+            wrapper._ddl_lock.acquire()
+            saved: tuple[bool, Any, Any, Any] | None = None
+            try:
+                prev_active = bool(getattr(wrapper._ddl_local, "active", False))
+                prev_settings = getattr(wrapper._ddl_local, "settings_dict", None)
+                prev_pooler = getattr(wrapper._ddl_local, "pooler_config", None)
+                orig_conn = getattr(wrapper, "connection", None)
+                saved = (prev_active, prev_settings, prev_pooler, orig_conn)
+                self._vtb_saved_state = saved
+                if not prev_active:
+                    direct_settings = wrapper.derive_direct_settings()
+                    direct_pooler = msgspec.structs.replace(
+                        wrapper._base_pooler_config,
+                        pooler_mode="session",
+                        pgbouncer=False,
+                        direct_dsn=None,
+                        direct_host=None,
+                        direct_port=None,
+                    )
+                    wrapper._ddl_local.settings_dict = direct_settings
+                    wrapper._ddl_local.pooler_config = direct_pooler
+                    wrapper._ddl_local.active = True
+                    if hasattr(wrapper, "connection"):
+                        wrapper.connection = None
+                return base_cls.__enter__(self)
+            except BaseException:
+                self._vtb_saved_state = None
+                if saved is not None:
+                    _restore_direct_ddl(wrapper, saved)
+                else:
+                    wrapper._ddl_lock.release()
+                raise
 
         def _exit(self: Any, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
             wrapper = getattr(self, "_vtb_wrapper", None)
@@ -506,15 +627,8 @@ def _direct_schema_editor_class(base_cls: type[Any]) -> type[Any]:
                 return base_cls.__exit__(self, exc_type, exc_val, exc_tb)
             finally:
                 if wrapper is not None and saved is not None:
-                    orig_settings, orig_pooler, orig_conn = saved
-                    temp_conn = getattr(wrapper, "connection", None)
-                    if temp_conn is not None and temp_conn is not orig_conn:
-                        with contextlib.suppress(Exception):
-                            temp_conn.close()
-                    wrapper.settings_dict = orig_settings
-                    wrapper.pooler_config = orig_pooler
-                    if hasattr(wrapper, "connection"):
-                        wrapper.connection = orig_conn
+                    self._vtb_saved_state = None
+                    _restore_direct_ddl(wrapper, saved)
 
         direct_cls: type[Any] = types.new_class(
             f"Direct{base_cls.__name__}",
@@ -528,3 +642,21 @@ def _direct_schema_editor_class(base_cls: type[Any]) -> type[Any]:
         updated[base_cls] = direct_cls
         _DIRECT_SCHEMA_EDITOR_CLASSES = updated
         return direct_cls
+
+
+def _restore_direct_ddl(wrapper: Any, saved: tuple[bool, Any, Any, Any]) -> None:
+    """Restore thread-local DDL overrides, close any temporary direct connection, and release ``_ddl_lock``."""
+    prev_active, prev_settings, prev_pooler, orig_conn = saved
+    try:
+        if not prev_active:
+            temp_conn = getattr(wrapper, "connection", None)
+            if temp_conn is not None and temp_conn is not orig_conn:
+                with contextlib.suppress(Exception):
+                    temp_conn.close()
+            if hasattr(wrapper, "connection"):
+                wrapper.connection = orig_conn
+        wrapper._ddl_local.active = prev_active
+        wrapper._ddl_local.settings_dict = prev_settings
+        wrapper._ddl_local.pooler_config = prev_pooler
+    finally:
+        wrapper._ddl_lock.release()

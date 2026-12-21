@@ -4,9 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use object_store::path::Path as StorePath;
 use object_store::{
     Attributes, MultipartUpload, ObjectStore, PutMode, PutOptions, PutPayload, PutResult,
+    UploadPart,
 };
 
 use crate::r2::UniformPartAccumulator;
@@ -15,6 +17,16 @@ use super::config::StoredObjectMeta;
 use super::digest::{DigestAccumulator, DigestReceipts};
 use super::engine::{LocalMetadataRegistry, PART_FILE_SEQ, runtime_handle};
 use super::error::{ObjectStoreError, StorageError};
+
+const MULTIPART_UPLOAD_CONCURRENCY: usize = 8;
+
+/// Atomic conditional commit constraint for a multipart upload session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MultipartCondition {
+    CreateOnly,
+    IfMatch(String),
+    IfNoneMatch(String),
+}
 
 /// Stateful incremental multipart upload session.
 ///
@@ -32,6 +44,7 @@ pub struct MultipartUploadSession {
     pub(super) content_type: Option<String>,
     pub(super) attributes: HashMap<String, String>,
     pub(super) local_metadata: Option<LocalMetadataRegistry>,
+    pub(super) condition: Option<MultipartCondition>,
     pub(super) had_error: bool,
 }
 
@@ -40,33 +53,97 @@ impl MultipartUploadSession {
         &self.flushed_part_sizes
     }
 
-    pub async fn write_chunk(&mut self, chunk: Bytes) -> Result<(), ObjectStoreError> {
+    /// Return `true` when this session enforces an atomic conditional commit constraint.
+    pub const fn is_conditional(&self) -> bool {
+        self.condition.is_some()
+    }
+
+    async fn upload_parts_bounded(&mut self, parts: Vec<Bytes>) -> Result<(), ObjectStoreError> {
+        let mut parts_iter = parts.into_iter();
+        let Some(first) = parts_iter.next() else {
+            return Ok(());
+        };
         let upload = self.upload.as_mut().ok_or_else(|| {
             StorageError::InvalidInput("multipart upload session is already closed".to_string())
         })?;
+        if parts_iter.len() == 0 {
+            let part_len = first.len();
+            if let Err(err) = upload.put_part(PutPayload::from(first)).await {
+                self.had_error = true;
+                return Err(err.into());
+            }
+            self.flushed_part_sizes.push(part_len);
+            return Ok(());
+        }
+        async fn await_part(len: usize, fut: UploadPart) -> object_store::Result<usize> {
+            fut.await.map(|()| len)
+        }
+        let mut stream = futures::stream::iter(std::iter::once(first).chain(parts_iter))
+            .map(|part| {
+                let len = part.len();
+                await_part(len, upload.put_part(PutPayload::from(part)))
+            })
+            .buffered(MULTIPART_UPLOAD_CONCURRENCY);
+        let mut first_err: Option<object_store::Error> = None;
+        while let Some(outcome) = stream.next().await {
+            match outcome {
+                Ok(part_len) => self.flushed_part_sizes.push(part_len),
+                Err(err) => {
+                    self.had_error = true;
+                    first_err = Some(err);
+                    break;
+                }
+            }
+        }
+        drop(stream);
+        if let Some(err) = first_err {
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    pub async fn write_chunk(&mut self, chunk: Bytes) -> Result<(), ObjectStoreError> {
+        if self.upload.is_none() {
+            return Err(StorageError::InvalidInput(
+                "multipart upload session is already closed".to_string(),
+            ));
+        }
         if chunk.is_empty() {
             return Ok(());
         }
         self.digests.update(&chunk);
         self.total_bytes += chunk.len() as u64;
-        if let Some(ref mut acc) = self.accumulator {
-            for part in acc.push(chunk) {
-                let part_len = part.len();
-                if let Err(err) = upload.put_part(PutPayload::from(part)).await {
-                    self.had_error = true;
-                    return Err(err.into());
-                }
-                self.flushed_part_sizes.push(part_len);
-            }
+        let ready = if let Some(ref mut acc) = self.accumulator {
+            acc.push(chunk)
         } else {
-            let part_len = chunk.len();
-            if let Err(err) = upload.put_part(PutPayload::from(chunk)).await {
-                self.had_error = true;
-                return Err(err.into());
-            }
-            self.flushed_part_sizes.push(part_len);
+            vec![chunk]
+        };
+        self.upload_parts_bounded(ready).await
+    }
+
+    pub(super) async fn write_chunks_concurrent(
+        &mut self,
+        chunks: Vec<Bytes>,
+    ) -> Result<(), ObjectStoreError> {
+        if self.upload.is_none() {
+            return Err(StorageError::InvalidInput(
+                "multipart upload session is already closed".to_string(),
+            ));
         }
-        Ok(())
+        let mut ready = Vec::new();
+        for chunk in chunks {
+            if chunk.is_empty() {
+                continue;
+            }
+            self.digests.update(&chunk);
+            self.total_bytes += chunk.len() as u64;
+            if let Some(ref mut acc) = self.accumulator {
+                ready.extend(acc.push(chunk));
+            } else {
+                ready.push(chunk);
+            }
+        }
+        self.upload_parts_bounded(ready).await
     }
 
     async fn complete_inner(&mut self) -> Result<(PutResult, DigestReceipts), ObjectStoreError> {
@@ -259,6 +336,15 @@ impl LocalCreateOnlyUpload {
     }
 }
 
+fn local_fs_err(
+    source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> object_store::Error {
+    object_store::Error::Generic {
+        store: "LocalFileSystem",
+        source: source.into(),
+    }
+}
+
 #[async_trait::async_trait]
 impl MultipartUpload for LocalCreateOnlyUpload {
     fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
@@ -271,22 +357,11 @@ impl MultipartUpload for LocalCreateOnlyUpload {
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(file) = guard.as_mut() else {
-                    return Err(object_store::Error::Generic {
-                        store: "LocalFileSystem",
-                        source: "local create-only upload already closed".into(),
-                    });
+                    return Err(local_fs_err("local create-only upload already closed"));
                 };
-                file.seek(SeekFrom::Start(offset))
-                    .map_err(|err| object_store::Error::Generic {
-                        store: "LocalFileSystem",
-                        source: Box::new(err),
-                    })?;
+                file.seek(SeekFrom::Start(offset)).map_err(local_fs_err)?;
                 for chunk in data.iter() {
-                    file.write_all(chunk)
-                        .map_err(|err| object_store::Error::Generic {
-                            store: "LocalFileSystem",
-                            source: Box::new(err),
-                        })?;
+                    file.write_all(chunk).map_err(local_fs_err)?;
                 }
                 Ok(())
             })
@@ -297,10 +372,9 @@ impl MultipartUpload for LocalCreateOnlyUpload {
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
         let Some(staging) = self.staging.take() else {
-            return Err(object_store::Error::Generic {
-                store: "LocalFileSystem",
-                source: "local create-only upload already completed or aborted".into(),
-            });
+            return Err(local_fs_err(
+                "local create-only upload already completed or aborted",
+            ));
         };
         let dest = self.dest.clone();
         let location = self.location.to_string();
@@ -311,18 +385,14 @@ impl MultipartUpload for LocalCreateOnlyUpload {
             let file = state.lock().unwrap_or_else(|e| e.into_inner()).take();
             let Some(mut file) = file else {
                 let _ = std::fs::remove_file(&staging);
-                return Err(object_store::Error::Generic {
-                    store: "LocalFileSystem",
-                    source: "local create-only upload file handle already closed".into(),
-                });
+                return Err(local_fs_err(
+                    "local create-only upload file handle already closed",
+                ));
             };
             if let Err(err) = file.flush() {
                 drop(file);
                 let _ = std::fs::remove_file(&staging);
-                return Err(object_store::Error::Generic {
-                    store: "LocalFileSystem",
-                    source: Box::new(err),
-                });
+                return Err(local_fs_err(err));
             }
             let staged_meta = file.metadata().ok();
             drop(file);
@@ -330,9 +400,8 @@ impl MultipartUpload for LocalCreateOnlyUpload {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&staging);
                     let meta = std::fs::metadata(&dest).ok().or(staged_meta);
-                    let e_tag = meta.map(|m| local_file_etag(&m));
                     Ok(PutResult {
-                        e_tag,
+                        e_tag: meta.map(|m| local_file_etag(&m)),
                         version: None,
                     })
                 }
@@ -345,10 +414,7 @@ impl MultipartUpload for LocalCreateOnlyUpload {
                 }
                 Err(source) => {
                     let _ = std::fs::remove_file(&staging);
-                    Err(object_store::Error::Generic {
-                        store: "LocalFileSystem",
-                        source: Box::new(source),
-                    })
+                    Err(local_fs_err(source))
                 }
             }
         })
@@ -367,10 +433,7 @@ impl MultipartUpload for LocalCreateOnlyUpload {
             match std::fs::remove_file(&staging) {
                 Ok(()) => Ok(()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(object_store::Error::Generic {
-                    store: "LocalFileSystem",
-                    source: Box::new(err),
-                }),
+                Err(err) => Err(local_fs_err(err)),
             }
         })
         .await
@@ -396,24 +459,27 @@ impl Drop for LocalCreateOnlyUpload {
 }
 
 #[derive(Debug)]
-pub(super) struct MemoryCreateOnlyUpload {
+pub(super) struct MemoryConditionalUpload {
     inner: Arc<dyn ObjectStore>,
     location: StorePath,
     attributes: Attributes,
+    mode: PutMode,
     parts: Vec<PutPayload>,
     closed: bool,
 }
 
-impl MemoryCreateOnlyUpload {
+impl MemoryConditionalUpload {
     pub(super) fn new(
         inner: Arc<dyn ObjectStore>,
         location: StorePath,
         attributes: Attributes,
+        mode: PutMode,
     ) -> Self {
         Self {
             inner,
             location,
             attributes,
+            mode,
             parts: Vec::new(),
             closed: false,
         }
@@ -421,7 +487,7 @@ impl MemoryCreateOnlyUpload {
 }
 
 #[async_trait::async_trait]
-impl MultipartUpload for MemoryCreateOnlyUpload {
+impl MultipartUpload for MemoryConditionalUpload {
     fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
         if self.closed {
             return Box::pin(futures::future::ready(Err(object_store::Error::Generic {
@@ -455,7 +521,7 @@ impl MultipartUpload for MemoryCreateOnlyUpload {
                 &self.location,
                 payload,
                 PutOptions {
-                    mode: PutMode::Create,
+                    mode: self.mode.clone(),
                     attributes: std::mem::take(&mut self.attributes),
                     ..Default::default()
                 },
@@ -1020,6 +1086,93 @@ mod tests {
         assert!(
             !engine.exists("aborted.bin").await.expect("exists check"),
             "aborted key should not exist"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_parts_bounded_stops_on_first_error() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct CountingUpload {
+            fail_at: usize,
+            enqueued: Arc<AtomicUsize>,
+            polled: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl MultipartUpload for CountingUpload {
+            fn put_part(&mut self, _data: PutPayload) -> UploadPart {
+                let idx = self.enqueued.fetch_add(1, Ordering::SeqCst);
+                let polled = Arc::clone(&self.polled);
+                let fail_at = self.fail_at;
+                Box::pin(async move {
+                    polled.fetch_add(1, Ordering::SeqCst);
+                    if idx == fail_at {
+                        Err(object_store::Error::Generic {
+                            store: "test",
+                            source: format!("part {idx} failed").into(),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+
+            async fn complete(&mut self) -> object_store::Result<PutResult> {
+                Ok(PutResult {
+                    e_tag: None,
+                    version: None,
+                })
+            }
+
+            async fn abort(&mut self) -> object_store::Result<()> {
+                Ok(())
+            }
+        }
+
+        let enqueued = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::new(AtomicUsize::new(0));
+        let mut session = MultipartUploadSession {
+            path: "fail.bin".to_string(),
+            upload: Some(Box::new(CountingUpload {
+                fail_at: 2,
+                enqueued: Arc::clone(&enqueued),
+                polled: Arc::clone(&polled),
+            })),
+            accumulator: None,
+            digests: DigestAccumulator::from_options(&PutConditionalOptions::default())
+                .expect("digests"),
+            total_bytes: 0,
+            flushed_part_sizes: Vec::new(),
+            content_type: None,
+            attributes: HashMap::new(),
+            local_metadata: None,
+            condition: None,
+            had_error: false,
+        };
+
+        let total_parts = 24;
+        let parts: Vec<Bytes> = (0..total_parts)
+            .map(|_| Bytes::from_static(b"part"))
+            .collect();
+        let err = session
+            .upload_parts_bounded(parts)
+            .await
+            .expect_err("part 2 must fail");
+        assert!(err.to_string().contains("part 2 failed"));
+        assert!(session.had_error);
+        assert_eq!(session.part_sizes_flushed(), &[4, 4]);
+        let max_started = 2 + MULTIPART_UPLOAD_CONCURRENCY;
+        assert!(
+            enqueued.load(Ordering::SeqCst) <= max_started,
+            "enqueued {} parts, expected <= {max_started}",
+            enqueued.load(Ordering::SeqCst)
+        );
+        assert!(
+            polled.load(Ordering::SeqCst) <= max_started,
+            "polled {} parts, expected <= {max_started}",
+            polled.load(Ordering::SeqCst)
         );
     }
 }

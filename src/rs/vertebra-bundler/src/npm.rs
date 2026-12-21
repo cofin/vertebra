@@ -120,7 +120,7 @@ impl NpmInstallConfig {
 }
 
 /// Resolved npm package record persisted in a lockfile and returned from installs.
-#[pyclass(immutable_type, from_py_object)]
+#[pyclass(frozen, immutable_type, from_py_object)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpmResolvedPackage {
     /// Package name (unscoped or `@scope/name`).
@@ -173,7 +173,7 @@ impl NpmResolvedPackage {
 }
 
 /// Summary returned by `install_npm_packages`.
-#[pyclass(immutable_type, from_py_object)]
+#[pyclass(frozen, immutable_type, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct NpmInstallResult {
     /// Sorted list of resolved and installed packages.

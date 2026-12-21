@@ -58,10 +58,12 @@ _UUID_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
 class _ThreadEncoderPool(threading.local):
     """Per-thread cache of configured msgspec JSON and MsgPack encoders."""
 
+    default_json_encoder: msgspec.json.Encoder | None
     json_encoders: dict[tuple[Any, Any, str, EncoderOrder], msgspec.json.Encoder]
     msgpack_encoders: dict[tuple[Any, Any, str], msgspec.msgpack.Encoder]
 
     def __init__(self) -> None:
+        self.default_json_encoder = None
         self.json_encoders = {}
         self.msgpack_encoders = {}
 

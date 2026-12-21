@@ -46,8 +46,7 @@ impl Crc32cHasher {
         Self { state: !0u32 }
     }
 
-    fn update(&mut self, mut bytes: &[u8]) {
-        let mut crc = self.state;
+    fn update_sw(mut crc: u32, mut bytes: &[u8]) -> u32 {
         while bytes.len() >= 8 {
             let lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) ^ crc;
             let hi = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
@@ -64,7 +63,57 @@ impl Crc32cHasher {
         for &b in bytes {
             crc = (crc >> 8) ^ CRC32C_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize];
         }
-        self.state = crc;
+        crc
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse4.2")]
+    unsafe fn update_sse42(mut crc: u32, mut bytes: &[u8]) -> u32 {
+        use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+        while bytes.len() >= 8 {
+            let word = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            crc = _mm_crc32_u64(u64::from(crc), word) as u32;
+            bytes = &bytes[8..];
+        }
+        for &b in bytes {
+            crc = _mm_crc32_u8(crc, b);
+        }
+        crc
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "crc")]
+    unsafe fn update_aarch64_crc(mut crc: u32, mut bytes: &[u8]) -> u32 {
+        use std::arch::aarch64::{__crc32cb, __crc32cd};
+        while bytes.len() >= 8 {
+            let word = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            crc = __crc32cd(crc, word);
+            bytes = &bytes[8..];
+        }
+        for &b in bytes {
+            crc = __crc32cb(crc, b);
+        }
+        crc
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: Runtime feature check confirmed SSE4.2 support.
+            self.state = unsafe { Self::update_sse42(self.state, bytes) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: Runtime feature check confirmed AArch64 CRC32 support.
+            self.state = unsafe { Self::update_aarch64_crc(self.state, bytes) };
+            return;
+        }
+        self.state = Self::update_sw(self.state, bytes);
     }
 
     const fn finalize(self) -> u32 {
@@ -139,35 +188,21 @@ impl DigestAccumulator {
         let crc32c = self.crc32c.map(Crc32cHasher::finalize_hex);
         let md5 = self.md5.map(|h| hex::encode(h.finalize()));
 
-        if let (Some(expected), Some(actual)) = (&self.expected_sha256, &sha256)
-            && actual != expected
-        {
-            return Err(StorageError::Integrity {
-                path: path.to_string(),
-                algorithm: "sha256",
-                expected: expected.clone(),
-                actual: actual.clone(),
-            });
-        }
-        if let (Some(expected), Some(actual)) = (&self.expected_crc32c, &crc32c)
-            && actual != expected
-        {
-            return Err(StorageError::Integrity {
-                path: path.to_string(),
-                algorithm: "crc32c",
-                expected: expected.clone(),
-                actual: actual.clone(),
-            });
-        }
-        if let (Some(expected), Some(actual)) = (&self.expected_md5, &md5)
-            && actual != expected
-        {
-            return Err(StorageError::Integrity {
-                path: path.to_string(),
-                algorithm: "md5",
-                expected: expected.clone(),
-                actual: actual.clone(),
-            });
+        for (algorithm, expected, actual) in [
+            ("sha256", &self.expected_sha256, &sha256),
+            ("crc32c", &self.expected_crc32c, &crc32c),
+            ("md5", &self.expected_md5, &md5),
+        ] {
+            if let (Some(expected), Some(actual)) = (expected, actual)
+                && actual != expected
+            {
+                return Err(StorageError::Integrity {
+                    path: path.to_string(),
+                    algorithm,
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                });
+            }
         }
         Ok(DigestReceipts {
             sha256,
@@ -224,5 +259,67 @@ impl futures::Stream for VerifyingStream {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crc32c_sw(bytes: &[u8]) -> u32 {
+        !Crc32cHasher::update_sw(!0u32, bytes)
+    }
+
+    #[test]
+    fn crc32c_hw_matches_sw_across_sizes_alignments_and_splits() {
+        let mut h_empty = Crc32cHasher::new();
+        h_empty.update(b"");
+        assert_eq!(h_empty.finalize(), 0);
+        assert_eq!(crc32c_sw(b""), 0);
+
+        let mut h_vec = Crc32cHasher::new();
+        h_vec.update(b"123456789");
+        assert_eq!(h_vec.finalize(), 0xe306_9283);
+        assert_eq!(crc32c_sw(b"123456789"), 0xe306_9283);
+
+        let buf: Vec<u8> = (0..(64 * 1024 + 17))
+            .map(|i| ((i * 131 + 17) & 0xFF) as u8)
+            .collect();
+        for len in [
+            0usize, 1, 2, 3, 7, 8, 9, 15, 16, 31, 63, 64, 127, 4097, 65536,
+        ] {
+            for offset in [0usize, 1, 2, 3, 5, 7] {
+                let slice = &buf[offset..offset + len];
+                let mut h = Crc32cHasher::new();
+                h.update(slice);
+                assert_eq!(
+                    h.finalize(),
+                    crc32c_sw(slice),
+                    "mismatch for offset={offset}, len={len}"
+                );
+            }
+        }
+
+        let large: Vec<u8> = (0usize..(1024 * 1024 + 137))
+            .map(|i| ((i.wrapping_mul(251) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        let expected_large = crc32c_sw(&large);
+        let mut h_full = Crc32cHasher::new();
+        h_full.update(&large);
+        assert_eq!(h_full.finalize(), expected_large);
+
+        let mut h_split = Crc32cHasher::new();
+        let mut pos = 0;
+        for step in [1usize, 7, 13, 64, 1021, 8192, 65537] {
+            while pos < large.len() {
+                let end = (pos + step).min(large.len());
+                h_split.update(&large[pos..end]);
+                pos = end;
+                if pos > 100_000 && step < 1000 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(h_split.finalize(), expected_large);
     }
 }

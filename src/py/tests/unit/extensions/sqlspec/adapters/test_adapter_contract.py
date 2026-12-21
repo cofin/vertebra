@@ -58,6 +58,7 @@ from vertebra._vertebra import (
 )
 from vertebra._vertebra import NotFoundError as NativeNotFoundError
 from vertebra.db.rls import TenantPredicate
+from vertebra.extensions.sqlspec.driver._helpers import map_native_database_exception as shared_mapper
 from vertebra.extensions.sqlspec.driver.base import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.driver.config import AsyncAdapterConfig, SyncAdapterConfig
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
@@ -1784,3 +1785,64 @@ async def test_adapter_cloud_arrow_missing_pyarrow_raises_missing_dependency_err
                 await settle(mode, driver.select_to_arrow("SELECT 1"))
             else:
                 await settle(mode, driver.load_from_arrow("items", b"arrow-bytes"))
+
+
+@pytest.mark.parametrize("case", tuple(ENGINE_CASES.values()), ids=lambda c: c.engine)
+def test_adapter_zero_replica_config_disables_read_routing_and_derive_pool_is_non_mutating(
+    case: AdapterContractCase,
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify zero-replica configs disable read routing and ``derive_pool`` clones without mutating parents."""
+    pkg = import_module(case.module_path)
+    cfg_cls: Any = getattr(pkg, f"{case.prefix}{'Async' if mode == 'async' else 'Sync'}Config")
+    kwargs = dict(case.async_config_kwargs if mode == "async" else case.sync_config_kwargs)
+    cfg = cfg_cls(**kwargs)
+    assert cfg.supports_read_routing is False
+
+    original_bind_key = cfg.bind_key
+    original_conn_cfg = dict(cfg.connection_config)
+    derived = cfg.derive_pool(bind_key=f"{case.engine}_derived")
+    assert derived is not cfg
+    assert derived.bind_key == f"{case.engine}_derived"
+    assert derived.supports_read_routing is False
+    assert cfg.bind_key == original_bind_key
+    assert cfg.connection_config == original_conn_cfg
+
+
+@pytest.mark.parametrize("engine", ["postgres", "oracle", "spanner"])
+def test_adapter_core_reexports_shared_map_native_database_exception(engine: str) -> None:
+    """Verify ``adapters/{postgres,oracle,spanner}/core.py`` re-export the shared ``driver._helpers`` mapper."""
+    core_mod = import_module(f"vertebra.extensions.sqlspec.adapters.{engine}.core")
+    assert core_mod.map_native_database_exception is shared_mapper
+    assert "map_native_database_exception" in core_mod.__all__
+
+
+_LAZY_EXPORT_PACKAGES: tuple[str, ...] = (
+    "vertebra.extensions.sqlspec",
+    "vertebra.extensions.sqlspec.adapters",
+    "vertebra.extensions.sqlspec.adapters.bigquery",
+    "vertebra.extensions.sqlspec.adapters.databricks",
+    "vertebra.extensions.sqlspec.adapters.datafusion",
+    "vertebra.extensions.sqlspec.adapters.db2",
+    "vertebra.extensions.sqlspec.adapters.duckdb",
+    "vertebra.extensions.sqlspec.adapters.mssql",
+    "vertebra.extensions.sqlspec.adapters.mysql",
+    "vertebra.extensions.sqlspec.adapters.oracle",
+    "vertebra.extensions.sqlspec.adapters.postgres",
+    "vertebra.extensions.sqlspec.adapters.spanner",
+    "vertebra.extensions.sqlspec.adapters.sqlite",
+    "vertebra.extensions.sqlspec.adapters.sybase",
+)
+
+
+@pytest.mark.parametrize("package_name", _LAZY_EXPORT_PACKAGES)
+def test_grouped_lazy_exports_resolve_every_all_symbol(package_name: str) -> None:
+    """Verify every ``__all__`` symbol across all 14 SQLSpec packages resolves cleanly."""
+    module = import_module(package_name)
+    exports = cast("tuple[str, ...]", module.__all__)
+    assert len(exports) > 0
+    for name in exports:
+        value = getattr(module, name)
+        assert value is not None, f"{package_name}.{name} resolved to None"
+    dir_entries = set(dir(module))
+    assert set(exports).issubset(dir_entries)

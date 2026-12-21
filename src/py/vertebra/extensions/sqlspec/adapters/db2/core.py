@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any, Final
 
 from sqlspec.core import (
@@ -38,6 +38,10 @@ from vertebra._vertebra import (
     SerializationFailure,
 )
 from vertebra.db.adapters.db2.config import DB2Config
+from vertebra.extensions.sqlspec.driver._helpers import (
+    ensure_utc,
+    escape_sql_literal,
+)
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
@@ -206,17 +210,7 @@ def db2_table_ref(table_name: str) -> str:
     return quote_db2_identifier(bare_table)
 
 
-def escape_sql_literal(value: str) -> str:
-    """Escape single quotes inside a Db2 SQL string literal."""
-    return value.replace("'", "''")
-
-
-def db2_ensure_utc(value: datetime | str) -> datetime:
-    """Normalize a ``datetime`` or ISO-8601 string into a UTC-aware ``datetime``."""
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    parsed = datetime.fromisoformat(value)
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+db2_ensure_utc = ensure_utc
 
 
 def db2_naive_utc(value: datetime | str) -> datetime:

@@ -769,26 +769,26 @@ def test_sqlalchemy_store_metadata_alembic_and_dialect_upserts() -> None:
         reused = SQLAlchemyStore(engine, table_name="auth.custom_kv", metadata=shared_meta)
         assert reused.table is store.table
 
-        pg_stmt = store._build_upsert_stmt("k", b"v", None, "postgresql")
+        pg_stmt = store._get_upsert_stmt("postgresql")
         assert pg_stmt is not None
         pg_dialect_cls: Any = sa_dialect_registry.load("postgresql")
         pg_sql = str(pg_stmt.compile(dialect=pg_dialect_cls()))
         assert "ON CONFLICT" in pg_sql
         assert "DO UPDATE" in pg_sql
 
-        sqlite_stmt = store._build_upsert_stmt("k", b"v", None, "sqlite")
+        sqlite_stmt = store._get_upsert_stmt("sqlite")
         assert sqlite_stmt is not None
         sqlite_dialect_cls: Any = sa_dialect_registry.load("sqlite")
         sqlite_sql = str(sqlite_stmt.compile(dialect=sqlite_dialect_cls()))
         assert "ON CONFLICT" in sqlite_sql
 
-        mysql_stmt = store._build_upsert_stmt("k", b"v", None, "mysql")
+        mysql_stmt = store._get_upsert_stmt("mysql")
         assert mysql_stmt is not None
         mysql_dialect_cls: Any = sa_dialect_registry.load("mysql")
         mysql_sql = str(mysql_stmt.compile(dialect=mysql_dialect_cls()))
         assert "ON DUPLICATE KEY UPDATE" in mysql_sql
 
-        assert store._build_upsert_stmt("k", b"v", None, "oracle") is None
+        assert store._get_upsert_stmt("oracle") is None
 
         with pytest.raises(TypeError, match="engine_or_sessionmaker"):
             SQLAlchemyStore("not-an-engine")

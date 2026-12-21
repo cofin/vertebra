@@ -14,6 +14,12 @@ generated:
   at: "2026-12-15T14:50:00Z"
 verified:
   - by: agent:executor
+    at: "2026-12-20T20:55:00Z"
+    commit: "712f80c60"
+  - by: agent:flow-learn
+    at: "2026-12-20T17:19:04Z"
+    commit: "797af891a"
+  - by: agent:executor
     at: "2026-12-19T17:35:03Z"
     commit: "309c17a5"
   - by: agent:bb-executor
@@ -23,9 +29,18 @@ verified:
     at: "2026-12-15T14:50:00Z"
     commit: 0e778744
 sources:
+  - id: react-suspense-tests
+    resource: repo:src/ts/vertebra-client/tests/react-suspense.test.tsx
+    title: "Cancellation with shared Suspense and cache subscribers"
+  - id: sse-parser-tests
+    resource: repo:src/ts/vertebra-client/tests/sse_events.test.ts
+    title: "Response validation and chunk boundaries"
+  - id: sse-cursor-tests
+    resource: repo:src/ts/vertebra-client/tests/sse.test.ts
+    title: "EventSource cursor reset and deduplication"
   - id: pkg-json
     resource: repo:src/ts/vertebra-client/package.json
-    title: "Package manifest with version 0.12.0, 19 exports, peer dependencies, and zero runtime dependencies"
+    title: "Package manifest with version 0.12.0, 24 exports, peer dependencies, and zero runtime dependencies"
   - id: tsup-config
     resource: repo:src/ts/vertebra-client/tsup.config.ts
     title: "ESM-only tsup build configuration with sourcemap disabled"
@@ -148,22 +163,22 @@ sources:
     title: "Vite virtual manifest plugin with abortable polling, route maps, and generateManifestTypes"
   - id: frontend-assets-py
     resource: repo:src/py/vertebra/framework/frontend/assets.py::_FALLBACK_CLIENT_SUBPATHS
-    title: "Authoritative 19-entry @vertebra/client subpath export fallback table"
+    title: "Authoritative 24-entry @vertebra/client subpath export fallback table"
   - id: doc-bundler-sdk
     resource: repo:.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md
-    title: "Frontend domain guide aligned with all 19 @vertebra/client exports"
+    title: "Frontend domain guide aligned with all 24 @vertebra/client exports"
 ---
 
 # TypeScript Client SDK Limitations
 
 <!-- truth: start -->
-- `@vertebra/client` (`0.12.0`, zero runtime dependencies, ESM-only, `19` exports: `.` plus `18` subpaths) leaves MessagePack, Arrow decoding, and peer frameworks to callers [^pkg-json] [^tsup-config] [^frontend-assets-py] [^doc-bundler-sdk].
+- `@vertebra/client` (`0.12.0`, zero runtime dependencies, ESM-only, `24` exports: `.` plus `23` subpaths including granular `./agent/{mcp,a2a,a2ui,stream,workflow}` entries) leaves MessagePack, Arrow decoding, and peer frameworks to callers, and `src/webmcp.ts` imports `./agent/mcp` directly so `dist/webmcp.js` tree-shakes unused agent modules [^pkg-json] [^tsup-config] [^webmcp-ts] [^frontend-assets-py] [^doc-bundler-sdk].
 - `HttpClient` retries only replayable bodies on `GET`/`HEAD`, non-blank `Idempotency-Key`, or explicit `retry: true`, integrates optional `csrf`, and shares true-LRU `BoundedKeySet` (`1024` capacity) with `SseClient` and `WebSocketClient` [^client-ts] [^csrf-ts] [^lru-set-ts].
 - `ApexOfflineOutbox` is memory-only (`maxCapacity = 512`, FIFO eviction, serialized `flush()` with `ApexConflictError` on `409`/`412`), and `ApexRegion` parses `<vertebra-island>` tags with regexes without DOM mounting or hydration [^apex-ts].
 - `AgentStreamClient` supports `headers`, `credentials`, `csrf`, `timeoutMs`, and SSE metadata while omitting `tokenProvider`, auto-reconnect, and custom paths; `WorkflowLiveSubscriber` is read-only over its private `LiveStateClient` [^agent-stream-ts] [^agent-workflow-ts].
 - `A2UISurfaceStore` enforces `maxSurfaces=64`, `maxComponentsPerSurface=1024`, protocol version `1.0`, and bounded DAG projection (`4096` nodes / depth `64`), while omitting transport wiring, component deletion, prop schema checks, `@checks` evaluation, and `children.template`; `renderNodeToHtml` renders 9 static components without action or input attributes [^a2ui-store-ts] [^a2ui-render-ts] [^a2ui-pointer-ts] [^a2ui-types-ts].
 - `ACPClient` validates protocol version `1`, session `agentCapabilities`, and caps pending `session/update` notifications (`256` slots, `5s` timeout), while dropping non-`session/update` notifications, non-`select` config options, and relying on caller-supplied `fs/*` and `terminal/*` handlers [^acp-client-ts] [^acp-reverse-rpc-ts] [^acp-parsers-ts] [^acp-types-ts].
-- `LiveStateClient` detects 32-bit FNV-1a collisions, rejects unknown `fieldId` and unsolicited replacement snapshots, and uses a memory-only `OfflineDeltaQueue` (default `256`); `ArrowStreamClient` checks 6-byte `ARROW1` + 2 zero pad bytes or `0xffffffff` without decoding Arrow tables or exposing timeout/retry/auth/CSRF options [^live-ts] [^arrow-ts].
+- `LiveStateClient` detects 32-bit FNV-1a collisions, rejects unknown `fieldId` and unsolicited replacement snapshots, and uses a memory-only `OfflineDeltaQueue` (default `256`); `ArrowStreamClient` checks 6-byte `ARROW1` + 2 zero pad bytes or `0xffffffff` with request header/signal/credentials hooks without bundling an Arrow Table decoder [^live-ts] [^arrow-ts].
 - All four framework adapters (`react`, `vue`, `svelte`, `angular`) share per-provider scoped `QueryCache` (`createQueryCache()`, no global singleton), allowlisted public `GET` `dehydrate`/`hydrate` transfer, and browser-guarded realtime bindings (`Subscription`, `Sse`, `LiveState`, `ACP`) [^react-cache-ts] [^query-transfer-ts] [^realtime-binding-ts] [^react-ts] [^vue-ts] [^svelte-ts] [^angular-ts].
 - Remaining adapter limits: React `useQuery` omits `select`, `placeholderData`/`initialData`, polling, focus/reconnect refetch, and stale-while-revalidate; Vue, Svelte, and Angular mutations do not auto-invalidate the cache; Svelte function `input`/`enabled` callbacks without a `Readable` store do not auto-track reactive updates; `initHtmx` omits JSON form serialization and `hx-sse`/`hx-ws` helpers; `vitePlugin` omits automatic `.d.ts` disk emission, poll timeout, `handleHotUpdate` debounce, `server.proxy`, auth headers, and `import.meta.hot` [^react-ts] [^vue-ts] [^svelte-ts] [^angular-ts] [^htmx-ts] [^vite-ts].
 - Browser APIs constrain `EventSource` (GET-only, no custom headers, no `retry:` read access), `WebSocket` (no custom `Authorization` header), `CSRF` (cannot read `HttpOnly` cookies), `WebMCP` (experimental `modelContext`), and `WebAssembly` (no fuel preemption or `memory.grow()` cap hook) [^sse-ts] [^ws-ts] [^csrf-ts] [^webmcp-ts] [^wasm-ts].
@@ -185,8 +200,9 @@ This chapter documents verified remaining support boundaries, intentional design
 
 ### Server-Sent Events (`src/sse.ts`, `src/internal/sse_events.ts`)
 
-- **Listener and deduplication limits**: `SseClient` supports `AbortSignal`, `parseJson`, `pause()`, and `resetReconnect()`, while omitting wildcard listeners (browser `EventSource` limit). Defaults are `maxReconnectAttempts = 20`, `baseDelayMs = 500`, `maxDelayMs = 30_000`, and `MAX_IDEMPOTENCY_KEYS = 1024`. `SseClient` deduplicates only on top-level `parsed.idempotencyKey` rather than `lastEventId` (which remains the stream resume cursor) [^sse-ts].
-- **Fetch SSE parser contract**: `readSseEvents` validates `response.ok`, `content-type: text/event-stream`, and non-null `response.body`, throwing `Error` on non-2xx or non-SSE responses [^sse-events-ts].
+- Browser `SseClient` resumes with `lastEventId`. An empty ID clears the cursor. Messages that inherit the same ID still reach listeners. Only a nonblank, top-level string `idempotencyKey` triggers deduplication in the 1,024-entry LRU. The client supports named listeners, `AbortSignal`, `parseJson`, `pause()`, and `resetReconnect()`. Reconnect defaults are 20 attempts, a 500 ms base delay, and a 30 s cap [^sse-ts] [^sse-cursor-tests].
+- Fetch-based `readSseEvents` checks an already-aborted signal first. It rejects failed responses, missing bodies, and media types other than `text/event-stream` with `TypeError`. Media type matching ignores case and parameters. Validation cancels an unlocked body on rejection, and the reader releases its lock on exit [^sse-events-ts] [^sse-parser-tests].
+- Internal `SseEventReadOptions` caps `maxLineBytes` at 4 MiB (`4_194_304`) and `maxEventBytes` at 16 MiB (`16_777_216`). `AgentStreamClient`, `A2AClient`, `MCPClient`, and `ACPClient` do not expose overrides for those caps. A single-line `data: <json>` frame counts the `data: ` prefix toward `maxLineBytes`, and `event:` and `id:` lines are each capped by `maxLineBytes`. `maxEventBytes` counts joined UTF-8 `data` bytes and ignores comments. Each chunk from `reader.read()` is decoded through `TextDecoder` before line-length checking [^sse-events-ts].
 
 ### WebSocket (`src/websocket.ts`)
 
@@ -213,7 +229,7 @@ This chapter documents verified remaining support boundaries, intentional design
   - Supports `JSONRPC` and `HTTP+JSON` bindings (via Agent Card `supportedInterfaces`), typed `A2AClientError` (`status`, `code`, `data`), `headers`, `signal`, `tokenProvider`, and same-origin `getAgentCard` endpoint discovery with `redirect: "manual"`. Omits gRPC binding [^a2a-ts].
   - Exposes five core operations (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`, `SubscribeToTask`), omitting `tasks/list`, `tasks/pushNotificationConfig/*`, and `agent/getAuthenticatedExtendedCard`. `getAgentCard` fetches `${baseUrl || origin}/.well-known/agent-card.json` (dropping `endpoint` path prefixes) and caches one card/ETag without `Cache-Control` handling. `stream` has no automatic reconnect (callers pass `lastEventId` explicitly to `resubscribeTask`) [^a2a-ts].
 - **`AgentStreamClient` (`src/agent/stream.ts`)**:
-  - Supports `headers`, `credentials`, `csrf`, `timeoutMs`, SSE `content-type` validation, and `SseEventMeta` (`id`, `retry`, `event`) passed to `onFrame`. Omits `tokenProvider` (pass bearer headers per call), automatic reconnect, and configurable endpoint paths [^agent-stream-ts].
+  - Supports `headers`, `credentials`, `csrf`, and `timeoutMs` on `AgentStreamClientOptions`, SSE `content-type` validation, and `SseEventMeta & { event: string }` (`id`, `retry`, `event`) passed to `onFrame`. `streamChat` takes only `{ signal }` as its third argument and throws `Error("Invalid chat stream payload")` on non-JSON or empty `data:` frames. Omits `tokenProvider` (pass bearer headers on `AgentStreamClientOptions`), automatic reconnect, and configurable endpoint paths [^agent-stream-ts].
 - **`WorkflowLiveSubscriber` (`src/agent/workflow.ts`)**:
   - Binds `connectTransport` to `topic: this.roomName` and detaches owned transports on `dispose()` while keeping borrowed `LiveStateClient` instances open. The default internal `LiveStateClient` uses state name `"WorkflowLiveState"` and remains private (read-only subscriber with no mutation or action API) [^agent-workflow-ts].
 - **`A2UI` (`src/agent/a2ui/*`)**:
@@ -227,7 +243,7 @@ This chapter documents verified remaining support boundaries, intentional design
 
 ### Arrow (`src/arrow.ts`)
 
-- **No Arrow Table decoder or resilience options**: `ArrowStreamClient.fetchBytes` buffers via `response.arrayBuffer()` while `streamChunks` / `fetchStream` buffer split prefix chunks, validate `content-type`, and yield raw `Uint8Array` chunks without decoding Arrow Tables [^arrow-ts]. `ARROW_FILE_MAGIC` is the 6-byte `ARROW1` sequence; `hasIpcHeader` validates all 6 magic bytes plus 2 zero padding bytes (`bytes[6] === 0 && bytes[7] === 0`) or leading `0xffffffff` with non-negative int32 length, without validating full message framing or footers. Omits timeout, retry, auth, and CSRF options, and throws plain `Error` [^arrow-ts].
+- **No Arrow Table decoder**: `ArrowStreamClient.fetchBytes` buffers via `response.arrayBuffer()` while `streamChunks` buffers split prefix chunks, validates `content-type`, supports request headers, `AbortSignal`, `fetchImpl`, `timeoutMs`, `retry`, `tokenProvider`, and `csrf`, and yields raw `Uint8Array` chunks without decoding Arrow Tables [^arrow-ts]. `ARROW_FILE_MAGIC` is the 6-byte `ARROW1` sequence; `hasIpcHeader` validates all 6 magic bytes plus 2 zero padding bytes (`bytes[6] === 0 && bytes[7] === 0`) or leading `0xffffffff` with non-negative int32 length, without validating full message framing or footers [^arrow-ts].
 
 ### CSRF (`src/csrf.ts`)
 
@@ -252,7 +268,9 @@ This chapter documents verified remaining support boundaries, intentional design
   - `dehydrate(cache, publicPaths)` and `hydrate(cache, payload, publicPaths)` transfer only fulfilled anonymous public `GET` entries without input/query/custom headers/`requireBearer` whose static slash-led paths appear in both server and client `publicPaths` allowlists, escaping HTML script sequences and rejecting unknown versions, extra fields, disallowed/duplicate paths, prototype keys, and credential-named keys atomically without overwriting active entries. Parameterized, authenticated, private-header, pending, and error entries are never transferred [^query-transfer-ts].
   - Realtime helpers (`bindSubscription`, `bindSse`, `bindLiveState`, `bindACP`) are SSR no-ops when `window` or `document` is undefined, and WebSocket subscription helpers pass `{ autoConnect: false, autoClose: false }` so callers control socket connection lifecycle [^realtime-binding-ts].
 - **React (`src/react/index.tsx`)**:
+  - Suspense retries reuse one consumer per pending cache promise and caller signal. A microtask attaches abort forwarding even when the initial render never commits. Settlement detaches it. Cancelling one caller leaves the shared fetch active for other signals and non-React cache subscribers [^react-ts] [^react-suspense-tests].
   - `ClientProvider` resets its owned `QueryCache` when client identity changes, `useQuery` returns `{ data, refresh }`, `useMutation` supports `invalidatePattern?: QueryFilter | false`, and `useSubscription`, `useSse`, `useLiveState`, and `useACP` clean up on unmount or `AbortSignal`. `useQuery` omits `select`, `placeholderData`/`initialData`, polling, focus/reconnect refetch, and stale-while-revalidate (stale entries re-suspend) [^react-ts] [^react-cache-ts].
+  - When `options.signal` is omitted, `useQuery` does not abort an uncommitted, discarded Suspense render. The entry stays pending in `QueryCache` until settlement, timeout, eviction, or invalidation. Standalone `useMutation` does not use `createMutationController`, so it still calls `onSuccess` and `onError` after `reset()` or unmount (unlike Vue, Svelte, and Angular) [^react-ts] [^react-cache-ts].
 - **Vue (`src/vue/index.ts`)**:
   - `provideClient(configOrClient, cache?)`, `useQueryCache`, `useQuery`, `useSubscription`, `useSse`, `useLiveState`, and `useACP` share the scoped `QueryCache` and clean up on `onScopeDispose`. `useMutation` does not auto-invalidate the query cache (call `useQueryCache().invalidate(...)` in `onSuccess`) [^vue-ts].
 - **Svelte (`src/svelte/index.ts`)**:
@@ -266,12 +284,12 @@ This chapter documents verified remaining support boundaries, intentional design
 
 ### Additional SDK Modules (`src/wasm.ts`, `src/telemetry.ts`)
 
-- **`WASMClient` (`src/wasm.ts`)**: Supports `memoryAbi: "borrowed" | "owned-v1"` (`owned-v1` copies output and frees distinct guest allocations via `free(ptr, size)` in `finally`), unsigned 32-bit pointer/length unpacking, `assertMemoryRange` enforcement on `callJson`/`callMsgpack`, and detached-buffer-safe `.slice()` copies. The default `"borrowed"` ABI does not call `free` (assuming a guest arena), `instantiateStreaming` compares `content-type === "application/wasm"` literally, and browser WebAssembly cannot enforce `maxMemoryPages` mid-execution during guest `memory.grow()` [^wasm-ts].
+- **`WASMClient` (`src/wasm.ts`)**: Supports `memoryAbi: "borrowed" | "owned-v1"`. In `"borrowed"` mode, `WASMClient` does not call guest `free()`. In `"owned-v1"` mode, it copies output and frees distinct guest allocations via `free(ptr, size)` in `finally`, where a throwing `free()` still replaces an earlier trap (unlike Python `vertebra.wasm`). Signed 32-bit `alloc` pointers are masked to unsigned values and tested on a 1-page `WebAssembly.Memory` (no live 2 GiB or larger allocation runs in unit tests). `WASMClient` also enforces `assertMemoryRange` on `callJson` and `callMsgpack` with detached-buffer-safe `.slice()` copies. In `instantiateStreaming`, it matches `application/wasm` case-insensitively after stripping parameters, and it re-wraps the response with a plain `application/wasm` header when the raw header differs. Before instantiation, `validateImportedMemories` checks only own enumerable string-keyed properties of `baseImports` and each module import object. It cannot cap `maxMemoryPages` mid-execution during guest `memory.grow()` [^wasm-ts].
 - **`TraceContext` (`src/telemetry.ts`)**: Rejects trailing segments on version `00` and empty extension segments, preserves `tracestate`, replaces `traceparent`/`tracestate` headers case-insensitively, and requires `crypto.getRandomValues` (throwing when no CSPRNG is available) [^telemetry-ts].
 
 ## Intentional Design Choices
 
-- **Zero runtime dependencies, ESM-only, optional peer frameworks**: `package.json` (`0.12.0`, `sideEffects: false`, `19` exports: `.` plus `18` subpaths) and `tsup.config.ts` (`sourcemap: false`, no CJS output) omit bundled MessagePack, Arrow decoders, and framework runtimes [^pkg-json] [^tsup-config]. Callers supply `LiveStateTransportCodec` and Arrow decoding [^live-ts] [^arrow-ts].
+- **Zero runtime dependencies, ESM-only, optional peer frameworks**: `package.json` (`0.12.0`, `sideEffects: false`, `24` exports: `.` plus `23` subpaths) and `tsup.config.ts` (`sourcemap: false`, no CJS output) omit bundled MessagePack, Arrow decoders, and framework runtimes [^pkg-json] [^tsup-config]. Vue, Svelte, and Angular adapters share internal query/mutation controller helpers, and `webmcp.ts` imports `./agent/mcp` directly for tree-shaken bundles. Callers supply `LiveStateTransportCodec` and Arrow decoding [^live-ts] [^arrow-ts].
 - **Fail-closed security defaults**:
   - `HttpClient` restricts managed bearer auth to HTTPS (or explicit `allowInsecureLoopback` on `localhost`, `127.0.0.1`, or `[::1]`), sets `credentials: "omit"` on bearer calls, defaults `redirect: "manual"`, and limits automatic 401 replay and retries to safe or explicitly idempotent calls [^client-ts].
   - `ACPClient` rejects JSON-RPC batches, defaults `clientCapabilities` to `fs=false` and `terminal=false`, enforces `wss://` (or loopback `ws://` with `allowInsecureLoopback`) and same-origin / `allowedOrigins` checks on `connectToken`, and cancels permission requests when `onPermissionRequest` is absent or throws [^acp-client-ts] [^acp-parsers-ts].
@@ -300,7 +318,7 @@ This chapter documents verified remaining support boundaries, intentional design
 
 This chapter covers source modules under `src/ts/vertebra-client/src/`, `package.json`, `tsup.config.ts`, and cross-checked Python and Rust contracts. Generated and vendored directories (`node_modules/` and `dist/`) are excluded.
 
-[^pkg-json]: `src/ts/vertebra-client/package.json`: Package manifest with version 0.12.0, 19 exports, peer dependencies, and zero runtime dependencies.
+[^pkg-json]: `src/ts/vertebra-client/package.json`: Package manifest with version 0.12.0, 24 exports, peer dependencies, and zero runtime dependencies.
 [^tsup-config]: `src/ts/vertebra-client/tsup.config.ts`: ESM-only tsup build configuration with sourcemap disabled.
 [^client-ts]: `src/ts/vertebra-client/src/client/client.ts`: Core `HttpClient` replayable retry rules, CSRF wiring, timeout, `Retry-After`, and WebSocket lifecycle.
 [^lru-set-ts]: `src/ts/vertebra-client/src/internal/lru_set.ts`: True LRU `BoundedKeySet` shared by SSE and WebSocket clients.
@@ -341,5 +359,8 @@ This chapter covers source modules under `src/ts/vertebra-client/src/`, `package
 [^angular-ts]: `src/ts/vertebra-client/src/angular/index.ts`: Angular `provideVertebra`, `provideQueryCache`, `ClientService`, signal query/mutation, and realtime helpers.
 [^htmx-ts]: `src/ts/vertebra-client/src/htmx/index.ts`: HTMX 2 document event integration with standalone `HtmxConfig` and CSRF header helper.
 [^vite-ts]: `src/ts/vertebra-client/src/vite/index.ts`: Vite virtual manifest plugin with abortable polling, route maps, and `generateManifestTypes`.
-[^frontend-assets-py]: `src/py/vertebra/framework/frontend/assets.py`: Authoritative 19-entry `@vertebra/client` subpath export fallback table.
-[^doc-bundler-sdk]: `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Frontend domain guide aligned with all 19 `@vertebra/client` exports.
+[^frontend-assets-py]: `src/py/vertebra/framework/frontend/assets.py`: Authoritative 24-entry `@vertebra/client` subpath export fallback table.
+[^doc-bundler-sdk]: `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Frontend domain guide aligned with all 24 `@vertebra/client` exports.
+[^sse-cursor-tests]: `src/ts/vertebra-client/tests/sse.test.ts` — EventSource cursor reset and deduplication.
+[^sse-parser-tests]: `src/ts/vertebra-client/tests/sse_events.test.ts` — Response validation and chunk boundaries.
+[^react-suspense-tests]: `src/ts/vertebra-client/tests/react-suspense.test.tsx` — Cancellation with shared Suspense and cache subscribers.

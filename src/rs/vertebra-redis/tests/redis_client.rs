@@ -401,6 +401,7 @@ async fn test_client_tracking_handshake_sentinel_blocking_xreadgroup_and_close()
             "expected CLIENT TRACKING ON: {recorded}"
         );
         assert!(recorded.contains("BCAST"), "expected BCAST: {recorded}");
+        assert!(recorded.contains("NOLOOP"), "expected NOLOOP: {recorded}");
     }
 
     let xres = engine

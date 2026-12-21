@@ -8,6 +8,7 @@ and private-network / DNS SSRF rules before dispatch.
 
 import inspect
 import ipaddress
+import posixpath
 import re
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import Any, Literal
@@ -205,6 +206,7 @@ async def validate_outbound_url(
     allow_private_addresses: bool = False,
     dns_resolver: _DnsResolver | None = None,
     expected_authority: tuple[str, str, int] | None = None,
+    skip_os_dns: bool = False,
 ) -> tuple[str, str, int]:
     """Validate an outbound HTTP URL against scheme, host allowlist, authority, and SSRF policy.
 
@@ -241,6 +243,9 @@ async def validate_outbound_url(
         if is_disallowed_ip(literal_addr):
             msg = f"Outbound IP address {host!r} is blocked by private-address SSRF policy"
             raise OpenAPISecurityError(msg)
+        return scheme, host, port
+
+    if dns_resolver is None and skip_os_dns:
         return scheme, host, port
 
     resolved_ips = await _resolve_host_ips(host, port, dns_resolver=dns_resolver)
@@ -351,6 +356,7 @@ def build_openapi_tools(
         exclude_tags=exc_tags,
     )
 
+    skip_os_dns = http_client is None and transport is None and not allow_private_addresses and dns_resolver is None
     compiled_tools: list[tuple[Tool, frozenset[str]]] = []
     for operation in operations:
         tool_obj = _build_operation_tool(
@@ -364,6 +370,7 @@ def build_openapi_tools(
             transport=transport,
             timeout_s=validated_timeout,
             dns_resolver=dns_resolver,
+            skip_os_dns=skip_os_dns,
         )
         compiled_tools.append((tool_obj, operation.tags))
 
@@ -770,6 +777,7 @@ def _build_operation_tool(
     transport: _OpenAPITransport | None,
     timeout_s: float,
     dns_resolver: _DnsResolver | None,
+    skip_os_dns: bool = False,
 ) -> Tool:
     path_params = tuple(p for p in operation.parameters if p.location == "path")
     query_params = tuple(p for p in operation.parameters if p.location == "query")
@@ -783,7 +791,7 @@ def _build_operation_tool(
                     param_name=param.name,
                     message=f"Missing required path parameter: {param.name}",
                 )
-            encoded_segment = quote(str(kwargs[param.name]), safe="")
+            encoded_segment = _validate_path_param_segment(param.name, kwargs[param.name])
             rendered_path = rendered_path.replace(f"{{{param.name}}}", encoded_segment)
 
         unresolved = _PATH_PARAM_RE.findall(rendered_path)
@@ -838,6 +846,13 @@ def _build_operation_tool(
                 )
 
         normalized_path = rendered_path if rendered_path.startswith("/") else f"/{rendered_path}"
+        if posixpath.normpath(normalized_path).startswith("/..") or any(
+            segment in (".", "..") for segment in normalized_path.split("/")
+        ):
+            raise ToolArgumentError(
+                param_name="path",
+                message="Rendered OpenAPI request path contains disallowed path traversal segments",
+            )
         target_url = f"{base_url}{normalized_path}"
         if query_pairs:
             target_url = f"{target_url}?{urlencode(query_pairs)}"
@@ -848,6 +863,7 @@ def _build_operation_tool(
             allow_private_addresses=allow_private_addresses,
             dns_resolver=dns_resolver,
             expected_authority=expected_authority,
+            skip_os_dns=skip_os_dns,
         )
 
         status, resp_headers, resp_body = await _send_http_request(
@@ -871,6 +887,27 @@ def _build_operation_tool(
         input_schema=operation.input_schema,
         annotations=operation.annotations,
     )
+
+
+def _validate_path_param_segment(param_name: str, raw_value: Any) -> str:
+    raw_str = str(raw_value)
+    decoded = unquote(raw_str)
+    if (
+        raw_str in (".", "..")
+        or decoded in (".", "..")
+        or "/" in raw_str
+        or "\\" in raw_str
+        or "/" in decoded
+        or "\\" in decoded
+        or "\x00" in raw_str
+        or "\x00" in decoded
+    ):
+        raise ToolArgumentError(
+            param_name=param_name,
+            message=f"Path parameter '{param_name}' contains disallowed path traversal characters",
+            pointer=f"/{param_name}",
+        )
+    return quote(raw_str, safe="")
 
 
 def _stringify_query_value(value: Any) -> str:

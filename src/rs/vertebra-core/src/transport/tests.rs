@@ -1027,3 +1027,99 @@ fn query_method_tag_and_body_roundtrip() {
     ));
     assert_eq!(slab_snap.body(0), body.as_ref());
 }
+
+#[test]
+fn batch_snapshot_has_reserved_across_all_backings() {
+    use crate::buffer::{CACHELINE_BYTES, ChannelMode, RingLayout};
+    use crate::channel::SpscRing;
+    use crate::router::{
+        DISCOVERY_HANDLER_ID, REALTIME_HANDLER_ID, WEBSOCKET_HANDLER_ID, WEBTRANSPORT_HANDLER_ID,
+        ZPAGES_HANDLER_ID, is_reserved_handler_id,
+    };
+    use crate::shm::ShmRegion;
+    use std::sync::Arc;
+
+    let reserved_ids = [
+        ZPAGES_HANDLER_ID,
+        REALTIME_HANDLER_ID,
+        WEBSOCKET_HANDLER_ID,
+        DISCOVERY_HANDLER_ID,
+        WEBTRANSPORT_HANDLER_ID,
+    ];
+    for id in reserved_ids {
+        assert!(is_reserved_handler_id(id));
+    }
+    assert!(!is_reserved_handler_id(0));
+    assert!(!is_reserved_handler_id(42));
+    assert!(!is_reserved_handler_id(0xFFFE_0000_0000_0000));
+    assert!(!is_reserved_handler_id(0xFFFE_0000_0000_0006));
+
+    // Empty batches
+    assert!(!BatchSnapshot::new(Vec::new(), Vec::new()).has_reserved());
+    assert!(!BatchSnapshot::from_inprocess(Vec::new()).has_reserved());
+
+    let layout = RingLayout::new(4096, 4, ChannelMode::Spsc);
+    let alloc_layout =
+        std::alloc::Layout::from_size_align(layout.total_size, CACHELINE_BYTES).unwrap();
+    // SAFETY: `alloc_layout` has non-zero size (`layout.total_size`).
+    let ptr = unsafe { std::alloc::alloc(alloc_layout) };
+    assert!(!ptr.is_null());
+    // SAFETY: `ptr` was allocated with `alloc_layout` (`layout.total_size` bytes) and outlives `region`.
+    let region = Arc::new(unsafe { ShmRegion::from_raw(ptr, layout.total_size) });
+    // SAFETY: exclusive initialization of freshly allocated `region` matching `layout`.
+    let ring =
+        Arc::new(unsafe { SpscRing::initialize(Arc::clone(&region), layout, 0, 0).unwrap() });
+
+    let make_inprocess = |ids: &[u64]| -> BatchSnapshot {
+        let reqs = ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &handler_id)| {
+                InProcessRequest::new(
+                    0,
+                    1,
+                    handler_id,
+                    idx as u64 + 1,
+                    bytes::Bytes::from_static(b"/x"),
+                    bytes::Bytes::new(),
+                    bytes::Bytes::new(),
+                    bytes::Bytes::new(),
+                    bytes::Bytes::new(),
+                )
+            })
+            .collect();
+        BatchSnapshot::from_inprocess(reqs)
+    };
+
+    let check_all_backings = |ids: &[u64], expected: bool| {
+        let inproc = make_inprocess(ids);
+        assert_eq!(inproc.has_reserved(), expected);
+
+        let mut wire = vec![0u8; inproc.serialized_size()];
+        let written = inproc.serialize_into(&mut wire);
+        assert_eq!(written, wire.len());
+
+        let slab_snap = BatchSnapshot::deserialize_from(&wire).expect("slab deserialize");
+        assert_eq!(slab_snap.has_reserved(), expected);
+
+        ring.try_send(&wire, 0).expect("spsc send");
+        let view = ring.try_recv_view().expect("spsc view");
+        let shm_snap = BatchSnapshot::from_spsc_slot(view).expect("shm snapshot");
+        assert_eq!(shm_snap.has_reserved(), expected);
+    };
+
+    // User-only handler IDs
+    check_all_backings(&[1, 42, 999], false);
+
+    // Each of the 5 reserved handler IDs mixed with a user handler ID
+    for id in reserved_ids {
+        check_all_backings(&[42, id], true);
+    }
+
+    drop(ring);
+    drop(region);
+    // SAFETY: `ptr` was allocated with `alloc_layout` and all ring/region handles are dropped.
+    unsafe {
+        std::alloc::dealloc(ptr, alloc_layout);
+    }
+}

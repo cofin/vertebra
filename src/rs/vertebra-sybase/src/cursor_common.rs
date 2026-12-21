@@ -1,16 +1,20 @@
 //! Shared PEP 249 cursor core, rewrite plan LRU cache, row materialization, and column descriptions.
 
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use vertebra_db::py_cursor::{
-    DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache, build_description_7tuple, rows_to_tuples,
+    CursorResultState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache, build_description_7tuple,
+    rows_to_tuples,
 };
 use vertebra_db::py_errors::cursor_interface_err;
 
-pub(crate) use vertebra_db::py_cursor::{BufferedCursorState, BufferedExecutingGuard, lock_state};
+pub(crate) use vertebra_db::py_cursor::{
+    BufferedCursorState, BufferedExecutingGuard, impl_sync_buffered_cursor_methods, lock_state,
+};
 
 use crate::client::SybaseClient;
 use crate::codecs::temporal::cell_to_py;
@@ -187,12 +191,51 @@ pub(crate) fn prepare_sql_and_params_cached(
     outcome.map_err(|err| sybase_error_to_py(py, err))
 }
 
+/// Buffered cursor state for Sybase preserving `InterfaceError` on invalid `arraysize`.
+pub(crate) struct SybaseCursorState(pub(crate) BufferedCursorState);
+
+impl SybaseCursorState {
+    pub(crate) const fn new() -> Self {
+        Self(BufferedCursorState::new())
+    }
+
+    pub(crate) fn set_arraysize(&mut self, py: Python<'_>, value: i64) -> PyResult<()> {
+        if value < 1 {
+            return Err(cursor_interface_err(
+                py,
+                "arraysize must be a positive integer",
+            ));
+        }
+        self.0.set_arraysize(py, value)
+    }
+}
+
+impl Deref for SybaseCursorState {
+    type Target = BufferedCursorState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for SybaseCursorState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl CursorResultState for SybaseCursorState {
+    fn clear_result(&mut self) {
+        self.0.clear_result();
+    }
+}
+
 /// Shared non-I/O cursor core reused by [`crate::cursor_sync::SyncSybaseCursor`] and
 /// [`crate::cursor_async::AsyncSybaseCursor`].
 #[derive(Clone)]
 pub(crate) struct SybaseCursorCore {
     pub(crate) client: Arc<SybaseClient>,
-    pub(crate) state: Arc<Mutex<BufferedCursorState>>,
+    pub(crate) state: Arc<Mutex<SybaseCursorState>>,
     pub(crate) executing: Arc<AtomicBool>,
     pub(crate) lazy_begin: bool,
 }
@@ -201,52 +244,10 @@ impl SybaseCursorCore {
     pub(crate) fn new(client: Arc<SybaseClient>, lazy_begin: bool) -> Self {
         Self {
             client,
-            state: Arc::new(Mutex::new(BufferedCursorState::new())),
+            state: Arc::new(Mutex::new(SybaseCursorState::new())),
             executing: Arc::new(AtomicBool::new(false)),
             lazy_begin,
         }
-    }
-
-    pub(crate) fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        lock_state(&self.state).description(py)
-    }
-
-    pub(crate) fn rowcount(&self) -> i64 {
-        lock_state(&self.state).rowcount()
-    }
-
-    pub(crate) fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        lock_state(&self.state).lastrowid(py)
-    }
-
-    pub(crate) fn arraysize(&self) -> usize {
-        lock_state(&self.state).arraysize()
-    }
-
-    pub(crate) fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        if value < 1 {
-            return Err(cursor_interface_err(
-                py,
-                "arraysize must be a positive integer",
-            ));
-        }
-        lock_state(&self.state).set_arraysize(py, value)
-    }
-
-    pub(crate) fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        lock_state(&self.state).fetchone(py)
-    }
-
-    pub(crate) fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        lock_state(&self.state).fetchmany(py, size)
-    }
-
-    pub(crate) fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        lock_state(&self.state).fetchall(py)
-    }
-
-    pub(crate) fn close(&self) {
-        lock_state(&self.state).close();
     }
 
     pub(crate) fn ensure_open(&self, py: Python<'_>) -> PyResult<()> {

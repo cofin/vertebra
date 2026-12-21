@@ -146,14 +146,29 @@ class MemoryACPSessionIndex:
 class KVACPSessionIndex:
     """Key-value store backed ``ACPSessionIndex`` compatible with Litestar/Vertebra KV stores."""
 
-    def __init__(self, store: Any, *, prefix: str = "vertebra:acp:meta:", ttl_seconds: int = 86_400) -> None:
+    def __init__(
+        self,
+        store: Any,
+        *,
+        prefix: str = "vertebra:acp:meta:",
+        ttl_seconds: int = 86_400,
+        max_sessions: int = 4096,
+    ) -> None:
         self._store = store
         self._prefix = prefix
         self._ttl_seconds = require_positive_int(ttl_seconds, "ttl_seconds")
+        self._max_sessions = require_positive_int(max_sessions, "max_sessions")
         self._lock = asyncio.Lock()
 
     async def put(self, metadata: ACPSessionMetadata) -> None:
-        """Persist session metadata, prune expired owner IDs, and refresh the owner index."""
+        """Persist session metadata and update the bounded owner index.
+
+        Rewrites the owner's ID list without scanning individual entry keys
+        while the list stays within ``max_sessions``. When a new insert pushes
+        the list past ``max_sessions``, oldest entries are probed up to a
+        bounded budget until enough missing entries are removed, and any
+        remaining overflow drops the oldest IDs.
+        """
         async with self._lock:
             await self._store.set(
                 self._entry_key(metadata.owner, metadata.session_id),
@@ -161,23 +176,16 @@ class KVACPSessionIndex:
                 expires_in=self._ttl_seconds,
             )
             ids = await self._load_owner_ids(metadata.owner)
-            live_ids: list[str] = []
-            seen: set[str] = set()
-            for sid in ids:
-                if sid in seen:
-                    continue
-                if sid == metadata.session_id:
-                    seen.add(sid)
-                    live_ids.append(sid)
-                    continue
-                if await self._store.get(self._entry_key(metadata.owner, sid)) is not None:
-                    seen.add(sid)
-                    live_ids.append(sid)
-            if metadata.session_id not in seen:
-                live_ids.append(metadata.session_id)
+            if metadata.session_id in ids:
+                ids = [sid for sid in ids if sid != metadata.session_id]
+            ids.append(metadata.session_id)
+            if len(ids) > self._max_sessions:
+                ids = await self._prune_owner_ids(metadata.owner, ids, keep_id=metadata.session_id)
+                if len(ids) > self._max_sessions:
+                    ids = ids[-self._max_sessions :]
             await self._store.set(
                 self._owner_key(metadata.owner),
-                encode_json_bytes(live_ids),
+                encode_json_bytes(ids),
                 expires_in=self._ttl_seconds,
             )
 
@@ -218,8 +226,12 @@ class KVACPSessionIndex:
         async with self._lock:
             ids = await self._load_owner_ids(owner)
             live_ids: list[str] = []
+            seen: set[str] = set()
             items: list[ACPSessionMetadata] = []
             for sid in ids:
+                if sid in seen:
+                    continue
+                seen.add(sid)
                 meta = await self.get(owner, sid)
                 if meta is None:
                     continue
@@ -255,20 +267,44 @@ class KVACPSessionIndex:
             return [str(item) for item in decoded]
         return []
 
+    async def _prune_owner_ids(self, owner: str, ids: list[str], *, keep_id: str) -> list[str]:
+        unique_ids = list(dict.fromkeys(ids))
+        overflow = len(unique_ids) - self._max_sessions
+        if overflow <= 0:
+            return unique_ids
+        probe_budget = min(len(unique_ids), max(_MIN_PRUNE_PROBES, overflow * _PRUNE_PROBES_PER_OVERFLOW))
+        live_ids: list[str] = []
+        dropped = 0
+        probed = 0
+        for idx, sid in enumerate(unique_ids):
+            if dropped >= overflow or probed >= probe_budget:
+                live_ids.extend(unique_ids[idx:])
+                break
+            if sid == keep_id:
+                live_ids.append(sid)
+                continue
+            probed += 1
+            if await self._store.get(self._entry_key(owner, sid)) is not None:
+                live_ids.append(sid)
+            else:
+                dropped += 1
+        return live_ids
+
 
 class SQLSpecACPSessionIndex:
-    """SQLSpec-backed ``ACPSessionIndex`` storing metadata rows in a validated table."""
+    """SQLSpec-backed ``ACPSessionIndex`` storing metadata rows in a validated table.
+
+    Uses ``TEXT`` primary keys, ``CREATE INDEX IF NOT EXISTS ... DESC``, and
+    ``INSERT ... ON CONFLICT ... DO UPDATE SET ... = EXCLUDED....``. Supported
+    dialects are SQLite, PostgreSQL, DuckDB, CockroachDB, and Spanner PostgreSQL.
+    """
 
     def __init__(self, driver: "AsyncDriverAdapterBase", *, table_name: str = "vertebra_acp_sessions") -> None:
         self._driver = driver
         self._table = validate_identifier(table_name)
         self._initialized = False
-
-    async def ensure_table(self) -> None:
-        """Create the ACP session metadata table if it does not yet exist."""
-        if self._initialized:
-            return
-        await self._driver.execute(
+        self._init_lock = asyncio.Lock()
+        self._create_table_sql = (
             f"CREATE TABLE IF NOT EXISTS {self._table} ("
             "owner TEXT NOT NULL, "
             "session_id TEXT NOT NULL, "
@@ -280,20 +316,40 @@ class SQLSpecACPSessionIndex:
             "updated_at TEXT NOT NULL, "
             "PRIMARY KEY (owner, session_id))"
         )
-        self._initialized = True
+        self._create_index_sql = (
+            f"CREATE INDEX IF NOT EXISTS idx_{self._table}_owner_updated "
+            f"ON {self._table} (owner, updated_at DESC, session_id DESC)"
+        )
+        self._upsert_sql = (
+            f"INSERT INTO {self._table} "
+            "(owner, session_id, cwd, title, mode_id, config_json, created_at, updated_at) "
+            "VALUES (:owner, :session_id, :cwd, :title, :mode_id, :config_json, :created_at, :updated_at) "
+            "ON CONFLICT (owner, session_id) DO UPDATE SET "
+            "cwd = EXCLUDED.cwd, "
+            "title = EXCLUDED.title, "
+            "mode_id = EXCLUDED.mode_id, "
+            "config_json = EXCLUDED.config_json, "
+            "created_at = EXCLUDED.created_at, "
+            "updated_at = EXCLUDED.updated_at"
+        )
+        self._get_sql = (
+            f"SELECT owner, session_id, cwd, title, mode_id, config_json, created_at, updated_at "
+            f"FROM {self._table} WHERE owner = :owner AND session_id = :session_id"
+        )
+        self._delete_sql = f"DELETE FROM {self._table} WHERE owner = :owner AND session_id = :session_id"
+
+    async def ensure_table(self) -> None:
+        """Create the ACP session metadata table and owner-recency index if they do not exist."""
+        if self._initialized:
+            return
+        await self._ensure_table_locked()
 
     async def put(self, metadata: ACPSessionMetadata) -> None:
-        """Insert or update a session metadata row."""
+        """Atomically insert or update a session metadata row."""
         await self.ensure_table()
         config_json = encode_json_bytes(metadata.config_values).decode("utf-8")
         await self._driver.execute(
-            f"DELETE FROM {self._table} WHERE owner = :owner AND session_id = :session_id",
-            {"owner": metadata.owner, "session_id": metadata.session_id},
-        )
-        await self._driver.execute(
-            f"INSERT INTO {self._table} "
-            "(owner, session_id, cwd, title, mode_id, config_json, created_at, updated_at) "
-            "VALUES (:owner, :session_id, :cwd, :title, :mode_id, :config_json, :created_at, :updated_at)",
+            self._upsert_sql,
             {
                 "owner": metadata.owner,
                 "session_id": metadata.session_id,
@@ -310,8 +366,7 @@ class SQLSpecACPSessionIndex:
         """Fetch one session metadata row."""
         await self.ensure_table()
         row = await self._driver.select_one_or_none(
-            f"SELECT owner, session_id, cwd, title, mode_id, config_json, created_at, updated_at "
-            f"FROM {self._table} WHERE owner = :owner AND session_id = :session_id",
+            self._get_sql,
             {"owner": owner, "session_id": session_id},
         )
         return _row_to_metadata(row) if row is not None else None
@@ -320,7 +375,7 @@ class SQLSpecACPSessionIndex:
         """Delete one session metadata row."""
         await self.ensure_table()
         await self._driver.execute(
-            f"DELETE FROM {self._table} WHERE owner = :owner AND session_id = :session_id",
+            self._delete_sql,
             {"owner": owner, "session_id": session_id},
         )
 
@@ -351,10 +406,22 @@ class SQLSpecACPSessionIndex:
         next_cursor = _encode_offset_cursor(offset + page_limit) if has_more else None
         return ACPSessionPage(sessions=tuple(selected), next_cursor=next_cursor)
 
+    async def _ensure_table_locked(self) -> None:
+        async with self._init_lock:
+            if self._initialized:
+                return
+            await self._driver.execute(self._create_table_sql)
+            await self._driver.execute(self._create_index_sql)
+            self._initialized = True
+
 
 def now_iso() -> str:
     """Return the current UTC timestamp in ISO-8601 format."""
     return datetime.now(tz=UTC).isoformat()
+
+
+_MIN_PRUNE_PROBES = 64
+_PRUNE_PROBES_PER_OVERFLOW = 8
 
 
 def _encode_offset_cursor(offset: int) -> str:

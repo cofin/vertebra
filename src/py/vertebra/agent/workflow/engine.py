@@ -1,9 +1,11 @@
 """Event-driven graph WorkflowEngine with owner-scoped durable persistence and HITL resume."""
 
 import asyncio
+import logging
 import math
 import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, cast
 
@@ -18,6 +20,7 @@ from vertebra.agent.core.context import (
     ProgressReporter,
 )
 from vertebra.agent.core.schema import Tool
+from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.agent.workflow import plan as plan_module
 from vertebra.agent.workflow._schema import compile_response_schema, validate_json_schema
@@ -34,11 +37,12 @@ from vertebra.agent.workflow.nodes import ClassifierNode, FunctionNode, JoinNode
 from vertebra.agent.workflow.scheduler import drive
 from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore, StoredCheckpoint, WorkflowCheckpointStore
 from vertebra.framework.realtime.live import LiveStateRoom
-from vertebra.utils.concurrency import TaskGroup, fail_after, shield_cleanup
+from vertebra.utils.concurrency import SyncLoopShardedResource, TaskGroup, fail_after, shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 
 __all__ = ("WorkflowEngine",)
 
+_LOGGER = logging.getLogger(__name__)
 _TERMINAL_WORKFLOW_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _FORBIDDEN_DURABLE_TYPES = (
     AgentContext,
@@ -69,8 +73,14 @@ class WorkflowEngine(plan_module.WorkflowEngine):
         store_ttl_seconds: int | None = None,
         store: WorkflowCheckpointStore | None = None,
         workflows: Sequence[GraphWorkflow] = (),
+        max_live_states: int = 1024,
     ) -> None:
-        """Configure telemetry, live publication, deadlines, checkpoint storage, and workflow registry."""
+        """Configure telemetry, live publication, deadlines, checkpoint storage, and workflow registry.
+
+        When ``live_room`` is provided, ``room.state`` updates and ``broadcast_pending()``
+        are serialized per event loop. Sequential event loops may reuse the same engine,
+        but a shared ``live_room`` must be driven by only one active event loop at a time.
+        """
         super().__init__(
             telemetry=telemetry,
             live_room=live_room,
@@ -84,8 +94,17 @@ class WorkflowEngine(plan_module.WorkflowEngine):
         self._private_owner_id: str = f"__private__:{uuid.uuid4().hex}"
         self._workflows: dict[str, GraphWorkflow] = {}
         self._workflow_lock = threading.Lock()
+        self._max_live_states = require_positive_int(max_live_states, "max_live_states")
+        self._live_room_locks: SyncLoopShardedResource[asyncio.Lock] = SyncLoopShardedResource(asyncio.Lock)
+        self._live_states: OrderedDict[str, WorkflowLiveState] = OrderedDict()
+        self._live_state_ids: set[int] = set()
         for wf in workflows:
             self.register_workflow(wf)
+
+    def live_state_for(self, run_id: str) -> WorkflowLiveState | None:
+        """Return the isolated ``WorkflowLiveState`` tracked for ``run_id``, if any."""
+        with self._workflow_lock:
+            return self._live_states.get(run_id)
 
     def register_workflow(self, workflow: GraphWorkflow) -> None:
         """Register a graph ``Workflow`` by name for cross-instance ``resume`` resolution."""
@@ -493,25 +512,45 @@ class WorkflowEngine(plan_module.WorkflowEngine):
         return checkpoint
 
     async def _publish_live_state(self, ctx: WorkflowContext, *, revision: int) -> None:
+        """Update and broadcast the per-run ``WorkflowLiveState`` on the single active event loop."""
         if self.live_room is None:
             return
         room = self.live_room
-        if not isinstance(room.state, WorkflowLiveState) or room.state.run_id not in ("", ctx.run_id):
-            room.state = WorkflowLiveState(run_id=ctx.run_id, workflow_name=ctx.workflow_name)
-        live_state = room.state
-        live_state.run_id = ctx.run_id
-        live_state.workflow_name = ctx.workflow_name
-        live_state.status = ctx.status
-        live_state.revision = revision
-        live_state.active_nodes = _active_root_nodes(ctx)
-        live_state.completed_nodes = sorted(ctx.completed_nodes)
-        live_state.failed_nodes = sorted(ctx.failed_nodes)
-        live_state.skipped_nodes = sorted(ctx.skipped_nodes)
-        live_state.node_outputs = to_json_builtins(ctx.node_outputs)
-        live_state.active_routes = {k: list(v) for k, v in ctx.active_routes.items()}
-        live_state.pending_interrupts = [to_json_builtins(intr) for intr in ctx.pending_interrupts.values()]
-        live_state.node_errors = dict(ctx.node_errors)
-        await room.broadcast_pending()
+        async with self._live_room_locks.get():
+            with self._workflow_lock:
+                live_state = self._live_states.get(ctx.run_id)
+                if live_state is None:
+                    current_state = room.state
+                    if (
+                        isinstance(current_state, WorkflowLiveState)
+                        and current_state.run_id in ("", ctx.run_id)
+                        and id(current_state) not in self._live_state_ids
+                    ):
+                        live_state = current_state
+                    else:
+                        live_state = WorkflowLiveState(run_id=ctx.run_id, workflow_name=ctx.workflow_name)
+                    live_state.run_id = ctx.run_id
+                    self._live_states[ctx.run_id] = live_state
+                    self._live_state_ids.add(id(live_state))
+                    while len(self._live_states) > self._max_live_states:
+                        _, evicted = self._live_states.popitem(last=False)
+                        self._live_state_ids.discard(id(evicted))
+                else:
+                    self._live_states.move_to_end(ctx.run_id)
+                    live_state.run_id = ctx.run_id
+            live_state.workflow_name = ctx.workflow_name
+            live_state.status = ctx.status
+            live_state.revision = revision
+            live_state.active_nodes = _active_root_nodes(ctx)
+            live_state.completed_nodes = sorted(ctx.completed_nodes)
+            live_state.failed_nodes = sorted(ctx.failed_nodes)
+            live_state.skipped_nodes = sorted(ctx.skipped_nodes)
+            live_state.node_outputs = to_json_builtins(ctx.node_outputs)
+            live_state.active_routes = {k: list(v) for k, v in ctx.active_routes.items()}
+            live_state.pending_interrupts = [to_json_builtins(intr) for intr in ctx.pending_interrupts.values()]
+            live_state.node_errors = dict(ctx.node_errors)
+            room.state = live_state
+            await room.broadcast_pending()
 
     async def _execute_driven_run(
         self,
@@ -586,13 +625,21 @@ class WorkflowEngine(plan_module.WorkflowEngine):
                 if self.run_timeout_seconds is not None
                 else "Workflow run timed out"
             )
-            await shield_cleanup(_commit_tick(ctx, ()))
+            try:
+                await shield_cleanup(_commit_tick(ctx, ()))
+            except Exception:
+                _LOGGER.warning("Failed to commit timeout checkpoint for workflow run '%s'", ctx.run_id, exc_info=True)
             raise
         except asyncio.CancelledError:
             ctx.status = "cancelled"
             ctx.pending_interrupts.clear()
             ctx.ready = ()
-            await shield_cleanup(_commit_tick(ctx, ()))
+            try:
+                await shield_cleanup(_commit_tick(ctx, ()))
+            except Exception:
+                _LOGGER.warning(
+                    "Failed to commit cancellation checkpoint for workflow run '%s'", ctx.run_id, exc_info=True
+                )
             raise
 
         if ctx.status == "failed" and raise_on_error:
@@ -652,11 +699,5 @@ def _validate_checkpoint_durability(checkpoint: WorkflowCheckpoint) -> bytes:
 def _active_root_nodes(ctx: WorkflowContext) -> list[str]:
     if ctx.status in _TERMINAL_WORKFLOW_STATUSES or ctx.status == "paused":
         return []
-    active: list[str] = []
-    for key, frame in ctx.frames.items():
-        if frame.get("status") != "running":
-            continue
-        decoded = decode_json(key)
-        if isinstance(decoded, list) and len(decoded) == 4 and decoded[0] == [] and isinstance(decoded[1], str):
-            active.append(decoded[1])
+    active = [parsed[1] for _key, parsed, frame in ctx.frames.iter_path(()) if frame.get("status") == "running"]
     return sorted(dict.fromkeys(active))

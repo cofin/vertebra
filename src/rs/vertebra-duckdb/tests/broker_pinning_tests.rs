@@ -149,7 +149,7 @@ fn duckdb_broker_idle_errors_stale_fencing_and_journal_savepoints() {
         let r = s.dec(op, 4, 1, None, sp);
         assert_eq!(
             (r.status, r.err_class.as_deref()),
-            (1, Some("ProgrammingError"))
+            (1, Some("InterfaceError"))
         );
     }
 
@@ -320,7 +320,7 @@ fn duckdb_unpinned_cancel_does_not_cancel_active_pinned_transaction() {
     s.ok(Op::Begin, 0, 1);
 
     let unpinned_done = AtomicBool::new(false);
-    let (unpinned_res, pinned_res) = std::thread::scope(|scope| {
+    let (unpinned_res, pinned_res, leased_unpinned_res) = std::thread::scope(|scope| {
         let (s_ref, done_flag) = (&s, &unpinned_done);
         let h_unpinned = scope.spawn(move || {
             let slow = Some("SELECT COUNT(*) FROM range(10000000) a, range(200) b");
@@ -330,6 +330,8 @@ fn duckdb_unpinned_cancel_does_not_cancel_active_pinned_transaction() {
         });
         let h_pinned =
             scope.spawn(move || s_ref.col(0, 1, "SELECT SUM(i) FROM range(500000) t(i)"));
+        let h_leased_unpinned =
+            scope.spawn(move || s_ref.col(1, 1, "SELECT SUM(i) FROM range(500000) t(i)"));
         for _ in 0..100 {
             if unpinned_done.load(Ordering::Acquire) {
                 break;
@@ -337,13 +339,18 @@ fn duckdb_unpinned_cancel_does_not_cancel_active_pinned_transaction() {
             std::thread::sleep(Duration::from_millis(5));
             s.ok(Op::Cancel, 0, 0);
         }
-        (h_unpinned.join().unwrap(), h_pinned.join().unwrap())
+        (
+            h_unpinned.join().unwrap(),
+            h_pinned.join().unwrap(),
+            h_leased_unpinned.join().unwrap(),
+        )
     });
     assert_ne!(
         unpinned_res.0, 0,
         "gen=0 Cancel must interrupt unpinned query"
     );
     assert_eq!(pinned_res, vec![124_999_750_000]);
+    assert_eq!(leased_unpinned_res, vec![124_999_750_000]);
     s.ok(Op::Commit, 0, 1);
 }
 

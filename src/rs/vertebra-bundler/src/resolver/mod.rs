@@ -9,12 +9,15 @@ mod tsconfig;
 mod tests;
 
 use crate::errors::{BundlerError, Result};
-use package::{resolve_package_entry, split_bare_specifier};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::Program;
+use package::{CachedPackageJson, resolve_package_entry, split_bare_specifier};
 use scanner::inspect_module;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use tsconfig::resolve_from_tsconfig;
+use tsconfig::{CachedTsConfig, load_cached_tsconfig, resolve_from_parsed_tsconfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModuleFormat {
@@ -29,25 +32,33 @@ pub(crate) struct ResolvedEdge {
     pub target: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ModuleNode {
+#[derive(Debug)]
+pub(crate) struct ModuleNode<'a> {
     pub id: usize,
     pub path: PathBuf,
-    pub source: String,
+    pub source: &'a str,
     pub format: ModuleFormat,
     pub imports: Vec<ResolvedEdge>,
+    pub program: Option<Program<'a>>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ModuleGraph {
+#[derive(Debug)]
+pub(crate) struct ModuleGraph<'a> {
     pub entry_id: usize,
-    pub modules: Vec<ModuleNode>,
+    pub modules: Vec<ModuleNode<'a>>,
+}
+
+#[derive(Default)]
+struct ResolverCaches {
+    tsconfig: HashMap<PathBuf, CachedTsConfig>,
+    package: HashMap<PathBuf, CachedPackageJson>,
 }
 
 pub(crate) struct ModuleResolver {
     project_root: Option<PathBuf>,
     aliases: Vec<(String, String)>,
     external: Vec<String>,
+    caches: RefCell<ResolverCaches>,
 }
 
 impl ModuleResolver {
@@ -68,6 +79,7 @@ impl ModuleResolver {
             project_root: canonical_root,
             aliases: sorted_aliases,
             external: external.to_vec(),
+            caches: RefCell::new(ResolverCaches::default()),
         }
     }
 
@@ -118,7 +130,11 @@ impl ModuleResolver {
         Err(missing_module_error(specifier, importer))
     }
 
-    pub(crate) fn build_graph(&self, entry: &Path) -> Result<ModuleGraph> {
+    pub(crate) fn build_graph<'a>(
+        &self,
+        allocator: &'a Allocator,
+        entry: &Path,
+    ) -> Result<ModuleGraph<'a>> {
         let canonical_entry = if entry.is_file() {
             entry.canonicalize().map_err(BundlerError::Io)?
         } else if let Some(found) = probe_module_path(entry) {
@@ -130,7 +146,7 @@ impl ModuleResolver {
             )));
         };
 
-        let mut builder = GraphBuilder::new(self);
+        let mut builder = GraphBuilder::new(self, allocator);
         let entry_temp_id = builder.visit(&canonical_entry)?;
         Ok(builder.finish(entry_temp_id))
     }
@@ -210,21 +226,20 @@ impl ModuleResolver {
     }
 
     fn resolve_via_tsconfig(&self, importer_dir: &Path, specifier: &str) -> Option<PathBuf> {
+        let mut caches = self.caches.borrow_mut();
         let mut saw_root = false;
         let mut cursor = Some(importer_dir);
         while let Some(dir) = cursor {
             if self.project_root.as_deref() == Some(dir) {
                 saw_root = true;
             }
-            let tsconfig_path = dir.join("tsconfig.json");
-            if tsconfig_path.is_file() {
-                if let Some(found) = resolve_from_tsconfig(
-                    &tsconfig_path,
-                    dir,
-                    specifier,
-                    self.project_root.as_deref(),
-                ) {
-                    return Some(found);
+            if let Some(parsed_opt) = load_cached_tsconfig(dir, &mut caches.tsconfig) {
+                if let Some(cfg) = parsed_opt {
+                    return resolve_from_parsed_tsconfig(
+                        &cfg,
+                        specifier,
+                        self.project_root.as_deref(),
+                    );
                 }
                 return None;
             }
@@ -234,16 +249,11 @@ impl ModuleResolver {
             cursor = dir.parent();
         }
 
-        if !saw_root && let Some(root) = self.project_root.as_deref() {
-            let tsconfig_path = root.join("tsconfig.json");
-            if tsconfig_path.is_file() {
-                return resolve_from_tsconfig(
-                    &tsconfig_path,
-                    root,
-                    specifier,
-                    self.project_root.as_deref(),
-                );
-            }
+        if !saw_root
+            && let Some(root) = self.project_root.as_deref()
+            && let Some(Some(cfg)) = load_cached_tsconfig(root, &mut caches.tsconfig)
+        {
+            return resolve_from_parsed_tsconfig(&cfg, specifier, self.project_root.as_deref());
         }
 
         None
@@ -255,6 +265,7 @@ impl ModuleResolver {
         pkg_name: &str,
         subpath: Option<&str>,
     ) -> Option<PathBuf> {
+        let mut caches = self.caches.borrow_mut();
         let mut saw_root = false;
         let mut cursor = Some(importer_dir);
         while let Some(dir) = cursor {
@@ -263,7 +274,7 @@ impl ModuleResolver {
             }
             let pkg_dir = dir.join("node_modules").join(pkg_name);
             if pkg_dir.is_dir()
-                && let Some(found) = resolve_package_entry(&pkg_dir, subpath)
+                && let Some(found) = resolve_package_entry(&pkg_dir, subpath, &mut caches.package)
             {
                 return Some(found);
             }
@@ -276,7 +287,7 @@ impl ModuleResolver {
         if !saw_root && let Some(root) = self.project_root.as_deref() {
             let pkg_dir = root.join("node_modules").join(pkg_name);
             if pkg_dir.is_dir()
-                && let Some(found) = resolve_package_entry(&pkg_dir, subpath)
+                && let Some(found) = resolve_package_entry(&pkg_dir, subpath, &mut caches.package)
             {
                 return Some(found);
             }
@@ -286,24 +297,27 @@ impl ModuleResolver {
     }
 }
 
-struct PendingNode {
+struct PendingNode<'a> {
     path: PathBuf,
-    source: String,
+    source: &'a str,
     format: ModuleFormat,
     edges: Vec<(String, Option<usize>)>,
+    program: Option<Program<'a>>,
 }
 
-struct GraphBuilder<'a> {
-    resolver: &'a ModuleResolver,
+struct GraphBuilder<'a, 'r> {
+    resolver: &'r ModuleResolver,
+    allocator: &'a Allocator,
     visited: HashMap<PathBuf, usize>,
-    pending: Vec<PendingNode>,
+    pending: Vec<PendingNode<'a>>,
     post_order: Vec<usize>,
 }
 
-impl<'a> GraphBuilder<'a> {
-    fn new(resolver: &'a ModuleResolver) -> Self {
+impl<'a, 'r> GraphBuilder<'a, 'r> {
+    fn new(resolver: &'r ModuleResolver, allocator: &'a Allocator) -> Self {
         Self {
             resolver,
+            allocator,
             visited: HashMap::new(),
             pending: Vec::new(),
             post_order: Vec::new(),
@@ -319,17 +333,24 @@ impl<'a> GraphBuilder<'a> {
         self.visited.insert(canonical_path.to_path_buf(), temp_id);
         self.pending.push(PendingNode {
             path: canonical_path.to_path_buf(),
-            source: String::new(),
+            source: "",
             format: ModuleFormat::Esm,
             edges: Vec::new(),
+            program: None,
         });
 
-        let source = fs::read_to_string(canonical_path).map_err(BundlerError::Io)?;
-        let (format, specifiers) = inspect_module(
-            canonical_path,
-            &source,
-            self.resolver.project_root.as_deref(),
-        )?;
+        let source_raw = fs::read_to_string(canonical_path).map_err(BundlerError::Io)?;
+        let source = self.allocator.alloc_str(&source_raw);
+        let (format, specifiers, program) = {
+            let mut caches = self.resolver.caches.borrow_mut();
+            inspect_module(
+                self.allocator,
+                canonical_path,
+                source,
+                self.resolver.project_root.as_deref(),
+                &mut caches.package,
+            )?
+        };
 
         let mut edges = Vec::with_capacity(specifiers.len());
         let mut seen_specifiers = HashSet::new();
@@ -348,19 +369,20 @@ impl<'a> GraphBuilder<'a> {
         node.source = source;
         node.format = format;
         node.edges = edges;
+        node.program = program;
 
         self.post_order.push(temp_id);
         Ok(temp_id)
     }
 
-    fn finish(self, entry_temp_id: usize) -> ModuleGraph {
+    fn finish(self, entry_temp_id: usize) -> ModuleGraph<'a> {
         let count = self.post_order.len();
         let mut remap = vec![0usize; count];
         for (post_idx, &temp_id) in self.post_order.iter().enumerate() {
             remap[temp_id] = post_idx;
         }
 
-        let mut slots: Vec<Option<PendingNode>> = self.pending.into_iter().map(Some).collect();
+        let mut slots: Vec<Option<PendingNode<'a>>> = self.pending.into_iter().map(Some).collect();
         let mut modules = Vec::with_capacity(count);
 
         for (post_idx, &temp_id) in self.post_order.iter().enumerate() {
@@ -381,6 +403,7 @@ impl<'a> GraphBuilder<'a> {
                 source: pending.source,
                 format: pending.format,
                 imports,
+                program: pending.program,
             });
         }
 

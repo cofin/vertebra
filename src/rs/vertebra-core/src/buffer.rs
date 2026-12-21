@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 
 /// Cache line size used to isolate hot atomics.
 ///
+/// ABI v3 uses 128 bytes only on Apple ARM64. Broker alignment is independent.
 /// Keep this in sync with `CacheLine<T>` alignment below.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub const CACHELINE_BYTES: usize = 128;

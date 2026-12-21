@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::RingPairError;
 use crate::channel::ChannelError;
@@ -33,6 +33,7 @@ pub(super) const fn request_region_size(request_layout_size: usize) -> usize {
 pub struct ClosedStreamRing {
     region: Arc<ShmRegion>,
     offset: usize,
+    drain_lock: Mutex<()>,
 }
 
 impl ClosedStreamRing {
@@ -44,7 +45,11 @@ impl ClosedStreamRing {
         if region.len() < offset + CLOSED_STREAM_RING_BYTES {
             return Err(RingPairError::Channel(ChannelError::InvalidLayout));
         }
-        Ok(Self { region, offset })
+        Ok(Self {
+            region,
+            offset,
+            drain_lock: Mutex::new(()),
+        })
     }
 
     #[inline]
@@ -76,8 +81,12 @@ impl ClosedStreamRing {
         true
     }
 
-    /// Move every queued id into `into`, oldest first. One consumer at a time.
+    /// Move every queued id into `into`, oldest first. Serialized across concurrent callers.
     pub fn drain(&self, into: &mut Vec<u64>) {
+        let _guard = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let head = self.counter(0).load(Ordering::Relaxed);
         let tail = self
             .counter(CLOSED_STREAM_TAIL_OFFSET)
@@ -102,6 +111,10 @@ impl ClosedStreamRing {
     }
 
     pub(super) fn reset(&self) {
+        let _guard = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.counter(0).store(0, Ordering::Release);
         self.counter(CLOSED_STREAM_TAIL_OFFSET)
             .store(0, Ordering::Release);
@@ -133,6 +146,7 @@ const fn stream_credit_offset(request_layout_size: usize) -> usize {
 pub struct StreamCreditRing {
     region: Arc<ShmRegion>,
     offset: usize,
+    drain_lock: Mutex<()>,
 }
 
 impl StreamCreditRing {
@@ -144,7 +158,11 @@ impl StreamCreditRing {
         if region.len() < offset + STREAM_CREDIT_RING_BYTES {
             return Err(RingPairError::Channel(ChannelError::InvalidLayout));
         }
-        Ok(Self { region, offset })
+        Ok(Self {
+            region,
+            offset,
+            drain_lock: Mutex::new(()),
+        })
     }
 
     #[inline]
@@ -193,8 +211,13 @@ impl StreamCreditRing {
         true
     }
 
-    /// Move every queued `(request_id, credits)` pair into `into`, oldest first. One consumer at a time.
+    /// Move every queued `(request_id, credits)` pair into `into`, oldest first.
+    /// Serialized across concurrent callers.
     pub fn drain(&self, into: &mut Vec<(u64, u64)>) {
+        let _guard = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let head = self.counter64(0).load(Ordering::Relaxed);
         let tail = self
             .counter64(STREAM_CREDIT_TAIL_OFFSET)
@@ -251,6 +274,10 @@ impl StreamCreditRing {
     }
 
     pub(super) fn reset(&self) {
+        let _guard = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.counter64(0).store(0, Ordering::Release);
         self.counter64(STREAM_CREDIT_TAIL_OFFSET)
             .store(0, Ordering::Release);

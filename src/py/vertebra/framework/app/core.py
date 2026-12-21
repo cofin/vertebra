@@ -5,9 +5,10 @@ import inspect
 import logging
 import re
 import threading
+import types
 import weakref
 from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, overload
 
 import msgspec
 
@@ -120,6 +121,102 @@ class FlattenedMountRoute(msgspec.Struct, frozen=True):
     child_handler_id: int
     child_handler: HandlerInfo
     child_callable: Callable[..., Any]
+
+
+class _BoundAppVerbDecorator(Protocol):
+    """Typed bound method signature for ``Vertebra.<verb>(path, ...)`` route decorators."""
+
+    def __call__(
+        self,
+        path: str,
+        *,
+        name: str | None = None,
+        include_in_schema: bool = True,
+        sync_to_thread: bool = False,
+        dependencies: DependencyInput = None,
+        guards: Sequence[Callable[..., Any]] | None = None,
+        middleware: "MiddlewareInput" = None,
+        tags: Sequence[str] = (),
+        status_code: int = 200,
+        media_type: str | None = None,
+        responses: ResponsesInput = None,
+        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        opt: Mapping[str, Any] | None = None,
+        parameters: ParametersInput = None,
+        type_encoders: TypeEncodersInput = None,
+        auth: "AuthenticationPolicy | None" = None,
+        cache: CacheExpiration = False,
+        cache_key_builder: Callable[[Any], str] | None = None,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
+
+
+class _AppVerbMethodDescriptor:
+    """Descriptor binding an HTTP verb route registration method to a ``Vertebra`` instance."""
+
+    __slots__ = ("_fn",)
+
+    def __init__(self, method: str, func_name: str, doc: str) -> None:
+        def _register_verb(
+            app: "Vertebra",
+            path: str,
+            *,
+            name: str | None = None,
+            include_in_schema: bool = True,
+            sync_to_thread: bool = False,
+            dependencies: DependencyInput = None,
+            guards: Sequence[Callable[..., Any]] | None = None,
+            middleware: "MiddlewareInput" = None,
+            tags: Sequence[str] = (),
+            status_code: int = 200,
+            media_type: str | None = None,
+            responses: ResponsesInput = None,
+            exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+            opt: Mapping[str, Any] | None = None,
+            parameters: ParametersInput = None,
+            type_encoders: TypeEncodersInput = None,
+            auth: "AuthenticationPolicy | None" = None,
+            cache: CacheExpiration = False,
+            cache_key_builder: Callable[[Any], str] | None = None,
+        ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+            return app.route(
+                path,
+                http_method=method,
+                name=name,
+                include_in_schema=include_in_schema,
+                sync_to_thread=sync_to_thread,
+                dependencies=dependencies,
+                guards=guards,
+                middleware=middleware,
+                tags=tags,
+                status_code=status_code,
+                media_type=media_type,
+                responses=responses,
+                exception_handlers=exception_handlers,
+                opt=opt,
+                parameters=parameters,
+                type_encoders=type_encoders,
+                auth=auth,
+                cache=cache,
+                cache_key_builder=cache_key_builder,
+            )
+
+        _register_verb.__name__ = func_name
+        _register_verb.__qualname__ = f"Vertebra.{func_name}"
+        _register_verb.__doc__ = doc
+        self._fn = _register_verb
+
+    @overload
+    def __get__(
+        self, obj: None, objtype: type["Vertebra"]
+    ) -> Callable[..., Callable[[Callable[..., Any]], Callable[..., Any]]]: ...
+
+    @overload
+    def __get__(self, obj: "Vertebra", objtype: type["Vertebra"] | None = None) -> _BoundAppVerbDecorator: ...
+
+    def __get__(self, obj: "Vertebra | None", objtype: type["Vertebra"] | None = None) -> Any:
+        if obj is None:
+            return self._fn
+        return types.MethodType(self._fn, obj)
 
 
 class Vertebra:
@@ -803,365 +900,14 @@ class Vertebra:
             cache_key_builder=cache_key_builder,
         )
 
-    def get(
-        self,
-        path: str,
-        *,
-        name: str | None = None,
-        include_in_schema: bool = True,
-        sync_to_thread: bool = False,
-        dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: "MiddlewareInput" = None,
-        tags: Sequence[str] = (),
-        status_code: int = 200,
-        media_type: str | None = None,
-        responses: ResponsesInput = None,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
-        opt: Mapping[str, Any] | None = None,
-        parameters: ParametersInput = None,
-        type_encoders: TypeEncodersInput = None,
-        auth: "AuthenticationPolicy | None" = None,
-        cache: CacheExpiration = False,
-        cache_key_builder: Callable[[Any], str] | None = None,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Register a GET handler."""
-        return self.route(
-            path,
-            http_method="GET",
-            name=name,
-            include_in_schema=include_in_schema,
-            sync_to_thread=sync_to_thread,
-            dependencies=dependencies,
-            guards=guards,
-            middleware=middleware,
-            tags=tags,
-            status_code=status_code,
-            media_type=media_type,
-            responses=responses,
-            exception_handlers=exception_handlers,
-            opt=opt,
-            parameters=parameters,
-            type_encoders=type_encoders,
-            auth=auth,
-            cache=cache,
-            cache_key_builder=cache_key_builder,
-        )
-
-    def post(
-        self,
-        path: str,
-        *,
-        name: str | None = None,
-        include_in_schema: bool = True,
-        sync_to_thread: bool = False,
-        dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: "MiddlewareInput" = None,
-        tags: Sequence[str] = (),
-        status_code: int = 200,
-        media_type: str | None = None,
-        responses: ResponsesInput = None,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
-        opt: Mapping[str, Any] | None = None,
-        parameters: ParametersInput = None,
-        type_encoders: TypeEncodersInput = None,
-        auth: "AuthenticationPolicy | None" = None,
-        cache: CacheExpiration = False,
-        cache_key_builder: Callable[[Any], str] | None = None,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Register a POST handler."""
-        return self.route(
-            path,
-            http_method="POST",
-            name=name,
-            include_in_schema=include_in_schema,
-            sync_to_thread=sync_to_thread,
-            dependencies=dependencies,
-            guards=guards,
-            middleware=middleware,
-            tags=tags,
-            status_code=status_code,
-            media_type=media_type,
-            responses=responses,
-            exception_handlers=exception_handlers,
-            opt=opt,
-            parameters=parameters,
-            type_encoders=type_encoders,
-            auth=auth,
-            cache=cache,
-            cache_key_builder=cache_key_builder,
-        )
-
-    def put(
-        self,
-        path: str,
-        *,
-        name: str | None = None,
-        include_in_schema: bool = True,
-        sync_to_thread: bool = False,
-        dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: "MiddlewareInput" = None,
-        tags: Sequence[str] = (),
-        status_code: int = 200,
-        media_type: str | None = None,
-        responses: ResponsesInput = None,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
-        opt: Mapping[str, Any] | None = None,
-        parameters: ParametersInput = None,
-        type_encoders: TypeEncodersInput = None,
-        auth: "AuthenticationPolicy | None" = None,
-        cache: CacheExpiration = False,
-        cache_key_builder: Callable[[Any], str] | None = None,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Register a PUT handler."""
-        return self.route(
-            path,
-            http_method="PUT",
-            name=name,
-            include_in_schema=include_in_schema,
-            sync_to_thread=sync_to_thread,
-            dependencies=dependencies,
-            guards=guards,
-            middleware=middleware,
-            tags=tags,
-            status_code=status_code,
-            media_type=media_type,
-            responses=responses,
-            exception_handlers=exception_handlers,
-            opt=opt,
-            parameters=parameters,
-            type_encoders=type_encoders,
-            auth=auth,
-            cache=cache,
-            cache_key_builder=cache_key_builder,
-        )
-
-    def delete(
-        self,
-        path: str,
-        *,
-        name: str | None = None,
-        include_in_schema: bool = True,
-        sync_to_thread: bool = False,
-        dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: "MiddlewareInput" = None,
-        tags: Sequence[str] = (),
-        status_code: int = 200,
-        media_type: str | None = None,
-        responses: ResponsesInput = None,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
-        opt: Mapping[str, Any] | None = None,
-        parameters: ParametersInput = None,
-        type_encoders: TypeEncodersInput = None,
-        auth: "AuthenticationPolicy | None" = None,
-        cache: CacheExpiration = False,
-        cache_key_builder: Callable[[Any], str] | None = None,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Register a DELETE handler."""
-        return self.route(
-            path,
-            http_method="DELETE",
-            name=name,
-            include_in_schema=include_in_schema,
-            sync_to_thread=sync_to_thread,
-            dependencies=dependencies,
-            guards=guards,
-            middleware=middleware,
-            tags=tags,
-            status_code=status_code,
-            media_type=media_type,
-            responses=responses,
-            exception_handlers=exception_handlers,
-            opt=opt,
-            parameters=parameters,
-            type_encoders=type_encoders,
-            auth=auth,
-            cache=cache,
-            cache_key_builder=cache_key_builder,
-        )
-
-    def patch(
-        self,
-        path: str,
-        *,
-        name: str | None = None,
-        include_in_schema: bool = True,
-        sync_to_thread: bool = False,
-        dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: "MiddlewareInput" = None,
-        tags: Sequence[str] = (),
-        status_code: int = 200,
-        media_type: str | None = None,
-        responses: ResponsesInput = None,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
-        opt: Mapping[str, Any] | None = None,
-        parameters: ParametersInput = None,
-        type_encoders: TypeEncodersInput = None,
-        auth: "AuthenticationPolicy | None" = None,
-        cache: CacheExpiration = False,
-        cache_key_builder: Callable[[Any], str] | None = None,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Register a PATCH handler."""
-        return self.route(
-            path,
-            http_method="PATCH",
-            name=name,
-            include_in_schema=include_in_schema,
-            sync_to_thread=sync_to_thread,
-            dependencies=dependencies,
-            guards=guards,
-            middleware=middleware,
-            tags=tags,
-            status_code=status_code,
-            media_type=media_type,
-            responses=responses,
-            exception_handlers=exception_handlers,
-            opt=opt,
-            parameters=parameters,
-            type_encoders=type_encoders,
-            auth=auth,
-            cache=cache,
-            cache_key_builder=cache_key_builder,
-        )
-
-    def head(
-        self,
-        path: str,
-        *,
-        name: str | None = None,
-        include_in_schema: bool = True,
-        sync_to_thread: bool = False,
-        dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: "MiddlewareInput" = None,
-        tags: Sequence[str] = (),
-        status_code: int = 200,
-        media_type: str | None = None,
-        responses: ResponsesInput = None,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
-        opt: Mapping[str, Any] | None = None,
-        parameters: ParametersInput = None,
-        type_encoders: TypeEncodersInput = None,
-        auth: "AuthenticationPolicy | None" = None,
-        cache: CacheExpiration = False,
-        cache_key_builder: Callable[[Any], str] | None = None,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Register a HEAD handler."""
-        return self.route(
-            path,
-            http_method="HEAD",
-            name=name,
-            include_in_schema=include_in_schema,
-            sync_to_thread=sync_to_thread,
-            dependencies=dependencies,
-            guards=guards,
-            middleware=middleware,
-            tags=tags,
-            status_code=status_code,
-            media_type=media_type,
-            responses=responses,
-            exception_handlers=exception_handlers,
-            opt=opt,
-            parameters=parameters,
-            type_encoders=type_encoders,
-            auth=auth,
-            cache=cache,
-            cache_key_builder=cache_key_builder,
-        )
-
-    def options(
-        self,
-        path: str,
-        *,
-        name: str | None = None,
-        include_in_schema: bool = True,
-        sync_to_thread: bool = False,
-        dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: "MiddlewareInput" = None,
-        tags: Sequence[str] = (),
-        status_code: int = 200,
-        media_type: str | None = None,
-        responses: ResponsesInput = None,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
-        opt: Mapping[str, Any] | None = None,
-        parameters: ParametersInput = None,
-        type_encoders: TypeEncodersInput = None,
-        auth: "AuthenticationPolicy | None" = None,
-        cache: CacheExpiration = False,
-        cache_key_builder: Callable[[Any], str] | None = None,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Register an OPTIONS handler."""
-        return self.route(
-            path,
-            http_method="OPTIONS",
-            name=name,
-            include_in_schema=include_in_schema,
-            sync_to_thread=sync_to_thread,
-            dependencies=dependencies,
-            guards=guards,
-            middleware=middleware,
-            tags=tags,
-            status_code=status_code,
-            media_type=media_type,
-            responses=responses,
-            exception_handlers=exception_handlers,
-            opt=opt,
-            parameters=parameters,
-            type_encoders=type_encoders,
-            auth=auth,
-            cache=cache,
-            cache_key_builder=cache_key_builder,
-        )
-
-    def query(
-        self,
-        path: str,
-        *,
-        name: str | None = None,
-        include_in_schema: bool = True,
-        sync_to_thread: bool = False,
-        dependencies: DependencyInput = None,
-        guards: Sequence[Callable[..., Any]] | None = None,
-        middleware: "MiddlewareInput" = None,
-        tags: Sequence[str] = (),
-        status_code: int = 200,
-        media_type: str | None = None,
-        responses: ResponsesInput = None,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
-        opt: Mapping[str, Any] | None = None,
-        parameters: ParametersInput = None,
-        type_encoders: TypeEncodersInput = None,
-        auth: "AuthenticationPolicy | None" = None,
-        cache: CacheExpiration = False,
-        cache_key_builder: Callable[[Any], str] | None = None,
-    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Register a QUERY handler."""
-        return self.route(
-            path,
-            http_method="QUERY",
-            name=name,
-            include_in_schema=include_in_schema,
-            sync_to_thread=sync_to_thread,
-            dependencies=dependencies,
-            guards=guards,
-            middleware=middleware,
-            tags=tags,
-            status_code=status_code,
-            media_type=media_type,
-            responses=responses,
-            exception_handlers=exception_handlers,
-            opt=opt,
-            parameters=parameters,
-            type_encoders=type_encoders,
-            auth=auth,
-            cache=cache,
-            cache_key_builder=cache_key_builder,
-        )
+    get = _AppVerbMethodDescriptor("GET", "get", "Register a GET handler.")
+    post = _AppVerbMethodDescriptor("POST", "post", "Register a POST handler.")
+    put = _AppVerbMethodDescriptor("PUT", "put", "Register a PUT handler.")
+    delete = _AppVerbMethodDescriptor("DELETE", "delete", "Register a DELETE handler.")
+    patch = _AppVerbMethodDescriptor("PATCH", "patch", "Register a PATCH handler.")
+    head = _AppVerbMethodDescriptor("HEAD", "head", "Register a HEAD handler.")
+    options = _AppVerbMethodDescriptor("OPTIONS", "options", "Register an OPTIONS handler.")
+    query = _AppVerbMethodDescriptor("QUERY", "query", "Register a QUERY handler.")
 
     def websocket(
         self,

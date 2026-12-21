@@ -8,6 +8,7 @@ use bytes::Bytes;
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use vertebra_core::transport::{BatchSnapshot, encode_headers_compact};
@@ -205,7 +206,7 @@ fn build_extensions_dict<'py>(py: Python<'py>, is_tls: bool) -> PyResult<Bound<'
     }
 }
 
-/// Lazy ASGI 3.0 scope with a 24-slot bitmask-tracked inline cache and freelist pooling.
+/// Lazy ASGI 3.0 scope with a 24-slot bitmask-tracked inline cache.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
     pyclass(mapping, name = "AsgiScope", freelist = 128, immutable_type)
@@ -465,16 +466,16 @@ impl AsgiScope {
 impl AsgiScope {
     #[new]
     #[pyo3(signature = (root_path=None))]
-    pub fn py_new(root_path: Option<String>) -> Self {
+    pub fn py_new<'py>(py: Python<'py>, root_path: Option<String>) -> PyResult<Bound<'py, Self>> {
         let snapshot = SyntheticRequest::build("GET", "/", None, b"", b"", 0, 0, "1.1");
-        Self::new(snapshot, 0, root_path.unwrap_or_default())
+        crate::request::new_gc_tracked(py, Self::new(snapshot, 0, root_path.unwrap_or_default()))
     }
 
     /// Construct a standalone `AsgiScope` directly from HTTP components for unit tests and direct dispatch.
     #[staticmethod]
     #[pyo3(signature = (*, method="GET", path="/", query_string="", headers=None, root_path="", http_version="1.1", scheme="http", body=None))]
-    pub fn from_parts(
-        py: Python<'_>,
+    pub fn from_parts<'py>(
+        py: Python<'py>,
         method: &str,
         path: &str,
         query_string: &str,
@@ -483,7 +484,7 @@ impl AsgiScope {
         http_version: &str,
         scheme: &str,
         body: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Bound<'py, Self>> {
         let raw_headers = encode_headers_compact(&headers.unwrap_or_default());
         let body_bytes = match body {
             Some(b) if !b.is_none() => crate::response::extract_buffer_bytes(py, b)?,
@@ -507,7 +508,7 @@ impl AsgiScope {
             PyString::new(py, decoded_path.as_ref()).into_any().unbind(),
         );
         scope.set_cached(6, PyBytes::new(py, path.as_bytes()).into_any().unbind());
-        Ok(scope)
+        crate::request::new_gc_tracked(py, scope)
     }
 
     #[staticmethod]
@@ -827,6 +828,44 @@ impl AsgiScope {
             self.batch.path(self.index),
             self.index
         )
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        let mut mask = self.populated_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(val) = self.get_cached(idx) {
+                visit.call(val)?;
+            }
+        }
+        visit.call(&self.state_cache)?;
+        visit.call(&self.lifespan_state)?;
+        if let Some(ref extras) = self.extras {
+            for val in extras.values() {
+                visit.call(val)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        let mut mask = self.populated_mask;
+        self.populated_mask = 0;
+        let state_cache = self.state_cache.take();
+        let lifespan_state = self.lifespan_state.take();
+        let extras = self.extras.take();
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            // SAFETY: Every set bit in `populated_mask` corresponds to an initialized
+            // `self.cached[idx]` slot (`idx < KNOWN_KEYS.len()`), and `self.populated_mask`
+            // was zeroed upfront so each slot is dropped at most once.
+            unsafe {
+                self.cached[idx].assume_init_drop();
+            }
+        }
+        drop((state_cache, lifespan_state, extras));
     }
 }
 

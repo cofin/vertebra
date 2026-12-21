@@ -1400,4 +1400,69 @@ describe("ACPClient", () => {
       (transport as unknown as { httpSseAbortController: AbortController | null }).httpSseAbortController,
     ).toBeNull();
   });
+
+  it("cancels unused HTTP response bodies and recovers frameDecodeQueue after a failed Blob frame", async () => {
+    const cancelled: string[] = [];
+    const fetchImpl: typeof fetch = vi.fn(async (_url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          cancel() {
+            cancelled.push(method);
+          },
+        }),
+        { status: 200, headers: { "acp-session-id": "s-drain" } },
+      );
+    });
+    const transport = new ACPHttpTransport({
+      url: "https://agent.example.com/acp",
+      fetchImpl,
+      requestTimeoutMs: 5000,
+      isClosedOrManuallyClosed: () => false,
+      nextRequestId: () => 1,
+      setPending: () => undefined,
+      takePending: () => undefined,
+      processDecodedPayload: () => undefined,
+      waitForNotificationQueue: async () => undefined,
+      reportProtocolError: () => undefined,
+      onSseOpened: () => undefined,
+      onSseExit: () => undefined,
+    });
+    await transport.sendHttpNotification("notifications/ping", {});
+    await transport.postHttpReply({ jsonrpc: "2.0", id: 1, result: {} });
+    await transport.sendHttpDeleteBestEffort("s-drain");
+    expect(cancelled).toEqual(["POST", "POST", "DELETE"]);
+
+    const sockets: FakeWebSocket[] = [];
+    const updates: string[] = [];
+    let protocolErrorCalls = 0;
+    const client = new ACPClient("wss://agent.example.com/acp", {
+      onUpdate: (u) => {
+        updates.push(chunkText(u) ?? "");
+      },
+      onProtocolError: () => {
+        protocolErrorCalls += 1;
+        if (protocolErrorCalls === 1) {
+          throw new Error("handler boom");
+        }
+      },
+      webSocketFactory: (url) => {
+        const s = new FakeWebSocket(url);
+        sockets.push(s);
+        return s;
+      },
+    });
+    const p = client.connect();
+    sockets[0]?.simulateOpen();
+    await p;
+
+    const brokenBlob = new Blob(["bad"]);
+    vi.spyOn(brokenBlob, "arrayBuffer").mockRejectedValueOnce(new Error("blob read error"));
+    const onMessage = sockets[0]?.onmessage;
+    onMessage?.call(sockets[0] as unknown as WebSocket, { data: brokenBlob } as MessageEvent);
+    sockets[0]?.simulateMessage(updateFrame("s1", "recovered"));
+    await flushMicrotasks(12);
+    expect(updates).toEqual(["recovered"]);
+    client.close();
+  });
 });

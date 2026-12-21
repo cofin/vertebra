@@ -1,9 +1,9 @@
 """SQLSpec extension, PEP 695 generic configurations, and zero-copy object storage integration."""
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
 from vertebra.extensions.sqlspec.adapters import __all__ as _ADAPTER_EXPORTS  # noqa: N812
-from vertebra.utils.module_loader import lazy_exports
+from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
     from vertebra.db.arrow import ArrowCursor
@@ -517,37 +517,27 @@ __all__ = (
     "register_storage_alias",
 )
 
-_ROOT_EXPORT_MAP: Final[dict[str, str]] = {
-    "ArrowFlightSerializer": "vertebra.extensions.sqlspec.storage",
-    "AsyncDriverAdapterBase": "vertebra.extensions.sqlspec.plugin",
-    "BrokerPlugin": "vertebra.extensions.sqlspec.plugin",
-    "BrokerRPCRequest": "vertebra.extensions.sqlspec.provider",
-    "BrokerRPCResponse": "vertebra.extensions.sqlspec.provider",
-    "ChangeFeedAsyncEventsBackend": "vertebra.extensions.sqlspec.events",
-    "ChangeFeedSyncEventsBackend": "vertebra.extensions.sqlspec.events",
-    "ChannelMessage": "vertebra.extensions.sqlspec.plugin",
-    "ObjectStoreBackend": "vertebra.extensions.sqlspec.storage",
-    "ProxyAsyncConfig": "vertebra.extensions.sqlspec.plugin",
-    "ProxyAsyncDriver": "vertebra.extensions.sqlspec.proxy",
-    "ProxyAsyncSessionContext": "vertebra.extensions.sqlspec.proxy",
-    "ProxySyncConfig": "vertebra.extensions.sqlspec.plugin",
-    "ProxySyncDriver": "vertebra.extensions.sqlspec.proxy",
-    "ProxySyncSessionContext": "vertebra.extensions.sqlspec.proxy",
-    "SQLSPEC_PLUGIN_PRIORITY": "vertebra.extensions.sqlspec.plugin",
-    "SQLSPEC_STATE_KEY": "vertebra.extensions.sqlspec.plugin",
-    "SQLSpecAsyncProvider": "vertebra.extensions.sqlspec.provider",
-    "SQLSpecPlugin": "vertebra.extensions.sqlspec.native",
-    "SQLSpecStore": "vertebra.extensions.sqlspec.store",
-    "SQLSpecSyncProvider": "vertebra.extensions.sqlspec.provider",
-    "SyncDriverAdapterBase": "vertebra.extensions.sqlspec.plugin",
-    "create_sqlspec_plugin": "vertebra.extensions.sqlspec.plugin",
-    "register_storage_alias": "vertebra.extensions.sqlspec.storage",
-}
-
-
-_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    **{name: ("vertebra.extensions.sqlspec.adapters", name) for name in _ADAPTER_EXPORTS if name in __all__},
-    **{name: (module_path, name) for name, module_path in _ROOT_EXPORT_MAP.items()},
-}
-
-__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)
+__getattr__, __dir__ = lazy_exports_from_submodules(
+    __name__,
+    __all__,
+    {
+        ".adapters": tuple(name for name in _ADAPTER_EXPORTS if name in __all__),
+        ".events": ("ChangeFeedAsyncEventsBackend", "ChangeFeedSyncEventsBackend"),
+        ".native": ("SQLSpecPlugin",),
+        ".plugin": (
+            "SQLSPEC_PLUGIN_PRIORITY",
+            "SQLSPEC_STATE_KEY",
+            "AsyncDriverAdapterBase",
+            "BrokerPlugin",
+            "ChannelMessage",
+            "ProxyAsyncConfig",
+            "ProxySyncConfig",
+            "SyncDriverAdapterBase",
+            "create_sqlspec_plugin",
+        ),
+        ".provider": ("BrokerRPCRequest", "BrokerRPCResponse", "SQLSpecAsyncProvider", "SQLSpecSyncProvider"),
+        ".proxy": ("ProxyAsyncDriver", "ProxyAsyncSessionContext", "ProxySyncDriver", "ProxySyncSessionContext"),
+        ".storage": ("ArrowFlightSerializer", "ObjectStoreBackend", "register_storage_alias"),
+        ".store": ("SQLSpecStore",),
+    },
+)

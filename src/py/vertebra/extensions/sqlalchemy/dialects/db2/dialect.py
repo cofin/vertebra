@@ -17,8 +17,6 @@ from vertebra.extensions.sqlalchemy.dialects.db2.reflection import DB2Reflection
 from vertebra.extensions.sqlalchemy.dialects.db2.types import DB2_ISCHEMA_NAMES
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from sqlalchemy.engine.interfaces import ExecutionContext, IsolationLevel
     from sqlalchemy.sql.schema import Sequence
     from sqlalchemy.sql.sqltypes import Integer
@@ -115,43 +113,6 @@ class DB2DialectBase(DB2ReflectionMixin):
     _disconnect_codes: ClassVar[frozenset[int]] = _DB2_DISCONNECT_CODES
     _non_disconnect_codes: ClassVar[frozenset[int]] = _DB2_NON_DISCONNECT_CODES
 
-    def is_disconnect(self, e: Exception, connection: Any = None, cursor: Any = None) -> bool:
-        """Return True when the Db2 exception indicates a lost session, honoring SQLCODE and SQLSTATE overrides."""
-        vendor_code = self._extract_error_code_for_disconnect(e)
-        sqlstate = _extract_db2_sqlstate(e)
-        if vendor_code is not None and vendor_code in self._non_disconnect_codes:
-            return False
-        if vendor_code is not None and vendor_code in self._disconnect_codes:
-            return True
-        if sqlstate is not None and sqlstate in self._non_disconnect_sqlstates:
-            return False
-        if sqlstate is not None and sqlstate in self._disconnect_sqlstates:
-            return True
-        parent_is_disconnect: Callable[[Exception, Any, Any], bool] = getattr(
-            super(),
-            "is_disconnect",
-            lambda _e, _c, _cur: False,
-        )
-        if parent_is_disconnect(e, connection, cursor):
-            return True
-        orig = getattr(e, "orig", None)
-        if orig is not None and orig is not e.__cause__ and isinstance(orig, Exception):
-            return parent_is_disconnect(orig, connection, cursor)
-        return False
-
-    def do_ping(self, dbapi_connection: Any) -> bool:
-        """Verify Db2 connection liveness via SYSIBM.SYSDUMMY1."""
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute(_DB2_SELECT_ONE)
-        finally:
-            cursor.close()
-        return True
-
-    def detect_autocommit_setting(self, dbapi_conn: Any) -> bool:
-        """Return the active DBAPI autocommit state."""
-        return bool(getattr(dbapi_conn, "autocommit", False))
-
     def get_isolation_level_values(self, dbapi_conn: Any) -> tuple["IsolationLevel", ...]:
         """Return supported IBM Db2 LUW isolation levels."""
         _ = dbapi_conn
@@ -208,9 +169,6 @@ class DB2DialectBase(DB2ReflectionMixin):
         finally:
             cursor.close()
 
-    def _extract_error_code_for_disconnect(self, e: Exception) -> int | None:
-        return _extract_db2_error_code(e)
-
 
 class SyncDB2Dialect(DB2DialectBase, _SyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 synchronous dialect for IBM Db2 LUW (+vtb / +vertebra)."""
@@ -225,30 +183,3 @@ class AsyncDB2Dialect(DB2DialectBase, _AsyncDialectMixin, DefaultDialect):
     driver = "vtb_async"
     is_async = True
     supports_statement_cache = True
-
-
-def _extract_db2_error_code(exc_obj: BaseException) -> int | None:
-    for candidate in (exc_obj, getattr(exc_obj, "orig", None), exc_obj.__cause__):
-        if candidate is None:
-            continue
-        for attr in ("vendor_code", "sqlcode", "errno", "code"):
-            raw = getattr(candidate, attr, None)
-            if isinstance(raw, int) and not isinstance(raw, bool):
-                return raw
-            if isinstance(raw, str):
-                stripped = raw.strip()
-                if stripped.lstrip("+-").isdigit():
-                    return int(stripped)
-    return None
-
-
-def _extract_db2_sqlstate(exc_obj: BaseException) -> str | None:
-    for candidate in (exc_obj, getattr(exc_obj, "orig", None), exc_obj.__cause__):
-        if candidate is None:
-            continue
-        raw = getattr(candidate, "sqlstate", None)
-        if raw is not None:
-            normalized = str(raw).strip().upper()
-            if normalized:
-                return normalized
-    return None

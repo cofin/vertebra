@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 from vertebra.extensions.sqlalchemy.dialects._base import (
     _AsyncDialectMixin,
+    _inspect_driver_server_version,
+    _parse_version_tuple,
     _SyncDialectMixin,
 )
 from vertebra.extensions.sqlalchemy.types import OracleVector, StructuredJSON
@@ -40,25 +42,7 @@ _ORACLE_DISCONNECT_PHRASES: tuple[str, ...] = (
 
 def _parse_oracle_version(raw: Any) -> tuple[int, ...] | None:
     """Parse an Oracle version tuple or version string into integer components."""
-    if raw is None:
-        return None
-    if isinstance(raw, (tuple, list)):
-        parts: list[int] = []
-        for item in raw:
-            if isinstance(item, int) and not isinstance(item, bool):
-                parts.append(item)
-            elif isinstance(item, str) and item.strip().isdigit():
-                parts.append(int(item.strip()))
-            else:
-                return None
-        return tuple(parts) if parts else None
-    text = str(raw).strip()
-    if not text:
-        return None
-    match = re.match(r"^\s*(\d+(?:\.\d+)*)", text)
-    if match is None:
-        return None
-    return tuple(int(part) for part in match.group(1).split("."))
+    return _parse_version_tuple(raw)
 
 
 def _extract_out_var_values(var: Any, *, rowcount: int) -> list[Any]:
@@ -211,22 +195,9 @@ class _OracleDialectMixin:
 
     def _get_server_version_info(self, connection: Any) -> tuple[int, ...]:
         """Resolve Oracle server_version_info from connection metadata or product_component_version."""
-        raw_conn = getattr(getattr(connection, "connection", None), "dbapi_connection", None)
-        if raw_conn is not None:
-            get_driver_fn = getattr(self, "get_driver_connection", None)
-            driver_conn = get_driver_fn(raw_conn) if callable(get_driver_fn) else raw_conn
-            candidates = (
-                raw_conn,
-                driver_conn,
-                getattr(driver_conn, "driver", None),
-                getattr(driver_conn, "_driver", None),
-            )
-            for candidate in candidates:
-                if candidate is None:
-                    continue
-                parsed = _parse_oracle_version(getattr(candidate, "server_version_info", None))
-                if parsed is not None:
-                    return parsed
+        driver_ver = _inspect_driver_server_version(connection, _parse_oracle_version, dialect=self)
+        if driver_ver is not None:
+            return driver_ver
 
         raw_version = connection.exec_driver_sql(_ORACLE_VERSION_QUERY).scalar()
         parsed = _parse_oracle_version(raw_version)

@@ -85,44 +85,25 @@ impl SseEvent {
     /// Encode this event into `dst`, substituting `override_id` when provided.
     fn encode_into_with_id(&self, dst: &mut BytesMut, override_id: Option<&str>) {
         if let Some(ref comment) = self.comment {
-            for_each_whatwg_line(comment, |line| {
-                dst.extend_from_slice(b": ");
-                dst.extend_from_slice(line.as_bytes());
-                dst.extend_from_slice(b"\r\n");
-            });
+            for_each_whatwg_line(comment, |line| push_sse_line(dst, b": ", line));
         }
-
         if let Some(id) = override_id.or(self.id.as_deref()) {
             let clean_id = sanitize_header_field(id);
             if !clean_id.is_empty() {
-                dst.extend_from_slice(b"id: ");
-                dst.extend_from_slice(clean_id.as_bytes());
-                dst.extend_from_slice(b"\r\n");
+                push_sse_line(dst, b"id: ", &clean_id);
             }
         }
-
         if let Some(ref event) = self.event {
             let clean_event = sanitize_header_field(event);
             if !clean_event.is_empty() {
-                dst.extend_from_slice(b"event: ");
-                dst.extend_from_slice(clean_event.as_bytes());
-                dst.extend_from_slice(b"\r\n");
+                push_sse_line(dst, b"event: ", &clean_event);
             }
         }
-
         if let Some(retry_ms) = self.retry_ms {
             let retry_buf = itoa_buf(retry_ms);
-            dst.extend_from_slice(b"retry: ");
-            dst.extend_from_slice(retry_buf.as_str().as_bytes());
-            dst.extend_from_slice(b"\r\n");
+            push_sse_line(dst, b"retry: ", retry_buf.as_str());
         }
-
-        for_each_whatwg_line(&self.data, |line| {
-            dst.extend_from_slice(b"data: ");
-            dst.extend_from_slice(line.as_bytes());
-            dst.extend_from_slice(b"\r\n");
-        });
-
+        for_each_whatwg_line(&self.data, |line| push_sse_line(dst, b"data: ", line));
         dst.extend_from_slice(b"\r\n");
     }
 
@@ -137,6 +118,13 @@ impl SseEvent {
     pub fn encode(&self) -> Bytes {
         self.encode_with_id(None)
     }
+}
+
+#[inline]
+fn push_sse_line(dst: &mut BytesMut, prefix: &[u8], value: &str) {
+    dst.extend_from_slice(prefix);
+    dst.extend_from_slice(value.as_bytes());
+    dst.extend_from_slice(b"\r\n");
 }
 
 /// Strip `\r`, `\n`, and `\0` from single-line SSE header fields (`id`, `event`)
@@ -156,26 +144,14 @@ fn sanitize_header_field(raw: &str) -> Cow<'_, str> {
 fn for_each_whatwg_line(input: &str, mut f: impl FnMut(&str)) {
     let bytes = input.as_bytes();
     let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                f(&input[start..i]);
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                start = i;
-            }
-            b'\n' => {
-                f(&input[start..i]);
-                i += 1;
-                start = i;
-            }
-            _ => {
-                i += 1;
-            }
+    for index in memchr::memchr2_iter(b'\r', b'\n', bytes) {
+        if index < start {
+            continue;
+        }
+        f(&input[start..index]);
+        start = index + 1;
+        if bytes[index] == b'\r' && bytes.get(start) == Some(&b'\n') {
+            start += 1;
         }
     }
     f(&input[start..]);
@@ -564,10 +540,36 @@ pub enum AttachOutcome {
 /// Returns `true` when the notice was accepted; `false` queues it for the next sweep.
 pub type DetachSink = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
+enum EventName {
+    Empty,
+    Message,
+    Custom(Box<str>),
+}
+
+impl EventName {
+    #[inline]
+    fn from_str(value: &str) -> Self {
+        match value {
+            "" => Self::Empty,
+            "message" => Self::Message,
+            other => Self::Custom(other.into()),
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Message => "message",
+            Self::Custom(name) => name,
+        }
+    }
+}
+
 struct ScopedEntry {
     seq: u64,
-    id: Box<str>,
-    event: Box<str>,
+    id: EventId,
+    event: EventName,
     data: Bytes,
     frame: Bytes,
     terminal: bool,
@@ -635,8 +637,21 @@ struct ScopedRing {
     applied: SeqWindow,
 }
 
+const MAX_RECYCLED_FRAME_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct PublishState {
+    /// Mirror of `ScopedRing::applied` guarded by `ScopedTopic::publish` so publishers
+    /// can assign `seq` and encode frames outside `ring.write()` without exposing an
+    /// uncommitted sequence to `attach()` or `entries_unseen()`.
+    applied: SeqWindow,
+    recycled: Option<Arc<ScopedEntry>>,
+}
+
 struct ScopedTopic {
     owner: Mutex<Box<str>>,
+    /// Serializes publishers ahead of `ring.write()` (lock order: `publish` -> `ring`).
+    publish: Mutex<PublishState>,
     ring: RwLock<ScopedRing>,
     capacity: AtomicUsize,
     /// Set by `Configure` or by an attach that creates the topic; a topic an event
@@ -663,6 +678,7 @@ impl ScopedTopic {
         let (tx, _) = broadcast::channel(queue.max(16));
         Self {
             owner: Mutex::new(owner.into()),
+            publish: Mutex::new(PublishState::default()),
             ring: RwLock::new(ScopedRing {
                 entries: VecDeque::with_capacity(capacity.min(64)),
                 applied: SeqWindow::default(),
@@ -963,12 +979,18 @@ impl SubscriberPlan {
         if self.prefix.is_empty() && self.suffix.is_empty() {
             return entry.frame.clone();
         }
+        let event = entry.event.as_str();
         let mut dst = BytesMut::with_capacity(
-            entry.data.len() + self.prefix.len() + self.suffix.len() + entry.id.len() + 32,
+            entry.data.len()
+                + self.prefix.len()
+                + self.suffix.len()
+                + entry.id.as_str().len()
+                + event.len()
+                + 32,
         );
         encode_frame(
-            &entry.id,
-            &entry.event,
+            entry.id.as_str(),
+            event,
             &[&self.prefix, &entry.data, &self.suffix],
             &mut dst,
         );
@@ -1097,7 +1119,14 @@ impl SseHub {
                 }
             }
             TopicOpKind::End => {
-                if let Some(topic) = state.topics.get(op.topic) {
+                if let Some(topic) = state
+                    .topics
+                    .get(op.topic)
+                    .map(|entry| Arc::clone(entry.value()))
+                {
+                    let mut pub_state =
+                        topic.publish.lock().unwrap_or_else(PoisonError::into_inner);
+                    pub_state.recycled = None;
                     let _ring = topic.ring.write().unwrap_or_else(PoisonError::into_inner);
                     topic.closed.store(true, Ordering::Release);
                     let _ = topic.tx.send(HubSignal::End);
@@ -1111,45 +1140,106 @@ impl SseHub {
                     return;
                 };
                 let terminal = op.kind == TopicOpKind::Terminal;
-                let mut ring = topic.ring.write().unwrap_or_else(PoisonError::into_inner);
+                let mut pub_state = topic.publish.lock().unwrap_or_else(PoisonError::into_inner);
                 let seq = if op.seq == 0 {
-                    ring.applied.last + 1
+                    pub_state.applied.last + 1
                 } else {
                     op.seq
                 };
-                if !ring.applied.insert(seq) {
+                if pub_state.applied.contains(seq) {
                     return;
                 }
-                let seq_id = itoa_buf(seq);
-                let id: &str = if op.id.is_empty() && op.assign_id {
-                    seq_id.as_str()
+                let id = if op.id.is_empty() && op.assign_id {
+                    EventId::Seq(itoa_buf(seq))
                 } else {
-                    op.id
+                    EventId::Custom(op.id.into())
                 };
-                let mut frame =
-                    BytesMut::with_capacity(data.len() + id.len() + op.event.len() + 24);
-                encode_frame(id, op.event, &[&data], &mut frame);
-                let entry = Arc::new(ScopedEntry {
-                    seq,
-                    id: id.into(),
-                    event: op.event.into(),
-                    data,
-                    frame: frame.freeze(),
-                    terminal,
-                    pause: op.pause,
-                });
+                let newline_count = memchr::memchr2_iter(b'\n', b'\r', &data).count();
+                let needed = data
+                    .len()
+                    .saturating_add(newline_count.saturating_mul(6))
+                    .saturating_add(id.as_str().len())
+                    .saturating_add(op.event.len())
+                    .saturating_add(32);
+                // Encode outside `ring.write()` so `attach` and lagging-subscriber replay
+                // reads do not stall behind frame encoding or buffer allocation.
+                // Subscribers may retain either the entry or the encoded frame, so reuse
+                // only uniquely owned `Arc<ScopedEntry>` slots and comparable-size buffers.
+                let entry = if let Some(mut arc) = pub_state.recycled.take()
+                    && let Some(slot) = Arc::get_mut(&mut arc)
+                {
+                    let mut frame = std::mem::take(&mut slot.frame)
+                        .try_into_mut()
+                        .ok()
+                        .filter(|buf| {
+                            buf.capacity() >= needed && buf.capacity() <= needed.saturating_mul(2)
+                        })
+                        .unwrap_or_else(|| BytesMut::with_capacity(needed));
+                    frame.clear();
+                    encode_single_frame(id.as_str(), op.event, &data, newline_count, &mut frame);
+                    slot.seq = seq;
+                    slot.id = id;
+                    slot.event = EventName::from_str(op.event);
+                    slot.data = data;
+                    slot.frame = frame.freeze();
+                    slot.terminal = terminal;
+                    slot.pause = op.pause;
+                    arc
+                } else {
+                    let mut frame = BytesMut::with_capacity(needed);
+                    encode_single_frame(id.as_str(), op.event, &data, newline_count, &mut frame);
+                    Arc::new(ScopedEntry {
+                        seq,
+                        id,
+                        event: EventName::from_str(op.event),
+                        data,
+                        frame: frame.freeze(),
+                        terminal,
+                        pause: op.pause,
+                    })
+                };
                 let capacity = topic.capacity.load(Ordering::Relaxed).max(1);
-                while ring.entries.len() >= capacity {
-                    ring.entries.pop_front();
-                    topic.evicted.store(true, Ordering::Release);
+                let mut evicted = None;
+                {
+                    let mut ring = topic.ring.write().unwrap_or_else(PoisonError::into_inner);
+                    let inserted = ring.applied.insert(seq);
+                    debug_assert!(inserted);
+                    if ring.entries.len() >= capacity {
+                        topic.evicted.store(true, Ordering::Release);
+                        while ring.entries.len() > capacity {
+                            ring.entries.pop_front();
+                        }
+                        // Deliver a late event live but retain the newest sequences.
+                        if ring.entries.front().is_some_and(|first| first.seq < seq) {
+                            evicted = ring.entries.pop_front();
+                        }
+                    }
+                    if seq == ring.applied.last {
+                        ring.entries.push_back(Arc::clone(&entry));
+                    } else if ring.entries.len() < capacity {
+                        let position = ring.entries.partition_point(|retained| retained.seq < seq);
+                        ring.entries.insert(position, Arc::clone(&entry));
+                    }
+                    if terminal {
+                        topic.closed.store(true, Ordering::Release);
+                    }
+                    let _ = topic.tx.send(HubSignal::Entry(entry));
                 }
-                let position = ring.entries.partition_point(|retained| retained.seq < seq);
-                ring.entries.insert(position, Arc::clone(&entry));
-                if terminal {
-                    topic.closed.store(true, Ordering::Release);
+                pub_state.applied.insert(seq);
+                if !terminal
+                    && !topic.closed.load(Ordering::Acquire)
+                    && let Some(mut old) = evicted
+                    && let Some(slot) = Arc::get_mut(&mut old)
+                {
+                    slot.data = Bytes::new();
+                    slot.event = EventName::Empty;
+                    slot.id = EventId::Seq(itoa_buf(0));
+                    if slot.frame.len() > MAX_RECYCLED_FRAME_BYTES {
+                        slot.frame = Bytes::new();
+                    }
+                    pub_state.recycled = Some(old);
                 }
-                let _ = topic.tx.send(HubSignal::Entry(entry));
-                drop(ring);
+                drop(pub_state);
                 topic
                     .last_activity_ms
                     .store(state.now_ms(), Ordering::Relaxed);
@@ -1245,7 +1335,11 @@ impl SseHub {
                     ReplayMode::Live => (ring.entries.len(), false),
                     ReplayMode::Retained => (0, evicted),
                     ReplayMode::Cursor => {
-                        match ring.entries.iter().rposition(|e| *e.id == *request.cursor) {
+                        match ring
+                            .entries
+                            .iter()
+                            .rposition(|e| e.id.as_str() == request.cursor)
+                        {
                             Some(pos) => (pos + 1, false),
                             None => (ring.entries.len(), !ring.entries.is_empty() || evicted),
                         }
@@ -1426,6 +1520,28 @@ fn push_clean_field(dst: &mut BytesMut, name: &[u8], value: &str) {
     dst.extend_from_slice(b"\n");
 }
 
+fn encode_single_frame(
+    id: &str,
+    event: &str,
+    data: &[u8],
+    newline_count: usize,
+    dst: &mut BytesMut,
+) {
+    if newline_count == 0 && !data.is_empty() {
+        if !id.is_empty() {
+            push_clean_field(dst, b"id: ", id);
+        }
+        if !event.is_empty() && event != "message" {
+            push_clean_field(dst, b"event: ", event);
+        }
+        dst.extend_from_slice(b"data: ");
+        dst.extend_from_slice(data);
+        dst.extend_from_slice(b"\n\n");
+        return;
+    }
+    encode_frame(id, event, &[data], dst);
+}
+
 /// Encode one scoped SSE frame into `dst`, byte for byte equal to the Python
 /// `SseFrame.encode()` output for the same id, event, and concatenated data.
 ///
@@ -1489,6 +1605,141 @@ mod tests {
             text,
             ": trace-1\r\n: trace-2\r\nid: 42\r\nevent: chat.message\r\nretry: 3000\r\ndata: line-1\r\ndata: line-2\r\ndata: line-3\r\ndata: line-4\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn scoped_eviction_preserves_outstanding_frames_and_sequence_order() {
+        let hub = SseHub::new(2, Duration::from_secs(60));
+        let mut config = TopicOp::new(TopicOpKind::Configure, "ordered");
+        config.replay_capacity = 2;
+        hub.apply(config, Bytes::new());
+        let publish = |seq| {
+            let mut op = TopicOp::new(TopicOpKind::Event, "ordered");
+            op.assign_id = true;
+            op.seq = seq;
+            hub.apply(op, Bytes::from_static(b"x"));
+        };
+        publish(1);
+        let topic = hub.scoped.topics.get("ordered").unwrap().clone();
+        let held = topic.ring.read().unwrap().entries[0].frame.clone();
+        for seq in [2, 4, 3] {
+            publish(seq);
+        }
+        assert_eq!(held.as_ref(), b"id: 1\ndata: x\n\n");
+        let ring = topic.ring.read().unwrap();
+        assert_eq!(ring.entries.len(), 2);
+        assert_eq!(ring.entries[0].frame.as_ref(), b"id: 3\ndata: x\n\n");
+        assert_eq!(ring.entries[1].frame.as_ref(), b"id: 4\ndata: x\n\n");
+    }
+
+    #[test]
+    fn scoped_publish_reuses_evicted_arc_and_encodes_multiline_without_event_alloc() {
+        let hub = SseHub::new(1, Duration::from_secs(60));
+        let mut config = TopicOp::new(TopicOpKind::Configure, "reuse");
+        config.replay_capacity = 1;
+        hub.apply(config, Bytes::new());
+
+        let publish = |event: &str, body: &'static [u8]| {
+            let mut op = TopicOp::new(TopicOpKind::Event, "reuse");
+            op.assign_id = true;
+            op.event = event;
+            hub.apply(op, Bytes::from_static(body));
+        };
+
+        publish("", b"a\nb\r\nc\rd");
+        let topic = hub.scoped.topics.get("reuse").unwrap().clone();
+        let first_ptr = {
+            let ring = topic.ring.read().unwrap();
+            assert!(matches!(ring.entries[0].event, EventName::Empty));
+            assert_eq!(
+                ring.entries[0].frame.as_ref(),
+                b"id: 1\ndata: a\ndata: b\ndata: c\ndata: d\n\n"
+            );
+            Arc::as_ptr(&ring.entries[0])
+        };
+
+        // Publishing seq 2 evicts seq 1 into the recycled slot; seq 3 reuses its Arc in place.
+        publish("message", b"plain");
+        {
+            let ring = topic.ring.read().unwrap();
+            assert!(matches!(ring.entries[0].event, EventName::Message));
+            assert_eq!(ring.entries[0].frame.as_ref(), b"id: 2\ndata: plain\n\n");
+        }
+        publish("custom", b"a\nb\nc\nd");
+        {
+            let ring = topic.ring.read().unwrap();
+            assert_eq!(Arc::as_ptr(&ring.entries[0]), first_ptr);
+            assert!(matches!(ring.entries[0].event, EventName::Custom(_)));
+            assert_eq!(
+                ring.entries[0].frame.as_ref(),
+                b"id: 3\nevent: custom\ndata: a\ndata: b\ndata: c\ndata: d\n\n"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_publish_drops_recycled_on_end_terminal_and_oversized_frame() {
+        let hub = SseHub::new(1, Duration::from_secs(60));
+        let mut config = TopicOp::new(TopicOpKind::Configure, "recycle-bounds");
+        config.replay_capacity = 1;
+        hub.apply(config, Bytes::new());
+        let topic = hub.scoped.topics.get("recycle-bounds").unwrap().clone();
+
+        let big = Bytes::from(vec![b'a'; MAX_RECYCLED_FRAME_BYTES + 1]);
+        hub.apply(TopicOp::new(TopicOpKind::Event, "recycle-bounds"), big);
+        hub.apply(
+            TopicOp::new(TopicOpKind::Event, "recycle-bounds"),
+            Bytes::from_static(b"small"),
+        );
+        {
+            let pub_state = topic.publish.lock().unwrap();
+            let recycled = pub_state.recycled.as_ref().expect("slot recycled");
+            assert!(recycled.frame.is_empty());
+        }
+
+        hub.apply(
+            TopicOp::new(TopicOpKind::Event, "recycle-bounds"),
+            Bytes::from_static(b"next"),
+        );
+        assert!(
+            !topic
+                .publish
+                .lock()
+                .unwrap()
+                .recycled
+                .as_ref()
+                .expect("small slot recycled")
+                .frame
+                .is_empty()
+        );
+
+        hub.apply(
+            TopicOp::new(TopicOpKind::End, "recycle-bounds"),
+            Bytes::new(),
+        );
+        assert!(topic.closed.load(Ordering::Acquire));
+        assert!(topic.publish.lock().unwrap().recycled.is_none());
+
+        hub.apply(
+            TopicOp::new(TopicOpKind::Event, "recycle-bounds"),
+            Bytes::from_static(b"after-end"),
+        );
+        assert!(topic.publish.lock().unwrap().recycled.is_none());
+
+        let mut term_cfg = TopicOp::new(TopicOpKind::Configure, "recycle-term");
+        term_cfg.replay_capacity = 1;
+        hub.apply(term_cfg, Bytes::new());
+        let term_topic = hub.scoped.topics.get("recycle-term").unwrap().clone();
+        hub.apply(
+            TopicOp::new(TopicOpKind::Event, "recycle-term"),
+            Bytes::from_static(b"first"),
+        );
+        hub.apply(
+            TopicOp::new(TopicOpKind::Terminal, "recycle-term"),
+            Bytes::from_static(b"done"),
+        );
+        assert!(term_topic.closed.load(Ordering::Acquire));
+        assert!(term_topic.publish.lock().unwrap().recycled.is_none());
     }
 
     #[test]

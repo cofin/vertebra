@@ -16,7 +16,7 @@ use vertebra_db::arrow_ffi::ArrowFfiInput;
 
 use crate::arrow_bridge::{
     ArrowResultPayload, execute_load_from_arrow, execute_load_from_arrow_input,
-    execute_select_to_arrow,
+    execute_select_to_arrow, execute_select_to_arrow_named,
 };
 use crate::config::SqliteClientConfig;
 use crate::errors::SqliteClientError;
@@ -234,9 +234,18 @@ impl WorkerSlot {
         params: &BoundParams,
         is_insert: impl FnOnce() -> bool,
         json_columns: Option<&mut Vec<JsonColumn>>,
+        max_materialized_rows: Option<usize>,
     ) -> Result<StatementOutcome, SqliteClientError> {
         self.with_conn(op_id, |conn, cache| {
-            let res = run_statement(conn, cache, sql, params, is_insert, json_columns);
+            let res = run_statement(
+                conn,
+                cache,
+                sql,
+                params,
+                is_insert,
+                json_columns,
+                max_materialized_rows,
+            );
             if res.is_ok()
                 && let Some(lr) = self.last_rowid.as_ref()
             {
@@ -436,6 +445,7 @@ fn execute_many_statement(
 
 fn collect_rows(
     stmt: &mut rusqlite::Statement<'_>,
+    max_materialized_rows: Option<usize>,
 ) -> Result<Vec<Vec<SqliteValue>>, SqliteClientError> {
     let result = (|| {
         let mut rows_out = Vec::new();
@@ -443,6 +453,16 @@ fn collect_rows(
         // SQLite can reprepare a cached statement on its first step after a schema change.
         let mut col_count = 0;
         while let Some(row) = rows.next().map_err(SqliteClientError::from_rusqlite)? {
+            if max_materialized_rows.is_some_and(|limit| rows_out.len() >= limit) {
+                // Keep stepping without decoding cells so RETURNING writes, lastrowid,
+                // and late-row errors still complete.
+                while rows
+                    .next()
+                    .map_err(SqliteClientError::from_rusqlite)?
+                    .is_some()
+                {}
+                break;
+            }
             if col_count == 0 {
                 col_count = row.as_ref().column_count();
             }
@@ -473,7 +493,7 @@ fn fetch_all_query(
         return Err(err);
     }
 
-    let rows_out = collect_rows(&mut stmt)?;
+    let rows_out = collect_rows(&mut stmt, None)?;
     if !stmt.readonly() && invalidates_sqlite_schema(sql) {
         cache.bump_schema_epoch();
     }
@@ -491,6 +511,7 @@ fn run_statement(
     params: &BoundParams,
     is_insert: impl FnOnce() -> bool,
     json_columns: Option<&mut Vec<JsonColumn>>,
+    max_materialized_rows: Option<usize>,
 ) -> Result<StatementOutcome, SqliteClientError> {
     let mut stmt = conn
         .prepare_cached(sql)
@@ -502,7 +523,7 @@ fn run_statement(
 
     let read_only = stmt.readonly();
     let before = conn.total_changes();
-    let rows_out = collect_rows(&mut stmt)?;
+    let rows_out = collect_rows(&mut stmt, max_materialized_rows)?;
     if !read_only && invalidates_sqlite_schema(sql) {
         cache.bump_schema_epoch();
     }
@@ -544,17 +565,17 @@ pub(crate) fn execute_on_conn(
     params: &BoundParams,
 ) -> Result<usize, SqliteClientError> {
     let mut cache = ColumnNameCache::default();
-    let outcome = run_statement(conn, &mut cache, sql, params, || false, None)?;
+    let outcome = run_statement(conn, &mut cache, sql, params, || false, None, None)?;
     Ok(usize::try_from(outcome.rowcount).unwrap_or(0))
 }
 
-pub(crate) fn select_to_arrow_on_conn(
+pub(crate) fn select_to_arrow_named_on_conn(
     conn: &mut Connection,
     sql: &str,
     params: &BoundParams,
     batch_size: usize,
 ) -> Result<ArrowResultPayload, SqliteClientError> {
-    execute_select_to_arrow(conn, sql, params, batch_size, None)
+    execute_select_to_arrow_named(conn, sql, params, batch_size, None)
 }
 
 fn execute_pipeline_internal(
@@ -1164,16 +1185,18 @@ impl SqlitePool {
         sql: &str,
         params: BoundParams,
     ) -> Result<StatementOutcome, SqliteClientError> {
-        self.run_with_json_columns(op_id, sql, params, None)
+        self.run_with_json_columns(op_id, sql, params, None, None)
     }
 
-    /// Collect declared JSON types only for projections that use this metadata.
+    /// Collect declared JSON types only for projections that use this metadata, and optionally
+    /// cap how many rows are materialized while still stepping the statement to completion.
     pub(crate) fn run_with_json_columns(
         &self,
         op_id: u64,
         sql: &str,
         params: BoundParams,
         json_columns: Option<&mut Vec<JsonColumn>>,
+        max_materialized_rows: Option<usize>,
     ) -> Result<StatementOutcome, SqliteClientError> {
         self.ensure_open(op_id)?;
         let reader_eligible =
@@ -1196,6 +1219,7 @@ impl SqlitePool {
                 )
             },
             json_columns,
+            max_materialized_rows,
         )
     }
 
@@ -1290,6 +1314,17 @@ impl SqlitePool {
         self.select_to_arrow_with_op_id_and_schema(op_id, sql, params, batch_size, None)
     }
 
+    /// Select to named-only Arrow shared memory using a caller-allocated `op_id`.
+    pub(crate) fn select_to_arrow_named_with_op_id(
+        &self,
+        op_id: u64,
+        sql: String,
+        params: BoundParams,
+        batch_size: usize,
+    ) -> Result<ArrowResultPayload, SqliteClientError> {
+        self.select_to_arrow_inner(op_id, sql, params, batch_size, None, true)
+    }
+
     /// Select to Arrow shared memory using a caller-allocated `op_id` and schema hints.
     pub fn select_to_arrow_with_op_id_and_schema(
         &self,
@@ -1299,10 +1334,26 @@ impl SqlitePool {
         batch_size: usize,
         schema_hints: Option<&[(String, DataType)]>,
     ) -> Result<ArrowResultPayload, SqliteClientError> {
+        self.select_to_arrow_inner(op_id, sql, params, batch_size, schema_hints, false)
+    }
+
+    fn select_to_arrow_inner(
+        &self,
+        op_id: u64,
+        sql: String,
+        params: BoundParams,
+        batch_size: usize,
+        schema_hints: Option<&[(String, DataType)]>,
+        named_only: bool,
+    ) -> Result<ArrowResultPayload, SqliteClientError> {
         let is_ro = self.statement_facts(&sql).read_only;
         let run = |slot: &WorkerSlot| {
             slot.with_conn(op_id, |conn, _| {
-                execute_select_to_arrow(conn, &sql, &params, batch_size, schema_hints)
+                if named_only {
+                    execute_select_to_arrow_named(conn, &sql, &params, batch_size, schema_hints)
+                } else {
+                    execute_select_to_arrow(conn, &sql, &params, batch_size, schema_hints)
+                }
             })
         };
         if is_ro {
@@ -1514,6 +1565,7 @@ mod tests {
                 &BoundParams::Empty,
                 || false,
                 Some(&mut kinds),
+                None,
             )
             .unwrap();
             (outcome, kinds)
@@ -1904,7 +1956,7 @@ mod tests {
             .writer
             .with_conn(op_run, |conn, cache| {
                 assert!(pool.cancel_operation(op_run));
-                run_statement(conn, cache, sql, &big_params, || false, None)
+                run_statement(conn, cache, sql, &big_params, || false, None, None)
             })
             .expect_err("interrupted run_statement must fail");
         assert!(matches!(

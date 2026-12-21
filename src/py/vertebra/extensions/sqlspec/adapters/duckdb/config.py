@@ -235,22 +235,17 @@ class _DuckDBConfigMixin(_AdapterLifecycleMixin):
             self._validate_replica_config(self.connection_config, merged_check, primary_driver_cfg=primary_cfg)
             return raw
 
-        meta: dict[str, Any] = {}
-        conn_updates: dict[str, Any] = {}
-        for key, value in raw.items():
-            if key in self._DERIVE_META_KEYS:
-                meta[key] = value
-            else:
-                conn_updates[key] = value
-        if "read_only" not in conn_updates:
-            conn_updates["read_only"] = True
+        meta = self._build_mapping_replica_overrides(raw)
+        conn_updates = dict(meta.get("connection_config_overrides", {}))
+        conn_updates.setdefault("read_only", True)
         if "database" in conn_updates and "path" not in conn_updates:
             conn_updates["path"] = str(conn_updates["database"])
         elif "path" in conn_updates and "database" not in conn_updates:
             conn_updates["database"] = str(conn_updates["path"])
 
-        merged_check = {**self.connection_config, **conn_updates}
-        self._validate_replica_config(self.connection_config, merged_check, primary_driver_cfg=primary_cfg)
+        self._validate_replica_config(
+            self.connection_config, {**self.connection_config, **conn_updates}, primary_driver_cfg=primary_cfg
+        )
         meta["connection_config_overrides"] = conn_updates
         return meta
 
@@ -278,8 +273,6 @@ class _DuckDBConfigMixin(_AdapterLifecycleMixin):
             else:
                 raw_conn.setdefault("database", stripped)
 
-        resolved_share_pool = cls._resolve_share_pool(share_pool, raw_conn)
-
         features: dict[str, Any] = dict(driver_features) if isinstance(driver_features, Mapping) else {}
         if reset_session_on_release is not None:
             features["reset_session_on_release"] = bool(reset_session_on_release)
@@ -294,6 +287,22 @@ class _DuckDBConfigMixin(_AdapterLifecycleMixin):
                 filtered_kwargs[key] = value
                 raw_conn[key] = value
 
+        explicit_cfg = config if isinstance(config, DuckDBConfig) else None
+        share_pool_conn = raw_conn
+        if (
+            explicit_cfg is not None
+            and "database" not in raw_conn
+            and "path" not in raw_conn
+            and not any(k in raw_conn for k in cls._DUCKDB_URL_KEYS)
+        ):
+            resolved_target = explicit_cfg.resolved_path()
+            share_pool_conn = {
+                **raw_conn,
+                "database": resolved_target,
+                "path": resolved_target,
+            }
+        resolved_share_pool = cls._resolve_share_pool(share_pool, share_pool_conn)
+
         build_conn = {k: v for k, v in raw_conn.items() if k not in cls._POOL_ONLY_KEYS}
         build_overrides = {k: v for k, v in filtered_kwargs.items() if k not in cls._POOL_ONLY_KEYS}
         if "min_size" in raw_conn and "pool_min_size" not in build_conn:
@@ -303,7 +312,6 @@ class _DuckDBConfigMixin(_AdapterLifecycleMixin):
         if "pool_recycle" in raw_conn and "pool_recycle_seconds" not in build_conn:
             build_conn["pool_recycle_seconds"] = int(raw_conn["pool_recycle"])
 
-        explicit_cfg = config if isinstance(config, DuckDBConfig) else None
         resolved_cfg, resolved_broker = cls._resolve_engine_config(
             explicit_cfg,
             build_fn=build_connection_config,

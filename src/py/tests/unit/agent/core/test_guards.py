@@ -1,9 +1,12 @@
 """Unit tests for agent core guards, guard chains, rate limiters, and turn budgets."""
 
+import inspect
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from vertebra.agent.core import guards as guards_mod
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -183,3 +186,31 @@ def test_token_bucket_guard_rejects_invalid_limits(rate: Any, capacity: Any) -> 
     """TokenBucketGuard rejects booleans, non-finite numbers, negative rate, and non-positive capacity."""
     with pytest.raises(ValueError):
         TokenBucketGuard(rate_per_second=rate, capacity=capacity)
+
+
+async def test_guard_chain_and_authorize_cache_signature_inspection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GuardChain.execute and authorize inspect guard signatures once at compilation, not per call."""
+    sig_calls = 0
+    real_signature = inspect.signature
+
+    def counting_signature(obj: Any, *args: Any, **kwargs: Any) -> inspect.Signature:
+        nonlocal sig_calls
+        sig_calls += 1
+        return real_signature(obj, *args, **kwargs)
+
+    monkeypatch.setattr(inspect, "signature", counting_signature)
+
+    async def allow_ctx(ctx: AgentContext) -> None:
+        return None
+
+    spec = SimpleNamespace(guards=(allow_ctx,))
+    ctx = AgentContext()
+    for _ in range(10):
+        await guards_mod.authorize(ctx, spec)
+    assert sig_calls == 1
+
+    chain = GuardChain((allow_ctx,))
+    sig_calls = 0
+    for _ in range(10):
+        await chain.execute(ctx)
+    assert sig_calls == 0

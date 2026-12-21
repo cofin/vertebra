@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::BufReader;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures::TryStreamExt;
@@ -27,52 +27,7 @@ pub(super) const GCS_KMS_KEY_HEADER: &str = "x-goog-encryption-kms-key-name";
 pub(super) struct GcsKmsKeyOverride(pub(super) http::HeaderValue);
 
 pub(super) fn validate_kms_key_name(raw: &str) -> Result<http::HeaderValue, StorageError> {
-    if raw.is_empty()
-        || !raw.is_ascii()
-        || raw
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
-    {
-        return Err(StorageError::InvalidInput(
-            "invalid GCS kms_key_name: must be ASCII without whitespace, control, '?' or '#' characters"
-                .to_string(),
-        ));
-    }
-    let parts: Vec<&str> = raw.split('/').collect();
-    let valid_shape = match parts.as_slice() {
-        [
-            "projects",
-            p,
-            "locations",
-            l,
-            "keyRings",
-            kr,
-            "cryptoKeys",
-            ck,
-        ] => !p.is_empty() && !l.is_empty() && !kr.is_empty() && !ck.is_empty(),
-        [
-            "projects",
-            p,
-            "locations",
-            l,
-            "keyRings",
-            kr,
-            "cryptoKeys",
-            ck,
-            "cryptoKeyVersions",
-            ver,
-        ] => !p.is_empty() && !l.is_empty() && !kr.is_empty() && !ck.is_empty() && !ver.is_empty(),
-        _ => false,
-    };
-    if !valid_shape {
-        return Err(StorageError::InvalidInput(
-            "invalid GCS kms_key_name: expected projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>"
-                .to_string(),
-        ));
-    }
-    http::HeaderValue::from_str(raw).map_err(|e| {
-        StorageError::InvalidInput(format!("invalid GCS kms_key_name header value: {e}"))
-    })
+    crate::signing::validate_kms_key_name_header(raw).map_err(StorageError::from)
 }
 
 fn is_gcs_xml_object_creation_request(req: &object_store::client::HttpRequest) -> bool {
@@ -248,11 +203,100 @@ pub(crate) fn build_http_client(
         .map_err(|e| StorageError::InvalidInput(format!("failed to build HTTP client: {e}")))
 }
 
-fn build_strict_reqwest_client(options: &ClientOptions) -> object_store::Result<reqwest::Client> {
-    if options
-        .get_config_value(&ClientConfigKey::AllowInvalidCertificates)
+static SHARED_LOOPBACK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    build_http_client(
+        TlsProfile::Compatible,
+        HttpTimeoutConfig::default(),
+        true,
+        64,
+        Some(Duration::from_secs(30)),
+    )
+    .unwrap_or_default()
+});
+
+static SHARED_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    build_http_client(
+        TlsProfile::Compatible,
+        HttpTimeoutConfig::default(),
+        false,
+        64,
+        Some(Duration::from_secs(30)),
+    )
+    .unwrap_or_default()
+});
+
+static SHARED_STRICT_LOOPBACK_CLIENT: LazyLock<Result<reqwest::Client, String>> =
+    LazyLock::new(|| {
+        build_http_client(
+            TlsProfile::Strict,
+            HttpTimeoutConfig::default(),
+            true,
+            64,
+            Some(Duration::from_secs(30)),
+        )
+        .map_err(|e| e.to_string())
+    });
+
+static SHARED_STRICT_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    build_http_client(
+        TlsProfile::Strict,
+        HttpTimeoutConfig::default(),
+        false,
+        64,
+        Some(Duration::from_secs(30)),
+    )
+    .map_err(|e| e.to_string())
+});
+
+pub(crate) fn select_http_client(
+    endpoint: &str,
+    tls_profile: TlsProfile,
+    timeouts: HttpTimeoutConfig,
+) -> Result<reqwest::Client, StorageError> {
+    let loopback = url_is_local_endpoint(endpoint);
+    if timeouts == HttpTimeoutConfig::default() {
+        return match tls_profile {
+            TlsProfile::Compatible => Ok(if loopback {
+                SHARED_LOOPBACK_CLIENT.clone()
+            } else {
+                SHARED_HTTP_CLIENT.clone()
+            }),
+            TlsProfile::Strict => {
+                let client = if loopback {
+                    &*SHARED_STRICT_LOOPBACK_CLIENT
+                } else {
+                    &*SHARED_STRICT_HTTP_CLIENT
+                };
+                client
+                    .as_ref()
+                    .cloned()
+                    .map_err(|msg| StorageError::InvalidInput(msg.clone()))
+            }
+        };
+    }
+    build_http_client(
+        tls_profile,
+        timeouts,
+        loopback,
+        64,
+        Some(Duration::from_secs(30)),
+    )
+}
+
+fn opt_bool(options: &ClientOptions, key: ClientConfigKey) -> bool {
+    options
+        .get_config_value(&key)
         .is_some_and(|v| parse_client_bool(&v))
-    {
+}
+
+fn opt_duration(options: &ClientOptions, key: ClientConfigKey) -> Option<Duration> {
+    options
+        .get_config_value(&key)
+        .and_then(|v| parse_client_duration(&v))
+}
+
+fn build_strict_reqwest_client(options: &ClientOptions) -> object_store::Result<reqwest::Client> {
+    if opt_bool(options, ClientConfigKey::AllowInvalidCertificates) {
         return Err(object_store::Error::Generic {
             store: "HTTP client",
             source: "tls_profile='strict' cannot be combined with allow_invalid_certificates=true"
@@ -260,13 +304,11 @@ fn build_strict_reqwest_client(options: &ClientOptions) -> object_store::Result<
         });
     }
 
-    let mut builder = reqwest::ClientBuilder::new();
-    match options.get_config_value(&ClientConfigKey::UserAgent) {
-        Some(ua) => builder = builder.user_agent(ua),
-        None => {
-            builder = builder.user_agent(concat!("vertebra-storage/", env!("CARGO_PKG_VERSION")));
-        }
-    }
+    let mut builder = reqwest::ClientBuilder::new().user_agent(
+        options
+            .get_config_value(&ClientConfigKey::UserAgent)
+            .unwrap_or_else(|| concat!("vertebra-storage/", env!("CARGO_PKG_VERSION")).to_string()),
+    );
     if let Some(headers) = options.get_default_headers() {
         builder = builder.default_headers(headers.clone());
     }
@@ -286,75 +328,48 @@ fn build_strict_reqwest_client(options: &ClientOptions) -> object_store::Result<
         builder = builder.proxy(proxy);
     }
 
-    if let Some(timeout) = options
-        .get_config_value(&ClientConfigKey::Timeout)
-        .and_then(|v| parse_client_duration(&v))
-    {
-        builder = builder.timeout(timeout);
+    if let Some(d) = opt_duration(options, ClientConfigKey::Timeout) {
+        builder = builder.timeout(d);
     }
-    if let Some(connect_timeout) = options
-        .get_config_value(&ClientConfigKey::ConnectTimeout)
-        .and_then(|v| parse_client_duration(&v))
-    {
-        builder = builder.connect_timeout(connect_timeout);
+    if let Some(d) = opt_duration(options, ClientConfigKey::ConnectTimeout) {
+        builder = builder.connect_timeout(d);
     }
-    if let Some(idle_timeout) = options
-        .get_config_value(&ClientConfigKey::PoolIdleTimeout)
-        .and_then(|v| parse_client_duration(&v))
-    {
-        builder = builder.pool_idle_timeout(idle_timeout);
+    if let Some(d) = opt_duration(options, ClientConfigKey::PoolIdleTimeout) {
+        builder = builder.pool_idle_timeout(d);
     }
-    if let Some(max_idle) = options
+    if let Some(n) = options
         .get_config_value(&ClientConfigKey::PoolMaxIdlePerHost)
         .and_then(|v| v.trim().parse::<usize>().ok())
     {
-        builder = builder.pool_max_idle_per_host(max_idle);
+        builder = builder.pool_max_idle_per_host(n);
     }
-    if let Some(interval) = options
-        .get_config_value(&ClientConfigKey::Http2KeepAliveInterval)
-        .and_then(|v| parse_client_duration(&v))
-    {
-        builder = builder.http2_keep_alive_interval(interval);
+    if let Some(d) = opt_duration(options, ClientConfigKey::Http2KeepAliveInterval) {
+        builder = builder.http2_keep_alive_interval(d);
     }
-    if let Some(timeout) = options
-        .get_config_value(&ClientConfigKey::Http2KeepAliveTimeout)
-        .and_then(|v| parse_client_duration(&v))
-    {
-        builder = builder.http2_keep_alive_timeout(timeout);
+    if let Some(d) = opt_duration(options, ClientConfigKey::Http2KeepAliveTimeout) {
+        builder = builder.http2_keep_alive_timeout(d);
     }
-    if options
-        .get_config_value(&ClientConfigKey::Http2KeepAliveWhileIdle)
-        .is_some_and(|v| parse_client_bool(&v))
-    {
+    if opt_bool(options, ClientConfigKey::Http2KeepAliveWhileIdle) {
         builder = builder.http2_keep_alive_while_idle(true);
     }
-    if let Some(max_frame) = options
+    if let Some(n) = options
         .get_config_value(&ClientConfigKey::Http2MaxFrameSize)
         .and_then(|v| v.trim().parse::<u32>().ok())
     {
-        builder = builder.http2_max_frame_size(Some(max_frame));
+        builder = builder.http2_max_frame_size(Some(n));
     }
 
-    let http1_only = options
-        .get_config_value(&ClientConfigKey::Http1Only)
-        .is_some_and(|v| parse_client_bool(&v));
-    let http2_only = options
-        .get_config_value(&ClientConfigKey::Http2Only)
-        .is_some_and(|v| parse_client_bool(&v));
-    let alpn_protocols = if http2_only {
+    let alpn_protocols = if opt_bool(options, ClientConfigKey::Http2Only) {
         builder = builder.http2_prior_knowledge();
         vec![b"h2".to_vec()]
-    } else if http1_only {
+    } else if opt_bool(options, ClientConfigKey::Http1Only) {
         builder = builder.http1_only();
         vec![b"http/1.1".to_vec()]
     } else {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     };
 
-    let allow_http = options
-        .get_config_value(&ClientConfigKey::AllowHttp)
-        .is_some_and(|v| parse_client_bool(&v));
-
+    let allow_http = opt_bool(options, ClientConfigKey::AllowHttp);
     let tls_config = build_strict_rustls_client_config(extra_roots, alpn_protocols)
         .map_err(map_http_client_error)?;
 
@@ -703,35 +718,31 @@ pub(super) fn build_retry_config(timeouts: HttpTimeoutConfig) -> object_store::R
     cfg
 }
 
+fn first_non_empty_env(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|val| val.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
 fn ambient_proxy_url() -> Option<String> {
-    for key in [
+    first_non_empty_env(&[
         "HTTPS_PROXY",
         "https_proxy",
         "HTTP_PROXY",
         "http_proxy",
         "ALL_PROXY",
         "all_proxy",
-    ] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
+    ])
 }
 
 fn merged_loopback_proxy_excludes() -> String {
-    for key in ["NO_PROXY", "no_proxy"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return format!("{trimmed},{LOOPBACK_PROXY_EXCLUDES}");
-            }
-        }
+    match first_non_empty_env(&["NO_PROXY", "no_proxy"]) {
+        Some(existing) => format!("{existing},{LOOPBACK_PROXY_EXCLUDES}"),
+        None => LOOPBACK_PROXY_EXCLUDES.to_string(),
     }
-    LOOPBACK_PROXY_EXCLUDES.to_string()
 }
 
 pub(super) fn build_http_client_options(

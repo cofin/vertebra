@@ -2,13 +2,12 @@
 
 use std::sync::Arc;
 
-use pyo3::exceptions::PyStopIteration;
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyTuple};
 
 use crate::client::SybaseClient;
 use crate::cursor_common::{
-    BufferedExecutingGuard, SybaseCursorCore, run_cursor_executemany, run_cursor_statement,
+    BufferedExecutingGuard, SybaseCursorCore, impl_sync_buffered_cursor_methods,
+    run_cursor_executemany, run_cursor_statement,
 };
 use crate::errors::sybase_error_to_py;
 use crate::runtime::run_sync_with_completion_queue;
@@ -33,33 +32,7 @@ impl SyncSybaseCursor {
     }
 }
 
-#[pymethods]
-impl SyncSybaseCursor {
-    #[getter]
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
-
-    #[getter]
-    fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
-
-    #[getter]
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
-
-    #[getter]
-    fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
-
-    #[setter]
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
-    }
-
+impl_sync_buffered_cursor_methods!(SyncSybaseCursor, state = |slf| &slf.core.state, {
     #[pyo3(signature = (sql, params = None))]
     fn execute(
         slf: Py<Self>,
@@ -119,49 +92,7 @@ impl SyncSybaseCursor {
             }
         }
     }
-
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.core.fetchone(py)
-    }
-
-    #[pyo3(signature = (size = None))]
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.core.fetchmany(py, size)
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.core.fetchall(py)
-    }
-
-    fn close(&self) {
-        self.core.close();
-    }
-
-    fn __enter__(slf: Py<Self>) -> Py<Self> {
-        slf
-    }
-
-    fn __exit__(
-        &self,
-        exc_type: &Bound<'_, PyAny>,
-        exc_val: &Bound<'_, PyAny>,
-        exc_tb: &Bound<'_, PyAny>,
-    ) {
-        let _ = (exc_type, exc_val, exc_tb);
-        self.close();
-    }
-
-    fn __iter__(slf: Py<Self>) -> Py<Self> {
-        slf
-    }
-
-    fn __next__(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
-        match self.core.fetchone(py)? {
-            Some(row) => Ok(row),
-            None => Err(PyStopIteration::new_err(())),
-        }
-    }
-}
+});
 
 /// Register `SyncSybaseCursor` on `vertebra.db.adapters.sybase._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

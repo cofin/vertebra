@@ -4,41 +4,11 @@
 //! `vertebra_db::py_errors` so Python callers catch the exact shared exception hierarchy.
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyType};
-use vertebra_db::gcp::{GcpErrorInfo, code_name, code_number, gax_error_info, http_code};
-use vertebra_db::py_errors::{DbPyExceptionTypes, instantiate_db_exc, resolve_db_exceptions};
+use pyo3::types::{PyDict, PyList};
+use vertebra_db::gcp::{GcpErrorInfo, code_number, gax_error_info, http_code};
+use vertebra_db::py_errors::{DbPyExceptionTypes, instantiate_gcp_exc, resolve_db_exceptions};
 
 use crate::client::{BigQueryError, BigQueryRowError};
-
-fn attach_gcp_attrs(py: Python<'_>, err: PyErr, info: GcpErrorInfo) -> PyErr {
-    let cname = code_name(info.code);
-    let val = err.value(py);
-    if let Err(attr_err) = val
-        .setattr("code", info.code)
-        .and_then(|()| val.setattr("code_name", cname))
-        .and_then(|()| val.setattr("message", info.message))
-        .and_then(|()| val.setattr("http_status", info.http_status))
-        .and_then(|()| val.setattr("retry_delay_ms", info.retry_delay_ms))
-        .and_then(|()| val.setattr("reason", info.reason))
-    {
-        return attr_err;
-    }
-    err
-}
-
-fn instantiate_gcp_exc(py: Python<'_>, ty: &Py<PyType>, info: GcpErrorInfo) -> PyErr {
-    let is_transient = matches!(info.code, 4 | 8 | 10 | 14);
-    let sqlstate = (info.code == 10).then_some("40001");
-    let err = instantiate_db_exc(
-        py,
-        ty,
-        &info.message,
-        sqlstate,
-        Some(i64::from(info.code)),
-        is_transient,
-    );
-    attach_gcp_attrs(py, err, info)
-}
 
 fn row_errors_to_py(
     py: Python<'_>,
@@ -58,7 +28,7 @@ fn row_errors_to_py(
             return e;
         }
     }
-    let err = instantiate_gcp_exc(py, &types.bigquery_row, GcpErrorInfo::new(3, summary));
+    let err = instantiate_gcp_exc(py, &types.bigquery_row, &GcpErrorInfo::new(3, summary));
     if let Err(e) = err.value(py).setattr("row_errors", list) {
         return e;
     }
@@ -67,9 +37,11 @@ fn row_errors_to_py(
 
 fn bigquery_error_with(py: Python<'_>, types: &DbPyExceptionTypes, err: BigQueryError) -> PyErr {
     match err {
-        BigQueryError::Auth(message) => {
-            instantiate_gcp_exc(py, &types.google_cloud_auth, GcpErrorInfo::new(16, message))
-        }
+        BigQueryError::Auth(message) => instantiate_gcp_exc(
+            py,
+            &types.google_cloud_auth,
+            &GcpErrorInfo::new(16, message),
+        ),
         BigQueryError::Api {
             status,
             message,
@@ -95,7 +67,7 @@ fn bigquery_error_with(py: Python<'_>, types: &DbPyExceptionTypes, err: BigQuery
             instantiate_gcp_exc(
                 py,
                 ty,
-                GcpErrorInfo {
+                &GcpErrorInfo {
                     code,
                     message,
                     http_status: Some(status),
@@ -111,17 +83,17 @@ fn bigquery_error_with(py: Python<'_>, types: &DbPyExceptionTypes, err: BigQuery
             } else {
                 &types.bigquery
             };
-            instantiate_gcp_exc(py, ty, info)
+            instantiate_gcp_exc(py, ty, &info)
         }
         BigQueryError::RowErrors(rows) => row_errors_to_py(py, types, rows),
         BigQueryError::Http(message) => {
-            instantiate_gcp_exc(py, &types.bigquery, GcpErrorInfo::new(14, message))
+            instantiate_gcp_exc(py, &types.bigquery, &GcpErrorInfo::new(14, message))
         }
         BigQueryError::Shm(message) | BigQueryError::AppendVerification(message) => {
-            instantiate_gcp_exc(py, &types.bigquery, GcpErrorInfo::new(13, message))
+            instantiate_gcp_exc(py, &types.bigquery, &GcpErrorInfo::new(13, message))
         }
         BigQueryError::InvalidArgument(message) => {
-            instantiate_gcp_exc(py, &types.bigquery, GcpErrorInfo::new(3, message))
+            instantiate_gcp_exc(py, &types.bigquery, &GcpErrorInfo::new(3, message))
         }
     }
 }

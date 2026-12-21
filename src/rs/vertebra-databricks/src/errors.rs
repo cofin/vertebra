@@ -153,19 +153,18 @@ fn classify_sqlstate<'a>(
     sqlstate: Option<&str>,
 ) -> Option<(&'a Py<PyType>, bool)> {
     let code = sqlstate?.trim();
+    if code.starts_with("08") {
+        return Some((&types.connection_failure, true));
+    }
+    if code == "57014" || code.eq_ignore_ascii_case("HYT00") || code.eq_ignore_ascii_case("HYT01") {
+        return Some((&types.operational, true));
+    }
     if code.starts_with("42") {
         Some((&types.programming, false))
     } else if code.starts_with("22") {
         Some((&types.data, false))
     } else if code.starts_with("23") {
         Some((&types.integrity, false))
-    } else if code.starts_with("08") {
-        Some((&types.connection_failure, true))
-    } else if code == "57014"
-        || code.eq_ignore_ascii_case("HYT00")
-        || code.eq_ignore_ascii_case("HYT01")
-    {
-        Some((&types.operational, true))
     } else {
         None
     }

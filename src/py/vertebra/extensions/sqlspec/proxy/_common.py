@@ -1,13 +1,17 @@
 """SQLSpec broker framing, projection and error mapping."""
 
-from collections.abc import Mapping, Sequence
+import os
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 import sqlspec.exceptions as sqlspec_exceptions
 from sqlspec.core import SQL, ArrowResult, SQLResult, TypedParameter
+from sqlspec.core.stack import StatementStack
 from sqlspec.core.statement import StatementConfig
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
+from sqlspec.driver._common import _CLOSED_CONNECTION
+from sqlspec.driver._stream import _CLOSED_CONNECTION_MESSAGE
 from sqlspec.exceptions import (
     DataError,
     MultipleResultsFoundError,
@@ -20,19 +24,28 @@ from vertebra._vertebra import ArrowCursor as NativeArrowCursor
 from vertebra._vertebra import hydrate_one_vectorcall, hydrate_rows_vectorcall
 from vertebra.db.arrow import ArrowCursor
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
-from vertebra.extensions.sqlspec.driver.projection import WireFormat, raw_result, single_row, wire_response
+from vertebra.extensions.sqlspec.driver.projection import (
+    WireFormat,
+    lookup_projection_cache_hit,
+    raw_result,
+    single_row,
+    wire_response,
+)
 from vertebra.extensions.sqlspec.provider import BrokerRPCRequest, BrokerRPCResponse, _coerce_pyarrow_table
 from vertebra.extensions.sqlspec.provider.arrow import _is_arrow_segment_name
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import decode_json
+from vertebra.utils.serializers import decode_json, decode_msgpack
 
 if TYPE_CHECKING:
+    from sqlspec.driver import ExecutionResult
     from sqlspec.typing import ArrowReturnFormat
 
 __all__ = (
     "_RAW_ROWS",
     "_TUPLE_ROWS",
     "_BaseProxyDriverMixin",
+    "_BaseProxySessionContext",
     "_Projection",
     "_raise_for_error",
     "_unwrap_typed_value",
@@ -126,7 +139,10 @@ class _Projection(msgspec.Struct, frozen=True, kw_only=True):
                 result = SQLResult(data=dict_rows, column_names=columns, row_format="dict")
                 return raw_result(result).raw_data
             return dict_rows, columns
-        tuples = [tuple(row) for row in rows]
+        if not rows or (not positions and all(type(row) is tuple for row in rows)):
+            tuples = rows
+        else:
+            tuples = [row if type(row) is tuple else tuple(row) for row in rows]
         if self.raw and positions is None and tuples:
             result = SQLResult(data=tuples, column_names=columns, row_format="tuple")
             return raw_result(result).raw_data
@@ -138,9 +154,27 @@ _RAW_ROWS = _Projection(raw=True)
 
 
 class _BaseProxyDriverMixin:
-    """Shared broker RPC framing and response helpers for sync and async proxy drivers."""
+    """Shared broker RPC framing, cache lookup, and response helpers for sync and async proxy drivers."""
 
     __slots__ = ()
+
+    provider: Any
+    broker: Any
+    dialect: Any
+    pool_name: str
+    worker_pid: int
+    slot_idx: int
+    generation: int
+    last_response: BrokerRPCResponse | None
+    _bound_connection: Any
+    _broker_lease: Any
+    _context_entered: bool
+    _in_tx: bool
+    _leased: bool
+    _request_seq: int
+    _transaction_depth: int
+    _transport_fn: Callable[[Any], Any]
+    _transport_mode: str | None
 
     @property
     def in_transaction(self) -> bool:
@@ -186,6 +220,389 @@ class _BaseProxyDriverMixin:
         rpc_params = _BaseProxyDriverMixin._coerce_rpc_params(unwrapped_params)
         return compiled_sql, rpc_params, prepared
 
+    def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
+        """Collect normalized dictionary rows and column names from fetched proxy results."""
+        columns = (
+            list(cursor.columns)
+            if isinstance(cursor, BrokerRPCResponse)
+            else (list(fetched[0].keys()) if fetched and isinstance(fetched[0], dict) else [])
+        )
+        rows = self._rows_to_dicts(fetched, columns)
+        if not columns and rows:
+            columns = list(rows[0].keys())
+        return rows, columns, len(rows)
+
+    def resolve_rowcount(self, cursor: Any) -> int:
+        """Resolve affected row count from a proxy cursor or last RPC response."""
+        driver = cast("Any", self)
+        raw: Any
+        if isinstance(cursor, BrokerRPCResponse):
+            raw = cursor.rowcount
+        elif driver.last_response is not None:
+            raw = driver.last_response.rowcount
+        else:
+            return 0
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return 0
+        return max(0, raw)
+
+    def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
+        """Return `None` so cached `INSERT` paths stay aligned with broker `dispatch_execute`."""
+        return None
+
+    def _prepare_proxy_init(
+        self,
+        provider: Any,
+        broker: Any,
+        *,
+        provider_cls: type[Any],
+        driver_name: str,
+        pool_name: str,
+        statement_config: Any,
+        driver_features: dict[str, Any] | None,
+    ) -> tuple[StatementConfig, dict[str, Any], Any, Any]:
+        """Resolve transport, broker, statement config, and driver features before super().__init__."""
+        driver = cast("Any", self)
+        if isinstance(provider, provider_cls):
+            driver.provider = provider
+            driver._transport_fn = provider.handle_request
+            driver._transport_mode = "rpc"
+            resolved_broker = broker if broker is not None else provider.broker
+            upstream_cfg = provider.resolve_upstream_optional(pool_name)
+        elif callable(provider):
+            driver.provider = None
+            driver._transport_fn = provider
+            driver._transport_mode = None
+            resolved_broker = broker
+            upstream_cfg = None
+        else:
+            raise ImproperConfigurationError(
+                f"{driver_name} requires a {provider_cls.__name__} or callable RPC transport"
+            )
+        resolved_stmt_cfg = statement_config or getattr(upstream_cfg, "statement_config", None) or StatementConfig()
+        resolved_feats = (
+            driver_features if driver_features is not None else dict(getattr(upstream_cfg, "driver_features", {}) or {})
+        )
+        return resolved_stmt_cfg, resolved_feats, resolved_broker, upstream_cfg
+
+    def _finalize_proxy_init(
+        self,
+        *,
+        resolved_stmt_cfg: StatementConfig,
+        resolved_broker: Any,
+        upstream_cfg: Any,
+        dialect: str | None,
+        pool_name: str,
+        worker_pid: int | None,
+        slot_idx: int,
+        generation: int,
+        owner_cls: type[Any],
+        cached_stmt_runner: Callable[..., Any],
+        raw_select_runner: Callable[..., Any],
+    ) -> None:
+        """Populate proxy state slots and register guarded _stmt_cache and raw-select executors."""
+        driver = cast("Any", self)
+        resolved_dialect = (
+            dialect
+            or getattr(upstream_cfg, "dialect", None)
+            or getattr(resolved_stmt_cfg, "dialect", None)
+            or "sqlspec"
+        )
+        driver.dialect = str(resolved_dialect)
+        driver.broker = resolved_broker
+        driver.pool_name = pool_name
+        driver.worker_pid = worker_pid if worker_pid is not None else os.getpid()
+        driver.slot_idx = slot_idx
+        driver.generation = generation
+        driver.last_response = None
+        driver._broker_lease = None
+        driver._leased = generation > 0
+        driver._context_entered = False
+        driver._in_tx = False
+        driver._transaction_depth = 0
+        driver._request_seq = 0
+        driver._bound_connection = self
+        cls: Any = type(self)
+        if (
+            cls.build_statement_result is owner_cls.build_statement_result
+            and cls.dispatch_execute is owner_cls.dispatch_execute
+        ):
+            registered = driver.set_cached_statement_executor(
+                cached_stmt_runner,
+                state=(
+                    driver._rpc_cached_fetch_rows,
+                    driver._rpc_cached_run_dml,
+                    self._map_proxy_exception,
+                    False,
+                    None,
+                    self,
+                ),
+                owner=owner_cls,
+            )
+            if registered:
+                driver._raw_select_executor = raw_select_runner
+
+    def _check_open(self) -> None:
+        """Raise ImproperConfigurationError when the proxy driver has been closed."""
+        if cast("Any", self).connection is _CLOSED_CONNECTION:
+            raise SQLSpecImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
+
+    def _connection_in_transaction(self) -> bool:
+        """Return True when the pinned proxy lease holds an active transaction."""
+        return bool(cast("Any", self)._in_tx)
+
+    def _next_request_id(self) -> int:
+        """Increment and return the next monotonically increasing request ID."""
+        driver = cast("Any", self)
+        driver._request_seq += 1
+        return int(driver._request_seq)
+
+    def _should_use_broker_lease(self) -> bool:
+        """Return True when this proxy manages its own broker lease separately from its provider."""
+        driver = cast("Any", self)
+        return driver.broker is not None and not (
+            driver.provider is not None and driver.broker is driver.provider.broker
+        )
+
+    def _apply_acquired_lease(self, resp: BrokerRPCResponse) -> tuple[int, int]:
+        """Record acquired lease coordinates and transaction state from an acquire RPC response."""
+        driver = cast("Any", self)
+        driver.slot_idx = resp.slot_idx
+        driver.generation = resp.generation
+        driver._leased = True
+        driver._in_tx = resp.in_tx
+        return resp.slot_idx, resp.generation
+
+    def _begin_release_state(self) -> tuple[bool, Any]:
+        """Snapshot and reset local lease and transaction flags before sending a release RPC."""
+        driver = cast("Any", self)
+        was_in_tx = bool(driver._in_tx)
+        driver._in_tx = False
+        driver._transaction_depth = 0
+        driver._leased = False
+        lease = driver._broker_lease
+        driver._broker_lease = None
+        return was_in_tx, lease
+
+    def _wrap_release_error(self, exc: BaseException) -> LeaseQuarantinedError | None:
+        """Build a LeaseQuarantinedError when an Exception interrupted broker lease release."""
+        driver = cast("Any", self)
+        if isinstance(exc, Exception) and not isinstance(exc, LeaseQuarantinedError):
+            return LeaseQuarantinedError(driver.slot_idx, driver.generation, str(exc))
+        return None
+
+    def _apply_tx_state(self, *, next_in_tx: bool) -> None:
+        """Update local transaction flag and depth after a transaction RPC completes."""
+        driver = cast("Any", self)
+        driver._in_tx = next_in_tx
+        driver._transaction_depth = 1 if next_in_tx else 0
+
+    def _compile_statement(
+        self,
+        statement: Any,
+        parameters: tuple[Any, ...] = (),
+        *,
+        statement_config: StatementConfig | None = None,
+        kwargs: dict[str, Any] | None = None,
+    ) -> tuple[str, list[Any] | dict[str, Any], SQL]:
+        """Compile statement, parameters, filters, and kwargs using SQLSpec."""
+        driver = cast("Any", self)
+        return self.compile_with_broker(
+            driver,
+            driver.broker,
+            str(driver.dialect),
+            statement,
+            parameters,
+            statement_config=statement_config,
+            kwargs=kwargs,
+        )
+
+    def _prepare_dispatch_execute(self, statement: SQL) -> tuple[BrokerRPCRequest, bool, str | None]:
+        """Compile a single statement into an RPC request plus row-return and JSON mode flags."""
+        compiled_sql, compiled_params, prepared = self._compile_statement(statement)
+        options = statement.statement_config.execution_args
+        mode = options.get("vertebra_json") if options else None
+        returns_rows = prepared.returns_rows()
+        request = self._build_rpc_request(
+            "select" if returns_rows else "execute",
+            sql=compiled_sql,
+            params=compiled_params,
+            json_projection=mode if returns_rows else None,
+        )
+        return request, returns_rows, mode
+
+    def _prepare_execute_many_request(self, statement: SQL) -> BrokerRPCRequest:
+        """Compile a multi-parameter statement into an execute_many BrokerRPCRequest."""
+        driver = cast("Any", self)
+        compiled_sql, parameter_sets = statement.compile()
+        bound_sets = driver.prepare_driver_parameters(
+            parameter_sets,
+            statement.statement_config,
+            is_many=True,
+            prepared_statement=statement,
+        )
+        unwrapped_sets = _unwrap_typed_value(bound_sets)
+        normalized_many: list[list[Any] | dict[str, Any]] = [
+            dict(item)
+            if isinstance(item, Mapping)
+            else list(item)
+            if isinstance(item, Sequence) and not isinstance(item, str | bytes | bytearray)
+            else [item]
+            for item in (unwrapped_sets or ())
+        ]
+        return self._build_rpc_request("execute_many", sql=compiled_sql, many_params=normalized_many)
+
+    def _resolve_cached_or_compiled(
+        self,
+        statement: Any,
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        *,
+        require_returns_rows: bool,
+        bind_statement: bool = False,
+    ) -> tuple[str, list[Any] | dict[str, Any], Any, bool]:
+        """Resolve SQL, RPC parameters, prepared object, and returns_rows via guarded _stmt_cache."""
+        driver = cast("Any", self)
+        effective_cfg = config or driver.statement_config
+        hit = lookup_projection_cache_hit(
+            driver, statement, parameters, config, kwargs, require_returns_rows=require_returns_rows
+        )
+        if hit is not None:
+            sql, seq_params, cached = hit
+            return (
+                sql,
+                self._coerce_rpc_params(_unwrap_typed_value(seq_params)),
+                driver._cached_statement(
+                    statement, seq_params, cached, seq_params, params_are_simple=True, compiled_sql=sql
+                )
+                if bind_statement
+                else statement,
+                bool(cached.operation_profile.returns_rows),
+            )
+        sql, params, prepared = self._compile_statement(
+            statement, parameters, statement_config=effective_cfg, kwargs=kwargs
+        )
+        if (
+            driver._stmt_cache_enabled
+            and type(statement) is str
+            and not kwargs
+            and effective_cfg is driver.statement_config
+        ):
+            driver._cache_statement(prepared)
+        return sql, params, prepared, prepared.returns_rows()
+
+    def _prepare_project_request(
+        self,
+        statement: Any,
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        projection: _Projection,
+    ) -> BrokerRPCRequest:
+        """Resolve a projection statement via guarded _stmt_cache or compile and cache it."""
+        sql, params, _, returns_rows = self._resolve_cached_or_compiled(
+            statement, parameters, config, kwargs, require_returns_rows=projection.format is None
+        )
+        op = "select" if returns_rows else "execute"
+        mode = "decode" if projection.format is not None else None
+        return self._build_rpc_request(op, sql=sql, params=params, json_projection=mode)
+
+    def _check_select_to_arrow_preconditions(self, *, native_only: bool) -> None:
+        """Check open state and pyarrow availability before acquiring a lease for select_to_arrow."""
+        self._check_open()
+        if native_only and import_optional("pyarrow") is None:
+            msg = f"Adapter '{type(self).__name__}' requires pyarrow for native Arrow results when native_only=True."
+            raise SQLSpecImproperConfigurationError(msg)
+
+    def _prepare_select_to_arrow(
+        self,
+        statement: Any,
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+    ) -> tuple[BrokerRPCRequest, Any, str, StatementConfig]:
+        """Check guarded _stmt_cache and build a select_to_arrow RPC request under an active lease."""
+        effective_cfg = statement_config or cast("Any", self).statement_config
+        compiled_sql, compiled_params, prepared, _ = self._resolve_cached_or_compiled(
+            statement, parameters, statement_config, kwargs, require_returns_rows=True, bind_statement=True
+        )
+        request = self._build_rpc_request("select_to_arrow", sql=compiled_sql, params=compiled_params)
+        return request, prepared, compiled_sql, effective_cfg
+
+    def _validate_arrow_response(self, resp: BrokerRPCResponse, *, native_only: bool) -> None:
+        """Raise on RPC error or missing SHM Arrow payload when native_only is required."""
+        self._raise_for_error(resp)
+        if native_only and not resp.is_arrow_shm:
+            msg = f"Adapter '{type(self).__name__}' did not return native SHM Arrow results when native_only=True."
+            raise SQLSpecImproperConfigurationError(msg)
+
+    @staticmethod
+    def _validate_stack(stack: Any) -> None:
+        """Validate a StatementStack before dispatching stack operations."""
+        if not isinstance(stack, StatementStack):
+            msg = "execute_stack expects a StatementStack instance"
+            raise TypeError(msg)
+        if not stack:
+            msg = "Cannot execute an empty StatementStack"
+            raise ValueError(msg)
+
+    def _make_stack_error(
+        self,
+        index: int,
+        operation: Any,
+        exc: Exception,
+        *,
+        continue_on_error: bool,
+    ) -> StackExecutionError:
+        """Wrap a failed stack operation exception with adapter and mode metadata."""
+        return StackExecutionError(
+            index,
+            str(operation.statement),
+            exc,
+            adapter=type(self).__name__,
+            mode="continue-on-error" if continue_on_error else "fail-fast",
+        )
+
+    def _decode_rpc_frame(self, res: Any, *, record_last: bool) -> BrokerRPCResponse:
+        """Decode and validate a transport response into a BrokerRPCResponse."""
+        driver = cast("Any", self)
+        if isinstance(res, (bytes, bytearray, memoryview)):
+            try:
+                resp = decode_msgpack(res, type=BrokerRPCResponse)
+            except (msgspec.DecodeError, msgspec.ValidationError, TypeError, ValueError) as exc:
+                msg = f"Malformed broker RPC response frame: {exc}"
+                raise DataError(msg) from exc
+        elif isinstance(res, BrokerRPCResponse):
+            resp = res
+        else:
+            msg = f"Unexpected RPC transport response type: {type(res).__name__}"
+            raise TypeError(msg)
+        if driver.provider is None:
+            _validate_rpc_response(resp)
+        if record_last:
+            driver.last_response = resp
+        return resp
+
+    def _build_select_execution_result(
+        self,
+        cursor: Any,
+        rows: list[Any],
+        columns: list[str],
+    ) -> "ExecutionResult":
+        """Build a tuple-formatted select ExecutionResult from materialized proxy rows."""
+        return cast(
+            "ExecutionResult",
+            cast("Any", self).create_execution_result(
+                cursor,
+                selected_data=rows,
+                row_format="tuple",
+                column_names=columns,
+                data_row_count=len(rows),
+                is_select_result=True,
+            ),
+        )
+
     def _build_rpc_request(
         self,
         op: str,
@@ -197,7 +614,7 @@ class _BaseProxyDriverMixin:
     ) -> BrokerRPCRequest:
         driver = cast("Any", self)
         return BrokerRPCRequest(
-            request_id=driver._next_request_id(),
+            request_id=self._next_request_id(),
             op=op,
             pool_name=driver.pool_name,
             worker_pid=driver.worker_pid,
@@ -214,7 +631,13 @@ class _BaseProxyDriverMixin:
     def _can_project(self, owner: type[Any]) -> bool:
         """Use the normal SQLSpec pipeline for observers, automatic transactions and custom drivers."""
         driver = cast("Any", self)
-        return type(self) is owner and not driver._auto_begin_on_write and driver.observability.is_idle
+        self._check_open()
+        return (
+            type(self) is owner
+            and driver.connection is driver._bound_connection
+            and not driver._auto_begin_on_write
+            and driver.observability.is_idle
+        )
 
     @staticmethod
     def _raise_for_error(response: BrokerRPCResponse) -> None:
@@ -260,6 +683,15 @@ class _BaseProxyDriverMixin:
             rows=[tuple(r.get(c) for c in columns) for r in cursor.to_pylist()],
             columns=columns,
         )
+
+    @staticmethod
+    def _read_arrow_ipc_table(ipc_bytes: bytes, row_count: int, columns: Sequence[str]) -> Any:
+        """Decode an inline Arrow IPC stream payload preserving its exact schema."""
+        cursor = ArrowCursor(ipc_bytes, columns=columns, used_shm=False, row_count=row_count)
+        if import_optional("pyarrow") is not None:
+            with cursor:
+                return cursor.to_arrow_table()
+        return cursor
 
     @staticmethod
     def _coerce_inline_arrow_table(
@@ -349,6 +781,24 @@ class _BaseProxyDriverMixin:
         ]
 
 
+class _BaseProxySessionContext[DriverT]:
+    """Shared session context wrapper forwarding attributes to an underlying proxy driver."""
+
+    __slots__ = ("_driver",)
+
+    def __init__(self, driver: DriverT) -> None:
+        self._driver = driver
+
+    @property
+    def driver(self) -> DriverT:
+        """Return the underlying proxy driver instance."""
+        return self._driver
+
+    def __getattr__(self, name: str) -> Any:
+        """Forward direct driver method calls to the underlying proxy driver."""
+        return getattr(self._driver, name)
+
+
 _SQLSPEC_ERROR_MAP: dict[str, type[SQLSpecError]] = {
     name: cls
     for name, cls in vars(sqlspec_exceptions).items()
@@ -379,6 +829,10 @@ def _validate_rpc_response(response: BrokerRPCResponse) -> None:
     if response.is_arrow_shm:
         if not _is_arrow_segment_name(response.arrow_shm_name) or response.arrow_byte_len < 0 or response.rowcount < 0:
             msg = "Malformed broker Arrow segment metadata"
+            raise DataError(msg)
+    elif response.arrow_ipc is not None:
+        if response.arrow_byte_len < 0 or response.rowcount < 0:
+            msg = "Malformed broker Arrow IPC metadata"
             raise DataError(msg)
     elif response.rows:
         mappings = isinstance(response.rows[0], Mapping)

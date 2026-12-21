@@ -3,14 +3,14 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use futures::stream::{BoxStream, StreamExt, TryStreamExt};
 use object_store::path::Path as StorePath;
 use object_store::{
@@ -19,21 +19,21 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, RenameTargetMode,
     Result as StoreResult, UploadPart,
 };
-use rsa::RsaPrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::signature::{SignatureEncoding, Signer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 use vertebra_core::TlsProfile;
-use vertebra_core::util::{constant_time_eq, url_is_local_endpoint};
+use vertebra_core::util::constant_time_eq;
 
 use crate::signing::{
-    SigningError, parse_rsa_private_key, percent_decode_utf8, rfc3986_encode,
-    validate_expires_in_secs,
+    SigningError, cached_rsa_signing_key, format_host_with_port, parse_unix_timestamp,
+    percent_decode_utf8, rfc3986_encode, url_origin_matches, validate_expires_in_secs,
 };
 use crate::store::{
-    HttpTimeoutConfig, StorageError, build_http_client, validate_tls_profile_endpoint,
+    HttpTimeoutConfig, MultipartCondition, StorageError, select_http_client,
+    validate_tls_profile_endpoint,
 };
 
 pub use crate::r2::{R2_UNIFORM_PART_SIZE, chunk_uniform_parts};
@@ -141,6 +141,46 @@ pub fn build_oci_par_url(
     ))
 }
 
+fn parse_oci_par_segments(
+    url: &str,
+    base_endpoint: &str,
+    reject_query_and_origin: bool,
+) -> Result<Option<[String; 4]>, SigningError> {
+    let expected_origin = Url::parse(base_endpoint).map_err(|e| {
+        SigningError::InvalidInput(format!("invalid OCI endpoint `{base_endpoint}`: {e}"))
+    })?;
+    let Ok(parsed) = Url::parse(url) else {
+        return Ok(None);
+    };
+    if reject_query_and_origin
+        && (parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !url_origin_matches(&parsed, &expected_origin))
+    {
+        return Ok(None);
+    }
+    let expected_prefix = expected_origin.path().trim_end_matches('/');
+    let Some(rel_path) = parsed.path().strip_prefix(expected_prefix) else {
+        return Ok(None);
+    };
+    let segs: Vec<&str> = rel_path.split('/').collect();
+    if segs.len() != 9
+        || !segs[0].is_empty()
+        || segs[1] != "p"
+        || segs[3] != "n"
+        || segs[5] != "b"
+        || segs[7] != "o"
+    {
+        return Ok(None);
+    }
+    Ok(Some([
+        segs[2].to_string(),
+        segs[4].to_string(),
+        segs[6].to_string(),
+        segs[8].to_string(),
+    ]))
+}
+
 /// Verify an OCI Object Storage Pre-Authenticated Request (PAR) URL in constant time.
 pub fn verify_oci_par_url(
     url: &str,
@@ -161,78 +201,33 @@ pub fn verify_oci_par_url(
     {
         return Ok(false);
     }
-    let expected_origin = Url::parse(&base_endpoint).map_err(|e| {
-        SigningError::InvalidInput(format!("invalid OCI endpoint `{base_endpoint}`: {e}"))
-    })?;
-    let Ok(parsed) = Url::parse(url) else {
+    let Some([tok, ns, bkt, key]) = parse_oci_par_segments(url, &base_endpoint, true)? else {
         return Ok(false);
     };
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Ok(false);
-    }
-    if parsed.scheme() != expected_origin.scheme()
-        || parsed.host_str() != expected_origin.host_str()
-        || parsed.port_or_known_default() != expected_origin.port_or_known_default()
-    {
-        return Ok(false);
-    }
-    let expected_prefix = expected_origin.path().trim_end_matches('/');
-    let Some(rel_path) = parsed.path().strip_prefix(expected_prefix) else {
-        return Ok(false);
-    };
-    let segments: Vec<&str> = rel_path.split('/').collect();
-    if segments.len() != 9
-        || !segments[0].is_empty()
-        || segments[1] != "p"
-        || segments[3] != "n"
-        || segments[5] != "b"
-        || segments[7] != "o"
-    {
-        return Ok(false);
-    }
     let encoded_ns = rfc3986_encode(&namespace, true);
     let encoded_bkt = rfc3986_encode(&bucket, true);
     let encoded_key = rfc3986_encode(trimmed_key, true);
-    let matches = constant_time_eq(segments[2].as_bytes(), encoded_token.as_bytes())
-        & constant_time_eq(segments[4].as_bytes(), encoded_ns.as_bytes())
-        & constant_time_eq(segments[6].as_bytes(), encoded_bkt.as_bytes())
-        & constant_time_eq(segments[8].as_bytes(), encoded_key.as_bytes());
-    Ok(matches)
+    Ok(constant_time_eq(tok.as_bytes(), encoded_token.as_bytes())
+        & constant_time_eq(ns.as_bytes(), encoded_ns.as_bytes())
+        & constant_time_eq(bkt.as_bytes(), encoded_bkt.as_bytes())
+        & constant_time_eq(key.as_bytes(), encoded_key.as_bytes()))
 }
 
 pub(crate) fn extract_oci_par_object_key(
     url: &str,
     config: &OciParConfig,
 ) -> Result<Option<String>, SigningError> {
-    let (_encoded_token, _namespace, _bucket, base_endpoint) = validate_oci_par_config(config)?;
-    let expected_origin = Url::parse(&base_endpoint).map_err(|e| {
-        SigningError::InvalidInput(format!("invalid OCI endpoint `{base_endpoint}`: {e}"))
-    })?;
-    let Ok(parsed) = Url::parse(url) else {
+    let (_, _, _, base_endpoint) = validate_oci_par_config(config)?;
+    let Some([_, _, _, key_seg]) = parse_oci_par_segments(url, &base_endpoint, false)? else {
         return Ok(None);
     };
-    let expected_prefix = expected_origin.path().trim_end_matches('/');
-    let Some(rel_path) = parsed.path().strip_prefix(expected_prefix) else {
-        return Ok(None);
-    };
-    let segments: Vec<&str> = rel_path.split('/').collect();
-    if segments.len() != 9
-        || !segments[0].is_empty()
-        || segments[1] != "p"
-        || segments[3] != "n"
-        || segments[5] != "b"
-        || segments[7] != "o"
-        || segments[8].is_empty()
-    {
+    if key_seg.is_empty() {
         return Ok(None);
     }
-    let Ok(decoded) = percent_decode_utf8(segments[8]) else {
+    let Ok(decoded) = percent_decode_utf8(&key_seg) else {
         return Ok(None);
     };
-    if decoded.trim_start_matches('/').is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(decoded))
+    Ok((!decoded.trim_start_matches('/').is_empty()).then_some(decoded))
 }
 
 /// OCI `draft-cavage-http-signatures-08` credentials.
@@ -256,8 +251,35 @@ impl OciCavageCredentials {
         )
     }
 
-    fn parse_private_key(&self) -> Result<RsaPrivateKey, SigningError> {
-        parse_rsa_private_key(&self.private_key_pem)
+    fn validate_identity(&self) -> Result<(), SigningError> {
+        if self.tenancy_ocid.trim().is_empty() || self.fingerprint.trim().is_empty() {
+            return Err(SigningError::InvalidKey(
+                "missing OCI tenancy_ocid or fingerprint".to_string(),
+            ));
+        }
+        if !self.tenancy_ocid.starts_with("ST$") && self.user_ocid.trim().is_empty() {
+            return Err(SigningError::InvalidKey(
+                "missing OCI user_ocid".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PreparedOciCredentials {
+    key_id: String,
+    signing_key: Arc<SigningKey<Sha256>>,
+}
+
+impl PreparedOciCredentials {
+    fn from_credentials(creds: &OciCavageCredentials) -> Result<Self, SigningError> {
+        creds.validate_identity()?;
+        let signing_key = cached_rsa_signing_key(&creds.private_key_pem)?;
+        Ok(Self {
+            key_id: creds.key_id(),
+            signing_key,
+        })
     }
 }
 
@@ -272,45 +294,25 @@ pub struct OciSignedHeaders {
     pub content_length: Option<String>,
 }
 
-/// Sign an OCI REST v2 HTTP request target and headers using `draft-cavage-http-signatures-08` (`rsa-sha256`).
-pub fn sign_oci_request_headers(
-    creds: &OciCavageCredentials,
+fn sign_oci_request_headers_with_key(
+    key_id: &str,
+    signing_key: &SigningKey<Sha256>,
     method: &str,
     url_str: &str,
     body: Option<&[u8]>,
     content_type: Option<&str>,
     now_unix: i64,
 ) -> Result<OciSignedHeaders, SigningError> {
-    if creds.tenancy_ocid.trim().is_empty() || creds.fingerprint.trim().is_empty() {
-        return Err(SigningError::InvalidKey(
-            "missing OCI tenancy_ocid or fingerprint".to_string(),
-        ));
-    }
-    if !creds.tenancy_ocid.starts_with("ST$") && creds.user_ocid.trim().is_empty() {
-        return Err(SigningError::InvalidKey(
-            "missing OCI user_ocid".to_string(),
-        ));
-    }
     let parsed = Url::parse(url_str)
         .map_err(|e| SigningError::InvalidInput(format!("invalid OCI URL `{url_str}`: {e}")))?;
     let host_only = parsed
         .host_str()
         .filter(|h| !h.is_empty())
         .ok_or_else(|| SigningError::InvalidInput("missing OCI host".to_string()))?;
-    let host = match parsed.port() {
-        Some(port)
-            if (parsed.scheme() == "http" && port != 80)
-                || (parsed.scheme() == "https" && port != 443) =>
-        {
-            format!("{host_only}:{port}")
-        }
-        _ => host_only.to_string(),
-    };
-    let timestamp: DateTime<Utc> = Utc
-        .timestamp_opt(now_unix, 0)
-        .single()
-        .ok_or_else(|| SigningError::InvalidExpiry("invalid unix timestamp".to_string()))?;
-    let date_hdr = timestamp.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let host = format_host_with_port(&parsed, host_only);
+    let date_hdr = parse_unix_timestamp(now_unix)?
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
 
     let method_lower = method.trim().to_ascii_lowercase();
     let path_and_query = match parsed.query() {
@@ -343,16 +345,9 @@ pub fn sign_oci_request_headers(
         ("(request-target) date host", signing_str, None, None, None)
     };
 
-    let rsa_key = creds.parse_private_key()?;
-    let signing_key = SigningKey::<Sha256>::new(rsa_key);
-    let sig_bytes = signing_key.sign(signing_string.as_bytes()).to_vec();
-    let sig_b64 = BASE64_STANDARD.encode(sig_bytes);
-
+    let sig_b64 = BASE64_STANDARD.encode(signing_key.sign(signing_string.as_bytes()).to_bytes());
     let authorization = format!(
-        "Signature version=\"1\",keyId=\"{}\",algorithm=\"rsa-sha256\",headers=\"{}\",signature=\"{}\"",
-        creds.key_id(),
-        headers_list,
-        sig_b64
+        "Signature version=\"1\",keyId=\"{key_id}\",algorithm=\"rsa-sha256\",headers=\"{headers_list}\",signature=\"{sig_b64}\""
     );
 
     Ok(OciSignedHeaders {
@@ -363,6 +358,28 @@ pub fn sign_oci_request_headers(
         content_type: c_type,
         content_length: c_len,
     })
+}
+
+/// Sign an OCI REST v2 HTTP request target and headers using `draft-cavage-http-signatures-08` (`rsa-sha256`).
+pub fn sign_oci_request_headers(
+    creds: &OciCavageCredentials,
+    method: &str,
+    url_str: &str,
+    body: Option<&[u8]>,
+    content_type: Option<&str>,
+    now_unix: i64,
+) -> Result<OciSignedHeaders, SigningError> {
+    creds.validate_identity()?;
+    let signing_key = cached_rsa_signing_key(&creds.private_key_pem)?;
+    sign_oci_request_headers_with_key(
+        &creds.key_id(),
+        &signing_key,
+        method,
+        url_str,
+        body,
+        content_type,
+        now_unix,
+    )
 }
 
 /// Sign an OCI REST v2 HTTP request using `draft-cavage-http-signatures-08` (`rsa-sha256`).
@@ -475,84 +492,32 @@ struct OciObjectSummary {
     time_modified: Option<String>,
 }
 
-static OCI_LOOPBACK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    build_http_client(
-        TlsProfile::Compatible,
-        HttpTimeoutConfig::default(),
-        true,
-        64,
-        Some(Duration::from_secs(30)),
-    )
-    .unwrap_or_else(|_| reqwest::Client::new())
-});
+const OCI_GET_RANGES_CONCURRENCY: usize = 16;
 
-static OCI_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    build_http_client(
-        TlsProfile::Compatible,
-        HttpTimeoutConfig::default(),
-        false,
-        64,
-        Some(Duration::from_secs(30)),
-    )
-    .unwrap_or_else(|_| reqwest::Client::new())
-});
-
-static OCI_STRICT_LOOPBACK_CLIENT: LazyLock<Result<reqwest::Client, String>> =
-    LazyLock::new(|| {
-        build_http_client(
-            TlsProfile::Strict,
-            HttpTimeoutConfig::default(),
-            true,
-            64,
-            Some(Duration::from_secs(30)),
-        )
-        .map_err(|e| e.to_string())
-    });
-
-static OCI_STRICT_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
-    build_http_client(
-        TlsProfile::Strict,
-        HttpTimeoutConfig::default(),
-        false,
-        64,
-        Some(Duration::from_secs(30)),
-    )
-    .map_err(|e| e.to_string())
-});
-
-fn select_oci_http_client(
-    resolved_endpoint: &str,
-    tls_profile: TlsProfile,
-    timeouts: HttpTimeoutConfig,
-) -> Result<reqwest::Client, StorageError> {
-    let loopback = url_is_local_endpoint(resolved_endpoint);
-    if timeouts == HttpTimeoutConfig::default() {
-        return match tls_profile {
-            TlsProfile::Compatible => Ok(if loopback {
-                OCI_LOOPBACK_CLIENT.clone()
-            } else {
-                OCI_HTTP_CLIENT.clone()
-            }),
-            TlsProfile::Strict => {
-                let client = if loopback {
-                    &*OCI_STRICT_LOOPBACK_CLIENT
-                } else {
-                    &*OCI_STRICT_HTTP_CLIENT
-                };
-                client
-                    .as_ref()
-                    .cloned()
-                    .map_err(|msg| StorageError::InvalidInput(msg.clone()))
-            }
-        };
+fn oci_err(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> object_store::Error {
+    object_store::Error::Generic {
+        store: "OCI",
+        source: source.into(),
     }
-    build_http_client(
-        tls_profile,
-        timeouts,
-        loopback,
-        64,
-        Some(Duration::from_secs(30)),
-    )
+}
+
+fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string)
+}
+
+fn oci_summary_to_meta(obj: OciObjectSummary) -> StoreResult<ObjectMeta> {
+    Ok(ObjectMeta {
+        location: parse_oci_store_path(&obj.name)?,
+        last_modified: parse_http_timestamp(
+            obj.time_modified.as_deref().or(obj.time_created.as_deref()),
+        ),
+        size: obj.size.unwrap_or(0),
+        e_tag: obj.etag,
+        version: None,
+    })
 }
 
 fn parse_http_timestamp(raw: Option<&str>) -> DateTime<Utc> {
@@ -609,10 +574,7 @@ fn apply_put_attributes_to_request(
 }
 
 fn parse_oci_store_path(raw: &str) -> StoreResult<StorePath> {
-    StorePath::parse(raw).map_err(|e| object_store::Error::Generic {
-        store: "OCI",
-        source: Box::new(e),
-    })
+    StorePath::parse(raw).map_err(oci_err)
 }
 
 /// Native OCI Object Storage REST API v2 implementation (`/n/{ns}/b/{bucket}/o/{object}`).
@@ -622,7 +584,7 @@ pub struct OciObjectStore {
     bucket: String,
     region: String,
     endpoint: String,
-    credentials: Option<OciCavageCredentials>,
+    credentials: Option<PreparedOciCredentials>,
     tls_profile: TlsProfile,
     client: reqwest::Client,
 }
@@ -652,13 +614,18 @@ impl OciObjectStore {
             .trim_end_matches('/')
             .to_string();
         validate_tls_profile_endpoint(tls_profile, false, Some(resolved_endpoint.as_str()))?;
-        let client = select_oci_http_client(&resolved_endpoint, tls_profile, timeouts)?;
+        let prepared_creds = credentials
+            .as_ref()
+            .map(PreparedOciCredentials::from_credentials)
+            .transpose()
+            .map_err(StorageError::from)?;
+        let client = select_http_client(&resolved_endpoint, tls_profile, timeouts)?;
         Ok(Self {
             namespace,
             bucket,
             region,
             endpoint: resolved_endpoint,
-            credentials,
+            credentials: prepared_creds,
             tls_profile,
             client,
         })
@@ -690,6 +657,75 @@ impl OciObjectStore {
         )
     }
 
+    fn build_list_url(&self, delimiter: bool, prefix: Option<&str>, start: Option<&str>) -> String {
+        let mut query_parts = Vec::with_capacity(4);
+        if delimiter {
+            query_parts.push("delimiter=%2F".to_string());
+        }
+        query_parts.push("fields=name,size,etag,timeCreated,timeModified".to_string());
+        if let Some(p) = prefix {
+            let enc: String = url::form_urlencoded::byte_serialize(p.as_bytes()).collect();
+            query_parts.push(format!("prefix={enc}"));
+        }
+        if let Some(s) = start {
+            let enc: String = url::form_urlencoded::byte_serialize(s.as_bytes()).collect();
+            query_parts.push(format!("start={enc}"));
+        }
+        format!(
+            "{}/n/{}/b/{}/o?{}",
+            self.endpoint,
+            self.namespace,
+            self.bucket,
+            query_parts.join("&")
+        )
+    }
+
+    async fn send_json_post<T: Serialize>(
+        &self,
+        url: &str,
+        body: &T,
+        attrs: Option<&Attributes>,
+        extra_headers: &[(&str, &str)],
+    ) -> StoreResult<reqwest::Response> {
+        let body_bytes = serde_json::to_vec(body).map_err(oci_err)?;
+        let mut req = self.apply_signing(
+            self.client.post(url),
+            "POST",
+            url,
+            Some(&body_bytes),
+            Some("application/json"),
+        )?;
+        if self.credentials.is_none() {
+            req = req.header("content-type", "application/json");
+        }
+        if let Some(a) = attrs {
+            req = apply_put_attributes_to_request(req, a);
+        }
+        for &(k, v) in extra_headers {
+            req = req.header(k, v);
+        }
+        req.body(body_bytes).send().await.map_err(oci_err)
+    }
+
+    async fn fetch_list_page(
+        &self,
+        delimiter: bool,
+        prefix: Option<&str>,
+        start: Option<&str>,
+        op_name: &str,
+    ) -> StoreResult<OciListObjectsResponse> {
+        let url_str = self.build_list_url(delimiter, prefix, start);
+        let req = self.apply_signing(self.client.get(&url_str), "GET", &url_str, None, None)?;
+        let resp = req.send().await.map_err(oci_err)?;
+        if !resp.status().is_success() {
+            return Err(oci_err(format!(
+                "OCI {op_name} failed with HTTP {}",
+                resp.status()
+            )));
+        }
+        resp.json().await.map_err(oci_err)
+    }
+
     fn apply_signing(
         &self,
         mut builder: reqwest::RequestBuilder,
@@ -699,18 +735,16 @@ impl OciObjectStore {
         content_type: Option<&str>,
     ) -> StoreResult<reqwest::RequestBuilder> {
         if let Some(ref creds) = self.credentials {
-            let signed = sign_oci_cavage_request(
-                creds,
+            let signed = sign_oci_request_headers_with_key(
+                &creds.key_id,
+                &creds.signing_key,
                 method,
                 url_str,
                 body,
                 content_type,
                 Utc::now().timestamp(),
             )
-            .map_err(|e| object_store::Error::Generic {
-                store: "OCI",
-                source: Box::new(e),
-            })?;
+            .map_err(|e| oci_err(StorageError::from(e)))?;
             builder = builder
                 .header("Authorization", signed.authorization)
                 .header("Date", signed.date)
@@ -746,27 +780,14 @@ impl OciObjectStore {
         loop {
             let req =
                 self.apply_signing(self.client.get(&status_url), "GET", &status_url, None, None)?;
-            let resp = req.send().await.map_err(|e| object_store::Error::Generic {
-                store: "OCI",
-                source: Box::new(e),
-            })?;
+            let resp = req.send().await.map_err(oci_err)?;
             let status = resp.status();
             if !status.is_success() {
-                return Err(object_store::Error::Generic {
-                    store: "OCI",
-                    source: format!(
-                        "OCI GetWorkRequest `{work_request_id}` failed with HTTP {status}"
-                    )
-                    .into(),
-                });
+                return Err(oci_err(format!(
+                    "OCI GetWorkRequest `{work_request_id}` failed with HTTP {status}"
+                )));
             }
-            let parsed: OciWorkRequest =
-                resp.json()
-                    .await
-                    .map_err(|e| object_store::Error::Generic {
-                        store: "OCI",
-                        source: Box::new(e),
-                    })?;
+            let parsed: OciWorkRequest = resp.json().await.map_err(oci_err)?;
             match parsed.status.as_str() {
                 "COMPLETED" => return Ok(()),
                 "FAILED" | "CANCELED" => {
@@ -783,15 +804,11 @@ impl OciObjectStore {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(object_store::Error::Generic {
-                    store: "OCI",
-                    source: format!(
-                        "OCI work request `{work_request_id}` did not finish within {}s (last status {})",
-                        OCI_WORK_REQUEST_TIMEOUT.as_secs(),
-                        parsed.status
-                    )
-                    .into(),
-                });
+                return Err(oci_err(format!(
+                    "OCI work request `{work_request_id}` did not finish within {}s (last status {})",
+                    OCI_WORK_REQUEST_TIMEOUT.as_secs(),
+                    parsed.status
+                )));
             }
             tokio::time::sleep(backoff.min(deadline.saturating_duration_since(now))).await;
             backoff = (backoff * 2).min(OCI_WORK_REQUEST_MAX_BACKOFF);
@@ -919,14 +936,7 @@ impl ObjectStore for OciObjectStore {
             }
         }
 
-        let resp = req
-            .body(bytes)
-            .send()
-            .await
-            .map_err(|e| object_store::Error::Generic {
-                store: "OCI",
-                source: Box::new(e),
-            })?;
+        let resp = req.body(bytes).send().await.map_err(oci_err)?;
         let status = resp.status();
         if is_create_only && status == reqwest::StatusCode::CONFLICT {
             return Err(object_store::Error::AlreadyExists {
@@ -948,21 +958,10 @@ impl ObjectStore for OciObjectStore {
             };
         }
         if !status.is_success() {
-            return Err(object_store::Error::Generic {
-                store: "OCI",
-                source: format!("OCI PUT failed with HTTP {status}").into(),
-            });
+            return Err(oci_err(format!("OCI PUT failed with HTTP {status}")));
         }
-        let e_tag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
-        let version = resp
-            .headers()
-            .get("opc-version-id")
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
+        let e_tag = header_str(resp.headers(), "etag");
+        let version = header_str(resp.headers(), "opc-version-id");
         Ok(PutResult { e_tag, version })
     }
 
@@ -971,63 +970,42 @@ impl ObjectStore for OciObjectStore {
         location: &StorePath,
         opts: PutMultipartOptions,
     ) -> StoreResult<Box<dyn MultipartUpload>> {
+        let condition = opts.extensions.get::<MultipartCondition>().cloned();
         let create_url = format!("{}/n/{}/b/{}/u", self.endpoint, self.namespace, self.bucket);
-        let body_bytes = serde_json::to_vec(&OciCreateMultipartRequest {
-            object: location.as_ref(),
-        })
-        .map_err(|e| object_store::Error::Generic {
-            store: "OCI",
-            source: Box::new(e),
-        })?;
-        let mut req = self.apply_signing(
-            self.client.post(&create_url),
-            "POST",
-            &create_url,
-            Some(&body_bytes),
-            Some("application/json"),
-        )?;
-        req = apply_put_attributes_to_request(req, &opts.attributes);
-        let resp = req
-            .body(body_bytes)
-            .send()
-            .await
-            .map_err(|e| object_store::Error::Generic {
-                store: "OCI",
-                source: Box::new(e),
-            })?;
+        let resp = self
+            .send_json_post(
+                &create_url,
+                &OciCreateMultipartRequest {
+                    object: location.as_ref(),
+                },
+                Some(&opts.attributes),
+                &[],
+            )
+            .await?;
         if !resp.status().is_success() {
-            return Err(object_store::Error::Generic {
-                store: "OCI",
-                source: format!("OCI multipart create failed with HTTP {}", resp.status()).into(),
-            });
+            return Err(oci_err(format!(
+                "OCI multipart create failed with HTTP {}",
+                resp.status()
+            )));
         }
-        let parsed: OciCreateMultipartResponse =
-            resp.json()
-                .await
-                .map_err(|e| object_store::Error::Generic {
-                    store: "OCI",
-                    source: Box::new(e),
-                })?;
+        let parsed: OciCreateMultipartResponse = resp.json().await.map_err(oci_err)?;
         Ok(Box::new(OciMultipartUpload {
             store: self.clone(),
             location: location.clone(),
             upload_id: parsed.upload_id,
             next_part: 1,
             parts: Arc::new(Mutex::new(HashMap::new())),
+            condition,
         }))
     }
 
     async fn get_opts(&self, location: &StorePath, options: GetOptions) -> StoreResult<GetResult> {
         if let Some(GetRange::Bounded(ref range)) = options.range {
             if range.start > range.end {
-                return Err(object_store::Error::Generic {
-                    store: "OCI",
-                    source: format!(
-                        "OCI invalid bounded range: start {} exceeds end {}",
-                        range.start, range.end
-                    )
-                    .into(),
-                });
+                return Err(oci_err(format!(
+                    "OCI invalid bounded range: start {} exceeds end {}",
+                    range.start, range.end
+                )));
             }
             if range.start == range.end {
                 let start = range.start;
@@ -1042,14 +1020,10 @@ impl ObjectStore for OciObjectStore {
                     )
                     .await?;
                 if start > head.meta.size {
-                    return Err(object_store::Error::Generic {
-                        store: "OCI",
-                        source: format!(
-                            "OCI invalid bounded range: start {start} exceeds object size {}",
-                            head.meta.size
-                        )
-                        .into(),
-                    });
+                    return Err(oci_err(format!(
+                        "OCI invalid bounded range: start {start} exceeds object size {}",
+                        head.meta.size
+                    )));
                 }
                 return Ok(GetResult {
                     payload: GetResultPayload::Stream(
@@ -1100,10 +1074,7 @@ impl ObjectStore for OciObjectStore {
             req = req.header("if-unmodified-since", dt.to_rfc2822());
         }
 
-        let resp = req.send().await.map_err(|e| object_store::Error::Generic {
-            store: "OCI",
-            source: Box::new(e),
-        })?;
+        let resp = req.send().await.map_err(oci_err)?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(object_store::Error::NotFound {
@@ -1124,17 +1095,12 @@ impl ObjectStore for OciObjectStore {
             });
         }
         if !status.is_success() {
-            return Err(object_store::Error::Generic {
-                store: "OCI",
-                source: format!("OCI {method} failed with HTTP {status}").into(),
-            });
+            return Err(oci_err(format!("OCI {method} failed with HTTP {status}")));
         }
         if range_requested && status != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(object_store::Error::Generic {
-                store: "OCI",
-                source: format!("OCI server ignored Range request (expected 206, got {status})")
-                    .into(),
-            });
+            return Err(oci_err(format!(
+                "OCI server ignored Range request (expected 206, got {status})"
+            )));
         }
 
         let headers = resp.headers();
@@ -1146,14 +1112,8 @@ impl ObjectStore for OciObjectStore {
             .get("content-range")
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range_header);
-        let e_tag = headers
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
-        let version = headers
-            .get("opc-version-id")
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
+        let e_tag = header_str(headers, "etag");
+        let version = header_str(headers, "opc-version-id");
         let last_modified =
             parse_http_timestamp(headers.get("last-modified").and_then(|v| v.to_str().ok()));
         let attributes = extract_oci_response_attributes(headers);
@@ -1192,13 +1152,7 @@ impl ObjectStore for OciObjectStore {
             });
         }
 
-        let stream = resp
-            .bytes_stream()
-            .map_err(|e| object_store::Error::Generic {
-                store: "OCI",
-                source: Box::new(e),
-            })
-            .boxed();
+        let stream = resp.bytes_stream().map_err(oci_err).boxed();
         Ok(GetResult {
             payload: GetResultPayload::Stream(stream),
             meta,
@@ -1212,20 +1166,22 @@ impl ObjectStore for OciObjectStore {
         location: &StorePath,
         ranges: &[Range<u64>],
     ) -> StoreResult<Vec<Bytes>> {
-        let mut results = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            let res = self
-                .get_opts(
-                    location,
-                    GetOptions {
-                        range: Some(GetRange::Bounded(range.clone())),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            results.push(res.bytes().await?);
-        }
-        Ok(results)
+        futures::stream::iter(ranges.iter().cloned())
+            .map(|range| async move {
+                let res = self
+                    .get_opts(
+                        location,
+                        GetOptions {
+                            range: Some(GetRange::Bounded(range)),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                res.bytes().await
+            })
+            .buffered(OCI_GET_RANGES_CONCURRENCY)
+            .try_collect()
+            .await
     }
 
     fn delete_stream(
@@ -1241,10 +1197,7 @@ impl ObjectStore for OciObjectStore {
                     let url_str = s.object_url(&location);
                     let req =
                         s.apply_signing(s.client.delete(&url_str), "DELETE", &url_str, None, None)?;
-                    let resp = req.send().await.map_err(|e| object_store::Error::Generic {
-                        store: "OCI",
-                        source: Box::new(e),
-                    })?;
+                    let resp = req.send().await.map_err(oci_err)?;
                     if resp.status() == reqwest::StatusCode::NOT_FOUND {
                         return Err(object_store::Error::NotFound {
                             path: location.to_string(),
@@ -1252,10 +1205,10 @@ impl ObjectStore for OciObjectStore {
                         });
                     }
                     if !resp.status().is_success() {
-                        return Err(object_store::Error::Generic {
-                            store: "OCI",
-                            source: format!("OCI DELETE failed with HTTP {}", resp.status()).into(),
-                        });
+                        return Err(oci_err(format!(
+                            "OCI DELETE failed with HTTP {}",
+                            resp.status()
+                        )));
                     }
                     Ok(location)
                 }
@@ -1293,47 +1246,15 @@ impl ObjectStore for OciObjectStore {
             if state.done {
                 return Ok::<_, object_store::Error>(None);
             }
-            let mut query_parts =
-                vec!["fields=name,size,etag,timeCreated,timeModified".to_string()];
-            if let Some(ref p) = state.prefix {
-                let enc: String = url::form_urlencoded::byte_serialize(p.as_bytes()).collect();
-                query_parts.push(format!("prefix={enc}"));
-            }
-            if let Some(ref start) = state.next_start_with {
-                let enc: String = url::form_urlencoded::byte_serialize(start.as_bytes()).collect();
-                query_parts.push(format!("start={enc}"));
-            }
-            let url_str = format!(
-                "{}/n/{}/b/{}/o?{}",
-                state.store.endpoint,
-                state.store.namespace,
-                state.store.bucket,
-                query_parts.join("&")
-            );
-            let req = state.store.apply_signing(
-                state.store.client.get(&url_str),
-                "GET",
-                &url_str,
-                None,
-                None,
-            )?;
-            let resp = req.send().await.map_err(|e| object_store::Error::Generic {
-                store: "OCI",
-                source: Box::new(e),
-            })?;
-            if !resp.status().is_success() {
-                return Err(object_store::Error::Generic {
-                    store: "OCI",
-                    source: format!("OCI LIST failed with HTTP {}", resp.status()).into(),
-                });
-            }
-            let parsed: OciListObjectsResponse =
-                resp.json()
-                    .await
-                    .map_err(|e| object_store::Error::Generic {
-                        store: "OCI",
-                        source: Box::new(e),
-                    })?;
+            let parsed = state
+                .store
+                .fetch_list_page(
+                    false,
+                    state.prefix.as_deref(),
+                    state.next_start_with.as_deref(),
+                    "LIST",
+                )
+                .await?;
             match parsed.next_start_with.filter(|s| !s.is_empty()) {
                 Some(next) => state.next_start_with = Some(next),
                 None => {
@@ -1341,20 +1262,14 @@ impl ObjectStore for OciObjectStore {
                     state.done = true;
                 }
             }
-            let mut page_items = Vec::with_capacity(parsed.objects.len());
-            for obj in parsed.objects {
-                let loc = parse_oci_store_path(&obj.name)?;
-                let ts = parse_http_timestamp(
-                    obj.time_modified.as_deref().or(obj.time_created.as_deref()),
-                );
-                page_items.push(Ok(ObjectMeta {
-                    location: loc,
-                    last_modified: ts,
-                    size: obj.size.unwrap_or(0),
-                    e_tag: obj.etag,
-                    version: None,
-                }));
-            }
+            let page_items: Vec<StoreResult<ObjectMeta>> = parsed
+                .objects
+                .into_iter()
+                .map(oci_summary_to_meta)
+                .collect::<StoreResult<Vec<_>>>()?
+                .into_iter()
+                .map(Ok)
+                .collect();
             Ok(Some((futures::stream::iter(page_items), state)))
         })
         .try_flatten()
@@ -1371,56 +1286,16 @@ impl ObjectStore for OciObjectStore {
         let mut next_start_with: Option<String> = None;
 
         loop {
-            let mut query_parts = vec![
-                "delimiter=%2F".to_string(),
-                "fields=name,size,etag,timeCreated,timeModified".to_string(),
-            ];
-            if let Some(ref p) = normalized_prefix {
-                let enc: String = url::form_urlencoded::byte_serialize(p.as_bytes()).collect();
-                query_parts.push(format!("prefix={enc}"));
-            }
-            if let Some(ref start) = next_start_with {
-                let enc: String = url::form_urlencoded::byte_serialize(start.as_bytes()).collect();
-                query_parts.push(format!("start={enc}"));
-            }
-            let url_str = format!(
-                "{}/n/{}/b/{}/o?{}",
-                self.endpoint,
-                self.namespace,
-                self.bucket,
-                query_parts.join("&")
-            );
-            let req = self.apply_signing(self.client.get(&url_str), "GET", &url_str, None, None)?;
-            let resp = req.send().await.map_err(|e| object_store::Error::Generic {
-                store: "OCI",
-                source: Box::new(e),
-            })?;
-            if !resp.status().is_success() {
-                return Err(object_store::Error::Generic {
-                    store: "OCI",
-                    source: format!("OCI LIST with delimiter failed with HTTP {}", resp.status())
-                        .into(),
-                });
-            }
-            let parsed: OciListObjectsResponse =
-                resp.json()
-                    .await
-                    .map_err(|e| object_store::Error::Generic {
-                        store: "OCI",
-                        source: Box::new(e),
-                    })?;
+            let parsed = self
+                .fetch_list_page(
+                    true,
+                    normalized_prefix.as_deref(),
+                    next_start_with.as_deref(),
+                    "LIST with delimiter",
+                )
+                .await?;
             for obj in parsed.objects {
-                let loc = parse_oci_store_path(&obj.name)?;
-                let ts = parse_http_timestamp(
-                    obj.time_modified.as_deref().or(obj.time_created.as_deref()),
-                );
-                objects.push(ObjectMeta {
-                    location: loc,
-                    last_modified: ts,
-                    size: obj.size.unwrap_or(0),
-                    e_tag: obj.etag,
-                    version: None,
-                });
+                objects.push(oci_summary_to_meta(obj)?);
             }
             for pref in parsed.prefixes {
                 let cleaned = pref.trim_matches('/');
@@ -1451,36 +1326,21 @@ impl ObjectStore for OciObjectStore {
             self.endpoint, self.namespace, self.bucket
         );
         let is_create_only = matches!(options.mode, CopyMode::Create);
-        let body_bytes = serde_json::to_vec(&OciCopyObjectRequest {
-            source_object_name: from.as_ref(),
-            destination_region: &self.region,
-            destination_namespace: &self.namespace,
-            destination_bucket: &self.bucket,
-            destination_object_name: to.as_ref(),
-            destination_if_none_match_etag: is_create_only.then_some("*"),
-        })
-        .map_err(|e| object_store::Error::Generic {
-            store: "OCI",
-            source: Box::new(e),
-        })?;
-        let mut req = self.apply_signing(
-            self.client.post(&copy_url),
-            "POST",
-            &copy_url,
-            Some(&body_bytes),
-            Some("application/json"),
-        )?;
-        if self.credentials.is_none() {
-            req = req.header("content-type", "application/json");
-        }
-        let resp = req
-            .body(body_bytes)
-            .send()
-            .await
-            .map_err(|e| object_store::Error::Generic {
-                store: "OCI",
-                source: Box::new(e),
-            })?;
+        let resp = self
+            .send_json_post(
+                &copy_url,
+                &OciCopyObjectRequest {
+                    source_object_name: from.as_ref(),
+                    destination_region: &self.region,
+                    destination_namespace: &self.namespace,
+                    destination_bucket: &self.bucket,
+                    destination_object_name: to.as_ref(),
+                    destination_if_none_match_etag: is_create_only.then_some("*"),
+                },
+                None,
+                &[],
+            )
+            .await?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(object_store::Error::NotFound {
@@ -1502,28 +1362,17 @@ impl ObjectStore for OciObjectStore {
             };
         }
         if !status.is_success() {
-            return Err(object_store::Error::Generic {
-                store: "OCI",
-                source: format!("OCI copyObject failed with HTTP {status}").into(),
-            });
+            return Err(oci_err(format!("OCI copyObject failed with HTTP {status}")));
         }
-        let work_request_id = resp
-            .headers()
-            .get("opc-work-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let work_request_id = header_str(resp.headers(), "opc-work-request-id")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         match work_request_id {
             Some(id) => self.await_work_request(&id, to, is_create_only).await,
             None if status == reqwest::StatusCode::OK => Ok(()),
-            None => Err(object_store::Error::Generic {
-                store: "OCI",
-                source: format!(
-                    "OCI copyObject returned HTTP {status} without opc-work-request-id; completion cannot be verified"
-                )
-                .into(),
-            }),
+            None => Err(oci_err(format!(
+                "OCI copyObject returned HTTP {status} without opc-work-request-id; completion cannot be verified"
+            ))),
         }
     }
 
@@ -1538,33 +1387,18 @@ impl ObjectStore for OciObjectStore {
             self.endpoint, self.namespace, self.bucket
         );
         let is_create_only = matches!(options.target_mode, RenameTargetMode::Create);
-        let body_bytes = serde_json::to_vec(&OciRenameObjectRequest {
-            source_name: from.as_ref(),
-            new_name: to.as_ref(),
-            new_obj_if_none_match_etag: is_create_only.then_some("*"),
-        })
-        .map_err(|e| object_store::Error::Generic {
-            store: "OCI",
-            source: Box::new(e),
-        })?;
-        let mut req = self.apply_signing(
-            self.client.post(&rename_url),
-            "POST",
-            &rename_url,
-            Some(&body_bytes),
-            Some("application/json"),
-        )?;
-        if self.credentials.is_none() {
-            req = req.header("content-type", "application/json");
-        }
-        let resp = req
-            .body(body_bytes)
-            .send()
-            .await
-            .map_err(|e| object_store::Error::Generic {
-                store: "OCI",
-                source: Box::new(e),
-            })?;
+        let resp = self
+            .send_json_post(
+                &rename_url,
+                &OciRenameObjectRequest {
+                    source_name: from.as_ref(),
+                    new_name: to.as_ref(),
+                    new_obj_if_none_match_etag: is_create_only.then_some("*"),
+                },
+                None,
+                &[],
+            )
+            .await?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(object_store::Error::NotFound {
@@ -1583,10 +1417,9 @@ impl ObjectStore for OciObjectStore {
             });
         }
         if !status.is_success() {
-            return Err(object_store::Error::Generic {
-                store: "OCI",
-                source: format!("OCI renameObject failed with HTTP {status}").into(),
-            });
+            return Err(oci_err(format!(
+                "OCI renameObject failed with HTTP {status}"
+            )));
         }
         Ok(())
     }
@@ -1599,6 +1432,7 @@ struct OciMultipartUpload {
     upload_id: String,
     next_part: usize,
     parts: Arc<Mutex<HashMap<usize, String>>>,
+    condition: Option<MultipartCondition>,
 }
 
 #[async_trait]
@@ -1627,22 +1461,15 @@ impl MultipartUpload for OciMultipartUpload {
                     Some("application/octet-stream"),
                 )?
                 .body(bytes);
-            let resp = req.send().await.map_err(|e| object_store::Error::Generic {
-                store: "OCI",
-                source: Box::new(e),
-            })?;
+            let resp = req.send().await.map_err(oci_err)?;
             if !resp.status().is_success() {
-                return Err(object_store::Error::Generic {
-                    store: "OCI",
-                    source: format!("OCI put_part failed with HTTP {}", resp.status()).into(),
-                });
+                return Err(oci_err(format!(
+                    "OCI put_part failed with HTTP {}",
+                    resp.status()
+                )));
             }
-            let etag = resp
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("part-etag")
-                .to_string();
+            let etag =
+                header_str(resp.headers(), "etag").unwrap_or_else(|| "part-etag".to_string());
             parts_map
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1673,39 +1500,45 @@ impl MultipartUpload for OciMultipartUpload {
                 })
                 .collect(),
         };
-        let body_bytes =
-            serde_json::to_vec(&commit_req).map_err(|e| object_store::Error::Generic {
-                store: "OCI",
-                source: Box::new(e),
-            })?;
-        let req = self
+        let extra: Vec<(&str, &str)> = match self.condition.as_ref() {
+            Some(MultipartCondition::CreateOnly) => vec![("if-none-match", "*")],
+            Some(MultipartCondition::IfMatch(etag)) => vec![("if-match", etag.as_str())],
+            Some(MultipartCondition::IfNoneMatch(etag)) => vec![("if-none-match", etag.as_str())],
+            None => Vec::new(),
+        };
+        let resp = self
             .store
-            .apply_signing(
-                self.store.client.post(&commit_url),
-                "POST",
-                &commit_url,
-                Some(&body_bytes),
-                Some("application/json"),
-            )?
-            .body(body_bytes);
-        let resp = req.send().await.map_err(|e| object_store::Error::Generic {
-            store: "OCI",
-            source: Box::new(e),
-        })?;
-        if !resp.status().is_success() {
-            return Err(object_store::Error::Generic {
-                store: "OCI",
-                source: format!("OCI commit multipart failed with HTTP {}", resp.status()).into(),
+            .send_json_post(&commit_url, &commit_req, None, &extra)
+            .await?;
+        let status = resp.status();
+        let is_create_only = matches!(self.condition, Some(MultipartCondition::CreateOnly));
+        if is_create_only && status == reqwest::StatusCode::CONFLICT {
+            return Err(object_store::Error::AlreadyExists {
+                path: self.location.to_string(),
+                source: "OCI commit multipart 409 object already exists".into(),
             });
         }
-        let e_tag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
+        if status == reqwest::StatusCode::PRECONDITION_FAILED {
+            return if is_create_only {
+                Err(object_store::Error::AlreadyExists {
+                    path: self.location.to_string(),
+                    source: "OCI commit multipart 412 object already exists".into(),
+                })
+            } else {
+                Err(object_store::Error::Precondition {
+                    path: self.location.to_string(),
+                    source: "OCI commit multipart 412 precondition failed".into(),
+                })
+            };
+        }
+        if !status.is_success() {
+            return Err(oci_err(format!(
+                "OCI commit multipart failed with HTTP {status}"
+            )));
+        }
         Ok(PutResult {
-            e_tag,
-            version: None,
+            e_tag: header_str(resp.headers(), "etag"),
+            version: header_str(resp.headers(), "opc-version-id"),
         })
     }
 

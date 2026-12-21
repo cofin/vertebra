@@ -184,6 +184,14 @@ struct QueueWakeState {
     slot_notify: Notify,
 }
 
+struct QueueDepthGuard<'a>(&'a AtomicUsize);
+
+impl Drop for QueueDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Lock-free RAII guard for an admitted unary or priority HTTP request.
 pub struct AdmissionPermit<'a> {
     controller: &'a BackpressureController,
@@ -582,8 +590,8 @@ impl BackpressureController {
         }
 
         let depth = self.wake_state.queue_depth.0.fetch_add(1, Ordering::SeqCst);
+        let depth_guard = QueueDepthGuard(&self.wake_state.queue_depth.0);
         if depth >= self.config.max_queue_depth {
-            self.wake_state.queue_depth.0.fetch_sub(1, Ordering::AcqRel);
             self.metrics
                 .saturated_rejected
                 .fetch_add(1, Ordering::Relaxed);
@@ -605,7 +613,7 @@ impl BackpressureController {
         };
 
         let result = tokio::time::timeout(self.config.max_queue_time, wait_fut).await;
-        self.wake_state.queue_depth.0.fetch_sub(1, Ordering::AcqRel);
+        drop(depth_guard);
 
         match result {
             Ok(permit) => {
@@ -915,5 +923,59 @@ mod tests {
         assert_eq!(c.snapshot().in_flight, 1);
         drop(priority);
         assert_eq!(c.snapshot().in_flight, 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_queued_try_acquire_releases_queue_depth() {
+        let max_queue_depth = 4;
+        let c = Arc::new(BackpressureController::new(BackpressureConfig {
+            max_in_flight: 1,
+            max_queue_depth,
+            max_queue_time: Duration::from_secs(5),
+            ..BackpressureConfig::default()
+        }));
+
+        let permit = c.try_acquire().await.expect("initial permit");
+        assert_eq!(c.snapshot().in_flight, 1);
+
+        for _ in 0..(max_queue_depth * 2) {
+            let ctrl = Arc::clone(&c);
+            let waiter = tokio::spawn(async move { ctrl.try_acquire().await.map(|_| ()) });
+            while c.snapshot().queue_depth == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(c.snapshot().queue_depth, 1);
+            waiter.abort();
+            let _ = waiter.await;
+            assert_eq!(c.snapshot().queue_depth, 0);
+        }
+
+        let mut handles = Vec::with_capacity(max_queue_depth);
+        for _ in 0..max_queue_depth {
+            let ctrl = Arc::clone(&c);
+            handles.push(tokio::spawn(
+                async move { ctrl.try_acquire().await.map(|_| ()) },
+            ));
+        }
+        while c.snapshot().queue_depth < max_queue_depth {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(c.snapshot().queue_depth, max_queue_depth);
+        for h in handles {
+            h.abort();
+            let _ = h.await;
+        }
+        assert_eq!(c.snapshot().queue_depth, 0);
+
+        drop(permit);
+        let next = c
+            .try_acquire()
+            .await
+            .expect("subsequent try_acquire must succeed after cancellations");
+        assert_eq!(c.snapshot().in_flight, 1);
+        assert_eq!(c.snapshot().queue_depth, 0);
+        drop(next);
+        assert_eq!(c.snapshot().in_flight, 0);
+        assert_eq!(c.snapshot().queue_depth, 0);
     }
 }

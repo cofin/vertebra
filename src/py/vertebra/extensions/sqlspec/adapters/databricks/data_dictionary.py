@@ -89,25 +89,12 @@ class DatabricksAsyncDataDictionary(AsyncDataDictionaryBase):
         catalog_name, schema_name, _ = await self._catalog_scope(driver, schema, None, operation="tables")
         if _is_hive_metastore(catalog_name):
             return await self._show_tables(driver, catalog_name=catalog_name, schema_name=schema_name)
-        should_fallback = False
-        tables: list[TableMetadata] = []
-        try:
-            tables = cast(
-                "list[TableMetadata]",
-                await driver.select(
-                    self.get_query("tables", "by_schema"),
-                    catalog_name=catalog_name,
-                    schema_name=schema_name,
-                    schema_type=TableMetadata,
-                ),
-            )
-        except Exception as exc:
-            if not _should_fallback_to_show(exc):
-                raise
-            should_fallback = True
-        if should_fallback:
+        tables = await self._select_scoped(
+            driver, "tables", catalog_name=catalog_name, schema_name=schema_name, schema_type=TableMetadata
+        )
+        if tables is None:
             return await self._show_tables(driver, catalog_name=catalog_name, schema_name=schema_name)
-        return tables
+        return cast("list[TableMetadata]", tables)
 
     async def get_columns(
         self, driver: Any, table: str | None = None, schema: str | None = None
@@ -118,39 +105,19 @@ class DatabricksAsyncDataDictionary(AsyncDataDictionaryBase):
             return await self._describe_columns(
                 driver, catalog_name=catalog_name, schema_name=schema_name, table_name=table_name
             )
-        should_fallback = False
-        columns: list[ColumnMetadata] = []
-        try:
-            if table_name is not None:
-                columns = cast(
-                    "list[ColumnMetadata]",
-                    await driver.select(
-                        self.get_query("columns", "by_table"),
-                        catalog_name=catalog_name,
-                        schema_name=schema_name,
-                        table_name=table_name,
-                        schema_type=ColumnMetadata,
-                    ),
-                )
-            else:
-                columns = cast(
-                    "list[ColumnMetadata]",
-                    await driver.select(
-                        self.get_query("columns", "by_schema"),
-                        catalog_name=catalog_name,
-                        schema_name=schema_name,
-                        schema_type=ColumnMetadata,
-                    ),
-                )
-        except Exception as exc:
-            if not _should_fallback_to_show(exc):
-                raise
-            should_fallback = True
-        if should_fallback:
+        columns = await self._select_scoped(
+            driver,
+            "columns",
+            catalog_name=catalog_name,
+            schema_name=schema_name,
+            table_name=table_name,
+            schema_type=ColumnMetadata,
+        )
+        if columns is None:
             return await self._describe_columns(
                 driver, catalog_name=catalog_name, schema_name=schema_name, table_name=table_name
             )
-        return columns
+        return cast("list[ColumnMetadata]", columns)
 
     async def get_indexes(
         self, driver: Any, table: str | None = None, schema: str | None = None
@@ -168,25 +135,33 @@ class DatabricksAsyncDataDictionary(AsyncDataDictionaryBase):
         )
         if _is_hive_metastore(catalog_name):
             return []
+        rows = await self._select_scoped(
+            driver, "foreign_keys", catalog_name=catalog_name, schema_name=schema_name, table_name=table_name
+        )
+        return parse_databricks_foreign_keys(rows) if rows is not None else []
+
+    async def _select_scoped(
+        self,
+        driver: Any,
+        domain: str,
+        *,
+        catalog_name: str | None,
+        schema_name: str | None,
+        table_name: str | None = None,
+        schema_type: Any = None,
+    ) -> list[Any] | None:
+        operation = "by_table" if table_name is not None else "by_schema"
+        params: dict[str, Any] = {"catalog_name": catalog_name, "schema_name": schema_name}
+        if table_name is not None:
+            params["table_name"] = table_name
+        if schema_type is not None:
+            params["schema_type"] = schema_type
         try:
-            if table_name is not None:
-                rows = await driver.select(
-                    self.get_query("foreign_keys", "by_table"),
-                    catalog_name=catalog_name,
-                    schema_name=schema_name,
-                    table_name=table_name,
-                )
-            else:
-                rows = await driver.select(
-                    self.get_query("foreign_keys", "by_schema"),
-                    catalog_name=catalog_name,
-                    schema_name=schema_name,
-                )
+            return cast("list[Any]", await driver.select(self.get_query(domain, operation), **params))
         except Exception as exc:
             if not _should_fallback_to_show(exc):
                 raise
-            return []
-        return parse_databricks_foreign_keys(rows)
+            return None
 
     async def _catalog_scope(
         self,

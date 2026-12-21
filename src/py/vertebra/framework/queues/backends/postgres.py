@@ -14,13 +14,8 @@ from vertebra.framework.queues.backends.sql import (
     _SqlQueueBackendBase,
     unpack_queue_settings,
 )
-from vertebra.framework.queues.base import (
-    QueueBackendSettings,
-    QueueConfig,
-    make_claim_id,
-)
+from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module
 
 __all__ = (
     "CLAIM_POSTGRES_JOBS_SQL",
@@ -92,10 +87,10 @@ RETURNING j.task_id, j.task_name, j.lane, j.payload, j.attempt, j.max_retries,
 """
 
 
-class PostgreSQLQueueBackend(_SqlQueueBackendBase):
+class PostgreSQLQueueBackend(_SqlQueueBackendBase[AsyncPostgresQueueStore, SyncPostgresQueueStore]):
     """PostgreSQL queue backend using FOR UPDATE SKIP LOCKED and LISTEN/NOTIFY over native stores."""
 
-    __slots__ = ("_claim_id", "_config", "_direct_dsn", "_postgres_config", "_store", "_sync_store")
+    __slots__ = ("_direct_dsn", "_postgres_config")
 
     _async_store_label = "AsyncPostgresQueueStore"
     _sync_store_label = "SyncPostgresQueueStore"
@@ -112,52 +107,38 @@ class PostgreSQLQueueBackend(_SqlQueueBackendBase):
     ) -> None:
         """Bind the queue backend to native PostgreSQL queue stores, drivers, or a DSN."""
         store, sync_store, driver, sync_driver = unpack_queue_settings(config, store, sync_store, driver, sync_driver)
-        self._config = config or QueueConfig()
-        self._claim_id = make_claim_id(self._config.consumer_name)
+        self._init_base(config)
         self._postgres_config = postgres_config
         self._direct_dsn = postgres_config.effective_direct_dsn if postgres_config else self._config.backend_url
-        if store is not None or sync_store is not None:
-            self._store: AsyncPostgresQueueStore | None = store
-            self._sync_store: SyncPostgresQueueStore | None = sync_store
-        elif driver is not None or sync_driver is not None:
-            self._store = (
-                AsyncPostgresQueueStore(driver, notification_source=AsyncPostgresNotificationSource(driver))
-                if driver is not None
-                else None
-            )
-            self._sync_store = (
-                SyncPostgresQueueStore(sync_driver, notification_source=SyncPostgresNotificationSource(sync_driver))
-                if sync_driver is not None
-                else None
-            )
-        else:
-            ensure_module("vertebra.db.adapters.postgres._native", package="vertebra-core[postgres]", extra="postgres")
+
+        def _resolve_config() -> PostgreSQLConfig:
             dsn = self._direct_dsn
             if not dsn or dsn in ("postgres://", "postgresql://"):
                 raise ImproperConfigurationError(
                     "PostgreSQLQueueBackend requires a configured PostgreSQL DSN, driver, or store"
                 )
-            resolved_cfg = self._postgres_config or PostgreSQLConfig(dsn=dsn)
-            async_drv = AsyncPostgreSQLDriver(resolved_cfg)
-            sync_drv = SyncPostgreSQLDriver(resolved_cfg)
-            self._store = AsyncPostgresQueueStore(
-                async_drv, notification_source=AsyncPostgresNotificationSource(async_drv)
-            )
-            self._sync_store = SyncPostgresQueueStore(
-                sync_drv, notification_source=SyncPostgresNotificationSource(sync_drv)
-            )
+            return self._postgres_config or PostgreSQLConfig(dsn=dsn)
+
+        self._bind_remote_stores(
+            store=store,
+            sync_store=sync_store,
+            driver=driver,
+            sync_driver=sync_driver,
+            make_async_store=lambda drv: AsyncPostgresQueueStore(
+                drv, notification_source=AsyncPostgresNotificationSource(drv)
+            ),
+            make_sync_store=lambda drv: SyncPostgresQueueStore(
+                drv, notification_source=SyncPostgresNotificationSource(drv)
+            ),
+            native_module="vertebra.db.adapters.postgres._native",
+            extra_package="vertebra-core[postgres]",
+            extra="postgres",
+            resolve_config=_resolve_config,
+            async_driver_factory=AsyncPostgreSQLDriver,
+            sync_driver_factory=SyncPostgreSQLDriver,
+        )
 
     @property
     def direct_dsn(self) -> str:
         """Direct primary PostgreSQL connection DSN used for LISTEN/NOTIFY."""
         return self._direct_dsn
-
-    @property
-    def store(self) -> AsyncPostgresQueueStore | None:
-        """Active asynchronous native PostgreSQL queue store, or ``None`` if unset."""
-        return self._store
-
-    @property
-    def sync_store(self) -> SyncPostgresQueueStore | None:
-        """Active synchronous native PostgreSQL queue store, or ``None`` if unset."""
-        return self._sync_store

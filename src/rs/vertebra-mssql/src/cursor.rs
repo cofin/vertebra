@@ -1,11 +1,12 @@
 //! Shared PEP 249 cursor state, placeholder rewrite plan cache, and sync/async cursor classes for `vertebra-mssql`.
 
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PySequence, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PySequence, PyString, PyTuple};
 use tiberius::ColumnType;
 use tokio::sync::Mutex as AsyncMutex;
 use vertebra_db::py_async::{
@@ -13,7 +14,8 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_cursor::{
     BufferedCursorState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache, build_description_7tuple,
-    lock_state, rows_to_tuples,
+    impl_async_buffered_cursor_methods, impl_sync_buffered_cursor_methods, lock_state,
+    rows_to_tuples,
 };
 use vertebra_db::py_errors::cursor_interface_err;
 use vertebra_db::rewrite_mssql_placeholders;
@@ -246,6 +248,20 @@ struct MssqlCursorState {
     extra_sets: VecDeque<MssqlQueryResult>,
 }
 
+impl Deref for MssqlCursorState {
+    type Target = BufferedCursorState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.buffer
+    }
+}
+
+impl DerefMut for MssqlCursorState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.buffer
+    }
+}
+
 impl MssqlCursorState {
     fn new() -> Self {
         Self {
@@ -279,38 +295,6 @@ impl MssqlCursorCore {
             state: Arc::new(Mutex::new(MssqlCursorState::new())),
             lazy_begin,
         }
-    }
-
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        lock_state(&self.state).buffer.description(py)
-    }
-
-    fn rowcount(&self) -> i64 {
-        lock_state(&self.state).buffer.rowcount()
-    }
-
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        lock_state(&self.state).buffer.lastrowid(py)
-    }
-
-    fn arraysize(&self) -> usize {
-        lock_state(&self.state).buffer.arraysize()
-    }
-
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        lock_state(&self.state).buffer.set_arraysize(py, value)
-    }
-
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        lock_state(&self.state).buffer.fetchone(py)
-    }
-
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        lock_state(&self.state).buffer.fetchmany(py, size)
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        lock_state(&self.state).buffer.fetchall(py)
     }
 
     fn nextset(&self, py: Python<'_>) -> PyResult<bool> {
@@ -348,10 +332,6 @@ impl MssqlCursorCore {
                 Ok(false)
             }
         }
-    }
-
-    fn close(&self) {
-        lock_state(&self.state).close();
     }
 
     fn ensure_open_state(state: &Mutex<MssqlCursorState>, py: Python<'_>) -> PyResult<()> {
@@ -472,33 +452,7 @@ impl SyncMSSQLCursor {
     }
 }
 
-#[pymethods]
-impl SyncMSSQLCursor {
-    #[getter]
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
-
-    #[getter]
-    fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
-
-    #[getter]
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
-
-    #[getter]
-    fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
-
-    #[setter]
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
-    }
-
+impl_sync_buffered_cursor_methods!(SyncMSSQLCursor, state = |slf| &slf.core.state, {
     #[pyo3(signature = (sql, params = None))]
     fn execute(
         slf: Py<Self>,
@@ -568,40 +522,10 @@ impl SyncMSSQLCursor {
         }
     }
 
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.core.fetchone(py)
-    }
-
-    #[pyo3(signature = (size = None))]
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.core.fetchmany(py, size)
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.core.fetchall(py)
-    }
-
     fn nextset(&self, py: Python<'_>) -> PyResult<bool> {
         self.core.nextset(py)
     }
-
-    fn close(&self) {
-        self.core.close();
-    }
-
-    fn __enter__(slf: Py<Self>) -> Py<Self> {
-        slf
-    }
-
-    fn __exit__(
-        &self,
-        _exc_type: &Bound<'_, PyAny>,
-        _exc_val: &Bound<'_, PyAny>,
-        _exc_tb: &Bound<'_, PyAny>,
-    ) {
-        self.close();
-    }
-}
+});
 
 /// Asynchronous PEP 249 cursor backed by a shared [`MssqlClient`] handle (`vertebra.db.adapters.mssql._native.AsyncMSSQLCursor`).
 #[pyclass(
@@ -641,33 +565,7 @@ impl AsyncMSSQLCursor {
     }
 }
 
-#[pymethods]
-impl AsyncMSSQLCursor {
-    #[getter]
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
-
-    #[getter]
-    fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
-
-    #[getter]
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
-
-    #[getter]
-    fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
-
-    #[setter]
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
-    }
-
+impl_async_buffered_cursor_methods!(AsyncMSSQLCursor, state = |slf| &slf.core.state, {
     #[pyo3(signature = (sql, params = None))]
     fn execute(
         slf: Py<Self>,
@@ -738,27 +636,6 @@ impl AsyncMSSQLCursor {
         )
     }
 
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        match self.core.fetchone(py) {
-            Ok(Some(tuple)) => ready_ok(py, tuple.into_any()),
-            Ok(None) => ready_ok(py, py.None()),
-            Err(err) => ready_err(py, err),
-        }
-    }
-
-    #[pyo3(signature = (size = None))]
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.core.fetchmany(py, size)?;
-        ready_ok(py, rows.into_any())
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        match self.core.fetchall(py) {
-            Ok(rows) => ready_ok(py, rows.into_any()),
-            Err(err) => ready_err(py, err),
-        }
-    }
-
     fn nextset(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
         match self.core.nextset(py) {
             Ok(has_next) => ready_ok(
@@ -768,29 +645,7 @@ impl AsyncMSSQLCursor {
             Err(err) => ready_err(py, err),
         }
     }
-
-    fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        self.core.close();
-        ready_ok(py, py.None())
-    }
-
-    fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        ready_ok(py, slf.into_any())
-    }
-
-    #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
-    fn __aexit__(
-        &self,
-        py: Python<'_>,
-        exc_type: Option<&Bound<'_, PyAny>>,
-        exc_val: Option<&Bound<'_, PyAny>>,
-        exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<ReadyAwaitable>> {
-        let _ = (exc_type, exc_val, exc_tb);
-        let _ = self.close(py)?;
-        ready_ok(py, PyBool::new(py, false).to_owned().into_any().unbind())
-    }
-}
+});
 
 /// Register `SyncMSSQLCursor` and `AsyncMSSQLCursor` on `vertebra.db.adapters.mssql._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1166,7 +1021,7 @@ mod tests {
                 )
                 .unwrap(),
             );
-            let core = MssqlCursorCore::new(client, false);
+            let cursor = SyncMSSQLCursor::new(client, false);
 
             let first = MssqlQueryResult {
                 columns: vec![MssqlColumnMeta {
@@ -1197,13 +1052,13 @@ mod tests {
                 ],
             };
 
-            MssqlCursorCore::install_query_result(&core.state, py, first).unwrap();
-            assert_eq!(core.rowcount(), 2);
-            assert_eq!(core.fetchall(py).unwrap().bind(py).len(), 2);
+            MssqlCursorCore::install_query_result(&cursor.core.state, py, first).unwrap();
+            assert_eq!(cursor.rowcount(), 2);
+            assert_eq!(cursor.fetchall(py).unwrap().bind(py).len(), 2);
 
-            assert!(core.nextset(py).unwrap());
-            assert_eq!(core.rowcount(), 1);
-            let desc2 = core.description(py).unwrap();
+            assert!(cursor.nextset(py).unwrap());
+            assert_eq!(cursor.rowcount(), 1);
+            let desc2 = cursor.description(py).unwrap();
             assert_eq!(
                 desc2
                     .bind(py)
@@ -1215,18 +1070,18 @@ mod tests {
                     .unwrap(),
                 "second_id"
             );
-            let rows2 = core.fetchall(py).unwrap();
+            let rows2 = cursor.fetchall(py).unwrap();
             assert_eq!(rows2.bind(py).len(), 1);
 
-            assert!(core.nextset(py).unwrap());
-            assert!(core.description(py).is_none());
-            assert_eq!(core.rowcount(), 4);
-            assert!(core.fetchall(py).unwrap().bind(py).is_empty());
+            assert!(cursor.nextset(py).unwrap());
+            assert!(cursor.description(py).is_none());
+            assert_eq!(cursor.rowcount(), 4);
+            assert!(cursor.fetchall(py).unwrap().bind(py).is_empty());
 
-            assert!(!core.nextset(py).unwrap());
-            assert!(core.description(py).is_none());
-            assert_eq!(core.rowcount(), -1);
-            assert!(core.fetchall(py).unwrap().bind(py).is_empty());
+            assert!(!cursor.nextset(py).unwrap());
+            assert!(cursor.description(py).is_none());
+            assert_eq!(cursor.rowcount(), -1);
+            assert!(cursor.fetchall(py).unwrap().bind(py).is_empty());
 
             let reset_res = MssqlQueryResult {
                 columns: vec![MssqlColumnMeta {
@@ -1242,13 +1097,13 @@ mod tests {
                     extra_sets: Vec::new(),
                 }],
             };
-            MssqlCursorCore::install_query_result(&core.state, py, reset_res).unwrap();
-            MssqlCursorCore::install_many_result(&core.state, 5);
-            assert_eq!(core.rowcount(), 5);
-            assert!(!core.nextset(py).unwrap());
+            MssqlCursorCore::install_query_result(&cursor.core.state, py, reset_res).unwrap();
+            MssqlCursorCore::install_many_result(&cursor.core.state, 5);
+            assert_eq!(cursor.rowcount(), 5);
+            assert!(!cursor.nextset(py).unwrap());
 
-            core.close();
-            let err = core.nextset(py).unwrap_err();
+            cursor.close();
+            let err = cursor.nextset(py).unwrap_err();
             assert_eq!(
                 err.get_type(py).name().unwrap().to_str().unwrap(),
                 "InterfaceError"

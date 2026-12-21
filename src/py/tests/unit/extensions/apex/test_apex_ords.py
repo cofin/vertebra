@@ -1,5 +1,6 @@
-"""Unit tests for ORDS path encoding, trace propagation, schema resolution, and client ownership (t20-t22)."""
+"""Unit tests for ORDS path encoding, trace propagation, schema resolution, and client ownership."""
 
+import asyncio
 import copy
 from typing import Any
 
@@ -595,3 +596,80 @@ async def test_ords_openapi_ignores_cyclic_response_schemas_and_resolves_path_it
     assert url == "https://ords.example.com/ords/hr/tree-refs/r1"
     assert body is not None
     assert decode_json(body) == {"name": "Oak"}
+
+
+async def test_ords_default_transport_concurrent_requests_initialize_single_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent _DefaultAsyncHttpORDSTransport calls construct exactly one AsyncHttpClient."""
+    created_clients: list[Any] = []
+    barrier = asyncio.Barrier(8)
+
+    class _FakeResp:
+        status = 200
+        headers = {"content-type": "application/json"}
+        content = b'{"ok": true}'
+
+    class _FakeAsyncHttpClient:
+        def __init__(self, *, follow_redirects: bool = False) -> None:
+            assert follow_redirects is False
+            self.closed = False
+            created_clients.append(self)
+
+        async def request(self, *_args: Any, **_kwargs: Any) -> _FakeResp:
+            await asyncio.wait_for(barrier.wait(), timeout=5.0)
+            return _FakeResp()
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(apex_openapi_mod, "AsyncHttpClient", _FakeAsyncHttpClient)
+    transport = apex_openapi_mod._DefaultAsyncHttpORDSTransport()
+
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(*(transport.send_request("GET", f"https://ords.example/hr/{idx}", {}) for idx in range(8))),
+            timeout=5.0,
+        )
+        assert len(results) == 8
+        assert len(created_clients) == 1
+        assert not created_clients[0].closed
+    finally:
+        transport.close()
+    assert created_clients[0].closed
+
+
+async def test_apex_openapi_generator_duality_schema_isolation_and_falsy_transport() -> None:
+    """Duality-view tools receive independent nested input_schema dicts and honor falsy non-None transports."""
+
+    class _FalsyTransport(_CapturingTransport):
+        def __bool__(self) -> bool:
+            return False
+
+    shared_schema: dict[str, Any] = {"type": "object", "properties": {"id": {"type": "string"}}}
+    gen = ApexOpenAPIGenerator("https://ords.example.com/ords/hr")
+    gen.register_duality_view(DualityViewSpec(view_name="ORDERS_DV", root_table="ORDERS"))
+    gen.register_duality_view(DualityViewSpec(view_name="ITEMS_DV", root_table="ITEMS"))
+    gen.register_duality_view(DualityViewSpec(view_name="CUSTOM_DV", root_table="CUSTOM", json_schema=shared_schema))
+    await gen.aclose()
+
+    falsy_transport = _FalsyTransport()
+    assert not falsy_transport
+    tools = gen.to_mcp_tools(transport=falsy_transport)
+    resources = gen.to_mcp_resources(transport=falsy_transport)
+    assert len(tools) == 3
+    assert len(resources) == 3
+    assert gen._default_transport is None
+
+    tools[0].input_schema["properties"]["id"]["description"] = "mutated"
+    assert tools[1].input_schema["properties"]["id"]["description"] == "Document identifier"
+
+    tools[2].input_schema["properties"]["id"]["type"] = "integer"
+    assert shared_schema["properties"]["id"]["type"] == "string"
+
+    first_default = ORDSMCPSynthesizer._default_duality_schema()
+    second_default = ORDSMCPSynthesizer._default_duality_schema()
+    assert first_default == second_default
+    assert first_default is not second_default
+    first_default["properties"]["id"]["description"] = "changed"
+    assert second_default["properties"]["id"]["description"] == "Document identifier"

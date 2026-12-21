@@ -18,7 +18,7 @@ from vertebra.server.worker.runtime import loop_telemetry_enabled
 from vertebra.supervisor.integration import EXIT_STARTUP_FAILURE, enter_app_server_lifespan
 from vertebra.telemetry.otel import EventLoopMetricSample, EventLoopRecorder
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.concurrency import run_async
+from vertebra.utils.concurrency import run_async, shield_cleanup
 from vertebra.utils.module_loader import import_app, import_optional
 
 __all__ = ("execute_worker_cli",)
@@ -147,11 +147,16 @@ def execute_worker_cli(
                             await runner.run(install_signal_handlers=True)
                     finally:
                         zpages.set_var("worker_state", "draining")
-                        await runner.stop()
-                        if probe_server is not None:
-                            await probe_server.stop()
-                        zpages.set_var("worker_state", "stopped")
+                        try:
+                            await shield_cleanup(runner.stop())
+                        finally:
+                            if probe_server is not None:
+                                await shield_cleanup(probe_server.stop())
+                                probe_server = None
+                            zpages.set_var("worker_state", "stopped")
                 finally:
+                    if probe_server is not None:
+                        await shield_cleanup(probe_server.stop())
                     if stop_loop_telemetry is not None:
                         stop_loop_telemetry()
             return 0

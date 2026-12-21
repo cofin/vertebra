@@ -15,6 +15,7 @@ from vertebra.agent.core.sse import (
     SseStreamBroker,
 )
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
+from vertebra.agent.core.sse_hub import _FLAG_CLOSE, HubStreamBroker
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 
 
@@ -435,3 +436,119 @@ def test_resolve_stream_broker_falls_back_to_cache_for_non_redis_shared_stores(
         if isinstance(broker, CacheSseStreamBroker):
             broker.close()
         store.close()
+
+
+async def test_hub_broker_outbox_bounds_overflow_and_increments_dropped(shared_relay_reset: Any) -> None:
+    """HubStreamBroker bounds _outbox to max_outbox_size, dropping oldest entries and incrementing dropped."""
+    store = FakeSharedStore()
+    broker = HubStreamBroker(
+        namespace="bounded",
+        shared_store=cast("Any", store),
+        key_prefix=f"b{time.monotonic_ns()}:",
+        max_outbox_size=3,
+    )
+    broker._closed = True
+    for index in range(5):
+        broker.publish("s", SseFrame(id=f"e{index}", data=b"x"))
+    assert len(broker._outbox) == 3
+    assert broker.dropped == 2
+    assert [entry.event_id for _topic, entry in broker._outbox] == ["e2", "e3", "e4"]
+
+
+async def test_hub_broker_outbox_preserves_close_entries_on_overflow(shared_relay_reset: Any) -> None:
+    """HubStreamBroker evicts non-close entries before _FLAG_CLOSE and drops new data when full of closes."""
+    store = FakeSharedStore()
+    with HubCapture() as hub:
+        broker = HubStreamBroker(
+            namespace="closecap",
+            shared_store=cast("Any", store),
+            key_prefix=f"c{time.monotonic_ns()}:",
+            max_outbox_size=2,
+        )
+        broker._closed = True
+        broker.close_session("s1")
+        assert broker.publish("s2", SseFrame(id="e1", data=b"x")) is True
+        assert broker.publish("s2", SseFrame(id="e2", data=b"y")) is True
+        assert [(topic, bool(entry.flags & _FLAG_CLOSE), entry.event_id) for topic, entry in broker._outbox] == [
+            ("closecap:s1", True, ""),
+            ("closecap:s2", False, "e2"),
+        ]
+        assert broker.dropped == 1
+
+        broker.close_session("s2")
+        assert broker.publish("s3", SseFrame(id="e3", data=b"z")) is False
+        assert broker.dropped == 3
+        assert [topic for topic, _entry in broker._outbox] == ["closecap:s1", "closecap:s2"]
+
+        broker.close_session("s3")
+        assert broker.dropped == 4
+        assert [topic for topic, _entry in broker._outbox] == ["closecap:s2", "closecap:s3"]
+        evicted_ops = [(f["op"], f["topic"]) for f in hub.frames()]
+        assert ("close", "closecap:s1") in evicted_ops
+
+
+async def test_hub_broker_burst_writes_flush_sequentially_in_order(shared_relay_reset: Any) -> None:
+    """Burst publishes on one topic flush sequentially via append_capped in strict FIFO order."""
+
+    class _SequentialStore(FakeSharedStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.in_flight = 0
+            self.max_in_flight = 0
+            self.append_calls = 0
+
+        async def append_capped(
+            self, key: str, value: bytes, *, maxlen: int, ttl: float | None = None, channel: str | None = None
+        ) -> int:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            self.append_calls += 1
+            try:
+                loop = asyncio.get_running_loop()
+                tick: asyncio.Future[None] = loop.create_future()
+                loop.call_soon(tick.set_result, None)
+                await tick
+                return await super().append_capped(key, value, maxlen=maxlen, ttl=ttl, channel=channel)
+            finally:
+                self.in_flight -= 1
+
+    store = _SequentialStore()
+    with HubCapture() as hub:
+        broker = HubStreamBroker(
+            namespace="pipe",
+            shared_store=cast("Any", store),
+            key_prefix=f"p{time.monotonic_ns()}:",
+        )
+        for index in range(8):
+            broker.publish("s", SseFrame(id=f"e{index}", data=b"x"))
+        frames = [f for f in await _settle(hub, 8) if f["op"] == "event"]
+        await broker.aclose()
+        frames.extend(f for f in hub.frames() if f["op"] == "event")
+    assert store.append_calls == 8
+    assert store.max_in_flight == 1
+    unique_frames = list(dict.fromkeys((f["id"], f["seq"]) for f in frames))
+    assert unique_frames == [(f"e{i}", i + 1) for i in range(8)]
+
+
+async def test_hub_broker_kick_on_empty_outbox_keeps_drained_set(shared_relay_reset: Any) -> None:
+    """_kick() with an empty _outbox preserves _drained so aclose() returns without waiting for timeout."""
+    _ = shared_relay_reset
+    store = FakeSharedStore()
+    with HubCapture() as hub:
+        broker = HubStreamBroker(
+            namespace="kick",
+            shared_store=cast("Any", store),
+            key_prefix=f"k{time.monotonic_ns()}:",
+        )
+        try:
+            broker.publish("s", SseFrame(id="e0", data=b"x"))
+            await _settle(hub, 1)
+            assert broker._drained is not None
+            await asyncio.wait_for(broker._drained.wait(), timeout=5.0)
+            assert not broker._outbox
+
+            broker._kick()
+            assert broker._drained.is_set() is True
+            await asyncio.wait_for(broker.aclose(timeout=30.0), timeout=2.0)
+        finally:
+            await asyncio.wait_for(broker.aclose(timeout=0.1), timeout=2.0)

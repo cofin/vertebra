@@ -138,6 +138,7 @@ pub(crate) mod closed_streams {
         }
     }
 
+    static CONTROL_DRAIN_LOCK: Mutex<()> = Mutex::new(());
     static CONTROL: LazyLock<Mutex<ControlState>> = LazyLock::new(|| {
         Mutex::new(ControlState {
             entries: HashMap::new(),
@@ -209,10 +210,20 @@ pub(crate) mod closed_streams {
                     loop {
                         closed_ids.clear();
                         credit_grants.clear();
-                        ring_pair.drain_closed_streams(&mut closed_ids);
-                        ring_pair.drain_stream_credits(&mut credit_grants);
-                        if !closed_ids.is_empty() || !credit_grants.is_empty() {
-                            apply_control_events(&closed_ids, &credit_grants);
+                        let wakeups = {
+                            let _drain_guard = CONTROL_DRAIN_LOCK
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            ring_pair.drain_closed_streams(&mut closed_ids);
+                            ring_pair.drain_stream_credits(&mut credit_grants);
+                            if !closed_ids.is_empty() || !credit_grants.is_empty() {
+                                Some(apply_control_events_state(&closed_ids, &credit_grants))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((wake_ok, wake_closed, cancel_cbs, notify_cv)) = wakeups {
+                            dispatch_control_wakeups(wake_ok, wake_closed, cancel_cbs, notify_cv);
                         }
                         if ring_pair.prepare_control_sleep() {
                             let _ = ring_pair.control_notifier.wait(-1);
@@ -224,7 +235,15 @@ pub(crate) mod closed_streams {
         });
     }
 
-    pub(crate) fn apply_control_events(closed_ids: &[u64], credit_grants: &[(u64, u64)]) {
+    fn apply_control_events_state(
+        closed_ids: &[u64],
+        credit_grants: &[(u64, u64)],
+    ) -> (
+        Vec<AsyncWaiter>,
+        Vec<AsyncWaiter>,
+        Vec<DisconnectCallback>,
+        bool,
+    ) {
         let mut wake_ok: Vec<AsyncWaiter> = Vec::new();
         let mut wake_closed: Vec<AsyncWaiter> = Vec::new();
         let mut cancel_cbs: Vec<DisconnectCallback> = Vec::new();
@@ -256,6 +275,15 @@ pub(crate) mod closed_streams {
                 }
             }
         }
+        (wake_ok, wake_closed, cancel_cbs, notify_cv)
+    }
+
+    fn dispatch_control_wakeups(
+        wake_ok: Vec<AsyncWaiter>,
+        wake_closed: Vec<AsyncWaiter>,
+        cancel_cbs: Vec<DisconnectCallback>,
+        notify_cv: bool,
+    ) {
         if notify_cv {
             CREDIT_CV.notify_all();
         }
@@ -275,12 +303,22 @@ pub(crate) mod closed_streams {
         let Backend::SharedMemory(rp) = transport.backend() else {
             return;
         };
-        let mut closed_ids = Vec::new();
-        let mut credits = Vec::new();
-        rp.drain_closed_streams(&mut closed_ids);
-        rp.drain_stream_credits(&mut credits);
-        if !closed_ids.is_empty() || !credits.is_empty() {
-            apply_control_events(&closed_ids, &credits);
+        let wakeups = {
+            let _drain_guard = CONTROL_DRAIN_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut closed_ids = Vec::new();
+            let mut credits = Vec::new();
+            rp.drain_closed_streams(&mut closed_ids);
+            rp.drain_stream_credits(&mut credits);
+            if !closed_ids.is_empty() || !credits.is_empty() {
+                Some(apply_control_events_state(&closed_ids, &credits))
+            } else {
+                None
+            }
+        };
+        if let Some((wake_ok, wake_closed, cancel_cbs, notify_cv)) = wakeups {
+            dispatch_control_wakeups(wake_ok, wake_closed, cancel_cbs, notify_cv);
         }
     }
 

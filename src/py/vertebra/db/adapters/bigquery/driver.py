@@ -3,6 +3,7 @@
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self
 
 import msgspec
@@ -13,9 +14,6 @@ from vertebra._vertebra import (
 from vertebra._vertebra import (
     LeaseBroker,
     NotFoundError,
-)
-from vertebra._vertebra import (
-    StatementCache as _RustStatementCache,
 )
 from vertebra.db.adapters.bigquery.config import (
     BIGQUERY_DIALECT_TAG,
@@ -68,14 +66,12 @@ class _BigQueryDriverBase[ClientT](CommonDriverMixin[BigQueryConfig]):
     _last_query_metadata: dict[str, Any]
     _propagator: SqlTracePropagator
     _session_id: str | None
-    _statement_cache: _RustStatementCache | None
 
     def __init__(
         self,
         config: BigQueryConfig | str | None = None,
         *,
         broker: LeaseBroker | None = None,
-        statement_cache: _RustStatementCache | None = None,
         propagator: SqlTracePropagator | None = None,
         client: ClientT | None = None,
         **overrides: Any,
@@ -94,13 +90,6 @@ class _BigQueryDriverBase[ClientT](CommonDriverMixin[BigQueryConfig]):
 
         resolved_broker = broker or resolved.broker or LeaseBroker(max(1, resolved.pool_size * 4))
         super().__init__(resolved, broker=resolved_broker)
-        object.__setattr__(
-            self,
-            "_statement_cache",
-            statement_cache
-            if statement_cache is not None
-            else (_RustStatementCache(max(16, resolved.statement_cache_capacity)) if resolved.use_shm_cache else None),
-        )
         object.__setattr__(self, "_propagator", propagator or SqlTracePropagator())
         object.__setattr__(self, "_client", client)
         object.__setattr__(self, "_session_id", None)
@@ -137,24 +126,8 @@ class _BigQueryDriverBase[ClientT](CommonDriverMixin[BigQueryConfig]):
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None,
     ) -> tuple[str, str | None]:
-        """Look up or cache the SQL statement plan and encode bound parameters to JSON."""
-        rewritten = sql
-        if self._statement_cache is not None:
-            raw_bytes = sql.encode("utf-8")
-            plan = self._statement_cache.lookup(BIGQUERY_DIALECT_TAG, raw_bytes)
-            if plan is not None and plan.compiled_sql:
-                rewritten = plan.compiled_sql.decode("utf-8", errors="replace")
-            else:
-                param_count = len(parameters) if parameters is not None else 0
-                self._statement_cache.insert(
-                    BIGQUERY_DIALECT_TAG,
-                    raw_bytes,
-                    param_count,
-                    raw_bytes,
-                    b"",
-                )
-        params_json = BigQueryCore.encode_parameters_json(parameters)
-        return rewritten, params_json
+        """Return SQL unchanged and encode bound parameters to JSON."""
+        return sql, BigQueryCore.encode_parameters_json(parameters)
 
     def _encode_for_cursor(
         self,
@@ -201,21 +174,38 @@ class _BigQueryDriverBase[ClientT](CommonDriverMixin[BigQueryConfig]):
             "param_encoder": self._encode_for_cursor,
             "lazy_begin": lazy_begin,
         }
-        if create_session:
-            cursor_fn = getattr(client, "cursor", None)
-            supports_create_session = True
-            if callable(cursor_fn):
-                try:
-                    sig = inspect.signature(cursor_fn)
-                except (TypeError, ValueError):
-                    supports_create_session = True
-                else:
-                    supports_create_session = "create_session" in sig.parameters or any(
-                        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-                    )
-            if supports_create_session:
-                cursor_kwargs["create_session"] = True
+        if create_session and _client_supports_create_session(client):
+            cursor_kwargs["create_session"] = True
         return cursor_kwargs
+
+    def _validate_load_columns(self, table_name: str, columns: Sequence[str] | None) -> list[str] | None:
+        """Validate target table and optional column identifiers for Arrow bulk loads."""
+        BigQueryCore.validate_and_quote_table(table_name)
+        if columns is None:
+            return None
+        col_list = [str(col) for col in columns]
+        for col in col_list:
+            validate_identifier(col, "column", allow_dots=False)
+        return col_list
+
+    def _build_rest_fallback_insert(
+        self,
+        table: str,
+        ipc_bytes: bytes,
+        *,
+        columns: Sequence[str] | None = None,
+    ) -> tuple[str, list[dict[str, Any]]] | None:
+        """Build the parameterized `INSERT` statement and row dicts for REST fallback loads."""
+        quoted_table = BigQueryCore.validate_and_quote_table(table)
+        rows = BigQueryCore.arrow_ipc_bytes_to_dicts(ipc_bytes)
+        if not rows:
+            return None
+        cols = list(columns) if columns is not None else list(rows[0].keys())
+        for col in cols:
+            validate_identifier(str(col), "column", allow_dots=False)
+        col_list = ", ".join(quote_dialect_identifier(str(c), "bigquery") for c in cols)
+        placeholders = ", ".join(f"@{c}" for c in cols)
+        return f"INSERT INTO {quoted_table} ({col_list}) VALUES ({placeholders})", rows
 
     def _after_query(self, metadata: Mapping[str, Any]) -> None:
         """Record session state, last query statistics, and FinOps telemetry from job metadata."""
@@ -379,7 +369,6 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         "_last_query_metadata",
         "_propagator",
         "_session_id",
-        "_statement_cache",
     )
 
     def connect(self) -> Self:
@@ -541,11 +530,11 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
-        rows = self.select(sql, parameters, schema_type=schema_type, **kwargs)
+        rows, cols = self.execute_with_description(sql, parameters, **kwargs)
         if not rows:
             msg = "Query returned no rows"
             raise NotFoundError(msg)
-        return rows[0]
+        return BigQueryCore.hydrate_query_rows(cols, (rows[0],), schema_type=schema_type)[0]
 
     def select_one_or_none(
         self,
@@ -556,8 +545,10 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query and return the first row or `None` when 0 rows match."""
-        rows = self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        return rows[0] if rows else None
+        rows, cols = self.execute_with_description(sql, parameters, **kwargs)
+        if not rows:
+            return None
+        return BigQueryCore.hydrate_query_rows(cols, (rows[0],), schema_type=schema_type)[0]
 
     def query(
         self,
@@ -672,43 +663,22 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         **kwargs: Any,
     ) -> int:
         """Bulk-load an Arrow C Data Interface producer, `ArrowCursor`, or IPC buffer via Storage Write API v1."""
-        BigQueryCore.validate_and_quote_table(table_name)
-        col_list: list[str] | None = None
-        if columns is not None:
-            col_list = [str(col) for col in columns]
-            for col in col_list:
-                validate_identifier(col, "column", allow_dots=False)
+        col_list = self._validate_load_columns(table_name, columns)
         client = self._ensure_client()
-        if hasattr(client, "append_arrow") and is_arrow_bulk_input(data):
+        has_append = hasattr(client, "append_arrow")
+        ipc_bytes: bytes | None = None
+        if has_append and is_arrow_bulk_input(data):
             if isinstance(data, (bytes, bytearray, memoryview)) and len(data) == 0:
                 return 0
-            parent_table = BigQueryCore.qualify_table_resource(
-                table_name,
-                default_project=self.project_id,
-                default_dataset=self.dataset_id,
-            )
-            lease = self._acquire_pid_lease()
-            try:
-                res = (
-                    client.append_arrow(parent_table, data, mode, columns=col_list)
-                    if col_list is not None
-                    else client.append_arrow(parent_table, data, mode)
-                )
-                return int(res.get("appended_rows", 0))
-            except Exception as exc:
-                if BigQueryCore.is_storage_api_fallback_error(exc):
-                    ipc_bytes = BigQueryCore.coerce_arrow_ipc_bytes(data)
-                    if not ipc_bytes:
-                        return 0
-                    return self._fallback_insert_arrow_via_rest(table_name, ipc_bytes, columns=col_list)
-                raise
-            finally:
-                self._release_pid_lease(lease)
-        ipc_bytes = BigQueryCore.coerce_arrow_ipc_bytes(data)
-        if not ipc_bytes:
-            return 0
-        if not hasattr(client, "append_arrow"):
-            return self._fallback_insert_arrow_via_rest(table_name, ipc_bytes, columns=col_list)
+            payload: Any = data
+        else:
+            ipc_bytes = BigQueryCore.coerce_arrow_ipc_bytes(data)
+            if not ipc_bytes:
+                return 0
+            if not has_append:
+                return self._fallback_insert_arrow_via_rest(table_name, ipc_bytes, columns=col_list)
+            payload = ipc_bytes
+
         parent_table = BigQueryCore.qualify_table_resource(
             table_name,
             default_project=self.project_id,
@@ -717,14 +687,17 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         lease = self._acquire_pid_lease()
         try:
             res = (
-                client.append_arrow(parent_table, ipc_bytes, mode, columns=col_list)
+                client.append_arrow(parent_table, payload, mode, columns=col_list)
                 if col_list is not None
-                else client.append_arrow(parent_table, ipc_bytes, mode)
+                else client.append_arrow(parent_table, payload, mode)
             )
             return int(res.get("appended_rows", 0))
         except Exception as exc:
             if BigQueryCore.is_storage_api_fallback_error(exc):
-                return self._fallback_insert_arrow_via_rest(table_name, ipc_bytes, columns=col_list)
+                fallback_bytes = ipc_bytes if ipc_bytes is not None else BigQueryCore.coerce_arrow_ipc_bytes(data)
+                if not fallback_bytes:
+                    return 0
+                return self._fallback_insert_arrow_via_rest(table_name, fallback_bytes, columns=col_list)
             raise
         finally:
             self._release_pid_lease(lease)
@@ -941,16 +914,10 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         *,
         columns: Sequence[str] | None = None,
     ) -> int:
-        quoted_table = BigQueryCore.validate_and_quote_table(table)
-        rows = BigQueryCore.arrow_ipc_bytes_to_dicts(ipc_bytes)
-        if not rows:
+        prepared = self._build_rest_fallback_insert(table, ipc_bytes, columns=columns)
+        if prepared is None:
             return 0
-        cols = list(columns) if columns is not None else list(rows[0].keys())
-        for col in cols:
-            validate_identifier(str(col), "column", allow_dots=False)
-        col_list = ", ".join(quote_dialect_identifier(str(c), "bigquery") for c in cols)
-        placeholders = ", ".join(f"@{c}" for c in cols)
-        sql = f"INSERT INTO {quoted_table} ({col_list}) VALUES ({placeholders})"
+        sql, rows = prepared
         return self.execute_many(sql, rows)
 
 
@@ -1094,7 +1061,6 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         "_last_query_metadata",
         "_propagator",
         "_session_id",
-        "_statement_cache",
     )
 
     async def connect(self) -> Self:
@@ -1258,11 +1224,11 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
-        rows = await self.select(sql, parameters, schema_type=schema_type, **kwargs)
+        rows, cols = await self.execute_with_description(sql, parameters, **kwargs)
         if not rows:
             msg = "Query returned no rows"
             raise NotFoundError(msg)
-        return rows[0]
+        return BigQueryCore.hydrate_query_rows(cols, (rows[0],), schema_type=schema_type)[0]
 
     async def select_one_or_none(
         self,
@@ -1273,8 +1239,10 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query and return the first row or `None` when 0 rows match."""
-        rows = await self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        return rows[0] if rows else None
+        rows, cols = await self.execute_with_description(sql, parameters, **kwargs)
+        if not rows:
+            return None
+        return BigQueryCore.hydrate_query_rows(cols, (rows[0],), schema_type=schema_type)[0]
 
     async def query(
         self,
@@ -1389,43 +1357,22 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         **kwargs: Any,
     ) -> int:
         """Asynchronously bulk-load an Arrow C Data Interface producer, `ArrowCursor`, or IPC buffer."""
-        BigQueryCore.validate_and_quote_table(table_name)
-        col_list: list[str] | None = None
-        if columns is not None:
-            col_list = [str(col) for col in columns]
-            for col in col_list:
-                validate_identifier(col, "column", allow_dots=False)
+        col_list = self._validate_load_columns(table_name, columns)
         client = self._ensure_client()
-        if hasattr(client, "append_arrow") and is_arrow_bulk_input(data):
+        has_append = hasattr(client, "append_arrow")
+        ipc_bytes: bytes | None = None
+        if has_append and is_arrow_bulk_input(data):
             if isinstance(data, (bytes, bytearray, memoryview)) and len(data) == 0:
                 return 0
-            parent_table = BigQueryCore.qualify_table_resource(
-                table_name,
-                default_project=self.project_id,
-                default_dataset=self.dataset_id,
-            )
-            lease = await self._acquire_pid_lease_async()
-            try:
-                res = await (
-                    client.append_arrow(parent_table, data, mode, columns=col_list)
-                    if col_list is not None
-                    else client.append_arrow(parent_table, data, mode)
-                )
-                return int(res.get("appended_rows", 0))
-            except Exception as exc:
-                if BigQueryCore.is_storage_api_fallback_error(exc):
-                    ipc_bytes = BigQueryCore.coerce_arrow_ipc_bytes(data)
-                    if not ipc_bytes:
-                        return 0
-                    return await self._fallback_insert_arrow_via_rest(table_name, ipc_bytes, columns=col_list)
-                raise
-            finally:
-                self._release_pid_lease(lease)
-        ipc_bytes = BigQueryCore.coerce_arrow_ipc_bytes(data)
-        if not ipc_bytes:
-            return 0
-        if not hasattr(client, "append_arrow"):
-            return await self._fallback_insert_arrow_via_rest(table_name, ipc_bytes, columns=col_list)
+            payload: Any = data
+        else:
+            ipc_bytes = BigQueryCore.coerce_arrow_ipc_bytes(data)
+            if not ipc_bytes:
+                return 0
+            if not has_append:
+                return await self._fallback_insert_arrow_via_rest(table_name, ipc_bytes, columns=col_list)
+            payload = ipc_bytes
+
         parent_table = BigQueryCore.qualify_table_resource(
             table_name,
             default_project=self.project_id,
@@ -1434,14 +1381,17 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         lease = await self._acquire_pid_lease_async()
         try:
             res = await (
-                client.append_arrow(parent_table, ipc_bytes, mode, columns=col_list)
+                client.append_arrow(parent_table, payload, mode, columns=col_list)
                 if col_list is not None
-                else client.append_arrow(parent_table, ipc_bytes, mode)
+                else client.append_arrow(parent_table, payload, mode)
             )
             return int(res.get("appended_rows", 0))
         except Exception as exc:
             if BigQueryCore.is_storage_api_fallback_error(exc):
-                return await self._fallback_insert_arrow_via_rest(table_name, ipc_bytes, columns=col_list)
+                fallback_bytes = ipc_bytes if ipc_bytes is not None else BigQueryCore.coerce_arrow_ipc_bytes(data)
+                if not fallback_bytes:
+                    return 0
+                return await self._fallback_insert_arrow_via_rest(table_name, fallback_bytes, columns=col_list)
             raise
         finally:
             self._release_pid_lease(lease)
@@ -1658,14 +1608,41 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         *,
         columns: Sequence[str] | None = None,
     ) -> int:
-        quoted_table = BigQueryCore.validate_and_quote_table(table)
-        rows = BigQueryCore.arrow_ipc_bytes_to_dicts(ipc_bytes)
-        if not rows:
+        prepared = self._build_rest_fallback_insert(table, ipc_bytes, columns=columns)
+        if prepared is None:
             return 0
-        cols = list(columns) if columns is not None else list(rows[0].keys())
-        for col in cols:
-            validate_identifier(str(col), "column", allow_dots=False)
-        col_list = ", ".join(quote_dialect_identifier(str(c), "bigquery") for c in cols)
-        placeholders = ", ".join(f"@{c}" for c in cols)
-        sql = f"INSERT INTO {quoted_table} ({col_list}) VALUES ({placeholders})"
+        sql, rows = prepared
         return await self.execute_many(sql, rows)
+
+
+@lru_cache(maxsize=128)
+def _callable_supports_create_session(target: Any) -> bool:
+    """Return whether ``target`` accepts ``create_session`` or ``**kwargs``."""
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return True
+    return "create_session" in sig.parameters or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
+def _client_supports_create_session(client: Any) -> bool:
+    """Return whether ``client.cursor`` accepts ``create_session`` using a class-keyed cache."""
+    cursor_fn = getattr(client, "cursor", None)
+    if not callable(cursor_fn):
+        return True
+    key = getattr(cursor_fn, "__func__", None)
+    if key is None:
+        cls_attr = getattr(type(client), "cursor", None)
+        key = cls_attr if cls_attr is not None else cursor_fn
+    try:
+        return _callable_supports_create_session(key)
+    except TypeError:
+        try:
+            sig = inspect.signature(cursor_fn)
+        except (TypeError, ValueError):
+            return True
+        return "create_session" in sig.parameters or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+        )

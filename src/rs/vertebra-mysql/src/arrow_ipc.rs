@@ -29,8 +29,10 @@ use mysql_async::Value;
 use mysql_async::consts::ColumnType;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
-use vertebra_db::arrow_shm::{ShmArrowStreamWriter, write_shm_arrow_region_unregistered};
-use vertebra_db::civil::civil_from_days;
+use vertebra_db::arrow_shm::{ShmArrowBatchWriter, ShmArrowStreamWriter};
+use vertebra_db::civil::{
+    civil_from_days, days_from_civil as shared_days_from_civil, format_iso_date_ymd,
+};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::client::DecodedCell;
@@ -66,15 +68,6 @@ pub fn open_mysql_shm_writer(schema_ipc_frame: &[u8]) -> Result<ShmArrowStreamWr
         schema_ipc_frame,
     )
     .map_err(MySQLError::protocol)
-}
-
-/// Write a complete Arrow IPC byte stream into an unregistered `VTBARROW` shared-memory region,
-/// returning `(shm_name, payload_len, Arc<ShmRegion>)`.
-pub fn write_mysql_shm_frame(
-    ipc_bytes: &[u8],
-) -> Result<(String, usize, Arc<ShmRegion>), MySQLError> {
-    let shm_name = next_shm_name(MYSQL_SHM_PREFIX, MYSQL_SHM_SEP);
-    write_shm_arrow_region_unregistered(&shm_name, ipc_bytes).map_err(MySQLError::protocol)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,12 +181,7 @@ fn infer_column_kind(col_type: u8, rows: &[Vec<DecodedCell>], col_idx: usize) ->
 /// Convert a Gregorian `(year, month, day)` triple into days since `1970-01-01`.
 #[inline]
 pub fn days_from_civil(y: i32, m: u32, d: u32) -> i32 {
-    let y = y - if m <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u32;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d.saturating_sub(1);
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + (doe as i32) - 719468
+    shared_days_from_civil(i64::from(y), m, d.max(1)) as i32
 }
 
 fn parse_decimal128_scaled(text: &str, scale: u32) -> Option<i128> {
@@ -461,7 +449,8 @@ fn build_record_batch(
                             builder.append_value(String::from_utf8_lossy(b));
                         }
                         DecodedCell::Date(y, m, d) => {
-                            builder.append_value(format!("{y:04}-{m:02}-{d:02}"));
+                            builder
+                                .append_value(format_iso_date_ymd(i64::from(*y), *m, *d).as_str());
                         }
                         DecodedCell::DateTime(y, m, d, hh, mm, ss, us) => {
                             if *us > 0 {
@@ -497,12 +486,10 @@ fn build_record_batch(
         .map_err(|e| MySQLError::protocol(format!("Failed to build Arrow RecordBatch: {e}")))
 }
 
-/// Serialize decoded MySQL result-set columns and rows into an Arrow IPC stream (`Vec<u8>`).
-pub fn encode_result_set_to_arrow_ipc(
+fn infer_result_set_schema(
     columns: &[(String, u8)],
     rows: &[Vec<DecodedCell>],
-    batch_size: usize,
-) -> Result<Vec<u8>, MySQLError> {
+) -> (Arc<Schema>, Vec<ArrowColKind>) {
     let mut fields = Vec::with_capacity(columns.len());
     let mut kinds = Vec::with_capacity(columns.len());
     for (col_idx, (col_name, col_type)) in columns.iter().enumerate() {
@@ -510,26 +497,45 @@ pub fn encode_result_set_to_arrow_ipc(
         fields.push(Field::new(col_name.as_str(), kind.data_type(), true));
         kinds.push(kind);
     }
-    let schema = Arc::new(Schema::new(fields));
+    (Arc::new(Schema::new(fields)), kinds)
+}
+
+fn for_each_result_batch(
+    schema: &Arc<Schema>,
+    kinds: &[ArrowColKind],
+    rows: &[Vec<DecodedCell>],
+    batch_size: usize,
+    mut emit: impl FnMut(&RecordBatch) -> Result<(), MySQLError>,
+) -> Result<(), MySQLError> {
+    let chunk_len = batch_size.max(1);
+    if rows.is_empty() {
+        let batch = build_record_batch(schema, kinds, &[])?;
+        return emit(&batch);
+    }
+    for chunk in rows.chunks(chunk_len) {
+        let batch = build_record_batch(schema, kinds, chunk)?;
+        emit(&batch)?;
+    }
+    Ok(())
+}
+
+/// Serialize decoded MySQL result-set columns and rows into an Arrow IPC stream (`Vec<u8>`).
+pub fn encode_result_set_to_arrow_ipc(
+    columns: &[(String, u8)],
+    rows: &[Vec<DecodedCell>],
+    batch_size: usize,
+) -> Result<Vec<u8>, MySQLError> {
+    let (schema, kinds) = infer_result_set_schema(columns, rows);
     let mut ipc_bytes = Vec::with_capacity(1024 + rows.len() * 32);
     {
         let mut writer = StreamWriter::try_new(&mut ipc_bytes, &schema).map_err(|e| {
             MySQLError::protocol(format!("Failed to initialize Arrow IPC StreamWriter: {e}"))
         })?;
-        let chunk_len = batch_size.max(1);
-        if rows.is_empty() {
-            let empty_batch = build_record_batch(&schema, &kinds, &[])?;
-            writer.write(&empty_batch).map_err(|e| {
-                MySQLError::protocol(format!("Failed to write empty Arrow RecordBatch: {e}"))
-            })?;
-        } else {
-            for chunk in rows.chunks(chunk_len) {
-                let batch = build_record_batch(&schema, &kinds, chunk)?;
-                writer.write(&batch).map_err(|e| {
-                    MySQLError::protocol(format!("Failed to write Arrow RecordBatch: {e}"))
-                })?;
-            }
-        }
+        for_each_result_batch(&schema, &kinds, rows, batch_size, |batch| {
+            writer.write(batch).map_err(|e| {
+                MySQLError::protocol(format!("Failed to write Arrow RecordBatch: {e}"))
+            })
+        })?;
         writer
             .finish()
             .map_err(|e| MySQLError::protocol(format!("Failed to finish Arrow IPC stream: {e}")))?;
@@ -543,9 +549,15 @@ pub fn encode_result_set_to_shm(
     rows: &[Vec<DecodedCell>],
     batch_size: usize,
 ) -> Result<ShmArrowBatchHandle, MySQLError> {
-    let ipc_bytes = encode_result_set_to_arrow_ipc(columns, rows, batch_size)?;
-    let (shm_name, byte_len, region) = write_mysql_shm_frame(&ipc_bytes)?;
-    Ok((shm_name, byte_len, rows.len(), region))
+    let (schema, kinds) = infer_result_set_schema(columns, rows);
+    let shm_name = next_shm_name(MYSQL_SHM_PREFIX, MYSQL_SHM_SEP);
+    let mut writer =
+        ShmArrowBatchWriter::create(&shm_name, DEFAULT_MYSQL_ARROW_SHM_CAPACITY, schema.as_ref())
+            .map_err(MySQLError::protocol)?;
+    for_each_result_batch(&schema, &kinds, rows, batch_size, |batch| {
+        writer.write(batch).map_err(MySQLError::protocol)
+    })?;
+    writer.finish_unregistered().map_err(MySQLError::protocol)
 }
 
 /// Encode a decoded MySQL result set into chunked `VTBARROW` POSIX shared-memory batch segments.
@@ -558,13 +570,11 @@ pub fn encode_result_set_to_shm_batches(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let mut batches = Vec::with_capacity(rows.len().div_ceil(chunk_len));
+    let mut handles = Vec::with_capacity(rows.len().div_ceil(chunk_len));
     for chunk in rows.chunks(chunk_len) {
-        let ipc_bytes = encode_result_set_to_arrow_ipc(columns, chunk, chunk_len)?;
-        let (shm_name, byte_len, region) = write_mysql_shm_frame(&ipc_bytes)?;
-        batches.push((shm_name, byte_len, chunk.len(), region));
+        handles.push(encode_result_set_to_shm(columns, chunk, chunk_len)?);
     }
-    Ok(batches)
+    Ok(handles)
 }
 
 #[inline]

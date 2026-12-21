@@ -41,6 +41,7 @@ class ArrowCursor:
         "_buffer",
         "_columns",
         "_ipc_table_cache",
+        "_lock",
         "_mmap",
         "_native_ipc_cursor",
         "_released",
@@ -102,6 +103,7 @@ class ArrowCursor:
         self._row_count = row_count
         self._ipc_table_cache: Any = None
         self._native_ipc_cursor: NativeArrowCursor | None = None
+        self._lock = threading.Lock()
         self._released = False
 
     @property
@@ -203,8 +205,9 @@ class ArrowCursor:
             return self._shm_cursor.__arrow_c_schema__()
         pa = import_optional("pyarrow")
         if pa is not None:
-            if self._ipc_table_cache is not None:
-                return self._ipc_table_cache.schema.__arrow_c_schema__()
+            ipc_cache = self._ipc_table_cache
+            if ipc_cache is not None:
+                return ipc_cache.schema.__arrow_c_schema__()
             view = self._validated_buffer_view()
             if len(view) > 0:
                 try:
@@ -229,8 +232,9 @@ class ArrowCursor:
             return self._shm_cursor.__arrow_c_stream__(requested_schema=requested_schema)
         pa = import_optional("pyarrow")
         if pa is not None:
-            if self._ipc_table_cache is not None and hasattr(self._ipc_table_cache, "__arrow_c_stream__"):
-                return self._ipc_table_cache.__arrow_c_stream__(requested_schema=requested_schema)
+            ipc_cache = self._ipc_table_cache
+            if ipc_cache is not None and hasattr(ipc_cache, "__arrow_c_stream__"):
+                return ipc_cache.__arrow_c_stream__(requested_schema=requested_schema)
             view = self._validated_buffer_view()
             if len(view) > 0:
                 try:
@@ -261,15 +265,21 @@ class ArrowCursor:
         if self._released:
             msg = "ArrowCursor has been released"
             raise BufferError(msg)
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "buffer_view"):
-            view: memoryview = self._shm_cursor.buffer_view()
+        shm_cursor = self._shm_cursor
+        if shm_cursor is not None and hasattr(shm_cursor, "buffer_view"):
+            view: memoryview = shm_cursor.buffer_view()
             return view
         buf = self._buffer
         if buf is None:
             msg = "ArrowCursor has been released"
             raise BufferError(msg)
-        if self._mmap is not None:
-            return memoryview(self._mmap)[: len(memoryview(buf))]
+        mm = self._mmap
+        if mm is not None:
+            try:
+                return memoryview(mm)[: len(memoryview(buf))]
+            except ValueError as exc:
+                msg = "ArrowCursor has been released"
+                raise BufferError(msg) from exc
         return memoryview(buf)
 
     def to_pyarrow(self) -> Any:
@@ -350,10 +360,12 @@ class ArrowCursor:
     def _result_cursor(self) -> NativeArrowCursor | None:
         """Keep IPC results native, including when a Python row cache is present."""
         self._check_not_released()
-        if isinstance(self._shm_cursor, NativeArrowCursor):
-            return self._shm_cursor
-        if self._native_ipc_cursor is not None:
-            return self._native_ipc_cursor
+        shm_cursor = self._shm_cursor
+        if isinstance(shm_cursor, NativeArrowCursor):
+            return shm_cursor
+        native_ipc = self._native_ipc_cursor
+        if native_ipc is not None:
+            return native_ipc
         if not self._validated_buffer_view():
             return None
         return self._ensure_native_ipc_cursor()
@@ -386,31 +398,36 @@ class ArrowCursor:
 
         The cached decoded table is dropped first so its buffers no longer export the mapping.
         """
-        was_released = self._released
-        self._released = True
-        self._ipc_table_cache = None
-        released = False
-        has_native_backing = (
-            self._shm_cursor is not None or self._mmap is not None or self._native_ipc_cursor is not None
-        )
-        if self._native_ipc_cursor is not None:
-            with contextlib.suppress(Exception):
-                released = bool(self._native_ipc_cursor.release()) or released
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "release"):
-            with contextlib.suppress(Exception):
-                released = bool(self._shm_cursor.release()) or released
-        if self._mmap is not None:
-            self._mmap.close()
+        with self._lock:
+            if self._released:
+                return False
+            self._released = True
+            self._ipc_table_cache = None
+            native_ipc = self._native_ipc_cursor
+            shm_cursor = self._shm_cursor
+            mmap_obj = self._mmap
+            had_inline_backing = self._shm_anchor is not None or self._buffer is not None or bool(self._rows)
+            self._shm_anchor = None
+            self._buffer = None
+            self._rows = []
+            self._native_ipc_cursor = None
+            self._shm_cursor = None
             self._mmap = None
+
+        released = False
+        has_native_backing = shm_cursor is not None or mmap_obj is not None or native_ipc is not None
+        if native_ipc is not None:
+            with contextlib.suppress(Exception):
+                released = bool(native_ipc.release()) or released
+        if shm_cursor is not None and hasattr(shm_cursor, "release"):
+            with contextlib.suppress(Exception):
+                released = bool(shm_cursor.release()) or released
+        if mmap_obj is not None:
+            mmap_obj.close()
             released = True
-        if not has_native_backing and (self._shm_anchor is not None or self._buffer is not None or self._rows):
+        if not has_native_backing and had_inline_backing:
             released = True
-        self._shm_anchor = None
-        self._buffer = None
-        self._rows = []
-        self._native_ipc_cursor = None
-        self._shm_cursor = None
-        return False if was_released else released
+        return released
 
     def close(self) -> bool:
         """Release any underlying native shared-memory region or anonymous mmap."""
@@ -448,21 +465,28 @@ class ArrowCursor:
         sink = pa.BufferOutputStream()
         with pa.ipc.new_stream(sink, table.schema) as writer:
             writer.write_table(table)
-        ipc_bytes = sink.getvalue().to_pybytes()
+        ipc_buf = sink.getvalue()
+        row_count = len(tuple_rows)
 
-        use_shm = len(tuple_rows) >= threshold_rows or len(ipc_bytes) >= 65_536
-        shm_cursor_obj: Any = None
+        use_shm = row_count >= threshold_rows or len(ipc_buf) >= 65_536
         if use_shm:
-            shm_cursor_obj = NativeArrowCursor.write_ipc_to_shm(
-                cls._next_shm_segment_name(), ipc_bytes, len(tuple_rows)
+            with memoryview(ipc_buf) as ipc_view:
+                shm_cursor_obj = NativeArrowCursor.write_ipc_to_shm(cls._next_shm_segment_name(), ipc_view, row_count)
+            return cls(
+                b"",
+                rows=(),
+                columns=cols,
+                used_shm=True,
+                shm_cursor=shm_cursor_obj,
+                row_count=row_count,
             )
 
         return cls(
-            ipc_bytes,
-            rows=tuple_rows,
+            ipc_buf.to_pybytes(),
+            rows=(),
             columns=cols,
-            used_shm=use_shm,
-            shm_cursor=shm_cursor_obj,
+            used_shm=False,
+            row_count=row_count,
         )
 
     def _check_not_released(self) -> None:
@@ -484,29 +508,38 @@ class ArrowCursor:
     def _ensure_native_ipc_cursor(self) -> NativeArrowCursor:
         """Lazily construct and memoize a native `from_ipc_bytes` cursor over `self._buffer`."""
         self._check_not_released()
-        if self._native_ipc_cursor is None:
-            view = self._validated_buffer_view()
-            self._native_ipc_cursor = _new_native_ipc_cursor(
-                view,
-                error_prefix="ArrowCursor buffer does not contain a valid Arrow IPC stream",
-            )
-        return self._native_ipc_cursor
+        cached = self._native_ipc_cursor
+        if cached is not None:
+            return cached
+        with self._lock:
+            self._check_not_released()
+            if self._native_ipc_cursor is None:
+                view = self._validated_buffer_view()
+                self._native_ipc_cursor = _new_native_ipc_cursor(
+                    view,
+                    error_prefix="ArrowCursor buffer does not contain a valid Arrow IPC stream",
+                )
+            return self._native_ipc_cursor
 
     def _try_native_ipc_cursor(self) -> NativeArrowCursor | None:
         """Return a memoized native IPC cursor when `self._buffer` contains valid IPC bytes, else `None`."""
-        if self._released:
-            return None
-        if self._native_ipc_cursor is not None:
-            return self._native_ipc_cursor
-        with contextlib.suppress(DataError, BufferError):
-            view = self._validated_buffer_view()
-            if len(view) == 0:
+        cached = self._native_ipc_cursor
+        if cached is not None and not self._released:
+            return cached
+        with self._lock:
+            if self._released:
                 return None
-            self._native_ipc_cursor = _new_native_ipc_cursor(
-                view,
-                error_prefix="ArrowCursor buffer does not contain a valid Arrow IPC stream",
-            )
-        return self._native_ipc_cursor
+            if self._native_ipc_cursor is not None:
+                return self._native_ipc_cursor
+            with contextlib.suppress(DataError, BufferError):
+                view = self._validated_buffer_view()
+                if len(view) == 0:
+                    return None
+                self._native_ipc_cursor = _new_native_ipc_cursor(
+                    view,
+                    error_prefix="ArrowCursor buffer does not contain a valid Arrow IPC stream",
+                )
+            return self._native_ipc_cursor
 
     @staticmethod
     def _next_shm_segment_name() -> str:
@@ -601,9 +634,15 @@ class ArrowCursor:
 
         Returns `None` when the payload is not Arrow IPC; only successful decodes are cached.
         """
-        if self._ipc_table_cache is None:
-            self._ipc_table_cache = self._decode_ipc_table()
-        return self._ipc_table_cache
+        cached = self._ipc_table_cache
+        if cached is not None:
+            return cached
+        with self._lock:
+            if self._released:
+                return None
+            if self._ipc_table_cache is None:
+                self._ipc_table_cache = self._decode_ipc_table()
+            return self._ipc_table_cache
 
     def _decode_ipc_table(self) -> Any:
         """Decode the native SHM cursor or IPC buffer into a `pyarrow.Table`, or return `None` when not Arrow IPC."""

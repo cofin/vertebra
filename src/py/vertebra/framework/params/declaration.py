@@ -4,7 +4,7 @@ import dataclasses
 import enum
 import inspect
 import types
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NewType, TypeAliasType, Union, get_args, get_origin
@@ -17,12 +17,15 @@ from vertebra.framework.di.core import Dependency
 from vertebra.framework.params._multipart import is_multipart_upload_annotation
 from vertebra.framework.params.markers import (
     _DEFAULT_BODY_MEDIA_TYPE,
+    _SEQUENCE_ORIGINS,
     BodyKwarg,
     ParamConflictError,
     ParameterKwarg,
     ParameterLocation,
     RawBody,
+    _allows_none,
     _ascii_lower,
+    _is_sequence_type,
     _Location,
     _SkipValidation,
 )
@@ -37,6 +40,7 @@ __all__ = (
     "ParamDeclaration",
     "_allows_none",
     "_attach_merged_meta",
+    "_is_sequence_type",
     "extract_param_declaration",
 )
 
@@ -215,7 +219,6 @@ _SCALAR_QUERY_TYPES: Final[frozenset[type[Any]]] = frozenset(
         time,
     }
 )
-_SEQUENCE_ORIGINS: Final[frozenset[Any]] = frozenset({list, tuple, set, frozenset, Sequence})
 _ANNOTATED_TYPES_FIELDS: Final[tuple[str, ...]] = (
     "gt",
     "ge",
@@ -574,26 +577,6 @@ def _substitute_type_params(annotation: Any, mapping: dict[Any, Any]) -> Any:
     if len(new_args) == 1:
         return origin[new_args[0]]
     return origin[new_args]
-
-
-def _allows_none(annotation: Any) -> bool:
-    """Return True when annotation is NoneType, Any, or a union including NoneType."""
-    stripped = _strip_annotated(annotation)
-    if stripped is Any or stripped is type(None):
-        return True
-    origin = get_origin(stripped)
-    if origin in (Union, types.UnionType):
-        return any(_allows_none(arg) for arg in get_args(stripped))
-    return False
-
-
-def _is_sequence_type(annotation: Any) -> bool:
-    """Return True when annotation (or its non-None union arm) is a sequence collection type."""
-    stripped = _strip_annotated(annotation)
-    origin = get_origin(stripped)
-    if origin in (Union, types.UnionType):
-        return any(_is_sequence_type(arg) for arg in get_args(stripped) if _strip_annotated(arg) is not type(None))
-    return origin in _SEQUENCE_ORIGINS
 
 
 def _is_structured_body_type(annotation: Any) -> bool:

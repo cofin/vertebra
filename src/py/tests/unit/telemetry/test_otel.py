@@ -15,6 +15,7 @@ import msgspec
 import pytest
 
 import vertebra.telemetry.otel as otel_module
+from vertebra._vertebra import SpanBuffer
 from vertebra.build.codegen._ir import ObjectType
 from vertebra.framework.telemetry import TelemetryConfig
 from vertebra.server.platform import CgroupQuota, LameDuckController, ZPagesRegistry
@@ -522,19 +523,22 @@ def test_event_loop_recorder_configure_zuvloop(
 
 
 def test_trace_context_generate_splits_one_entropy_read_into_both_ids(monkeypatch: pytest.MonkeyPatch) -> None:
-    """TraceContext.generate reads operating-system entropy once and splits it into the trace id and span id."""
-    reads: list[int] = []
+    """TraceContext.generate calls native new_trace_ids once and formats a valid W3C traceparent."""
+    calls = 0
+    expected_trace = bytes(range(16)).hex()
+    expected_span = bytes(range(16, 24)).hex()
 
-    def read_entropy(size: int) -> bytes:
-        reads.append(size)
-        return bytes(range(size))
+    def fake_new_trace_ids() -> tuple[str, str]:
+        nonlocal calls
+        calls += 1
+        return expected_trace, expected_span
 
-    monkeypatch.setattr(otel_module, "os", SimpleNamespace(urandom=read_entropy))
+    monkeypatch.setattr(otel_module, "new_trace_ids", fake_new_trace_ids)
 
     generated = TraceContext.generate(sampled=False)
 
-    assert reads == [24]
-    assert generated == TraceContext(trace_id=bytes(range(16)).hex(), span_id=bytes(range(16, 24)).hex(), trace_flags=0)
+    assert calls == 1
+    assert generated == TraceContext(trace_id=expected_trace, span_id=expected_span, trace_flags=0)
     assert TraceContext.parse(generated.format()) == generated
 
 
@@ -645,3 +649,70 @@ def test_zero_rtt_oracle_and_postgres_sqlcommenter_and_sanitizer() -> None:
 
     sanitized = SqlTracePropagator.sanitize_sql("SELECT * FROM items WHERE id IN (10, 20, 30, 40)")
     assert sanitized == "SELECT * FROM items WHERE id IN (?)"
+
+
+def test_span_buffer_cyclic_gc_collection() -> None:
+    """Verify a reference cycle stored in native SpanBuffer is reclaimed by gc.collect()."""
+
+    class _CycleNode:
+        buf: Any
+
+    node = _CycleNode()
+    buf = SpanBuffer(capacity=4)
+    node.buf = buf
+    buf.push(node)
+    ref = weakref.ref(node)
+    del buf
+    del node
+    gc.collect()
+    assert ref() is None
+
+
+def test_trace_context_uses_native_trace_and_span_id_generators(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TraceContext.generate and new_child produce valid W3C hex IDs via native _vertebra generators."""
+    root = TraceContext.generate()
+    assert len(root.trace_id) == 32
+    assert len(root.span_id) == 16
+    assert int(root.trace_id, 16) > 0
+    assert int(root.span_id, 16) > 0
+
+    child = root.new_child()
+    assert child.trace_id == root.trace_id
+    assert len(child.span_id) == 16
+    assert child.span_id != root.span_id
+
+    monkeypatch.setattr(otel_module, "new_trace_ids", lambda: ("a" * 32, "b" * 16))
+    monkeypatch.setattr(otel_module, "new_span_id", lambda: "c" * 16)
+    stub_root = TraceContext.generate(sampled=False)
+    assert stub_root.trace_id == "a" * 32
+    assert stub_root.span_id == "b" * 16
+    assert stub_root.trace_flags == 0
+    assert stub_root.new_child().span_id == "c" * 16
+
+
+def test_db_pool_recorder_is_bounded_with_deque_maxlen() -> None:
+    """DbPoolRecorder retains at most max_samples newest entries and preserves default construction."""
+    default_rec = DbPoolRecorder()
+    assert default_rec.max_samples == 1024
+
+    bounded = DbPoolRecorder(max_samples=3)
+    assert bounded.max_samples == 3
+    for idx in range(5):
+        bounded.record_sample(
+            DbPoolMetricSample(
+                pool_name=f"pool-{idx}",
+                active_leases=idx,
+                primary_in_use=idx,
+                overflow_in_use=0,
+                max_capacity=8,
+                waiting_threads=0,
+                total_timeouts=0,
+                total_reclaimed=0,
+                statement_cache_hits=0,
+                statement_cache_misses=0,
+            )
+        )
+    assert [sample.pool_name for sample in bounded.samples] == ["pool-2", "pool-3", "pool-4"]
+    drained = bounded.drain_samples()
+    assert [sample.pool_name for sample in drained] == ["pool-2", "pool-3", "pool-4"]
+    assert bounded.samples == ()

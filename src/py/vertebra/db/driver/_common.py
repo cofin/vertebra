@@ -7,18 +7,23 @@ import os
 import re
 import sys
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self, TypeGuard, cast
+
+import msgspec
 
 from vertebra._vertebra import InterfaceError, LeaseBroker, PoolExhaustedError, hydrate_rows_vectorcall
 from vertebra.db.arrow import (
     _hydrate_rows_with_schema,
+    _table_to_rows_and_cols,
     write_arrow_shm,
 )
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, ToolPolicyError
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
-from vertebra.utils.type_guards import is_coroutine_callable
+from vertebra.utils.text import quote_dialect_identifier, validate_identifier
+from vertebra.utils.type_guards import is_coroutine_callable, is_msgspec_struct_type
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -46,9 +51,11 @@ __all__ = (
     "DriverBroker",
     "build_dialer_driver",
     "cached_pid",
+    "can_fetch_structs_schema",
     "hydrate_query_rows",
     "leading_verb",
     "normalize_tls_profile",
+    "prepare_tabular_insert",
 )
 
 MUTATING_VERBS: Final[frozenset[str]] = frozenset(
@@ -265,7 +272,7 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
             if lease is None:
                 raise self._lease_timeout_error(wait_ms)
             return lease
-        return self._acquire_broker_lease(wait_ms, bind_key_hash)
+        return await run_sync(self._acquire_broker_lease, wait_ms, bind_key_hash)
 
     def _attach_lease_releaser(self, client: Any, lease: Any) -> bool:
         """Attach a broker lease releaser to ``client`` when a lease was acquired."""
@@ -339,13 +346,13 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
 
     @staticmethod
     def _annotate_sql(sql: str, *, propagate_trace: bool = True) -> str:
-        """Append an OpenTelemetry `traceparent` SQL comment when trace propagation is enabled."""
+        """Append an OpenTelemetry `traceparent` SQL comment when trace propagation is enabled and active."""
         if not propagate_trace:
             return sql
         ctx = TraceContext.current()
-        if ctx is not None:
-            return f"{sql} /*traceparent='{ctx.format()}'*/"
-        return sql
+        if ctx is None:
+            return sql
+        return f"{sql} /*traceparent='{ctx.format()}'*/"
 
     @staticmethod
     def _classify_driver_broker(broker: object) -> int:
@@ -425,6 +432,37 @@ def normalize_tls_profile(value: object, *, strict_unsupported_by: str | None = 
         )
         raise ImproperConfigurationError(msg)
     return normalized
+
+
+def can_fetch_structs_schema(schema_type: object) -> TypeGuard[type[msgspec.Struct]]:
+    """Return `True` when `schema_type` is a `msgspec.Struct` eligible for direct native `fetch_structs`."""
+    return (
+        is_msgspec_struct_type(schema_type)
+        and not schema_type.__struct_config__.forbid_unknown_fields
+        and can_vectorcall_hydrate_schema(schema_type)
+    )
+
+
+def prepare_tabular_insert(
+    table_name: str,
+    data: Any,
+    columns: Sequence[str] | None,
+    dialect: str,
+) -> tuple[str, list[tuple[Any, ...]]] | None:
+    """Validate identifiers and build an `INSERT INTO` statement and row payload for tabular Arrow inputs."""
+    validate_identifier(table_name, "table_name", allow_dots=True)
+    if columns is not None:
+        for col in columns:
+            validate_identifier(str(col), "column", allow_dots=False)
+    rows, cols = _table_to_rows_and_cols(data, columns)
+    for col in cols:
+        validate_identifier(str(col), "column", allow_dots=False)
+    if not rows or not cols:
+        return None
+    quoted_table = quote_dialect_identifier(table_name, dialect)
+    col_list = ", ".join(quote_dialect_identifier(str(col), dialect) for col in cols)
+    placeholders = ", ".join("?" for _ in cols)
+    return f"INSERT INTO {quoted_table} ({col_list}) VALUES ({placeholders})", rows
 
 
 def hydrate_query_rows(

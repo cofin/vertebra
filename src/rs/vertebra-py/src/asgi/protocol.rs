@@ -1,13 +1,14 @@
 //! Rust-native ASGI 3.0 HTTP protocol state machine (`AsgiProtocol`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use pyo3::exceptions::{
     PyConnectionResetError, PyIOError, PyKeyError, PyRuntimeError, PyTypeError,
 };
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use vertebra_core::ipc::{
@@ -23,8 +24,8 @@ use crate::transport::{
 
 use super::awaitables::{EmptyAwaitable, ValueAwaitable, get_empty_awaitable};
 use super::finalize::{
-    ERROR_413_BODY, ERROR_413_HEADERS_RAW, ERROR_500_BODY, ERROR_500_HEADERS_RAW,
-    FlushedProtocolResponse, PreparedRawBody, is_payload_too_large,
+    ERROR_413_BODY, ERROR_413_HEADERS_RAW, FlushedProtocolResponse, PreparedRawBody,
+    is_payload_too_large,
 };
 use super::scope::mark_immortal_if_supported;
 
@@ -73,11 +74,36 @@ pub(crate) enum AsgiBodySource {
 
 impl AsgiBodySource {
     #[inline]
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Snapshot { batch, index } => batch.body(*index),
             Self::Owned(b) => b.as_ref(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn error_context(&self, request_id: u64) -> (Option<&str>, Option<&str>, u64) {
+        match self {
+            Self::Snapshot { batch, index } => (
+                Some(batch.method(*index)),
+                Some(batch.path(*index)),
+                request_id,
+            ),
+            Self::Owned(_) => (None, None, request_id),
+        }
+    }
+}
+
+pub(crate) fn create_loop_future<'py>(
+    py: Python<'py>,
+    cached_loop: Option<&Py<PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if let Some(lp) = cached_loop {
+        lp.bind(py).call_method0(pyo3::intern!(py, "create_future"))
+    } else {
+        py.import(pyo3::intern!(py, "asyncio"))?
+            .call_method0(pyo3::intern!(py, "get_running_loop"))?
+            .call_method0(pyo3::intern!(py, "create_future"))
     }
 }
 
@@ -126,41 +152,28 @@ fn extract_header_component_bytes<R>(
 }
 
 #[inline]
-fn encode_header_pair(
-    py: Python<'_>,
-    pair: &Bound<'_, PyAny>,
-    out: &mut Vec<u8>,
-    has_content_length: &mut bool,
-) -> PyResult<()> {
-    let (k, v) = if let Ok(tup) = pair.cast::<PyTuple>() {
+fn extract_header_pair<'py>(
+    pair: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    if let Ok(tup) = pair.cast::<PyTuple>() {
         if tup.len() != 2 {
             return Err(PyTypeError::new_err("header pair must have 2 elements"));
         }
-        (tup.get_item(0)?, tup.get_item(1)?)
+        Ok((tup.get_item(0)?, tup.get_item(1)?))
     } else if let Ok(lst) = pair.cast::<PyList>() {
         if lst.len() != 2 {
             return Err(PyTypeError::new_err("header pair must have 2 elements"));
         }
-        (lst.get_item(0)?, lst.get_item(1)?)
+        Ok((lst.get_item(0)?, lst.get_item(1)?))
     } else {
-        (pair.get_item(0)?, pair.get_item(1)?)
-    };
-    extract_header_component_bytes(py, &k, |kb| {
-        if kb.eq_ignore_ascii_case(b"content-length") {
-            *has_content_length = true;
-        }
-        extract_header_component_bytes(py, &v, |vb| {
-            push_compact_pair(out, kb, vb);
-            Ok(())
-        })
-    })
+        Ok((pair.get_item(0)?, pair.get_item(1)?))
+    }
 }
 
-pub(crate) fn encode_py_headers_into(
-    py: Python<'_>,
-    headers_obj: &Bound<'_, PyAny>,
+pub(crate) fn for_each_py_header_pair<'py>(
+    headers_obj: &Bound<'py, PyAny>,
     out: &mut Vec<u8>,
-    has_content_length: &mut bool,
+    mut on_pair: impl FnMut(&Bound<'py, PyAny>, &Bound<'py, PyAny>, &mut Vec<u8>) -> PyResult<()>,
 ) -> PyResult<()> {
     if headers_obj.is_none() {
         return Ok(());
@@ -170,7 +183,8 @@ pub(crate) fn encode_py_headers_into(
             out.reserve(list.len() * 32);
         }
         for item in list.iter() {
-            encode_header_pair(py, &item, out, has_content_length)?;
+            let (k, v) = extract_header_pair(&item)?;
+            on_pair(&k, &v, out)?;
         }
         return Ok(());
     }
@@ -179,15 +193,36 @@ pub(crate) fn encode_py_headers_into(
             out.reserve(tup.len() * 32);
         }
         for item in tup.iter() {
-            encode_header_pair(py, &item, out, has_content_length)?;
+            let (k, v) = extract_header_pair(&item)?;
+            on_pair(&k, &v, out)?;
         }
         return Ok(());
     }
     for item in headers_obj.try_iter()? {
         let item = item?;
-        encode_header_pair(py, &item, out, has_content_length)?;
+        let (k, v) = extract_header_pair(&item)?;
+        on_pair(&k, &v, out)?;
     }
     Ok(())
+}
+
+pub(crate) fn encode_py_headers_into(
+    py: Python<'_>,
+    headers_obj: &Bound<'_, PyAny>,
+    out: &mut Vec<u8>,
+    has_content_length: &mut bool,
+) -> PyResult<()> {
+    for_each_py_header_pair(headers_obj, out, |k, v, buf| {
+        extract_header_component_bytes(py, k, |kb| {
+            if kb.eq_ignore_ascii_case(b"content-length") {
+                *has_content_length = true;
+            }
+            extract_header_component_bytes(py, v, |vb| {
+                push_compact_pair(buf, kb, vb);
+                Ok(())
+            })
+        })
+    })
 }
 
 /// Split an SSE field value on CRLF, LF, or standalone CR, preserving trailing empty lines.
@@ -322,16 +357,48 @@ pub struct AsgiProtocol {
 }
 
 impl AsgiProtocol {
+    #[inline]
+    fn lock_state(&self) -> PyResult<MutexGuard<'_, AsgiProtocolState>> {
+        self.state
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))
+    }
+
+    #[inline]
+    fn ensure_body_writable(st: &AsgiProtocolState, msg_type: &str) -> PyResult<()> {
+        if !st.started {
+            return Err(PyRuntimeError::new_err(format!(
+                "Received '{msg_type}' before 'http.response.start'"
+            )));
+        }
+        if st.complete {
+            return Err(PyRuntimeError::new_err(format!(
+                "Received '{msg_type}' after response was already complete"
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn finish_unary_body_locked(
+        &self,
+        st: &mut AsgiProtocolState,
+    ) -> Option<FlushedProtocolResponse> {
+        st.complete = true;
+        if self.direct_submit
+            && st.immediate_submit
+            && !st.submitted
+            && (!st.expects_trailers || st.trailers_done)
+        {
+            Some(Self::extract_prepared_from_guard(self.request_id, st))
+        } else {
+            None
+        }
+    }
+
     /// Borrow method, path, and request id for error logging without allocating.
     pub(crate) fn error_context(&self) -> (Option<&str>, Option<&str>, u64) {
-        match &self.body_source {
-            AsgiBodySource::Snapshot { batch, index } => (
-                Some(batch.method(*index)),
-                Some(batch.path(*index)),
-                self.request_id,
-            ),
-            AsgiBodySource::Owned(_) => (None, None, self.request_id),
-        }
+        self.body_source.error_context(self.request_id)
     }
 
     pub(crate) fn from_batch(
@@ -474,16 +541,14 @@ impl AsgiProtocol {
         }
     }
 
-    pub(crate) fn take_completed_for_batch(
+    fn take_completed_locked(
         &self,
         py: Python<'_>,
+        mut st: MutexGuard<'_, AsgiProtocolState>,
         is_return: bool,
     ) -> PyResult<Option<FlushedProtocolResponse>> {
         let mut finalize_stream_status: Option<u16> = None;
         let maybe_unary = {
-            let Ok(mut st) = self.state.lock() else {
-                return Ok(None);
-            };
             if st.streaming {
                 if is_return && self.direct_submit && !st.stream_closed {
                     st.stream_closed = true;
@@ -504,17 +569,13 @@ impl AsgiProtocol {
                     None
                 } else if !st.started {
                     st.submitted = true;
-                    Some(FlushedProtocolResponse {
-                        request_id: self.request_id,
-                        status: 500,
-                        headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
-                        body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
-                    })
+                    Some(FlushedProtocolResponse::error_500(self.request_id))
                 } else {
                     Some(Self::extract_prepared_from_guard(self.request_id, &mut st))
                 }
             }
         };
+        drop(st);
         if let Some(status) = finalize_stream_status {
             closed_streams::forget_stream_with_py(py, self.request_id);
             match ResponseSubmitter::submit_stream_frame_inner(
@@ -535,6 +596,17 @@ impl AsgiProtocol {
         Ok(maybe_unary)
     }
 
+    pub(crate) fn take_completed_for_batch(
+        &self,
+        py: Python<'_>,
+        is_return: bool,
+    ) -> PyResult<Option<FlushedProtocolResponse>> {
+        let Ok(st) = self.state.lock() else {
+            return Ok(None);
+        };
+        self.take_completed_locked(py, st, is_return)
+    }
+
     #[inline]
     pub(crate) fn is_streaming_open(&self) -> bool {
         self.state
@@ -547,10 +619,19 @@ impl AsgiProtocol {
         py: Python<'_>,
         err: &PyErr,
     ) -> Option<FlushedProtocolResponse> {
-        let payload_too_large = is_payload_too_large(py, err);
+        self.take_error_status_for_batch(py, is_payload_too_large(py, err))
+            .ok()
+            .flatten()
+    }
+
+    fn take_error_status_for_batch(
+        &self,
+        py: Python<'_>,
+        payload_too_large: bool,
+    ) -> PyResult<Option<FlushedProtocolResponse>> {
         let mut error_stream_status: Option<u16> = None;
         let maybe_unary = {
-            let mut st = self.state.lock().ok()?;
+            let mut st = self.lock_state()?;
             if st.streaming {
                 if self.direct_submit && !st.stream_closed {
                     st.stream_closed = true;
@@ -564,21 +645,16 @@ impl AsgiProtocol {
                     Some(Self::extract_prepared_from_guard(self.request_id, &mut st))
                 } else {
                     st.submitted = true;
-                    Some(FlushedProtocolResponse {
-                        request_id: self.request_id,
-                        status: 413,
-                        headers_raw: Bytes::from_static(ERROR_413_HEADERS_RAW),
-                        body: PreparedRawBody::Owned(ERROR_413_BODY.to_vec()),
-                    })
+                    Some(FlushedProtocolResponse::static_error(
+                        self.request_id,
+                        413,
+                        ERROR_413_HEADERS_RAW,
+                        ERROR_413_BODY,
+                    ))
                 }
             } else {
                 st.submitted = true;
-                Some(FlushedProtocolResponse {
-                    request_id: self.request_id,
-                    status: 500,
-                    headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
-                    body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
-                })
+                Some(FlushedProtocolResponse::error_500(self.request_id))
             }
         };
         if let Some(status) = error_stream_status {
@@ -592,65 +668,16 @@ impl AsgiProtocol {
                 b"",
             );
         }
-        maybe_unary
+        Ok(maybe_unary)
     }
 
     pub(crate) fn finalize_async_return(&self, py: Python<'_>) -> PyResult<()> {
-        let mut finalize_stream_status: Option<u16> = None;
-        let maybe_resp = {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
-            if !self.direct_submit {
-                None
-            } else if st.streaming {
-                if !st.stream_closed {
-                    st.stream_closed = true;
-                    st.complete = true;
-                    finalize_stream_status = Some(st.status);
-                }
-                None
-            } else if st.submitted {
-                None
-            } else if !st.started {
-                st.submitted = true;
-                Some(FlushedProtocolResponse {
-                    request_id: self.request_id,
-                    status: 500,
-                    headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
-                    body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
-                })
-            } else {
-                Some(Self::extract_prepared_from_guard(self.request_id, &mut st))
-            }
-        };
-        if let Some(status) = finalize_stream_status {
-            closed_streams::forget_stream_with_py(py, self.request_id);
-            match ResponseSubmitter::submit_stream_frame_inner(
-                py,
-                self.request_id,
-                status,
-                FLAG_STREAMING | FLAG_FINAL,
-                b"",
-                b"",
-            ) {
-                Ok(()) => {}
-                Err(err) if err.is_instance_of::<PyConnectionResetError>(py) => {
-                    let _ = self.notify_disconnect(py);
-                }
-                Err(err) => return Err(err),
-            }
+        if !self.direct_submit {
             return Ok(());
         }
-        if let Some(flushed) = maybe_resp {
-            ResponseSubmitter::submit_raw_inner(
-                py,
-                flushed.request_id,
-                flushed.status,
-                &flushed.headers_raw,
-                flushed.body.as_slice(py),
-            )?;
+        let st = self.lock_state()?;
+        if let Some(flushed) = self.take_completed_locked(py, st, true)? {
+            flushed.submit_raw(py)?;
         }
         Ok(())
     }
@@ -664,64 +691,11 @@ impl AsgiProtocol {
         py: Python<'_>,
         payload_too_large: bool,
     ) -> PyResult<()> {
-        let mut error_stream_status: Option<u16> = None;
-        let maybe_resp = {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
-            if !self.direct_submit {
-                None
-            } else if st.streaming {
-                if !st.stream_closed {
-                    st.stream_closed = true;
-                    error_stream_status = Some(st.status);
-                }
-                None
-            } else if st.submitted {
-                None
-            } else if payload_too_large {
-                if st.started {
-                    Some(Self::extract_prepared_from_guard(self.request_id, &mut st))
-                } else {
-                    st.submitted = true;
-                    Some(FlushedProtocolResponse {
-                        request_id: self.request_id,
-                        status: 413,
-                        headers_raw: Bytes::from_static(ERROR_413_HEADERS_RAW),
-                        body: PreparedRawBody::Owned(ERROR_413_BODY.to_vec()),
-                    })
-                }
-            } else {
-                st.submitted = true;
-                Some(FlushedProtocolResponse {
-                    request_id: self.request_id,
-                    status: 500,
-                    headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
-                    body: PreparedRawBody::Owned(ERROR_500_BODY.to_vec()),
-                })
-            }
-        };
-        if let Some(status) = error_stream_status {
-            closed_streams::forget_stream_with_py(py, self.request_id);
-            let _ = ResponseSubmitter::submit_stream_frame_inner(
-                py,
-                self.request_id,
-                status,
-                FLAG_STREAMING | FLAG_ERROR,
-                b"",
-                b"",
-            );
+        if !self.direct_submit {
             return Ok(());
         }
-        if let Some(flushed) = maybe_resp {
-            ResponseSubmitter::submit_raw_inner(
-                py,
-                flushed.request_id,
-                flushed.status,
-                &flushed.headers_raw,
-                flushed.body.as_slice(py),
-            )?;
+        if let Some(flushed) = self.take_error_status_for_batch(py, payload_too_large)? {
+            flushed.submit_raw(py)?;
         }
         Ok(())
     }
@@ -731,36 +705,36 @@ impl AsgiProtocol {
 impl AsgiProtocol {
     #[new]
     #[pyo3(signature = (body=None, request_id=0, *, direct_submit=false, loop_obj=None))]
-    pub fn py_new(
-        py: Python<'_>,
+    pub fn py_new<'py>(
+        py: Python<'py>,
         body: Option<&Bound<'_, PyAny>>,
         request_id: u64,
         direct_submit: bool,
         loop_obj: Option<Py<PyAny>>,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Bound<'py, Self>> {
         let owned = match body {
             Some(b) if !b.is_none() => crate::response::extract_buffer_bytes(py, b)?,
             _ => Bytes::new(),
         };
-        Ok(Self {
-            body_source: AsgiBodySource::Owned(owned),
-            request_id,
-            direct_submit,
-            state: Mutex::new(AsgiProtocolState {
-                status: 200,
-                immediate_submit: direct_submit,
-                loop_obj,
-                ..AsgiProtocolState::default()
-            }),
-            disconnected: AtomicBool::new(false),
-        })
+        crate::request::new_gc_tracked(
+            py,
+            Self {
+                body_source: AsgiBodySource::Owned(owned),
+                request_id,
+                direct_submit,
+                state: Mutex::new(AsgiProtocolState {
+                    status: 200,
+                    immediate_submit: direct_submit,
+                    loop_obj,
+                    ..AsgiProtocolState::default()
+                }),
+                disconnected: AtomicBool::new(false),
+            },
+        )
     }
 
     pub fn receive(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
+        let mut st = self.lock_state()?;
         if !st.body_received {
             st.body_received = true;
             drop(st);
@@ -778,15 +752,7 @@ impl AsgiProtocol {
             return Ok(fut.clone_ref(py));
         }
 
-        let fut = if let Some(ref lp) = st.loop_obj {
-            lp.bind(py)
-                .call_method0(pyo3::intern!(py, "create_future"))?
-        } else {
-            let asyncio = py.import(pyo3::intern!(py, "asyncio"))?;
-            let lp = asyncio.call_method0(pyo3::intern!(py, "get_running_loop"))?;
-            lp.call_method0(pyo3::intern!(py, "create_future"))?
-        };
-        let fut_py = fut.unbind();
+        let fut_py = create_loop_future(py, st.loop_obj.as_ref())?.unbind();
         st.disconnect_future = Some(fut_py.clone_ref(py));
         Ok(fut_py)
     }
@@ -851,13 +817,7 @@ impl AsgiProtocol {
             }
         }
         if let Some(flushed) = immediate_flush {
-            ResponseSubmitter::submit_raw_inner(
-                py,
-                flushed.request_id,
-                flushed.status,
-                &flushed.headers_raw,
-                flushed.body.as_slice(py),
-            )?;
+            flushed.submit_raw(py)?;
         }
         get_empty_awaitable(py)
     }
@@ -927,6 +887,30 @@ impl AsgiProtocol {
             request_id: self.request_id,
         })
     }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(st) = self.state.try_lock() {
+            visit.call(&st.single_body_py)?;
+            visit.call(&st.disconnect_future)?;
+            visit.call(&st.loop_obj)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let (single_body, disconnect_future, loop_obj) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                st.single_body_py.take(),
+                st.disconnect_future.take(),
+                st.loop_obj.take(),
+            )
+        };
+        drop((single_body, disconnect_future, loop_obj));
+    }
 }
 
 impl AsgiProtocol {
@@ -970,51 +954,44 @@ impl AsgiProtocol {
                         st.has_content_length = has_cl;
                     }
                 }
-                "http.response.body" => {
-                    if !st.started {
-                        return Err(PyRuntimeError::new_err(
-                            "Received 'http.response.body' before 'http.response.start'",
-                        ));
-                    }
-                    if st.complete {
-                        return Err(PyRuntimeError::new_err(
-                            "Received 'http.response.body' after response was already complete",
-                        ));
-                    }
+                "http.response.body" | "http.response.zerocopysend" => {
+                    Self::ensure_body_writable(&st, msg_type)?;
+                    let is_zerocopy = msg_type == "http.response.zerocopysend";
+                    let payload_key = if is_zerocopy {
+                        pyo3::intern!(py, "buffer")
+                    } else {
+                        pyo3::intern!(py, "body")
+                    };
                     let more_body = match message.get_item(pyo3::intern!(py, "more_body"))? {
                         Some(v) => v.is_truthy()?,
                         None => false,
                     };
+                    let payload_item = message.get_item(payload_key)?;
                     if self.direct_submit && (st.streaming || more_body || st.expects_trailers) {
-                        let body_item = message.get_item(pyo3::intern!(py, "body"))?;
-                        stream_flushes[0] = match body_item {
-                            Some(ref body_obj) if !body_obj.is_none() => {
-                                with_buffer_slice(py, body_obj, |slice| {
+                        stream_flushes[0] = match payload_item {
+                            Some(ref obj) if !obj.is_none() => {
+                                with_buffer_slice(py, obj, |slice| {
                                     Self::prepare_stream_chunk_locked(&mut st, slice, more_body)
                                 })?
                             }
                             _ => Self::prepare_stream_chunk_locked(&mut st, b"", more_body)?,
                         };
                     } else {
-                        if let Some(body_obj) = message.get_item(pyo3::intern!(py, "body"))?
-                            && !body_obj.is_none()
+                        if let Some(obj) = payload_item
+                            && !obj.is_none()
                         {
-                            if !more_body && st.body_buf.is_empty() && st.single_body_py.is_none() {
-                                if let Ok(py_b) = body_obj.cast::<PyBytes>() {
-                                    if !py_b.as_bytes().is_empty() {
-                                        st.single_body_py = Some(py_b.clone().unbind());
-                                    }
-                                } else {
-                                    with_buffer_slice(py, &body_obj, |slice| {
-                                        if !slice.is_empty() {
-                                            st.body_buf.extend_from_slice(slice);
-                                        }
-                                        Ok(())
-                                    })?;
+                            if !is_zerocopy
+                                && !more_body
+                                && st.body_buf.is_empty()
+                                && st.single_body_py.is_none()
+                                && let Ok(py_b) = obj.cast::<PyBytes>()
+                            {
+                                if !py_b.as_bytes().is_empty() {
+                                    st.single_body_py = Some(py_b.clone().unbind());
                                 }
                             } else {
                                 Self::materialize_single_into_buf(py, &mut st);
-                                with_buffer_slice(py, &body_obj, |slice| {
+                                with_buffer_slice(py, &obj, |slice| {
                                     if !slice.is_empty() {
                                         st.body_buf.extend_from_slice(slice);
                                     }
@@ -1023,83 +1000,12 @@ impl AsgiProtocol {
                             }
                         }
                         if !more_body {
-                            st.complete = true;
-                            if self.direct_submit
-                                && st.immediate_submit
-                                && !st.submitted
-                                && (!st.expects_trailers || st.trailers_done)
-                            {
-                                immediate_flush = Some(Self::extract_prepared_from_guard(
-                                    self.request_id,
-                                    &mut st,
-                                ));
-                            }
-                        }
-                    }
-                }
-                "http.response.zerocopysend" => {
-                    if !st.started {
-                        return Err(PyRuntimeError::new_err(
-                            "Received 'http.response.zerocopysend' before 'http.response.start'",
-                        ));
-                    }
-                    if st.complete {
-                        return Err(PyRuntimeError::new_err(
-                            "Received 'http.response.zerocopysend' after response was already complete",
-                        ));
-                    }
-                    let more_body = match message.get_item(pyo3::intern!(py, "more_body"))? {
-                        Some(v) => v.is_truthy()?,
-                        None => false,
-                    };
-                    if self.direct_submit && (st.streaming || more_body || st.expects_trailers) {
-                        let buf_item = message.get_item(pyo3::intern!(py, "buffer"))?;
-                        stream_flushes[0] = match buf_item {
-                            Some(ref buf_obj) if !buf_obj.is_none() => {
-                                with_buffer_slice(py, buf_obj, |slice| {
-                                    Self::prepare_stream_chunk_locked(&mut st, slice, more_body)
-                                })?
-                            }
-                            _ => Self::prepare_stream_chunk_locked(&mut st, b"", more_body)?,
-                        };
-                    } else {
-                        if let Some(buf_obj) = message.get_item(pyo3::intern!(py, "buffer"))?
-                            && !buf_obj.is_none()
-                        {
-                            Self::materialize_single_into_buf(py, &mut st);
-                            with_buffer_slice(py, &buf_obj, |slice| {
-                                if !slice.is_empty() {
-                                    st.body_buf.extend_from_slice(slice);
-                                }
-                                Ok(())
-                            })?;
-                        }
-                        if !more_body {
-                            st.complete = true;
-                            if self.direct_submit
-                                && st.immediate_submit
-                                && !st.submitted
-                                && (!st.expects_trailers || st.trailers_done)
-                            {
-                                immediate_flush = Some(Self::extract_prepared_from_guard(
-                                    self.request_id,
-                                    &mut st,
-                                ));
-                            }
+                            immediate_flush = self.finish_unary_body_locked(&mut st);
                         }
                     }
                 }
                 "http.response.pathsend" => {
-                    if !st.started {
-                        return Err(PyRuntimeError::new_err(
-                            "Received 'http.response.pathsend' before 'http.response.start'",
-                        ));
-                    }
-                    if st.complete {
-                        return Err(PyRuntimeError::new_err(
-                            "Received 'http.response.pathsend' after response was already complete",
-                        ));
-                    }
+                    Self::ensure_body_writable(&st, msg_type)?;
                     let path_obj = message
                         .get_item(pyo3::intern!(py, "path"))?
                         .ok_or_else(|| PyKeyError::new_err("path"))?;
@@ -1113,10 +1019,7 @@ impl AsgiProtocol {
                             PyIOError::new_err(format!("failed to read file {path_str}: {e}"))
                         })?;
 
-                    let mut st_after = self
-                        .state
-                        .lock()
-                        .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
+                    let mut st_after = self.lock_state()?;
                     if st_after.complete {
                         return Err(PyRuntimeError::new_err(
                             "Received 'http.response.pathsend' after response was already complete",
@@ -1142,26 +1045,10 @@ impl AsgiProtocol {
                         st_after.has_content_length = true;
                     }
                     st_after.body_buf.extend_from_slice(&file_bytes);
-                    st_after.complete = true;
-                    if self.direct_submit
-                        && st_after.immediate_submit
-                        && !st_after.submitted
-                        && (!st_after.expects_trailers || st_after.trailers_done)
-                    {
-                        immediate_flush = Some(Self::extract_prepared_from_guard(
-                            self.request_id,
-                            &mut st_after,
-                        ));
-                    }
+                    immediate_flush = self.finish_unary_body_locked(&mut st_after);
                     drop(st_after);
                     if let Some(flushed) = immediate_flush {
-                        ResponseSubmitter::submit_raw_inner(
-                            py,
-                            flushed.request_id,
-                            flushed.status,
-                            &flushed.headers_raw,
-                            flushed.body.as_slice(py),
-                        )?;
+                        flushed.submit_raw(py)?;
                     }
                     return Ok(get_empty_awaitable(py)?.into_any());
                 }
@@ -1218,16 +1105,7 @@ impl AsgiProtocol {
                     }
                 }
                 "http.response.sse" => {
-                    if !st.started {
-                        return Err(PyRuntimeError::new_err(
-                            "Received 'http.response.sse' before 'http.response.start'",
-                        ));
-                    }
-                    if st.complete {
-                        return Err(PyRuntimeError::new_err(
-                            "Received 'http.response.sse' after response was already complete",
-                        ));
-                    }
+                    Self::ensure_body_writable(&st, msg_type)?;
                     let more_body = match message.get_item(pyo3::intern!(py, "more_body"))? {
                         Some(v) => v.is_truthy()?,
                         None => false,
@@ -1241,17 +1119,7 @@ impl AsgiProtocol {
                         Self::materialize_single_into_buf(py, &mut st);
                         encode_sse_message_into(message, &mut st.body_buf)?;
                         if !more_body {
-                            st.complete = true;
-                            if self.direct_submit
-                                && st.immediate_submit
-                                && !st.submitted
-                                && (!st.expects_trailers || st.trailers_done)
-                            {
-                                immediate_flush = Some(Self::extract_prepared_from_guard(
-                                    self.request_id,
-                                    &mut st,
-                                ));
-                            }
+                            immediate_flush = self.finish_unary_body_locked(&mut st);
                         }
                     }
                 }
@@ -1269,13 +1137,7 @@ impl AsgiProtocol {
         }
 
         if let Some(flushed) = immediate_flush {
-            ResponseSubmitter::submit_raw_inner(
-                py,
-                flushed.request_id,
-                flushed.status,
-                &flushed.headers_raw,
-                flushed.body.as_slice(py),
-            )?;
+            flushed.submit_raw(py)?;
         }
 
         if has_stream_flush && self.direct_submit && shm_transport_initialized() {
@@ -1337,5 +1199,116 @@ impl AsgiProtocol {
         }
 
         Ok(get_empty_awaitable(py)?.into_any())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asgi::AsgiScope;
+    use crate::request::Request;
+    use crate::wsgi::WsgiEnviron;
+
+    #[test]
+    fn finalize_async_propagates_poisoned_state_lock() {
+        Python::attach(|py| {
+            let proto = Arc::new(AsgiProtocol {
+                body_source: AsgiBodySource::Owned(Bytes::new()),
+                request_id: 77,
+                direct_submit: true,
+                state: Mutex::new(AsgiProtocolState::default()),
+                disconnected: AtomicBool::new(false),
+            });
+            let poisoned = Arc::clone(&proto);
+            let _ = std::thread::spawn(move || {
+                let _guard = poisoned.state.lock().unwrap();
+                panic!("poison state");
+            })
+            .join();
+            let ret_err = proto.finalize_async_return(py).unwrap_err();
+            assert!(ret_err.is_instance_of::<PyRuntimeError>(py));
+            let err_err = proto.finalize_async_error_status(py, false).unwrap_err();
+            assert!(err_err.is_instance_of::<PyRuntimeError>(py));
+            assert!(proto.take_completed_for_batch(py, true).unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn freelist_recycled_scope_environ_and_protocol_stay_gc_tracked() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("AsgiScope", py.get_type::<AsgiScope>())
+                .unwrap();
+            locals
+                .set_item("AsgiProtocol", py.get_type::<AsgiProtocol>())
+                .unwrap();
+            locals
+                .set_item("WsgiEnviron", py.get_type::<WsgiEnviron>())
+                .unwrap();
+            locals
+                .set_item("Request", py.get_type::<Request>())
+                .unwrap();
+            py.run(
+                c"
+import asyncio, gc, weakref
+
+class Node:
+    pass
+
+async def main():
+    req = Request.from_parts('GET', '/warm')
+    warm_s = [AsgiScope.from_parts(path=f'/w/{i}') for i in range(140)]
+    warm_e = [WsgiEnviron.from_parts(path=f'/w/{i}') for i in range(140)]
+    warm_p = [AsgiProtocol(b'', request_id=i) for i in range(140)]
+    del warm_s, warm_e, warm_p
+
+    for round_idx in range(2):
+        refs = []
+        for i in range(140):
+            s = AsgiScope.from_parts(path=f'/s/{i}') if i % 3 == 0 else (AsgiScope() if i % 3 == 1 else req.asgi_scope())
+            assert gc.is_tracked(s)
+            ns = Node()
+            s['state']['node'] = ns
+            ns.owner = s
+            refs.append(weakref.ref(ns))
+            del s, ns
+
+            e = WsgiEnviron.from_parts(path=f'/e/{i}') if i % 2 == 0 else req.wsgi_environ()
+            assert gc.is_tracked(e)
+            ne = Node()
+            e['node'] = ne
+            ne.owner = e
+            refs.append(weakref.ref(ne))
+            del e, ne
+
+            if i % 2 == 0:
+                p = AsgiProtocol(b'', request_id=1000 + i)
+                assert gc.is_tracked(p)
+                await p.receive()
+                fut = p.receive()
+                np = Node()
+                fut.add_done_callback(lambda _f, p=p, n=np: (p, n))
+                np.owner = p
+                refs.append(weakref.ref(np))
+                del fut, p, np
+            else:
+                np = Node()
+                p = AsgiProtocol(b'', request_id=2000 + i, loop_obj=np)
+                assert gc.is_tracked(p)
+                np.owner = p
+                refs.append(weakref.ref(np))
+                del p, np
+
+        gc.collect()
+        assert all(r() is None for r in refs), f'leaked cycle in round {round_idx}'
+
+asyncio.run(main())
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .unwrap();
+        });
     }
 }

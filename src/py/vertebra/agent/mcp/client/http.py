@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import logging
 import secrets
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from typing import Any, Self, cast
 
 import msgspec
@@ -37,11 +37,9 @@ from vertebra.agent.mcp.client.models import (
     _result,
     _transport_accepts_http_method,
     mcp_request_headers,
-    sanitize_tools_list_result,
     validate_mcp_server_url,
 )
 from vertebra.agent.mcp.models import (
-    MCP_LOG_LEVELS,
     MCP_PROTOCOL_VERSION,
     MCP_SESSION_PROTOCOL_VERSION,
     SESSION_PROTOCOL_VERSIONS,
@@ -53,6 +51,7 @@ from vertebra.agent.mcp.protocol import (
     mcp_parameter_headers,
     stateless_request_meta,
 )
+from vertebra.agent.mcp.transports._mixin import MAX_SERVER_REQUEST_TASKS, _MCPTransportMethodsMixin
 from vertebra.utils.concurrency import fail_after, shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient, HttpResponseStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -63,7 +62,7 @@ __all__ = ("MCPStreamableHttpClient",)
 logger = logging.getLogger(__name__)
 
 
-class MCPStreamableHttpClient:
+class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
     """Call stateless MCP by default and negotiate session revisions explicitly.
 
     Without ``transport`` or ``client`` the instance owns one native pooled HTTP client shared by
@@ -80,6 +79,7 @@ class MCPStreamableHttpClient:
         "_connected",
         "_enable_get_sse",
         "_event_handler",
+        "_get_sse_callback_tasks",
         "_get_sse_ready",
         "_get_sse_task",
         "_handlers",
@@ -203,6 +203,7 @@ class MCPStreamableHttpClient:
         self._server_capabilities: dict[str, Any] | None = None
         self._get_sse_task: asyncio.Task[None] | None = None
         self._get_sse_ready: asyncio.Event | None = None
+        self._get_sse_callback_tasks: set[asyncio.Task[None]] = set()
         self._last_event_id: str | None = None
 
     async def __aenter__(self) -> Self:
@@ -261,30 +262,20 @@ class MCPStreamableHttpClient:
                 await self._get_sse_ready.wait()
 
     async def stop_get_sse_listener(self) -> None:
-        """Cancel and await the background ``GET`` SSE listener task cleanly."""
+        """Cancel and await the background ``GET`` SSE listener task and callbacks cleanly."""
         task, self._get_sse_task = self._get_sse_task, None
         self._get_sse_ready = None
         if task is not None and not task.done():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await shield_cleanup(task)
-
-    async def list_tools(
-        self,
-        cursor: str | None = None,
-        *,
-        include_output_schema: bool | None = None,
-    ) -> dict[str, Any]:
-        """Retrieve registered tools and their routing annotations."""
-        result = await self.call("tools/list", {"cursor": cursor} if cursor else {})
-        effective_include = (
-            self._include_output_schema if include_output_schema is None else bool(include_output_schema)
-        )
-        return sanitize_tools_list_result(
-            result,
-            include_output_schema=effective_include,
-            max_chars=self._max_output_schema_chars,
-        )
+        callbacks = tuple(self._get_sse_callback_tasks)
+        self._get_sse_callback_tasks.clear()
+        for cb_task in callbacks:
+            if not cb_task.done():
+                cb_task.cancel()
+        if callbacks:
+            await shield_cleanup(asyncio.gather(*callbacks, return_exceptions=True))
 
     async def call_tool(
         self,
@@ -297,54 +288,7 @@ class MCPStreamableHttpClient:
         """Execute a named remote tool."""
         if input_schema is not None:
             self._tool_headers[name] = compile_mcp_parameter_headers(input_schema)
-        params: dict[str, Any] = {"name": name, "arguments": arguments or {}}
-        if _meta:
-            params["_meta"] = _meta
-        return await self.call("tools/call", params)
-
-    async def list_resources(self, cursor: str | None = None) -> dict[str, Any]:
-        """Retrieve available resources."""
-        return await self.call("resources/list", {"cursor": cursor} if cursor else {})
-
-    async def read_resource(self, uri: str) -> dict[str, Any]:
-        """Read a resource by URI."""
-        return await self.call("resources/read", {"uri": uri})
-
-    async def list_resource_templates(self, cursor: str | None = None) -> dict[str, Any]:
-        """Retrieve available resource URI templates."""
-        return await self.call("resources/templates/list", {"cursor": cursor} if cursor else {})
-
-    async def subscribe_resource(self, uri: str) -> dict[str, Any]:
-        """Subscribe the active session to updates for ``uri``."""
-        result = await self.call("resources/subscribe", {"uri": uri})
-        if (
-            self._session_mode
-            and self.session_id is not None
-            and self._enable_get_sse is not False
-            and (self.transport is None or self._transport_accepts_method)
-        ):
-            self._ensure_get_sse_task()
-        return result
-
-    async def unsubscribe_resource(self, uri: str) -> dict[str, Any]:
-        """Unsubscribe the active session from updates for ``uri``."""
-        return await self.call("resources/unsubscribe", {"uri": uri})
-
-    async def list_prompts(self, cursor: str | None = None) -> dict[str, Any]:
-        """Retrieve available prompts."""
-        return await self.call("prompts/list", {"cursor": cursor} if cursor else {})
-
-    async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Get a prompt with optional arguments."""
-        return await self.call("prompts/get", {"name": name, "arguments": arguments or {}})
-
-    async def complete(self, ref: Mapping[str, Any], argument: Mapping[str, Any]) -> dict[str, Any]:
-        """Request argument completion suggestions via ``completion/complete``."""
-        return await self.call("completion/complete", {"ref": dict(ref), "argument": dict(argument)})
-
-    async def ping(self) -> dict[str, Any]:
-        """Probe remote peer liveness via ``ping``."""
-        return await self.call("ping")
+        return await super().call_tool(name, arguments, _meta)
 
     async def subscriptions_listen(
         self,
@@ -447,6 +391,85 @@ class MCPStreamableHttpClient:
         async for frame in self._open_sse_stream("events/stream", params):
             yield frame
 
+    async def list_skills(self, cursor: str | None = None) -> dict[str, Any]:
+        """List the peer's advertised skills."""
+        await self._require_skills()
+        return await self.call("skills/list", {"cursor": cursor} if cursor else {})
+
+    async def get_skill(self, name: str) -> dict[str, Any]:
+        """Get a skill by its SKILL.md URI, or by name on a session revision."""
+        await self._require_skills()
+        return await self.call("skills/get", {"name" if self._session_mode else "uri": name})
+
+    async def read_skill_file(self, name_or_uri: str, path: str | None = None) -> dict[str, Any]:
+        """Read a verified file inside an advertised skill package via ``skills/read_file``."""
+        await self._require_skills()
+        if path is not None:
+            params: dict[str, Any] = {"name": name_or_uri, "path": path}
+        elif name_or_uri.startswith("skill://"):
+            params = {"uri": name_or_uri}
+        else:
+            params = {"name": name_or_uri}
+        return await self.call("skills/read_file", params)
+
+    async def get_task(self, task_id: str) -> MCPTask:
+        """Get the structured state of an MCP task."""
+        return self._task_record(await self.call("tasks/get", {"taskId": task_id}))
+
+    async def update_task(self, task_id: str, input_responses: dict[str, Any]) -> dict[str, Any]:
+        """Submit task input and return the server acknowledgement."""
+        if self._mode == "auto" and not self._connected:
+            await self.discover()
+        key = "inputs" if self._session_mode else "inputResponses"
+        return await self.call("tasks/update", {"taskId": task_id, key: input_responses})
+
+    async def cancel_task(self, task_id: str) -> dict[str, Any]:
+        """Cancel a task and return the server acknowledgement."""
+        return await self.call("tasks/cancel", {"taskId": task_id})
+
+    async def poll_task(self, task_id: str, *, on_task: Callable[[MCPTask], Any] | None = None) -> MCPTask:
+        """Poll to termination and answer each advertised input key at most once."""
+        submitted: set[str] = set()
+        async with fail_after(self.timeout_s):
+            while True:
+                task = await self.get_task(task_id)
+                if on_task is not None:
+                    await maybe_await(on_task(task))
+                if task["status"] in {"completed", "failed", "cancelled"}:
+                    return task
+                requests = task.get("inputRequests") if task["status"] == "input_required" else None
+                if isinstance(requests, dict):
+                    outstanding = {key: request for key, request in requests.items() if key not in submitted}
+                    if outstanding:
+                        await self.update_task(task_id, await self._resolve_inputs(outstanding, dict(task)))
+                        submitted.update(outstanding)
+                interval = task.get("pollIntervalMs")
+                await asyncio.sleep(max(0.001, interval / 1000) if type(interval) is int and interval >= 0 else 0.25)
+
+    async def _transport_rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        enable_progress: bool = False,
+    ) -> dict[str, Any]:
+        return await self.call(method, params)
+
+    def _default_include_output_schema(self) -> bool | None:
+        return self._include_output_schema
+
+    def _max_output_schema_chars_limit(self) -> int:
+        return self._max_output_schema_chars
+
+    async def _after_subscribe_resource(self) -> None:
+        if (
+            self._session_mode
+            and self.session_id is not None
+            and self._enable_get_sse is not False
+            and (self.transport is None or self._transport_accepts_method)
+        ):
+            self._ensure_get_sse_task()
+
     async def _open_sse_stream(
         self,
         method: str,
@@ -487,68 +510,6 @@ class MCPStreamableHttpClient:
             response_headers = dict(response.headers)
             async for frame in self._consume_listen_response(response, response.status, response_headers, req_id):
                 yield frame
-
-    async def list_skills(self, cursor: str | None = None) -> dict[str, Any]:
-        """List the peer's advertised skills."""
-        await self._require_skills()
-        return await self.call("skills/list", {"cursor": cursor} if cursor else {})
-
-    async def get_skill(self, name: str) -> dict[str, Any]:
-        """Get a skill by its SKILL.md URI, or by name on a session revision."""
-        await self._require_skills()
-        return await self.call("skills/get", {"name" if self._session_mode else "uri": name})
-
-    async def read_skill_file(self, name_or_uri: str, path: str | None = None) -> dict[str, Any]:
-        """Read a verified file inside an advertised skill package via ``skills/read_file``."""
-        await self._require_skills()
-        if path is not None:
-            params: dict[str, Any] = {"name": name_or_uri, "path": path}
-        elif name_or_uri.startswith("skill://"):
-            params = {"uri": name_or_uri}
-        else:
-            params = {"name": name_or_uri}
-        return await self.call("skills/read_file", params)
-
-    async def set_logging_level(self, level: str) -> dict[str, Any]:
-        """Set the minimum MCP log severity emitted by the remote server via ``logging/setLevel``."""
-        if level not in MCP_LOG_LEVELS:
-            msg = f"Invalid MCP log level {level!r}; expected one of {', '.join(MCP_LOG_LEVELS)}"
-            raise ValueError(msg)
-        return await self.call("logging/setLevel", {"level": level})
-
-    async def get_task(self, task_id: str) -> MCPTask:
-        """Get the structured state of an MCP task."""
-        return self._task_record(await self.call("tasks/get", {"taskId": task_id}))
-
-    async def update_task(self, task_id: str, input_responses: dict[str, Any]) -> dict[str, Any]:
-        """Submit task input and return the server acknowledgement."""
-        if self._mode == "auto" and not self._connected:
-            await self.discover()
-        key = "inputs" if self._session_mode else "inputResponses"
-        return await self.call("tasks/update", {"taskId": task_id, key: input_responses})
-
-    async def cancel_task(self, task_id: str) -> dict[str, Any]:
-        """Cancel a task and return the server acknowledgement."""
-        return await self.call("tasks/cancel", {"taskId": task_id})
-
-    async def poll_task(self, task_id: str, *, on_task: Callable[[MCPTask], Any] | None = None) -> MCPTask:
-        """Poll to termination and answer each advertised input key at most once."""
-        submitted: set[str] = set()
-        async with fail_after(self.timeout_s):
-            while True:
-                task = await self.get_task(task_id)
-                if on_task is not None:
-                    await maybe_await(on_task(task))
-                if task["status"] in {"completed", "failed", "cancelled"}:
-                    return task
-                requests = task.get("inputRequests") if task["status"] == "input_required" else None
-                if isinstance(requests, dict):
-                    outstanding = {key: request for key, request in requests.items() if key not in submitted}
-                    if outstanding:
-                        await self.update_task(task_id, await self._resolve_inputs(outstanding, dict(task)))
-                        submitted.update(outstanding)
-                interval = task.get("pollIntervalMs")
-                await asyncio.sleep(max(0.001, interval / 1000) if type(interval) is int and interval >= 0 else 0.25)
 
     def _http_client(self) -> AsyncHttpClient:
         """Return the injected client or the one native client this instance owns."""
@@ -636,6 +597,9 @@ class MCPStreamableHttpClient:
             response_headers = dict(response.headers)
             result = await self._read(response, response.status, response_headers, req_id)
             return result, _header(response_headers, "mcp-session-id")
+
+    def _record_event_id(self, event_id: str | None) -> None:
+        self._last_event_id = event_id
 
     async def _read(
         self,
@@ -757,8 +721,30 @@ class MCPStreamableHttpClient:
             if ready is not None:
                 ready.set()
 
+    def _spawn_get_sse_callback(self, coro: Coroutine[Any, Any, None]) -> None:
+        if len(self._get_sse_callback_tasks) >= MAX_SERVER_REQUEST_TASKS:
+            coro.close()
+            logger.warning(
+                "MCP GET SSE server-request limit reached (max=%d); dropping incoming request",
+                MAX_SERVER_REQUEST_TASKS,
+            )
+            return
+        task = asyncio.create_task(coro)
+        self._get_sse_callback_tasks.add(task)
+        task.add_done_callback(self._get_sse_callback_tasks.discard)
+
+    async def _handle_get_sse_server_request(self, frame: dict[str, Any]) -> None:
+        try:
+            await self._handle_server_request(frame)
+            if self._on_notification is not None:
+                await maybe_await(self._on_notification(frame))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("MCP GET SSE server-request callback failed", exc_info=True)
+
     async def _drain_get_sse_events(self, response: bytes | HttpResponseStream | AsyncIterable[bytes]) -> None:
-        async for _, event in _events(response):
+        async for _, event in _events(response, on_event_id=self._record_event_id):
             if not event.strip():
                 continue
             try:
@@ -768,9 +754,7 @@ class MCPStreamableHttpClient:
             if not isinstance(frame, dict) or "method" not in frame:
                 continue
             if "id" in frame:
-                await self._handle_server_request(frame)
-                if self._on_notification is not None:
-                    await maybe_await(self._on_notification(frame))
+                self._spawn_get_sse_callback(self._handle_get_sse_server_request(frame))
             else:
                 await self._dispatch_notification(frame)
 
@@ -870,6 +854,7 @@ class MCPStreamableHttpClient:
             return self._initial_result
         await self.stop_get_sse_listener()
         self.session_id = None
+        self._last_event_id = None
         self._connected = False
         self._initial_result = None
         return await self._initialize_session()
@@ -1031,6 +1016,7 @@ class MCPStreamableHttpClient:
                 if response.status not in (404, 405):
                     response.raise_for_status()
         self.session_id = None
+        self._last_event_id = None
         self._connected = False
         self._initial_result = None
 

@@ -12,6 +12,10 @@ from vertebra.db.driver import (
     OperationalError,
     SerializationFailure,
 )
+from vertebra.db.driver.change_stream import (
+    _AsyncMemoryCASCheckpointStore,
+    _BaseChangeStreamSource,
+)
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 from vertebra.utils.serializers import encode_json
 from vertebra.utils.text import validate_identifier
@@ -213,76 +217,38 @@ class PostgresCheckpointStore(Protocol):
         ...
 
 
-class MemoryPostgresCheckpointStore:
+class MemoryPostgresCheckpointStore(_AsyncMemoryCASCheckpointStore[IdentityKey, PostgresCheckpoint]):
     """In-memory optimistic CAS checkpoint store enforcing single-writer fencing."""
 
-    __slots__ = ("_checkpoints", "_lock")
+    __slots__ = ()
 
-    def __init__(self) -> None:
-        """Initialize an empty in-memory checkpoint table."""
-        self._checkpoints: dict[IdentityKey, PostgresCheckpoint] = {}
-        self._lock = asyncio.Lock()
+    _key_field = "identity_key"
 
     async def load(self, identity_key: IdentityKey) -> PostgresCheckpoint | None:
         """Return the persisted checkpoint for ``identity_key`` if present."""
-        async with self._lock:
-            return self._checkpoints.get(identity_key)
+        return await self._load(identity_key)
 
-    async def save(
+    def _get_key(self, checkpoint: PostgresCheckpoint) -> IdentityKey:
+        return checkpoint.identity_key
+
+    def _build_conflict(
         self,
-        checkpoint: PostgresCheckpoint,
-        *,
-        expected: PostgresCheckpoint | None,
-    ) -> PostgresCheckpoint:
-        """Persist ``checkpoint`` using strict expected-version and monotonicity checks."""
-        async with self._lock:
-            current = self._checkpoints.get(checkpoint.identity_key)
-            if expected is None:
-                if current is not None:
-                    raise PostgresCheckpointConflictError(
-                        "Checkpoint already exists for identity_key",
-                        identity_key=checkpoint.identity_key,
-                        expected_version=None,
-                        actual_version=current.version,
-                    )
-                if checkpoint.version != 1:
-                    raise PostgresCheckpointConflictError(
-                        "Initial checkpoint save requires version == 1",
-                        identity_key=checkpoint.identity_key,
-                        expected_version=1,
-                        actual_version=checkpoint.version,
-                    )
-            else:
-                if current is None or current.version != expected.version:
-                    raise PostgresCheckpointConflictError(
-                        "Stale checkpoint writer detected during CAS save",
-                        identity_key=checkpoint.identity_key,
-                        expected_version=expected.version,
-                        actual_version=current.version if current is not None else None,
-                    )
-                if checkpoint.version != expected.version + 1:
-                    raise PostgresCheckpointConflictError(
-                        "Checkpoint CAS version must increment by 1",
-                        identity_key=checkpoint.identity_key,
-                        expected_version=expected.version + 1,
-                        actual_version=checkpoint.version,
-                    )
-                if checkpoint.commit_end_lsn < current.commit_end_lsn:
-                    raise PostgresCheckpointConflictError(
-                        "Checkpoint commit_end_lsn cannot regress",
-                        identity_key=checkpoint.identity_key,
-                        expected_version=expected.version,
-                        actual_version=current.version,
-                    )
-                if checkpoint.next_event_id < current.next_event_id:
-                    raise PostgresCheckpointConflictError(
-                        "Checkpoint next_event_id cannot regress",
-                        identity_key=checkpoint.identity_key,
-                        expected_version=expected.version,
-                        actual_version=current.version,
-                    )
-            self._checkpoints[checkpoint.identity_key] = checkpoint
-            return checkpoint
+        message: str,
+        key: IdentityKey,
+        expected_version: int | None,
+        actual_version: int | None,
+    ) -> Exception:
+        return PostgresCheckpointConflictError(
+            message,
+            identity_key=key,
+            expected_version=expected_version,
+            actual_version=actual_version,
+        )
+
+    def _check_monotonic(self, checkpoint: PostgresCheckpoint, current: PostgresCheckpoint) -> str | None:
+        if checkpoint.commit_end_lsn < current.commit_end_lsn:
+            return "Checkpoint commit_end_lsn cannot regress"
+        return None
 
 
 class SQLPostgresCheckpointStore:
@@ -468,7 +434,7 @@ class SQLPostgresCheckpointStore:
         return int(row[0])
 
 
-class AsyncPostgresChangeStreamSource(AsyncChangeSource):
+class AsyncPostgresChangeStreamSource(_BaseChangeStreamSource["PostgresReplicationDriver"], AsyncChangeSource):
     """Durable PostgreSQL logical replication change source backed by ChangeFeed.
 
     Guarantees save-before-wire-ack semantics using single-flight shielded
@@ -481,10 +447,7 @@ class AsyncPostgresChangeStreamSource(AsyncChangeSource):
         "_ack_lock",
         "_ack_task",
         "_checkpoint",
-        "_closed",
         "_config",
-        "_driver",
-        "_feed",
         "_identity",
         "_init_lock",
         "_initialized",
@@ -512,21 +475,20 @@ class AsyncPostgresChangeStreamSource(AsyncChangeSource):
         feed: ChangeFeed | None = None,
     ) -> None:
         """Initialize the PostgreSQL CDC source without opening network streams yet."""
-        self._driver = driver
-        self._config = config
-        self._store: PostgresCheckpointStore = (
-            checkpoint_store if checkpoint_store is not None else MemoryPostgresCheckpointStore()
-        )
-        self._feed = (
+        resolved_feed = (
             feed
             if feed is not None
             else ChangeFeed(config=config.cdc_config if config.cdc_config is not None else CDCConfig())
+        )
+        super().__init__(driver, resolved_feed)
+        self._config = config
+        self._store: PostgresCheckpointStore = (
+            checkpoint_store if checkpoint_store is not None else MemoryPostgresCheckpointStore()
         )
         self._identity: PostgresReplicationIdentity | None = None
         self._initialized = False
         self._checkpoint: PostgresCheckpoint | None = None
         self._stream: AsyncPostgresReplication | None = None
-        self._closed = False
         self._terminated = False
         self._needs_reconcile = False
         self._yield_gate = asyncio.Event()
@@ -549,16 +511,6 @@ class AsyncPostgresChangeStreamSource(AsyncChangeSource):
     def checkpoint(self) -> PostgresCheckpoint | None:
         """Return the latest durable checkpoint known to this source."""
         return self._checkpoint
-
-    @property
-    def feed(self) -> ChangeFeed:
-        """Return the backing ChangeFeed managing in-memory window and spill/replay."""
-        return self._feed
-
-    @property
-    def closed(self) -> bool:
-        """Return whether this change source has been closed."""
-        return self._closed
 
     async def __anext__(self) -> ChangeEvent:
         """Yield the next durable ChangeEvent when the yield gate permits."""
@@ -595,10 +547,6 @@ class AsyncPostgresChangeStreamSource(AsyncChangeSource):
     def stream(self) -> AsyncIterator[ChangeEvent]:
         """Yield ``ChangeEvent`` items asynchronously as database changes arrive."""
         return self
-
-    def replay_since(self, last_event_id: int) -> list[ChangeEvent]:
-        """Return buffered ``ChangeEvent`` items emitted after ``last_event_id``."""
-        return self._feed.replay_since(last_event_id)
 
     async def acknowledge(self, commit_end_lsn: int) -> PostgresCheckpoint:
         """Durably persist checkpoint via CAS before acknowledging ``commit_end_lsn`` to Postgres.
@@ -776,10 +724,6 @@ class AsyncPostgresChangeStreamSource(AsyncChangeSource):
             self._sync_feed_cursor(loaded.next_event_id)
         self._identity = identity
         self._initialized = True
-
-    def _sync_feed_cursor(self, next_event_id: int) -> None:
-        """Monotonically advance the backing ChangeFeed event sequence counter."""
-        self._feed._next_id = max(self._feed._next_id, 1, int(next_event_id))
 
     async def _close_active_stream(self, *, suppress_error: bool = False) -> None:
         """Close any currently attached native stream generation."""

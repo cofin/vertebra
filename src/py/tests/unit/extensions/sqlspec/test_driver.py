@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import threading
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
@@ -15,7 +16,14 @@ import pyarrow as pa
 import pydantic
 import pytest
 from sqlspec import SQLResult
-from sqlspec.core import SQL, ParameterStyle, ParameterStyleConfig, StatementConfig, StatementStack
+from sqlspec.core import (
+    SQL,
+    DriverParameterProfile,
+    ParameterStyle,
+    ParameterStyleConfig,
+    StatementConfig,
+    StatementStack,
+)
 from sqlspec.driver import (
     AsyncDriverAdapterBase,
     ExecutionResult,
@@ -80,6 +88,7 @@ from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.db import dbapi
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
+from vertebra.extensions.sqlspec import statement as statement_mod
 from vertebra.extensions.sqlspec import storage
 from vertebra.extensions.sqlspec.adapters.bigquery.driver import BigQueryAsyncDriver, BigQuerySyncDriver
 from vertebra.extensions.sqlspec.adapters.mssql.driver import MSSQLAsyncDriver, MSSQLSyncDriver
@@ -101,6 +110,9 @@ from vertebra.extensions.sqlspec.driver import (
     _DriverSyncRowSource,
     native_statement_config,
 )
+from vertebra.extensions.sqlspec.driver._helpers import _fn_accepts_param_cached, callable_accepts_param
+from vertebra.extensions.sqlspec.native import _ActiveSessionHandle, _resolve_binding
+from vertebra.framework.di import DIContext, DIRegistry
 from vertebra.utils.module_loader import import_module
 
 
@@ -1413,3 +1425,165 @@ def test_driver_exception_mapping_and_arrow_helpers() -> None:
     batch_out, batch_rows = _arrow_cursor_to_pyarrow(table, "batch")
     assert isinstance(batch_out, pa.RecordBatch)
     assert batch_rows == 3
+
+    empty_table = pa.table({"id": pa.array([], type=pa.int64())})
+    empty_batch, empty_rows = _arrow_cursor_to_pyarrow(empty_table, "batch")
+    assert isinstance(empty_batch, pa.Table)
+    assert empty_batch.num_rows == 0
+    assert empty_rows == 0
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_commit_forwards_regardless_of_in_transaction_and_active_session_handle(
+    mode: Literal["sync", "async"],
+) -> None:
+    """commit() forwards to the connection when in_transaction is False, True, or absent."""
+    commit_calls: list[str] = []
+
+    class _ConnFlag:
+        def __init__(self, label: str, in_tx: Any) -> None:
+            self._label = label
+            if in_tx is not None:
+                self.in_transaction = in_tx
+
+        def commit(self) -> Any:
+            commit_calls.append(self._label)
+            if mode == "async":
+
+                async def _done() -> None:
+                    return None
+
+                return _done()
+            return None
+
+    driver_cls = BaseSyncDriver if mode == "sync" else BaseAsyncDriver
+    await settle(mode, driver_cls(_ConnFlag("false", False)).commit())
+    await settle(mode, driver_cls(_ConnFlag("true", True)).commit())
+    await settle(mode, driver_cls(_ConnFlag("absent", None)).commit())
+    assert commit_calls == ["false", "true", "absent"]
+
+    handle_commits: list[bool] = []
+
+    class _StubSession:
+        def commit(self) -> Any:
+            handle_commits.append(True)
+            if mode == "async":
+
+                async def _done() -> None:
+                    return None
+
+                return _done()
+            return None
+
+        def rollback(self) -> Any:
+            return None
+
+    cfg: Any = (
+        SQLiteSyncConfig(path=":memory:", share_pool=False)
+        if mode == "sync"
+        else SQLiteAsyncConfig(path=":memory:", share_pool=False)
+    )
+    binding = _resolve_binding(cfg)
+
+    def _sync_exit(*_args: Any) -> None:
+        return None
+
+    async def _async_exit(*_args: Any) -> None:
+        return None
+
+    handle = _ActiveSessionHandle(
+        binding,
+        _StubSession(),
+        _sync_exit if mode == "sync" else _async_exit,
+        transactional=True,
+    )
+    scope = DIContext(DIRegistry())
+    if mode == "sync":
+        handle.close(scope, None)
+    else:
+        await handle.aclose(scope, None)
+    assert handle_commits == [True]
+
+
+def test_callable_accepts_param_var_keyword_and_on_error() -> None:
+    """BaseSyncDriver._callable_accepts_param honors allow_var_keyword and on_error."""
+
+    def _plain(a: int) -> int:
+        return a
+
+    def _with_kwargs(a: int, **kwargs: Any) -> Any:
+        return (a, kwargs)
+
+    assert BaseSyncDriver._callable_accepts_param(_plain, "a") is True
+    assert BaseSyncDriver._callable_accepts_param(_plain, "missing") is False
+    assert BaseSyncDriver._callable_accepts_param(_with_kwargs, "missing") is False
+    assert BaseSyncDriver._callable_accepts_param(_with_kwargs, "missing", allow_var_keyword=True) is True
+    assert BaseSyncDriver._callable_accepts_param(cast("Any", 123), "x", on_error=False) is False
+    assert BaseSyncDriver._callable_accepts_param(cast("Any", 123), "x", on_error=True) is True
+
+
+def test_callable_accepts_param_rejects_positional_only_and_shares_pyo3_cache_entry() -> None:
+    """callable_accepts_param rejects positional-only params and caches bound PyO3 methods by descriptor."""
+
+    def _pos_only(first: int, /, second: int = 0) -> int:
+        return first + second
+
+    assert callable_accepts_param(_pos_only, "first") is False
+    assert callable_accepts_param(_pos_only, "second") is True
+
+    sqlite_native = pytest.importorskip("vertebra.db.adapters.sqlite._native")
+    _fn_accepts_param_cached.cache_clear()
+    client_one = sqlite_native.SyncSQLiteClient(":memory:")
+    client_two = sqlite_native.SyncSQLiteClient(":memory:")
+    try:
+        refs_one = sys.getrefcount(client_one)
+        assert callable_accepts_param(client_one.fetch_rows, "list_names") is True
+        assert sys.getrefcount(client_one) == refs_one
+        after_first = _fn_accepts_param_cached.cache_info()
+        assert after_first.currsize == 1
+        assert after_first.misses == 1
+
+        refs_two = sys.getrefcount(client_two)
+        assert callable_accepts_param(client_two.fetch_rows, "list_names") is True
+        assert sys.getrefcount(client_two) == refs_two
+        after_second = _fn_accepts_param_cached.cache_info()
+        assert after_second.currsize == 1
+        assert after_second.hits == after_first.hits + 1
+    finally:
+        client_one.close()
+        client_two.close()
+
+
+def test_statement_config_cache_concurrent_returns_isolated_configs() -> None:
+    """Verify build_cached_statement_config and native_statement_config return isolated configs under contention."""
+    profile = DriverParameterProfile(
+        name="test_concurrent_sqlite",
+        default_style=ParameterStyle.QMARK,
+        supported_styles={ParameterStyle.QMARK},
+        default_execution_style=ParameterStyle.QMARK,
+        supported_execution_styles={ParameterStyle.QMARK},
+        has_native_list_expansion=False,
+        preserve_parameter_format=True,
+        needs_static_script_compilation=False,
+        allow_mixed_parameter_styles=False,
+        preserve_original_params_for_many=False,
+        json_serializer_strategy="helper",
+    )
+    workers = 8
+    barrier = threading.Barrier(workers, timeout=5.0)
+
+    def _build_pair(_idx: int) -> tuple[Any, Any]:
+        barrier.wait(timeout=5.0)
+        from_profile = statement_mod.build_cached_statement_config("sqlite", profile)
+        from_native = statement_mod.native_statement_config("sqlite", ParameterStyle.QMARK)
+        return from_profile, from_native
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(_build_pair, range(workers), timeout=5.0))
+
+    profile_cfgs = [pair[0] for pair in results]
+    native_cfgs = [pair[1] for pair in results]
+    assert len({id(cfg) for cfg in profile_cfgs}) == workers
+    assert len({id(cfg) for cfg in native_cfgs}) == workers
+    assert all(cfg.dialect == "sqlite" for cfg in profile_cfgs)
+    assert all(cfg.dialect == "sqlite" for cfg in native_cfgs)

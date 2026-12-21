@@ -1,40 +1,33 @@
 """Django Cloud Spanner DatabaseWrapper over vertebra.db.dbapi with LeaseBroker."""
 
 import functools
-from collections.abc import Mapping, Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from vertebra.db.adapters.spanner import SpannerConfig
-from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
+from vertebra.db.dbapi import SyncDBAPIModule
 from vertebra.extensions.django.db.backends import (
     DatabaseWrapperMixin,
-    _FormatCursorWrapper,
     _NamedFormatCursorWrapper,
+    translate_format_placeholders,
+)
+from vertebra.extensions.django.db.backends._common import (
+    STANDARD_OPERATORS,
+    BaseDatabaseClient,
+    BaseDatabaseCreation,
+    BaseDatabaseFeatures,
+    BaseDatabaseValidation,
+    BaseDatabaseWrapper,
+    extract_typed_options,
 )
 from vertebra.extensions.django.db.backends.spanner.introspection import SpannerIntrospection
 from vertebra.extensions.django.db.backends.spanner.operations import SpannerOperations
 from vertebra.extensions.django.db.backends.spanner.schema import SpannerSchemaEditor
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-
-    from django.db.backends.base.base import BaseDatabaseWrapper
-    from django.db.backends.base.client import BaseDatabaseClient
-    from django.db.backends.base.creation import BaseDatabaseCreation
-    from django.db.backends.base.features import BaseDatabaseFeatures
-    from django.db.backends.base.validation import BaseDatabaseValidation
-else:
-    BaseDatabaseWrapper = ensure_module("django.db.backends.base.base", package="django").BaseDatabaseWrapper
-    BaseDatabaseClient = ensure_module("django.db.backends.base.client", package="django").BaseDatabaseClient
-    BaseDatabaseCreation = ensure_module("django.db.backends.base.creation", package="django").BaseDatabaseCreation
-    BaseDatabaseFeatures = ensure_module("django.db.backends.base.features", package="django").BaseDatabaseFeatures
-    BaseDatabaseValidation = ensure_module(
-        "django.db.backends.base.validation", package="django"
-    ).BaseDatabaseValidation
+    from collections.abc import Callable, Iterable
 
 __all__ = (
     "DatabaseWrapper",
@@ -48,6 +41,29 @@ __all__ = (
 
 _SPANGRES_DIALECT_ALIASES: Final[frozenset[str]] = frozenset({"spangres", "postgresql", "postgres", "pg"})
 _SPANGRES_DSN_PREFIXES: Final[tuple[str, ...]] = ("spangres://", "spanner+spangres://", "spangres+")
+
+_SPANNER_STR_TRUTHY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "admin_endpoint",
+        "credentials_path",
+        "quota_project_id",
+        "impersonate_service_account",
+        "access_token",
+    }
+)
+_SPANNER_OPTION_CONVERTERS: Final[dict[str, "Callable[[Any], Any] | None"]] = {
+    "admin_endpoint": str,
+    "credentials_path": str,
+    "service_account_key": None,
+    "quota_project_id": str,
+    "impersonate_service_account": str,
+    "access_token": str,
+    "use_gcloud_cli": bool,
+    "ca_pem": None,
+    "tls_profile": lambda v: cast("Literal['compatible', 'strict']", str(v)),
+    "pool_size": int,
+    "database_role": str,
+}
 
 _GOOGLESQL_DATA_TYPES: Final[dict[str, str]] = {
     "AutoField": "INT64",
@@ -129,32 +145,16 @@ class SpannerCursorWrapper(_NamedFormatCursorWrapper):
         return _format_to_spanner(query)
 
 
-class SpangresCursorWrapper(_FormatCursorWrapper):
+class SpangresCursorWrapper(_NamedFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to 1-based Spangres ``$1`` binds."""
 
     __slots__ = ()
 
-    def execute(self, query: str, args: Any = None) -> Any:
-        """Execute query with ``$1, $2, ...`` placeholders and ``p1, p2, ...`` parameter bindings."""
-        if args is None:
-            return self.cursor.execute(query)
-        translated, count = _format_to_spangres(query)
-        return self.cursor.execute(translated, _bind_spangres_args(args, count))
+    _param_prefix = "p"
+    _param_start = 1
 
-    def executemany(self, query: str, args: Any) -> Any:
-        """Execute multiple parameter sets with ``$1, $2, ...`` placeholders and ``p1, p2, ...`` bindings."""
-        translated, count = _format_to_spangres(query)
-        if count > 0:
-            keys = _spangres_param_keys(count)
-            bound = [
-                dict(zip(keys, row, strict=True))
-                if type(row) in (tuple, list) and len(row) == count
-                else _bind_spangres_args(row, count)
-                for row in args
-            ]
-        else:
-            bound = args
-        return self.cursor.executemany(translated, bound)
+    def _translate_sql(self, query: str) -> tuple[str, int]:
+        return _format_to_spangres(query)
 
 
 class SpannerClient(BaseDatabaseClient):
@@ -195,8 +195,7 @@ class SpannerCreation(BaseDatabaseCreation):
         test_settings = self.connection.settings_dict.get("TEST") or {}
         if test_settings.get("NAME"):
             return str(test_settings["NAME"])
-        name = str(self.connection.settings_dict.get("NAME") or "spanner")
-        return f"test_{name}"
+        return f"test_{self.connection.settings_dict.get('NAME') or 'spanner'}"
 
     def _destroy_test_db(self, test_database_name: str, verbosity: int) -> None:
         """Close the active connection when tearing down a Cloud Spanner test database."""
@@ -245,20 +244,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
     validation_class = SpannerValidation
     data_types: dict[str, Any] = dict(_GOOGLESQL_DATA_TYPES)
     data_types_suffix: dict[str, str] = dict(_GOOGLESQL_DATA_TYPES_SUFFIX)
-    operators: dict[str, str] = {
-        "exact": "= %s",
-        "iexact": "= UPPER(%s)",
-        "contains": "LIKE %s",
-        "icontains": "LIKE UPPER(%s)",
-        "gt": "> %s",
-        "gte": ">= %s",
-        "lt": "< %s",
-        "lte": "<= %s",
-        "startswith": "LIKE %s",
-        "endswith": "LIKE %s",
-        "istartswith": "LIKE UPPER(%s)",
-        "iendswith": "LIKE UPPER(%s)",
-    }
+    operators: dict[str, str] = dict(STANDARD_OPERATORS)
 
     def __init__(self, settings_dict: dict[str, Any], alias: str = "default") -> None:
         """Initialize Cloud Spanner DatabaseWrapper with settings dictionary and alias."""
@@ -280,8 +266,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
             lowered = dsn.lower()
             if lowered.startswith(_SPANGRES_DSN_PREFIXES):
                 return "spangres"
-            parsed = urlsplit(dsn)
-            dialect_vals = parse_qs(parsed.query).get("dialect")
+            dialect_vals = parse_qs(urlsplit(dsn).query).get("dialect")
             if dialect_vals and dialect_vals[-1].strip().lower() in _SPANGRES_DIALECT_ALIASES:
                 return "spangres"
         return "googlesql"
@@ -300,6 +285,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         overrides: dict[str, Any] = {
             "dialect": self.dialect,
             "broker": broker,
+            **extract_typed_options(options, _SPANNER_OPTION_CONVERTERS, truthy_only=_SPANNER_STR_TRUTHY_KEYS),
         }
         raw_host = self.settings_dict.get("HOST")
         host = str(raw_host).strip() if raw_host is not None else ""
@@ -309,40 +295,16 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
             overrides["endpoint"] = str(options["endpoint"])
         elif host and "://" in host:
             parsed = urlsplit(host)
-            scheme = parsed.scheme.lower()
             netloc = parsed.netloc.rstrip("/")
-            path = parsed.path.rstrip("/")
             if port and parsed.port is None:
                 netloc = f"{netloc}:{port}"
-            overrides["endpoint"] = urlunsplit((scheme, netloc, path, parsed.query, parsed.fragment))
+            overrides["endpoint"] = urlunsplit(
+                (parsed.scheme.lower(), netloc, parsed.path.rstrip("/"), parsed.query, parsed.fragment)
+            )
         elif host and port:
-            if ":" in host and not host.startswith("["):
-                overrides["endpoint"] = f"http://[{host}]:{port}"
-            else:
-                overrides["endpoint"] = f"http://{host}:{port}"
-
-        if options.get("admin_endpoint"):
-            overrides["admin_endpoint"] = str(options["admin_endpoint"])
-        if options.get("credentials_path"):
-            overrides["credentials_path"] = str(options["credentials_path"])
-        if options.get("service_account_key") is not None:
-            overrides["service_account_key"] = options["service_account_key"]
-        if options.get("quota_project_id"):
-            overrides["quota_project_id"] = str(options["quota_project_id"])
-        if options.get("impersonate_service_account"):
-            overrides["impersonate_service_account"] = str(options["impersonate_service_account"])
-        if options.get("access_token"):
-            overrides["access_token"] = str(options["access_token"])
-        if "use_gcloud_cli" in options and options["use_gcloud_cli"] is not None:
-            overrides["use_gcloud_cli"] = bool(options["use_gcloud_cli"])
-        if options.get("ca_pem") is not None:
-            overrides["ca_pem"] = options["ca_pem"]
-        if options.get("tls_profile") is not None:
-            overrides["tls_profile"] = cast("Literal['compatible', 'strict']", str(options["tls_profile"]))
-        if options.get("pool_size") is not None:
-            overrides["pool_size"] = int(options["pool_size"])
-        if options.get("database_role") is not None:
-            overrides["database_role"] = str(options["database_role"])
+            overrides["endpoint"] = (
+                f"http://[{host}]:{port}" if ":" in host and not host.startswith("[") else f"http://{host}:{port}"
+            )
 
         if dsn:
             cfg = SpannerConfig.from_dsn(dsn, **overrides)
@@ -364,202 +326,42 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
             if missing:
                 msg = f"Cloud Spanner configuration requires non-empty {', '.join(missing)}"
                 raise ImproperConfigurationError(msg)
-            overrides["project_id"] = project_id
-            overrides["instance_id"] = instance_id
-            overrides["database_id"] = database_id
+            overrides.update(project_id=project_id, instance_id=instance_id, database_id=database_id)
             cfg = SpannerConfig(**overrides)
         return {"config": cfg}
-
-    def get_new_connection(self, conn_params: "Mapping[str, Any]") -> SyncDBAPIConnection:
-        """Open a native SyncDBAPIConnection using SpannerConfig."""
-        cfg = conn_params["config"]
-        conn = SyncDBAPIConnection(cfg)
-        conn.autocommit = True
-        return conn
 
     def create_cursor(self, name: str | None = None) -> Any:
         """Create and return a dialect-aware DBAPI cursor wrapper."""
         _ = name
-        if self.connection is None:
-            msg = "Database connection is not open"
-            raise self.Database.InterfaceError(msg)
-        if self.dialect == "spangres":
-            return SpangresCursorWrapper(self.connection.cursor())
-        return SpannerCursorWrapper(self.connection.cursor())
+        cursor = self._open_cursor()
+        return SpangresCursorWrapper(cursor) if self.dialect == "spangres" else SpannerCursorWrapper(cursor)
 
 
 @functools.lru_cache(maxsize=2048)
 def _format_to_spanner(sql: str) -> tuple[str, int]:
     """Translate unquoted ``%s`` placeholders to Spanner ``@p0``, ``@p1``, ... and unescape ``%%``."""
-    if "%" not in sql:
-        return sql, 0
-    out: list[str] = []
-    length = len(sql)
-    idx = 0
-    arg_index = 0
-    while idx < length:
-        ch = sql[idx]
-        if ch == "-" and idx + 1 < length and sql[idx + 1] == "-":
-            nl = sql.find("\n", idx + 2)
-            end = length if nl == -1 else nl + 1
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch == "#":
-            nl = sql.find("\n", idx + 1)
-            end = length if nl == -1 else nl + 1
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch == "/" and idx + 1 < length and sql[idx + 1] == "*":
-            close_idx = sql.find("*/", idx + 2)
-            end = length if close_idx == -1 else close_idx + 2
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch in ("'", '"', "`"):
-            quote_ch = ch
-            is_string = quote_ch != "`"
-            if is_string and sql[idx : idx + 3] == quote_ch * 3:
-                delim = quote_ch * 3
-                out.append(delim)
-                idx += 3
-                while idx < length:
-                    c = sql[idx]
-                    if c == "\\" and idx + 1 < length:
-                        out.append(c)
-                        idx += 1
-                        out.append(sql[idx])
-                        idx += 1
-                        continue
-                    if sql[idx : idx + 3] == delim:
-                        out.append(delim)
-                        idx += 3
-                        break
-                    if c == "%" and idx + 1 < length and sql[idx + 1] == "%":
-                        out.append("%")
-                        idx += 2
-                        continue
-                    out.append(c)
-                    idx += 1
-                continue
-            out.append(quote_ch)
-            idx += 1
-            while idx < length:
-                c = sql[idx]
-                if c == "\\" and idx + 1 < length:
-                    out.append(c)
-                    idx += 1
-                    out.append(sql[idx])
-                    idx += 1
-                    continue
-                if c == quote_ch:
-                    out.append(c)
-                    if is_string and idx + 1 < length and sql[idx + 1] == quote_ch:
-                        idx += 1
-                        out.append(quote_ch)
-                        idx += 1
-                        continue
-                    idx += 1
-                    break
-                if is_string and c == "%" and idx + 1 < length and sql[idx + 1] == "%":
-                    out.append("%")
-                    idx += 2
-                    continue
-                out.append(c)
-                idx += 1
-            continue
-        if ch == "%" and idx + 1 < length:
-            nxt = sql[idx + 1]
-            if nxt == "s":
-                out.append(f"@p{arg_index}")
-                arg_index += 1
-                idx += 2
-                continue
-            if nxt == "%":
-                out.append("%")
-                idx += 2
-                continue
-        out.append(ch)
-        idx += 1
-    return "".join(out), arg_index
+    return translate_format_placeholders(
+        sql,
+        placeholder="@p",
+        indexed=True,
+        allow_hash_comment=True,
+        string_quotes=("'", '"'),
+        identifier_quotes=("`",),
+        triple_quotes=True,
+        backslash_escape=True,
+        backslash_escape_identifiers=True,
+    )
 
 
 @functools.lru_cache(maxsize=2048)
 def _format_to_spangres(sql: str) -> tuple[str, int]:
     """Translate unquoted ``%s`` placeholders to 1-based Spangres ``$1``, ``$2``, ... and unescape ``%%``."""
-    if "%" not in sql:
-        return sql, 0
-    out: list[str] = []
-    length = len(sql)
-    idx = 0
-    arg_index = 0
-    while idx < length:
-        ch = sql[idx]
-        if ch == "-" and idx + 1 < length and sql[idx + 1] == "-":
-            nl = sql.find("\n", idx + 2)
-            end = length if nl == -1 else nl + 1
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch == "/" and idx + 1 < length and sql[idx + 1] == "*":
-            close_idx = sql.find("*/", idx + 2)
-            end = length if close_idx == -1 else close_idx + 2
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch in ("'", '"'):
-            quote_ch = ch
-            is_string = quote_ch == "'"
-            out.append(quote_ch)
-            idx += 1
-            while idx < length:
-                c = sql[idx]
-                if c == quote_ch:
-                    out.append(c)
-                    if idx + 1 < length and sql[idx + 1] == quote_ch:
-                        idx += 1
-                        out.append(quote_ch)
-                        idx += 1
-                        continue
-                    idx += 1
-                    break
-                if is_string and c == "%" and idx + 1 < length and sql[idx + 1] == "%":
-                    out.append("%")
-                    idx += 2
-                    continue
-                out.append(c)
-                idx += 1
-            continue
-        if ch == "%" and idx + 1 < length:
-            nxt = sql[idx + 1]
-            if nxt == "s":
-                arg_index += 1
-                out.append(f"${arg_index}")
-                idx += 2
-                continue
-            if nxt == "%":
-                out.append("%")
-                idx += 2
-                continue
-        out.append(ch)
-        idx += 1
-    return "".join(out), arg_index
-
-
-@functools.lru_cache(maxsize=256)
-def _spangres_param_keys(length: int) -> tuple[str, ...]:
-    """Return cached 1-based ``("p1", "p2", ...)`` parameter name tuples for Spangres."""
-    return tuple(f"p{i}" for i in range(1, length + 1))
-
-
-def _bind_spangres_args(args: Any, count: int) -> Any:
-    """Convert positional sequence arguments into 1-based ``{"p1": v0, "p2": v1, ...}`` bindings."""
-    if args is None:
-        return ()
-    if isinstance(args, Mapping) or count == 0:
-        return args
-    if isinstance(args, Sequence) and not isinstance(args, (str, bytes, bytearray)):
-        keys = _spangres_param_keys(len(args))
-        return dict(zip(keys, args, strict=True))
-    return args
+    return translate_format_placeholders(
+        sql,
+        placeholder="$",
+        indexed=True,
+        index_start=1,
+        string_quotes=("'",),
+        identifier_quotes=('"',),
+        backslash_escape=False,
+    )

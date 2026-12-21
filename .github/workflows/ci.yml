@@ -610,7 +610,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .venv
-          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}${{ endsWith(matrix.python-version, 't') && '-nodev' || '' }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Download prebuilt TypeScript client bundle
         uses: actions/download-artifact@v8
         with:
@@ -624,8 +624,10 @@ jobs:
           if [[ "$PYTHON_VERSION" == *t ]]; then
             CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
             export CXXFLAGS
+            uv sync --frozen --no-install-local --no-dev --group test --group build --group lint
+          else
+            uv sync --frozen --no-install-local --group dev
           fi
-          uv sync --frozen --no-install-local --group dev
       - name: Build native wheels and server binary for Python ${{ matrix.python-version }}
         if: steps.wheels-cache.outputs.cache-hit != 'true'
         env:
@@ -683,7 +685,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: .venv
-          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}${{ endsWith(matrix.python-version, 't') && '-nodev' || '' }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Set up Node.js for generated-project tests
         uses: actions/setup-node@v7
         with:
@@ -706,8 +708,10 @@ jobs:
           if [[ "$PYTHON_VERSION" == *t ]]; then
             CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
             export CXXFLAGS
+            uv sync --frozen --no-install-local --no-dev --extra server --group test
+          else
+            uv sync --frozen --no-install-local --extra server --group test
           fi
-          uv sync --frozen --no-install-local --extra server --group test
       - name: Install prebuilt wheels
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
       - name: Run Python tests
@@ -758,7 +762,7 @@ jobs:
           path: dist/sdist
       - name: Install runtime verification tools if cache missed
         if: steps.py314-venv.outputs.cache-hit != 'true'
-        run: uv sync --frozen --no-install-local --group build
+        run: uv sync --frozen --no-install-local --no-dev --group build
       - name: Verify prebuilt wheels, sdists, linkage, isolation, and vtb smoke
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist
 

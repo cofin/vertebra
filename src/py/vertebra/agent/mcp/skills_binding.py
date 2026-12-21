@@ -230,7 +230,7 @@ class SkillsBinding:
         index = self._package_index
         generation = self.catalog.generation
         if index is None or index.generation != generation:
-            index = self._build_index(generation, [(skill, None) for skill in self.catalog.list_wire_skills()])
+            index = self._build_index(generation, self.catalog._list_wire_skills_with_sources())
             self._package_index = index
         return index
 

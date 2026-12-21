@@ -1,16 +1,19 @@
 """Unit tests for MCP registry lifecycle, tags, transforms, server mounting, proxy, and OpenAPI import."""
 
+import inspect
+import math
 import socket
 from collections.abc import AsyncIterator, Buffer, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import pytest
 
+import vertebra.agent.mcp.openapi as openapi_mod
 from tests._support.http import init_mcp_session, rpc_payload, stateless_mcp_request
 from vertebra.agent.core.guards import PermissionDeniedError
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS
-from vertebra.agent.core.schema import ToolAnnotations
+from vertebra.agent.core.schema import Tool, ToolAnnotations, tool
 from vertebra.agent.mcp import (
     PERMISSION_DENIED,
     MCPContext,
@@ -20,6 +23,7 @@ from vertebra.agent.mcp import (
     MCPStreamableHttpClient,
 )
 from vertebra.agent.mcp.client import MCPClientError
+from vertebra.agent.mcp.models import ResourceTemplateEntry
 from vertebra.agent.mcp.openapi import (
     OpenAPISecurityError,
     infer_openapi_annotations,
@@ -27,12 +31,16 @@ from vertebra.agent.mcp.openapi import (
     validate_outbound_url,
 )
 from vertebra.agent.mcp.proxy import MCPProxyServer, create_proxy_server
+from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.transforms import (
     NamespaceTransform,
     PromptsAsTools,
     ResourcesAsTools,
     ToolTransform,
+    _compile_templates,
 )
+from vertebra.agent.mcp.validator import validate_mcp_readiness
+from vertebra.framework.di import Dependency, DIRegistry
 from vertebra.utils.http_client import HttpResponse
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -861,9 +869,9 @@ async def test_from_openapi_refs_params_body_annotations_and_filters() -> None:
     put_res = await rpc_payload(
         server.core,
         "tools/call",
-        {"name": "replacePet", "arguments": {"pet_id": "../admin?x=1", "body": {"name": "Escaped"}}},
+        {"name": "replacePet", "arguments": {"pet_id": "cat?x=1", "body": {"name": "Escaped"}}},
     )
-    assert put_res["result"]["structuredContent"]["url"] == "https://api.example.com/v1/pets/..%2Fadmin%3Fx%3D1"
+    assert put_res["result"]["structuredContent"]["url"] == "https://api.example.com/v1/pets/cat%3Fx%3D1"
 
     del_res = await rpc_payload(server.core, "tools/call", {"name": "deletePet", "arguments": {"pet_id": "p-1"}})
     assert del_res["result"]["isError"] is True
@@ -1080,3 +1088,160 @@ async def test_client_proxy_enforces_include_and_exclude_tags_on_direct_call() -
     assert "error" in denied_exclude
     allowed_exclude = await rpc_payload(exclude_proxy.core, "tools/call", {"name": "public_tool", "arguments": {}})
     assert allowed_exclude["result"]["content"][0]["text"] == "called:public_tool"
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [".", "..", "%2e", "%2e%2e", "../admin", "a/b", "a\\b", "id\x00x"],
+)
+async def test_openapi_rejects_path_traversal_segments_before_dispatch(bad_id: str) -> None:
+    """OpenAPI path parameters equal to dot-segments or containing slashes fail with ToolArgumentError before dispatch."""
+    called: list[str] = []
+
+    def _spy_transport(
+        _method: str, url: str, _headers: Mapping[str, str], _body: bytes | None
+    ) -> tuple[int, dict[str, str], bytes]:
+        called.append(url)
+        return 200, {"content-type": "application/json"}, b'{"ok":true}'
+
+    server = MCPServer.from_openapi(
+        _sample_openapi_spec(),
+        base_url="https://api.example.com/v1",
+        allowed_hosts=("api.example.com",),
+        dns_resolver=lambda _h, _p: ["93.184.216.34"],
+        transport=_spy_transport,
+    )
+    resp = await rpc_payload(
+        server.core,
+        "tools/call",
+        {"name": "deletePet", "arguments": {"pet_id": bad_id}},
+    )
+    assert resp["error"]["code"] == INVALID_PARAMS
+    assert called == []
+
+
+async def test_openapi_owned_public_client_skips_os_dns_and_transforms_and_validator_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenAPI skips redundant OS DNS for owned public client, transforms escape templates and keep DI/sync_to_thread, and validator rejects non-finite bounds."""
+    dns_calls: list[tuple[str, int]] = []
+
+    def _spy_os_dns(host: str, port: int) -> tuple[str, ...]:
+        dns_calls.append((host, port))
+        return ("93.184.216.34",)
+
+    monkeypatch.setattr(openapi_mod, "resolve_os_host_ips", _spy_os_dns)
+
+    await validate_outbound_url("https://api.example.com/v1/pets", skip_os_dns=True)
+    assert dns_calls == []
+
+    await validate_outbound_url("https://api.example.com/v1/pets", skip_os_dns=False)
+    assert dns_calls == [("api.example.com", 443)]
+
+    compiled = _compile_templates(
+        {
+            "file://app.v1/[cfg]/{id}": ResourceTemplateEntry(
+                uriTemplate="file://app.v1/[cfg]/{id}",
+                name="cfg",
+            )
+        }
+    )
+    pattern = compiled[0][0]
+    assert pattern.match("file://app.v1/[cfg]/abc") is not None
+    assert pattern.match("file://appXv1/c/abc") is None
+
+    registry = DIRegistry()
+    registry.register("prefix", lambda: "hi", scope="app")
+
+    @tool(name="greet_di", sync_to_thread=True)
+    def greet_di(name: str, secret: str, prefix: Annotated[str, Dependency("prefix")]) -> str:
+        return f"{prefix}:{name}:{secret}"
+
+    transform = ToolTransform(
+        "greet_di",
+        hide_args=("secret",),
+        default_args={"secret": "hidden-default"},
+        result_transform=lambda val: f"{val}!",
+    )
+    server = MCPServer("di-transform-srv")
+    server.registry.register_tool(greet_di)
+    server.add_transform(transform)
+
+    core = MCPCore(registry=server.registry, di_registry=registry)
+    transformed_tool = server.registry.effective_catalog().tools["greet_di"][1]
+    assert transformed_tool._sync_to_thread is True
+    res = await rpc_payload(core, "tools/call", {"name": "greet_di", "arguments": {"name": "world"}})
+    assert res["result"]["isError"] is False
+    assert res["result"]["content"][0]["text"] == "hi:world:hidden-default!"
+
+    bad_server = MCPServer("bad-bounds-srv")
+    bad_tool = Tool(
+        lambda x: x,
+        name="bad_bounds",
+        description="Tool with non-finite schema bounds",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "a": {"type": "number", "minimum": math.nan},
+                "b": {"type": "number", "maximum": math.inf},
+                "c": {"type": "number", "multipleOf": -math.inf},
+                "d": {"type": "number", "exclusiveMinimum": math.nan},
+            },
+        },
+    )
+    bad_server.registry.register_tool(bad_tool)
+    report = validate_mcp_readiness(bad_server)
+    bound_errors = [f for f in report.findings if f.code == "schema.invalid_numeric_bound"]
+    assert len(bound_errors) == 4
+
+
+_InjectedPrefix = Annotated[str, Dependency("prefix")]
+
+
+async def test_validator_accepts_huge_int_bounds_and_transform_preserves_kwargs_di_param() -> None:
+    """Validator accepts 10**400 integer bounds without OverflowError, and ToolTransform supports a DI param named kwargs."""
+    huge_server = MCPServer("huge-bounds-srv")
+    huge_server.registry.register_tool(
+        Tool(
+            lambda x: x,
+            name="huge_bounds",
+            description="Tool with huge integer schema bounds",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "ok": {"type": "integer", "minimum": -(10**400), "maximum": 10**400},
+                    "inverted": {"type": "integer", "minimum": 10**400, "maximum": 10**400 - 1},
+                },
+            },
+        )
+    )
+    report = validate_mcp_readiness(huge_server)
+    bound_findings = [f for f in report.findings if f.code == "schema.invalid_numeric_bound"]
+    assert len(bound_findings) == 1
+    assert "inverted" in bound_findings[0].message
+    assert "minimum > maximum" in bound_findings[0].message
+
+    di_registry = DIRegistry()
+    di_registry.register("prefix", lambda: "cfg", scope="app")
+
+    @tool(name="with_kwargs_dep")
+    def with_kwargs_dep(name: str, hidden: str, kwargs: "_InjectedPrefix") -> str:
+        return f"{kwargs}:{name}:{hidden}"
+
+    server = MCPServer("kwargs-di-srv")
+    server.registry.register_tool(with_kwargs_dep)
+    server.add_transform(ToolTransform("with_kwargs_dep", hide_args=("hidden",), default_args={"hidden": "ok"}))
+
+    transformed = server.registry.effective_catalog().tools["with_kwargs_dep"][1]
+    sig = inspect.signature(transformed.fn)
+    assert "kwargs" in sig.parameters
+    assert "_kwargs" in sig.parameters
+    assert sig.parameters["kwargs"].annotation == _InjectedPrefix
+
+    core = MCPCore(registry=server.registry, di_registry=di_registry)
+    try:
+        res = await rpc_payload(core, "tools/call", {"name": "with_kwargs_dep", "arguments": {"name": "item"}})
+        assert res["result"]["isError"] is False
+        assert res["result"]["content"][0]["text"] == "cfg:item:ok"
+    finally:
+        await core.aclose()

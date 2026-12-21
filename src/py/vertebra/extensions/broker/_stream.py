@@ -37,6 +37,7 @@ __all__ = (
 
 
 logger = logging.getLogger(__name__)
+_STREAM_END = object()
 
 
 def _release_arrow_shm(shm_name: str) -> None:
@@ -105,15 +106,36 @@ class _BaseBrokerStream:
         """Return the broker lease bound to this stream, if any."""
         return self._lease
 
+    def _quarantined_error(self) -> LeaseQuarantinedError:
+        return LeaseQuarantinedError(
+            self._lease.slot_index if self._lease is not None else 0,
+            self._lease.generation if self._lease is not None else 0,
+            "broker stream cancelled and backing lease quarantined",
+        )
+
     def _ensure_active(self) -> None:
         with self._state_lock:
             cancelled = self._cancelled
         if cancelled or (self._lease is not None and self._lease.quarantined):
-            raise LeaseQuarantinedError(
-                self._lease.slot_index if self._lease is not None else 0,
-                self._lease.generation if self._lease is not None else 0,
-                "broker stream cancelled and backing lease quarantined",
-            )
+            raise self._quarantined_error()
+
+    def _should_cancel_on_exit(self, exc_type: type[BaseException] | None) -> bool:
+        return exc_type is not None and not self._exhausted and self._lease is not None and not self._cancelled
+
+    def _begin_cancel_locked(
+        self,
+    ) -> tuple[bool, "Iterator[DBRPCResponse | bytes | str] | None", DBRPCResponse | None]:
+        with self._state_lock:
+            if self._cancelled:
+                return True, None, None
+            self._cancelled = True
+            self._closed = True
+            self._exhausted = True
+            chunk_iter = self._chunk_iter
+            self._chunk_iter = None
+            late_resp = self._pending_late_resp
+            self._pending_late_resp = None
+            return False, chunk_iter, late_resp
 
     def _decode_chunk(self, chunk: DBRPCResponse | bytes | str) -> DBRPCResponse:
         if isinstance(chunk, str):
@@ -152,19 +174,26 @@ class _BaseBrokerStream:
             self._exhausted = True
         return resp
 
+    def _process_chunk_item(self, chunk: object, stop_exc: type[StopIteration | StopAsyncIteration]) -> DBRPCResponse:
+        if chunk is _STREAM_END:
+            self._exhausted = True
+            if self._source_framed and self._source_expect_more:
+                raise DataError("premature EOF on framed DBRPC stream after has_more=True")
+            raise stop_exc
+        self._ensure_active()
+        try:
+            return self._decode_chunk(cast("DBRPCResponse | bytes | str", chunk))
+        except Exception:
+            self._exhausted = True
+            raise
+
     def _execute_next_dbrpc(self, engine_pool_id: int) -> DBRPCResponse:
         with self._state_lock:
             if self._cancelled:
-                raise LeaseQuarantinedError(
-                    self._lease.slot_index if self._lease is not None else 0,
-                    self._lease.generation if self._lease is not None else 0,
-                    "broker stream cancelled and backing lease quarantined",
-                )
-            if not self._started:
+                raise self._quarantined_error()
+            is_first = not self._started
+            if is_first:
                 self._started = True
-                is_first = True
-            else:
-                is_first = False
         if is_first:
             return self._transport._execute_dbrpc_impl(
                 self._dialect_tag,
@@ -185,21 +214,17 @@ class _BaseBrokerStream:
             request_id=self._request_id,
         )
 
-    def _send_close_native(self) -> None:
+    def _send_native_op(self, op: DBRPCOp) -> None:
         if self._engine_pool_id is None or self._dialect_tag <= 0:
             return
         req = DBRPCRequest(
             version=DBRPC_VERSION,
-            op=int(DBRPCOp.CLOSE),
+            op=int(op),
             request_id=self._request_id,
             lease_slot=self._lease.slot_index if self._lease is not None else 0,
             lease_generation=self._lease.generation if self._lease is not None else 0,
         )
-        raw = BrokerEngineRegistry.execute(
-            self._dialect_tag,
-            self._engine_pool_id,
-            encode_dbrpc_request(req),
-        )
+        raw = BrokerEngineRegistry.execute(self._dialect_tag, self._engine_pool_id, encode_dbrpc_request(req))
         checked_response(raw, self._request_id)
 
     def _cleanup_late_response(self, resp: DBRPCResponse) -> None:
@@ -207,12 +232,10 @@ class _BaseBrokerStream:
             return
         if self._engine_pool_id is not None and self._dialect_tag > 0:
             try:
-                self._send_close_native()
+                self._send_native_op(DBRPCOp.CLOSE)
             except Exception:
                 logger.debug(
-                    "Broker stream late cursor CLOSE failed for request_id=%s",
-                    self._request_id,
-                    exc_info=True,
+                    "Broker stream late cursor CLOSE failed for request_id=%s", self._request_id, exc_info=True
                 )
         if resp.arrow_shm is not None:
             _release_arrow_shm(resp.arrow_shm)
@@ -232,9 +255,6 @@ class _BaseBrokerStream:
             if self._pending_late_resp is resp:
                 self._pending_late_resp = None
         self._ensure_active()
-        return self._mark_exhausted_if_terminal(resp)
-
-    def _mark_exhausted_if_terminal(self, resp: DBRPCResponse) -> DBRPCResponse:
         if not resp.has_more:
             self._exhausted = True
         return resp
@@ -245,34 +265,19 @@ class _BaseBrokerStream:
 
     def _cancel_impl(self) -> None:
         first_error: Exception | None = None
+        steps: list[Callable[[], None]] = []
         if self._engine_pool_id is not None and self._dialect_tag > 0:
-            try:
-                req = DBRPCRequest(
-                    version=DBRPC_VERSION,
-                    op=int(DBRPCOp.CANCEL),
-                    request_id=self._request_id,
-                    lease_slot=self._lease.slot_index if self._lease is not None else 0,
-                    lease_generation=self._lease.generation if self._lease is not None else 0,
-                )
-                raw = BrokerEngineRegistry.execute(
-                    self._dialect_tag,
-                    self._engine_pool_id,
-                    encode_dbrpc_request(req),
-                )
-                checked_response(raw, self._request_id)
-            except Exception as exc:  # noqa: BLE001
-                first_error = exc
+            steps.append(lambda: self._send_native_op(DBRPCOp.CANCEL))
         if self._on_cancel is not None:
+            steps.append(self._on_cancel)
+        steps.append(self._quarantine_lease_if_needed)
+        for step in steps:
             try:
-                self._on_cancel()
-            except Exception as exc:  # noqa: BLE001
+                step()
+            except Exception as exc:
+                logger.debug("Broker stream cancel step failed", exc_info=True)
                 if first_error is None:
                     first_error = exc
-        try:
-            self._quarantine_lease_if_needed()
-        except Exception as exc:  # noqa: BLE001
-            if first_error is None:
-                first_error = exc
         if first_error is not None:
             raise first_error
 
@@ -286,7 +291,7 @@ class _BaseBrokerStream:
             )
         if should_close_native:
             try:
-                self._send_close_native()
+                self._send_native_op(DBRPCOp.CLOSE)
             except Exception:
                 try:
                     self._quarantine_lease_if_needed()
@@ -303,9 +308,7 @@ class _BaseBrokerStream:
 
     @staticmethod
     def _close_detached_chunk_iter_sync(chunk_iter: "Iterator[DBRPCResponse | bytes | str] | None") -> None:
-        if chunk_iter is None:
-            return
-        close_fn = getattr(chunk_iter, "close", None)
+        close_fn = getattr(chunk_iter, "close", None) if chunk_iter is not None else None
         if callable(close_fn):
             try:
                 close_fn()
@@ -324,28 +327,14 @@ class SyncBrokerStream(_BaseBrokerStream):
         if self._exhausted:
             self._close_impl()
             raise StopIteration
-
         with self._state_lock:
             chunk_iter = self._chunk_iter
         if chunk_iter is not None:
-            chunk = next(chunk_iter, _STREAM_END)
-            if chunk is _STREAM_END:
-                self._exhausted = True
-                if self._source_framed and self._source_expect_more:
-                    raise DataError("premature EOF on framed DBRPC stream after has_more=True")
-                raise StopIteration
-            self._ensure_active()
-            try:
-                return self._decode_chunk(cast("DBRPCResponse | bytes | str", chunk))
-            except Exception:
-                self._exhausted = True
-                raise
-
+            return self._process_chunk_item(next(chunk_iter, _STREAM_END), StopIteration)
         pool_id = self._engine_pool_id
         if pool_id is None:
             self._exhausted = True
             raise StopIteration
-
         try:
             resp = self._execute_next_dbrpc_guarded(pool_id)
         except Exception:
@@ -355,16 +344,9 @@ class SyncBrokerStream(_BaseBrokerStream):
 
     def cancel(self) -> None:
         """Abort the active stream and quarantine the backing connection lease."""
-        with self._state_lock:
-            if self._cancelled:
-                return
-            self._cancelled = True
-            self._closed = True
-            self._exhausted = True
-            chunk_iter = self._chunk_iter
-            self._chunk_iter = None
-            late_resp = self._pending_late_resp
-            self._pending_late_resp = None
+        already_cancelled, chunk_iter, late_resp = self._begin_cancel_locked()
+        if already_cancelled:
+            return
         self._close_detached_chunk_iter_sync(chunk_iter)
         try:
             self._cancel_impl()
@@ -374,8 +356,7 @@ class SyncBrokerStream(_BaseBrokerStream):
 
     def close(self) -> None:
         """Mark the stream exhausted and emit ``CLOSE`` once if started and not cancelled."""
-        chunk_iter = self._detach_chunk_iter()
-        self._close_detached_chunk_iter_sync(chunk_iter)
+        self._close_detached_chunk_iter_sync(self._detach_chunk_iter())
         self._close_impl()
 
     def __enter__(self) -> "SyncBrokerStream":
@@ -387,7 +368,7 @@ class SyncBrokerStream(_BaseBrokerStream):
         exc_val: BaseException | None,
         exc_tb: "TracebackType | None",
     ) -> None:
-        if exc_type is not None and not self._exhausted and self._lease is not None and not self._cancelled:
+        if self._should_cancel_on_exit(exc_type):
             self.cancel()
         else:
             self.close()
@@ -404,91 +385,36 @@ class AsyncBrokerStream(_BaseBrokerStream):
         if self._exhausted:
             await SyncPool.default().submit_async(self._close_impl)
             raise StopAsyncIteration
-
         with self._state_lock:
             chunk_iter = self._chunk_iter
         if chunk_iter is not None:
             try:
                 chunk = await SyncPool.default().submit_async(next, chunk_iter, _STREAM_END)
             except asyncio.CancelledError:
-                await self._handle_inflight_cancellation()
+                await self._cancel_async(suppress_errors=True)
                 raise
-            if chunk is _STREAM_END:
-                self._exhausted = True
-                if self._source_framed and self._source_expect_more:
-                    raise DataError("premature EOF on framed DBRPC stream after has_more=True")
-                raise StopAsyncIteration
-            self._ensure_active()
-            try:
-                return self._decode_chunk(cast("DBRPCResponse | bytes | str", chunk))
-            except Exception:
-                self._exhausted = True
-                raise
-
+            return self._process_chunk_item(chunk, StopAsyncIteration)
         pool_id = self._engine_pool_id
         if pool_id is None:
             self._exhausted = True
             raise StopAsyncIteration
-
         try:
             resp = await SyncPool.default().submit_async(self._execute_next_dbrpc_guarded, pool_id)
         except asyncio.CancelledError:
-            await self._handle_inflight_cancellation()
+            await self._cancel_async(suppress_errors=True)
             raise
         except Exception:
             self._exhausted = True
             raise
         return self._claim_response(resp)
 
-    async def _handle_inflight_cancellation(self) -> None:
-        with self._state_lock:
-            if self._cancelled:
-                return
-            self._cancelled = True
-            self._closed = True
-            self._exhausted = True
-            chunk_iter = self._chunk_iter
-            self._chunk_iter = None
-            late_resp = self._pending_late_resp
-            self._pending_late_resp = None
-        await self._close_detached_chunk_iter_async(chunk_iter)
-        try:
-            self._quarantine_lease_if_needed()
-        except Exception:
-            logger.debug("Broker stream lease quarantine during cancellation failed", exc_info=True)
-        try:
-            await SyncPool.default().submit_async(self._cancel_impl)
-        except Exception:
-            logger.debug("Broker stream CANCEL dispatch during cancellation failed", exc_info=True)
-        if late_resp is not None:
-            try:
-                await SyncPool.default().submit_async(self._cleanup_late_response, late_resp)
-            except Exception:
-                logger.debug("Broker stream late cursor cleanup during cancellation failed", exc_info=True)
-
     async def cancel(self) -> None:
         """Abort the active stream asynchronously and quarantine the backing connection lease."""
-        with self._state_lock:
-            if self._cancelled:
-                return
-            self._cancelled = True
-            self._closed = True
-            self._exhausted = True
-            chunk_iter = self._chunk_iter
-            self._chunk_iter = None
-            late_resp = self._pending_late_resp
-            self._pending_late_resp = None
-        await self._close_detached_chunk_iter_async(chunk_iter)
-        try:
-            await SyncPool.default().submit_async(self._cancel_impl)
-        finally:
-            if late_resp is not None:
-                await SyncPool.default().submit_async(self._cleanup_late_response, late_resp)
+        await self._cancel_async(suppress_errors=False)
 
     async def aclose(self) -> None:
         """Mark the stream exhausted and release chunk resources idempotently."""
-        chunk_iter = self._detach_chunk_iter()
-        await self._close_detached_chunk_iter_async(chunk_iter)
+        await self._close_detached_chunk_iter_async(self._detach_chunk_iter())
         await SyncPool.default().submit_async(self._close_impl)
 
     async def __aenter__(self) -> "AsyncBrokerStream":
@@ -500,10 +426,36 @@ class AsyncBrokerStream(_BaseBrokerStream):
         exc_val: BaseException | None,
         exc_tb: "TracebackType | None",
     ) -> None:
-        if exc_type is not None and not self._exhausted and self._lease is not None and not self._cancelled:
+        if self._should_cancel_on_exit(exc_type):
             await self.cancel()
         else:
             await self.aclose()
+
+    async def _cancel_async(self, *, suppress_errors: bool) -> None:
+        already_cancelled, chunk_iter, late_resp = self._begin_cancel_locked()
+        if already_cancelled:
+            return
+        await self._close_detached_chunk_iter_async(chunk_iter)
+        if suppress_errors:
+            try:
+                self._quarantine_lease_if_needed()
+            except Exception:
+                logger.debug("Broker stream lease quarantine during cancellation failed", exc_info=True)
+            try:
+                await SyncPool.default().submit_async(self._cancel_impl)
+            except Exception:
+                logger.debug("Broker stream CANCEL dispatch during cancellation failed", exc_info=True)
+            if late_resp is not None:
+                try:
+                    await SyncPool.default().submit_async(self._cleanup_late_response, late_resp)
+                except Exception:
+                    logger.debug("Broker stream late cursor cleanup during cancellation failed", exc_info=True)
+            return
+        try:
+            await SyncPool.default().submit_async(self._cancel_impl)
+        finally:
+            if late_resp is not None:
+                await SyncPool.default().submit_async(self._cleanup_late_response, late_resp)
 
     @staticmethod
     async def _close_detached_chunk_iter_async(
@@ -524,6 +476,3 @@ class AsyncBrokerStream(_BaseBrokerStream):
                 await SyncPool.default().submit_async(close_fn)
             except Exception:
                 logger.debug("Broker stream chunk iterator close failed", exc_info=True)
-
-
-_STREAM_END = object()

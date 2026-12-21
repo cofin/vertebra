@@ -2,7 +2,6 @@
 
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from copy import deepcopy
 from typing import Any, Literal, TypeGuard
 
 import msgspec
@@ -12,6 +11,7 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding
+from vertebra.agent.mcp.middleware import _clone_json
 from vertebra.utils.concurrency import TaskGroup, fail_after
 
 __all__ = [
@@ -140,7 +140,7 @@ class InterceptorsBinding:
             raise _invalid("Invalid interceptor timeout")
         invocation = self._envelope(item.name, payload)
         if "config" in params:
-            invocation["config"] = deepcopy(params["config"])
+            invocation["config"] = _clone_json(params["config"])
         return await self._invoke(item, invocation, context, min(timeout, self._timeout_ms))
 
     async def _allowed(self, name: str, context: AgentContext) -> bool:
@@ -190,7 +190,7 @@ class InterceptorsBinding:
 
     @staticmethod
     def _envelope(name: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return {"name": name, "event": _EVENT, "phase": _PHASE, "payload": deepcopy(payload)}
+        return {"name": name, "event": _EVENT, "phase": _PHASE, "payload": _clone_json(payload)}
 
     def _observation(self, item: Interceptor, payload: dict[str, Any], context: AgentContext) -> Observation:
         invocation = self._envelope(item.name, payload)

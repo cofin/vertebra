@@ -122,8 +122,13 @@ fn start_mock_pg_server() -> LoopbackServer {
                             tx_status = b'T';
                             "BEGIN"
                         } else if upper == "COMMIT" {
+                            let tag = if tx_status == b'E' {
+                                "ROLLBACK"
+                            } else {
+                                "COMMIT"
+                            };
                             tx_status = b'I';
-                            "COMMIT"
+                            tag
                         } else if upper.starts_with("ROLLBACK TO") {
                             "ROLLBACK"
                         } else if upper.starts_with("RELEASE SAVEPOINT") {
@@ -208,6 +213,11 @@ fn start_mock_pg_server() -> LoopbackServer {
                         ctx.events.push(conn_id, format!("E:{sql}"));
                         if sql.contains("FAULT_DIRTY") {
                             drop_conn = true;
+                        } else if sql.contains("ABORT_TX") {
+                            if tx_status == b'T' {
+                                tx_status = b'E';
+                            }
+                            queued.push(frame_error_response("22012", "division by zero", None));
                         } else if sql.contains("SLEEP_CANCEL") {
                             pending_sleep = true;
                         } else if sql.contains("SELECT_FIVE") {
@@ -749,4 +759,61 @@ fn postgres_broker_row_paging_pages_without_replaying_sql() {
     let fetch_retired_exec = decode_response(&exec_chunk(DbRpcOp::FetchChunk, 630, 6, 1, None, 2));
     assert_eq!(fetch_retired_exec.status, 1);
     assert_eq!(fetch_retired_exec.err_class.as_deref(), Some("DataError"));
+}
+
+#[test]
+fn postgres_broker_rejects_commit_on_aborted_tx_and_restores_dialect_name() {
+    use vertebra_db::BrokerEngineBackend;
+
+    let fixture = PgBrokerFixture::open_with_pool_size(2);
+    let backend = fixture.backend();
+    let pool_id = fixture.pool_id();
+    assert_eq!(backend.dialect_name(), "postgresql");
+
+    let begin = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Begin, 700, 0, 1, None, None),
+            )
+            .expect("begin"),
+    );
+    assert_eq!(begin.status, 0);
+
+    let bad = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(
+                    DbRpcOp::Execute,
+                    701,
+                    0,
+                    1,
+                    Some("SELECT /* ABORT_TX */ 1"),
+                    None,
+                ),
+            )
+            .expect("abort tx"),
+    );
+    assert_eq!(bad.status, 1);
+
+    let commit = decode_response(
+        &backend
+            .execute(
+                pool_id,
+                &encode_request_frame(DbRpcOp::Commit, 702, 0, 1, None, None),
+            )
+            .expect("commit on aborted tx"),
+    );
+    assert_eq!(commit.status, 1, "COMMIT on aborted 'E' tx must fail");
+    assert_eq!(commit.err_class.as_deref(), Some("OperationalError"));
+    assert!(
+        commit
+            .err_msg
+            .as_deref()
+            .unwrap_or_default()
+            .contains("ROLLBACK"),
+        "unexpected commit error: {:?}",
+        commit.err_msg
+    );
 }

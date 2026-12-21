@@ -23,7 +23,7 @@ use crate::codec::{
 use crate::config::{RespConfig, RespTarget};
 use crate::error::RespError;
 use crate::tracking::{
-    TrackingCache, build_client_tracking_cmd, build_client_tracking_redirect_cmd,
+    TrackingCache, TrackingSession, build_client_tracking_cmd, build_client_tracking_redirect_cmd,
 };
 
 /// Unified async stream supporting plain TCP, Rustls TLS/mTLS TCP, and Unix domain sockets.
@@ -154,11 +154,15 @@ pub struct RespConnection {
     pub resp3_negotiated: bool,
     pub capa_redirect_supported: bool,
     pub tracking_negotiated: bool,
+    pub(crate) tracking_session: Option<TrackingSession>,
     pub is_readonly_replica: bool,
     command_timeout: Duration,
     tracking_cache: Option<Arc<TrackingCache>>,
+    in_handshake: bool,
     pub(crate) resp2_redirect_alive: Option<Arc<AtomicBool>>,
 }
+
+const MAX_RETAINED_WRITE_BUF_CAPACITY: usize = 64 * 1024;
 
 impl RespConnection {
     /// Wrap a freshly connected stream and perform `HELLO 3` / `CLIENT CAPA redirect` handshake.
@@ -177,13 +181,18 @@ impl RespConnection {
             resp3_negotiated: false,
             capa_redirect_supported: false,
             tracking_negotiated: false,
+            tracking_session: None,
             is_readonly_replica: false,
             command_timeout: config.command_timeout,
             tracking_cache,
+            in_handshake: false,
             resp2_redirect_alive: None,
         };
         if use_auth {
-            conn.handshake(config, is_replica).await?;
+            conn.in_handshake = true;
+            let res = conn.handshake(config, is_replica).await;
+            conn.in_handshake = false;
+            res?;
         }
         Ok(conn)
     }
@@ -262,16 +271,14 @@ impl RespConnection {
             match self.execute_single(&track_cmd).await {
                 Ok(_) => {
                     self.tracking_negotiated = true;
+                    self.tracking_session =
+                        self.tracking_cache.as_ref().map(TrackingCache::session);
                 }
                 Err(err) if is_capa_unsupported(&err) => {
                     self.tracking_negotiated = false;
                 }
                 Err(err) => return Err(err),
             }
-        }
-
-        if let Some(ref cache) = self.tracking_cache {
-            let _ = cache.drain_invalidations();
         }
 
         Ok(())
@@ -285,11 +292,23 @@ impl RespConnection {
         client_id: u64,
         config: &RespConfig,
     ) -> Result<bool, RespError> {
+        struct HandshakeGuard<'a>(&'a mut RespConnection);
+        impl Drop for HandshakeGuard<'_> {
+            fn drop(&mut self) {
+                self.0.in_handshake = false;
+            }
+        }
         let track_cmd =
             build_client_tracking_redirect_cmd(client_id, &config.client_tracking_prefixes, true);
-        match self.execute_single(&track_cmd).await {
+        self.in_handshake = true;
+        let res = {
+            let guard = HandshakeGuard(self);
+            guard.0.execute_single(&track_cmd).await
+        };
+        match res {
             Ok(_) => {
                 self.tracking_negotiated = true;
+                self.tracking_session = self.tracking_cache.as_ref().map(TrackingCache::session);
                 Ok(true)
             }
             Err(err) if is_capa_unsupported(&err) => {
@@ -338,24 +357,36 @@ impl RespConnection {
         Ok(())
     }
 
+    fn reset_write_buf(&mut self) {
+        self.write_buf.clear();
+        if self.write_buf.capacity() > MAX_RETAINED_WRITE_BUF_CAPACITY {
+            self.write_buf = BytesMut::with_capacity(4096);
+        }
+    }
+
+    async fn flush_write_buf(&mut self, timeout_label: &str) -> Result<(), RespError> {
+        let write_timeout = self.command_timeout;
+        let write_res = tokio::time::timeout(write_timeout, async {
+            self.stream.write_all(&self.write_buf).await?;
+            self.stream.flush().await
+        })
+        .await;
+        self.reset_write_buf();
+        match write_res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(RespError::from(e)),
+            Err(_) => Err(RespError::connection(format!(
+                "{timeout_label} timed out after {} ms",
+                write_timeout.as_millis()
+            ))),
+        }
+    }
+
     /// Execute one command and return the validated [`RespValue`] reply.
     pub async fn execute_single(&mut self, args: &[Vec<u8>]) -> Result<RespValue, RespError> {
         self.write_buf.clear();
         encode_owned_command(&mut self.write_buf, args);
-        let write_timeout = self.command_timeout;
-        let bytes_to_send = self.write_buf.split().freeze();
-        tokio::time::timeout(write_timeout, async {
-            self.stream.write_all(&bytes_to_send).await?;
-            self.stream.flush().await
-        })
-        .await
-        .map_err(|_| {
-            RespError::connection(format!(
-                "RESP write timed out after {} ms",
-                write_timeout.as_millis()
-            ))
-        })?
-        .map_err(RespError::from)?;
+        self.flush_write_buf("RESP write").await?;
 
         let read_timeout = self.effective_read_timeout(args);
         let reply = self.read_reply_with_timeout(read_timeout).await?;
@@ -374,20 +405,7 @@ impl RespConnection {
         for cmd in cmds {
             encode_owned_command(&mut self.write_buf, cmd);
         }
-        let payload = self.write_buf.split().freeze();
-        let timeout = self.command_timeout;
-        tokio::time::timeout(timeout, async {
-            self.stream.write_all(&payload).await?;
-            self.stream.flush().await
-        })
-        .await
-        .map_err(|_| {
-            RespError::connection(format!(
-                "RESP batch write timed out after {} ms",
-                timeout.as_millis()
-            ))
-        })?
-        .map_err(RespError::from)?;
+        self.flush_write_buf("RESP batch write").await?;
 
         let mut replies = Vec::with_capacity(cmds.len());
         for cmd in cmds {
@@ -465,34 +483,32 @@ impl RespConnection {
 
     /// Non-blocking drain of any already-arrived RESP3 push frames (such as `>invalidate`).
     pub async fn try_drain_pushes_nonblocking(&mut self) -> Result<(), RespError> {
-        let mut tmp = [0u8; 4096];
         loop {
             while let Some(frame) = try_decode_frame(&mut self.read_buf)? {
                 if let Some(ref cache) = self.tracking_cache {
                     let _ = cache.handle_push_frame(&frame);
                 }
             }
+            ensure_read_spare(&mut self.read_buf);
             let maybe_n = match &mut self.stream {
-                RespStream::Tcp(s) => match s.try_read(&mut tmp) {
+                RespStream::Tcp(s) => match s.try_read_buf(&mut self.read_buf) {
                     Ok(n) => Some(Ok(n)),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
                     Err(e) => Some(Err(e)),
                 },
                 #[cfg(unix)]
-                RespStream::Unix(s) => match s.try_read(&mut tmp) {
+                RespStream::Unix(s) => match s.try_read_buf(&mut self.read_buf) {
                     Ok(n) => Some(Ok(n)),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
                     Err(e) => Some(Err(e)),
                 },
                 RespStream::TlsTcp(s) => {
-                    poll_fn(|cx| {
-                        let mut rbuf = ReadBuf::new(&mut tmp);
-                        match Pin::new(s.as_mut()).poll_read(cx, &mut rbuf) {
-                            Poll::Ready(Ok(())) => Poll::Ready(Some(Ok(rbuf.filled().len()))),
-                            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
+                    poll_fn(
+                        |cx| match poll_read_buf(s.as_mut(), cx, &mut self.read_buf) {
+                            Poll::Ready(res) => Poll::Ready(Some(res)),
                             Poll::Pending => Poll::Ready(None),
-                        }
-                    })
+                        },
+                    )
                     .await
                 }
             };
@@ -502,14 +518,56 @@ impl RespConnection {
                         "RESP connection closed by peer while draining push frames",
                     ));
                 }
-                Some(Ok(n)) => {
-                    self.read_buf.put_slice(&tmp[..n]);
-                }
+                Some(Ok(_)) => {}
                 Some(Err(e)) => return Err(RespError::from(e)),
                 None => break,
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.read_buf.len()
+    }
+
+    /// Apply pushes coalesced with the final reply before publishing its cache entry.
+    pub(crate) fn drain_buffered_pushes(&mut self, cache: &TrackingCache) -> Result<(), RespError> {
+        while let Some(frame) = try_decode_frame(&mut self.read_buf)? {
+            let _ = cache.handle_push_frame(&frame);
+        }
+        Ok(())
+    }
+
+    /// Poll incoming bytes on an idle RESP3 tracking connection into the reusable read buffer
+    /// until the socket returns `Poll::Pending` (registering `cx`'s waker) or fails/closes.
+    pub(crate) fn poll_tracking_pushes(
+        &mut self,
+        cx: &mut Context<'_>,
+        cache: &TrackingCache,
+    ) -> Poll<RespError> {
+        const MAX_READS_PER_POLL: usize = 32;
+        if let Err(err) = self.drain_buffered_pushes(cache) {
+            return Poll::Ready(err);
+        }
+        for _ in 0..MAX_READS_PER_POLL {
+            match poll_read_buf(&mut self.stream, cx, &mut self.read_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(RespError::connection(
+                        "RESP tracked connection closed by peer",
+                    ));
+                }
+                Poll::Ready(Ok(_)) => {
+                    if let Err(err) = self.drain_buffered_pushes(cache) {
+                        return Poll::Ready(err);
+                    }
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(RespError::from(err)),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
     /// Read the next non-invalidation RESP3 reply frame with an optional deadline (`None` = un-timed).
@@ -534,10 +592,15 @@ impl RespConnection {
         let mut scratch = [0u8; 8192];
         loop {
             while let Some(frame) = try_decode_frame(&mut self.read_buf)? {
-                if let Some(ref cache) = self.tracking_cache
-                    && cache.handle_push_frame(&frame)
-                {
-                    continue;
+                if let Some(ref cache) = self.tracking_cache {
+                    let handled = if self.in_handshake {
+                        cache.handle_push_frame_silent(&frame)
+                    } else {
+                        cache.handle_push_frame(&frame)
+                    };
+                    if handled {
+                        continue;
+                    }
                 }
                 return Ok(frame);
             }
@@ -564,6 +627,21 @@ impl RespConnection {
     }
 }
 
+fn ensure_read_spare(buf: &mut BytesMut) {
+    if buf.capacity() - buf.len() < 1024 {
+        buf.reserve(4096);
+    }
+}
+
+fn poll_read_buf<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    cx: &mut Context<'_>,
+    buf: &mut BytesMut,
+) -> Poll<std::io::Result<usize>> {
+    ensure_read_spare(buf);
+    std::pin::pin!(reader.read_buf(buf)).poll(cx)
+}
+
 fn is_hello_unsupported(err: &RespError) -> bool {
     let lower = err.message.to_ascii_lowercase();
     lower.contains("unknown command")
@@ -576,4 +654,49 @@ pub(crate) fn is_capa_unsupported(err: &RespError) -> bool {
     lower.contains("unknown subcommand")
         || lower.contains("unknown command")
         || lower.contains("syntax")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn enable_resp2_tracking_redirect_resets_in_handshake_on_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let saw_cmd = Arc::new(Notify::new());
+        let saw_cmd_srv = Arc::clone(&saw_cmd);
+        let release = Arc::new(Notify::new());
+        let release_srv = Arc::clone(&release);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            saw_cmd_srv.notify_one();
+            release_srv.notified().await;
+        });
+
+        let config = RespConfig::from_url_str(&format!("valkey://127.0.0.1:{port}/0")).unwrap();
+        let target = RespTarget::Tcp {
+            host: "127.0.0.1".to_string(),
+            port,
+        };
+        let mut conn = RespConnection::establish(&target, &config, false, false, None)
+            .await
+            .unwrap();
+        {
+            let mut fut = Box::pin(conn.enable_resp2_tracking_redirect(7, &config));
+            tokio::select! {
+                res = &mut fut => panic!("unexpected completion: {res:?}"),
+                () = saw_cmd.notified() => {}
+            }
+            drop(fut);
+        }
+        assert!(!conn.in_handshake);
+        release.notify_one();
+        let _ = server.await;
+    }
 }

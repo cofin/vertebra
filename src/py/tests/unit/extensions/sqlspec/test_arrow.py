@@ -1,6 +1,8 @@
 """Unit tests for Vertebra SQLSpec select_to_arrow dispatch and batch streaming."""
 
+import re
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any, cast
 
 import pyarrow as pa
@@ -277,3 +279,61 @@ def test_provider_positional_rows_preserve_schema(rows: list[tuple[int, str]], m
     with provider_arrow._write_vtbarrow_cursor(rows, columns=["id", "name"]) as result:
         assert result.columns == ["id", "name"]
         assert result.to_pylist() == [{"id": i, "name": name} for i, name in rows]
+
+
+def test_arrow_segment_regex_precompiled_and_unlink_runs_without_dev_shm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _ARROW_SEGMENT_RE is precompiled and _unlink_arrow_shm calls native release even without /dev/shm."""
+    assert isinstance(provider_arrow._ARROW_SEGMENT_RE, re.Pattern)
+    assert provider_arrow._is_arrow_segment_name("/vtb-arrow-123-4")
+    assert provider_arrow._is_arrow_segment_name("vtb-arrow-123-4")
+    assert not provider_arrow._is_arrow_segment_name("/tmp/vtb-arrow-123-4")
+
+    released_names: list[tuple[str, int]] = []
+
+    class _FakeNativeCursor:
+        def __init__(self, shm_name: str, byte_len: int) -> None:
+            self._shm_name = shm_name
+            self._byte_len = byte_len
+
+        def release(self) -> bool:
+            released_names.append((self._shm_name, self._byte_len))
+            return True
+
+    monkeypatch.setattr(provider_arrow, "NativeArrowCursor", _FakeNativeCursor)
+    monkeypatch.setattr(Path, "exists", lambda _self: False)
+
+    assert provider_arrow._unlink_arrow_shm("/vtb-arrow-999-1") is True
+    assert released_names == [("/vtb-arrow-999-1", 0)]
+
+
+def test_write_vtbarrow_cursor_eperm_fallback_at_both_sites(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify both write_ipc_to_shm sites fall back to owned-bytes inline ArrowCursor on PermissionError."""
+
+    class _DenyingNativeCursor:
+        @staticmethod
+        def write_ipc_to_shm(name: str, payload: Any, row_count: int) -> Any:
+            _ = (name, payload, row_count)
+            raise PermissionError("EPERM")
+
+    monkeypatch.setattr(provider_arrow, "NativeArrowCursor", _DenyingNativeCursor)
+
+    table = pa.table({"id": [1, 2], "name": ["alpha", "beta"]})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    original = ArrowCursor(sink.getvalue(), row_count=2, columns=["id", "name"])
+
+    fallback_from_cursor = provider_arrow._write_vtbarrow_cursor(original)
+    assert fallback_from_cursor.used_shm is False
+    assert fallback_from_cursor.row_count == 2
+    assert fallback_from_cursor.columns == ["id", "name"]
+    original.release()
+    assert fallback_from_cursor.to_pylist() == [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
+    fallback_from_cursor.release()
+
+    fallback_from_rows = provider_arrow._write_vtbarrow_cursor([(3, "gamma"), (4, "delta")], columns=["id", "name"])
+    assert fallback_from_rows.used_shm is False
+    assert fallback_from_rows.row_count == 2
+    assert fallback_from_rows.columns == ["id", "name"]
+    assert fallback_from_rows.to_pylist() == [{"id": 3, "name": "gamma"}, {"id": 4, "name": "delta"}]
+    fallback_from_rows.release()

@@ -126,26 +126,21 @@ def _is_empty_sentinel(value: Any) -> bool:
     return type_name in ("EmptyType", "_EmptyEnum") or val_name == "EMPTY" or value.__class__.__name__ == "Empty"
 
 
-def _get_handler_guards(handler: Any) -> tuple[Any, ...]:
+def _resolve_handler_layer_seq(handler: Any, attr: str, resolve_attr: str) -> tuple[Any, ...]:
     if _supports_v2_layer_resolution(handler):
-        resolve_fn = getattr(handler, "resolve_guards", None)
+        resolve_fn = getattr(handler, resolve_attr, None)
         if callable(resolve_fn):
             return tuple(cast("Iterable[Any]", resolve_fn()))
-    raw = getattr(handler, "guards", None)
-    if raw is None or _is_empty_sentinel(raw):
-        return ()
-    return tuple(raw)
+    raw = getattr(handler, attr, None)
+    return () if raw is None or _is_empty_sentinel(raw) else tuple(raw)
+
+
+def _get_handler_guards(handler: Any) -> tuple[Any, ...]:
+    return _resolve_handler_layer_seq(handler, "guards", "resolve_guards")
 
 
 def _get_handler_middleware(handler: Any) -> tuple[Any, ...]:
-    if _supports_v2_layer_resolution(handler):
-        resolve_fn = getattr(handler, "resolve_middleware", None)
-        if callable(resolve_fn):
-            return tuple(cast("Iterable[Any]", resolve_fn()))
-    raw = getattr(handler, "middleware", None)
-    if raw is None or _is_empty_sentinel(raw):
-        return ()
-    return tuple(raw)
+    return _resolve_handler_layer_seq(handler, "middleware", "resolve_middleware")
 
 
 def _get_handler_opt(handler: Any) -> dict[str, Any]:
@@ -156,32 +151,30 @@ def _get_handler_opt(handler: Any) -> dict[str, Any]:
             if isinstance(resolved, dict):
                 return dict(resolved)
     raw = getattr(handler, "opt", None)
-    if _is_empty_sentinel(raw) or not isinstance(raw, dict):
-        return {}
-    return dict(raw)
+    return {} if _is_empty_sentinel(raw) or not isinstance(raw, dict) else dict(raw)
+
+
+def _get_app_or_state_config(app: Any, attr: str, state_key: str) -> Any:
+    cfg = getattr(app, attr, None)
+    if cfg is not None:
+        return cfg
+    state = getattr(app, "state", None)
+    return state.get(state_key) if state is not None and hasattr(state, "get") else None
 
 
 def _rebuild_litestar_routing_trie(app: Any) -> None:
     asgi_router = getattr(app, "asgi_router", None)
     if asgi_router is None:
         return
-    registered = getattr(asgi_router, "_registered_routes", None)
-    if isinstance(registered, set):
-        registered.clear()
-    plain_routes = getattr(asgi_router, "_plain_routes", None)
-    if isinstance(plain_routes, set):
-        plain_routes.clear()
-    mount_routes = getattr(asgi_router, "_mount_routes", None)
-    if isinstance(mount_routes, dict):
-        mount_routes.clear()
-
+    for attr in ("_registered_routes", "_plain_routes", "_mount_routes"):
+        collection = getattr(asgi_router, attr, None)
+        if isinstance(collection, set | dict):
+            collection.clear()
     trie_types = import_optional("litestar._asgi.routing_trie.types")
     if trie_types is not None and hasattr(trie_types, "create_node"):
         asgi_router.root_route_map_node = trie_types.create_node()
-
     if hasattr(asgi_router, "_trie_initialized"):
         asgi_router._trie_initialized = True
-
     construct_fn = getattr(asgi_router, "construct_routing_trie", None)
     if callable(construct_fn):
         construct_fn()
@@ -191,11 +184,7 @@ def _rebuild_litestar_routing_trie(app: Any) -> None:
 
 
 def _extract_compression_config(app: Any) -> CompressionOffloadSpec | None:
-    cfg = getattr(app, "compression_config", None)
-    if cfg is None:
-        state = getattr(app, "state", None)
-        if state is not None and hasattr(state, "get"):
-            cfg = state.get("_vertebra_offloaded_compression_config")
+    cfg = _get_app_or_state_config(app, "compression_config", "_vertebra_offloaded_compression_config")
     if cfg is None:
         return None
 
@@ -245,11 +234,7 @@ def _extract_compression_config(app: Any) -> CompressionOffloadSpec | None:
 
 
 def _extract_cors_config(app: Any) -> CorsOffloadSpec | None:
-    cfg = getattr(app, "cors_config", None)
-    if cfg is None:
-        state = getattr(app, "state", None)
-        if state is not None and hasattr(state, "get"):
-            cfg = state.get("_vertebra_offloaded_cors_config")
+    cfg = _get_app_or_state_config(app, "cors_config", "_vertebra_offloaded_cors_config")
     if cfg is None:
         return None
 

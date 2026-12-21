@@ -1,8 +1,11 @@
 """Tests for the Inertia.js v3 protocol middleware."""
 
 import asyncio
+import hashlib
+import inspect
 import threading
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import Annotated, Any, cast
 
 import msgspec
@@ -1330,3 +1333,133 @@ def test_inertia_sync_middleware_async_client_and_base_exception_do_not_wedge_ha
     assert ok_resp.status == 200
     assert b"SSR Content" in ok_resp.body
     assert _state(breaker) is CircuitState.CLOSED
+
+
+def test_inertia_manifest_version_caches_by_mtime_and_size_and_invalidates_on_edit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """get_version() hashes the disk manifest once per (mtime_ns, size) and recomputes on modification."""
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"src/app.ts": {"file": "assets/app-1.js"}}', encoding="utf-8")
+
+    hash_count = 0
+    real_blake2b = hashlib.blake2b
+
+    def _counting_blake2b(*args: Any, **kwargs: Any) -> Any:
+        nonlocal hash_count
+        hash_count += 1
+        return real_blake2b(*args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "blake2b", _counting_blake2b)
+
+    mw = SyncInertiaMiddleware(InertiaConfig(manifest_path=str(manifest)))
+    v1 = mw.get_version()
+    v2 = mw.get_version()
+    assert v1 == v2
+    assert v1 != "dev"
+    assert hash_count == 1
+
+    manifest.write_text('{"src/app.ts": {"file": "assets/app-222222.js"}}', encoding="utf-8")
+    v3 = mw.get_version()
+    assert v3 != v1
+    assert hash_count == 2
+
+
+async def test_inertia_aresolve_props_resolves_sequentially_and_closes_remaining_coroutines() -> None:
+    """aresolve_props resolves awaitable props sequentially, preserves order, and closes remaining coroutines on error."""
+    mw = AsyncInertiaMiddleware(InertiaConfig(version="v1"))
+    loop = asyncio.get_running_loop()
+    events: list[str] = []
+
+    async def _step(label: str) -> str:
+        events.append(f"start:{label}")
+        tick: asyncio.Future[None] = loop.create_future()
+        loop.call_soon(tick.set_result, None)
+        await tick
+        events.append(f"end:{label}")
+        return label
+
+    resolved, _ = await mw.aresolve_props(
+        _make_request(),
+        {
+            "static_first": 1,
+            "a": lambda: _step("A"),
+            "b": lambda: _step("B"),
+            "c": lambda: _step("C"),
+            "static_last": 2,
+        },
+        "Pages/Home",
+    )
+    assert list(resolved.keys()) == ["static_first", "a", "b", "c", "static_last"]
+    assert resolved == {"static_first": 1, "a": "A", "b": "B", "c": "C", "static_last": 2}
+    assert events == ["start:A", "end:A", "start:B", "end:B", "start:C", "end:C"]
+
+    async def _failing() -> str:
+        raise ValueError("prop boom")
+
+    trailing_coro = _step("trailing")
+    uncalled = False
+
+    def _never_called() -> str:
+        nonlocal uncalled
+        uncalled = True
+        return "nope"
+
+    with pytest.raises(ValueError, match="prop boom"):
+        await mw.aresolve_props(
+            _make_request(),
+            {"ok": lambda: _step("ok"), "bad": _failing, "trailing": trailing_coro, "after": _never_called},
+            "Pages/Home",
+        )
+    assert inspect.getcoroutinestate(trailing_coro) == inspect.CORO_CLOSED
+    assert uncalled is False
+
+
+def test_inertia_compute_manifest_version_skips_open_on_hit_and_refreshes_on_change_or_symlink_swap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_compute_manifest_version avoids Path.open on stat cache hit and refreshes on file edit or symlink swap."""
+    target_a = tmp_path / "manifest-a.json"
+    target_b = tmp_path / "manifest-b.json"
+    target_a.write_bytes(b'{"app.js":"a-1.js"}')
+    target_b.write_bytes(b'{"app.js":"b-2.js"}')
+    link = tmp_path / "manifest.json"
+    link.symlink_to(target_a)
+
+    open_calls = 0
+    orig_open = Path.open
+    link_str = str(link.absolute())
+
+    def _counting_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal open_calls
+        if str(self) == link_str:
+            open_calls += 1
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _counting_open)
+    mw = SyncInertiaMiddleware(InertiaConfig(manifest_path=str(link)))
+
+    v1 = mw._compute_manifest_version()
+    assert v1 == hashlib.blake2b(b'{"app.js":"a-1.js"}', digest_size=4).hexdigest()
+    assert open_calls == 1
+
+    assert mw._compute_manifest_version() == v1
+    assert open_calls == 1
+
+    target_a.write_bytes(b'{"app.js":"a-updated-longer.js"}')
+    v2 = mw._compute_manifest_version()
+    assert v2 == hashlib.blake2b(b'{"app.js":"a-updated-longer.js"}', digest_size=4).hexdigest()
+    assert v2 != v1
+    assert open_calls == 2
+
+    assert mw._compute_manifest_version() == v2
+    assert open_calls == 2
+
+    link.unlink()
+    link.symlink_to(target_b)
+    v3 = mw._compute_manifest_version()
+    assert v3 == hashlib.blake2b(b'{"app.js":"b-2.js"}', digest_size=4).hexdigest()
+    assert v3 != v2
+    assert open_calls == 3

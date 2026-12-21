@@ -5,6 +5,7 @@ import contextlib
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
 from vertebra.framework.realtime.channels import create_channels_backend
@@ -68,13 +69,13 @@ class ChannelLayer:
         self._prefix = prefix
         self._client_prefix = uuid.uuid4().hex[:12]
         self._lock = threading.Lock()
-        self._channels: dict[str, _ChannelSlot] = {}
+        self._channels: OrderedDict[str, _ChannelSlot] = OrderedDict()
         self._groups: dict[str, set[str]] = {}
         self._subscribed: set[str] = set()
-        if bus is not None:
-            self._bus = bus
-        else:
-            self._bus = create_channels_backend(
+        self._bus = (
+            bus
+            if bus is not None
+            else create_channels_backend(
                 backend=backend,
                 notification_source=notification_source,
                 sync_notification_source=sync_notification_source,
@@ -82,6 +83,7 @@ class ChannelLayer:
                 maxsize=capacity,
                 **kwargs,
             )
+        )
         self._bus.add_listener(self._on_bus_message)
 
     @property
@@ -103,14 +105,20 @@ class ChannelLayer:
 
     async def receive(self, channel: str) -> dict[str, Any]:
         """Receive the next unexpired message queued on ``channel``."""
-        slot = self._get_or_create_slot(channel)
-        await self._ensure_subscribed(channel)
-        while True:
-            expires_at, message = await slot.queue.get()
-            now = time.monotonic()
-            slot.last_active = now
-            if now <= expires_at:
-                return message
+        current_loop = _running_loop_or_none()
+        with self._lock:
+            slot = self._get_or_create_slot_locked(channel, current_loop, time.monotonic())
+            slot.waiters += 1
+        try:
+            await self._ensure_subscribed(channel)
+            while True:
+                expires_at, message = await slot.queue.get()
+                if time.monotonic() <= expires_at:
+                    return message
+        finally:
+            with self._lock:
+                slot.waiters = max(0, slot.waiters - 1)
+                self._touch_slot_locked(channel, slot, time.monotonic())
 
     async def new_channel(self, prefix: str = "specific") -> str:
         """Allocate a unique single-reader channel name containing the ASGI ``!`` separator."""
@@ -128,13 +136,12 @@ class ChannelLayer:
     async def group_add(self, group: str, channel: str) -> None:
         """Add ``channel`` to ``group``."""
         group_channel = f"{self._prefix}group:{group}"
-        needs_sub = False
         with self._lock:
             members = self._groups.get(group)
+            needs_sub = members is None
             if members is None:
                 members = set()
                 self._groups[group] = members
-                needs_sub = True
             members.add(channel)
         if needs_sub:
             await self._ensure_subscribed(group_channel)
@@ -162,11 +169,7 @@ class ChannelLayer:
 
     async def flush(self) -> None:
         """Clear all channels and group memberships while keeping the backing bus active."""
-        with self._lock:
-            to_unsub = list(self._subscribed)
-            self._channels.clear()
-            self._groups.clear()
-            self._subscribed.clear()
+        to_unsub = self._clear_state()
         if to_unsub:
             await self._bus.unsubscribe(to_unsub)
 
@@ -174,68 +177,130 @@ class ChannelLayer:
         """Close backing bus and detach active subscribers asynchronously."""
         self._bus.remove_listener(self._on_bus_message)
         await self._bus.aclose()
-        with self._lock:
-            self._channels.clear()
-            self._groups.clear()
-            self._subscribed.clear()
+        self._clear_state()
 
     def close(self) -> None:
         """Close backing bus synchronously."""
         self._bus.remove_listener(self._on_bus_message)
         self._bus.close()
+        self._clear_state()
+
+    def _clear_state(self) -> list[str]:
+        """Clear channel slots, group memberships, and subscription tracking under lock."""
         with self._lock:
+            to_unsub = list(self._subscribed)
             self._channels.clear()
             self._groups.clear()
             self._subscribed.clear()
+            return to_unsub
+
+    def _touch_slot_locked(self, channel: str, slot: "_ChannelSlot", now: float) -> None:
+        """Refresh ``slot.last_active`` and maintain ``OrderedDict`` recency order under ``self._lock``."""
+        slot.last_active = now
+        if self._channels.get(channel) is slot:
+            self._channels.move_to_end(channel)
+
+    def _prune_expired_slots_locked(self, now: float, *, exclude: str | None = None) -> None:
+        """Evict idle expired channel slots from the front of ``self._channels`` while holding ``self._lock``."""
+        if self.expiry <= 0 or not self._channels:
+            return
+        cutoff = now - self.expiry
+        channels = self._channels
+        while channels:
+            it = iter(channels)
+            ch = next(it)
+            if ch == exclude:
+                ch_next = next(it, None)
+                if ch_next is None:
+                    break
+                ch = ch_next
+            slot = channels[ch]
+            if slot.last_active >= cutoff:
+                break
+            if slot.waiters > 0 or slot.pending > 0:
+                slot.last_active = now
+                channels.move_to_end(ch)
+                continue
+            del channels[ch]
+
+    def _get_or_create_slot_locked(
+        self,
+        channel: str,
+        current_loop: asyncio.AbstractEventLoop | None,
+        now: float,
+    ) -> "_ChannelSlot":
+        """Return or allocate the bounded queue slot for ``channel`` while holding ``self._lock``."""
+        slot = self._channels.get(channel)
+        if slot is None:
+            slot = _ChannelSlot(asyncio.Queue(maxsize=self.capacity), current_loop, now)
+            self._channels[channel] = slot
+        else:
+            if current_loop is not None and (slot.loop is None or slot.loop.is_closed()):
+                slot.loop = current_loop
+            slot.last_active = now
+            self._channels.move_to_end(channel)
+        self._prune_expired_slots_locked(now)
+        return slot
 
     def _get_or_create_slot(self, channel: str) -> "_ChannelSlot":
         """Return or allocate the bounded queue slot for ``channel`` under lock."""
         current_loop = _running_loop_or_none()
-        now = time.monotonic()
         with self._lock:
-            slot = self._channels.get(channel)
-            if slot is None:
-                slot = _ChannelSlot(asyncio.Queue(maxsize=self.capacity), current_loop)
-                self._channels[channel] = slot
-            else:
-                if current_loop is not None and (slot.loop is None or slot.loop.is_closed()):
-                    slot.loop = current_loop
-                slot.last_active = now
-            return slot
+            return self._get_or_create_slot_locked(channel, current_loop, time.monotonic())
 
-    @staticmethod
     def _put_threadsafe(
-        queue: asyncio.Queue[tuple[float, dict[str, Any]]],
+        self,
+        channel: str,
+        slot: "_ChannelSlot",
         item: tuple[float, dict[str, Any]],
     ) -> None:
-        """Enqueue an item on its owning loop thread without dropping earlier messages."""
-        with contextlib.suppress(asyncio.QueueFull):
-            queue.put_nowait(item)
+        """Commit a capacity-reserved cross-loop enqueue on its owning event loop."""
+        with self._lock:
+            slot.pending = max(0, slot.pending - 1)
+            self._touch_slot_locked(channel, slot, time.monotonic())
+            with contextlib.suppress(asyncio.QueueFull):
+                slot.queue.put_nowait(item)
 
     def _deliver_to_channel(self, channel: str, message: dict[str, Any]) -> None:
-        """Deliver ``message`` to ``channel``, raising ``ChannelFull`` when the queue is full."""
-        slot = self._get_or_create_slot(channel)
-        now = time.monotonic()
-        expires_at = (now + self.expiry) if self.expiry > 0 else float("inf")
-        entry = (expires_at, dict(message))
+        """Atomically enforce capacity and deliver ``message`` to ``channel``."""
         caller_loop = _running_loop_or_none()
-        owner_loop = slot.loop
-        if (
-            owner_loop is not None
-            and not owner_loop.is_closed()
-            and owner_loop.is_running()
-            and owner_loop is not caller_loop
-        ):
-            if slot.queue.full():
+        copied_message = dict(message)
+        owner_loop: asyncio.AbstractEventLoop | None = None
+        with self._lock:
+            now = time.monotonic()
+            expires_at = (now + self.expiry) if self.expiry > 0 else float("inf")
+            entry = (expires_at, copied_message)
+            slot = self._get_or_create_slot_locked(channel, caller_loop, now)
+            if self.capacity > 0 and (slot.queue.qsize() + slot.pending) >= self.capacity:
                 msg = f"Channel {channel!r} exceeded capacity {self.capacity}"
                 raise ChannelFull(msg)
-            owner_loop.call_soon_threadsafe(self._put_threadsafe, slot.queue, entry)
-            return
+            candidate_loop = slot.loop
+            if (
+                candidate_loop is not None
+                and not candidate_loop.is_closed()
+                and candidate_loop.is_running()
+                and candidate_loop is not caller_loop
+            ):
+                slot.pending += 1
+                owner_loop = candidate_loop
+            else:
+                try:
+                    slot.queue.put_nowait(entry)
+                except asyncio.QueueFull as exc:
+                    msg = f"Channel {channel!r} exceeded capacity {self.capacity}"
+                    raise ChannelFull(msg) from exc
+                return
         try:
-            slot.queue.put_nowait(entry)
-        except asyncio.QueueFull as exc:
-            msg = f"Channel {channel!r} exceeded capacity {self.capacity}"
-            raise ChannelFull(msg) from exc
+            owner_loop.call_soon_threadsafe(self._put_threadsafe, channel, slot, entry)
+        except RuntimeError:
+            with self._lock:
+                slot.pending = max(0, slot.pending - 1)
+                self._touch_slot_locked(channel, slot, time.monotonic())
+                try:
+                    slot.queue.put_nowait(entry)
+                except asyncio.QueueFull as exc:
+                    msg = f"Channel {channel!r} exceeded capacity {self.capacity}"
+                    raise ChannelFull(msg) from exc
 
     def _on_bus_message(self, channel: str, payload: bytes) -> None:
         """Handle incoming local or cross-node msgpack publication frames."""
@@ -273,27 +338,33 @@ class ChannelLayer:
             raise
 
     def _check_channel_capacity(self, channel: str) -> None:
-        """Raise ``ChannelFull`` when a local channel queue is already at capacity."""
+        """Fast-fail with ``ChannelFull`` when a local channel queue plus in-flight puts reached capacity."""
         if self.capacity <= 0:
             return
         with self._lock:
+            self._prune_expired_slots_locked(time.monotonic(), exclude=channel)
             slot = self._channels.get(channel)
-        if slot is not None and slot.queue.full():
-            msg = f"Channel {channel!r} exceeded capacity {self.capacity}"
-            raise ChannelFull(msg)
+            if slot is not None and (slot.queue.qsize() + slot.pending) >= self.capacity:
+                msg = f"Channel {channel!r} exceeded capacity {self.capacity}"
+                raise ChannelFull(msg)
 
 
 class _ChannelSlot:
-    """Bounded per-channel queue paired with its owning event loop and expiry timestamp."""
+    """Bounded per-channel queue paired with its owning loop, pending/waiter counts, and activity timestamp."""
 
-    __slots__ = ("last_active", "loop", "queue")
+    __slots__ = ("last_active", "loop", "pending", "queue", "waiters")
 
     def __init__(
-        self, queue: asyncio.Queue[tuple[float, dict[str, Any]]], loop: asyncio.AbstractEventLoop | None
+        self,
+        queue: asyncio.Queue[tuple[float, dict[str, Any]]],
+        loop: asyncio.AbstractEventLoop | None,
+        last_active: float | None = None,
     ) -> None:
         self.queue = queue
         self.loop = loop
-        self.last_active = time.monotonic()
+        self.pending = 0
+        self.waiters = 0
+        self.last_active = time.monotonic() if last_active is None else last_active
 
 
 def _running_loop_or_none() -> asyncio.AbstractEventLoop | None:

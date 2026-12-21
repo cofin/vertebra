@@ -1,6 +1,7 @@
 //! Lazy headers proxy for `Request`.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -97,28 +98,40 @@ const PATH_PARAM_NAME_LIMIT: usize = 256;
 /// A path parameter name and the `str` every request shares for it.
 type SharedName = (Box<[u8]>, Py<PyString>);
 
-/// Path parameter names seen so far, each with its shared `str`.
-///
-/// Names come from route templates, so the set is small and fixed after startup.
-static PATH_PARAM_NAMES: std::sync::Mutex<Vec<SharedName>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    /// Path parameter names seen on this thread, each with its shared `str`.
+    ///
+    /// Names come from route templates, so the set is small and fixed after startup.
+    /// `Py<PyString>::drop` defers unattached decrefs during TLS teardown without calling
+    /// `PyGILState_Ensure`.
+    static PATH_PARAM_NAMES: RefCell<Vec<SharedName>> = const { RefCell::new(Vec::new()) };
+}
 
-/// Return the shared `str` for a path parameter name, creating it on first sight.
-///
-/// The lock is never held across a Python allocation, so a thread waiting on it cannot stall
-/// a free-threaded stop-the-world pause.
+/// Return the thread-local shared `str` for a path parameter name, creating it on first sight.
 fn path_param_name<'py>(py: Python<'py>, name: &[u8]) -> PyResult<Bound<'py, PyString>> {
-    if let Ok(names) = PATH_PARAM_NAMES.lock()
-        && let Some((_, shared)) = names.iter().find(|(known, _)| known.as_ref() == name)
-    {
-        return Ok(shared.bind(py).clone());
+    let found = PATH_PARAM_NAMES
+        .try_with(|cache| {
+            cache
+                .try_borrow()
+                .ok()?
+                .iter()
+                .find(|(known, _)| known.as_ref() == name)
+                .map(|(_, shared)| shared.bind(py).clone())
+        })
+        .ok()
+        .flatten();
+    if let Some(shared) = found {
+        return Ok(shared);
     }
     let created = wire_str(py, name)?;
-    if let Ok(mut names) = PATH_PARAM_NAMES.lock()
-        && names.len() < PATH_PARAM_NAME_LIMIT
-        && !names.iter().any(|(known, _)| known.as_ref() == name)
-    {
-        names.push((name.into(), created.clone().unbind()));
-    }
+    let _ = PATH_PARAM_NAMES.try_with(|cache| {
+        if let Ok(mut names) = cache.try_borrow_mut()
+            && names.len() < PATH_PARAM_NAME_LIMIT
+            && !names.iter().any(|(known, _)| known.as_ref() == name)
+        {
+            names.push((name.into(), created.clone().unbind()));
+        }
+    });
     Ok(created)
 }
 
@@ -514,6 +527,18 @@ impl Headers {
             .find(|(name, _)| name.eq_ignore_ascii_case(key_bytes))
             .map(|(_, value)| value)
     }
+
+    #[inline]
+    fn find_last_raw(&self, key: &str) -> Option<&[u8]> {
+        let key_bytes = key.as_bytes();
+        let mut last = None;
+        for (name, value) in iter_raw_headers(self.as_slice()) {
+            if name.eq_ignore_ascii_case(key_bytes) {
+                last = Some(value);
+            }
+        }
+        last
+    }
 }
 
 #[pymethods]
@@ -566,6 +591,18 @@ impl Headers {
             })?;
             Ok(wire_str(py, value)?.into_any())
         })
+    }
+
+    /// Return the last value matching `key` case-insensitively without allocating a list.
+    #[pyo3(signature = (key))]
+    pub fn get_last<'py>(
+        &self,
+        py: Python<'py>,
+        key: &str,
+    ) -> PyResult<Option<Bound<'py, PyString>>> {
+        self.find_last_raw(key)
+            .map(|val| wire_str(py, val))
+            .transpose()
     }
 
     fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -786,6 +823,71 @@ mod tests {
 
             let invalid_utf8 = intern_or_alloc_header_key(py, b"X-Bad-\xff-Key").unwrap();
             assert_eq!(invalid_utf8.to_str().unwrap(), "x-bad-\u{fffd}-key");
+        });
+    }
+
+    #[test]
+    fn headers_get_last_returns_final_case_insensitive_value_or_none() {
+        Python::attach(|py| {
+            let headers = Headers::from_pairs(vec![
+                ("X-Forwarded-For".to_string(), "10.0.0.1".to_string()),
+                ("Content-Type".to_string(), "text/plain".to_string()),
+                ("x-forwarded-for".to_string(), "10.0.0.2".to_string()),
+                ("X-FORWARDED-FOR".to_string(), "10.0.0.3".to_string()),
+            ]);
+            let last = headers.get_last(py, "x-forwarded-for").unwrap().unwrap();
+            assert_eq!(last.to_str().unwrap(), "10.0.0.3");
+            let single = headers.get_last(py, "CONTENT-TYPE").unwrap().unwrap();
+            assert_eq!(single.to_str().unwrap(), "text/plain");
+            assert!(headers.get_last(py, "x-missing").unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn path_param_name_tls_reuses_strings_and_drops_cleanly_on_thread_exit() {
+        Python::attach(|py| {
+            let first = path_param_name(py, b"user_id").unwrap();
+            let second = path_param_name(py, b"user_id").unwrap();
+            assert!(first.is(&second));
+            assert_eq!(first.to_str().unwrap(), "user_id");
+
+            let raw = vertebra_core::transport::encode_path_params([("org", "acme"), ("id", "42")]);
+            py.detach(|| {
+                let handles: Vec<_> = (0..4)
+                    .map(|tid| {
+                        let raw = raw.clone();
+                        std::thread::spawn(move || {
+                            Python::attach(|py| {
+                                let d1 = path_params_dict(py, &raw).unwrap();
+                                let d2 = path_params_dict(py, &raw).unwrap();
+                                assert_eq!(
+                                    d1.get_item("org")
+                                        .unwrap()
+                                        .unwrap()
+                                        .extract::<String>()
+                                        .unwrap(),
+                                    "acme"
+                                );
+                                assert_eq!(
+                                    d2.get_item("id")
+                                        .unwrap()
+                                        .unwrap()
+                                        .extract::<String>()
+                                        .unwrap(),
+                                    "42"
+                                );
+                                let k = format!("param_{tid}");
+                                let s1 = path_param_name(py, k.as_bytes()).unwrap();
+                                let s2 = path_param_name(py, k.as_bytes()).unwrap();
+                                assert!(s1.is(&s2));
+                            });
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    h.join().expect("worker thread exited cleanly");
+                }
+            });
         });
     }
 }

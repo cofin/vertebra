@@ -4,7 +4,7 @@ import logging
 import time
 import tomllib
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal, cast, overload
@@ -39,6 +39,7 @@ type LogOverflowPolicy = Literal["drop_oldest", "drop_newest", "block"]
 _STANDARD_LOG_RECORD_ATTRS: frozenset[str] = frozenset(
     logging.LogRecord("", 0, "", 0, "", (), None).__dict__.keys()
 ) | {"message", "asctime", "color_message", "taskName"}
+_CONTEXT_FIELDS: Final[tuple[str, ...]] = ("request_id", "method", "path", "trace_id", "span_id")
 _LOG_HANDLER_RESERVED_FIELDS: frozenset[str] = frozenset(
     {"timestamp", "level", "logger", "message", "trace_id", "span_id", "exception", "stack_info"}
 )
@@ -436,20 +437,14 @@ class LogHandler(logging.Handler):
         if span_id is not None:
             payload["span_id"] = span_id
         if record.exc_info and record.exc_info[1] is not None:
-            payload["exception"] = (
-                self.formatter.formatException(record.exc_info)
-                if self.formatter is not None
-                else "".join(traceback.format_exception(*record.exc_info)).rstrip("\n")
-            )
+            payload["exception"] = _format_exception_text(record, self.formatter)
         if record.stack_info:
-            payload["stack_info"] = (
-                self.formatter.formatStack(record.stack_info) if self.formatter is not None else str(record.stack_info)
-            )
+            payload["stack_info"] = _format_stack_text(record, self.formatter)
         payload.update(_extract_extra_fields(record))
         try:
             encoded = encode_json_bytes(payload)
         except (TypeError, RecursionError):
-            encoded = encode_json_bytes({key: _json_safe_value(value) for key, value in payload.items()})
+            encoded = encode_json_bytes(_json_safe_mapping(payload))
         self.sink.write_bytes(encoded)
 
     def _resolve_trace_context(self, record: logging.LogRecord) -> tuple[str | None, str | None]:
@@ -553,16 +548,33 @@ def _has_user_handlers(root: logging.Logger) -> bool:
     return False
 
 
-def _extract_extra_fields(record: logging.LogRecord) -> dict[str, Any]:
+def _extract_extra_fields(
+    record: logging.LogRecord,
+    *,
+    reserved: frozenset[str] = _LOG_HANDLER_RESERVED_FIELDS,
+    include_context_fields: bool = False,
+) -> dict[str, Any]:
     """Extract non-standard, non-reserved ``extra=`` attributes from a log record."""
-    return {
+    extras: dict[str, Any] = {
         key: value
         for key, value in record.__dict__.items()
         if key not in _STANDARD_LOG_RECORD_ATTRS
-        and key not in _LOG_HANDLER_RESERVED_FIELDS
+        and key not in reserved
         and not key.startswith("_")
         and value is not None
     }
+    if include_context_fields:
+        for field in _CONTEXT_FIELDS:
+            if field not in reserved and field not in extras:
+                value = getattr(record, field, None)
+                if value is not None:
+                    extras[field] = value
+    return extras
+
+
+def _format_timestamp_ms(created: float) -> str:
+    """Format a UNIX epoch timestamp in UTC as ``YYYY-MM-DD HH:MM:SS.mmm``."""
+    return datetime.fromtimestamp(created, tz=UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 def _format_extra_value(value: Any) -> str:
@@ -574,31 +586,86 @@ def _format_extra_value(value: Any) -> str:
     return text
 
 
+def _format_extra_pairs(extras: Mapping[str, Any]) -> str:
+    """Render mapping items as space-separated ``key=value`` pairs."""
+    if not extras:
+        return ""
+    return " ".join(f"{key}={_format_extra_value(value)}" for key, value in extras.items())
+
+
+def _format_exception_text(
+    record: logging.LogRecord,
+    formatter: logging.Formatter | None = None,
+) -> str:
+    """Format ``record.exc_info`` using ``formatter`` when supplied, otherwise ``traceback.format_exception``."""
+    exc_info = record.exc_info
+    if not exc_info or exc_info[1] is None:
+        return ""
+    if formatter is not None:
+        return formatter.formatException(exc_info)
+    return "".join(traceback.format_exception(*exc_info)).rstrip("\n")
+
+
+def _format_stack_text(
+    record: logging.LogRecord,
+    formatter: logging.Formatter | None = None,
+) -> str:
+    """Format ``record.stack_info`` using ``formatter`` when supplied, otherwise ``str``."""
+    if not record.stack_info:
+        return ""
+    if formatter is not None:
+        return formatter.formatStack(record.stack_info)
+    return str(record.stack_info)
+
+
+def _append_record_diagnostics(
+    line: str,
+    record: logging.LogRecord,
+    *,
+    formatter: logging.Formatter | None = None,
+    cache_exc_text: bool = False,
+) -> str:
+    """Append formatted exception traceback and stack info lines to ``line`` when present on ``record``."""
+    if record.exc_info and record.exc_info[1] is not None:
+        exc_text = record.exc_text or _format_exception_text(record, formatter)
+        if cache_exc_text:
+            record.exc_text = exc_text
+        line = f"{line}\n{exc_text}"
+    if record.stack_info:
+        line = f"{line}\n{_format_stack_text(record, formatter)}"
+    return line
+
+
 def _format_plain_record(
     record: logging.LogRecord,
-    trace_id: str | None,
-    span_id: str | None,
-    extras: dict[str, Any],
+    trace_id: str | None = None,
+    span_id: str | None = None,
+    extras: Mapping[str, Any] | None = None,
+    *,
+    formatter: logging.Formatter | None = None,
+    cache_exc_text: bool = False,
+    level_width: int = 8,
 ) -> str:
     """Format a log record as structured plain text with extra fields and tracebacks."""
-    ts = datetime.fromtimestamp(record.created, tz=UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-    level = record.levelname.ljust(8)
+    ts = _format_timestamp_ms(record.created)
+    level = record.levelname.ljust(level_width)
     line = f"{ts} | {level} | {record.name} | {record.getMessage()}"
     text_extras: dict[str, Any] = {}
     if trace_id is not None:
         text_extras["trace_id"] = trace_id
     if span_id is not None:
         text_extras["span_id"] = span_id
-    text_extras.update(extras)
-    if text_extras:
-        extra_suffix = " ".join(f"{key}={_format_extra_value(value)}" for key, value in text_extras.items())
+    if extras:
+        text_extras.update(extras)
+    extra_suffix = _format_extra_pairs(text_extras)
+    if extra_suffix:
         line = f"{line} | {extra_suffix}"
-    if record.exc_info and record.exc_info[1] is not None:
-        exc_text = record.exc_text or "".join(traceback.format_exception(*record.exc_info)).rstrip("\n")
-        line = f"{line}\n{exc_text}"
-    if record.stack_info:
-        line = f"{line}\n{record.stack_info}"
-    return line
+    return _append_record_diagnostics(line, record, formatter=formatter, cache_exc_text=cache_exc_text)
+
+
+def _json_safe_mapping(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert all values in a log payload mapping to JSON-safe representations."""
+    return {key: _json_safe_value(value) for key, value in payload.items()}
 
 
 def _json_safe_value(value: Any, *, _seen: set[int] | None = None) -> Any:

@@ -37,6 +37,7 @@ from sqlspec.exceptions import (
 from sqlspec.utils.type_converters import build_decimal_converter, build_uuid_coercions
 
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
+from vertebra.extensions.sqlspec.driver._helpers import ensure_utc
 from vertebra.extensions.sqlspec.statement import native_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
@@ -113,8 +114,7 @@ def datetime_to_julian(dt: datetime | None) -> float | None:
     """Convert an aware or naive UTC `datetime` to SQLite Julian Day float."""
     if dt is None:
         return None
-    aware = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-    epoch_seconds = (aware - _EPOCH_UNIX).total_seconds()
+    epoch_seconds = (ensure_utc(dt) - _EPOCH_UNIX).total_seconds()
     return JULIAN_EPOCH + (epoch_seconds / SECONDS_PER_DAY)
 
 
@@ -127,12 +127,9 @@ def julian_to_datetime(julian: float | int | str | None) -> datetime | None:
         try:
             julian_num = float(stripped)
         except ValueError:
-            parsed = datetime.fromisoformat(stripped)
-            return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-        days_since_epoch = julian_num - JULIAN_EPOCH
-        return datetime.fromtimestamp(days_since_epoch * SECONDS_PER_DAY, tz=UTC)
-    days_since_epoch = float(julian) - JULIAN_EPOCH
-    return datetime.fromtimestamp(days_since_epoch * SECONDS_PER_DAY, tz=UTC)
+            return ensure_utc(stripped)
+        return datetime.fromtimestamp((julian_num - JULIAN_EPOCH) * SECONDS_PER_DAY, tz=UTC)
+    return datetime.fromtimestamp((float(julian) - JULIAN_EPOCH) * SECONDS_PER_DAY, tz=UTC)
 
 
 def render_pragmas(pragmas: Mapping[str, Any]) -> list[tuple[str, str]]:

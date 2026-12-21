@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from collections.abc import AsyncGenerator, AsyncIterable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import pytest
@@ -41,6 +42,7 @@ from vertebra.agent.a2a.service import (
     execution,
     streaming,
 )
+from vertebra.agent.a2a.service.streaming import decode_update, publish_event
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
 from vertebra.agent.core.sse import SseStreamBroker
@@ -807,7 +809,7 @@ async def test_publish_event_without_wire_streams_sends_nothing_to_the_hub(a2a_h
     assert a2a_hub.frames() == []
 
 
-async def test_send_message_completes_under_an_eager_task_factory() -> None:
+def test_send_message_completes_under_an_eager_task_factory() -> None:
     """Webhook queueing starts its drainer outside the queue lock, so an eager task factory cannot deadlock it."""
 
     async def execute(
@@ -815,15 +817,13 @@ async def test_send_message_completes_under_an_eager_task_factory() -> None:
     ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
         return TaskStatus(state="completed"), ()
 
-    loop = asyncio.get_running_loop()
-    previous = loop.get_task_factory()
-    loop.set_task_factory(asyncio.eager_task_factory)
-    try:
+    async def run() -> Task:
+        asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
         service = A2AService(executor=execute)
         async with asyncio.timeout(5):
-            task = await service.send_message(a2a_message("eager-1"), a2a_caller("alice"))
-    finally:
-        loop.set_task_factory(previous)
+            return await service.send_message(a2a_message("eager-1"), a2a_caller("alice"))
+
+    task = asyncio.run(run())
     assert task.status.state == "completed"
 
 
@@ -1287,5 +1287,31 @@ async def test_respond_direct_sanitizes_egress_file_uri_policy(
                 assert len(reply.parts) == 2
                 assert isinstance(reply.parts[1], DataPart)
                 assert reply.parts[1].data == {"nested": {}}
+    finally:
+        await service.aclose()
+
+
+async def test_a2a_recent_events_publish_and_decode_thread_safe() -> None:
+    """Concurrent threads publishing and decoding A2A events mutate _recent_events safely under lock."""
+    service = A2AService()
+    barrier = threading.Barrier(4)
+
+    def _worker(worker_idx: int) -> None:
+        barrier.wait()
+        for step in range(40):
+            task_id = f"t-{worker_idx}-{step}"
+            event = TaskStatusUpdateEvent(
+                task_id=task_id,
+                context_id="ctx",
+                status=TaskStatus(state="working"),
+            )
+            frame = publish_event(service, task_id, event)
+            decoded = decode_update(service, frame)
+            assert decoded.task_id == task_id
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for fut in [pool.submit(_worker, idx) for idx in range(4)]:
+                fut.result()
     finally:
         await service.aclose()

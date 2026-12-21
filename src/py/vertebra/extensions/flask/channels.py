@@ -180,8 +180,7 @@ class ChannelsBackend:
             self._pending.clear()
             self._subscribed_channels.clear()
         for sub_queue, _ in subscribers:
-            with contextlib.suppress(queue.Full):
-                sub_queue.put_nowait(None)
+            _enqueue_close_sentinel(sub_queue)
         self._bus.remove_listener(self._on_bus_message)
         self._bus.close()
 
@@ -273,13 +272,7 @@ class _SubscriberIterator:
 
     def __next__(self) -> ChannelMessage:
         while not self._closed:
-            try:
-                item = self._queue.get(timeout=0.1)
-            except queue.Empty:
-                if self._backend._closed:
-                    self.close()
-                    raise StopIteration from None
-                continue
+            item = self._queue.get()
             if item is None:
                 self.close()
                 raise StopIteration
@@ -295,3 +288,16 @@ class _SubscriberIterator:
             return
         self._closed = True
         self._backend._remove_subscriber(self._queue)
+        _enqueue_close_sentinel(self._queue)
+
+
+def _enqueue_close_sentinel(sub_queue: queue.Queue[ChannelMessage | None]) -> None:
+    """Deliver the ``None`` wakeup sentinel, evicting one item if ``sub_queue`` is full."""
+    for _ in range(2):
+        try:
+            sub_queue.put_nowait(None)
+        except queue.Full:
+            with contextlib.suppress(queue.Empty):
+                sub_queue.get_nowait()
+        else:
+            return

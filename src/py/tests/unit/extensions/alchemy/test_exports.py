@@ -6,6 +6,8 @@ import importlib
 import inspect
 import subprocess
 import sys
+import threading
+import warnings
 from collections.abc import Callable
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
@@ -131,6 +133,7 @@ from vertebra.extensions.sqlalchemy.dialects import (
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.concurrency import checkpoint
 
 
 def test_canonical_extension_exports() -> None:
@@ -438,104 +441,110 @@ class _CatalogAuthorPatch(msgspec.Struct, kw_only=True):
 def test_service_group_get_or_none_upsert_many_and_schema_dump_config() -> None:
     """Verify ServiceGroup shared session, get_or_none, upsert_many with no_merge, and SchemaDumpConfig."""
     engine = create_engine("sqlite:///:memory:")
-    BigIntAuditBase.metadata.create_all(engine)
+    try:
+        BigIntAuditBase.metadata.create_all(engine)
 
-    unset_patch = _CatalogAuthorPatch(slug="ada", name="Ada Lovelace")
-    dumped_filtered = schema_dump(
-        unset_patch,
-        config=SchemaDumpConfig(
-            exclude_unset=True,
-            exclude_none=True,
-            exclude_defaults=True,
-            exclude_sentinels=True,
-        ),
-    )
-    assert dumped_filtered == {"slug": "ada", "name": "Ada Lovelace"}
-
-    dumped_full = schema_dump(
-        _CatalogAuthorPatch(slug="ada", name="Ada Lovelace", bio=None, rank=0),
-        config=SchemaDumpConfig(
-            exclude_unset=False,
-            exclude_none=False,
-            exclude_defaults=False,
-            exclude_sentinels=False,
-        ),
-    )
-    assert dumped_full == {"slug": "ada", "name": "Ada Lovelace", "bio": None, "rank": 0}
-
-    with Session(engine) as session:
-        services = _CatalogServices(session)
-        assert services.authors.repository.session is session
-        assert services.books.repository.session is session
-        assert services.authors.get_or_none(999_999) is None
-
-        created = services.authors.upsert_many(
-            [
-                _CatalogAuthorPatch(slug="ada", name="Ada", bio="Initial bio"),
-                _CatalogAuthorPatch(slug="grace", name="Grace Hopper"),
-            ],
-            match_fields="slug",
-            no_merge=True,
-            auto_commit=True,
-            schema_dump_config=SchemaDumpConfig(exclude_unset=True, exclude_sentinels=True),
+        unset_patch = _CatalogAuthorPatch(slug="ada", name="Ada Lovelace")
+        dumped_filtered = schema_dump(
+            unset_patch,
+            config=SchemaDumpConfig(
+                exclude_unset=True,
+                exclude_none=True,
+                exclude_defaults=True,
+                exclude_sentinels=True,
+            ),
         )
-        assert len(created) == 2
+        assert dumped_filtered == {"slug": "ada", "name": "Ada Lovelace"}
 
-        fetched = services.authors.get_or_none(created[0].id)
-        assert fetched is not None
-        assert fetched.name == "Ada"
-
-        updated = services.authors.upsert_many(
-            [_CatalogAuthorPatch(slug="ada", name="Ada Lovelace")],
-            match_fields="slug",
-            no_merge=True,
-            auto_commit=True,
-            schema_dump_config=SchemaDumpConfig(exclude_unset=True, exclude_sentinels=True),
+        dumped_full = schema_dump(
+            _CatalogAuthorPatch(slug="ada", name="Ada Lovelace", bio=None, rank=0),
+            config=SchemaDumpConfig(
+                exclude_unset=False,
+                exclude_none=False,
+                exclude_defaults=False,
+                exclude_sentinels=False,
+            ),
         )
-        assert len(updated) == 1
-        assert updated[0].name == "Ada Lovelace"
-        assert updated[0].bio == "Initial bio"
+        assert dumped_full == {"slug": "ada", "name": "Ada Lovelace", "bio": None, "rank": 0}
+
+        with Session(engine) as session:
+            services = _CatalogServices(session)
+            assert services.authors.repository.session is session
+            assert services.books.repository.session is session
+            assert services.authors.get_or_none(999_999) is None
+
+            created = services.authors.upsert_many(
+                [
+                    _CatalogAuthorPatch(slug="ada", name="Ada", bio="Initial bio"),
+                    _CatalogAuthorPatch(slug="grace", name="Grace Hopper"),
+                ],
+                match_fields="slug",
+                no_merge=True,
+                auto_commit=True,
+                schema_dump_config=SchemaDumpConfig(exclude_unset=True, exclude_sentinels=True),
+            )
+            assert len(created) == 2
+
+            fetched = services.authors.get_or_none(created[0].id)
+            assert fetched is not None
+            assert fetched.name == "Ada"
+
+            updated = services.authors.upsert_many(
+                [_CatalogAuthorPatch(slug="ada", name="Ada Lovelace")],
+                match_fields="slug",
+                no_merge=True,
+                auto_commit=True,
+                schema_dump_config=SchemaDumpConfig(exclude_unset=True, exclude_sentinels=True),
+            )
+            assert len(updated) == 1
+            assert updated[0].name == "Ada Lovelace"
+            assert updated[0].bio == "Initial bio"
+    finally:
+        engine.dispose()
 
 
 def test_filterset_and_relationship_filter() -> None:
     """Verify FilterSet query parsing and RelationshipFilter existence predicates."""
     engine = create_engine("sqlite:///:memory:")
-    BigIntAuditBase.metadata.create_all(engine)
+    try:
+        BigIntAuditBase.metadata.create_all(engine)
 
-    with Session(engine) as session:
-        ada = _CatalogAuthor(slug="ada", name="Ada Lovelace")
-        grace = _CatalogAuthor(slug="grace", name="Grace Hopper")
-        session.add_all([ada, grace])
-        session.flush()
-        session.add_all(
-            [
-                _CatalogBook(title="Notes on the Analytical Engine", author_id=ada.id),
-                _CatalogBook(title="COBOL Manual", author_id=grace.id),
-            ]
-        )
-        session.commit()
+        with Session(engine) as session:
+            ada = _CatalogAuthor(slug="ada", name="Ada Lovelace")
+            grace = _CatalogAuthor(slug="grace", name="Grace Hopper")
+            session.add_all([ada, grace])
+            session.flush()
+            session.add_all(
+                [
+                    _CatalogBook(title="Notes on the Analytical Engine", author_id=ada.id),
+                    _CatalogBook(title="COBOL Manual", author_id=grace.id),
+                ]
+            )
+            session.commit()
 
-        fs = _CatalogAuthorFilterSet(
-            name__eq="Ada Lovelace",
-            books__title__eq="Notes on the Analytical Engine",
-        )
-        fs_stmt = fs.append_to_statement(select(_CatalogAuthor), _CatalogAuthor)
-        fs_rows = list(session.scalars(fs_stmt))
-        assert [author.slug for author in fs_rows] == ["ada"]
+            fs = _CatalogAuthorFilterSet(
+                name__eq="Ada Lovelace",
+                books__title__eq="Notes on the Analytical Engine",
+            )
+            fs_stmt = fs.append_to_statement(select(_CatalogAuthor), _CatalogAuthor)
+            fs_rows = list(session.scalars(fs_stmt))
+            assert [author.slug for author in fs_rows] == ["ada"]
 
-        rel_filter = RelationshipFilter(_CatalogAuthor.books, [_CatalogBook.title == "COBOL Manual"])
-        rel_stmt = rel_filter.append_to_statement(select(_CatalogAuthor), _CatalogAuthor)
-        assert "EXISTS" in str(rel_stmt)
-        rel_rows = list(session.scalars(rel_stmt))
-        assert [author.slug for author in rel_rows] == ["grace"]
+            rel_filter = RelationshipFilter(_CatalogAuthor.books, [_CatalogBook.title == "COBOL Manual"])
+            rel_stmt = rel_filter.append_to_statement(select(_CatalogAuthor), _CatalogAuthor)
+            assert "EXISTS" in str(rel_stmt)
+            rel_rows = list(session.scalars(rel_stmt))
+            assert [author.slug for author in rel_rows] == ["grace"]
 
-        neg_filter = RelationshipFilter(
-            _CatalogAuthor.books,
-            [_CatalogBook.title == "COBOL Manual"],
-            negate=True,
-        )
-        neg_rows = list(session.scalars(neg_filter.append_to_statement(select(_CatalogAuthor), _CatalogAuthor)))
-        assert [author.slug for author in neg_rows] == ["ada"]
+            neg_filter = RelationshipFilter(
+                _CatalogAuthor.books,
+                [_CatalogBook.title == "COBOL Manual"],
+                negate=True,
+            )
+            neg_rows = list(session.scalars(neg_filter.append_to_statement(select(_CatalogAuthor), _CatalogAuthor)))
+            assert [author.slug for author in neg_rows] == ["ada"]
+    finally:
+        engine.dispose()
 
 
 async def test_sqlalchemy_store_delete_expired() -> None:
@@ -1450,3 +1459,136 @@ def test_normalize_alchemy_url_rejects_tls_downgrade_on_secure_schemes(
     """Verify normalize_alchemy_url raises ImproperConfigurationError when db2s:// or sybases:// disables TLS."""
     with pytest.raises(ImproperConfigurationError, match="require TLS"):
         normalize_alchemy_url(raw_url, is_async=is_async)
+
+
+async def test_async_session_broker_non_blocking_sync_transport_and_zero_alloc_in_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AsyncSessionBroker offloads blocking SyncBrokerTransport acquire and uses active_lease_count in in_use."""
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=5000))
+    broker = AsyncSessionBroker(transport=transport, bind_key="nonblock")
+    try:
+
+        def _forbid_metrics() -> Any:
+            msg = "in_use must not allocate BrokerMetrics via transport.metrics()"
+            raise AssertionError(msg)
+
+        monkeypatch.setattr(transport, "metrics", _forbid_metrics)
+
+        first_lease = await broker.acquire_lease()
+        assert broker.in_use == 1
+
+        loop = asyncio.get_running_loop()
+        waiter_entered = asyncio.Event()
+        ticks_done = asyncio.Event()
+        real_acquire = transport.acquire
+
+        def _signaling_acquire(*args: Any, **kwargs: Any) -> Any:
+            loop.call_soon_threadsafe(waiter_entered.set)
+            return real_acquire(*args, **kwargs)
+
+        monkeypatch.setattr(transport, "acquire", _signaling_acquire)
+
+        loop_ticks = 0
+
+        async def _ticker() -> None:
+            nonlocal loop_ticks
+            try:
+                await asyncio.wait_for(waiter_entered.wait(), timeout=5.0)
+                for _ in range(5):
+                    await checkpoint()
+                    loop_ticks += 1
+            finally:
+                ticks_done.set()
+
+        async def _releaser() -> None:
+            await asyncio.wait_for(ticks_done.wait(), timeout=5.0)
+            await broker.release_lease(first_lease)
+
+        async def _waiter() -> Any:
+            return await broker.acquire_lease()
+
+        waiter_task = asyncio.create_task(_waiter())
+        ticker_task = asyncio.create_task(_ticker())
+        releaser_task = asyncio.create_task(_releaser())
+        second_lease, _, _ = await asyncio.gather(waiter_task, ticker_task, releaser_task)
+        assert loop_ticks == 5
+        assert broker.in_use == 1
+        await broker.release_lease(second_lease)
+        assert broker.in_use == 0
+
+        main_tid = threading.get_ident()
+        rollback_tid: int | None = None
+        close_tid: int | None = None
+
+        class _BlockingSyncSession:
+            def rollback(self) -> None:
+                nonlocal rollback_tid
+                rollback_tid = threading.get_ident()
+
+            def close(self) -> None:
+                nonlocal close_tid
+                close_tid = threading.get_ident()
+
+        with pytest.raises(RuntimeError, match="boom"):
+            async with broker.provide_session(_BlockingSyncSession):
+                raise RuntimeError("boom")
+
+        assert rollback_tid is not None and rollback_tid != main_tid
+        assert close_tid is not None and close_tid != main_tid
+        assert broker.in_use == 0
+    finally:
+        transport.close()
+
+
+async def test_async_session_broker_future_handle_and_bare_sync_awaitable_error() -> None:
+    """AsyncSessionBroker runs Future-returning async handles on-loop and rejects bare sync awaitables."""
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=1000))
+    broker = AsyncSessionBroker(transport=transport, bind_key="handles")
+    loop = asyncio.get_running_loop()
+    main_tid = threading.get_ident()
+    handle_events: list[tuple[str, int]] = []
+
+    class _AsyncHandleSession:
+        is_async = True
+
+        def rollback(self) -> asyncio.Future[None]:
+            handle_events.append(("rollback", threading.get_ident()))
+            fut: asyncio.Future[None] = loop.create_future()
+            fut.set_result(None)
+            return fut
+
+        def close(self) -> asyncio.Future[None]:
+            handle_events.append(("close", threading.get_ident()))
+            fut: asyncio.Future[None] = loop.create_future()
+            fut.set_result(None)
+            return fut
+
+    async def _noop() -> None:
+        return None
+
+    created_coros: list[Any] = []
+
+    class _BareAwaitableSession:
+        def rollback(self) -> Any:
+            coro = _noop()
+            created_coros.append(coro)
+            return coro
+
+    try:
+        with pytest.raises(RuntimeError, match="abort"):
+            async with broker.provide_session(_AsyncHandleSession):
+                raise RuntimeError("abort")
+        assert handle_events == [("rollback", main_tid), ("close", main_tid)]
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            with pytest.raises(TypeError, match="returned an awaitable"):
+                async with broker.provide_session(_BareAwaitableSession):
+                    raise RuntimeError("trigger rollback")
+        assert len(created_coros) == 1
+        assert inspect.getcoroutinestate(created_coros[0]) == inspect.CORO_CLOSED
+        assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+        assert broker.in_use == 0
+    finally:
+        transport.close()

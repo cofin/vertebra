@@ -143,7 +143,7 @@ class Console:
     redirection such as Click's ``CliRunner``) to keep stdout clean for piping.
     """
 
-    __slots__ = ("_file", "_force_terminal")
+    __slots__ = ("_file", "_force_terminal", "_write_lock")
 
     def __init__(
         self,
@@ -153,6 +153,7 @@ class Console:
     ) -> None:
         self._file = file
         self._force_terminal = force_terminal
+        self._write_lock = threading.Lock()
 
     @property
     def _stream(self) -> Any:
@@ -188,11 +189,12 @@ class Console:
         return ansi_style(text, style, color=self.use_color)
 
     def _write_line(self, line: str) -> None:
-        stream = self._stream
-        stream.write(f"{line}\n")
-        flush = getattr(stream, "flush", None)
-        if callable(flush):
-            flush()
+        with self._write_lock:
+            stream = self._stream
+            stream.write(f"{line}\n")
+            flush = getattr(stream, "flush", None)
+            if callable(flush):
+                flush()
 
     def success(self, msg: str) -> None:
         """Print a success message in green."""
@@ -200,9 +202,10 @@ class Console:
 
     def error(self, msg: str, *, hint: str | None = None) -> None:
         """Print an error message in red with an optional muted hint."""
-        self._write_line(f"  {self.style(SYM_ERROR, ERROR)} {self.style(msg, ERROR)}")
+        line = f"  {self.style(SYM_ERROR, ERROR)} {self.style(msg, ERROR)}"
         if hint:
-            self._write_line(f"    {self.style(hint, MUTED)}")
+            line = f"{line}\n    {self.style(hint, MUTED)}"
+        self._write_line(line)
 
     def warning(self, msg: str) -> None:
         """Print a warning message in yellow."""
@@ -223,11 +226,12 @@ class Console:
     def raw(self, *args: Any, sep: str = " ", end: str = "\n", **_kwargs: Any) -> None:
         """Write raw text directly to the active output stream."""
         text = sep.join(str(arg) for arg in args)
-        stream = self._stream
-        stream.write(f"{text}{end}")
-        flush = getattr(stream, "flush", None)
-        if callable(flush):
-            flush()
+        with self._write_lock:
+            stream = self._stream
+            stream.write(f"{text}{end}")
+            flush = getattr(stream, "flush", None)
+            if callable(flush):
+                flush()
 
     def table(
         self,
@@ -260,28 +264,32 @@ class Console:
 
 def register_startup_block(name: str, provider: Callable[[], Any]) -> None:
     """Register a content provider for the startup banner."""
-    _STARTUP_BLOCKS.append((name, provider))
+    with _BLOCKS_LOCK:
+        _STARTUP_BLOCKS.append((name, provider))
 
 
 def register_shutdown_block(name: str, provider: Callable[[], Any]) -> None:
     """Register a content provider for the shutdown display."""
-    _SHUTDOWN_BLOCKS.append((name, provider))
+    with _BLOCKS_LOCK:
+        _SHUTDOWN_BLOCKS.append((name, provider))
 
 
 def get_startup_blocks() -> list[tuple[str, Callable[[], Any]]]:
     """Return a copy of all registered startup content providers."""
-    return list(_STARTUP_BLOCKS)
+    with _BLOCKS_LOCK:
+        return list(_STARTUP_BLOCKS)
 
 
 def get_shutdown_blocks() -> list[tuple[str, Callable[[], Any]]]:
     """Return a copy of all registered shutdown content providers."""
-    return list(_SHUTDOWN_BLOCKS)
+    with _BLOCKS_LOCK:
+        return list(_SHUTDOWN_BLOCKS)
 
 
 def render_startup_blocks(vc: Console | None = None) -> None:
     """Render all registered startup content blocks."""
     target = vc or console
-    for name, provider in _STARTUP_BLOCKS:
+    for name, provider in get_startup_blocks():
         try:
             content = provider()
             if content:
@@ -295,7 +303,7 @@ def render_startup_blocks(vc: Console | None = None) -> None:
 def render_shutdown_blocks(vc: Console | None = None) -> None:
     """Render all registered shutdown content blocks."""
     target = vc or console
-    for name, provider in _SHUTDOWN_BLOCKS:
+    for name, provider in get_shutdown_blocks():
         try:
             content = provider()
             if content:
@@ -318,13 +326,14 @@ class _SpinnerContext:
 
     def _run(self) -> None:
         idx = 0
-        stream = self._console._stream
         while not self._stop.is_set():
             frame = self._console.style(_SPINNER_FRAMES[idx % len(_SPINNER_FRAMES)], ACCENT)
-            stream.write(f"\r  {frame} {self._msg}")
-            flush = getattr(stream, "flush", None)
-            if callable(flush):
-                flush()
+            with self._console._write_lock:
+                stream = self._console._stream
+                stream.write(f"\r  {frame} {self._msg}")
+                flush = getattr(stream, "flush", None)
+                if callable(flush):
+                    flush()
             idx += 1
             self._stop.wait(0.08)
 
@@ -337,12 +346,13 @@ class _SpinnerContext:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
-        stream = self._console._stream
         clear_len = len(self._msg) + 6
-        stream.write(f"\r{' ' * clear_len}\r")
-        flush = getattr(stream, "flush", None)
-        if callable(flush):
-            flush()
+        with self._console._write_lock:
+            stream = self._console._stream
+            stream.write(f"\r{' ' * clear_len}\r")
+            flush = getattr(stream, "flush", None)
+            if callable(flush):
+                flush()
 
 
 class _NoopContext:
@@ -357,6 +367,7 @@ class _NoopContext:
         pass
 
 
+_BLOCKS_LOCK = threading.Lock()
 _STARTUP_BLOCKS: list[tuple[str, Callable[[], Any]]] = []
 _SHUTDOWN_BLOCKS: list[tuple[str, Callable[[], Any]]] = []
 console = Console()

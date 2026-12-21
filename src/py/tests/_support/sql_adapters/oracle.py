@@ -514,7 +514,8 @@ class StubSyncOracleClient:
         fetch_decimals: bool = False,
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Run `sql` directly via a cursor helper without recording a `cursor()` call."""
         self._ensure_open()
         self.calls.append(
@@ -539,8 +540,10 @@ class StubSyncOracleClient:
         try:
             cur.execute(sql, params, out_binds=out_binds)
             if cur.description is None:
-                return ([], ())
-            names = tuple(col[0] for col in cur.description)
+                return ([], [] if list_names else ())
+            names: tuple[str, ...] | list[str] = (
+                [col[0] for col in cur.description] if list_names else tuple(col[0] for col in cur.description)
+            )
             return (cur.fetchall(), names)
         finally:
             cur.close()
@@ -1366,6 +1369,7 @@ class StubSyncOraclePool:
         fetch_decimals: bool,
         vector_return_format: str,
         enable_lowercase_column_names: bool,
+        **extra: Any,
     ) -> Any:
         self.single_calls.append((method_name, sql, params))
         client = self.acquire()
@@ -1382,6 +1386,7 @@ class StubSyncOraclePool:
                 fetch_decimals=fetch_decimals,
                 vector_return_format=vector_return_format,
                 enable_lowercase_column_names=enable_lowercase_column_names,
+                **extra,
             )
         except BaseException as exc:
             discard = OracleCore.is_fatal_transport_error(exc)
@@ -1399,9 +1404,10 @@ class StubSyncOraclePool:
         fetch_decimals: bool = False,
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Check out a stub client, run `fetch_rows`, and release it."""
-        result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = self._run_single_call(
+        result: tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]] = self._run_single_call(
             "fetch_rows",
             sql,
             params,
@@ -1410,6 +1416,7 @@ class StubSyncOraclePool:
             fetch_decimals=fetch_decimals,
             vector_return_format=vector_return_format,
             enable_lowercase_column_names=enable_lowercase_column_names,
+            list_names=list_names,
         )
         return result
 
@@ -1664,6 +1671,7 @@ class StubAsyncOraclePool:
         fetch_decimals: bool,
         vector_return_format: str,
         enable_lowercase_column_names: bool,
+        **extra: Any,
     ) -> Any:
         self.single_calls.append((method_name, sql, params))
         client = await self.acquire()
@@ -1680,6 +1688,7 @@ class StubAsyncOraclePool:
                 fetch_decimals=fetch_decimals,
                 vector_return_format=vector_return_format,
                 enable_lowercase_column_names=enable_lowercase_column_names,
+                **extra,
             )
         except BaseException as exc:
             discard = OracleCore.is_fatal_transport_error(exc)
@@ -1697,9 +1706,10 @@ class StubAsyncOraclePool:
         fetch_decimals: bool = False,
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Check out an async stub client, await `fetch_rows`, and release it."""
-        result: tuple[list[tuple[Any, ...]], tuple[str, ...]] = await self._run_single_call(
+        result: tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]] = await self._run_single_call(
             "fetch_rows",
             sql,
             params,
@@ -1708,6 +1718,7 @@ class StubAsyncOraclePool:
             fetch_decimals=fetch_decimals,
             vector_return_format=vector_return_format,
             enable_lowercase_column_names=enable_lowercase_column_names,
+            list_names=list_names,
         )
         return result
 

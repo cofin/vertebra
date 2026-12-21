@@ -1594,6 +1594,69 @@ output = "sw.js"
     assert policy.worker_paths == paths
 
 
+@pytest.mark.skipif(shutil.which("bun") is None, reason="Static builds use Bun's browser bundler")
+def test_static_export_batches_browser_workers_and_service_worker_into_single_bun_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Browser entry + 2 workers + 1 service worker execute in a single Bun subprocess call."""
+    _project(tmp_path, 'entry = "src/main.ts"\nprecompress = false')
+    src = tmp_path / "src"
+    (src / "alpha.worker.ts").write_text("self.onmessage = () => self.postMessage('alpha');\n", encoding="utf-8")
+    (src / "beta.worker.ts").write_text("self.onmessage = () => self.postMessage('beta');\n", encoding="utf-8")
+    (src / "sw.ts").write_text('self.addEventListener("install", () => {});\n', encoding="utf-8")
+    (src / "main.ts").write_text(
+        'globalThis.__A__ = new Worker(new URL("./alpha.worker.ts", import.meta.url), { type: "module" });\n'
+        'globalThis.__B__ = new Worker(new URL("./beta.worker.ts", import.meta.url), { type: "module" });\n',
+        encoding="utf-8",
+    )
+    config = BuildConfig(
+        entry="src/main.ts",
+        precompress=False,
+        entry_configs=(
+            BuildEntryConfig(src="src/alpha.worker.ts", target="worker"),
+            BuildEntryConfig(src="src/beta.worker.ts", target="worker", output="workers/beta.js"),
+            BuildEntryConfig(src="src/sw.ts", target="service-worker", output="sw.js"),
+        ),
+    )
+
+    bun_calls = 0
+    orig_run = subprocess.run
+
+    def _counting_run(*args: Any, **kwargs: Any) -> Any:
+        nonlocal bun_calls
+        cmd = args[0] if args else kwargs.get("args")
+        if isinstance(cmd, list) and cmd and Path(str(cmd[0])).name.startswith("bun"):
+            bun_calls += 1
+        return orig_run(*args, **kwargs)
+
+    monkeypatch.setattr("vertebra.build.spa.subprocess.run", _counting_run)
+
+    output = export_static_spa(tmp_path, config)
+    assert bun_calls == 1
+
+    manifest = decode_json((output / "manifest.json").read_bytes())
+    alpha_rel = next(path.name for path in output.glob("alpha.worker-*.js"))
+    assert manifest[alpha_rel]["target"] == "worker"
+    assert manifest["workers/beta.js"]["target"] == "worker"
+    assert manifest["sw.js"]["target"] == "service-worker"
+    main_code = next(output.glob("main-*.js")).read_text(encoding="utf-8")
+    assert alpha_rel in main_code
+    assert "workers/beta.js" in main_code
+
+    (src / "dup.worker.ts").write_text("self.onmessage = () => self.postMessage('alpha');\n", encoding="utf-8")
+    colliding_config = BuildConfig(
+        entry="src/main.ts",
+        precompress=False,
+        entry_configs=(
+            BuildEntryConfig(src="src/alpha.worker.ts", target="worker", output="same.js", hash=True),
+            BuildEntryConfig(src="src/dup.worker.ts", target="worker", output="same.js", hash=True),
+        ),
+    )
+    with pytest.raises(ValueError, match="Duplicate build entry output path"):
+        export_static_spa(tmp_path, colliding_config)
+
+
 def _write_minimal_spa_output(output: Path) -> None:
     """Populate a valid static SPA output directory with matching ownership metadata."""
     output.mkdir(parents=True, exist_ok=True)
@@ -1819,37 +1882,64 @@ def test_spa_worker_and_service_worker_compilation_and_staging(tmp_path: Path, m
     stage = tmp_path / "stage"
     scratch.mkdir()
     stage.mkdir()
+    entry_src = tmp_path / "main.ts"
+    entry_src.write_text("export {};", encoding="utf-8")
     worker_src = tmp_path / "w.ts"
     worker_src.write_text("self.onmessage = () => {};", encoding="utf-8")
+    sw_src = tmp_path / "sw.ts"
+    sw_src.write_text("self.addEventListener('fetch', () => {});", encoding="utf-8")
 
     worker_cfg = BuildEntryConfig(src="w.ts", target="worker", output="workers/calc.js", hash=True)
+    sw_cfg = BuildEntryConfig(src="sw.ts", target="service-worker", output="sw.js")
 
-    def _fake_worker_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def _fake_batch_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         req = decode_json(kwargs["input"])
-        assert req["publicPath"] == "../"
-        outdir = Path(req["outdir"])
-        (outdir / "calc.js").write_text("console.log('worker');", encoding="utf-8")
-        (outdir / "extra.wasm").write_bytes(b"\x00asm")
+        assert req["workers"][0]["publicPath"] == "../"
+        browser_outdir = Path(req["outdir"])
+        (browser_outdir / "app.js").write_text("console.log('app');", encoding="utf-8")
+        worker_outdir = Path(req["workers"][0]["outdir"])
+        (worker_outdir / "calc.js").write_text("console.log('worker');", encoding="utf-8")
+        (worker_outdir / "extra.wasm").write_bytes(b"\x00asm")
+        sw_outdir = Path(req["serviceWorkers"][0]["outdir"])
+        (sw_outdir / "sw.js").write_text("self.addEventListener('fetch', () => {});", encoding="utf-8")
         return subprocess.CompletedProcess(
             cmd,
             0,
-            stdout=encode_json({"entry": ["calc.js"], "paths": ["calc.js", "extra.wasm"]}),
+            stdout=encode_json(
+                {
+                    "entry": ["app.js"],
+                    "paths": ["app.js"],
+                    "graph": {"app.js": {"imports": []}},
+                    "workers": [
+                        {
+                            "entry": ["calc.js"],
+                            "paths": ["calc.js", "extra.wasm"],
+                            "relPath": "workers/calc-1234abcd.js",
+                        }
+                    ],
+                    "serviceWorkers": [{"entry": ["sw.js"]}],
+                    "rewrittenWorkers": [],
+                }
+            ),
             stderr="",
         )
 
-    monkeypatch.setattr(subprocess, "run", _fake_worker_run)
-    compiled = spa_mod._compile_worker(
+    monkeypatch.setattr(subprocess, "run", _fake_batch_run)
+    _manifest, compiled_workers, sw_outputs, _rewritten, _hashed = spa_mod._bundle_batch(
         "bun",
         tmp_path,
-        worker_cfg,
-        worker_src,
+        entry_src,
+        stage,
         scratch,
         "./",
         {},
+        worker_entries=[(worker_cfg, worker_src)],
+        sw_entries=[(sw_cfg, sw_src)],
         minify=True,
-        index=0,
         env=None,
     )
+    assert len(compiled_workers) == 1
+    compiled = compiled_workers[0]
     assert compiled.rel_path.startswith("workers/calc-")
     assert compiled.rel_path.endswith(".js")
     assert compiled.asset_files == ("extra.wasm",)
@@ -1894,50 +1984,82 @@ def test_spa_worker_and_service_worker_compilation_and_staging(tmp_path: Path, m
     with pytest.raises(ValueError, match="Worker asset collides with a reserved"):
         spa_mod._stage_worker(reserved_asset_worker, stage)
 
+    assert len(sw_outputs) == 1
+    sw_out_cfg, sw_rel_path, sw_stage, sw_emitted = sw_outputs[0]
+    sw_key, sw_entry = spa_mod._stage_service_worker(sw_out_cfg, sw_rel_path, sw_stage, sw_emitted, stage)
+    assert sw_key == "sw.js"
+    assert sw_entry.target == "service-worker"
+
+    with pytest.raises(ValueError, match="collides with another generated output"):
+        spa_mod._stage_service_worker(sw_out_cfg, sw_rel_path, sw_stage, sw_emitted, stage)
+
     monkeypatch.setattr(
         subprocess,
         "run",
         lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom"),
     )
     with pytest.raises(RuntimeError, match="boom"):
-        spa_mod._compile_worker(
-            "bun", tmp_path, worker_cfg, worker_src, scratch, "/", {}, minify=False, index=1, env=None
+        spa_mod._bundle_batch(
+            "bun",
+            tmp_path,
+            entry_src,
+            stage,
+            scratch,
+            "/",
+            {},
+            worker_entries=[(worker_cfg, worker_src)],
+            sw_entries=[],
+            minify=False,
+            env=None,
         )
 
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout=encode_json({"entry": []}), stderr=""),
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=encode_json(
+                {
+                    "entry": ["app.js"],
+                    "paths": ["app.js"],
+                    "graph": {"app.js": {"imports": []}},
+                    "workers": [{"entry": []}],
+                    "serviceWorkers": [],
+                }
+            ),
+            stderr="",
+        ),
     )
     with pytest.raises(RuntimeError, match="emit one entry bundle"):
-        spa_mod._compile_worker(
-            "bun", tmp_path, worker_cfg, worker_src, scratch, "/", {}, minify=False, index=2, env=None
+        spa_mod._bundle_batch(
+            "bun",
+            tmp_path,
+            entry_src,
+            stage,
+            scratch,
+            "/",
+            {},
+            worker_entries=[(worker_cfg, worker_src)],
+            sw_entries=[],
+            minify=False,
+            env=None,
         )
 
     sw_cfg_reserved = BuildEntryConfig(src="sw.ts", target="service-worker", output="index.html")
     with pytest.raises(ValueError, match="reserved build file"):
-        spa_mod._bundle_service_worker(
-            "bun", tmp_path, sw_cfg_reserved, worker_src, stage, scratch, {}, minify=True, index=0, env=None
-        )
-
-    sw_cfg = BuildEntryConfig(src="sw.ts", target="service-worker", output="sw.js")
-
-    def _fake_sw_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        req = decode_json(kwargs["input"])
-        outdir = Path(req["outdir"])
-        (outdir / "sw.js").write_text("self.addEventListener('fetch', () => {});", encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, stdout=encode_json({"entry": ["sw.js"]}), stderr="")
-
-    monkeypatch.setattr(subprocess, "run", _fake_sw_run)
-    sw_key, sw_entry = spa_mod._bundle_service_worker(
-        "bun", tmp_path, sw_cfg, worker_src, stage, scratch, {}, minify=True, index=0, env=None
-    )
-    assert sw_key == "sw.js"
-    assert sw_entry.target == "service-worker"
-
-    with pytest.raises(ValueError, match="collides with another generated output"):
-        spa_mod._bundle_service_worker(
-            "bun", tmp_path, sw_cfg, worker_src, stage, scratch, {}, minify=True, index=1, env=None
+        spa_mod._bundle_batch(
+            "bun",
+            tmp_path,
+            entry_src,
+            stage,
+            scratch,
+            "/",
+            {},
+            worker_entries=[],
+            sw_entries=[(sw_cfg_reserved, sw_src)],
+            minify=True,
+            env=None,
         )
 
 
@@ -2097,18 +2219,19 @@ def test_spa_export_static_spa_end_to_end_and_exdev_fallback(
     monkeypatch.setattr(ImportMapGenerator, "sync_wheel_client", staticmethod(lambda _dir: None))
 
     def _fake_bun(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        script = cmd[2]
         req = decode_json(kwargs["input"])
         outdir = Path(req["outdir"])
-        if "Service worker bundle failed" in script:
-            (outdir / "sw.js").write_text("sw", encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, stdout=encode_json({"entry": ["sw.js"]}), stderr="")
-        if "Worker bundle failed" in script:
-            (outdir / "worker.js").write_text("worker", encoding="utf-8")
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=encode_json({"entry": ["worker.js"], "paths": ["worker.js"]}), stderr=""
-            )
         (outdir / "main-abc.js").write_text("console.log(1);", encoding="utf-8")
+        workers_meta: list[dict[str, Any]] = []
+        for worker_spec in req.get("workers", ()):
+            worker_outdir = Path(worker_spec["outdir"])
+            (worker_outdir / "worker.js").write_text("worker", encoding="utf-8")
+            workers_meta.append({"entry": ["worker.js"], "paths": ["worker.js"], "relPath": "worker-1234abcd.js"})
+        sw_meta: list[dict[str, Any]] = []
+        for sw_spec in req.get("serviceWorkers", ()):
+            sw_outdir = Path(sw_spec["outdir"])
+            (sw_outdir / "sw.js").write_text("sw", encoding="utf-8")
+            sw_meta.append({"entry": ["sw.js"]})
         return subprocess.CompletedProcess(
             cmd,
             0,
@@ -2117,6 +2240,8 @@ def test_spa_export_static_spa_end_to_end_and_exdev_fallback(
                     "entry": ["main-abc.js"],
                     "paths": ["main-abc.js"],
                     "graph": {"main-abc.js": {"imports": []}},
+                    "workers": workers_meta,
+                    "serviceWorkers": sw_meta,
                     "rewrittenWorkers": [],
                 }
             ),
@@ -2164,3 +2289,85 @@ def test_spa_export_static_spa_end_to_end_and_exdev_fallback(
     backup_dst = tmp_path / "exdev_backup"
     spa_mod._backup_output(dst_exdev, backup_dst)
     assert (backup_dst / "sub/a.txt").read_text(encoding="utf-8") == "ok"
+
+
+@pytest.mark.parametrize(
+    ("worker_meta", "exc_type", "match"),
+    [
+        ({"entry": ["calc.js"], "paths": ["calc.js"]}, RuntimeError, "did not return a hashed output path"),
+        (
+            {"entry": ["calc.js"], "paths": ["calc.js"], "relPath": ""},
+            RuntimeError,
+            "did not return a hashed output path",
+        ),
+        (
+            {"entry": ["calc.js"], "paths": ["calc.js"], "relPath": "../calc-1234abcd.js"},
+            ValueError,
+            "unsafe output path",
+        ),
+        (
+            {"entry": ["calc.js"], "paths": ["calc.js"], "relPath": "other/calc-1234abcd.js"},
+            ValueError,
+            "escaped its configured directory",
+        ),
+        (
+            {"entry": ["calc.js"], "paths": ["calc.js"], "relPath": "calc-1234abcd.js"},
+            ValueError,
+            "escaped its configured directory",
+        ),
+    ],
+    ids=["missing", "empty", "parent-traversal", "sibling-dir", "root-dir"],
+)
+def test_spa_bundle_batch_rejects_missing_or_escaping_worker_rel_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker_meta: dict[str, Any],
+    exc_type: type[Exception],
+    match: str,
+) -> None:
+    """Hashed worker metadata must provide a relPath inside the configured worker parent directory."""
+    scratch = tmp_path / "scratch"
+    stage = tmp_path / "stage"
+    scratch.mkdir()
+    stage.mkdir()
+    entry_src = tmp_path / "main.ts"
+    entry_src.write_text("export {};", encoding="utf-8")
+    worker_src = tmp_path / "w.ts"
+    worker_src.write_text("self.onmessage = () => {};", encoding="utf-8")
+    worker_cfg = BuildEntryConfig(src="w.ts", target="worker", output="workers/calc.js", hash=True)
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        req = decode_json(kwargs["input"])
+        (Path(req["outdir"]) / "app.js").write_text("console.log('app');", encoding="utf-8")
+        (Path(req["workers"][0]["outdir"]) / "calc.js").write_text("console.log('w');", encoding="utf-8")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=encode_json(
+                {
+                    "entry": ["app.js"],
+                    "paths": ["app.js"],
+                    "graph": {"app.js": {"imports": []}},
+                    "workers": [worker_meta],
+                    "serviceWorkers": [],
+                    "rewrittenWorkers": [],
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    with pytest.raises(exc_type, match=match):
+        spa_mod._bundle_batch(
+            "bun",
+            tmp_path,
+            entry_src,
+            stage,
+            scratch,
+            "./",
+            {},
+            worker_entries=[(worker_cfg, worker_src)],
+            sw_entries=[],
+            minify=True,
+            env=None,
+        )

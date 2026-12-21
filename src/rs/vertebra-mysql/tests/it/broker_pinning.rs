@@ -496,6 +496,21 @@ fn mysql_broker_cancel_is_per_lease_scoped_and_fences_stale_generations() {
     assert_ne!(begins[0], begins[1]);
     let (cid0, cid1) = (begins[0], begins[1]);
 
+    let ev_before_unleased = fixture.server.events().len();
+    let cancel_unleased = backend
+        .execute(
+            pool_id,
+            &encode_request_frame(DbRpcOp::Cancel, 30, 0, 0, None, None),
+        )
+        .unwrap();
+    assert_eq!(decode_response_status(&cancel_unleased), (0, None));
+    assert!(
+        !fixture.server.events().snapshot()[ev_before_unleased..]
+            .iter()
+            .any(|(_, s)| s.starts_with("Q:KILL QUERY ")),
+        "generation=0 Cancel must not issue KILL QUERY against pinned connections"
+    );
+
     let ev_before_c0 = fixture.server.events().len();
     let cancel0 = backend
         .execute(

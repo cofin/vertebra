@@ -513,7 +513,11 @@ impl OutboundClient {
         let http_version = response.http_version;
         let headers = std::mem::take(&mut response.headers);
         drop(response);
-        tokio::task::yield_now().await;
+        if matches!(http_version, "HTTP/1.1" | "HTTP/1.0") {
+            // Let hyper-util's connection task return the HTTP/1.x socket to the idle
+            // pool before an immediate sequential request opens a new TCP socket.
+            tokio::task::yield_now().await;
+        }
         Ok(BufferedResponse {
             status,
             http_version,
@@ -756,8 +760,11 @@ impl BodyChunks {
                         reader.ready.notify_one();
                     }
                     Ok(None) => {
+                        let is_http1 = matches!(response.http_version, "HTTP/1.1" | "HTTP/1.0");
                         drop(response);
-                        tokio::task::yield_now().await;
+                        if is_http1 {
+                            tokio::task::yield_now().await;
+                        }
                         let mut state = reader.state.lock().unwrap_or_else(|e| e.into_inner());
                         state.done = Some(Ok(()));
                         drop(state);

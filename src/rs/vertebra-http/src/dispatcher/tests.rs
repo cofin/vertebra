@@ -314,7 +314,7 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
         );
     }
 
-    let completions: Vec<(u64, PendingResponse)> = (0..snap.len())
+    let mut completions: Vec<(u64, PendingResponse)> = (0..snap.len())
         .map(|idx| {
             (
                 snap.node(idx).correlation_id,
@@ -327,7 +327,7 @@ async fn shm_dispatcher_warm_worker_affinity_whole_batch_and_dekker_wake() {
             )
         })
         .collect();
-    dispatcher.complete_many(completions);
+    dispatcher.complete_many(&mut completions);
     for mut rx in rxs {
         assert_eq!(rx.try_recv().unwrap().status, 200);
     }
@@ -454,7 +454,7 @@ async fn shm_dispatcher_shard_sticky_affinity_and_least_loaded_spillover() {
     for pair in &pairs {
         while let Ok(view) = pair.request_ring.try_recv_view() {
             let snap = BatchSnapshot::from_mpmc_slot(view).unwrap();
-            let completions: Vec<(u64, PendingResponse)> = (0..snap.len())
+            let mut completions: Vec<(u64, PendingResponse)> = (0..snap.len())
                 .map(|i| {
                     (
                         snap.node(i).correlation_id,
@@ -467,7 +467,7 @@ async fn shm_dispatcher_shard_sticky_affinity_and_least_loaded_spillover() {
                     )
                 })
                 .collect();
-            dispatcher.complete_many(completions);
+            dispatcher.complete_many(&mut completions);
         }
     }
 
@@ -1638,4 +1638,190 @@ fn shm_dispatcher_round_trips_custom_method_purge_and_standard_methods() {
         assert_eq!(std_snap.node(idx).custom_method_len, 0);
         assert_eq!(std_snap.method(idx), name);
     }
+}
+
+#[tokio::test]
+async fn shm_reader_pooled_drain_scratch_reuses_buffers_across_sequential_drains() {
+    use bytes::Bytes;
+    use std::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+    use vertebra_core::ipc::{
+        FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, MAX_PUBSUB_MESSAGE_BYTES, PUBSUB_STREAM_ID,
+        encode_pubsub_message,
+    };
+    use vertebra_core::transport::ring_pair::{RingPair, RingPairConfig};
+
+    use super::shm_reader::{DrainScratch, PubSubAssembler, StreamPumpTable, drain_worker};
+
+    let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
+    let shm = ShmDispatcher::new(vec![Arc::clone(&pair)], 128, 8);
+    let received_pubsub: Arc<Mutex<Vec<(String, Bytes)>>> = Arc::new(Mutex::new(Vec::new()));
+    let pubsub_sink_ref = Arc::clone(&received_pubsub);
+    shm.set_pubsub_sink(Arc::new(move |topic, payload, _idempotency| {
+        pubsub_sink_ref
+            .lock()
+            .unwrap()
+            .push((topic.to_owned(), payload));
+    }));
+    let dispatcher = Arc::new(Dispatcher::from_shm(Arc::clone(&shm)));
+    let shutdown = CancellationToken::new();
+    let mut streams = StreamPumpTable::default();
+    let mut publications = PubSubAssembler::default();
+    let mut scratch = DrainScratch::default();
+
+    // Drain 1: unary burst including empty headers/body + non-empty headers/body
+    let mut rxs = Vec::new();
+    let mut cids = Vec::new();
+    for i in 0..4u64 {
+        let (tx, rx) = oneshot::channel();
+        let mut batch = vec![PendingRequest {
+            handler_id: 500 + i,
+            method_tag: 0,
+            http_version_tag: 1,
+            flags: 0,
+            path_and_query: PathAndQuery::from_static("/pooled"),
+            headers_mp: Bytes::new(),
+            body: Bytes::new(),
+            path_params: Bytes::new(),
+            peer_addr: None,
+            custom_method: Bytes::new(),
+            reply: tx,
+        }];
+        assert_eq!(dispatcher.dispatch_requests(&mut batch), 1);
+        let mut req_buf = vec![0u8; pair.request_ring.payload_capacity()];
+        let len = pair.request_ring.try_recv(&mut req_buf).unwrap();
+        let snap = vertebra_core::transport::BatchSnapshot::deserialize_from(&req_buf[..len])
+            .expect("snapshot");
+        cids.push(snap.node(0).correlation_id);
+        rxs.push(rx);
+    }
+
+    // Frame 0: empty headers and empty body (zero-alloc Bytes::new() path)
+    pair.response_rings
+        .send_response(cids[0], 204, b"", b"")
+        .unwrap();
+    // Frames 1..4: non-empty headers and bodies sharing the pooled slab
+    for (i, &cid) in cids.iter().enumerate().skip(1) {
+        let hdrs = format!("hdr-{i}");
+        let body = format!("body-payload-{i}");
+        pair.response_rings
+            .send_response(cid, 200, hdrs.as_bytes(), body.as_bytes())
+            .unwrap();
+    }
+
+    assert!(
+        drain_worker(
+            &pair,
+            &dispatcher,
+            &shutdown,
+            &mut streams,
+            &mut publications,
+            &mut scratch,
+        )
+        .await
+    );
+
+    let r0 = rxs[0].try_recv().unwrap();
+    assert!(
+        scratch.completions_capacity() >= 4,
+        "DrainScratch.completions capacity must be preserved across batched drains"
+    );
+    assert_eq!(r0.status, 204);
+    assert!(r0.headers_mp.is_empty());
+    assert!(r0.body.is_empty());
+    for (i, rx) in rxs.iter_mut().enumerate().skip(1) {
+        let resp = rx.try_recv().unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.headers_mp.as_ref(), format!("hdr-{i}").as_bytes());
+        assert_eq!(resp.body.as_ref(), format!("body-payload-{i}").as_bytes());
+    }
+
+    // Drain 2: streaming response + pubsub publication on the same reused DrainScratch
+    let (stream_tx, stream_rx) = oneshot::channel();
+    let mut sbatch = vec![PendingRequest {
+        handler_id: 600,
+        method_tag: 0,
+        http_version_tag: 1,
+        flags: 0,
+        path_and_query: PathAndQuery::from_static("/stream"),
+        headers_mp: Bytes::new(),
+        body: Bytes::new(),
+        path_params: Bytes::new(),
+        peer_addr: None,
+        custom_method: Bytes::new(),
+        reply: stream_tx,
+    }];
+    assert_eq!(dispatcher.dispatch_requests(&mut sbatch), 1);
+    let mut req_buf = vec![0u8; pair.request_ring.payload_capacity()];
+    let len = pair.request_ring.try_recv(&mut req_buf).unwrap();
+    let snap = vertebra_core::transport::BatchSnapshot::deserialize_from(&req_buf[..len]).unwrap();
+    let stream_cid = snap.node(0).correlation_id;
+
+    pair.send_stream_frame(
+        stream_cid,
+        200,
+        FLAG_STREAMING | FLAG_HEADERS_SENT,
+        b"",
+        b"stream-chunk",
+    )
+    .unwrap();
+    pair.send_stream_frame(stream_cid, 200, FLAG_STREAMING | FLAG_FINAL, b"", b"")
+        .unwrap();
+    let pub_msg =
+        encode_pubsub_message("events", b"hello-pubsub", None, MAX_PUBSUB_MESSAGE_BYTES).unwrap();
+    pair.send_stream_frame(
+        PUBSUB_STREAM_ID,
+        0,
+        FLAG_STREAMING | FLAG_FINAL,
+        b"",
+        &pub_msg,
+    )
+    .unwrap();
+
+    assert!(
+        drain_worker(
+            &pair,
+            &dispatcher,
+            &shutdown,
+            &mut streams,
+            &mut publications,
+            &mut scratch,
+        )
+        .await
+    );
+
+    let pending_stream = stream_rx.await.unwrap();
+    let mut rx = pending_stream.stream_rx.unwrap().into_inner();
+    let chunk = rx.recv().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(chunk, Bytes::from_static(b"stream-chunk"));
+    // Streaming and pubsub frames must not share the 64 KiB unary drain slab.
+    let chunk_mut = chunk
+        .try_into_mut()
+        .expect("streaming chunk must own its buffer independently of DrainScratch slab");
+    assert_eq!(chunk_mut.capacity(), b"stream-chunk".len());
+    assert!(rx.recv().await.is_none());
+
+    let mut pubs = std::mem::take(&mut *received_pubsub.lock().unwrap());
+    assert_eq!(
+        pubs,
+        vec![("events".to_owned(), Bytes::from_static(b"hello-pubsub"))]
+    );
+    let (_, pub_payload) = pubs.pop().unwrap();
+    let pub_mut = pub_payload
+        .try_into_mut()
+        .expect("pubsub payload must own its buffer independently of DrainScratch slab");
+    assert!(pub_mut.capacity() <= pub_msg.len());
+
+    // Drain 3: empty drain returns false without leaking stale scratch state
+    assert!(
+        !drain_worker(
+            &pair,
+            &dispatcher,
+            &shutdown,
+            &mut streams,
+            &mut publications,
+            &mut scratch,
+        )
+        .await
+    );
 }

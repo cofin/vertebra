@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-learn
+    at: "2026-12-20T17:19:04Z"
+    commit: "797af891a"
   - by: agent:executor
     at: "2026-12-19T17:35:03Z"
     commit: "309c17a5"
@@ -38,6 +41,9 @@ verified:
     at: "2026-11-07T03:55:00Z"
     commit: 067fa901
 sources:
+  - id: sdk-exports
+    resource: repo:src/ts/vertebra-client/package.json
+    title: "Agent entry points and declaration paths"
   - id: dev-hmr
     resource: repo:src/rs/vertebra-http/src/hmr.rs::HMR_BOOT_PATH
     title: Development assets and socket keepalive
@@ -160,12 +166,12 @@ sources:
 # Frontend Bundler, Codegen & Client SDK Domain
 
 <!-- truth: start -->
-- `vertebra.build._native` (`Bundler`, `SourceWatcher`, `SSRPool`), `vertebra.build`, and `@vertebra/client` (`19` exports: `.` plus `18` subpaths including `./csrf`, `./router`, `./webmcp`, `./agent`, and `./acp`) form Vertebra's integrated frontend bundler, HMR, SSR, and typed client SDK surface. `Bundler.build` resolves multi-file relative, `tsconfig.json` `paths`/`baseUrl`, explicit `aliases`, and `node_modules` ESM/CJS/JSON graphs via `ModuleResolver` and `link_module_graph`, emits combined `.js.map` source maps, and writes `AssetManifest`-compatible `manifest.json` files (one standalone bundle per configured entry) [^src-bundler-rs] [^src-bundler-resolver-rs] [^src-bundler-linker-rs].
+- `vertebra.build._native` (`Bundler`, `SourceWatcher`, `SSRPool`), `vertebra.build`, and `@vertebra/client` (`24` exports: `.` plus `23` subpaths including `./csrf`, `./router`, `./webmcp`, `./agent`, `./agent/{mcp,a2a,a2ui,stream,workflow}`, and `./acp`) form Vertebra's integrated frontend bundler, HMR, SSR, and typed client SDK surface. `Bundler.build` resolves multi-file relative, `tsconfig.json` `paths`/`baseUrl`, explicit `aliases`, and `node_modules` ESM/CJS/JSON graphs via `ModuleResolver` and `link_module_graph`, emits combined `.js.map` source maps, and writes `AssetManifest`-compatible `manifest.json` files (one standalone bundle per configured entry) [^src-bundler-rs] [^src-bundler-resolver-rs] [^src-bundler-linker-rs].
 - `BuildConfig` supports `frontend_root` (`frontend-root`, `js_dir`, `js-dir` aliases) anchoring JS sources, `package.json`, `node_modules/`, `public/`, and `tsconfig.json` while `outdir` and `.vertebra/` remain at project root, HTML shell options (`title`, `root_id`, `html_template` injecting before `</head>`), and dedicated `target = "worker"` ESM bundles with `new URL(..., import.meta.url)` rewriting and manifest SRI.
 - `scripts/sync-bundle.mjs` stages the built SDK in `src/py/vertebra/server/_js/bundle/` for wheel distribution [^stage-bundle].
 - `RouteRegistry` (`Record<string, RouteDefinition>`), `routeUrl`, and `wsUrl` drive typed HTTP/WebSocket URL construction; `QueryCache` (`src/ts/vertebra-client/src/internal/query_cache.ts`, no global singleton) is scoped per provider across React, Vue, Svelte, and Angular with allowlisted public `GET` `dehydrate`/`hydrate` transfer and browser-guarded realtime bindings (`Subscription`, `Sse`, `LiveState`, `ACP`) [^cache-version] [^query-transfer-ts] [^realtime-binding-ts].
 - `hmr.rs` serves `/__vertebra/hmr-boot.js`, accepts signals at `/__vertebra/hmr/signal`, and sends updates over `/__vertebra/hmr` with a 20-second keepalive; `HotReloadClient` swaps matching same-origin stylesheets by pathname and clears `#__vertebra_error_overlay` without rendering overlays [^dev-hmr] [^src-src-hmr-index-ts].
-- React subscribes to per-key snapshots through `QueryCache.versionOf(key)`, resets owned caches when `ClientProvider` client identity changes, and keeps `staleTime: 0` Suspense queries epoch-stable until `invalidate()` [^cache-version] [^src-src-react-index-tsx].
+- React subscribes through `QueryCache.versionOf(key)`. `ClientProvider` resets its own cache when the client changes and leaves caller-supplied caches and clients under caller control. Suspense retries share a consumer for each pending promise and signal. A zero stale time keeps the result stable until invalidation [^cache-version] [^src-src-react-index-tsx].
 <!-- truth: end -->
 
 The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundler/src/lib.rs)[^src-vertebra-bundler-src-lib-rs] PyO3 extension, the [`vertebra.build`](../../../../../src/py/vertebra/build/__init__.py)[^src-build-init-py] package, and the [`@vertebra/client`](../../../../../src/ts/vertebra-client/src/index.ts)[^src-src-index-ts] TypeScript package. Mechanics live in [Bundler, HMR & SSR](../../architecture/frontend/bundler-hmr-and-ssr.md) and [Codegen & Inertia](../../architecture/frontend/codegen-and-inertia.md); packaging rules for the TS package live in [Client SDK Subpaths](../../patterns/typescript/client-and-adapter-subpaths.md).
@@ -188,10 +194,10 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 | `BuildConfig`, `BuildEntryConfig`, `EntryTarget`, `JsConfig`, `CODEGEN_SCHEMA_TARGETS`, `DEFAULT_CODEGEN_TARGETS`, `normalize_codegen_targets` | [`build/config.py`](../../../../../src/py/vertebra/build/config.py)[^src-build-config-py] | Frozen `msgspec.Struct(gc=False)` views of `[tool.vertebra]` / `[tool.vtb]`, including `frontend_root` (`frontend-root`, `js_dir`, `js-dir`), HTML shell fields (`title`, `root_id`, `html_template`), `EntryTarget` (`"browser"`, `"service-worker"`, `"worker"`), and validated `codegen_targets` (`zod`, `valibot`, `openapi`, `protobuf`, `asyncapi`, `inertia`; default `("zod",)`). |
 | `DevServerProcess`, `run_vite_build` | `build/_vite.py` | Vite dev server (`vite` or `npx vite`) and one-shot `run_vite_build`. |
 | `AssetManifest`, `ManifestEntry`, `ManifestTarget` | [`build/assets.py`](../../../../../src/py/vertebra/build/assets.py)[^src-build-assets-py] | Frozen `msgspec.Struct(gc=False)` views of Vite, Rolldown, and static-export `manifest.json` files with cycle-safe tag resolution. `ManifestEntry.target` (`ManifestTarget`: `"worker"` or `"service-worker"`, `None` for browser chunks) marks standalone bundles, and `AssetManifest.worker_paths(prefix)` returns sorted served worker URL paths for `CrossOriginIsolationPolicy.worker_paths`. The module does not import `vertebra.build.config`. |
-| `ImportMapGenerator`, `load_client_subpaths` | [`build/import_map.py`](../../../../../src/py/vertebra/build/import_map.py)[^src-build-import-map-py] | Derives `@vertebra/client*` subpaths dynamically from `package.json` (with `_FALLBACK_CLIENT_SUBPATHS` maintaining parity across all `19` exports: `.` plus `18` subpaths including `./csrf` and `./acp`), syncs wheel `server/_js/bundle/` into `<output_dir>/client/`, and writes `import_map.json` with `npm:<name>@<version>` specifiers. |
+| `ImportMapGenerator`, `load_client_subpaths` | [`build/import_map.py`](../../../../../src/py/vertebra/build/import_map.py)[^src-build-import-map-py] | Derives `@vertebra/client*` subpaths dynamically from `package.json` (with `_FALLBACK_CLIENT_SUBPATHS` maintaining parity across all `24` exports: `.` plus `23` subpaths including `./csrf`, `./agent/{mcp,a2a,a2ui,stream,workflow}`, and `./acp`), syncs wheel `server/_js/bundle/` into `<output_dir>/client/`, and writes `import_map.json` with `npm:<name>@<version>` specifiers. |
 | `RouteCollector`, `RouteMetadata`, `TypeExtractor`, `TypeNode`, `TypeBridge` | `build/codegen/_extractor.py`, `framework/frontend/dev.py`[^src-framework-dev-py] | Route collection, type IR, and live dev type cache. |
 | `TypeScriptGenerator`, `ZodGenerator`, `ValibotGenerator`, `OpenAPIGenerator`, `ProtobufGenerator`, `ProtobufParser`, `ManifestGenerator`, `ProcedureClientGenerator` | `build/codegen/` | Codegen targets. |
-| `CodegenPlugin`, `CodegenConfig`, `CodegenWatcher`, `HmrNotifier`, `HmrEventRouter`, `procedure`, `ProcedureRegistry` | `build/codegen/plugin.py`, `build/codegen/procedures.py` | Multi-target emission, debounced watcher, HMR signaling helpers, and `@procedure` registry. |
+| `CodegenPlugin`, `CodegenConfig`, `CodegenWatcher`, `HmrNotifier`, `HmrEventRouter`, `procedure`, `ProcedureRegistry` | `build/codegen/plugin.py`, `build/codegen/procedures.py` | Multi-target emission, debounced watcher, lock-guarded `HmrEventRouter` lifecycle and HMR signaling helpers, and `@procedure` registry. |
 | `StandaloneBuilder`, `OnefileBuilder`, `BuildTarget` | `build/packaging/` | See [Packaging & PGO](packaging-and-pgo.md). |
 
 ## Dev HMR channels
@@ -226,7 +232,7 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 | `TraceContext` | `./telemetry` (`telemetry.ts`) | W3C `traceparent` and `tracestate` parser, CSPRNG trace/span ID generator, and case-insensitive header replacement preserving `tracestate`. |
 | [`RouteDefinition`, `RouteRegistry`, `RouteQueryValue`, `createRoutes`, `routeUrl`, `wsUrl`, `interpolateRoutePath`](../../../../../src/ts/vertebra-client/src/router.ts)[^src-src-router-ts] | `./router` (`router.ts`) | `RouteRegistry` (`Readonly<Record<string, RouteDefinition>>`) plus typed HTTP and WebSocket (`ws:`/`wss:`) URL builders interpolating `{param}`, `{param:type}`, and `:param` placeholders plus primitive/array query maps (`wsUrl` requires explicit `baseUrl` outside browsers). |
 | [`registerWebMCPTools`, `WebMCPConfirmationHandler`, `WebMCPConfirmationMode`, `WebMCPConfirmationRequest`, `WebMCPConfirmationDeclinedError`, `WebMCPConfirmationDecisionContext`, `WebMCPConfirmationApprover`, `WebMCPRegistrationHandle`](../../../../../src/ts/vertebra-client/src/webmcp.ts)[^src-src-webmcp-ts] | `./webmcp` (`webmcp.ts`) | Validates `/.well-known/webmcp.json` (or explicit `WebMCPManifest`), resolves relative endpoints, enforces origin-checked headers and CSRF on tool calls and confirmation POSTs, supports `mode`/`tokenProvider`/`credentials`, registers browser tools on `document.modelContext ?? navigator.modelContext` with `AbortSignal` disposal and HMR idempotency, enforces fail-closed `requiresConfirmation` gating, and resolves server `-32003` challenges with a single `callTool` retry forwarding `meta: { "vertebra/confirmationToken": token }`. |
-| [`MCPClient`, `MCPCallOptions`, `A2AClient`, `A2AClientError`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse`](../../../../../src/ts/vertebra-client/src/agent/index.ts)[^src-src-agent-index-ts] | `./agent` (`agent/index.ts`) | MCP `2026-07-28` JSON-RPC/SSE client, A2A `1.0` `JSONRPC` and `HTTP+JSON` client with same-origin `AgentCard` caching and `A2AClientError`, streaming agent chat client with `headers`/`csrf`/`credentials`/`timeoutMs`/`SseEventMeta`, `WorkflowLiveSubscriber` bound to `roomName`, and bounded A2UI v1.0 surface helpers. |
+| [`MCPClient`, `MCPCallOptions`, `A2AClient`, `A2AClientError`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse`](../../../../../src/ts/vertebra-client/src/agent/index.ts)[^src-src-agent-index-ts] | `./agent` and dedicated `./agent/mcp`, `./agent/a2a`, `./agent/a2ui`, `./agent/stream`, and `./agent/workflow` entries [^sdk-exports] | MCP `2026-07-28` JSON-RPC/SSE client, A2A `1.0` `JSONRPC` and `HTTP+JSON` client with same-origin `AgentCard` caching and `A2AClientError`, streaming agent chat client with `headers`/`csrf`/`credentials`/`timeoutMs`/`SseEventMeta`, `WorkflowLiveSubscriber` bound to `roomName`, and bounded A2UI v1.0 surface helpers. |
 | [`ACPClient`, `ACPClientError`, `ACP_PROTOCOL_VERSION`](../../../../../src/ts/vertebra-client/src/acp.ts)[^src-src-acp-ts] | `./acp` (`acp.ts`) | Agent Client Protocol v1 WebSocket and Streamable HTTP client enforcing `protocolVersion === 1`, session `agentCapabilities`, and bounded `session/update` notification queues (`256` slots, `5 s` drain timeout). |
 
 The CLI `Console` and command set are covered in [CLI](../framework/cli.md).
@@ -235,7 +241,7 @@ Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-buil
 
 ## Static SPA export
 
-`vtb build --target static` builds a browser SPA with Bun and publishes it only after a successful build.
+`vtb build --target static` builds a browser SPA with batched Bun execution in `export_static_spa` (avoiding per-entry subprocess fan-out) and publishes it only after a successful build.
 
 - **Paths:** `frontend_root` anchors `package.json`, `node_modules/`, `public/`, and `tsconfig.json`. `outdir` and `.vertebra/` stay at the project root.
 - **Module resolution:** every Bun subprocess (browser graph, dedicated worker, and service worker) puts `<frontend_root>/node_modules` first on `NODE_PATH`, ahead of caller entries, so sources outside `frontend_root`, such as `.vertebra/generated` schemas, resolve frontend packages.
@@ -289,3 +295,4 @@ Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-buil
 [^src-src-acp-ts]: `src/ts/vertebra-client/src/acp.ts` — TypeScript ACP client module.
 [^query-transfer-ts]: `src/ts/vertebra-client/src/internal/query_transfer.ts::dehydrate` — Allowlisted public `GET` query transfer `dehydrate` and `hydrate` helpers.
 [^realtime-binding-ts]: `src/ts/vertebra-client/src/internal/realtime_binding.ts::bindRealtime` — Shared browser-guarded realtime subscription lifecycle helpers.
+[^sdk-exports]: `src/ts/vertebra-client/package.json` — Agent entry points and declaration paths.

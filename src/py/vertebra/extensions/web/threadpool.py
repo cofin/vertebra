@@ -15,7 +15,7 @@ __all__ = (
 
 _MISSING: object = object()
 _BRIDGE_UNRESOLVED: object = object()
-_cached_bridge: tuple[Any, Any, Any] | object | None = _BRIDGE_UNRESOLVED
+_cached_bridge: tuple[Any, Any, Any, Any] | object | None = _BRIDGE_UNRESOLVED
 
 
 async def run_asgi_sync[**P, R](
@@ -39,7 +39,7 @@ async def run_asgi_sync[**P, R](
 
     bridge = _resolve_anyio_bridge()
     if bridge is not None:
-        claim_worker_thread, backend_cls, threadlocals = bridge
+        claim_worker_thread, backend_cls, threadlocals, sniffio_cvar = bridge
         loop = asyncio.get_running_loop()
         return await run_sync(
             _invoke_with_anyio_claim,
@@ -50,6 +50,7 @@ async def run_asgi_sync[**P, R](
             claim_worker_thread,
             backend_cls,
             threadlocals,
+            sniffio_cvar,
         )
 
     starlette_conc = sys.modules.get("starlette.concurrency")
@@ -82,10 +83,19 @@ async def sync_contextmanager_in_threadpool[T](
         await shield_cleanup(run_asgi_sync(sync_cm.__exit__, None, None, None))
 
 
-def _resolve_anyio_bridge() -> tuple[Any, Any, Any] | None:
+def _resolve_anyio_bridge() -> tuple[Any, Any, Any, Any] | None:
     global _cached_bridge
     if _cached_bridge is not _BRIDGE_UNRESOLVED:
-        return cast("tuple[Any, Any, Any] | None", _cached_bridge)
+        if _cached_bridge is None:
+            return None
+        cached = cast("tuple[Any, Any, Any, Any]", _cached_bridge)
+        if cached[3] is None and "sniffio" in sys.modules:
+            sniffio_mod = sys.modules.get("sniffio")
+            sniffio_cvar = getattr(sniffio_mod, "current_async_library_cvar", None) if sniffio_mod is not None else None
+            if sniffio_cvar is not None:
+                cached = (cached[0], cached[1], cached[2], sniffio_cvar)
+                _cached_bridge = cached
+        return cached
     eventloop_mod = sys.modules.get("anyio._core._eventloop")
     if eventloop_mod is None:
         return None
@@ -101,7 +111,9 @@ def _resolve_anyio_bridge() -> tuple[Any, Any, Any] | None:
             with contextlib.suppress(Exception):
                 backend_cls = get_async_backend("asyncio")
     if callable(claim_worker_thread) and threadlocals is not None and backend_cls is not None:
-        resolved = (claim_worker_thread, backend_cls, threadlocals)
+        sniffio_mod = sys.modules.get("sniffio")
+        sniffio_cvar = getattr(sniffio_mod, "current_async_library_cvar", None) if sniffio_mod is not None else None
+        resolved = (claim_worker_thread, backend_cls, threadlocals, sniffio_cvar)
         _cached_bridge = resolved
         return resolved
     _cached_bridge = None
@@ -126,9 +138,8 @@ def _invoke_with_anyio_claim[R](
     claim_worker_thread: Any,
     backend_cls: Any,
     threadlocals: Any,
+    sniffio_cvar: Any,
 ) -> R:
-    sniffio_mod = sys.modules.get("sniffio")
-    sniffio_cvar = getattr(sniffio_mod, "current_async_library_cvar", None) if sniffio_mod is not None else None
     sniffio_token = sniffio_cvar.set(None) if sniffio_cvar is not None else None
     try:
         with claim_worker_thread(backend_cls, loop):

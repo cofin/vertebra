@@ -2,11 +2,12 @@
 
 import asyncio
 import contextlib
+import functools
 import inspect
 import random
 import uuid
 from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any, Final
 from zoneinfo import ZoneInfo
 
@@ -48,10 +49,34 @@ class CronExpression(msgspec.Struct, frozen=True, kw_only=True, cache_hash=True)
     def parse(cls, expression: str) -> "CronExpression":
         """Parse a standard 5-field cron expression or alias (``@daily``, ``@hourly``, ``@weekly``, ``@monthly``)."""
         raw = expression.strip()
+        if cls is CronExpression:
+            return _parse_cron_expression(raw)
+        return cls._parse_uncached(raw)
+
+    def matches(self, dt: datetime, tz_name: str = "UTC") -> bool:
+        """Evaluate if the provided datetime matches this cron expression in the target timezone."""
+        if not dt.tzinfo:
+            localized = dt.replace(tzinfo=UTC)
+        elif tz_name == "UTC":
+            localized = dt if dt.tzinfo is UTC else dt.astimezone(UTC)
+        else:
+            localized = dt.astimezone(_get_zoneinfo(tz_name))
+        dow = localized.isoweekday() % 7
+        return (
+            localized.minute in self.minutes
+            and localized.hour in self.hours
+            and localized.day in self.days_of_month
+            and localized.month in self.months
+            and dow in self.days_of_week
+        )
+
+    @classmethod
+    def _parse_uncached(cls, raw: str) -> "CronExpression":
+        """Parse a stripped 5-field cron expression or alias without cache lookup."""
         normalized = CRON_ALIASES.get(raw.lower(), raw)
         fields = normalized.split()
         if len(fields) != 5:
-            msg = f"Expected exactly 5 fields in cron expression, got {len(fields)}: {expression!r}"
+            msg = f"Expected exactly 5 fields in cron expression, got {len(fields)}: {raw!r}"
             raise ValueError(msg)
 
         mins = cls._parse_field(fields[0], 0, 59)
@@ -66,18 +91,6 @@ class CronExpression(msgspec.Struct, frozen=True, kw_only=True, cache_hash=True)
             days_of_month=dom,
             months=mon,
             days_of_week=dow,
-        )
-
-    def matches(self, dt: datetime, tz_name: str = "UTC") -> bool:
-        """Evaluate if the provided datetime matches this cron expression in the target timezone."""
-        localized = dt.astimezone(ZoneInfo(tz_name)) if dt.tzinfo else dt.replace(tzinfo=ZoneInfo("UTC"))
-        dow = localized.isoweekday() % 7
-        return (
-            localized.minute in self.minutes
-            and localized.hour in self.hours
-            and localized.day in self.days_of_month
-            and localized.month in self.months
-            and dow in self.days_of_week
         )
 
     @staticmethod
@@ -182,8 +195,7 @@ class CronScheduler:
     ) -> None:
         """Register a named cron or interval schedule dispatching ``task_name`` with optional kwargs."""
         resolved_task_name = _resolve_task_name(task_name)
-        if cron_expr is not None:
-            CronExpression.parse(cron_expr)
+        parsed_cron = CronExpression.parse(cron_expr) if cron_expr is not None else None
         interval_s = _seconds_or_none(interval)
         if cron_expr is None and interval_s is None:
             msg = f"Schedule {name!r} must specify either cron_expr or interval"
@@ -194,6 +206,7 @@ class CronScheduler:
         self._schedules[name] = _RegisteredSchedule(
             name=name,
             cron_expr=cron_expr,
+            parsed_cron=parsed_cron,
             task_name=resolved_task_name,
             timezone=timezone,
             interval_seconds=interval_s,
@@ -278,20 +291,22 @@ class CronScheduler:
         enqueued_count = 0
 
         for sched in self._schedules.values():
-            if sched.cron_expr is not None and not cron_already_dispatched:
-                expr = CronExpression.parse(sched.cron_expr)
-                if expr.matches(current_dt, sched.timezone):
-                    if not await self._reserve_slot(store, f"{sched.name}:{slot_epoch}"):
-                        continue
-                    idempotency_key = f"cron:{sched.name}:{slot_key}"
-                    delay = random.uniform(0.0, sched.jitter_seconds) if sched.jitter_seconds > 0 else None
-                    await self._queue_service.enqueue(
-                        sched.task_name,
-                        delay_seconds=delay,
-                        idempotency_key=idempotency_key,
-                        **sched.kwargs,
-                    )
-                    enqueued_count += 1
+            if (
+                sched.parsed_cron is not None
+                and not cron_already_dispatched
+                and sched.parsed_cron.matches(current_dt, sched.timezone)
+            ):
+                if not await self._reserve_slot(store, f"{sched.name}:{slot_epoch}"):
+                    continue
+                idempotency_key = f"cron:{sched.name}:{slot_key}"
+                delay = random.uniform(0.0, sched.jitter_seconds) if sched.jitter_seconds > 0 else None
+                await self._queue_service.enqueue(
+                    sched.task_name,
+                    delay_seconds=delay,
+                    idempotency_key=idempotency_key,
+                    **sched.kwargs,
+                )
+                enqueued_count += 1
             if sched.interval_seconds is not None:
                 enqueued_count += await self._dispatch_interval_entry(
                     entry_key=sched.name,
@@ -345,6 +360,17 @@ class CronScheduler:
             slot=slot_key,
         )
         return enqueued_count
+
+    def next_tick_interval(self, default: float = 1.0) -> float:
+        """Return the effective tick gating interval in seconds, clamped by shorter interval schedules."""
+        interval = max(0.001, default)
+        for sched in self._schedules.values():
+            if sched.interval_seconds is not None and sched.interval_seconds < interval:
+                interval = sched.interval_seconds
+        task_interval = self._queue_service._min_task_interval_seconds
+        if task_interval is not None and task_interval < interval:
+            interval = task_interval
+        return max(0.001, interval)
 
     async def run(
         self,
@@ -411,12 +437,25 @@ class _RegisteredSchedule(msgspec.Struct, frozen=True, kw_only=True):
 
     name: str
     cron_expr: str | None
+    parsed_cron: CronExpression | None = None
     task_name: str
     timezone: str = "UTC"
     interval_seconds: float | None = None
     initial_delay_seconds: float = 0.0
     jitter_seconds: float = 0.0
     kwargs: dict[str, Any] = msgspec.field(default_factory=dict)
+
+
+@functools.lru_cache(maxsize=128)
+def _get_zoneinfo(tz_name: str) -> tzinfo:
+    if tz_name == "UTC":
+        return UTC
+    return ZoneInfo(tz_name)
+
+
+@functools.lru_cache(maxsize=512)
+def _parse_cron_expression(raw: str) -> CronExpression:
+    return CronExpression._parse_uncached(raw)
 
 
 def _resolve_task_name(task_ref: "str | Task[Any, Any] | TaskDef") -> str:

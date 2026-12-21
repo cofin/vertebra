@@ -7,7 +7,8 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use super::{
-    Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, is_object, raw_str, truthy,
+    Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, json_obj, map_str, map_u64,
+    non_empty_str, parse_object_args, parse_raw, raw_str, truthy,
 };
 
 #[derive(Deserialize)]
@@ -33,14 +34,13 @@ pub(super) struct ResponsesState {
 
 fn usage(value: Option<&Value>) -> Option<Usage> {
     let usage = value?.as_object()?;
-    let input = usage.get("input_tokens")?.as_u64()?;
-    let output = usage.get("output_tokens")?.as_u64()?;
+    let input = map_u64(usage, "input_tokens")?;
+    let output = map_u64(usage, "output_tokens")?;
     let detail = |outer: &str, inner: &str| {
         usage
             .get(outer)
             .and_then(Value::as_object)
-            .and_then(|d| d.get(inner))
-            .and_then(Value::as_u64)
+            .and_then(|d| map_u64(d, inner))
             .unwrap_or(0)
     };
     let reasoning = detail("output_tokens_details", "reasoning_tokens");
@@ -53,10 +53,6 @@ fn usage(value: Option<&Value>) -> Option<Usage> {
     })
 }
 
-fn str_field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
-    map.get(key).and_then(Value::as_str)
-}
-
 fn restore_reasoning(output: Vec<Value>, completed: &BTreeMap<i64, Value>) -> Vec<Value> {
     output
         .into_iter()
@@ -64,8 +60,8 @@ fn restore_reasoning(output: Vec<Value>, completed: &BTreeMap<i64, Value>) -> Ve
         .map(|(index, mut item)| {
             let done = completed.get(&(index as i64)).and_then(Value::as_object);
             if let (Value::Object(map), Some(done)) = (&mut item, done)
-                && str_field(map, "type") == Some("reasoning")
-                && str_field(done, "type") == Some("reasoning")
+                && map_str(map, "type") == Some("reasoning")
+                && map_str(done, "type") == Some("reasoning")
                 && map.get("id") == done.get("id")
                 && !map.get("encrypted_content").is_some_and(truthy)
                 && let Some(encrypted) = done.get("encrypted_content").filter(|v| truthy(v))
@@ -80,16 +76,16 @@ fn restore_reasoning(output: Vec<Value>, completed: &BTreeMap<i64, Value>) -> Ve
 fn output_text(items: &[Value]) -> String {
     let mut text = String::new();
     for item in items.iter().filter_map(Value::as_object) {
-        if str_field(item, "type") != Some("message") {
+        if map_str(item, "type") != Some("message") {
             continue;
         }
         let Some(contents) = item.get("content").and_then(Value::as_array) else {
             continue;
         };
         for content in contents.iter().filter_map(Value::as_object) {
-            match str_field(content, "type") {
-                Some("output_text") => text.push_str(str_field(content, "text").unwrap_or("")),
-                Some("refusal") => text.push_str(str_field(content, "refusal").unwrap_or("")),
+            match map_str(content, "type") {
+                Some("output_text") => text.push_str(map_str(content, "text").unwrap_or("")),
+                Some("refusal") => text.push_str(map_str(content, "refusal").unwrap_or("")),
                 _ => {}
             }
         }
@@ -106,22 +102,21 @@ fn tool_call(item: &Map<String, Value>) -> Result<ToolCall, ProviderError> {
         ));
     }
     let invalid = || ProviderError::Stream("Responses returned an invalid function call");
-    let call_id = str_field(item, "call_id")
+    let call_id = map_str(item, "call_id")
         .filter(|v| !v.is_empty())
         .ok_or_else(invalid)?;
-    let name = str_field(item, "name")
+    let name = map_str(item, "name")
         .filter(|v| !v.is_empty())
         .ok_or_else(invalid)?;
-    let arguments = str_field(item, "arguments").ok_or_else(invalid)?;
-    let not_object = || ProviderError::Stream("Responses function arguments must be a JSON object");
-    let parsed: &RawValue = serde_json::from_str(arguments).map_err(|_| not_object())?;
-    if !is_object(parsed.get().as_bytes()) {
-        return Err(not_object());
-    }
+    let arguments = map_str(item, "arguments").ok_or_else(invalid)?;
+    let arguments = parse_object_args(
+        arguments,
+        "Responses function arguments must be a JSON object",
+    )?;
     Ok(ToolCall {
         call_id: call_id.to_owned(),
         name: name.to_owned(),
-        arguments: parsed.get().as_bytes().to_vec(),
+        arguments,
     })
 }
 
@@ -132,15 +127,13 @@ impl ResponsesState {
         response: Option<&RawValue>,
         out: &mut Vec<Delta>,
     ) -> Result<Summary, ProviderError> {
-        let response: Map<String, Value> = response
-            .and_then(|r| serde_json::from_str(r.get()).ok())
-            .unwrap_or_default();
-        let status = str_field(&response, "status")
+        let response = json_obj(response);
+        let status = map_str(&response, "status")
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| kind.rsplit('.').next().unwrap_or(kind).to_owned());
         let usage = usage(response.get("usage"));
-        let model = str_field(&response, "model").map(str::to_owned);
+        let model = map_str(&response, "model").map(str::to_owned);
         if kind != "response.completed" || status != "completed" {
             return Ok(Summary {
                 finish_reason: Some(status),
@@ -157,7 +150,7 @@ impl ResponsesState {
         };
         let mut calls = Vec::new();
         for item in output.iter().filter_map(Value::as_object) {
-            if str_field(item, "type") == Some("function_call") {
+            if map_str(item, "type") == Some("function_call") {
                 calls.push(tool_call(item)?);
             }
         }
@@ -206,25 +199,20 @@ impl DialectState for ResponsesState {
         let kind = kind_owned.as_deref().or(event).unwrap_or("");
         match kind {
             "response.output_text.delta" | "response.refusal.delta" => {
-                if let Some(delta) = raw_str(parsed.delta).filter(|d| !d.is_empty()) {
+                if let Some(delta) = non_empty_str(parsed.delta) {
                     self.published.push_str(&delta);
                     out.push(Delta::text(delta));
                 }
             }
             "response.reasoning_summary_text.delta" => {
-                if let Some(delta) = raw_str(parsed.delta).filter(|d| !d.is_empty()) {
+                if let Some(delta) = non_empty_str(parsed.delta) {
                     out.push(Delta::thought(delta));
                 }
             }
             "response.output_item.done" => {
-                let index = parsed
-                    .output_index
-                    .and_then(|i| serde_json::from_str::<i64>(i.get()).ok())
+                let index: i64 = parse_raw(parsed.output_index)
                     .ok_or(ProviderError::Stream("Responses returned a stream error"))?;
-                let item = parsed
-                    .item
-                    .and_then(|i| serde_json::from_str::<Value>(i.get()).ok())
-                    .unwrap_or(Value::Null);
+                let item = parse_raw(parsed.item).unwrap_or(Value::Null);
                 self.items.insert(index, item);
             }
             "error" => return Err(ProviderError::Stream("Responses returned a stream error")),

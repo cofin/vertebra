@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAnyMethods, PyByteArray, PyBytes, PyString};
+use pyo3::types::{PyAnyMethods, PyBytes, PyString};
 use vertebra_core::broker::BrokerError;
 #[cfg(any(unix, windows))]
 use vertebra_core::broker::ShmLeaseTable;
@@ -45,15 +45,12 @@ pub fn stable_hash64(data: &Bound<'_, PyAny>) -> PyResult<u64> {
         let utf8 = s.to_str()?;
         return Ok(vertebra_core::broker::stable_hash64(utf8.as_bytes()));
     }
-    if let Ok(ba) = data.cast::<PyByteArray>() {
-        // SAFETY: GIL or immutable borrow within Python scope holds `ba` alive cleanly.
-        let bytes = unsafe { ba.as_bytes() };
-        return Ok(vertebra_core::broker::stable_hash64(bytes));
-    }
-    if let Ok(buf) = PyBuffer::<u8>::get(data)
-        && let Ok(vec) = buf.to_vec(data.py())
-    {
-        return Ok(vertebra_core::broker::stable_hash64(&vec));
+    if let Ok(buf) = PyBuffer::<u8>::get(data) {
+        let py = data.py();
+        // Snapshot because a read-only memoryview can still alias a mutable exporter.
+        if let Ok(vec) = buf.to_vec(py) {
+            return Ok(vertebra_core::broker::stable_hash64(&vec));
+        }
     }
     Err(pyo3::exceptions::PyTypeError::new_err(
         "stable_hash64 expects bytes, bytearray, memoryview, or str",
@@ -320,7 +317,7 @@ fn pubsub_publish_bytes(
     payload: &[u8],
     idempotency_key: Option<&str>,
 ) -> PyResult<Option<u64>> {
-    let is_shm = std::env::var("VERTEBRA_TRANSPORT_MODE").as_deref() == Ok("shm");
+    let is_shm = crate::transport::transport_mode_is_shm();
     if !is_shm && let Some(bridge) = vertebra_core::bridge::BatchBridge::get() {
         return Ok(bridge.publish_pubsub(topic, payload, idempotency_key));
     }
@@ -386,9 +383,8 @@ fn broker_err_to_py(err: BrokerError) -> PyErr {
     match err {
         BrokerError::InvalidCapacity
         | BrokerError::InvalidName { .. }
-        | BrokerError::InvalidPartition(_) => {
-            pyo3::exceptions::PyValueError::new_err(err.to_string())
-        }
+        | BrokerError::InvalidPartition(_)
+        | BrokerError::InvalidValue(_) => pyo3::exceptions::PyValueError::new_err(err.to_string()),
         BrokerError::RegionTooSmall { .. } | BrokerError::MisalignedRegion { .. } => {
             pyo3::exceptions::PyValueError::new_err(err.to_string())
         }
@@ -429,6 +425,26 @@ fn configure_max_tracked_segments(limit: Option<usize>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_readonly_alias_tracks_mutable_exporter() {
+        Python::attach(|py| {
+            let data = pyo3::types::PyByteArray::new(py, b"abc");
+            let view = pyo3::types::PyMemoryView::from(&data)
+                .unwrap()
+                .call_method0("toreadonly")
+                .unwrap();
+            assert_eq!(
+                stable_hash64(&view).unwrap(),
+                vertebra_core::broker::stable_hash64(b"abc")
+            );
+            data.set_item(0, b'x').unwrap();
+            assert_eq!(
+                stable_hash64(&view).unwrap(),
+                vertebra_core::broker::stable_hash64(b"xbc")
+            );
+        });
+    }
 
     #[test]
     fn shm_pubsub_message_over_reader_limit_raises_value_error() {

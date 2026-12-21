@@ -1125,9 +1125,9 @@ def get(
     cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP GET route."""
-    return _route(
-        "GET",
+    return route(
         path,
+        http_method="GET",
         name=name,
         include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
@@ -1170,9 +1170,9 @@ def post(
     cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP POST route."""
-    return _route(
-        "POST",
+    return route(
         path,
+        http_method="POST",
         name=name,
         include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
@@ -1215,9 +1215,9 @@ def put(
     cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP PUT route."""
-    return _route(
-        "PUT",
+    return route(
         path,
+        http_method="PUT",
         name=name,
         include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
@@ -1260,9 +1260,9 @@ def delete(
     cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP DELETE route."""
-    return _route(
-        "DELETE",
+    return route(
         path,
+        http_method="DELETE",
         name=name,
         include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
@@ -1305,9 +1305,9 @@ def patch(
     cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP PATCH route."""
-    return _route(
-        "PATCH",
+    return route(
         path,
+        http_method="PATCH",
         name=name,
         include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
@@ -1350,9 +1350,9 @@ def head(
     cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP HEAD route."""
-    return _route(
-        "HEAD",
+    return route(
         path,
+        http_method="HEAD",
         name=name,
         include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
@@ -1395,9 +1395,9 @@ def options(
     cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP OPTIONS route."""
-    return _route(
-        "OPTIONS",
+    return route(
         path,
+        http_method="OPTIONS",
         name=name,
         include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
@@ -1440,9 +1440,9 @@ def http_query(
     cache_key_builder: Callable[[Any], str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a function or Controller method as an HTTP QUERY route."""
-    return _route(
-        "QUERY",
+    return route(
         path,
+        http_method="QUERY",
         name=name,
         include_in_schema=include_in_schema,
         sync_to_thread=sync_to_thread,
@@ -1704,52 +1704,6 @@ def _merge_layer_auth_opt(
             raise ImproperConfigurationError(msg)
         merged["auth"] = auth
     return merged
-
-
-def _route(
-    method: str,
-    path: str,
-    *,
-    name: str | None = None,
-    include_in_schema: bool = True,
-    sync_to_thread: bool = False,
-    dependencies: DependencyInput = None,
-    guards: Sequence[Callable[..., Any]] | None = None,
-    middleware: "MiddlewareInput" = None,
-    tags: Sequence[str] = (),
-    status_code: int = 200,
-    media_type: str | None = None,
-    responses: ResponsesInput = None,
-    exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
-    opt: Mapping[str, Any] | None = None,
-    parameters: ParametersInput = None,
-    type_encoders: TypeEncodersInput = None,
-    auth: "AuthenticationPolicy | None" = None,
-    cache: CacheExpiration = False,
-    cache_key_builder: Callable[[Any], str] | None = None,
-) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Construct a route decorator attaching Route metadata to the target callable."""
-    return route(
-        path,
-        http_method=method,
-        name=name,
-        include_in_schema=include_in_schema,
-        sync_to_thread=sync_to_thread,
-        dependencies=dependencies,
-        guards=guards,
-        middleware=middleware,
-        tags=tags,
-        status_code=status_code,
-        media_type=media_type,
-        responses=responses,
-        exception_handlers=exception_handlers,
-        opt=opt,
-        parameters=parameters,
-        type_encoders=type_encoders,
-        auth=auth,
-        cache=cache,
-        cache_key_builder=cache_key_builder,
-    )
 
 
 def _websocket_route_builder(

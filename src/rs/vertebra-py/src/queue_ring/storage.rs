@@ -170,16 +170,28 @@ pub(super) struct ShmMutex<'a>(pub(super) &'a AtomicU32);
 
 impl<'a> ShmMutex<'a> {
     pub(super) fn lock(&self) -> ShmMutexGuard<'a> {
+        if self
+            .0
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return ShmMutexGuard(self.0);
+        }
         let mut spins = 0u32;
+        let mut contended = false;
         loop {
-            if self
+            if contended {
+                if self.0.swap(2, Ordering::Acquire) == 0 {
+                    return ShmMutexGuard(self.0);
+                }
+            } else if self
                 .0
                 .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
                 return ShmMutexGuard(self.0);
             }
-            if spins < 64 {
+            if !contended && spins < 64 {
                 spins += 1;
                 core::hint::spin_loop();
                 continue;
@@ -192,17 +204,20 @@ impl<'a> ShmMutex<'a> {
                         .compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed)
                         .is_ok())
             {
-                #[cfg(windows)]
-                {
-                    // `WaitOnAddress` is intra-process only on Windows; bound the wait slice to
-                    // 1 ms and yield so cross-process lock releases are observed promptly.
-                    let _ = wait_on_address_timeout(self.0, 2, Duration::from_millis(1));
-                    std::thread::yield_now();
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = wait_on_address_timeout(self.0, 2, Duration::from_millis(2));
-                }
+                contended = true;
+            } else {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                // `WaitOnAddress` is intra-process only on Windows; bound the wait slice to
+                // 1 ms and yield so cross-process lock releases are observed promptly.
+                let _ = wait_on_address_timeout(self.0, 2, Duration::from_millis(1));
+                std::thread::yield_now();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = wait_on_address_timeout(self.0, 2, Duration::from_millis(2));
             }
         }
     }
@@ -521,7 +536,16 @@ pub(super) fn open_or_create_ring(
             {
                 let seg_cap = usize::try_from(hdr.capacity).unwrap_or(0);
                 let seg_slot = usize::try_from(hdr.slot_bytes).unwrap_or(0);
-                let seg_layout = RingLayout::compute(seg_cap, seg_slot)?;
+                let seg_layout = match RingLayout::compute(seg_cap, seg_slot) {
+                    Ok(layout) => layout,
+                    Err(err) => {
+                        // SAFETY: `ptr` was mapped with `file_len`.
+                        unsafe {
+                            libc::munmap(ptr.as_ptr().cast(), file_len);
+                        }
+                        return Err(err);
+                    }
+                };
                 if file_len < seg_layout.total_bytes {
                     // SAFETY: `ptr` was mapped with `file_len`.
                     unsafe {

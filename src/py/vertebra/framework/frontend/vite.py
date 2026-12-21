@@ -1,7 +1,9 @@
 """Framework-neutral Vite asset manifest resolution, HMR tags, and client path helpers."""
 
+import contextvars
 import html
 import threading
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
@@ -71,7 +73,7 @@ class ViteConfig(msgspec.Struct, frozen=True, gc=False):
 class ViteBridge:
     """Resolve Vite manifest assets, HMR tags, and component fragments independently of the web framework."""
 
-    __slots__ = ("_config", "_early_hints", "_fragment_engine", "_manifest")
+    __slots__ = ("__weakref__", "_config", "_early_hints", "_fragment_engine", "_manifest")
 
     def __init__(
         self,
@@ -104,7 +106,10 @@ class ViteBridge:
 
     @property
     def early_hints(self) -> EarlyHintsSpec:
-        """Most recently resolved ``EarlyHintsSpec`` for 103 Early Hints emission."""
+        """Most recently resolved ``EarlyHintsSpec`` for the current task/context, falling back to the bridge default."""
+        for bridge_ref, spec in _VITE_EARLY_HINTS.get():
+            if bridge_ref() is self:
+                return spec
         return self._early_hints
 
     @property
@@ -160,7 +165,24 @@ class ViteBridge:
                 csp_nonce=nonce,
                 preload_dynamic=use_preload_dynamic,
             )
-            self._early_hints = resolved.early_hints
+            current_hints = _VITE_EARLY_HINTS.get()
+            new_hints = resolved.early_hints
+            if not current_hints:
+                _VITE_EARLY_HINTS.set(((weakref.ref(self), new_hints),))
+            else:
+                unchanged = False
+                for bridge_ref, spec in current_hints:
+                    if bridge_ref() is self:
+                        unchanged = spec == new_hints
+                        break
+                if not unchanged:
+                    kept = [
+                        (bridge_ref, spec)
+                        for bridge_ref, spec in current_hints
+                        if (target := bridge_ref()) is not None and target is not self
+                    ]
+                    kept.append((weakref.ref(self), new_hints))
+                    _VITE_EARLY_HINTS.set(tuple(kept))
             return resolved.to_html()
 
         prefix = self._config.asset_url.rstrip("/")
@@ -264,18 +286,12 @@ class VitePlugin(InitPlugin):
         app_config.state[engine_state_key] = self._bridge.fragment_engine
         if self._name == "default":
             app_config.state["vite_config"] = self._bridge.config
-            app_config.dependencies.setdefault(
-                ViteBridge,
-                Provider.value(self._bridge, key=ViteBridge, scope="app"),
-            )
-            app_config.dependencies.setdefault(
-                ViteConfig,
-                Provider.value(self._bridge.config, key=ViteConfig, scope="app"),
-            )
-            app_config.dependencies.setdefault(
-                FragmentEngine,
-                Provider.value(self._bridge.fragment_engine, key=FragmentEngine, scope="app"),
-            )
+            for dep_key, dep_val in (
+                (ViteBridge, self._bridge),
+                (ViteConfig, self._bridge.config),
+                (FragmentEngine, self._bridge.fragment_engine),
+            ):
+                app_config.dependencies.setdefault(dep_key, Provider.value(dep_val, key=dep_key, scope="app"))
         app_config.dependencies.setdefault(
             self._dependency_key,
             Provider.value(self._bridge, key=self._dependency_key, scope="app"),
@@ -378,6 +394,9 @@ def get_vertebra_client_vite_aliases() -> dict[str, str]:
     return aliases
 
 
+_VITE_EARLY_HINTS: Final[contextvars.ContextVar[tuple[tuple[weakref.ref[ViteBridge], EarlyHintsSpec], ...]]] = (
+    contextvars.ContextVar("vertebra_vite_early_hints", default=())
+)
 _VITE_BRIDGES_LOCK: Final[threading.Lock] = threading.Lock()
 _VITE_BRIDGES: dict[str, ViteBridge] = {}
 _DEFAULT_VITE_BRIDGE = ViteBridge()

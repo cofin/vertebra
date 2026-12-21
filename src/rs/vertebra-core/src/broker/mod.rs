@@ -150,6 +150,8 @@ pub enum BrokerError {
     PartitionsExhausted,
     #[error("invalid pool partition id: {0}")]
     InvalidPartition(u16),
+    #[error("{0}")]
+    InvalidValue(&'static str),
     #[error("shared memory segment in use by owner pid {owner_pid}")]
     SegmentInUse { owner_pid: u32 },
     #[error("shared memory segment not found")]

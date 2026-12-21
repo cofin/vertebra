@@ -1,6 +1,7 @@
 """Native static file and SPA serving plugins with Rust offload emission and Python fallback."""
 
 import html
+import os
 import re
 import urllib.parse
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -21,6 +22,7 @@ from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.routing.negotiation import rank_accepted_encodings
 from vertebra.framework.routing.router import Route
 from vertebra.server.offload import StaticMountOffloadSpec, register_middleware_stream_response
+from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra
@@ -114,6 +116,24 @@ def _validate_index_file(index_file: str) -> str:
     return index_file
 
 
+def _normalize_exclude_prefixes(raw_excludes: Any, *, owner: str) -> tuple[str, ...]:
+    """Validate and normalize a sequence of excluded URL prefixes."""
+    if isinstance(raw_excludes, str):
+        msg = f"{owner} exclude_prefixes must be a sequence of path prefixes, not a single string"
+        raise TypeError(msg)
+    return tuple(_normalize_url_prefix(prefix, field_name="exclude_prefixes", owner=owner) for prefix in raw_excludes)
+
+
+def _validate_cache_ages(immutable_max_age: int, default_max_age: int, *, owner: str) -> None:
+    """Validate that static cache max-age durations are non-negative."""
+    if immutable_max_age < 0:
+        msg = f"{owner} immutable_max_age must be >= 0"
+        raise ValueError(msg)
+    if default_max_age < 0:
+        msg = f"{owner} default_max_age must be >= 0"
+        raise ValueError(msg)
+
+
 class StaticFilesConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Immutable configuration for native static file serving and Rust offload."""
 
@@ -130,9 +150,7 @@ class StaticFilesConfig(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate path prefixes, coerce directories, and enforce cache duration bounds."""
-        normalized_path = _normalize_url_prefix(self.path, field_name="path")
-        msgspec.structs.force_setattr(self, "path", normalized_path)
-
+        msgspec.structs.force_setattr(self, "path", _normalize_url_prefix(self.path, field_name="path"))
         raw_dirs: Any = self.directories
         if isinstance(raw_dirs, (str, Path)):
             msg = "StaticFilesConfig directories must be a sequence of directory paths, not a single path"
@@ -142,22 +160,12 @@ class StaticFilesConfig(msgspec.Struct, frozen=True, kw_only=True):
             msg = "StaticFilesConfig directories must contain at least one directory"
             raise ValueError(msg)
         msgspec.structs.force_setattr(self, "directories", coerced_dirs)
-
-        raw_excludes: Any = self.exclude_prefixes
-        if isinstance(raw_excludes, str):
-            msg = "StaticFilesConfig exclude_prefixes must be a sequence of path prefixes, not a single string"
-            raise TypeError(msg)
-        normalized_excludes = tuple(
-            _normalize_url_prefix(prefix, field_name="exclude_prefixes") for prefix in raw_excludes
+        msgspec.structs.force_setattr(
+            self,
+            "exclude_prefixes",
+            _normalize_exclude_prefixes(self.exclude_prefixes, owner="StaticFilesConfig"),
         )
-        msgspec.structs.force_setattr(self, "exclude_prefixes", normalized_excludes)
-
-        if self.immutable_max_age < 0:
-            msg = "StaticFilesConfig immutable_max_age must be >= 0"
-            raise ValueError(msg)
-        if self.default_max_age < 0:
-            msg = "StaticFilesConfig default_max_age must be >= 0"
-            raise ValueError(msg)
+        _validate_cache_ages(self.immutable_max_age, self.default_max_age, owner="StaticFilesConfig")
 
     def to_offload_spec(self) -> StaticMountOffloadSpec:
         """Convert this configuration into a framework-neutral Rust static mount offload spec."""
@@ -249,13 +257,15 @@ def _resolve_safe_file(
     rel_path: str,
     *,
     follow_symlinks: bool,
+    pre_resolved: bool = False,
+    pre_validated: bool = False,
 ) -> tuple[Path, Path, str, Path] | None:
     """Resolve a validated relative path against configured directories with symlink confinement."""
-    normalized_rel = _validate_and_decode_rel_path(rel_path)
+    normalized_rel = rel_path if pre_validated else _validate_and_decode_rel_path(rel_path)
     if not normalized_rel:
         return None
     for directory in directories:
-        canonical_root = directory.resolve()
+        canonical_root = directory if pre_resolved else directory.resolve()
         logical_path = canonical_root / normalized_rel
         try:
             real_path = logical_path.resolve(strict=False)
@@ -474,47 +484,23 @@ def _stream_file_range(
     return _FileRangeStream(fh, length, chunk_size=chunk_size)
 
 
-def _build_file_response(
-    request: Request,
-    logical_path: Path,
-    real_path: Path,
-    rel_path: str,
-    *,
+_SPA_SHELL_CACHE_MAX = 64
+_SPA_SHELL_CACHE_MAX_BYTES = 512 * 1024
+_SPA_SHELL_CACHE: CopyOnWriteBoundedCache[tuple[Path, int, int, int, int, str | None], tuple[bytes, str]] = (
+    CopyOnWriteBoundedCache(maxsize=_SPA_SHELL_CACHE_MAX)
+)
+
+
+def _build_static_headers(
     config: "StaticFilesConfig | SPAConfig",
-    canonical_root: Path,
-    allow_immutable: bool = True,
-) -> Response:
-    """Build a 200, 206, 304, or 416 HTTP response for a resolved static asset.
-
-    Raises:
-        NotFoundException: The asset disappears before it can be stat-ed or read.
-    """
-    content_type = _mime_type_for(logical_path)
-    served_path = real_path
-    content_encoding: str | None = None
-
-    if config.precompressed:
-        sidecar = _negotiate_sidecar(
-            real_path,
-            logical_path,
-            canonical_root,
-            request.headers.get("accept-encoding"),
-            follow_symlinks=config.follow_symlinks,
-        )
-        if sidecar is not None:
-            served_path, content_encoding = sidecar
-
-    try:
-        stat_result = served_path.stat()
-    except OSError as exc:
-        raise NotFoundException from exc
-
-    mtime_secs = max(0, int(stat_result.st_mtime))
-    if content_encoding is not None:
-        etag = f'W/"{stat_result.st_size:x}-{mtime_secs:x}-{content_encoding}"'
-    else:
-        etag = f'W/"{stat_result.st_size:x}-{mtime_secs:x}"'
-
+    logical_path: Path,
+    rel_path: str,
+    etag: str,
+    content_encoding: str | None,
+    *,
+    allow_immutable: bool,
+) -> dict[str, str]:
+    """Assemble response headers for a static asset or cached SPA index shell."""
     if allow_immutable and is_fingerprinted_asset(rel_path):
         cache_control = f"public, max-age={config.immutable_max_age}, immutable"
     elif config.default_max_age > 0:
@@ -523,7 +509,7 @@ def _build_file_response(
         cache_control = "public, max-age=0, must-revalidate"
 
     header_map: dict[str, str] = {
-        "content-type": content_type,
+        "content-type": _mime_type_for(logical_path),
         "etag": etag,
         "cache-control": cache_control,
         "accept-ranges": "bytes",
@@ -544,16 +530,126 @@ def _build_file_response(
             header_map["vary"] = _append_vary_token(raw_value, "Accept-Encoding")
         else:
             header_map[lower_name] = raw_value
+    return header_map
+
+
+def _format_etag(file_size: int, mtime_secs: int, content_encoding: str | None) -> str:
+    """Format a weak HTTP ETag from file size, mtime seconds, and optional content encoding."""
+    if content_encoding is not None:
+        return f'W/"{file_size:x}-{mtime_secs:x}-{content_encoding}"'
+    return f'W/"{file_size:x}-{mtime_secs:x}"'
+
+
+def _build_file_response(
+    request: Request,
+    logical_path: Path,
+    real_path: Path,
+    rel_path: str,
+    *,
+    config: "StaticFilesConfig | SPAConfig",
+    canonical_root: Path,
+    allow_immutable: bool = True,
+    cache_small_body: bool = False,
+) -> Response:
+    """Build a 200, 206, 304, or 416 HTTP response for a resolved static asset.
+
+    Raises:
+        NotFoundException: The asset disappears before it can be stat-ed or read.
+    """
+    served_path = real_path
+    content_encoding: str | None = None
+
+    if config.precompressed:
+        sidecar = _negotiate_sidecar(
+            real_path,
+            logical_path,
+            canonical_root,
+            request.headers.get("accept-encoding"),
+            follow_symlinks=config.follow_symlinks,
+        )
+        if sidecar is not None:
+            served_path, content_encoding = sidecar
+
+    try:
+        stat_result = served_path.stat()
+    except OSError as exc:
+        raise NotFoundException from exc
+
+    file_size = stat_result.st_size
+    range_header = request.headers.get("range")
+    cached_body: bytes | None = None
+    etag: str | None = None
+
+    use_shell_cache = cache_small_body and range_header is None and file_size <= _SPA_SHELL_CACHE_MAX_BYTES
+    if use_shell_cache:
+        cache_key = (
+            served_path,
+            stat_result.st_dev,
+            stat_result.st_ino,
+            stat_result.st_mtime_ns,
+            file_size,
+            content_encoding,
+        )
+        hit = _SPA_SHELL_CACHE.get(cache_key)
+        if hit is not None:
+            cached_body, etag = hit
+
+    if etag is None:
+        etag = _format_etag(file_size, max(0, int(stat_result.st_mtime)), content_encoding)
+
+    header_map = _build_static_headers(
+        config,
+        logical_path,
+        rel_path,
+        etag,
+        content_encoding,
+        allow_immutable=allow_immutable,
+    )
 
     if_none_match = request.headers.get("if-none-match")
     if if_none_match is not None and _etag_matches(if_none_match, etag):
         return Response(304, b"", list(header_map.items()), request.request_id)
 
-    file_size = stat_result.st_size
     is_head = request.method.upper() == "HEAD"
-    range_header = request.headers.get("range")
-    parsed_range = _parse_byte_range(range_header, file_size) if range_header is not None else None
+    if cached_body is not None:
+        header_map["content-length"] = str(len(cached_body))
+        return Response(200, b"" if is_head else cached_body, list(header_map.items()), request.request_id)
 
+    if use_shell_cache and not is_head:
+        try:
+            with served_path.open("rb") as fh:
+                fd_stat = os.fstat(fh.fileno())
+                if fd_stat.st_size <= _SPA_SHELL_CACHE_MAX_BYTES:
+                    fd_key = (
+                        served_path,
+                        fd_stat.st_dev,
+                        fd_stat.st_ino,
+                        fd_stat.st_mtime_ns,
+                        fd_stat.st_size,
+                        content_encoding,
+                    )
+                    fd_hit = _SPA_SHELL_CACHE.get(fd_key)
+                    if fd_hit is not None:
+                        cached_body, fd_etag = fd_hit
+                    else:
+                        cached_body = fh.read()
+                        fd_etag = _format_etag(fd_stat.st_size, max(0, int(fd_stat.st_mtime)), content_encoding)
+                        if len(cached_body) == fd_stat.st_size:
+                            _SPA_SHELL_CACHE.set(fd_key, (cached_body, fd_etag))
+                else:
+                    file_size = fd_stat.st_size
+                    fd_etag = _format_etag(file_size, max(0, int(fd_stat.st_mtime)), content_encoding)
+        except OSError as exc:
+            raise NotFoundException from exc
+        if fd_etag != etag:
+            header_map["etag"] = fd_etag
+            if if_none_match is not None and _etag_matches(if_none_match, fd_etag):
+                return Response(304, b"", list(header_map.items()), request.request_id)
+        if cached_body is not None:
+            header_map["content-length"] = str(len(cached_body))
+            return Response(200, cached_body, list(header_map.items()), request.request_id)
+
+    parsed_range = _parse_byte_range(range_header, file_size) if range_header is not None else None
     if parsed_range == "unsatisfiable":
         unsatisfiable_headers = [
             ("content-range", f"bytes */{file_size}"),
@@ -591,6 +687,55 @@ def _build_file_response(
         raise
 
 
+def _match_static_request_path(
+    req_path: str,
+    mount_path: str,
+    exclude_prefixes: tuple[str, ...],
+) -> tuple[str, str] | None:
+    """Match, validate, and check exclusions for a static/SPA request path, returning ``(cleaned, canonical_path)``."""
+    raw_rel = _match_prefix(req_path, mount_path)
+    if raw_rel is None or _is_excluded(req_path, exclude_prefixes):
+        return None
+    try:
+        cleaned = _validate_and_decode_rel_path(raw_rel)
+    except _BlockedStaticPath as exc:
+        raise NotFoundException from exc
+    canonical_path = _canonical_static_path(mount_path, cleaned)
+    if _is_excluded(canonical_path, exclude_prefixes):
+        return None
+    return cleaned, canonical_path
+
+
+def _serve_disk_spa_index(
+    request: Request,
+    directories: tuple[Path, ...],
+    config: "SPAConfig",
+) -> Response | None:
+    """Resolve and serve the configured disk SPA index file using the non-nonce shell cache."""
+    try:
+        index_resolved = _resolve_safe_file(
+            directories,
+            config.index_file,
+            follow_symlinks=config.follow_symlinks,
+            pre_resolved=True,
+        )
+    except _BlockedStaticPath as exc:
+        raise NotFoundException from exc
+    if index_resolved is None:
+        return None
+    logical_path, real_path, resolved_rel, canonical_root = index_resolved
+    return _build_file_response(
+        request,
+        logical_path,
+        real_path,
+        resolved_rel,
+        config=config,
+        canonical_root=canonical_root,
+        allow_immutable=False,
+        cache_small_body=True,
+    )
+
+
 class _StaticFilesMiddleware:
     """Python fallback static file middleware.
 
@@ -601,9 +746,9 @@ class _StaticFilesMiddleware:
     rust_offloaded: ClassVar[bool] = True
 
     def __init__(self, config: StaticFilesConfig) -> None:
-        """Bind a validated ``StaticFilesConfig`` and cache coerced directory paths."""
+        """Bind a validated ``StaticFilesConfig`` and pre-resolve canonical directory roots."""
         self._config = config
-        self._directories: tuple[Path, ...] = tuple(Path(d) for d in config.directories)
+        self._directories: tuple[Path, ...] = tuple(Path(d).resolve() for d in config.directories)
 
     async def __call__(self, request: Request, call_next: "NextHandler") -> Response:
         """Serve matching static files or delegate non-matching requests to ``call_next``.
@@ -614,24 +759,18 @@ class _StaticFilesMiddleware:
         if request.method.upper() not in ("GET", "HEAD"):
             return await call_next(request)
         req_path = request.path.split("?", 1)[0]
-        raw_rel = _match_prefix(req_path, self._config.path)
-        if raw_rel is None or _is_excluded(req_path, self._config.exclude_prefixes):
+        matched = _match_static_request_path(req_path, self._config.path, self._config.exclude_prefixes)
+        if matched is None:
             return await call_next(request)
-
-        try:
-            normalized_rel = _validate_and_decode_rel_path(raw_rel)
-        except _BlockedStaticPath as exc:
-            raise NotFoundException from exc
-
-        canonical_path = _canonical_static_path(self._config.path, normalized_rel)
-        if _is_excluded(canonical_path, self._config.exclude_prefixes):
-            return await call_next(request)
+        normalized_rel, _ = matched
 
         try:
             resolved = _resolve_safe_file(
                 self._directories,
-                raw_rel,
+                normalized_rel,
                 follow_symlinks=self._config.follow_symlinks,
+                pre_resolved=True,
+                pre_validated=True,
             )
             if resolved is None and self._config.html_mode:
                 index_rel = f"{normalized_rel}/index.html" if normalized_rel else "index.html"
@@ -639,6 +778,7 @@ class _StaticFilesMiddleware:
                     self._directories,
                     index_rel,
                     follow_symlinks=self._config.follow_symlinks,
+                    pre_resolved=True,
                 )
         except _BlockedStaticPath as exc:
             raise NotFoundException from exc
@@ -702,25 +842,18 @@ class SPAConfig(msgspec.Struct, frozen=True, kw_only=True):
     def __post_init__(self) -> None:
         """Validate path prefixes, index file, root id, cache durations, and coerce directory."""
         msgspec.structs.force_setattr(self, "directory", Path(self.directory))
-        normalized_path = _normalize_url_prefix(self.path, field_name="path", owner="SPAConfig")
-        msgspec.structs.force_setattr(self, "path", normalized_path)
-        _validate_index_file(self.index_file)
-
-        raw_excludes: Any = self.exclude_prefixes
-        if isinstance(raw_excludes, str):
-            msg = "SPAConfig exclude_prefixes must be a sequence of path prefixes, not a single string"
-            raise TypeError(msg)
-        normalized_excludes = tuple(
-            _normalize_url_prefix(prefix, field_name="exclude_prefixes", owner="SPAConfig") for prefix in raw_excludes
+        msgspec.structs.force_setattr(
+            self,
+            "path",
+            _normalize_url_prefix(self.path, field_name="path", owner="SPAConfig"),
         )
-        msgspec.structs.force_setattr(self, "exclude_prefixes", normalized_excludes)
-
-        if self.immutable_max_age < 0:
-            msg = "SPAConfig immutable_max_age must be >= 0"
-            raise ValueError(msg)
-        if self.default_max_age < 0:
-            msg = "SPAConfig default_max_age must be >= 0"
-            raise ValueError(msg)
+        _validate_index_file(self.index_file)
+        msgspec.structs.force_setattr(
+            self,
+            "exclude_prefixes",
+            _normalize_exclude_prefixes(self.exclude_prefixes, owner="SPAConfig"),
+        )
+        _validate_cache_ages(self.immutable_max_age, self.default_max_age, owner="SPAConfig")
         if not _ROOT_ID_RE.fullmatch(self.root_id):
             msg = f"SPAConfig root_id must match ^[A-Za-z][A-Za-z0-9:._-]*$, got {self.root_id!r}"
             raise ValueError(msg)
@@ -802,7 +935,7 @@ class _SPAMiddleware:
         self._config = plugin.config
         self._manifest = plugin.manifest
         self._offloads_html = self._manifest is None and self._config.index_file == "index.html"
-        self._directories: tuple[Path, ...] = (Path(self._config.directory),)
+        self._directories: tuple[Path, ...] = (Path(self._config.directory).resolve(),)
 
     def bind_app(self, app: "Vertebra") -> None:
         """Bind the owning ``Vertebra`` application's live mount registry for mount-prefix detection."""
@@ -818,25 +951,19 @@ class _SPAMiddleware:
         if request.method.upper() not in ("GET", "HEAD"):
             return await call_next(request)
         req_path = request.path.split("?", 1)[0]
-        raw_rel = _match_prefix(req_path, self._config.path)
-        if raw_rel is None or _is_excluded(req_path, self._config.exclude_prefixes):
+        matched = _match_static_request_path(req_path, self._config.path, self._config.exclude_prefixes)
+        if matched is None:
             return await call_next(request)
-
-        try:
-            cleaned = _validate_and_decode_rel_path(raw_rel)
-        except _BlockedStaticPath as exc:
-            raise NotFoundException from exc
-
-        canonical_path = _canonical_static_path(self._config.path, cleaned)
-        if _is_excluded(canonical_path, self._config.exclude_prefixes):
-            return await call_next(request)
+        cleaned, canonical_path = matched
 
         try:
             if cleaned and not (self._manifest is not None and cleaned == self._config.index_file):
                 resolved = _resolve_safe_file(
                     self._directories,
-                    raw_rel,
+                    cleaned,
                     follow_symlinks=self._config.follow_symlinks,
+                    pre_resolved=True,
+                    pre_validated=True,
                 )
             else:
                 resolved = None
@@ -866,27 +993,8 @@ class _SPAMiddleware:
         ):
             return response
 
-        try:
-            index_resolved = _resolve_safe_file(
-                self._directories,
-                self._config.index_file,
-                follow_symlinks=self._config.follow_symlinks,
-            )
-        except _BlockedStaticPath as exc:
-            raise NotFoundException from exc
-
-        if index_resolved is None:
-            return response
-        logical_path, real_path, resolved_rel, canonical_root = index_resolved
-        return _build_file_response(
-            request,
-            logical_path,
-            real_path,
-            resolved_rel,
-            config=self._config,
-            canonical_root=canonical_root,
-            allow_immutable=False,
-        )
+        index_response = _serve_disk_spa_index(request, self._directories, self._config)
+        return index_response if index_response is not None else response
 
     def _matches_registered_mount(self, request: Request, req_path: str, canonical_path: str) -> bool:
         """Return True when ``req_path`` or ``canonical_path`` falls under any registered app mount."""
@@ -906,7 +1014,7 @@ class _SPAMiddleware:
 class SPAPlugin(InitPlugin):
     """Native Vertebra plugin serving Single Page Applications with optional AssetManifest shells."""
 
-    __slots__ = ("_config", "_manifest", "_offloads_html", "_resolved_entry")
+    __slots__ = ("_cached_shell", "_canonical_dirs", "_config", "_manifest", "_offloads_html", "_resolved_entry")
 
     def __init__(self, config: SPAConfig) -> None:
         """Initialize the SPA plugin, loading and validating any configured ``AssetManifest``."""
@@ -947,6 +1055,8 @@ class SPAPlugin(InitPlugin):
         self._manifest = manifest
         self._resolved_entry = resolved_entry
         self._offloads_html = self._manifest is None and config.index_file == "index.html"
+        self._canonical_dirs: tuple[Path, ...] = (Path(config.directory).resolve(),)
+        self._cached_shell: tuple[bytes, EarlyHintsSpec] | None = None
 
     @property
     def config(self) -> SPAConfig:
@@ -963,6 +1073,8 @@ class SPAPlugin(InitPlugin):
         if self._manifest is None or self._resolved_entry is None:
             msg = "SPAPlugin.render_shell requires SPAConfig.manifest"
             raise RuntimeError(msg)
+        if not csp_nonce and self._cached_shell is not None:
+            return self._cached_shell
         asset_url = (
             self._config.asset_url
             if self._config.asset_url is not None
@@ -989,7 +1101,10 @@ class SPAPlugin(InitPlugin):
             "</body>\n"
             "</html>\n"
         )
-        return doc.encode("utf-8"), resolved.early_hints
+        result = (doc.encode("utf-8"), resolved.early_hints)
+        if not csp_nonce:
+            self._cached_shell = result
+        return result
 
     def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register the Rust offload spec, Python fallback middleware, and dynamic shell routes when needed."""
@@ -1007,47 +1122,26 @@ class SPAPlugin(InitPlugin):
         catchall_path = "/{spa_path:path}" if mount_path == "/" else f"{mount_path}/{{spa_path:path}}"
         existing_routes = app.routes
         for method in ("GET", "HEAD"):
-            root_claimed = any(
-                route.path == mount_path and route.method.upper() in {method, "ANY"} for route in existing_routes
-            )
-            if not root_claimed:
-                app.register(
-                    Route(
-                        method=method,
-                        path=mount_path,
-                        handler=self._handle_dynamic_shell,
-                        include_in_schema=False,
+            for route_path in (mount_path, catchall_path):
+                if not any(
+                    route.path == route_path and route.method.upper() in {method, "ANY"} for route in existing_routes
+                ):
+                    app.register(
+                        Route(
+                            method=method,
+                            path=route_path,
+                            handler=self._handle_dynamic_shell,
+                            include_in_schema=False,
+                        )
                     )
-                )
-            catchall_claimed = any(
-                route.path == catchall_path and route.method.upper() in {method, "ANY"} for route in existing_routes
-            )
-            if not catchall_claimed:
-                app.register(
-                    Route(
-                        method=method,
-                        path=catchall_path,
-                        handler=self._handle_dynamic_shell,
-                        include_in_schema=False,
-                    )
-                )
 
     def _handle_dynamic_shell(self, request: Request) -> Response:
         """Render a manifest shell or serve a custom disk index file for eligible SPA fallback requests."""
         req_path = request.path.split("?", 1)[0]
-        if _is_excluded(req_path, self._config.exclude_prefixes):
+        matched = _match_static_request_path(req_path, self._config.path, self._config.exclude_prefixes)
+        if matched is None:
             raise NotFoundException
-        rel_path = _match_prefix(req_path, self._config.path)
-        if rel_path is None:
-            raise NotFoundException
-        try:
-            cleaned = _validate_and_decode_rel_path(rel_path)
-        except _BlockedStaticPath as exc:
-            raise NotFoundException from exc
-
-        canonical_path = _canonical_static_path(self._config.path, cleaned)
-        if _is_excluded(canonical_path, self._config.exclude_prefixes):
-            raise NotFoundException
+        cleaned, _ = matched
 
         is_manifest_index = self._manifest is not None and cleaned == self._config.index_file
         if cleaned != "" and not is_manifest_index and not _accepts_spa_fallback(cleaned, request.headers):
@@ -1069,27 +1163,14 @@ class SPAPlugin(InitPlugin):
                 header_map["link"] = early_hints.to_link_header()
                 request.state["early_hints"] = early_hints
             header_map["content-length"] = str(len(body))
-            if request.method.upper() == "HEAD":
-                return Response(200, b"", list(header_map.items()), request.request_id)
-            return Response(200, body, list(header_map.items()), request.request_id)
-
-        try:
-            index_resolved = _resolve_safe_file(
-                (Path(self._config.directory),),
-                self._config.index_file,
-                follow_symlinks=self._config.follow_symlinks,
+            return Response(
+                200,
+                b"" if request.method.upper() == "HEAD" else body,
+                list(header_map.items()),
+                request.request_id,
             )
-        except _BlockedStaticPath as exc:
-            raise NotFoundException from exc
-        if index_resolved is None:
+
+        index_response = _serve_disk_spa_index(request, self._canonical_dirs, self._config)
+        if index_response is None:
             raise NotFoundException
-        logical_path, real_path, resolved_rel, canonical_root = index_resolved
-        return _build_file_response(
-            request,
-            logical_path,
-            real_path,
-            resolved_rel,
-            config=self._config,
-            canonical_root=canonical_root,
-            allow_immutable=False,
-        )
+        return index_response

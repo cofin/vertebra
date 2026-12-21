@@ -3,7 +3,9 @@
 import asyncio
 import dataclasses
 import datetime
+import sqlite3
 from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
+from pathlib import Path
 from typing import Annotated, Any
 
 import msgspec
@@ -65,6 +67,8 @@ from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta, TurnRequest
 from vertebra.cache import AsyncCacheStore
+from vertebra.extensions.sqlspec import SQLSpecPlugin
+from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig, SQLiteSyncDriver
 from vertebra.framework import Vertebra
 from vertebra.framework.di import (
     Dependency,
@@ -1580,4 +1584,136 @@ async def test_mcp_core_dynamic_async_skill_source_per_request_isolation_and_wel
     stateless_read = await binding.read_resource({"uri": "skill://globex-runbook/notes/ops.txt"}, globex_ctx)
     assert stateless_read["contents"][0]["text"] == "globex-only"
 
+    await core.aclose()
+
+
+async def test_mcp_tool_is_error_and_output_schema_mismatch_rollback_sqlspec_session(
+    tmp_path: Path,
+) -> None:
+    """ToolCallOutput(isError=True) and outputSchema mismatch set response_status=500 inside DIContext and roll back SQLSpec."""
+    db_path = tmp_path / "mcp_rollback.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE items (name TEXT NOT NULL)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    observed_statuses: list[int | None] = []
+
+    def track_status(di_ctx: DIContext) -> Generator[str]:
+        try:
+            yield "tracked"
+        finally:
+            observed_statuses.append(di_ctx.response_status)
+
+    @mcp_tool(name="insert_error")
+    def insert_error(
+        session: Annotated[SQLiteSyncDriver, Dependency("db_session")],
+        _tracker: Annotated[str, Dependency("status_tracker")],
+    ) -> ToolCallOutput:
+        session.begin()
+        session.execute("INSERT INTO items (name) VALUES (?)", ("rolled-back-error",))
+        return ToolCallOutput(content=(TextContent(text="domain error"),), isError=True)
+
+    def insert_bad_schema(
+        session: Annotated[SQLiteSyncDriver, Dependency("db_session")],
+        _tracker: Annotated[str, Dependency("status_tracker")],
+    ) -> Any:
+        session.begin()
+        session.execute("INSERT INTO items (name) VALUES (?)", ("rolled-back-schema",))
+        return "not-an-object"
+
+    @mcp_tool(name="insert_ok")
+    def insert_ok(
+        session: Annotated[SQLiteSyncDriver, Dependency("db_session")],
+        _tracker: Annotated[str, Dependency("status_tracker")],
+    ) -> dict[str, bool]:
+        session.begin()
+        session.execute("INSERT INTO items (name) VALUES (?)", ("committed-ok",))
+        return {"ok": True}
+
+    sql_config = SQLiteSyncConfig(
+        connection_config={"database": str(db_path)},
+        extension_config={"vertebra": {"commit_mode": "autocommit", "session_key": "db_session"}},
+        share_pool=False,
+    )
+    agent_plugin = AgentPlugin(
+        AgentPluginConfig(mcp=MCPConfig(server_name="sqlspec-rollback-test")),
+        tools=[
+            insert_error,
+            Tool(
+                insert_bad_schema,
+                name="insert_bad_schema",
+                output_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
+            ),
+            insert_ok,
+        ],
+    )
+    app = Vertebra(
+        dependencies={"status_tracker": Provider(track_status, key="status_tracker", scope="request")},
+        plugins=[SQLSpecPlugin(config=sql_config), agent_plugin],
+    )
+    assert agent_plugin.mcp_service is not None
+
+    try:
+        err_res = await rpc_payload(agent_plugin.mcp_service, "tools/call", {"name": "insert_error", "arguments": {}})
+        assert err_res["result"]["isError"] is True
+
+        schema_res = await rpc_payload(
+            agent_plugin.mcp_service, "tools/call", {"name": "insert_bad_schema", "arguments": {}}
+        )
+        assert schema_res["result"]["isError"] is True
+
+        ok_res = await rpc_payload(agent_plugin.mcp_service, "tools/call", {"name": "insert_ok", "arguments": {}})
+        assert ok_res["result"]["isError"] is False
+        assert ok_res["result"]["structuredContent"] == {"ok": True}
+
+        assert observed_statuses == [500, 500, None]
+    finally:
+        await app.shutdown()
+
+    verify_conn = sqlite3.connect(db_path)
+    try:
+        rows = verify_conn.execute("SELECT name FROM items ORDER BY name").fetchall()
+    finally:
+        verify_conn.close()
+    assert rows == [("committed-ok",)]
+
+
+async def test_mcp_tool_di_bindings_cached_and_invalidated_on_provider_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated DI tool calls reuse cached bindings and invalidate when registry providers change."""
+    registry = DIRegistry()
+    registry.register("greeting", lambda: "hello", scope="app")
+    core = MCPCore(di_registry=registry)
+
+    @tool(name="greet")
+    def greet(name: str, greeting: Annotated[str, Dependency("greeting")]) -> str:
+        return f"{greeting}, {name}"
+
+    core.registry.register_tool(greet)
+
+    resolve_calls = 0
+    original_resolve = DIRegistry.resolve_callable_bindings
+
+    def _counting_resolve(self: DIRegistry, *args: Any, **kwargs: Any) -> Any:
+        nonlocal resolve_calls
+        if args and args[0] is greet.fn:
+            resolve_calls += 1
+        return original_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(DIRegistry, "resolve_callable_bindings", _counting_resolve)
+
+    first = await core.handle_tool_call({"name": "greet", "arguments": {"name": "world"}})
+    second = await core.handle_tool_call({"name": "greet", "arguments": {"name": "again"}})
+    assert first["content"][0]["text"] == "hello, world"
+    assert second["content"][0]["text"] == "hello, again"
+    assert resolve_calls == 1
+
+    registry.register("extra", lambda: "v2", scope="request")
+    third = await core.handle_tool_call({"name": "greet", "arguments": {"name": "rebuilt"}})
+    assert third["content"][0]["text"] == "hello, rebuilt"
+    assert resolve_calls == 2
     await core.aclose()

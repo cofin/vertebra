@@ -213,8 +213,9 @@ impl Dispatcher {
         }
     }
 
-    /// Complete multiple requests with grouped per-shard locks, sending outside locks.
-    pub fn complete_many(&self, responses: Vec<(u64, PendingResponse)>) {
+    /// Complete multiple requests with grouped per-shard locks, draining `responses`
+    /// while preserving its allocation and sending outside locks.
+    pub fn complete_many(&self, responses: &mut Vec<(u64, PendingResponse)>) {
         match &self.backend {
             DispatchBackend::Shm(shm) => {
                 shm.complete_many(responses);
@@ -222,7 +223,9 @@ impl Dispatcher {
             DispatchBackend::Bridge(bridge) => {
                 bridge.complete_many(responses);
             }
-            DispatchBackend::Direct(_) => {}
+            DispatchBackend::Direct(_) => {
+                responses.clear();
+            }
         }
     }
 

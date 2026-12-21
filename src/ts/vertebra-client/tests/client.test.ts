@@ -30,7 +30,10 @@ function staticModules(entry: string): Map<string, string> {
 
 describe.runIf(existsSync(dist))("built client", () => {
   it("packs every declared JavaScript entry and declaration without source maps or decorator helpers", () => {
-    expect(Object.keys(manifest.exports)).toHaveLength(19);
+    expect(Object.keys(manifest.exports)).toHaveLength(24);
+    for (const subpath of ["./agent/mcp", "./agent/a2a", "./agent/a2ui", "./agent/stream", "./agent/workflow"]) {
+      expect(manifest.exports).toHaveProperty(subpath);
+    }
     for (const entry of Object.values(manifest.exports)) {
       for (const relative of [entry.import, entry.types]) {
         const built = path.resolve(packageDir, relative);
@@ -1332,5 +1335,21 @@ describe("HttpClient replay safety and CSRF policy", () => {
     seenCsrf.length = 0;
     await bearerClient.call("POST", "/items", { a: 1 }, { requireBearer: true });
     expect(seenCsrf).toEqual([null]);
+  });
+
+  it("preserves unsafe 64-bit X-Request-ID integers as strings while parsing safe integers", async () => {
+    const unsafeId = "9007199254740993";
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(Response.json({ ok: 1 }, { headers: { "X-Request-ID": unsafeId } }))
+        .mockResolvedValueOnce(Response.json({ ok: 2 }, { headers: { "X-Request-ID": "42" } })),
+    );
+    const client = new HttpClient({ baseURL: "https://api.test", retry: { maxAttempts: 0 } });
+    const big = await client.callWithResponse("GET", "/big");
+    expect(big.requestId).toBe(unsafeId);
+    const small = await client.callWithResponse("GET", "/small");
+    expect(small.requestId).toBe(42);
   });
 });

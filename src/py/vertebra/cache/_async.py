@@ -1,15 +1,9 @@
 """Asynchronous framework-neutral cache store across memory, SHM, Valkey, Redis, object storage, and SQL."""
 
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, cast
 
 from vertebra.cache import keys as _keys
-from vertebra.cache._sql import (
-    _AsyncSqlBackend,
-    _build_async_sql_from_sync,
-    _open_async_sql_driver,
-    _SyncSqlBackend,
-    get_sql_dialect,
-)
+from vertebra.cache._sql import _AsyncSqlBackend, _build_async_sql_from_sync, _SyncSqlBackend
 from vertebra.cache._sync import SyncCacheStore, _BaseCacheStore
 from vertebra.cache.backends import (
     _AsyncCacheBackend,
@@ -17,15 +11,12 @@ from vertebra.cache.backends import (
     _AsyncObjectBackend,
     _AsyncRespBackend,
     _AsyncSharedBackend,
-    _BaseSharedBackend,
 )
-from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 
     from vertebra._vertebra import LeaseBroker
-    from vertebra.cache._memory import _MemoryState
     from vertebra.cache._types import CacheStats
     from vertebra.db.adapters.redis import AsyncRedisDriver
     from vertebra.db.adapters.valkey import AsyncValkeyDriver
@@ -88,7 +79,7 @@ class AsyncCacheStore(_BaseCacheStore):
             ValueError: When ``url``, ``l1_url``, ``capacity``, ``key_prefix``, or SHM size bounds are invalid.
             MissingDependencyError: When required optional native modules are unavailable.
         """
-        self._initialize(
+        self._init_store(
             url=url,
             l1_url=l1_url,
             capacity=capacity,
@@ -97,9 +88,7 @@ class AsyncCacheStore(_BaseCacheStore):
             max_value_bytes=max_value_bytes,
             arena_bytes=arena_bytes,
             broker=broker,
-            _clock=_clock,
-            shared_state=None,
-            l1_store=None,
+            clock=_clock,
         )
 
     @classmethod
@@ -156,42 +145,16 @@ class AsyncCacheStore(_BaseCacheStore):
         _clock: "Callable[[], float] | None" = None,
     ) -> Self:
         """Create an ``AsyncCacheStore`` backed by an existing asynchronous ``vertebra.db`` SQL driver."""
-        raw_dialect = getattr(driver, "dialect", None)
-        if not isinstance(raw_dialect, str):
-            msg = "SQL driver must expose a string 'dialect' attribute"
-            raise ValueError(msg)
-        dialect = get_sql_dialect(raw_dialect)
-        validated_table = _keys._validate_sql_table(table)
-        url = f"{dialect.name}://from-driver?table={validated_table}"
-        instance = cls.__new__(cls)
-        _, validated_prefix = instance._init_common(
-            url=url,
+        return cls._from_sql_driver_common(
+            driver,
             l1_url=l1_url,
+            table=table,
             capacity=capacity,
             default_ttl=default_ttl,
             key_prefix=key_prefix,
             clock=_clock,
+            backend_cls=_AsyncSqlBackend,
         )
-        instance._bind_backend(
-            _AsyncSqlBackend(
-                driver,
-                dialect=dialect,
-                table=validated_table,
-                key_prefix=validated_prefix,
-                default_ttl=default_ttl,
-                capacity=capacity,
-                clock=instance._clock,
-            )
-        )
-        if l1_url is not None:
-            instance._l1 = cls(
-                l1_url,
-                capacity=capacity,
-                default_ttl=default_ttl,
-                key_prefix=validated_prefix,
-                _clock=_clock,
-            )
-        return instance
 
     def l1_snapshot(self) -> dict[str, tuple[bytes, float | None]]:
         """Return live prefixed keys and their local values and deadlines in LRU order."""
@@ -251,7 +214,7 @@ class AsyncCacheStore(_BaseCacheStore):
         if isinstance(sync_store._backend, _SyncSqlBackend):
             instance._init_sql_from_sync(sync_store, sync_store._backend, l1_store=l1_store)
             return instance
-        instance._initialize(
+        instance._init_store(
             url=sync_store._url,
             l1_url=sync_store._l1_url,
             capacity=sync_store._capacity,
@@ -260,7 +223,7 @@ class AsyncCacheStore(_BaseCacheStore):
             max_value_bytes=sync_store._max_value_bytes,
             arena_bytes=sync_store._arena_bytes,
             broker=sync_store._broker,
-            _clock=sync_store._raw_clock,
+            clock=sync_store._raw_clock,
             shared_state=sync_store._state,
             l1_store=l1_store,
         )
@@ -279,7 +242,7 @@ class AsyncCacheStore(_BaseCacheStore):
         if hit is None:
             return None
         value, remaining_ttl = hit
-        if self._l1._scheme != "shm" or len(value) <= self._l1._shm_max_value_bytes:
+        if not self._should_evict_l1(value, remaining_ttl):
             await self._l1.set(key, value, ttl=remaining_ttl)
         return value
 
@@ -289,10 +252,9 @@ class AsyncCacheStore(_BaseCacheStore):
         if effective_ttl is not None and effective_ttl <= 0:
             await self.delete(key)
             return
-
         await self._set(key, value, effective_ttl)
         if self._l1 is not None:
-            if self._l1._scheme == "shm" and len(value) > self._l1._shm_max_value_bytes:
+            if self._should_evict_l1(value):
                 await self._l1.delete(key)
             else:
                 await self._l1.set(key, value, ttl=ttl)
@@ -302,18 +264,16 @@ class AsyncCacheStore(_BaseCacheStore):
         effective_ttl = self._effective_ttl(ttl)
         added = await self._backend.add(key, value, effective_ttl)
         if added and self._l1 is not None:
-            if (effective_ttl is not None and effective_ttl <= 0) or (
-                self._l1._scheme == "shm" and len(value) > self._l1._shm_max_value_bytes
-            ):
+            if self._should_evict_l1(value, effective_ttl):
                 await self._l1.delete(key)
             else:
                 await self._l1.set(key, value, ttl=ttl)
         return added
 
     async def delete(self, key: str) -> bool:
-        """Delete ``key`` from L1 and L2, returning True if a live entry was removed."""
-        removed_l1 = await self._l1.delete(key) if self._l1 is not None else False
+        """Delete ``key`` from L2 and L1, returning True if a live entry was removed."""
         removed_l2 = await self._backend.delete(key)
+        removed_l1 = await self._l1.delete(key) if self._l1 is not None else False
         return removed_l2 or removed_l1
 
     async def has(self, key: str) -> bool:
@@ -340,12 +300,40 @@ class AsyncCacheStore(_BaseCacheStore):
         new_val, remaining_ttl = await self._backend.incr(key, delta)
         if self._l1 is not None:
             encoded = str(new_val).encode("utf-8")
-            if (remaining_ttl is not None and remaining_ttl <= 0) or (
-                self._l1._scheme == "shm" and len(encoded) > self._l1._shm_max_value_bytes
-            ):
+            if self._should_evict_l1(encoded, remaining_ttl):
                 await self._l1.delete(key)
             else:
                 await self._l1.set(key, encoded, ttl=remaining_ttl)
+        return new_val
+
+    async def incr_existing(self, key: str, delta: int = 1) -> int | None:
+        """Atomically increment an existing live integer value at ``key``, returning ``None`` when absent.
+
+        Preserves the entry's existing TTL and never creates missing or expired keys.
+        When ``delta`` is ``0``, checks existence, expiry, and integer validity and returns
+        the current value or ``None``.
+
+        Raises:
+            ValueError: When the stored value is not a valid ASCII integer.
+        """
+        if self._l1 is None:
+            hit = await self._backend.incr_existing(key, delta)
+            return None if hit is None else hit[0]
+        backend = self._backend
+        if type(backend) is _AsyncMemoryBackend:
+            handled, value = self._incr_existing_memory_with_local_l1(backend._state, key, delta)
+            if handled:
+                return value
+        hit = await backend.incr_existing(key, delta)
+        if hit is None:
+            await self._l1.delete(key)
+            return None
+        new_val, remaining_ttl = hit
+        encoded = str(new_val).encode("utf-8")
+        if self._should_evict_l1(encoded, remaining_ttl):
+            await self._l1.delete(key)
+        else:
+            await self._l1.set(key, encoded, ttl=remaining_ttl)
         return new_val
 
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
@@ -380,15 +368,16 @@ class AsyncCacheStore(_BaseCacheStore):
 
     async def delete_prefix(self, prefix: str) -> int:
         """Delete all keys matching ``key_prefix + prefix`` and return the count removed."""
+        removed = await self._backend.delete_prefix(prefix)
         if self._l1 is not None:
             await self._l1.delete_prefix(prefix)
-        return await self._backend.delete_prefix(prefix)
+        return removed
 
     async def clear(self) -> None:
         """Clear all keys within this store's ``key_prefix`` namespace."""
+        await self._backend.clear()
         if self._l1 is not None:
             await self._l1.clear()
-        await self._backend.clear()
 
     async def append_capped(
         self, key: str, value: bytes, *, maxlen: int, ttl: float | None = None, channel: str | None = None
@@ -400,9 +389,8 @@ class AsyncCacheStore(_BaseCacheStore):
         """
         if maxlen < 1:
             raise ValueError("maxlen must be at least 1")
-        effective_ttl = self._effective_ttl(ttl)
         return await self._backend.append_capped(
-            key, value, maxlen=maxlen, effective_ttl=effective_ttl, channel=channel
+            key, value, maxlen=maxlen, effective_ttl=self._effective_ttl(ttl), channel=channel
         )
 
     async def read_capped(self, key: str) -> tuple[int, list[bytes]]:
@@ -470,66 +458,12 @@ class AsyncCacheStore(_BaseCacheStore):
             return
         self._bind_backend(
             _AsyncObjectBackend(
-                value,
-                ns_dir=self._ns_dir,
-                default_ttl=self._default_ttl,
-                capacity=self._capacity,
-                clock=self._clock,
+                value, ns_dir=self._ns_dir, default_ttl=self._default_ttl, capacity=self._capacity, clock=self._clock
             )
         )
-
-    def _initialize(
-        self,
-        *,
-        url: str,
-        l1_url: str | None,
-        capacity: int,
-        default_ttl: float | None,
-        key_prefix: str,
-        max_value_bytes: int | None,
-        arena_bytes: int | None,
-        broker: "LeaseBroker | None" = None,
-        _clock: "Callable[[], float] | None",
-        shared_state: "_MemoryState | None",
-        l1_store: "AsyncCacheStore | None",
-    ) -> None:
-        scheme, validated_prefix = self._init_common(
-            url=url,
-            l1_url=l1_url,
-            capacity=capacity,
-            default_ttl=default_ttl,
-            key_prefix=key_prefix,
-            clock=_clock,
-            max_value_bytes=max_value_bytes,
-            arena_bytes=arena_bytes,
-            broker=broker,
-            shared_state=shared_state,
-            l1_store=l1_store,
-        )
-        backend = self._build_backend(scheme=scheme, url=url)
-        if isinstance(backend, _BaseSharedBackend) and self._broker is not None:
-            backend.attach_lease_table(self._broker)
-        self._bind_backend(backend)
-
-        if l1_url is not None and self._l1 is None:
-            self._l1 = AsyncCacheStore(
-                l1_url,
-                capacity=capacity,
-                default_ttl=default_ttl,
-                key_prefix=validated_prefix,
-                max_value_bytes=max_value_bytes,
-                arena_bytes=arena_bytes,
-                broker=broker,
-                _clock=_clock,
-            )
-        self._register_shm_invalidation_listener()
 
     def _init_sql_from_sync(
-        self,
-        sync_store: SyncCacheStore,
-        sync_backend: _SyncSqlBackend,
-        *,
-        l1_store: "AsyncCacheStore | None",
+        self, sync_store: SyncCacheStore, sync_backend: _SyncSqlBackend, *, l1_store: "AsyncCacheStore | None"
     ) -> None:
         _, validated_prefix = self._init_common(
             url=sync_store._url,
@@ -553,80 +487,19 @@ class AsyncCacheStore(_BaseCacheStore):
         )
 
     def _build_backend(self, *, scheme: str, url: str) -> _AsyncCacheBackend:
-        if scheme == "memory":
-            state = self._state
-            if state is None:
-                msg = "Memory cache state is not initialized"
-                raise RuntimeError(msg)
-            return _AsyncMemoryBackend(state, default_ttl=self._default_ttl, clock=self._clock)
-        if scheme == "shm":
-            shm = self._shm
-            if shm is None:
-                msg = "SHM cache handle is not initialized"
-                raise RuntimeError(msg)
-            return _AsyncSharedBackend(
-                shm,
-                key_prefix=self._key_prefix,
-                ns_prefix=self._shm_ns_prefix,
-                max_value_bytes=self._shm_max_value_bytes,
-                default_ttl=self._default_ttl,
-                capacity=self._capacity,
-            )
-        if scheme in _keys._VALKEY_SCHEMES:
-            ensure_module("vertebra.db.adapters.valkey._native", package="vertebra-core[valkey]", extra="valkey")
-            valkey_mod = import_optional("vertebra.db.adapters.valkey")
-            if valkey_mod is None:
-                msg = "Failed to import vertebra.db.adapters.valkey"
-                raise ImportError(msg)
-
-            return _AsyncRespBackend(
-                valkey_mod.AsyncValkeyDriver(valkey_mod.ValkeyConfig(url=url)),
-                key_prefix=self._key_prefix,
-                default_ttl=self._default_ttl,
-                capacity=self._capacity,
-                is_valkey=True,
-            )
-        if scheme in _keys._REDIS_SCHEMES:
-            ensure_module("vertebra.db.adapters.redis._native", package="vertebra-core[redis]", extra="redis")
-            redis_mod = import_optional("vertebra.db.adapters.redis")
-            if redis_mod is None:
-                msg = "Failed to import vertebra.db.adapters.redis"
-                raise ImportError(msg)
-
-            return _AsyncRespBackend(
-                redis_mod.AsyncRedisDriver(redis_mod.RedisConfig(url=url)),
-                key_prefix=self._key_prefix,
-                default_ttl=self._default_ttl,
-                capacity=self._capacity,
-                is_valkey=False,
-            )
-        if scheme in _keys._OBJECT_SCHEMES:
-            ensure_module("vertebra.storage._native", package="vertebra-core[storage]", extra="storage")
-            storage_mod = import_optional("vertebra.storage")
-            if storage_mod is None:
-                msg = "Failed to import vertebra.storage"
-                raise ImportError(msg)
-
-            return _AsyncObjectBackend(
-                storage_mod.AsyncObjectStore(url),
-                ns_dir=self._ns_dir,
-                default_ttl=self._default_ttl,
-                capacity=self._capacity,
-                clock=self._clock,
-            )
-        if scheme in _keys._SQL_SCHEMES:
-            driver, dialect, table = _open_async_sql_driver(scheme, url)
-            return _AsyncSqlBackend(
-                driver,
-                dialect=dialect,
-                table=table,
-                key_prefix=self._key_prefix,
-                default_ttl=self._default_ttl,
-                capacity=self._capacity,
-                clock=self._clock,
-            )
-        msg = f"Unsupported cache URL scheme: {scheme!r}"
-        raise ValueError(msg)
+        return cast(
+            "_AsyncCacheBackend",
+            self._build_backend_for(
+                scheme=scheme,
+                url=url,
+                memory_cls=_AsyncMemoryBackend,
+                shared_cls=_AsyncSharedBackend,
+                resp_cls=_AsyncRespBackend,
+                object_cls=_AsyncObjectBackend,
+                sql_cls=_AsyncSqlBackend,
+                is_async=True,
+            ),
+        )
 
     def _bind_backend(self, backend: _AsyncCacheBackend) -> None:
         self._backend = backend

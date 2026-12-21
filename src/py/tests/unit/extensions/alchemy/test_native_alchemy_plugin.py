@@ -1,6 +1,6 @@
 """End-to-end unit tests for native AlchemyPlugin, providers, RFC 9457 errors, OpenAPI, and vtb db CLI."""
 
-import inspect
+import asyncio
 import sys
 import types
 from collections.abc import Sequence
@@ -414,7 +414,8 @@ async def test_async_plugin_crud_autocommit_rollback_and_dual_di() -> None:
         listed_all = await client.get("/authors")
         assert listed_all.status_code == 200
         assert listed_all.json()["total"] == 2
-        assert not any(bucket for bucket in plugin._active_sessions)
+        assert not app._before_send
+        assert not app._after_exception
 
     assert cfg.engine_app_state_key not in app.state
     assert cfg.session_maker_app_state_key not in app.state
@@ -468,7 +469,8 @@ def test_sync_plugin_crud_commit_and_rollback_with_test_client() -> None:
         listed = client.get("/sync-authors")
         assert listed.status_code == 200
         assert [row["name"] for row in listed.json()] == ["Alan Turing"]
-        assert not any(bucket for bucket in plugin._active_sessions)
+        assert not app._before_send
+        assert not app._after_exception
 
 
 async def test_non_http_dicontext_session_lifecycle() -> None:
@@ -507,7 +509,8 @@ async def test_non_http_dicontext_session_lifecycle() -> None:
             session = await req_ctx.solve("db_session")
             names = list((await session.scalars(select(_Author.name))).all())
             assert names == ["Task Committed"]
-        assert not any(bucket for bucket in plugin._active_sessions)
+        assert not app._before_send
+        assert not app._after_exception
     finally:
         await app.shutdown()
 
@@ -926,8 +929,8 @@ async def test_commit_modes_direct_submit_user_exc_handler_and_filter_variants()
         plugins=[plugin],
         exception_handlers={RepositoryError: custom_repo_handler},
     )
-    direct_hooks = [getattr(hook, "on_direct_submit", None) for hook in app._before_send]
-    assert any(inspect.iscoroutinefunction(fn) for fn in direct_hooks)
+    assert not app._before_send
+    assert not app._after_exception
 
     @app.post(
         "/redirect-create",
@@ -983,7 +986,7 @@ async def test_commit_modes_direct_submit_user_exc_handler_and_filter_variants()
         async with cfg.get_session() as session:
             names = sorted((await session.scalars(select(_Author.name))).all())
             assert names == ["Direct Author", "Redirect Author"]
-        assert not any(bucket for bucket in plugin._active_sessions)
+        assert not app._before_send
 
     rich_filters = create_filter_dependencies(
         {
@@ -1004,3 +1007,117 @@ async def test_commit_modes_direct_submit_user_exc_handler_and_filter_variants()
     assert "catalog_name_not_in_filter" in rich_filters
     assert "catalog_active_boolean_filter" in rich_filters
     assert "catalog_country_choices_filter" in rich_filters
+
+
+async def test_alchemy_route_scoped_teardown_cancelled_and_cached_session_maker() -> None:
+    """Verify ADR-011 route_requires_session_teardown, di_context teardown on 2xx/5xx/CancelledError, and cached sessionmaker."""
+    async_cfg = _make_async_sqlite_config(commit_mode="autocommit")
+    sync_cfg = _make_sync_sqlite_config(commit_mode="autocommit")
+    async_plugin = AlchemyPlugin(config=async_cfg)
+    app = Vertebra(plugins=[async_plugin])
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post("/authors", status_code=201)
+    async def create_author(
+        payload: _CreateAuthorPayload,
+        db_session: NamedDependency[AsyncSession],
+    ) -> dict[str, str]:
+        db_session.add(_Author(name=payload.name, country=payload.country))
+        return {"name": payload.name}
+
+    @app.post("/authors-500")
+    async def create_author_500(
+        payload: _CreateAuthorPayload,
+        db_session: NamedDependency[AsyncSession],
+    ) -> Response:
+        db_session.add(_Author(name=payload.name, country=payload.country))
+        return Response(status=500, body=b"{}")
+
+    assert not app._before_send
+    assert not app._after_exception
+    assert not async_plugin.route_requires_session_teardown(app.dependency_registry, ())
+    assert async_plugin.route_requires_session_teardown(app.dependency_registry, ("db_session",))
+    assert async_plugin.route_requires_session_teardown(app.dependency_registry, (AsyncSession,))
+    assert async_plugin.route_requires_session_teardown(app.dependency_registry, (), has_di_context=True)
+
+    maker_calls = 0
+    orig_create_maker = async_cfg.create_session_maker
+
+    def _counted_create_maker() -> Any:
+        nonlocal maker_calls
+        maker_calls += 1
+        return orig_create_maker()
+
+    cast("Any", async_cfg).create_session_maker = _counted_create_maker
+
+    async with AsyncTestClient(app, raise_server_exceptions=False) as client:
+        assert (await client.get("/health")).status_code == 200
+        assert (await client.post("/authors", json={"name": "First", "country": "US"})).status_code == 201
+        assert (await client.post("/authors", json={"name": "Second", "country": "US"})).status_code == 201
+        assert (await client.post("/authors-500", json={"name": "Failed500", "country": "US"})).status_code == 500
+        assert maker_calls == 1
+
+        with pytest.raises(asyncio.CancelledError):
+            async with DIContext(
+                app.dependency_registry,
+                "request",
+                parent=app.dependency_context,
+                allow_lazy_seeds=True,
+            ) as req_ctx:
+                session = await req_ctx.solve("db_session")
+                close_calls = 0
+                orig_close = session.close
+
+                async def _counted_close() -> None:
+                    nonlocal close_calls
+                    close_calls += 1
+                    await orig_close()
+
+                session.close = _counted_close
+                session.add(_Author(name="Cancelled Async", country="US"))
+                await session.flush()
+                raise asyncio.CancelledError
+
+        assert close_calls == 1
+
+        async with async_cfg.get_session() as verify_async:
+            names = sorted((await verify_async.scalars(select(_Author.name))).all())
+            assert names == ["First", "Second"]
+
+    sync_plugin = AlchemyPlugin(config=sync_cfg)
+    sync_app = Vertebra(plugins=[sync_plugin])
+    await sync_app.startup()
+    try:
+        assert not sync_app._before_send
+        assert sync_plugin.route_requires_session_teardown(sync_app.dependency_registry, (Session,))
+        with (
+            pytest.raises(asyncio.CancelledError),
+            DIContext(
+                sync_app.dependency_registry,
+                "request",
+                parent=sync_app.dependency_context,
+                allow_lazy_seeds=True,
+            ) as sync_ctx,
+        ):
+            sync_session = sync_ctx.solve_sync("db_session")
+            sync_close_calls = 0
+            orig_sync_close = sync_session.close
+
+            def _counted_sync_close() -> None:
+                nonlocal sync_close_calls
+                sync_close_calls += 1
+                orig_sync_close()
+
+            sync_session.close = _counted_sync_close
+            sync_session.add(_Author(name="Cancelled Sync", country="US"))
+            sync_session.flush()
+            raise asyncio.CancelledError
+
+        assert sync_close_calls == 1
+        with sync_cfg.get_session() as verify_sync:
+            assert list(verify_sync.scalars(select(_Author.name)).all()) == []
+    finally:
+        await sync_app.shutdown()

@@ -5,26 +5,20 @@ import re
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from vertebra.utils.module_loader import ensure_module
+from vertebra.extensions.django.db.backends._common import (
+    CASE_INSENSITIVE_LOOKUPS,
+    STRING_PATTERN_LOOKUPS,
+    BaseDatabaseOperations,
+    django_settings,
+    quote_double,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from django.conf import settings
-    from django.db.backends.base.operations import BaseDatabaseOperations
-else:
-    settings = ensure_module("django.conf", package="django").settings
-    BaseDatabaseOperations = ensure_module(
-        "django.db.backends.base.operations", package="django"
-    ).BaseDatabaseOperations
-
 __all__ = ("DuckDBOperations",)
 
-_EXTRACT_MAP: dict[str, str] = {
-    "week_day": "dow",
-    "iso_week_day": "isodow",
-    "iso_year": "isoyear",
-}
+_EXTRACT_MAP: dict[str, str] = {"week_day": "dow", "iso_week_day": "isodow", "iso_year": "isoyear"}
 _EXTRACT_PART_RE = re.compile(r"^[A-Z_]+$")
 _FIXED_TZ_OFFSET_RE = re.compile(r"^(?:UTC)?([+-])(\d{2}):?(\d{2})$", re.IGNORECASE)
 
@@ -48,10 +42,7 @@ class DuckDBOperations(BaseDatabaseOperations):
 
     def quote_name(self, name: str) -> str:
         """Double-quote a DuckDB identifier while escaping embedded double quotes."""
-        if len(name) >= 2 and name.startswith('"') and name.endswith('"'):
-            return name
-        escaped = name.replace('"', '""')
-        return f'"{escaped}"'
+        return quote_double(name)
 
     def no_limit_value(self) -> None:
         """Return None so unbounded DuckDB OFFSET queries omit LIMIT."""
@@ -61,8 +52,7 @@ class DuckDBOperations(BaseDatabaseOperations):
         """Render ``LIMIT`` and ``OFFSET`` SQL clauses for DuckDB queries."""
         parts: list[str] = []
         if high_mark is not None:
-            limit = max(high_mark - low_mark, 0)
-            parts.append(f"LIMIT {limit}")
+            parts.append(f"LIMIT {max(high_mark - low_mark, 0)}")
         if low_mark:
             parts.append(f"OFFSET {low_mark}")
         return " ".join(parts)
@@ -76,12 +66,12 @@ class DuckDBOperations(BaseDatabaseOperations):
 
     def lookup_cast(self, lookup_type: str, internal_type: str | None = None) -> str:
         """Cast non-text columns to ``VARCHAR`` for string lookups and uppercase for ``i*`` lookups."""
-        lookup = "%s"
-        if internal_type in {"IPAddressField", "GenericIPAddressField", "UUIDField"}:
-            lookup = "CAST(%s AS VARCHAR)"
-        if lookup_type in {"iexact", "icontains", "istartswith", "iendswith"}:
+        lookup = (
+            "CAST(%s AS VARCHAR)" if internal_type in {"IPAddressField", "GenericIPAddressField", "UUIDField"} else "%s"
+        )
+        if lookup_type in CASE_INSENSITIVE_LOOKUPS:
             return f"UPPER({lookup})" if lookup != "%s" else "UPPER(CAST(%s AS VARCHAR))"
-        if lookup_type in {"contains", "startswith", "endswith", "regex", "iregex"}:
+        if lookup_type in STRING_PATTERN_LOOKUPS:
             return lookup if lookup != "%s" else "CAST(%s AS VARCHAR)"
         return lookup
 
@@ -107,20 +97,14 @@ class DuckDBOperations(BaseDatabaseOperations):
         return self.date_extract_sql(lookup_type, shifted_sql, shifted_params)
 
     def datetime_cast_date_sql(
-        self,
-        sql: str,
-        params: "Sequence[Any]",
-        tzname: str | None,
+        self, sql: str, params: "Sequence[Any]", tzname: str | None
     ) -> tuple[str, tuple[Any, ...]]:
         """Render timezone-adjusted ``CAST(... AS DATE)`` SQL for DuckDB datetimes."""
         shifted_sql, shifted_params = self._convert_field_to_tz(sql, params, tzname)
         return f"CAST({shifted_sql} AS DATE)", shifted_params
 
     def datetime_cast_time_sql(
-        self,
-        sql: str,
-        params: "Sequence[Any]",
-        tzname: str | None,
+        self, sql: str, params: "Sequence[Any]", tzname: str | None
     ) -> tuple[str, tuple[Any, ...]]:
         """Render timezone-adjusted ``CAST(... AS TIME)`` SQL for DuckDB datetimes."""
         shifted_sql, shifted_params = self._convert_field_to_tz(sql, params, tzname)
@@ -163,9 +147,7 @@ class DuckDBOperations(BaseDatabaseOperations):
 
     def regex_lookup(self, lookup_type: str) -> str:
         """Render DuckDB ``REGEXP_MATCHES`` predicate for ``regex`` and ``iregex`` lookups."""
-        if lookup_type == "iregex":
-            return "REGEXP_MATCHES(%s, %s, 'i')"
-        return "REGEXP_MATCHES(%s, %s)"
+        return "REGEXP_MATCHES(%s, %s, 'i')" if lookup_type == "iregex" else "REGEXP_MATCHES(%s, %s)"
 
     def sql_flush(
         self,
@@ -200,21 +182,24 @@ class DuckDBOperations(BaseDatabaseOperations):
             seq_name = str(seq.get("name") or f"{table}_{column}_seq")
             quoted_table = self.quote_name(table)
             quoted_col = self.quote_name(column)
-            quoted_seq = self.quote_name(seq_name)
             escaped_seq = seq_name.replace("'", "''")
-            statements.append(
-                f"{style.SQL_KEYWORD('ALTER TABLE')} {style.SQL_FIELD(quoted_table)} "
-                f"{style.SQL_KEYWORD('ALTER COLUMN')} {style.SQL_FIELD(quoted_col)} "
-                f"{style.SQL_KEYWORD('DROP DEFAULT')};"
-            )
-            statements.append(
-                f"{style.SQL_KEYWORD('CREATE OR REPLACE SEQUENCE')} {style.SQL_FIELD(quoted_seq)} "
-                f"{style.SQL_KEYWORD('START')} 1;"
-            )
-            statements.append(
-                f"{style.SQL_KEYWORD('ALTER TABLE')} {style.SQL_FIELD(quoted_table)} "
-                f"{style.SQL_KEYWORD('ALTER COLUMN')} {style.SQL_FIELD(quoted_col)} "
-                f"{style.SQL_KEYWORD('SET DEFAULT')} nextval('{escaped_seq}');"
+            statements.extend(
+                (
+                    (
+                        f"{style.SQL_KEYWORD('ALTER TABLE')} {style.SQL_FIELD(quoted_table)} "
+                        f"{style.SQL_KEYWORD('ALTER COLUMN')} {style.SQL_FIELD(quoted_col)} "
+                        f"{style.SQL_KEYWORD('DROP DEFAULT')};"
+                    ),
+                    (
+                        f"{style.SQL_KEYWORD('CREATE OR REPLACE SEQUENCE')} {style.SQL_FIELD(self.quote_name(seq_name))} "
+                        f"{style.SQL_KEYWORD('START')} 1;"
+                    ),
+                    (
+                        f"{style.SQL_KEYWORD('ALTER TABLE')} {style.SQL_FIELD(quoted_table)} "
+                        f"{style.SQL_KEYWORD('ALTER COLUMN')} {style.SQL_FIELD(quoted_col)} "
+                        f"{style.SQL_KEYWORD('SET DEFAULT')} nextval('{escaped_seq}');"
+                    ),
+                )
             )
         return statements
 
@@ -251,7 +236,7 @@ class DuckDBOperations(BaseDatabaseOperations):
         if value is None:
             return None
         if value.tzinfo is not None:
-            if not settings.USE_TZ:
+            if not django_settings.USE_TZ:
                 msg = "DuckDB backend does not support timezone-aware datetimes when USE_TZ is False."
                 raise ValueError(msg)
             value = value.astimezone(datetime.UTC).replace(tzinfo=None)
@@ -263,8 +248,7 @@ class DuckDBOperations(BaseDatabaseOperations):
         params: "Sequence[Any]",
         tzname: str | None,
     ) -> tuple[str, tuple[Any, ...]]:
-        """Shift a UTC-anchored DuckDB ``TIMESTAMP`` expression to ``tzname`` when ``USE_TZ`` is enabled."""
-        if not settings.USE_TZ or tzname is None:
+        if not django_settings.USE_TZ or tzname is None:
             return sql, tuple(params)
         conn_tzname = self.connection.timezone_name
         if tzname == conn_tzname:
@@ -276,27 +260,25 @@ class DuckDBOperations(BaseDatabaseOperations):
             if delta_seconds == 0:
                 return sql, tuple(params)
             return f"({sql} + (INTERVAL 1 SECOND * %s))", (*params, delta_seconds)
-        validated_conn_tz = _validate_tz_name(conn_tzname)
-        validated_tz = _validate_tz_name(tzname)
-        return f"(({sql} AT TIME ZONE %s) AT TIME ZONE %s)", (*params, validated_conn_tz, validated_tz)
+        return f"(({sql} AT TIME ZONE %s) AT TIME ZONE %s)", (
+            *params,
+            _validate_tz_name(conn_tzname),
+            _validate_tz_name(tzname),
+        )
 
 
 def _parse_fixed_tz_offset(tzname: str) -> int | None:
-    """Return a fixed UTC offset in seconds for ``UTC``/``±HH:MM`` names, or ``None`` for IANA zones."""
     normalized = tzname.strip()
     if normalized.upper() in {"UTC", "GMT", "ETC/UTC", "Z"}:
         return 0
     fixed_match = _FIXED_TZ_OFFSET_RE.fullmatch(normalized)
     if fixed_match is not None:
         sign = 1 if fixed_match.group(1) == "+" else -1
-        hours = int(fixed_match.group(2))
-        minutes = int(fixed_match.group(3))
-        return sign * (hours * 3600 + minutes * 60)
+        return sign * (int(fixed_match.group(2)) * 3600 + int(fixed_match.group(3)) * 60)
     return None
 
 
 def _validate_tz_name(tzname: str) -> str:
-    """Validate a fixed-offset or IANA timezone name via ``ZoneInfo`` and return its trimmed name."""
     normalized = tzname.strip()
     if _parse_fixed_tz_offset(normalized) is not None:
         return normalized

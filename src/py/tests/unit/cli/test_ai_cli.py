@@ -756,3 +756,90 @@ def test_app_options_precedence_across_commands(
         ["--app", f"{mod.__name__}:root_app", "routes", "--security", "--app", f"{mod.__name__}:cmd_app", "--json"],
     )
     assert sec_res.exit_code == 0, sec_res.output
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "../evil.txt",
+        "/tmp/evil.txt",
+        "nested/../../evil.txt",
+        "sub\\evil.txt",
+        "bad\x00.txt",
+    ],
+    ids=["parent-rel", "absolute", "nested-parent", "backslash", "nul-byte"],
+)
+def test_vtb_ai_models_pull_rejects_path_traversal_manifest_entries(
+    runner: CliRunner,
+    tmp_path: Path,
+    bad_path: str,
+) -> None:
+    """Remote manifest entries escaping target_dir fail with ClickException and write zero files outside target_dir."""
+    staging_dir = tmp_path / "malicious_staging"
+    staging_dir.mkdir(parents=True)
+    payload = b"pwned"
+    digest = hashlib.sha256(payload).hexdigest()
+    manifest_bytes = encode_json_bytes(
+        {
+            "model": "minishlab/potion-base-8M",
+            "provider": "static",
+            "quantization": "fp32",
+            "dimensions": 256,
+            "files": [{"path": bad_path, "size": len(payload), "sha256": digest}],
+        }
+    )
+    (staging_dir / "manifest.json").write_bytes(manifest_bytes)
+    cache_dir = tmp_path / "cache"
+    escaped_file = cache_dir / "evil.txt"
+
+    res = runner.invoke(
+        cli,
+        [
+            "ai",
+            "models",
+            "pull",
+            "minishlab/potion-base-8M",
+            "--source",
+            staging_dir.as_uri(),
+            "--cache-dir",
+            str(cache_dir),
+        ],
+    )
+    assert res.exit_code != 0
+    assert not escaped_file.exists()
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_ai_install_atomic_write_preserves_existing_config_on_crash(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb ai install`` leaves existing host config intact and cleans up temp files on write crash."""
+    cfg_path = tmp_path / "mcp.json"
+    original = '{"mcpServers": {"existing": {"command": "echo"}}}\n'
+    cfg_path.write_text(original, encoding="utf-8")
+
+    def _fail_replace(_self: Path, _target: Any) -> Path:
+        msg = "simulated crash"
+        raise OSError(msg)
+
+    monkeypatch.setattr(Path, "replace", _fail_replace)
+    res = runner.invoke(
+        cli,
+        [
+            "ai",
+            "install",
+            "--host",
+            "cursor",
+            "--name",
+            "demo",
+            "--command",
+            "vtb run app:app --stdio",
+            "--config-path",
+            str(cfg_path),
+        ],
+    )
+    assert res.exit_code != 0
+    assert cfg_path.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob("*.tmp")) == []

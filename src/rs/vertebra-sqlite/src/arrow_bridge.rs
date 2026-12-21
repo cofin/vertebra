@@ -24,13 +24,15 @@ use arrow_array::{
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use rusqlite::types::ValueRef;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, resolve_column_indices};
-use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
-use vertebra_db::civil::civil_from_days;
+use vertebra_db::arrow_shm::ShmArrowBatchWriter;
+use vertebra_db::civil::{
+    days_from_civil as shared_days_from_civil, format_iso_date, format_iso_time_us,
+    format_iso_timestamp_us,
+};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::SqliteClientError;
@@ -89,14 +91,7 @@ const fn days_in_month(year: i32, month: u32) -> u32 {
 }
 
 const fn days_from_civil(year: i32, month: u32, day: u32) -> i32 {
-    let y = (year as i64) - if month <= 2 { 1 } else { 0 };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400) as u64;
-    let m = month as u64;
-    let d = day as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146_097 + (doe as i64) - 719_468) as i32
+    shared_days_from_civil(year as i64, month, day) as i32
 }
 
 fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
@@ -523,6 +518,29 @@ pub fn execute_select_to_arrow(
     batch_size: usize,
     schema_hints: Option<&[(String, DataType)]>,
 ) -> Result<ArrowResultPayload, SqliteClientError> {
+    execute_select_to_arrow_inner(conn, sql, params, batch_size, schema_hints, false)
+}
+
+/// Execute a query and stream its results into a named-only `VTBARROW` shared-memory region,
+/// failing before allocating an anonymous fallback region.
+pub(crate) fn execute_select_to_arrow_named(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &BoundParams,
+    batch_size: usize,
+    schema_hints: Option<&[(String, DataType)]>,
+) -> Result<ArrowResultPayload, SqliteClientError> {
+    execute_select_to_arrow_inner(conn, sql, params, batch_size, schema_hints, true)
+}
+
+fn execute_select_to_arrow_inner(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &BoundParams,
+    batch_size: usize,
+    schema_hints: Option<&[(String, DataType)]>,
+    named_only: bool,
+) -> Result<ArrowResultPayload, SqliteClientError> {
     let mut stmt = conn
         .prepare(sql)
         .map_err(SqliteClientError::from_rusqlite)?;
@@ -546,13 +564,20 @@ pub fn execute_select_to_arrow(
     let col_count = col_meta.len();
     let target_batch_size = if batch_size == 0 { 8192 } else { batch_size };
 
-    let mut ipc_buffer = Vec::new();
-    let stream_res: Result<usize, SqliteClientError> = (|| {
+    let flush_batch = |schema: &SchemaRef,
+                       builders: &mut [ColumnBuilder]|
+     -> Result<RecordBatch, SqliteClientError> {
+        let arrays: Vec<ArrayRef> = builders.iter_mut().map(ColumnBuilder::finish).collect();
+        RecordBatch::try_new(Arc::clone(schema), arrays).map_err(|e| {
+            SqliteClientError::ShmArrow(format!("failed to construct RecordBatch: {e}"))
+        })
+    };
+
+    let build_res: Result<ArrowResultPayload, SqliteClientError> = (|| {
         let mut rows = stmt.raw_query();
-        let mut total_rows = 0;
         let mut current_batch_len = 0;
 
-        let (schema, mut stream_writer, mut builders) = if let Some(row) =
+        let (schema, mut builders) = if let Some(row) =
             rows.next().map_err(SqliteClientError::from_rusqlite)?
         {
             let mut fields = Vec::with_capacity(col_count);
@@ -566,11 +591,6 @@ pub fn execute_select_to_arrow(
                 fields.push(Field::new(name.clone(), dt, true));
             }
             let schema: SchemaRef = Arc::new(Schema::new(fields));
-            let writer = StreamWriter::try_new(&mut ipc_buffer, &schema).map_err(|e| {
-                SqliteClientError::ShmArrow(format!(
-                    "failed to initialize Arrow IPC stream writer: {e}"
-                ))
-            })?;
             let mut builders: Vec<ColumnBuilder> = schema
                 .fields()
                 .iter()
@@ -580,37 +600,29 @@ pub fn execute_select_to_arrow(
                 let val_ref = row.get_ref(idx).map_err(SqliteClientError::from_rusqlite)?;
                 builder.append_value_ref(val_ref)?;
             }
-            total_rows = 1;
             current_batch_len = 1;
-            (schema, writer, builders)
+            (schema, builders)
         } else {
             let fields: Vec<Field> = col_meta
                 .into_iter()
                 .map(|(name, decl_dt)| Field::new(name, decl_dt.unwrap_or(DataType::Utf8), true))
                 .collect();
             let schema: SchemaRef = Arc::new(Schema::new(fields));
-            let writer = StreamWriter::try_new(&mut ipc_buffer, &schema).map_err(|e| {
-                SqliteClientError::ShmArrow(format!(
-                    "failed to initialize Arrow IPC stream writer: {e}"
-                ))
-            })?;
-            (schema, writer, Vec::new())
+            (schema, Vec::new())
         };
 
+        let shm_name = next_shm_name("/vtb_sqlite", '_');
+        let mut writer = if named_only {
+            ShmArrowBatchWriter::create_named(&shm_name, 64 * 1024, schema.as_ref())
+        } else {
+            ShmArrowBatchWriter::create(&shm_name, 64 * 1024, schema.as_ref())
+        }
+        .map_err(SqliteClientError::ShmArrow)?;
+
         if current_batch_len >= target_batch_size && current_batch_len > 0 {
-            let arrays: Vec<ArrayRef> = builders.iter_mut().map(ColumnBuilder::finish).collect();
-            let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).map_err(|e| {
-                SqliteClientError::ShmArrow(format!("failed to construct RecordBatch: {e}"))
-            })?;
-            stream_writer.write(&batch).map_err(|e| {
-                SqliteClientError::ShmArrow(format!("failed to write Arrow RecordBatch: {e}"))
-            })?;
+            let batch = flush_batch(&schema, &mut builders)?;
+            writer.write(&batch).map_err(SqliteClientError::ShmArrow)?;
             current_batch_len = 0;
-            builders = schema
-                .fields()
-                .iter()
-                .map(|f| ColumnBuilder::new(f.data_type(), target_batch_size))
-                .collect();
         }
 
         while let Some(row) = rows.next().map_err(SqliteClientError::from_rusqlite)? {
@@ -618,98 +630,50 @@ pub fn execute_select_to_arrow(
                 let val_ref = row.get_ref(idx).map_err(SqliteClientError::from_rusqlite)?;
                 builder.append_value_ref(val_ref)?;
             }
-            total_rows += 1;
             current_batch_len += 1;
 
             if current_batch_len >= target_batch_size {
-                let arrays: Vec<ArrayRef> =
-                    builders.iter_mut().map(ColumnBuilder::finish).collect();
-                let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).map_err(|e| {
-                    SqliteClientError::ShmArrow(format!("failed to construct RecordBatch: {e}"))
-                })?;
-                stream_writer.write(&batch).map_err(|e| {
-                    SqliteClientError::ShmArrow(format!("failed to write Arrow RecordBatch: {e}"))
-                })?;
+                let batch = flush_batch(&schema, &mut builders)?;
+                writer.write(&batch).map_err(SqliteClientError::ShmArrow)?;
                 current_batch_len = 0;
-                builders = schema
-                    .fields()
-                    .iter()
-                    .map(|f| ColumnBuilder::new(f.data_type(), target_batch_size))
-                    .collect();
             }
         }
 
         if current_batch_len > 0 {
-            let arrays: Vec<ArrayRef> = builders.iter_mut().map(ColumnBuilder::finish).collect();
-            let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).map_err(|e| {
-                SqliteClientError::ShmArrow(format!("failed to construct RecordBatch: {e}"))
-            })?;
-            stream_writer.write(&batch).map_err(|e| {
-                SqliteClientError::ShmArrow(format!("failed to write Arrow RecordBatch: {e}"))
-            })?;
-        } else if total_rows == 0 {
-            let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
-            stream_writer.write(&empty_batch).map_err(|e| {
-                SqliteClientError::ShmArrow(format!("failed to write empty Arrow RecordBatch: {e}"))
-            })?;
+            let batch = flush_batch(&schema, &mut builders)?;
+            writer.write(&batch).map_err(SqliteClientError::ShmArrow)?;
+        } else if writer.batch_count() == 0 {
+            let empty = RecordBatch::new_empty(Arc::clone(&schema));
+            writer.write(&empty).map_err(SqliteClientError::ShmArrow)?;
         }
 
-        stream_writer.finish().map_err(|e| {
-            SqliteClientError::ShmArrow(format!("failed to finalize Arrow IPC stream: {e}"))
-        })?;
-
-        Ok(total_rows)
+        let (shm_name, byte_len, row_count, region) = writer
+            .finish_unregistered()
+            .map_err(SqliteClientError::ShmArrow)?;
+        Ok(ArrowResultPayload::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        })
     })();
     stmt.clear_bindings();
-    let total_rows = stream_res?;
-
-    let shm_name = next_shm_name("/vtb_sqlite", '_');
-    let (norm_name, byte_len, region) = write_shm_arrow_region_unregistered(&shm_name, &ipc_buffer)
-        .map_err(SqliteClientError::ShmArrow)?;
-
-    Ok(ArrowResultPayload::Shm {
-        shm_name: norm_name,
-        byte_len,
-        row_count: total_rows,
-        region,
-    })
+    build_res
 }
 
 fn format_date_days(days: i32, buf: &mut String) {
     buf.clear();
-    let (y, m, d) = civil_from_days(i64::from(days));
-    let _ = write!(buf, "{y:04}-{m:02}-{d:02}");
+    buf.push_str(format_iso_date(i64::from(days)).as_str());
 }
 
 fn format_timestamp_micros(total_us: i64, buf: &mut String) {
     buf.clear();
-    let secs = total_us.div_euclid(1_000_000);
-    let us = total_us.rem_euclid(1_000_000) as u32;
-    let days = secs.div_euclid(86_400);
-    let rem_secs = secs.rem_euclid(86_400) as u32;
-    let hh = rem_secs / 3_600;
-    let mm = (rem_secs % 3_600) / 60;
-    let ss = rem_secs % 60;
-    let (y, m, d) = civil_from_days(days);
-    if us == 0 {
-        let _ = write!(buf, "{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}");
-    } else {
-        let _ = write!(buf, "{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{us:06}");
-    }
+    buf.push_str(format_iso_timestamp_us(total_us).as_str());
 }
 
 fn format_time_micros(total_us: i64, buf: &mut String) {
     buf.clear();
-    let rem_day = total_us.rem_euclid(86_400_000_000);
-    let hh = rem_day / 3_600_000_000;
-    let mm = (rem_day % 3_600_000_000) / 60_000_000;
-    let ss = (rem_day % 60_000_000) / 1_000_000;
-    let us = rem_day % 1_000_000;
-    if us == 0 {
-        let _ = write!(buf, "{hh:02}:{mm:02}:{ss:02}");
-    } else {
-        let _ = write!(buf, "{hh:02}:{mm:02}:{ss:02}.{us:06}");
-    }
+    buf.push_str(format_iso_time_us(total_us).as_str());
 }
 
 fn format_decimal128_into(val: i128, scale: i8, buf: &mut String) {

@@ -4,18 +4,20 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use vertebra_db::py_async::{TaskAwaitable, spawn_rust_db_task_with_attr};
+use vertebra_db::py_async::{TaskAwaitable, WireResult, raw_status, spawn_rust_db_task_with_attr};
+use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
 use crate::client::SybaseClient;
 use crate::config::SybaseIsolationLevel;
 use crate::cursor_async::AsyncSybaseCursor;
 use crate::cursor_common::prepare_sql_and_params_cached;
-use crate::errors::sybase_error_to_py;
+use crate::errors::{SybaseError, sybase_error_to_py};
 use crate::py_params::prepare_many_sql_and_params;
 use crate::py_sync::{
-    build_client_config, format_client_repr, lease_stats_to_py, result_to_py_dicts,
-    result_to_py_rows_and_cols, result_to_py_value, shm_part_to_py_arrow_cursor,
-    shm_parts_to_py_arrow_list, stmt_cache_stats_to_py, tls_profile_as_str,
+    build_client_config, encode_sybase_wire, format_client_repr, lease_stats_to_py,
+    result_to_py_dicts, result_to_py_rows_and_cols, result_to_py_value,
+    shm_part_to_py_arrow_cursor, shm_parts_to_py_arrow_list, stmt_cache_stats_to_py,
+    tls_profile_as_str,
 };
 use crate::runtime::{LeaseGuard, SYBASE_COMPLETION_DRAINER_ATTR};
 
@@ -28,6 +30,31 @@ use crate::runtime::{LeaseGuard, SYBASE_COMPLETION_DRAINER_ATTR};
 )]
 pub struct AsyncSybaseClient {
     inner: Arc<SybaseClient>,
+}
+
+impl AsyncSybaseClient {
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<TaskAwaitable> {
+        let status = raw_status(status)?;
+        let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, params)?;
+        let client = Arc::clone(&self.inner);
+        spawn_rust_db_task_with_attr(
+            py,
+            async move {
+                let res = client.execute_statement(&rewritten, &bound).await?;
+                Ok::<WireResult, SybaseError>(encode_sybase_wire(&res, query))
+            },
+            move |py, encoded| encoded.into_response(py, status),
+            sybase_error_to_py,
+            SYBASE_COMPLETION_DRAINER_ATTR,
+        )
+    }
 }
 
 #[pymethods]
@@ -280,25 +307,68 @@ impl AsyncSybaseClient {
         self.inner.cancel();
     }
 
-    #[pyo3(signature = (sql, parameters = None))]
+    #[pyo3(signature = (sql, parameters = None, *, list_names = false))]
     fn fetch_rows(
         &self,
         py: Python<'_>,
         sql: &str,
         parameters: Option<&Bound<'_, PyAny>>,
+        list_names: bool,
     ) -> PyResult<TaskAwaitable> {
         let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
         let client = Arc::clone(&self.inner);
         spawn_rust_db_task_with_attr(
             py,
             async move { client.execute_statement(&rewritten, &bound).await },
-            |py, res| {
-                let (rows, cols) = result_to_py_rows_and_cols(py, &res)?;
-                Ok((rows, cols).into_pyobject(py)?.into_any().unbind())
-            },
+            move |py, res| result_to_py_rows_and_cols(py, &res, list_names),
             sybase_error_to_py,
             SYBASE_COMPLETION_DRAINER_ATTR,
         )
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_json_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<TaskAwaitable> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_msgpack_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<TaskAwaitable> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params = None, *, status = 200))]
+    fn fetch_raw_json_value(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<TaskAwaitable> {
+        self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
     }
 
     #[pyo3(signature = (sql, parameters = None))]

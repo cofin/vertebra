@@ -507,8 +507,8 @@ _SINGLE_CALL_NATIVE_METHODS: frozenset[str] = frozenset({"fetch_rows", "fetch_di
 
 _SYNC_SINGLE_CALL_CASES: list[tuple[str, str, str, Any]] = [
     ("select", "SELECT 1 AS a FROM dual", "fetch_dicts", [{"a": 1}]),
-    ("select_one", "SELECT 1 AS a FROM dual", "fetch_dicts", {"a": 1}),
-    ("select_one_or_none", "SELECT 1 AS a FROM dual", "fetch_dicts", {"a": 1}),
+    ("select_one", "SELECT 1 AS a FROM dual", "fetch_rows", {"a": 1}),
+    ("select_one_or_none", "SELECT 1 AS a FROM dual", "fetch_rows", {"a": 1}),
     ("select_value", "SELECT 1 AS a FROM dual", "fetch_value", 1),
     ("execute_with_description", "SELECT 1 AS a FROM dual", "fetch_rows", ([(1,)], ("a",))),
     ("execute_tuples", "SELECT 1 AS a FROM dual", "fetch_rows", [(1,)]),
@@ -814,6 +814,7 @@ class _CountingAsyncOracleClient(StubAsyncOracleClient):
         fetch_decimals: bool = False,
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
+        list_names: bool = False,
     ) -> Any:
         """Return a counted awaitable delegating to `StubAsyncOracleClient.fetch_rows`."""
         return CountingAwaitable(
@@ -825,6 +826,7 @@ class _CountingAsyncOracleClient(StubAsyncOracleClient):
                 fetch_decimals=fetch_decimals,
                 vector_return_format=vector_return_format,
                 enable_lowercase_column_names=enable_lowercase_column_names,
+                list_names=list_names,
             ),
             self.await_counter,
         )
@@ -922,6 +924,7 @@ class _CountingAsyncOraclePool(StubAsyncOraclePool):
         fetch_decimals: bool = False,
         vector_return_format: str = "list",
         enable_lowercase_column_names: bool = True,
+        list_names: bool = False,
     ) -> Any:
         """Return a counted awaitable delegating to `StubAsyncOraclePool.fetch_rows`."""
         return CountingAwaitable(
@@ -933,6 +936,7 @@ class _CountingAsyncOraclePool(StubAsyncOraclePool):
                 fetch_decimals=fetch_decimals,
                 vector_return_format=vector_return_format,
                 enable_lowercase_column_names=enable_lowercase_column_names,
+                list_names=list_names,
             ),
             self.await_counter,
         )
@@ -1334,3 +1338,58 @@ async def test_oracle_driver_close_rolls_back_uncommitted_pooled_transaction(
         assert pinned_client.in_transaction is False
 
     await settle(mode, pool.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_execute_with_description_list_names(mode: Literal["sync", "async"]) -> None:
+    """`execute_with_description` returns list column names when `list_names=True`."""
+    stub: Any = StubSyncOracleClient() if mode == "sync" else _CountingAsyncOracleClient()
+    stub.queued_results.append(_make_single_call_result("execute_with_description"))
+    stub.queued_results.append(_make_single_call_result("execute_with_description"))
+    driver: Any = SyncOracleDriver(client=stub) if mode == "sync" else AsyncOracleDriver(client=stub)
+    try:
+        rows, cols = await settle(mode, driver.execute_with_description("SELECT 1 AS a FROM dual"))
+        assert rows == [(1,)]
+        assert cols == ("a",)
+        list_rows, list_cols = await settle(
+            mode, driver.execute_with_description("SELECT 1 AS a FROM dual", list_names=True)
+        )
+        assert list_rows == [(1,)]
+        assert list_cols == ["a"]
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_non_pooled_failed_commit_keeps_in_transaction(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-fatal commit failure on a non-pooled Oracle driver leaves `in_transaction` True until rollback."""
+    stub: Any = StubSyncOracleClient() if mode == "sync" else StubAsyncOracleClient()
+    driver: Any = SyncOracleDriver(client=stub) if mode == "sync" else AsyncOracleDriver(client=stub)
+    try:
+        await settle(mode, driver.begin())
+        assert driver.in_transaction is True
+
+        if mode == "sync":
+
+            def _fail_commit_sync() -> None:
+                raise OperationalError("ORA-02091: transaction rolled back deferred constraint")
+
+            monkeypatch.setattr(stub, "commit", _fail_commit_sync)
+        else:
+
+            async def _fail_commit_async() -> None:
+                raise OperationalError("ORA-02091: transaction rolled back deferred constraint")
+
+            monkeypatch.setattr(stub, "commit", _fail_commit_async)
+
+        with pytest.raises(OperationalError, match="ORA-02091"):
+            await settle(mode, driver.commit())
+        assert driver.in_transaction is True
+
+        await settle(mode, driver.rollback())
+        assert driver.in_transaction is False
+    finally:
+        await settle(mode, driver.close())

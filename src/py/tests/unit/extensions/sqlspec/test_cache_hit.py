@@ -204,13 +204,15 @@ class _SingleCallSyncClient:
     def __init__(self, driver: "_SingleCallSyncNative") -> None:
         self._driver = driver
 
-    def fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    def fetch_rows(
+        self, sql: str, params: Any = (), *, list_names: bool = False
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         self._driver.calls.append(("fetch_rows", sql, params))
         if self._driver.fail_with is not None:
             raise self._driver.fail_with
         cols = self._driver._columns or (list(self._driver._rows[0].keys()) if self._driver._rows else [])
         tuple_rows = [tuple(r.get(c) for c in cols) for r in self._driver._rows]
-        return tuple_rows, tuple(cols)
+        return tuple_rows, list(cols) if list_names else tuple(cols)
 
     def execute_dml(self, sql: str, params: Any = ()) -> tuple[int, int | None]:
         self._driver.calls.append(("client_execute_dml", sql, params))
@@ -294,14 +296,16 @@ class _SingleCallAsyncClient:
     def __init__(self, driver: "_SingleCallAsyncNative") -> None:
         self._driver = driver
 
-    async def fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    async def fetch_rows(
+        self, sql: str, params: Any = (), *, list_names: bool = False
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         self._driver.awaited += 1
         self._driver.calls.append(("fetch_rows", sql, params))
         if self._driver.fail_with is not None:
             raise self._driver.fail_with
         cols = self._driver._columns or (list(self._driver._rows[0].keys()) if self._driver._rows else [])
         tuple_rows = [tuple(r.get(c) for c in cols) for r in self._driver._rows]
-        return tuple_rows, tuple(cols)
+        return tuple_rows, list(cols) if list_names else tuple(cols)
 
     async def execute_dml(self, sql: str, params: Any = ()) -> tuple[int, int | None]:
         self._driver.awaited += 1
@@ -617,7 +621,7 @@ async def test_cache_hit_executor_registration_follows_hook_overrides(
     base_driver_cls = _BASE_DRIVER_BY_MODE[mode]
     accepted = adapter.set_cached_statement_executor(
         base_driver_cls._run_cached_statement,
-        state=(probe_fetch, probe_dml, adapter._map_exception),
+        state=(probe_fetch, probe_dml, adapter._map_exception, False, None, adapter.connection),
         owner=base_driver_cls,
     )
     assert accepted is base_hooks_unchanged
@@ -1420,3 +1424,149 @@ async def test_statement_cache_holder_reused_and_released_after_close(
     gc.collect()
     assert cfg_ref() is None
     assert not any(id(obj) == holder_id for obj in gc.get_objects())
+
+
+class _CachedItem(msgspec.Struct, frozen=True, gc=False):
+    """Frozen struct used to verify warm _stmt_cache projection fast paths."""
+
+    id: int
+    name: str
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_projection_wire_and_arrow_stmt_cache_fast_paths(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warm projection, wire, and Arrow queries hit _stmt_cache without calling prepare_statement."""
+    native_cls, cfg, adapter_cls = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
+    driver: Any = adapter_cls(native_cls(cfg))
+    try:
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, payload JSON)"))
+        await settle(mode, driver.execute("INSERT INTO items VALUES (1, 'alpha', '{\"ok\":true}')"))
+
+        select_sql = "SELECT id, name FROM items WHERE id = ?"
+        json_val_sql = "SELECT payload FROM items WHERE id = ?"
+        write_sql = "INSERT INTO items VALUES (?, ?, '{\"ok\":false}')"
+
+        assert await settle(mode, driver.select_one(select_sql, 1, schema_type=_CachedItem)) == _CachedItem(
+            id=1, name="alpha"
+        )
+        raw_val = await settle(mode, driver.select_raw_json_value(json_val_sql, 1))
+        assert bytes(raw_val.buffer_view()) == b'{"ok":true}'
+        wire_json = await settle(mode, driver.execute(select_sql, 1, return_format="json_bytes"))
+        assert decode_json(wire_json.buffer_view()) == [{"id": 1, "name": "alpha"}]
+        wire_mp = await settle(mode, driver.execute(select_sql, 1, return_format="msgpack_bytes"))
+        assert msgspec.msgpack.decode(wire_mp.buffer_view()) == [{"id": 1, "name": "alpha"}]
+        wire_write = await settle(mode, driver.execute(write_sql, (2, "beta"), return_format="json_bytes"))
+        assert decode_json(wire_write.buffer_view()) == []
+        arrow_first = await settle(mode, driver.select_to_arrow(select_sql, 1))
+        assert arrow_first.rows_affected == 1
+
+        prepare_calls = 0
+        orig_prepare = adapter_cls.prepare_statement
+
+        def _counting_prepare(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal prepare_calls
+            if self is driver:
+                prepare_calls += 1
+            return orig_prepare(self, *args, **kwargs)
+
+        monkeypatch.setattr(adapter_cls, "prepare_statement", _counting_prepare)
+
+        assert await settle(mode, driver.select(select_sql, 1, schema_type=_CachedItem)) == [
+            _CachedItem(id=1, name="alpha")
+        ]
+        assert await settle(mode, driver.select_one(select_sql, 1, schema_type=_CachedItem)) == _CachedItem(
+            id=1, name="alpha"
+        )
+        assert await settle(mode, driver.select_one_or_none(select_sql, 1, schema_type=_CachedItem)) == _CachedItem(
+            id=1, name="alpha"
+        )
+        raw_val_2 = await settle(mode, driver.select_raw_json_value(json_val_sql, 1))
+        assert bytes(raw_val_2.buffer_view()) == b'{"ok":true}'
+        wire_json_2 = await settle(mode, driver.execute(select_sql, 1, return_format="json_bytes"))
+        assert decode_json(wire_json_2.buffer_view()) == [{"id": 1, "name": "alpha"}]
+        wire_mp_2 = await settle(mode, driver.execute(select_sql, 1, return_format="msgpack_bytes"))
+        assert msgspec.msgpack.decode(wire_mp_2.buffer_view()) == [{"id": 1, "name": "alpha"}]
+        wire_write_2 = await settle(mode, driver.execute(write_sql, (3, "gamma"), return_format="json_bytes"))
+        assert decode_json(wire_write_2.buffer_view()) == []
+        arrow_second = await settle(mode, driver.select_to_arrow(select_sql, 1))
+        assert arrow_second.rows_affected == 1
+
+        batches: list[Any] = []
+        if mode == "sync":
+            batches.extend(driver.stream_arrow_batches(select_sql, 1))
+        else:
+            batches.extend([batch async for batch in driver.stream_arrow_batches(select_sql, 1)])
+        assert batches
+        assert prepare_calls == 0
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_closed_session_projections_execute_many_and_custom_hook_safety(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Closed sessions reject warm cached projections and execute_many; custom dispatch_execute_many is never bypassed."""
+    native_cls, cfg, adapter_cls = EMBEDDED_NATIVE_DRIVERS[mode, "sqlite"]
+    driver: Any = adapter_cls(native_cls(cfg))
+    try:
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"))
+        await settle(mode, driver.execute_many("INSERT INTO items VALUES (?, ?)", [(1, "a"), (2, "b")]))
+        await settle(mode, driver.execute_many("INSERT INTO items VALUES (?, ?)", [(3, "c")]))
+        assert await settle(
+            mode, driver.select_one("SELECT id, name FROM items WHERE id = ?", 1, schema_type=_CachedItem)
+        ) == _CachedItem(id=1, name="a")
+        driver._mark_closed()
+        assert driver._bound_connection is None
+        assert driver._fetch_structs_fn is None
+        assert driver._execute_many_hit_executor is None
+
+        with pytest.raises(ImproperConfigurationError, match="closed"):
+            await settle(mode, driver.select_one("SELECT id, name FROM items WHERE id = ?", 1, schema_type=_CachedItem))
+        with pytest.raises(ImproperConfigurationError, match="closed"):
+            await settle(mode, driver.execute("SELECT id, name FROM items WHERE id = ?", 1, return_format="json_bytes"))
+        with pytest.raises(ImproperConfigurationError, match="closed"):
+            await settle(mode, driver.select_raw_json_value("SELECT '1'"))
+        with pytest.raises(ImproperConfigurationError, match="closed"):
+            await settle(mode, driver.select_to_arrow("SELECT id, name FROM items WHERE id = ?", 1))
+        with pytest.raises(ImproperConfigurationError, match="closed"):
+            if mode == "sync":
+                list(driver.stream_arrow_batches("SELECT id, name FROM items WHERE id = ?", 1))
+            else:
+                [batch async for batch in driver.stream_arrow_batches("SELECT id, name FROM items WHERE id = ?", 1)]
+        with pytest.raises(ImproperConfigurationError, match="closed"):
+            await settle(mode, driver.execute_many("INSERT INTO items VALUES (?, ?)", [(4, "d")]))
+    finally:
+        pass
+
+    custom_calls = 0
+    if mode == "sync":
+
+        class _CustomManySync(SQLiteSyncDriver):
+            def dispatch_execute_many(self, cursor: Any, statement: Any) -> Any:
+                nonlocal custom_calls
+                custom_calls += 1
+                return super().dispatch_execute_many(cursor, statement)
+
+        custom_driver: Any = _CustomManySync(native_cls(cfg))
+    else:
+
+        class _CustomManyAsync(SQLiteAsyncDriver):
+            async def dispatch_execute_many(self, cursor: Any, statement: Any) -> Any:
+                nonlocal custom_calls
+                custom_calls += 1
+                return await super().dispatch_execute_many(cursor, statement)
+
+        custom_driver = _CustomManyAsync(native_cls(cfg))
+
+    try:
+        assert custom_driver._execute_many_hit_executor is None
+        await settle(mode, custom_driver.execute("CREATE TABLE t (id INTEGER)"))
+        await settle(mode, custom_driver.execute_many("INSERT INTO t VALUES (?)", [(1,), (2,)]))
+        await settle(mode, custom_driver.execute_many("INSERT INTO t VALUES (?)", [(3,), (4,)]))
+        assert custom_calls == 2
+    finally:
+        await settle(mode, custom_driver.close())

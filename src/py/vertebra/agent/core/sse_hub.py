@@ -34,7 +34,7 @@ from vertebra.agent.core.sse import (
     SseStreamBroker,
 )
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
-from vertebra.agent.core.validation import require_positive_finite
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 
 __all__ = (
@@ -96,6 +96,7 @@ class HubStreamBroker(SseStreamBroker):
         ttl_seconds: float | None = 3600.0,
         shared_store: AsyncCacheStore | None = None,
         key_prefix: str = "vtb:sse:",
+        max_outbox_size: int = 4096,
     ) -> None:
         """Create a broker for topics under ``namespace``.
 
@@ -107,13 +108,15 @@ class HubStreamBroker(SseStreamBroker):
                 appended to a capped log that assigns its sequence and relayed to the other
                 ingress processes, so streams resume exactly on any process.
             key_prefix: Prefix of shared log keys and relay channels.
+            max_outbox_size: Maximum queued shared-log entries retained before oldest entries drop.
 
         Raises:
-            ValueError: If ``shared_store`` is not Redis or Valkey.
+            ValueError: If ``shared_store`` is not Redis or Valkey, or ``max_outbox_size`` is non-positive.
         """
         super().__init__(replay_capacity=replay_capacity)
         if ttl_seconds is not None:
             require_positive_finite(ttl_seconds, "HubStreamBroker.ttl_seconds")
+        self.max_outbox_size = require_positive_int(max_outbox_size, "HubStreamBroker.max_outbox_size")
         scoped_topic(namespace, "probe")
         self.namespace = namespace
         self.ttl_seconds = ttl_seconds
@@ -350,7 +353,7 @@ class HubStreamBroker(SseStreamBroker):
             kick_handle.cancel()
             self._kick_handle = None
         writer = self._writer
-        if writer is None and self._outbox and self.shared_store is not None:
+        if self._outbox and self.shared_store is not None:
             self._start_writer()
             writer = self._writer
         if writer is None:
@@ -364,8 +367,9 @@ class HubStreamBroker(SseStreamBroker):
                 wait_drained.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await wait_drained
-        self.dropped += len(self._outbox)
-        self._outbox.clear()
+        with self._lock:
+            self.dropped += len(self._outbox)
+            self._outbox.clear()
         writer.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await writer
@@ -445,10 +449,34 @@ class HubStreamBroker(SseStreamBroker):
         return subscription
 
     def _enqueue(self, topic: str, entry: "_LogEntry") -> bool:
-        """Queue one log entry in call order and wake the writer on its owning loop."""
-        self._outbox.append((topic, entry))
-        if self._drained is not None:
-            self._drained.clear()
+        """Queue one log entry in call order and wake the writer on its owning loop.
+
+        When the outbox is full, the oldest non-close entry is evicted first so
+        pending topic closes remain queued. If every queued entry is a close, a
+        new non-close entry is dropped, and a new close evicts the oldest close
+        after applying it to the local hub.
+        """
+        evicted_close: tuple[str, _LogEntry] | None = None
+        with self._lock:
+            if len(self._outbox) >= self.max_outbox_size:
+                if not (self._outbox[0][1].flags & _FLAG_CLOSE):
+                    self._outbox.popleft()
+                else:
+                    drop_idx = next(
+                        (idx for idx, (_, queued) in enumerate(self._outbox) if not (queued.flags & _FLAG_CLOSE)),
+                        None,
+                    )
+                    if drop_idx is not None:
+                        del self._outbox[drop_idx]
+                    elif entry.flags & _FLAG_CLOSE:
+                        evicted_close = self._outbox.popleft()
+                    else:
+                        self.dropped += 1
+                        return False
+                self.dropped += 1
+            self._outbox.append((topic, entry))
+        if evicted_close is not None:
+            _apply_entry(evicted_close[0], evicted_close[1], 0)
         self._kick()
         return True
 
@@ -475,6 +503,8 @@ class HubStreamBroker(SseStreamBroker):
         if loop is None:
             return
         if loop is running:
+            if self._drained is not None and self._outbox:
+                self._drained.clear()
             if self._kick_handle is None:
                 self._kick_handle = loop.call_soon(self._start_writer)
         elif not loop.is_closed():
@@ -496,6 +526,8 @@ class HubStreamBroker(SseStreamBroker):
             if not self._outbox:
                 self._drained.set()
             self._writer = loop.create_task(self._write())
+        elif self._drained is not None and self._outbox:
+            self._drained.clear()
         _RELAY.ensure(store, self.key_prefix)
         wake = self._wake
         assert wake is not None
@@ -508,34 +540,41 @@ class HubStreamBroker(SseStreamBroker):
         assert store is not None
         assert wake is not None
         while True:
-            if not self._outbox:
+            chains: dict[str, list[_LogEntry]] = {}
+            with self._lock:
+                batch_len = min(_WRITER_BATCH, len(self._outbox))
+                for _ in range(batch_len):
+                    topic, entry = self._outbox.popleft()
+                    chains.setdefault(topic, []).append(entry)
+            if not chains:
                 if self._drained is not None:
                     self._drained.set()
                 wake.clear()
                 await wake.wait()
                 continue
-            chains: dict[str, list[_LogEntry]] = {}
-            for _ in range(min(_WRITER_BATCH, len(self._outbox))):
-                topic, entry = self._outbox.popleft()
-                chains.setdefault(topic, []).append(entry)
             await asyncio.gather(*(self._write_chain(store, topic, chain) for topic, chain in chains.items()))
 
     async def _write_chain(self, store: AsyncCacheStore, topic: str, chain: list["_LogEntry"]) -> None:
         log_key = self._log_key(topic)
+        channel = self._channel(topic)
         for entry in chain:
             try:
-                seq = await store.append_capped(
-                    log_key,
-                    _encode_entry(entry),
-                    maxlen=self.replay_capacity,
-                    ttl=self.ttl_seconds,
-                    channel=self._channel(topic),
+                seq = int(
+                    await store.append_capped(
+                        log_key,
+                        _encode_entry(entry),
+                        maxlen=self.replay_capacity,
+                        ttl=self.ttl_seconds,
+                        channel=channel,
+                    )
                 )
                 if entry.flags & _FLAG_CLOSE:
                     await store.delete_capped(log_key)
             except Exception:
                 logger.warning(
-                    "SSE shared log append failed for %r; publishing on this process only", topic, exc_info=True
+                    "SSE shared log append failed for %r; publishing on this process only",
+                    topic,
+                    exc_info=True,
                 )
                 seq = 0
             _apply_entry(topic, entry, seq)

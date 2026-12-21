@@ -1,5 +1,6 @@
 """Shared RESP3 Streams and Lua script queue backend and durable queue store primitives."""
 
+import hashlib
 import inspect
 import logging
 import math
@@ -19,6 +20,7 @@ from vertebra.db.driver.resp_queue import (
     SyncRESPQueueStore,
 )
 from vertebra.framework.queues.base import (
+    TERMINAL_STATUSES,
     CronLease,
     DeadLetterEntry,
     QueueBackendSettings,
@@ -235,6 +237,39 @@ class SyncRESPStreamClient(Protocol):
         ...
 
 
+@runtime_checkable
+class _EvalShaCapable(Protocol):
+    async def evalsha(self, sha: str, numkeys: int, *keys_and_args: Any) -> Any: ...
+
+
+@runtime_checkable
+class _ScriptLoadCapable(Protocol):
+    async def script_load(self, script: str) -> Any: ...
+
+
+@runtime_checkable
+class _AckCleanupCapable(Protocol):
+    async def ack_cleanup(self, stream: str, entry_id: str, cancel_key: str) -> None: ...
+
+
+@runtime_checkable
+class _PipelineCapable(Protocol):
+    def pipeline(self) -> Any: ...
+
+
+@runtime_checkable
+class _StreamDeletePipeline(Protocol):
+    def xdel(self, stream: str, *ids: str) -> Any: ...
+    def delete(self, *keys: str) -> Any: ...
+    async def execute(self) -> Any: ...
+
+
+@runtime_checkable
+class _CommandResultsPipeline(Protocol):
+    def execute_command(self, args: list[str]) -> Any: ...
+    async def results(self) -> Any: ...
+
+
 class RESPStreamQueueBackend:
     """Shared distributed task queue backend powered by RESP3 Streams and Sorted Sets."""
 
@@ -242,9 +277,14 @@ class RESPStreamQueueBackend:
         "_claim_id",
         "_client",
         "_config",
+        "_created_groups",
         "_entry_locations",
+        "_last_autoclaim_at",
+        "_last_promote_at",
+        "_next_scheduled_due",
         "_notification_source",
         "_prefix",
+        "_script_shas",
         "_sync_client",
         "_sync_notification_source",
     )
@@ -275,6 +315,11 @@ class RESPStreamQueueBackend:
         self._client: AsyncRESPStreamClient = client if client is not None else self._build_client(self._config)
         self._sync_client: SyncRESPStreamClient | None = sync_client
         self._entry_locations: dict[str, tuple[str, str]] = {}
+        self._created_groups: set[tuple[str, str]] = set()
+        self._last_promote_at: float = 0.0
+        self._next_scheduled_due: float | None = None
+        self._last_autoclaim_at: dict[str, float] = {}
+        self._script_shas: dict[str, str] = {}
 
     @property
     def claim_id(self) -> str:
@@ -310,6 +355,7 @@ class RESPStreamQueueBackend:
         if envelope.scheduled_at is not None and envelope.scheduled_at > now:
             scheduled_key = f"{self._prefix}:scheduled"
             sync_cli.zadd(scheduled_key, {encoded_str: envelope.scheduled_at})
+            self._record_scheduled_due(envelope.scheduled_at)
             return envelope
 
         stream_key = f"{self._prefix}:lane:{envelope.lane}"
@@ -341,6 +387,7 @@ class RESPStreamQueueBackend:
         if envelope.scheduled_at is not None and envelope.scheduled_at > now:
             scheduled_key = f"{self._prefix}:scheduled"
             await self._client.zadd(scheduled_key, {encoded_str: envelope.scheduled_at})
+            self._record_scheduled_due(envelope.scheduled_at)
             return envelope
 
         stream_key = f"{self._prefix}:lane:{envelope.lane}"
@@ -402,8 +449,14 @@ class RESPStreamQueueBackend:
         batch_size: int = 1,
         timeout_seconds: float = 0.0,
     ) -> list[TaskEnvelope]:
-        """Claim tasks across lanes using XAUTOCLAIM visibility recovery then XREADGROUP."""
-        await self.promote_scheduled()
+        """Claim tasks across lanes using throttled XAUTOCLAIM visibility recovery then XREADGROUP."""
+        interval = self._maintenance_interval()
+        mono_now = time.monotonic()
+        due_now = self._next_scheduled_due is not None and time.time() >= self._next_scheduled_due
+        if self._last_promote_at == 0.0 or interval <= 0.0 or (mono_now - self._last_promote_at) >= interval or due_now:
+            await self.promote_scheduled()
+            self._last_promote_at = mono_now
+
         min_idle_ms = int(self._config.visibility_timeout_seconds * 1000)
         consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
         claimed: list[TaskEnvelope] = []
@@ -412,46 +465,67 @@ class RESPStreamQueueBackend:
             if len(claimed) >= batch_size:
                 break
             stream_key = f"{self._prefix}:lane:{lane}"
-            try:
-                await self._client.xgroup_create(
-                    stream_key,
-                    consumer_group,
-                    id="0",
-                    mkstream=True,
-                )
-            except DatabaseError as exc:
-                if not str(exc).startswith("BUSYGROUP"):
-                    raise
+            await self._ensure_group(stream_key, consumer_group)
 
-            remaining = batch_size - len(claimed)
-            _, recovered_entries, _ = await self._client.xautoclaim(
-                stream_key,
-                consumer_group,
-                self._claim_id,
-                min_idle_ms,
-                count=remaining,
-            )
-            for entry_id, fields in recovered_entries:
-                envelope = self._decode_envelope(fields, entry_id)
-                self._remember_entry(envelope.task_id, stream_key, entry_id)
-                reclaimed_env = msgspec.structs.replace(
-                    envelope,
-                    attempt=envelope.attempt + 1,
-                    receipt_handle=entry_id,
-                )
-                claimed.append(reclaimed_env)
+            last_claim = self._last_autoclaim_at.get(stream_key, 0.0)
+            if last_claim == 0.0 or interval <= 0.0 or (mono_now - last_claim) >= interval:
+                remaining = batch_size - len(claimed)
+                try:
+                    _, recovered_entries, _ = await self._client.xautoclaim(
+                        stream_key,
+                        consumer_group,
+                        self._claim_id,
+                        min_idle_ms,
+                        count=remaining,
+                    )
+                except DatabaseError as exc:
+                    if not _is_nogroup_error(exc):
+                        raise
+                    self._created_groups.discard((stream_key, consumer_group))
+                    await self._ensure_group(stream_key, consumer_group)
+                    _, recovered_entries, _ = await self._client.xautoclaim(
+                        stream_key,
+                        consumer_group,
+                        self._claim_id,
+                        min_idle_ms,
+                        count=remaining,
+                    )
+                self._last_autoclaim_at[stream_key] = mono_now
+                for entry_id, fields in recovered_entries:
+                    envelope = self._decode_envelope(fields, entry_id)
+                    self._remember_entry(envelope.task_id, stream_key, entry_id)
+                    reclaimed_env = msgspec.structs.replace(
+                        envelope,
+                        attempt=envelope.attempt + 1,
+                        receipt_handle=entry_id,
+                    )
+                    claimed.append(reclaimed_env)
 
         if len(claimed) < batch_size:
             read_streams = {f"{self._prefix}:lane:{lane}": ">" for lane in lanes}
             block_ms = int(timeout_seconds * 1000) if timeout_seconds > 0 else None
             remaining = batch_size - len(claimed)
-            read_results = await self._client.xreadgroup(
-                consumer_group,
-                self._claim_id,
-                read_streams,
-                count=remaining,
-                block=block_ms,
-            )
+            try:
+                read_results = await self._client.xreadgroup(
+                    consumer_group,
+                    self._claim_id,
+                    read_streams,
+                    count=remaining,
+                    block=block_ms,
+                )
+            except DatabaseError as exc:
+                if not _is_nogroup_error(exc):
+                    raise
+                for stream_key in read_streams:
+                    self._created_groups.discard((stream_key, consumer_group))
+                    await self._ensure_group(stream_key, consumer_group)
+                read_results = await self._client.xreadgroup(
+                    consumer_group,
+                    self._claim_id,
+                    read_streams,
+                    count=remaining,
+                    block=block_ms,
+                )
             for stream_name, entries in read_results:
                 resolved_stream = _decode_str(stream_name) if stream_name else ""
                 for item in entries:
@@ -475,7 +549,7 @@ class RESPStreamQueueBackend:
         return claimed
 
     async def ack(self, envelope: TaskEnvelope) -> bool:
-        """Acknowledge completed stream entry via XACK and XDEL."""
+        """Acknowledge completed stream entry via XACK and pipelined cleanup."""
         if not envelope.receipt_handle:
             return False
         consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
@@ -487,8 +561,7 @@ class RESPStreamQueueBackend:
         )
         if int(acked or 0) <= 0:
             return False
-        await self._client.xdel(stream_key, envelope.receipt_handle)
-        await self._clear_cancel_marker(envelope.task_id)
+        await self._cleanup_acked_entry(stream_key, envelope.receipt_handle, envelope.task_id)
         self._forget_entry(envelope.task_id)
         return True
 
@@ -510,8 +583,7 @@ class RESPStreamQueueBackend:
         )
         if int(acked or 0) <= 0:
             return False
-        await self._client.xdel(stream_key, envelope.receipt_handle)
-        await self._clear_cancel_marker(envelope.task_id)
+        await self._cleanup_acked_entry(stream_key, envelope.receipt_handle, envelope.task_id)
         self._forget_entry(envelope.task_id)
         now = time.time()
         has_delay = delay_seconds is not None and delay_seconds > 0.0
@@ -632,8 +704,9 @@ class RESPStreamQueueBackend:
             )
             if int(acked or 0) <= 0:
                 return None
-            await self._client.xdel(stream_key, envelope.receipt_handle)
-        await self._clear_cancel_marker(envelope.task_id)
+            await self._cleanup_acked_entry(stream_key, envelope.receipt_handle, envelope.task_id)
+        else:
+            await self._clear_cancel_marker(envelope.task_id)
         self._forget_entry(envelope.task_id)
 
         err_type = type(error).__name__ if isinstance(error, Exception) else "TaskExecutionError"
@@ -661,15 +734,26 @@ class RESPStreamQueueBackend:
         else:
             now = time.time()
             delay = delay_seconds if delay_seconds is not None else 1.0
-            retry_env = msgspec.structs.replace(
-                envelope,
-                attempt=envelope.attempt + 1,
-                scheduled_at=now + delay,
-                receipt_handle=None,
-            )
-            retry_payload = encode_json_bytes(retry_env).decode("utf-8")
-            scheduled_key = f"{self._prefix}:scheduled"
-            await self._client.zadd(scheduled_key, {retry_payload: now + delay})
+            if delay <= 0.0:
+                retry_env = msgspec.structs.replace(
+                    envelope,
+                    attempt=envelope.attempt + 1,
+                    scheduled_at=None,
+                    receipt_handle=None,
+                )
+                await self.enqueue(retry_env)
+            else:
+                retry_env = msgspec.structs.replace(
+                    envelope,
+                    attempt=envelope.attempt + 1,
+                    scheduled_at=now + delay,
+                    receipt_handle=None,
+                )
+                retry_payload = encode_json_bytes(retry_env).decode("utf-8")
+                scheduled_key = f"{self._prefix}:scheduled"
+                due_at = now + delay
+                await self._client.zadd(scheduled_key, {retry_payload: due_at})
+                self._record_scheduled_due(due_at)
 
         return result
 
@@ -677,7 +761,7 @@ class RESPStreamQueueBackend:
         """Promote due items from ZSET into respective lane streams via atomic Lua."""
         current_time = now if now is not None else time.time()
         scheduled_key = f"{self._prefix}:scheduled"
-        result = await self._client.eval(
+        result = await self._eval_lua(
             _PROMOTE_SCHEDULED_LUA,
             1,
             scheduled_key,
@@ -685,6 +769,8 @@ class RESPStreamQueueBackend:
             self._prefix,
             batch_size,
         )
+        if self._next_scheduled_due is not None and current_time >= self._next_scheduled_due:
+            self._next_scheduled_due = None
         return int(result or 0)
 
     async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
@@ -753,7 +839,7 @@ class RESPStreamQueueBackend:
         """Renew lease via atomic Lua script verifying ownership."""
         ttl_ms = int(ttl_seconds * 1000)
         full_key = f"{self._prefix}:lease:{lease_key}"
-        result = await self._client.eval(
+        result = await self._eval_lua(
             _RENEW_LEASE_LUA,
             1,
             full_key,
@@ -771,51 +857,38 @@ class RESPStreamQueueBackend:
         return None
 
     async def get_task(self, task_id: str) -> TaskRecord | None:
-        """Retrieve a ``TaskRecord`` snapshot for ``task_id`` across result keys, DLQ, and lane streams."""
+        """Retrieve a ``TaskRecord`` snapshot for ``task_id`` across result keys, cache, DLQ, and lane streams."""
         result_rec = await self.aget_result(task_id)
+        if result_rec is not None and result_rec.status in TERMINAL_STATUSES and result_rec.status != "dead_letter":
+            return TaskRecord(
+                task_id=result_rec.task_id,
+                task_name="",
+                status=result_rec.status,
+                completed_at=result_rec.completed_at or None,
+                result=result_rec.result,
+                error=result_rec.error,
+            )
+        cached = self._entry_locations.get(task_id)
+        if cached is not None:
+            stream_key, entry_id = cached
+            entries = await self._client.xrange(stream_key, min=entry_id, max=entry_id, count=1)
+            if entries and entries[0][0] == entry_id:
+                env = self._decode_envelope(entries[0][1], entry_id)
+                if env.task_id == task_id:
+                    return self._envelope_to_record(env)
+            else:
+                self._forget_entry(task_id)
         for entry in await self.list_dlq(limit=10_000):
             if entry.envelope.task_id == task_id:
-                env = entry.envelope
-                return TaskRecord(
-                    task_id=env.task_id,
-                    task_name=env.task_name,
-                    status="dead_letter",
-                    lane=env.lane,
-                    queue=env.queue,
-                    priority=env.priority,
-                    attempt=env.attempt,
-                    max_retries=env.max_retries,
-                    enqueued_at=env.enqueued_at,
-                    scheduled_at=env.scheduled_at,
-                    expires_at=env.expires_at,
-                    completed_at=entry.failed_at,
-                    idempotency_key=env.idempotency_key,
-                    error=f"{entry.error_type}: {entry.error_message}",
-                    envelope=env,
-                    metadata=dict(env.metadata),
-                )
+                return self._dlq_entry_to_record(entry)
         for lane in ("cpu", "io", "agent"):
             stream_key = f"{self._prefix}:lane:{lane}"
             raw_entries = await self._client.xrange(stream_key, count=10_000)
             for entry_id, fields in raw_entries:
                 env = self._decode_envelope(fields, entry_id)
                 if env.task_id == task_id:
-                    return TaskRecord(
-                        task_id=env.task_id,
-                        task_name=env.task_name,
-                        status="ready",
-                        lane=env.lane,
-                        queue=env.queue,
-                        priority=env.priority,
-                        attempt=env.attempt,
-                        max_retries=env.max_retries,
-                        enqueued_at=env.enqueued_at,
-                        scheduled_at=env.scheduled_at,
-                        expires_at=env.expires_at,
-                        idempotency_key=env.idempotency_key,
-                        envelope=env,
-                        metadata=dict(env.metadata),
-                    )
+                    self._remember_entry(env.task_id, stream_key, entry_id)
+                    return self._envelope_to_record(env)
         if result_rec is not None:
             return TaskRecord(
                 task_id=result_rec.task_id,
@@ -844,48 +917,9 @@ class RESPStreamQueueBackend:
             for lane_name in target_lanes:
                 stream_key = f"{self._prefix}:lane:{lane_name}"
                 for entry_id, fields in await self._client.xrange(stream_key, count=10_000):
-                    env = self._decode_envelope(fields, entry_id)
-                    records.append(
-                        TaskRecord(
-                            task_id=env.task_id,
-                            task_name=env.task_name,
-                            status="ready",
-                            lane=env.lane,
-                            queue=env.queue,
-                            priority=env.priority,
-                            attempt=env.attempt,
-                            max_retries=env.max_retries,
-                            enqueued_at=env.enqueued_at,
-                            scheduled_at=env.scheduled_at,
-                            expires_at=env.expires_at,
-                            idempotency_key=env.idempotency_key,
-                            envelope=env,
-                            metadata=dict(env.metadata),
-                        )
-                    )
+                    records.append(self._envelope_to_record(self._decode_envelope(fields, entry_id)))
         if status in (None, "dead_letter"):
-            for dlq_entry in await self.list_dlq(limit=10_000):
-                env = dlq_entry.envelope
-                records.append(
-                    TaskRecord(
-                        task_id=env.task_id,
-                        task_name=env.task_name,
-                        status="dead_letter",
-                        lane=env.lane,
-                        queue=env.queue,
-                        priority=env.priority,
-                        attempt=env.attempt,
-                        max_retries=env.max_retries,
-                        enqueued_at=env.enqueued_at,
-                        scheduled_at=env.scheduled_at,
-                        expires_at=env.expires_at,
-                        completed_at=dlq_entry.failed_at,
-                        idempotency_key=env.idempotency_key,
-                        error=f"{dlq_entry.error_type}: {dlq_entry.error_message}",
-                        envelope=env,
-                        metadata=dict(env.metadata),
-                    )
-                )
+            records.extend(self._dlq_entry_to_record(dlq_entry) for dlq_entry in await self.list_dlq(limit=10_000))
         filtered: list[TaskRecord] = []
         for rec in records:
             if status is not None and rec.status != status:
@@ -1004,7 +1038,7 @@ class RESPStreamQueueBackend:
         if callable(delete_fn):
             deleted = await delete_fn(ident_key)
             return bool(deleted)
-        result = await self._client.eval("return redis.call('DEL', KEYS[1])", 1, ident_key)
+        result = await self._eval_lua(_DEL_KEY_LUA, 1, ident_key)
         return bool(result)
 
     async def on_drain(self) -> None:
@@ -1013,9 +1047,119 @@ class RESPStreamQueueBackend:
 
     async def close(self) -> None:
         """Close client connections."""
-        await self._client.aclose()
-        if self._sync_client is not None:
-            self._sync_client.close()
+        try:
+            await self._client.aclose()
+        finally:
+            if self._sync_client is not None:
+                self._sync_client.close()
+
+    def _record_scheduled_due(self, due_at: float) -> None:
+        """Track the earliest locally scheduled timestamp so due retries bypass promotion throttling."""
+        if self._next_scheduled_due is None or due_at < self._next_scheduled_due:
+            self._next_scheduled_due = due_at
+
+    def _maintenance_interval(self) -> float:
+        vis = float(self._config.visibility_timeout_seconds)
+        if vis <= 0.25:
+            return 0.0
+        return min(1.0, vis / 4.0)
+
+    async def _ensure_group(self, stream_key: str, consumer_group: str) -> None:
+        pair = (stream_key, consumer_group)
+        if pair in self._created_groups:
+            return
+        try:
+            await self._client.xgroup_create(
+                stream_key,
+                consumer_group,
+                id="0",
+                mkstream=True,
+            )
+        except DatabaseError as exc:
+            if not str(exc).startswith("BUSYGROUP"):
+                raise
+        self._created_groups.add(pair)
+
+    async def _eval_lua(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+        client = self._client
+        if isinstance(client, _EvalShaCapable):
+            sha = self._script_shas.get(script)
+            if sha is None:
+                sha = hashlib.sha1(script.encode("utf-8"), usedforsecurity=False).hexdigest()
+                self._script_shas[script] = sha
+            try:
+                return await client.evalsha(sha, numkeys, *keys_and_args)
+            except DatabaseError as exc:
+                if "NOSCRIPT" not in str(exc):
+                    raise
+                if isinstance(client, _ScriptLoadCapable):
+                    loaded_sha = _decode_str(await client.script_load(script))
+                    if loaded_sha:
+                        self._script_shas[script] = loaded_sha
+                        return await client.evalsha(loaded_sha, numkeys, *keys_and_args)
+        return await client.eval(script, numkeys, *keys_and_args)
+
+    async def _cleanup_acked_entry(self, stream_key: str, entry_id: str, task_id: str) -> None:
+        cancel_key = self._cancel_key(task_id)
+        client = self._client
+        if isinstance(client, _AckCleanupCapable):
+            await client.ack_cleanup(stream_key, entry_id, cancel_key)
+            return
+        if isinstance(client, _PipelineCapable):
+            pipe = client.pipeline()
+            if isinstance(pipe, _StreamDeletePipeline):
+                pipe.xdel(stream_key, entry_id)
+                pipe.delete(cancel_key)
+                await pipe.execute()
+                return
+            if isinstance(pipe, _CommandResultsPipeline):
+                pipe.execute_command(["XDEL", stream_key, entry_id])
+                pipe.execute_command(["DEL", cancel_key])
+                await pipe.results()
+                return
+        await client.xdel(stream_key, entry_id)
+        await self._clear_cancel_marker(task_id)
+
+    @staticmethod
+    def _envelope_to_record(env: TaskEnvelope) -> TaskRecord:
+        return TaskRecord(
+            task_id=env.task_id,
+            task_name=env.task_name,
+            status="ready",
+            lane=env.lane,
+            queue=env.queue,
+            priority=env.priority,
+            attempt=env.attempt,
+            max_retries=env.max_retries,
+            enqueued_at=env.enqueued_at,
+            scheduled_at=env.scheduled_at,
+            expires_at=env.expires_at,
+            idempotency_key=env.idempotency_key,
+            envelope=env,
+            metadata=dict(env.metadata),
+        )
+
+    @staticmethod
+    def _dlq_entry_to_record(entry: DeadLetterEntry) -> TaskRecord:
+        env = entry.envelope
+        return TaskRecord(
+            task_id=env.task_id,
+            task_name=env.task_name,
+            status="dead_letter",
+            lane=env.lane,
+            queue=env.queue,
+            priority=env.priority,
+            attempt=env.attempt,
+            max_retries=env.max_retries,
+            enqueued_at=env.enqueued_at,
+            scheduled_at=env.scheduled_at,
+            expires_at=env.expires_at,
+            completed_at=entry.failed_at,
+            idempotency_key=env.idempotency_key,
+            error=f"{entry.error_type}: {entry.error_message}",
+            envelope=env,
+            metadata=dict(env.metadata),
+        )
 
     def _remember_entry(self, task_id: str, stream_key: str, entry_id: str) -> None:
         if task_id in self._entry_locations:
@@ -1040,8 +1184,8 @@ class RESPStreamQueueBackend:
                 justid=True,
             )
             return bool(claimed)
-        claimed = await self._client.eval(
-            "return redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'JUSTID')",
+        claimed = await self._eval_lua(
+            _XCLAIM_JUSTID_LUA,
             1,
             stream_key,
             consumer_group,
@@ -1107,7 +1251,7 @@ class RESPStreamQueueBackend:
         if callable(delete_fn):
             await delete_fn(cancel_key)
             return
-        result = await self._client.eval("return redis.call('DEL', KEYS[1])", 1, cancel_key)
+        result = await self._eval_lua(_DEL_KEY_LUA, 1, cancel_key)
         if result is None:
             await self._client.set(cancel_key, "", px=1)
 
@@ -1245,6 +1389,14 @@ return 0
 """
 
 
+_DEL_KEY_LUA = "return redis.call('DEL', KEYS[1])"
+_XCLAIM_JUSTID_LUA = "return redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'JUSTID')"
+
+
+def _is_nogroup_error(exc: DatabaseError) -> bool:
+    return "NOGROUP" in str(exc)
+
+
 def _normalize_stream_fields(fields: Any) -> dict[str, Any]:
     """Convert stream entry fields into a normalized string-keyed dictionary."""
     if isinstance(fields, dict):
@@ -1279,12 +1431,46 @@ class _BaseAsyncRESPStreamAdapter:
 
     __slots__ = ("_client",)
 
+    _AS_PAIRS: ClassVar[bool] = False
+    _XRANGE_START_END: ClassVar[bool] = False
+    _EVAL_ATTR: ClassVar[str] = "eval"
+    _ASYNC_CLOSE: ClassVar[bool] = True
+
     def __init__(self, client: Any) -> None:
         self._client = client
 
     async def xgroup_create(self, stream: str, group: str, id: str = "$", mkstream: bool = False) -> Any:
         """Create consumer group on stream."""
         return await self._client.xgroup_create(stream, group, id=id, mkstream=mkstream)
+
+    async def xadd(
+        self,
+        stream: str,
+        fields: "Mapping[str, Any]",
+        id: str = "*",
+        maxlen: int | None = None,
+        approximate: bool = True,
+    ) -> str:
+        """Append entry to stream."""
+        payload: Any = (
+            [(k, v if isinstance(v, (str, bytes)) else str(v)) for k, v in fields.items()]
+            if self._AS_PAIRS
+            else dict(fields)
+        )
+        return _decode_str(await self._client.xadd(stream, payload, id=id, maxlen=maxlen, approximate=approximate))
+
+    async def xreadgroup(
+        self,
+        group: str,
+        consumer: str,
+        streams: "Mapping[str, str]",
+        count: int | None = None,
+        block: int | None = None,
+    ) -> list[Any]:
+        """Read entries from streams via consumer group."""
+        stream_arg: Any = list(streams.items()) if self._AS_PAIRS else dict(streams)
+        res = await self._client.xreadgroup(group, consumer, stream_arg, count=count, block_ms=block)
+        return list(res) if res is not None else []
 
     async def xack(self, stream: str, group: str, *ids: str) -> int:
         """Acknowledge processed stream entries."""
@@ -1306,9 +1492,61 @@ class _BaseAsyncRESPStreamAdapter:
         next_id, raw_entries, deleted = res
         return _decode_str(next_id), _decode_stream_entries(raw_entries), [_decode_str(d) for d in deleted]
 
+    async def xrange(
+        self,
+        stream: str,
+        min: str = "-",
+        max: str = "+",
+        count: int | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Read range of stream entries."""
+        raw = (
+            await self._client.xrange(stream, start=min, end=max, count=count)
+            if self._XRANGE_START_END
+            else await self._client.xrange(stream, min=min, max=max, count=count)
+        )
+        return _decode_stream_entries(raw)
+
     async def xdel(self, stream: str, *ids: str) -> int:
         """Delete stream entries by ID."""
         return int(await self._client.xdel(stream, list(ids)))
+
+    async def zadd(self, key: str, mapping: "Mapping[str, float]") -> int:
+        """Add members to sorted set."""
+        payload: Any = list(mapping.items()) if self._AS_PAIRS else dict(mapping)
+        return int(await self._client.zadd(key, payload))
+
+    async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+        """Evaluate Lua script."""
+        keys = list(keys_and_args[:numkeys])
+        args = list(keys_and_args[numkeys:])
+        if self._EVAL_ATTR == "eval_script":
+            return await self._client.eval_script(script, keys, args)
+        return await self._client.eval(script, keys, args)
+
+    async def evalsha(self, sha: str, numkeys: int, *keys_and_args: Any) -> Any:
+        """Evaluate cached Lua script by SHA1 digest."""
+        if self._EVAL_ATTR == "eval_script":
+            return await self._client.execute_command(["EVALSHA", sha, str(numkeys), *(str(a) for a in keys_and_args)])
+        return await self._client.evalsha(sha, list(keys_and_args[:numkeys]), list(keys_and_args[numkeys:]))
+
+    async def delete(self, *keys: str) -> int:
+        """Delete one or more keys."""
+        if self._AS_PAIRS:
+            return int(await self._client.delete(*keys))
+        return int(await self._client.delete(list(keys)))
+
+    async def ack_cleanup(self, stream: str, entry_id: str, cancel_key: str) -> None:
+        """Pipeline stream entry deletion and cancel-marker removal in a single round trip."""
+        pipe = self._client.pipeline()
+        if self._AS_PAIRS:
+            pipe.xdel(stream, entry_id)
+            pipe.delete(cancel_key)
+            await pipe.execute()
+            return
+        pipe.execute_command(["XDEL", stream, entry_id])
+        pipe.execute_command(["DEL", cancel_key])
+        await pipe.results()
 
     async def xclaim(
         self,
@@ -1326,7 +1564,7 @@ class _BaseAsyncRESPStreamAdapter:
         if justid:
             args.append("JUSTID")
             placeholders = ", ".join(f"ARGV[{i}]" for i in range(1, len(args) + 1))
-            res = await cast("Any", self).eval(
+            res = await self.eval(
                 f"return redis.call('XCLAIM', KEYS[1], {placeholders})",
                 1,
                 stream,
@@ -1334,7 +1572,7 @@ class _BaseAsyncRESPStreamAdapter:
             )
             return [_decode_str(item) for item in (res or ())]
         placeholders = ", ".join(f"ARGV[{i}]" for i in range(1, len(args) + 1))
-        res = await cast("Any", self).eval(
+        res = await self.eval(
             f"return redis.call('XCLAIM', KEYS[1], {placeholders})",
             1,
             stream,
@@ -1351,14 +1589,44 @@ class _BaseAsyncRESPStreamAdapter:
         raw = await self._client.get(key)
         return None if raw is None else _decode_str(raw)
 
+    async def aclose(self) -> None:
+        """Close client connection."""
+        if self._ASYNC_CLOSE:
+            await self._client.aclose()
+        else:
+            self._client.close()
+
 
 class _BaseSyncRESPStreamAdapter:
     """Shared sync adapter bridging a native Redis/Valkey client to `SyncRESPStreamClient`."""
 
     __slots__ = ("_client",)
 
+    _AS_PAIRS: ClassVar[bool] = False
+
     def __init__(self, client: Any) -> None:
         self._client = client
+
+    def xadd(
+        self,
+        stream: str,
+        fields: "Mapping[str, Any]",
+        id: str = "*",
+        maxlen: int | None = None,
+        approximate: bool = True,
+    ) -> str:
+        """Append entry to stream."""
+        payload: Any = (
+            [(_decode_str(k), v if isinstance(v, (str, bytes)) else str(v)) for k, v in fields.items()]
+            if self._AS_PAIRS
+            else dict(fields)
+        )
+        return _decode_str(self._client.xadd(stream, payload, id=id, maxlen=maxlen, approximate=approximate))
+
+    def zadd(self, key: str, mapping: "Mapping[str, float]") -> int:
+        """Add members to sorted set."""
+        payload: Any = [(_decode_str(k), float(v)) for k, v in mapping.items()] if self._AS_PAIRS else dict(mapping)
+        return int(self._client.zadd(key, payload))
 
     def set(self, key: str, value: str, nx: bool = False, px: int | None = None) -> Any:
         """Set key with optional NX and PX options."""

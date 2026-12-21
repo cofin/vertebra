@@ -11,6 +11,7 @@ from vertebra.extensions.sqlspec.driver import (
     _AdapterAsyncConnectionContext,
     _AdapterSyncConnectionContext,
     _record_exit_exception,
+    callable_accepts_param,
 )
 from vertebra.utils.concurrency import shield_cleanup
 
@@ -190,10 +191,7 @@ class SpannerSyncConnectionContext(_SyncConnectionBase):
             if callable(reset_fn):
                 reset_fn()
         finally:
-            if hasattr(conn, "_active_transaction"):
-                conn._active_transaction = None
-            if hasattr(conn, "_in_transaction"):
-                conn._in_transaction = False
+            _clear_conn_tx_state(conn)
 
 
 class SpannerAsyncConnectionContext(_AsyncConnectionBase):
@@ -239,14 +237,11 @@ class SpannerAsyncConnectionContext(_AsyncConnectionBase):
                 if inspect.isawaitable(res):
                     await shield_cleanup(res)
         finally:
-            if hasattr(conn, "_active_transaction"):
-                conn._active_transaction = None
-            if hasattr(conn, "_in_transaction"):
-                conn._in_transaction = False
+            _clear_conn_tx_state(conn)
 
 
-class SpannerSyncSessionContext:
-    """Synchronous session context manager handling Spanner snapshots, transactions, and fresh driver lifecycle."""
+class _SpannerSessionContextBase:
+    """Shared state initialization and driver construction for sync/async Spanner session contexts."""
 
     __slots__ = (
         "_args",
@@ -265,7 +260,7 @@ class SpannerSyncSessionContext:
 
     def __init__(
         self,
-        config: "SpannerSyncConfig",
+        config: Any,
         *args: Any,
         statement_config: "StatementConfig | None" = None,
         transaction: bool = False,
@@ -282,25 +277,109 @@ class SpannerSyncSessionContext:
         self._read_only = read_only
         self._lazy_begin = bool(lazy_begin)
         self._kwargs = kwargs
-        self._conn_ctx: SpannerSyncConnectionContext | None = None
+        self._conn_ctx: Any = None
         self._connection: Any = None
         self._snapshot_ctx: Any = None
-        self._driver: SpannerSyncDriver | None = None
+        self._driver: Any = None
+
+    def _enter_options(self) -> tuple["StatementConfig", dict[str, Any], Any, Any, bool]:
+        stmt_cfg = self._statement_config if self._statement_config is not None else self._config.statement_config
+        features = dict(self._config.driver_features)
+        storage = self._config.resolve_storage_backend()
+        effective_staleness = self._staleness if self._staleness is not None else features.get("default_staleness")
+        effective_lazy_begin = bool(self._lazy_begin or features.get("lazy_begin", False))
+        return stmt_cfg, features, storage, effective_staleness, effective_lazy_begin
+
+    def _build_prepared_driver(
+        self,
+        stmt_cfg: "StatementConfig",
+        features: dict[str, Any],
+        storage: Any,
+        *,
+        read_only: bool,
+        in_transaction: bool,
+        staleness: Any,
+        active_snapshot: Any,
+        lazy_begin: bool,
+    ) -> Any:
+        driver = self._config.driver_type(
+            self._connection,
+            statement_config=stmt_cfg,
+            driver_features=features,
+            observability=self._config.observability_config,
+            shared_pool=bool(self._config._pool_is_shared),
+            tenant_predicate=self._config.tenant_predicate,
+            tenant_id=self._config.tenant_id,
+            read_only=read_only,
+            in_transaction=in_transaction,
+            staleness=staleness,
+            active_snapshot=active_snapshot,
+            storage_backend=storage,
+            lazy_begin=lazy_begin,
+        )
+        self._driver = self._config._prepare_driver(driver)
+        return self._driver
+
+    def _is_pooled_state(self, conn_ctx: Any) -> bool:
+        return bool(
+            self._config.share_pool
+            or (
+                conn_ctx is not None
+                and (
+                    conn_ctx._tenant_lease is not None
+                    or conn_ctx._conn_ctx is not None
+                    or conn_ctx._acquired_pool is not None
+                )
+            )
+        )
+
+    def _finalize_close(self, driver: Any) -> None:
+        self._snapshot_ctx = None
+        self._connection = None
+        self._conn_ctx = None
+        self._driver = None
+        if driver is not None:
+            mark_closed_fn = getattr(driver, "_mark_closed", None)
+            if callable(mark_closed_fn):
+                mark_closed_fn()
+
+
+class SpannerSyncSessionContext(_SpannerSessionContextBase):
+    """Synchronous session context manager handling Spanner snapshots, transactions, and fresh driver lifecycle."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        config: "SpannerSyncConfig",
+        *args: Any,
+        statement_config: "StatementConfig | None" = None,
+        transaction: bool = False,
+        staleness: "StalenessBound | None" = None,
+        read_only: bool | None = None,
+        lazy_begin: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            config,
+            *args,
+            statement_config=statement_config,
+            transaction=transaction,
+            staleness=staleness,
+            read_only=read_only,
+            lazy_begin=lazy_begin,
+            **kwargs,
+        )
 
     def __enter__(self) -> "SpannerSyncDriver":
         """Enter snapshot, write transaction, or autocommit mode and construct a fresh ``SpannerSyncDriver``."""
         self._conn_ctx = SpannerSyncConnectionContext(self._config, *self._args, **self._kwargs)
         self._connection = self._conn_ctx.__enter__()
         try:
-            stmt_cfg = self._statement_config if self._statement_config is not None else self._config.statement_config
-            features = dict(self._config.driver_features)
-            storage = self._config.resolve_storage_backend()
-            effective_staleness = self._staleness if self._staleness is not None else features.get("default_staleness")
+            stmt_cfg, features, storage, effective_staleness, effective_lazy_begin = self._enter_options()
             read_only_flag = False
             in_tx_flag = False
             active_snapshot: Any = None
-
-            effective_lazy_begin = bool(self._lazy_begin or features.get("lazy_begin", False))
 
             if not self._transaction:
                 use_snapshot = (
@@ -322,30 +401,26 @@ class SpannerSyncSessionContext:
             else:
                 begin_fn = getattr(self._connection, "begin", None)
                 if callable(begin_fn):
-                    if effective_lazy_begin:
-                        if _accepts_kwarg(begin_fn, "lazy_begin"):
-                            begin_fn(lazy_begin=True)
+                    if effective_lazy_begin and callable_accepts_param(begin_fn, "lazy_begin", allow_var_keyword=True):
+                        begin_fn(lazy_begin=True)
                     else:
                         begin_fn()
                 in_tx_flag = True
                 effective_staleness = None
 
-            driver = self._config.driver_type(
-                self._connection,
-                statement_config=stmt_cfg,
-                driver_features=features,
-                observability=self._config.observability_config,
-                shared_pool=bool(self._config._pool_is_shared),
-                tenant_predicate=self._config.tenant_predicate,
-                tenant_id=self._config.tenant_id,
-                read_only=read_only_flag,
-                in_transaction=in_tx_flag,
-                staleness=effective_staleness,
-                active_snapshot=active_snapshot,
-                storage_backend=storage,
-                lazy_begin=effective_lazy_begin,
+            return cast(
+                "SpannerSyncDriver",
+                self._build_prepared_driver(
+                    stmt_cfg,
+                    features,
+                    storage,
+                    read_only=read_only_flag,
+                    in_transaction=in_tx_flag,
+                    staleness=effective_staleness,
+                    active_snapshot=active_snapshot,
+                    lazy_begin=effective_lazy_begin,
+                ),
             )
-            self._driver = self._config._prepare_driver(driver)
         except BaseException as exc:
             try:
                 self.__exit__(type(exc), exc, exc.__traceback__)
@@ -354,8 +429,6 @@ class SpannerSyncSessionContext:
                 if cleanup_exc is not exc:
                     exc.add_note(f"Spanner session enter cleanup failed: {cleanup_exc!r}")
             raise
-        else:
-            return self._driver
 
     def __exit__(
         self,
@@ -380,17 +453,7 @@ class SpannerSyncSessionContext:
                         _logger.debug("Spanner stream close failed", exc_info=True)
                         primary_exc = _record_exit_exception(primary_exc, close_exc, "Spanner stream close failed")
             reset_on_release = bool(self._config.driver_features.get("reset_session_on_release"))
-            pooled_state = bool(
-                self._config.share_pool
-                or (
-                    conn_ctx is not None
-                    and (
-                        conn_ctx._tenant_lease is not None
-                        or conn_ctx._conn_ctx is not None
-                        or conn_ctx._acquired_pool is not None
-                    )
-                )
-            )
+            pooled_state = self._is_pooled_state(conn_ctx)
             if driver is not None and driver.in_transaction:
                 if self._transaction:
                     is_error_exit = exc_type is not None or primary_exc is not None
@@ -419,55 +482,31 @@ class SpannerSyncSessionContext:
                         primary_exc = _record_exit_exception(primary_exc, rb_exc, "Spanner session rollback failed")
                     finally:
                         _clear_driver_tx_state(driver)
-            rel_type = type(primary_exc) if primary_exc is not None else exc_type
-            rel_val = primary_exc if primary_exc is not None else exc_val
-            rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
             if snap_ctx is not None:
+                rel_type, rel_val, rel_tb = _exit_triplet(primary_exc, exc_type, exc_val, exc_tb)
                 try:
                     snap_ctx.__exit__(rel_type, rel_val, rel_tb)
                 except BaseException as snap_exc:
                     _logger.debug("Spanner snapshot close failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, snap_exc, "Spanner snapshot close failed")
             if conn_ctx is not None:
-                rel_type = type(primary_exc) if primary_exc is not None else exc_type
-                rel_val = primary_exc if primary_exc is not None else exc_val
-                rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
+                rel_type, rel_val, rel_tb = _exit_triplet(primary_exc, exc_type, exc_val, exc_tb)
                 try:
                     suppressed = conn_ctx.__exit__(rel_type, rel_val, rel_tb)
                 except BaseException as rel_exc:
                     _logger.debug("Spanner connection context exit failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, rel_exc, "Spanner connection context exit failed")
         finally:
-            self._snapshot_ctx = None
-            self._connection = None
-            self._conn_ctx = None
-            self._driver = None
-            if driver is not None:
-                mark_closed_fn = getattr(driver, "_mark_closed", None)
-                if callable(mark_closed_fn):
-                    mark_closed_fn()
+            self._finalize_close(driver)
         if primary_exc is not None and primary_exc is not exc_val:
             raise primary_exc
         return suppressed
 
 
-class SpannerAsyncSessionContext:
+class SpannerAsyncSessionContext(_SpannerSessionContextBase):
     """Asynchronous session context manager handling Spanner snapshots, transactions, and fresh driver lifecycle."""
 
-    __slots__ = (
-        "_args",
-        "_config",
-        "_conn_ctx",
-        "_connection",
-        "_driver",
-        "_kwargs",
-        "_lazy_begin",
-        "_read_only",
-        "_snapshot_ctx",
-        "_staleness",
-        "_statement_config",
-        "_transaction",
-    )
+    __slots__ = ()
 
     def __init__(
         self,
@@ -480,32 +519,26 @@ class SpannerAsyncSessionContext:
         lazy_begin: bool = False,
         **kwargs: Any,
     ) -> None:
-        self._config = config
-        self._args = args
-        self._statement_config = statement_config
-        self._transaction = bool(transaction)
-        self._staleness = staleness
-        self._read_only = read_only
-        self._lazy_begin = bool(lazy_begin)
-        self._kwargs = kwargs
-        self._conn_ctx: SpannerAsyncConnectionContext | None = None
-        self._connection: Any = None
-        self._snapshot_ctx: Any = None
-        self._driver: SpannerAsyncDriver | None = None
+        super().__init__(
+            config,
+            *args,
+            statement_config=statement_config,
+            transaction=transaction,
+            staleness=staleness,
+            read_only=read_only,
+            lazy_begin=lazy_begin,
+            **kwargs,
+        )
 
     async def __aenter__(self) -> "SpannerAsyncDriver":
         """Enter snapshot, write transaction, or autocommit mode and construct a fresh ``SpannerAsyncDriver``."""
         self._conn_ctx = SpannerAsyncConnectionContext(self._config, *self._args, **self._kwargs)
         self._connection = await self._conn_ctx.__aenter__()
         try:
-            stmt_cfg = self._statement_config if self._statement_config is not None else self._config.statement_config
-            features = dict(self._config.driver_features)
-            storage = self._config.resolve_storage_backend()
-            effective_staleness = self._staleness if self._staleness is not None else features.get("default_staleness")
+            stmt_cfg, features, storage, effective_staleness, effective_lazy_begin = self._enter_options()
             read_only_flag = False
             in_tx_flag = False
             active_snapshot: Any = None
-            effective_lazy_begin = bool(self._lazy_begin or features.get("lazy_begin", False))
 
             if not self._transaction:
                 use_snapshot = (
@@ -527,30 +560,26 @@ class SpannerAsyncSessionContext:
             else:
                 begin_fn: Any = getattr(self._connection, "begin", None)
                 if callable(begin_fn):
-                    if effective_lazy_begin:
-                        if _accepts_kwarg(begin_fn, "lazy_begin"):
-                            await cast("Any", begin_fn)(lazy_begin=True)
+                    if effective_lazy_begin and callable_accepts_param(begin_fn, "lazy_begin", allow_var_keyword=True):
+                        await cast("Any", begin_fn)(lazy_begin=True)
                     else:
                         await cast("Any", begin_fn)()
                 in_tx_flag = True
                 effective_staleness = None
 
-            driver = self._config.driver_type(
-                self._connection,
-                statement_config=stmt_cfg,
-                driver_features=features,
-                observability=self._config.observability_config,
-                shared_pool=bool(self._config._pool_is_shared),
-                tenant_predicate=self._config.tenant_predicate,
-                tenant_id=self._config.tenant_id,
-                read_only=read_only_flag,
-                in_transaction=in_tx_flag,
-                staleness=effective_staleness,
-                active_snapshot=active_snapshot,
-                storage_backend=storage,
-                lazy_begin=effective_lazy_begin,
+            return cast(
+                "SpannerAsyncDriver",
+                self._build_prepared_driver(
+                    stmt_cfg,
+                    features,
+                    storage,
+                    read_only=read_only_flag,
+                    in_transaction=in_tx_flag,
+                    staleness=effective_staleness,
+                    active_snapshot=active_snapshot,
+                    lazy_begin=effective_lazy_begin,
+                ),
             )
-            self._driver = self._config._prepare_driver(driver)
         except BaseException as exc:
             try:
                 await self.__aexit__(type(exc), exc, exc.__traceback__)
@@ -559,8 +588,6 @@ class SpannerAsyncSessionContext:
                 if cleanup_exc is not exc:
                     exc.add_note(f"Spanner async session enter cleanup failed: {cleanup_exc!r}")
             raise
-        else:
-            return self._driver
 
     async def __aexit__(
         self,
@@ -589,17 +616,7 @@ class SpannerAsyncSessionContext:
                             primary_exc, close_exc, "Spanner async stream close failed"
                         )
             reset_on_release = bool(self._config.driver_features.get("reset_session_on_release"))
-            pooled_state = bool(
-                self._config.share_pool
-                or (
-                    conn_ctx is not None
-                    and (
-                        conn_ctx._tenant_lease is not None
-                        or conn_ctx._conn_ctx is not None
-                        or conn_ctx._acquired_pool is not None
-                    )
-                )
-            )
+            pooled_state = self._is_pooled_state(conn_ctx)
             if driver is not None and driver.in_transaction:
                 if self._transaction:
                     is_error_exit = exc_type is not None or primary_exc is not None
@@ -632,19 +649,15 @@ class SpannerAsyncSessionContext:
                         )
                     finally:
                         _clear_driver_tx_state(driver)
-            rel_type = type(primary_exc) if primary_exc is not None else exc_type
-            rel_val = primary_exc if primary_exc is not None else exc_val
-            rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
             if snap_ctx is not None:
+                rel_type, rel_val, rel_tb = _exit_triplet(primary_exc, exc_type, exc_val, exc_tb)
                 try:
                     await shield_cleanup(snap_ctx.__aexit__(rel_type, rel_val, rel_tb))
                 except BaseException as snap_exc:
                     _logger.debug("Spanner async snapshot close failed", exc_info=True)
                     primary_exc = _record_exit_exception(primary_exc, snap_exc, "Spanner async snapshot close failed")
             if conn_ctx is not None:
-                rel_type = type(primary_exc) if primary_exc is not None else exc_type
-                rel_val = primary_exc if primary_exc is not None else exc_val
-                rel_tb = primary_exc.__traceback__ if primary_exc is not None else exc_tb
+                rel_type, rel_val, rel_tb = _exit_triplet(primary_exc, exc_type, exc_val, exc_tb)
                 try:
                     suppressed = await conn_ctx.__aexit__(rel_type, rel_val, rel_tb)
                 except BaseException as rel_exc:
@@ -653,14 +666,7 @@ class SpannerAsyncSessionContext:
                         primary_exc, rel_exc, "Spanner async connection context exit failed"
                     )
         finally:
-            self._snapshot_ctx = None
-            self._connection = None
-            self._conn_ctx = None
-            self._driver = None
-            if driver is not None:
-                mark_closed_fn = getattr(driver, "_mark_closed", None)
-                if callable(mark_closed_fn):
-                    mark_closed_fn()
+            self._finalize_close(driver)
         if primary_exc is not None and primary_exc is not exc_val:
             raise primary_exc
         return suppressed
@@ -705,13 +711,22 @@ async def _rollback_connection_async(conn: Any, *, force: bool = False) -> None:
             await shield_cleanup(res)
 
 
-def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
-    """Return whether ``fn`` accepts keyword parameter ``name`` or ``**kwargs``."""
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return name in params or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+def _clear_conn_tx_state(conn: Any) -> None:
+    if hasattr(conn, "_active_transaction"):
+        conn._active_transaction = None
+    if hasattr(conn, "_in_transaction"):
+        conn._in_transaction = False
+
+
+def _exit_triplet(
+    primary_exc: BaseException | None,
+    exc_type: type[BaseException] | None,
+    exc_val: BaseException | None,
+    exc_tb: TracebackType | None,
+) -> tuple[type[BaseException] | None, BaseException | None, TracebackType | None]:
+    if primary_exc is not None:
+        return type(primary_exc), primary_exc, primary_exc.__traceback__
+    return exc_type, exc_val, exc_tb
 
 
 def _clear_driver_tx_state(driver: Any) -> None:

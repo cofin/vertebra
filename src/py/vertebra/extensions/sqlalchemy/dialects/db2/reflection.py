@@ -6,6 +6,11 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from sqlalchemy import exc, text
 from sqlalchemy.engine import reflection
 
+from vertebra.extensions.sqlalchemy.dialects._base import (
+    _BaseReflectionMixin,
+    _inspect_driver_server_version,
+    _parse_version_tuple,
+)
 from vertebra.extensions.sqlalchemy.dialects.db2.types import resolve_db2_type
 
 if TYPE_CHECKING:
@@ -32,7 +37,7 @@ _DEFAULT_DB2_VERSION: Final[tuple[int, int, int]] = (11, 5, 0)
 _DB2_VERSION_QUERY: Final[str] = "SELECT SERVICE_LEVEL FROM TABLE(SYSPROC.ENV_GET_INST_INFO())"
 
 
-class DB2ReflectionMixin:
+class DB2ReflectionMixin(_BaseReflectionMixin):
     """IBM Db2 LUW catalog reflection methods querying ``SYSCAT.*`` views."""
 
     ischema_names: dict[str, Any]
@@ -438,25 +443,9 @@ class DB2ReflectionMixin:
 
     def _get_server_version_info(self, connection: "Connection") -> tuple[int, ...]:
         """Resolve Db2 LUW server version from driver metadata or ENV_GET_INST_INFO()."""
-        raw_conn = getattr(getattr(connection, "connection", None), "dbapi_connection", None)
-        if raw_conn is not None:
-            get_driver_fn = getattr(self, "get_driver_connection", None)
-            driver_conn = get_driver_fn(raw_conn) if callable(get_driver_fn) else raw_conn
-            candidates = (
-                raw_conn,
-                driver_conn,
-                getattr(driver_conn, "driver", None),
-                getattr(driver_conn, "_driver", None),
-                getattr(driver_conn, "client", None),
-                getattr(driver_conn, "_client", None),
-            )
-            for candidate in candidates:
-                if candidate is None:
-                    continue
-                parsed = _parse_db2_version(getattr(candidate, "server_version_info", None))
-                if parsed is not None:
-                    return parsed
-
+        driver_ver = _inspect_driver_server_version(connection, _parse_db2_version, dialect=self)
+        if driver_ver is not None:
+            return driver_ver
         try:
             raw_version = connection.exec_driver_sql(_DB2_VERSION_QUERY).scalar()
         except (exc.SQLAlchemyError, RuntimeError, NotImplementedError):
@@ -491,24 +480,12 @@ class DB2ReflectionMixin:
         norm = cast("Any", self).normalize_name(ident.strip())
         return cast("str", norm)
 
-    def _raise_missing_table(self, schema: str | None, table_name: str) -> None:
-        qualified = f"{schema}.{table_name}" if schema else table_name
-        raise exc.NoSuchTableError(qualified)
-
 
 def _parse_db2_version(raw: Any) -> tuple[int, ...] | None:
+    if isinstance(raw, (tuple, list)):
+        return _parse_version_tuple(raw)
     if raw is None:
         return None
-    if isinstance(raw, (tuple, list)):
-        parts: list[int] = []
-        for item in raw:
-            if isinstance(item, int) and not isinstance(item, bool):
-                parts.append(item)
-            elif isinstance(item, str) and item.strip().isdigit():
-                parts.append(int(item.strip()))
-            else:
-                return None
-        return tuple(parts) if parts else None
     match = _DB2_VERSION_RE.search(str(raw).strip())
     if match is None:
         return None

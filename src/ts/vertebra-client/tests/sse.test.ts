@@ -90,7 +90,7 @@ describe("SseClient pause, resume, abort, and event identity", () => {
     expect(second.url).toBe("/events?lastEventId=evt-1");
     second.emitOpen();
     second.emitMessage("message", JSON.stringify({ n: 2 }), "");
-    expect(client.getLastEventId()).toBe("evt-1");
+    expect(client.getLastEventId()).toBeNull();
     second.emitMessage("message", JSON.stringify({ n: 3 }), "evt-2");
     expect(client.getLastEventId()).toBe("evt-2");
     second.emitMessage("message", JSON.stringify({ n: 4 }), "");
@@ -143,5 +143,19 @@ describe("SseClient pause, resume, abort, and event identity", () => {
     jsonEs.emitMessage("message", JSON.stringify({ seq: 4, idempotencyKey: "k1" }), "same-id");
     expect(jsonReceived).toEqual([{ seq: 1 }, { seq: 2 }, { seq: 3, idempotencyKey: "k1" }]);
     jsonClient.close();
+  });
+
+  it("clears initialLastEventId when an event arrives with an empty id", () => {
+    const client = new SseClient("/events", { initialLastEventId: "init-99" });
+    client.on("message", () => undefined);
+    client.connect();
+    const es = FakeEventSource.instances[0];
+    if (!es) throw new Error("expected EventSource");
+    expect(es.url).toBe("/events?lastEventId=init-99");
+    expect(client.getLastEventId()).toBe("init-99");
+    es.emitOpen();
+    es.emitMessage("message", JSON.stringify({ ok: true }), "");
+    expect(client.getLastEventId()).toBeNull();
+    client.close();
   });
 });

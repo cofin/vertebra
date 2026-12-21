@@ -85,12 +85,11 @@ impl MultipartError {
     }
 }
 
-/// Parse a `multipart/form-data` payload in Rust using `multer 3.1.0` while enforcing field and byte limits.
-pub async fn parse_multipart_body(
+async fn drive_multipart<const COLLECT: bool>(
     body: Bytes,
     content_type_header: &str,
     limits: &MultipartLimits,
-) -> Result<ParsedMultipart, MultipartError> {
+) -> Result<Vec<MultipartPart>, MultipartError> {
     if body.len() > limits.max_total_size {
         return Err(MultipartError::TotalSizeTooLarge {
             limit: limits.max_total_size,
@@ -99,12 +98,13 @@ pub async fn parse_multipart_body(
     let boundary =
         multer::parse_boundary(content_type_header).map_err(|_| MultipartError::MissingBoundary)?;
     if body.is_empty() {
-        return Ok(ParsedMultipart { parts: Vec::new() });
+        return Ok(Vec::new());
     }
     let byte_stream = stream::once(async move { Ok::<Bytes, Infallible>(body) });
     let mut multipart = Multipart::new(byte_stream, boundary);
 
     let mut parts = Vec::new();
+    let mut field_count = 0usize;
     let mut total_bytes = 0usize;
 
     while let Some(mut field) = multipart
@@ -112,16 +112,25 @@ pub async fn parse_multipart_body(
         .await
         .map_err(|e| MultipartError::Malformed(e.to_string()))?
     {
-        if parts.len() >= limits.max_fields {
+        if field_count >= limits.max_fields {
             return Err(MultipartError::TooManyFields {
                 limit: limits.max_fields,
             });
         }
-        let name = field.name().unwrap_or("").to_string();
-        let filename = field.file_name().map(str::to_string);
-        let content_type = field.content_type().map(|m| m.to_string());
+        field_count += 1;
+
+        let meta = if COLLECT {
+            Some((
+                field.name().unwrap_or("").to_string(),
+                field.file_name().map(str::to_string),
+                field.content_type().map(|m| m.to_string()),
+            ))
+        } else {
+            None
+        };
 
         let mut buf = BytesMut::new();
+        let mut field_bytes = 0usize;
         while let Some(chunk) = field
             .chunk()
             .await
@@ -133,33 +142,58 @@ pub async fn parse_multipart_body(
                     limit: limits.max_total_size,
                 });
             }
-            if buf.len().saturating_add(chunk.len()) > limits.max_file_size {
+            field_bytes = field_bytes.saturating_add(chunk.len());
+            if field_bytes > limits.max_file_size {
                 return Err(MultipartError::FileTooLarge {
                     limit: limits.max_file_size,
                 });
             }
-            buf.extend_from_slice(&chunk);
+            if COLLECT {
+                buf.extend_from_slice(&chunk);
+            }
         }
 
-        let frozen = buf.freeze();
-        let value = if filename.is_some() {
-            MultipartPartValue::File(frozen)
-        } else {
-            match std::str::from_utf8(&frozen) {
-                Ok(text) => MultipartPartValue::Text(text.to_string()),
-                Err(_) => MultipartPartValue::File(frozen),
-            }
-        };
-
-        parts.push(MultipartPart {
-            name,
-            filename,
-            content_type,
-            value,
-        });
+        if let Some((name, filename, content_type)) = meta {
+            let frozen = buf.freeze();
+            let value = if filename.is_some() {
+                MultipartPartValue::File(frozen)
+            } else {
+                match std::str::from_utf8(&frozen) {
+                    Ok(text) => MultipartPartValue::Text(text.to_string()),
+                    Err(_) => MultipartPartValue::File(frozen),
+                }
+            };
+            parts.push(MultipartPart {
+                name,
+                filename,
+                content_type,
+                value,
+            });
+        }
     }
 
+    Ok(parts)
+}
+
+/// Parse a `multipart/form-data` payload in Rust using `multer 3.1.0` while enforcing field and byte limits.
+pub async fn parse_multipart_body(
+    body: Bytes,
+    content_type_header: &str,
+    limits: &MultipartLimits,
+) -> Result<ParsedMultipart, MultipartError> {
+    let parts = drive_multipart::<true>(body, content_type_header, limits).await?;
     Ok(ParsedMultipart { parts })
+}
+
+/// Validate a `multipart/form-data` payload against size, field count, and syntax limits
+/// without buffering field payloads or allocating parsed part structs.
+pub async fn validate_multipart_body(
+    body: Bytes,
+    content_type_header: &str,
+    limits: &MultipartLimits,
+) -> Result<(), MultipartError> {
+    let _ = drive_multipart::<false>(body, content_type_header, limits).await?;
+    Ok(())
 }
 
 /// Synchronously parse a `multipart/form-data` payload without requiring a Tokio runtime.
@@ -334,5 +368,109 @@ mod tests {
             MultipartError::TotalSizeTooLarge { limit: 16 }
         ));
         assert_eq!(total_too_large.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn validate_multipart_matches_parse_limits_and_malformed_inputs() {
+        let boundary = "----VertebraValidateBoundary";
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        let body = Bytes::from(sample_body(boundary));
+
+        // Valid body
+        block_on(validate_multipart_body(
+            body.clone(),
+            &ct,
+            &MultipartLimits::default(),
+        ))
+        .expect("valid multipart body should validate");
+
+        // Empty body with valid boundary
+        block_on(validate_multipart_body(
+            Bytes::new(),
+            &ct,
+            &MultipartLimits::default(),
+        ))
+        .expect("empty body with valid boundary should validate");
+
+        // Missing boundary -> 400
+        let missing = block_on(validate_multipart_body(
+            body.clone(),
+            "multipart/form-data",
+            &MultipartLimits::default(),
+        ))
+        .expect_err("missing boundary must fail");
+        assert!(matches!(missing, MultipartError::MissingBoundary));
+        assert_eq!(missing.status_code_u16(), 400);
+
+        // Truncated / malformed body -> 400
+        let truncated = Bytes::from(format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\npartial"
+        ));
+        let malformed = block_on(validate_multipart_body(
+            truncated.clone(),
+            &ct,
+            &MultipartLimits::default(),
+        ))
+        .expect_err("truncated stream must fail");
+        let parsed_malformed =
+            parse_multipart_body_sync(truncated, &ct, &MultipartLimits::default())
+                .expect_err("parse must also fail on truncated stream");
+        assert!(matches!(malformed, MultipartError::Malformed(_)));
+        assert_eq!(malformed.status_code_u16(), 400);
+        assert_eq!(
+            malformed.status_code_u16(),
+            parsed_malformed.status_code_u16()
+        );
+
+        // Too many fields -> 413
+        let too_many_fields = block_on(validate_multipart_body(
+            body.clone(),
+            &ct,
+            &MultipartLimits {
+                max_fields: 1,
+                max_file_size: 1024,
+                max_total_size: 4096,
+            },
+        ))
+        .expect_err("exceeding max_fields must fail");
+        assert!(matches!(
+            too_many_fields,
+            MultipartError::TooManyFields { limit: 1 }
+        ));
+        assert_eq!(too_many_fields.status_code_u16(), 413);
+
+        // Oversized field -> 413
+        let file_too_large = block_on(validate_multipart_body(
+            body.clone(),
+            &ct,
+            &MultipartLimits {
+                max_fields: 8,
+                max_file_size: 2,
+                max_total_size: 4096,
+            },
+        ))
+        .expect_err("exceeding max_file_size must fail");
+        assert!(matches!(
+            file_too_large,
+            MultipartError::FileTooLarge { limit: 2 }
+        ));
+        assert_eq!(file_too_large.status_code_u16(), 413);
+
+        // Oversized total -> 413
+        let total_too_large = block_on(validate_multipart_body(
+            body,
+            &ct,
+            &MultipartLimits {
+                max_fields: 8,
+                max_file_size: 1024,
+                max_total_size: 16,
+            },
+        ))
+        .expect_err("exceeding max_total_size must fail");
+        assert!(matches!(
+            total_too_large,
+            MultipartError::TotalSizeTooLarge { limit: 16 }
+        ));
+        assert_eq!(total_too_large.status_code_u16(), 413);
     }
 }

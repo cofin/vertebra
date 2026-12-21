@@ -1,9 +1,9 @@
 //! Presigned URL signing and verification for HMAC-SHA256, S3 SigV4, Azure SAS, and GCS V4 (local RSA + IAM signBlob).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, LazyLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -14,16 +14,17 @@ use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use rsa::signature::{SignatureEncoding, Signer, Verifier};
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use url::Url;
+use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::{
     GcpTokenCache, SharedGcpTokenCacheHandle, extract_adc_service_account_key,
 };
 use vertebra_core::outbound::sign_headers;
 use vertebra_core::sigv4::{self, SigV4Credentials};
-use vertebra_core::util::{constant_time_eq, hmac_sha256, sha256_hex, url_is_loopback};
+use vertebra_core::util::{constant_time_eq, hmac_sha256, sha256_hex};
 
-use crate::store::StorageError;
+use crate::store::{HttpTimeoutConfig, StorageError, select_http_client};
 
 pub const MIN_PRESIGN_EXPIRES_SECS: u64 = 1;
 pub const MAX_PRESIGN_EXPIRES_SECS: u64 = 604_800;
@@ -127,25 +128,201 @@ pub(crate) fn percent_decode_utf8(input: &str) -> Result<String, SigningError> {
     })
 }
 
-pub(crate) fn parse_rsa_private_key(pem: &str) -> Result<RsaPrivateKey, SigningError> {
-    let trimmed = pem.trim();
-    if trimmed.is_empty() {
-        return Err(SigningError::InvalidKey(
-            "RSA private key PEM must not be empty".to_string(),
-        ));
+const RSA_KEY_CACHE_CAPACITY: usize = 64;
+const RSA_KEY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const IAM_SIGN_BLOB_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct CachedKey<T> {
+    value: Arc<T>,
+    inserted_at: Instant,
+}
+
+struct BoundedKeyCache<T> {
+    entries: HashMap<[u8; 32], CachedKey<T>>,
+    order: VecDeque<[u8; 32]>,
+    capacity: usize,
+    ttl: Duration,
+}
+
+impl<T> BoundedKeyCache<T> {
+    fn new() -> Self {
+        Self::with_limits(RSA_KEY_CACHE_CAPACITY, RSA_KEY_CACHE_TTL)
     }
+
+    fn with_limits(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+            ttl,
+        }
+    }
+
+    fn get(&self, digest: &[u8; 32]) -> Option<Arc<T>> {
+        self.get_at(digest, Instant::now())
+    }
+
+    fn get_at(&self, digest: &[u8; 32], now: Instant) -> Option<Arc<T>> {
+        let entry = self.entries.get(digest)?;
+        if now.saturating_duration_since(entry.inserted_at) < self.ttl {
+            Some(Arc::clone(&entry.value))
+        } else {
+            None
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.inserted_at) < ttl);
+        self.order
+            .retain(|digest| self.entries.contains_key(digest));
+    }
+
+    fn insert(&mut self, digest: [u8; 32], value: Arc<T>) -> Arc<T> {
+        self.insert_at(digest, value, Instant::now())
+    }
+
+    fn insert_at(&mut self, digest: [u8; 32], value: Arc<T>, now: Instant) -> Arc<T> {
+        if self.capacity == 0 || self.ttl.is_zero() {
+            return value;
+        }
+        self.prune_expired(now);
+        if let Some(existing) = self.entries.get(&digest) {
+            return Arc::clone(&existing.value);
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            digest,
+            CachedKey {
+                value: Arc::clone(&value),
+                inserted_at: now,
+            },
+        );
+        self.order.push_back(digest);
+        value
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+static RSA_SIGNING_KEY_CACHE: LazyLock<RwLock<BoundedKeyCache<SigningKey<Sha256>>>> =
+    LazyLock::new(|| RwLock::new(BoundedKeyCache::new()));
+
+static RSA_VERIFYING_KEY_CACHE: LazyLock<RwLock<BoundedKeyCache<VerifyingKey<Sha256>>>> =
+    LazyLock::new(|| RwLock::new(BoundedKeyCache::new()));
+
+/// Evict all cached parsed RSA signing and verifying keys immediately.
+pub fn clear_rsa_key_cache() {
+    RSA_SIGNING_KEY_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    RSA_VERIFYING_KEY_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+fn pem_sha256_digest(trimmed: &str) -> [u8; 32] {
+    Sha256::digest(trimmed.as_bytes()).into()
+}
+
+pub(crate) fn format_host_with_port(parsed: &Url, effective_host: &str) -> String {
+    match parsed.port() {
+        Some(port)
+            if (parsed.scheme() == "http" && port != 80)
+                || (parsed.scheme() == "https" && port != 443) =>
+        {
+            format!("{effective_host}:{port}")
+        }
+        _ => effective_host.to_string(),
+    }
+}
+
+pub(crate) fn url_origin_matches(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+pub(crate) fn parse_unix_timestamp(now_unix: i64) -> Result<DateTime<Utc>, SigningError> {
+    Utc.timestamp_opt(now_unix, 0)
+        .single()
+        .ok_or_else(|| SigningError::InvalidExpiry("invalid unix timestamp".to_string()))
+}
+
+pub(crate) fn require_non_empty(
+    raw: &str,
+    err: impl FnOnce() -> SigningError,
+) -> Result<&str, SigningError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(err());
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn require_object_path<'a>(
+    raw: &'a str,
+    msg: &'static str,
+) -> Result<&'a str, SigningError> {
+    let trimmed = raw.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Err(SigningError::InvalidInput(msg.to_string()));
+    }
+    Ok(trimmed)
+}
+
+fn encode_sorted_query(pairs: &mut [(&str, String)]) -> String {
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", rfc3986_encode(k, true), rfc3986_encode(v, true)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+pub(crate) fn parse_rsa_private_key(pem: &str) -> Result<RsaPrivateKey, SigningError> {
+    let trimmed = require_non_empty(pem, || {
+        SigningError::InvalidKey("RSA private key PEM must not be empty".to_string())
+    })?;
     RsaPrivateKey::from_pkcs8_pem(trimmed)
         .or_else(|_| RsaPrivateKey::from_pkcs1_pem(trimmed))
         .map_err(|e| SigningError::InvalidKey(format!("invalid RSA private key PEM: {e}")))
 }
 
-pub(crate) fn parse_rsa_public_key(pem: &str) -> Result<RsaPublicKey, SigningError> {
-    let trimmed = pem.trim();
-    if trimmed.is_empty() {
-        return Err(SigningError::InvalidKey(
-            "RSA public key PEM must not be empty".to_string(),
-        ));
+pub(crate) fn cached_rsa_signing_key(pem: &str) -> Result<Arc<SigningKey<Sha256>>, SigningError> {
+    let trimmed = require_non_empty(pem, || {
+        SigningError::InvalidKey("RSA private key PEM must not be empty".to_string())
+    })?;
+    let digest = pem_sha256_digest(trimmed);
+    if let Some(cached) = RSA_SIGNING_KEY_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&digest)
+    {
+        return Ok(cached);
     }
+    let key = Arc::new(SigningKey::<Sha256>::new(parse_rsa_private_key(trimmed)?));
+    Ok(RSA_SIGNING_KEY_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(digest, key))
+}
+
+pub(crate) fn parse_rsa_public_key(pem: &str) -> Result<RsaPublicKey, SigningError> {
+    let trimmed = require_non_empty(pem, || {
+        SigningError::InvalidKey("RSA public key PEM must not be empty".to_string())
+    })?;
     if let Ok(pub_key) = RsaPublicKey::from_public_key_pem(trimmed) {
         return Ok(pub_key);
     }
@@ -155,6 +332,27 @@ pub(crate) fn parse_rsa_public_key(pem: &str) -> Result<RsaPublicKey, SigningErr
     parse_rsa_private_key(trimmed)
         .map(|priv_key| RsaPublicKey::from(&priv_key))
         .map_err(|e| SigningError::InvalidKey(format!("invalid RSA verification key PEM: {e}")))
+}
+
+pub(crate) fn cached_rsa_verifying_key(
+    pem: &str,
+) -> Result<Arc<VerifyingKey<Sha256>>, SigningError> {
+    let trimmed = require_non_empty(pem, || {
+        SigningError::InvalidKey("RSA public key PEM must not be empty".to_string())
+    })?;
+    let digest = pem_sha256_digest(trimmed);
+    if let Some(cached) = RSA_VERIFYING_KEY_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&digest)
+    {
+        return Ok(cached);
+    }
+    let key = Arc::new(VerifyingKey::<Sha256>::new(parse_rsa_public_key(trimmed)?));
+    Ok(RSA_VERIFYING_KEY_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(digest, key))
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +444,23 @@ pub struct S3SignConfig {
 }
 
 impl S3SignConfig {
+    fn path_prefix(&self, endpoint_prefix: &str, encoded_bucket: &str) -> String {
+        if self.virtual_hosted_style {
+            if endpoint_prefix.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}/", rfc3986_encode(endpoint_prefix, false))
+            }
+        } else if endpoint_prefix.is_empty() {
+            format!("/{encoded_bucket}/")
+        } else {
+            format!(
+                "/{}/{encoded_bucket}/",
+                rfc3986_encode(endpoint_prefix, false)
+            )
+        }
+    }
+
     /// Sign an S3 / Cloudflare R2 / S3-compatible SigV4 presigned URL with RFC 3986 path encoding and `1..=604_800` expiry validation.
     pub fn sign_v4_url(
         &self,
@@ -255,30 +470,20 @@ impl S3SignConfig {
         now_unix: i64,
     ) -> Result<String, SigningError> {
         validate_expires_in_secs(expires_in_secs)?;
-        let bucket = self.bucket.trim();
-        if bucket.is_empty() {
-            return Err(SigningError::InvalidInput("empty S3 bucket".to_string()));
-        }
-        let region = self.region.trim();
-        if region.is_empty() {
-            return Err(SigningError::InvalidInput("empty S3 region".to_string()));
-        }
+        let bucket = require_non_empty(&self.bucket, || {
+            SigningError::InvalidInput("empty S3 bucket".to_string())
+        })?;
+        let region = require_non_empty(&self.region, || {
+            SigningError::InvalidInput("empty S3 region".to_string())
+        })?;
         if self.access_key_id.trim().is_empty() || self.secret_access_key.is_empty() {
             return Err(SigningError::InvalidKey(
                 "missing S3 access_key_id or secret_access_key".to_string(),
             ));
         }
-        let trimmed_path = object_path.trim_start_matches('/');
-        if trimmed_path.is_empty() {
-            return Err(SigningError::InvalidInput(
-                "empty S3 object_path".to_string(),
-            ));
-        }
+        let trimmed_path = require_object_path(object_path, "empty S3 object_path")?;
 
-        let timestamp: DateTime<Utc> = Utc
-            .timestamp_opt(now_unix, 0)
-            .single()
-            .ok_or_else(|| SigningError::InvalidExpiry("invalid unix timestamp".to_string()))?;
+        let timestamp = parse_unix_timestamp(now_unix)?;
         let amz_date = timestamp.format("%Y%m%dT%H%M%SZ").to_string();
         let datestamp = timestamp.format("%Y%m%d").to_string();
 
@@ -311,33 +516,12 @@ impl S3SignConfig {
         } else {
             host_only.to_string()
         };
-        let host = match base_url.port() {
-            Some(port)
-                if (base_url.scheme() == "http" && port != 80)
-                    || (base_url.scheme() == "https" && port != 443) =>
-            {
-                format!("{effective_host_only}:{port}")
-            }
-            _ => effective_host_only,
-        };
+        let host = format_host_with_port(&base_url, &effective_host_only);
 
-        let raw_path = if self.virtual_hosted_style {
-            if endpoint_prefix.is_empty() {
-                format!("/{encoded_object}")
-            } else {
-                format!(
-                    "/{}/{encoded_object}",
-                    rfc3986_encode(endpoint_prefix, false)
-                )
-            }
-        } else if endpoint_prefix.is_empty() {
-            format!("/{encoded_bucket}/{encoded_object}")
-        } else {
-            format!(
-                "/{}/{encoded_bucket}/{encoded_object}",
-                rfc3986_encode(endpoint_prefix, false)
-            )
-        };
+        let raw_path = format!(
+            "{}{encoded_object}",
+            self.path_prefix(endpoint_prefix, &encoded_bucket)
+        );
         let canonical_uri = sigv4::canonical_uri(&raw_path, false);
         let full_url = format!("{}://{host}{canonical_uri}", base_url.scheme());
 
@@ -345,22 +529,13 @@ impl S3SignConfig {
         let credential = format!("{}/{credential_scope}", self.access_key_id.trim());
 
         let mut query_params = [
-            (
-                "X-Amz-Algorithm".to_string(),
-                "AWS4-HMAC-SHA256".to_string(),
-            ),
-            ("X-Amz-Credential".to_string(), credential),
-            ("X-Amz-Date".to_string(), amz_date.clone()),
-            ("X-Amz-Expires".to_string(), expires_in_secs.to_string()),
-            ("X-Amz-SignedHeaders".to_string(), "host".to_string()),
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
+            ("X-Amz-Credential", credential),
+            ("X-Amz-Date", amz_date.clone()),
+            ("X-Amz-Expires", expires_in_secs.to_string()),
+            ("X-Amz-SignedHeaders", "host".to_string()),
         ];
-        query_params.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let canonical_querystring = query_params
-            .iter()
-            .map(|(k, v)| format!("{}={}", rfc3986_encode(k, true), rfc3986_encode(v, true)))
-            .collect::<Vec<_>>()
-            .join("&");
+        let canonical_querystring = encode_sorted_query(&mut query_params);
 
         let canonical_request = format!(
             "{}\n{}\n{}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
@@ -394,13 +569,11 @@ impl S3SignConfig {
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
 
-        let Some(amz_date) = params.get("X-Amz-Date") else {
-            return Ok(false);
-        };
-        let Some(expires_str) = params.get("X-Amz-Expires") else {
-            return Ok(false);
-        };
-        let Some(signature) = params.get("X-Amz-Signature") else {
+        let (Some(amz_date), Some(expires_str), Some(signature)) = (
+            params.get("X-Amz-Date"),
+            params.get("X-Amz-Expires"),
+            params.get("X-Amz-Signature"),
+        ) else {
             return Ok(false);
         };
         let Ok(expires_secs) = expires_str.parse::<u64>() else {
@@ -430,20 +603,7 @@ impl S3SignConfig {
         let endpoint_prefix = parsed_endpoint
             .map(|u| u.path().trim_matches('/').to_string())
             .unwrap_or_default();
-        let path_prefix = if self.virtual_hosted_style {
-            if endpoint_prefix.is_empty() {
-                "/".to_string()
-            } else {
-                format!("/{}/", rfc3986_encode(&endpoint_prefix, false))
-            }
-        } else if endpoint_prefix.is_empty() {
-            format!("/{encoded_bucket}/")
-        } else {
-            format!(
-                "/{}/{encoded_bucket}/",
-                rfc3986_encode(&endpoint_prefix, false)
-            )
-        };
+        let path_prefix = self.path_prefix(&endpoint_prefix, &encoded_bucket);
         let Some(raw_encoded_key) = parsed.path().strip_prefix(&path_prefix) else {
             return Ok(false);
         };
@@ -456,11 +616,7 @@ impl S3SignConfig {
         let regen_parsed = Url::parse(&regenerated).map_err(|e| {
             SigningError::InvalidInput(format!("invalid regenerated URL `{regenerated}`: {e}"))
         })?;
-        if parsed.scheme() != regen_parsed.scheme()
-            || parsed.host_str() != regen_parsed.host_str()
-            || parsed.port_or_known_default() != regen_parsed.port_or_known_default()
-            || parsed.path() != regen_parsed.path()
-        {
+        if !url_origin_matches(&parsed, &regen_parsed) || parsed.path() != regen_parsed.path() {
             return Ok(false);
         }
         let expected_sig = regen_parsed
@@ -493,7 +649,7 @@ impl S3SignConfig {
 
 pub(crate) const GCS_KMS_KEY_HEADER: &str = "x-goog-encryption-kms-key-name";
 
-fn validate_kms_key_name(raw: &str) -> Result<String, SigningError> {
+pub(crate) fn validate_kms_key_name_header(raw: &str) -> Result<http::HeaderValue, SigningError> {
     if raw.is_empty()
         || !raw.is_ascii()
         || raw
@@ -539,8 +695,36 @@ fn validate_kms_key_name(raw: &str) -> Result<String, SigningError> {
     }
     http::HeaderValue::from_str(raw).map_err(|e| {
         SigningError::InvalidInput(format!("invalid GCS kms_key_name header value: {e}"))
-    })?;
+    })
+}
+
+fn validate_kms_key_name(raw: &str) -> Result<String, SigningError> {
+    let _ = validate_kms_key_name_header(raw)?;
     Ok(raw.to_string())
+}
+
+fn build_gcs_signed_headers(
+    host: String,
+    upper_method: &str,
+    validated_kms_key: Option<String>,
+) -> (String, String) {
+    let mut entries: Vec<(&str, String)> = vec![("host", host)];
+    if upper_method == "PUT"
+        && let Some(kms_key) = validated_kms_key
+    {
+        entries.push((GCS_KMS_KEY_HEADER, kms_key));
+    }
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let signed_headers = entries
+        .iter()
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_headers = entries
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}\n"))
+        .collect::<String>();
+    (signed_headers, canonical_headers)
 }
 
 #[derive(Clone, Debug)]
@@ -583,15 +767,7 @@ pub(crate) fn resolve_gcs_endpoint_origin(
     let host_only = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
         SigningError::InvalidInput(format!("missing host in GCS endpoint `{raw}`"))
     })?;
-    let host = match parsed.port() {
-        Some(port)
-            if (parsed.scheme() == "http" && port != 80)
-                || (parsed.scheme() == "https" && port != 443) =>
-        {
-            format!("{host_only}:{port}")
-        }
-        _ => host_only.to_string(),
-    };
+    let host = format_host_with_port(&parsed, host_only);
     let prefix = parsed.path().trim_matches('/').to_string();
     let base_url = format!("{}://{host}", parsed.scheme());
     Ok((base_url, host, prefix))
@@ -656,10 +832,7 @@ pub fn build_gcs_v4_canonical_request_with_headers(
 
     let (base_url, host, endpoint_prefix) = resolve_gcs_endpoint_origin(endpoint)?;
 
-    let timestamp: DateTime<Utc> = Utc
-        .timestamp_opt(now_unix, 0)
-        .single()
-        .ok_or_else(|| SigningError::InvalidExpiry("invalid unix timestamp".to_string()))?;
+    let timestamp = parse_unix_timestamp(now_unix)?;
     let goog_date = timestamp.format("%Y%m%dT%H%M%SZ").to_string();
     let datestamp = timestamp.format("%Y%m%d").to_string();
 
@@ -677,41 +850,17 @@ pub fn build_gcs_v4_canonical_request_with_headers(
     let credential = format!("{trimmed_identity}/{credential_scope}");
 
     let upper_method = method.trim().to_ascii_uppercase();
-    let mut signed_header_entries: Vec<(&str, String)> = vec![("host", host)];
-    if upper_method == "PUT"
-        && let Some(kms_key) = validated_kms_key
-    {
-        signed_header_entries.push((GCS_KMS_KEY_HEADER, kms_key));
-    }
-    signed_header_entries.sort_by(|a, b| a.0.cmp(b.0));
-
-    let signed_headers_str = signed_header_entries
-        .iter()
-        .map(|(k, _)| *k)
-        .collect::<Vec<_>>()
-        .join(";");
-    let canonical_headers = signed_header_entries
-        .iter()
-        .map(|(k, v)| format!("{k}:{v}\n"))
-        .collect::<String>();
+    let (signed_headers_str, canonical_headers) =
+        build_gcs_signed_headers(host, &upper_method, validated_kms_key);
 
     let mut query_params = [
-        ("X-Goog-Algorithm".to_string(), ALGORITHM.to_string()),
-        ("X-Goog-Credential".to_string(), credential),
-        ("X-Goog-Date".to_string(), goog_date.clone()),
-        ("X-Goog-Expires".to_string(), expires_in_secs.to_string()),
-        (
-            "X-Goog-SignedHeaders".to_string(),
-            signed_headers_str.clone(),
-        ),
+        ("X-Goog-Algorithm", ALGORITHM.to_string()),
+        ("X-Goog-Credential", credential),
+        ("X-Goog-Date", goog_date.clone()),
+        ("X-Goog-Expires", expires_in_secs.to_string()),
+        ("X-Goog-SignedHeaders", signed_headers_str.clone()),
     ];
-    query_params.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let canonical_querystring = query_params
-        .iter()
-        .map(|(k, v)| format!("{}={}", rfc3986_encode(k, true), rfc3986_encode(v, true)))
-        .collect::<Vec<_>>()
-        .join("&");
+    let canonical_querystring = encode_sorted_query(&mut query_params);
 
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\nUNSIGNED-PAYLOAD",
@@ -773,7 +922,7 @@ pub fn sign_gcs_v4_url(
         .private_key_pem
         .as_deref()
         .ok_or_else(|| SigningError::InvalidKey("missing GCS RSA private key PEM".to_string()))?;
-    let rsa_key = parse_rsa_private_key(pem)?;
+    let signing_key = cached_rsa_signing_key(pem)?;
     let canonical = build_gcs_v4_canonical_request_with_headers(
         &config.bucket,
         &config.service_account_email,
@@ -784,7 +933,6 @@ pub fn sign_gcs_v4_url(
         config.endpoint.as_deref(),
         config.kms_key_name.as_deref(),
     )?;
-    let signing_key = SigningKey::<Sha256>::new(rsa_key);
     let signature = signing_key.sign(canonical.string_to_sign.as_bytes());
     let hex_sig = hex::encode(signature.to_bytes());
     assemble_gcs_iam_v4_url(&canonical, &hex_sig)
@@ -861,111 +1009,50 @@ pub fn verify_gcs_v4_url(
     let expected_origin = Url::parse(&expected_base_url).map_err(|e| {
         SigningError::InvalidInput(format!("invalid GCS endpoint `{expected_base_url}`: {e}"))
     })?;
-    if parsed.scheme() != expected_origin.scheme()
-        || parsed.host_str() != expected_origin.host_str()
-        || parsed.port_or_known_default() != expected_origin.port_or_known_default()
-    {
+    if !url_origin_matches(&parsed, &expected_origin) {
         return Ok(false);
     }
 
-    let mut algorithm: Option<String> = None;
-    let mut credential: Option<String> = None;
-    let mut goog_date: Option<String> = None;
-    let mut expires_str: Option<String> = None;
-    let mut signed_headers: Option<String> = None;
-    let mut signature: Option<String> = None;
+    let mut fields: [Option<String>; 6] = [None, None, None, None, None, None];
     let mut canonical_pairs: Vec<(String, String)> = Vec::new();
-
     for (k, v) in parsed.query_pairs() {
-        let key = k.into_owned();
-        let val = v.into_owned();
-        match key.as_str() {
-            "X-Goog-Signature" => {
-                if signature.is_some() {
-                    return Ok(false);
-                }
-                signature = Some(val);
+        let (key, val) = (k.into_owned(), v.into_owned());
+        let slot = match key.as_str() {
+            "X-Goog-Algorithm" => Some(0),
+            "X-Goog-Credential" => Some(1),
+            "X-Goog-Date" => Some(2),
+            "X-Goog-Expires" => Some(3),
+            "X-Goog-SignedHeaders" => Some(4),
+            "X-Goog-Signature" => Some(5),
+            _ => None,
+        };
+        if let Some(idx) = slot {
+            if fields[idx].is_some() {
+                return Ok(false);
             }
-            "X-Goog-Algorithm" => {
-                if algorithm.is_some() {
-                    return Ok(false);
-                }
-                algorithm = Some(val.clone());
-                canonical_pairs.push((rfc3986_encode(&key, true), rfc3986_encode(&val, true)));
-            }
-            "X-Goog-Credential" => {
-                if credential.is_some() {
-                    return Ok(false);
-                }
-                credential = Some(val.clone());
-                canonical_pairs.push((rfc3986_encode(&key, true), rfc3986_encode(&val, true)));
-            }
-            "X-Goog-Date" => {
-                if goog_date.is_some() {
-                    return Ok(false);
-                }
-                goog_date = Some(val.clone());
-                canonical_pairs.push((rfc3986_encode(&key, true), rfc3986_encode(&val, true)));
-            }
-            "X-Goog-Expires" => {
-                if expires_str.is_some() {
-                    return Ok(false);
-                }
-                expires_str = Some(val.clone());
-                canonical_pairs.push((rfc3986_encode(&key, true), rfc3986_encode(&val, true)));
-            }
-            "X-Goog-SignedHeaders" => {
-                if signed_headers.is_some() {
-                    return Ok(false);
-                }
-                signed_headers = Some(val.clone());
-                canonical_pairs.push((rfc3986_encode(&key, true), rfc3986_encode(&val, true)));
-            }
-            _ => {
-                canonical_pairs.push((rfc3986_encode(&key, true), rfc3986_encode(&val, true)));
-            }
+            fields[idx] = Some(val.clone());
+        }
+        if slot != Some(5) {
+            canonical_pairs.push((rfc3986_encode(&key, true), rfc3986_encode(&val, true)));
         }
     }
-
-    let (
+    let [
         Some(algorithm),
         Some(credential),
         Some(goog_date),
         Some(expires_str),
         Some(signed_headers),
         Some(signature),
-    ) = (
-        algorithm,
-        credential,
-        goog_date,
-        expires_str,
-        signed_headers,
-        signature,
-    )
+    ] = fields
     else {
         return Ok(false);
     };
 
-    let mut expected_header_entries: Vec<(&str, String)> = vec![("host", expected_host)];
-    if upper_method == "PUT"
-        && let Some(kms_key) = validated_kms_key
-    {
-        expected_header_entries.push((GCS_KMS_KEY_HEADER, kms_key));
-    }
-    expected_header_entries.sort_by(|a, b| a.0.cmp(b.0));
-
-    let expected_signed_headers = expected_header_entries
-        .iter()
-        .map(|(k, _)| *k)
-        .collect::<Vec<_>>()
-        .join(";");
+    let (expected_signed_headers, canonical_headers) =
+        build_gcs_signed_headers(expected_host, &upper_method, validated_kms_key);
     if signed_headers != expected_signed_headers {
         return Ok(false);
     }
-    let canonical_headers = expected_header_entries
-        .iter()
-        .map(|(k, v)| format!("{k}:{v}\n"))
-        .collect::<String>();
 
     let Ok(expires_secs) = expires_str.parse::<u64>() else {
         return Ok(false);
@@ -1057,7 +1144,7 @@ pub fn verify_gcs_v4_url(
                 .ok_or_else(|| {
                     SigningError::InvalidKey("missing GCS RSA verify_key_pem".to_string())
                 })?;
-            let public_key = parse_rsa_public_key(pem)?;
+            let verifying_key = cached_rsa_verifying_key(pem)?;
             let expected_email = config.service_account_email.trim();
             if !expected_email.is_empty()
                 && !constant_time_eq(cred_id.as_bytes(), expected_email.as_bytes())
@@ -1067,7 +1154,6 @@ pub fn verify_gcs_v4_url(
             let Ok(rsa_sig) = RsaSignature::try_from(sig_bytes.as_slice()) else {
                 return Ok(false);
             };
-            let verifying_key = VerifyingKey::<Sha256>::new(public_key);
             Ok(verifying_key
                 .verify(string_to_sign.as_bytes(), &rsa_sig)
                 .is_ok())
@@ -1111,37 +1197,62 @@ struct IamSignBlobResponse {
     signed_blob: String,
 }
 
-static IAM_LOOPBACK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .no_proxy()
-        .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_default()
-});
+fn select_iam_http_client(iam_base_url: &str) -> reqwest::Client {
+    select_http_client(
+        iam_base_url,
+        TlsProfile::Compatible,
+        HttpTimeoutConfig::default(),
+    )
+    .unwrap_or_default()
+}
 
-static IAM_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_default()
-});
-
-fn select_iam_http_client(iam_base_url: &str) -> &'static reqwest::Client {
-    if url_is_loopback(iam_base_url) {
-        &IAM_LOOPBACK_CLIENT
-    } else {
-        &IAM_HTTP_CLIENT
+fn build_sign_blob_request(
+    client: &reqwest::Client,
+    url_endpoint: &str,
+    payload_b64: &str,
+    token: Option<&str>,
+    quota_project: Option<&str>,
+) -> reqwest::RequestBuilder {
+    // Keep the shared default-timeout client pool while capping each IAM signBlob call at 30 s.
+    let mut req = client
+        .post(url_endpoint)
+        .timeout(IAM_SIGN_BLOB_TIMEOUT)
+        .json(&IamSignBlobRequest {
+            payload: payload_b64.to_string(),
+        });
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
     }
+    if let Some(qp) = quota_project.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("x-goog-user-project", qp);
+    }
+    req
 }
 
 static SIGNING_TOKEN_CACHES: LazyLock<RwLock<HashMap<String, Arc<GcpTokenCache>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn cached_signing_token_cache(
+    cache_key: String,
+    create: impl FnOnce() -> Option<Arc<GcpTokenCache>>,
+) -> Option<Arc<GcpTokenCache>> {
+    if let Some(existing) = SIGNING_TOKEN_CACHES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+    {
+        return Some(Arc::clone(existing));
+    }
+    let created = create()?;
+    let mut guard = SIGNING_TOKEN_CACHES
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    Some(Arc::clone(
+        guard
+            .entry(cache_key)
+            .or_insert_with(|| Arc::clone(&created)),
+    ))
+}
 
 fn get_or_create_signing_token_cache(
     credentials_options: Option<&HashMap<String, String>>,
@@ -1159,27 +1270,13 @@ fn get_or_create_signing_token_cache(
                 .collect::<Vec<_>>()
                 .join("&")
         );
-        if let Some(existing) = SIGNING_TOKEN_CACHES
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&cache_key)
-        {
-            return Some(Arc::clone(existing));
-        }
-        let created = GcpTokenCache::from_options(opts, crate::gcp_auth::GCS_OAUTH_SCOPES)?;
-        let mut guard = SIGNING_TOKEN_CACHES
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .entry(cache_key)
-            .or_insert_with(|| Arc::clone(&created));
-        return Some(Arc::clone(entry));
+        return cached_signing_token_cache(cache_key, || {
+            GcpTokenCache::from_options(opts, crate::gcp_auth::GCS_OAUTH_SCOPES)
+        });
     }
-
     if !iam_base_url.contains("googleapis.com") {
         return None;
     }
-
     let ambient_key = format!(
         "ambient:{:?}:{:?}:{:?}:{:?}:{:?}",
         std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok(),
@@ -1188,21 +1285,9 @@ fn get_or_create_signing_token_cache(
         std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN").ok(),
         std::env::var("GCE_METADATA_HOST").ok(),
     );
-    if let Some(existing) = SIGNING_TOKEN_CACHES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&ambient_key)
-    {
-        return Some(Arc::clone(existing));
-    }
-    let created = GcpTokenCache::from_options(&HashMap::new(), crate::gcp_auth::GCS_OAUTH_SCOPES)?;
-    let mut guard = SIGNING_TOKEN_CACHES
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
-    let entry = guard
-        .entry(ambient_key)
-        .or_insert_with(|| Arc::clone(&created));
-    Some(Arc::clone(entry))
+    cached_signing_token_cache(ambient_key, || {
+        GcpTokenCache::from_options(&HashMap::new(), crate::gcp_auth::GCS_OAUTH_SCOPES)
+    })
 }
 
 /// Sign a GCS V4 presigned URL locally via RSA when a private key is available, or remotely via IAM `signBlob`.
@@ -1294,56 +1379,37 @@ pub async fn sign_gcs_v4_iam_url(
             .map(SharedGcpTokenCacheHandle::from_arc)
     };
 
+    let send_sign_blob = |token: Option<&str>, quota_project: Option<&str>| {
+        build_sign_blob_request(&client, &url_endpoint, &payload_b64, token, quota_project).send()
+    };
+
     let resp = if let Some(ref cache) = resolved_cache {
         let snap = cache
             .get_or_refresh()
             .await
             .map_err(SigningError::RemoteSigning)?;
-        let mut first_req = client
-            .post(&url_endpoint)
-            .bearer_auth(&snap.access_token)
-            .json(&IamSignBlobRequest {
-                payload: payload_b64.clone(),
-            });
-        if let Some(ref qp) = snap.quota_project_id
-            && !qp.trim().is_empty()
-        {
-            first_req = first_req.header("x-goog-user-project", qp.trim());
-        }
-        let first_resp = first_req.send().await.map_err(|e| {
-            SigningError::RemoteSigning(format!("IAM signBlob request failed: {e}"))
-        })?;
+        let first_resp = send_sign_blob(Some(&snap.access_token), snap.quota_project_id.as_deref())
+            .await
+            .map_err(|e| {
+                SigningError::RemoteSigning(format!("IAM signBlob request failed: {e}"))
+            })?;
         if first_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             cache.invalidate(snap.generation);
             let refreshed = cache
                 .get_or_refresh()
                 .await
                 .map_err(SigningError::RemoteSigning)?;
-            let mut retry_req = client
-                .post(&url_endpoint)
-                .bearer_auth(&refreshed.access_token)
-                .json(&IamSignBlobRequest {
-                    payload: payload_b64,
-                });
-            if let Some(ref qp) = refreshed.quota_project_id
-                && !qp.trim().is_empty()
-            {
-                retry_req = retry_req.header("x-goog-user-project", qp.trim());
-            }
-            retry_req.send().await.map_err(|e| {
-                SigningError::RemoteSigning(format!("IAM signBlob request failed: {e}"))
-            })?
+            send_sign_blob(
+                Some(&refreshed.access_token),
+                refreshed.quota_project_id.as_deref(),
+            )
+            .await
+            .map_err(|e| SigningError::RemoteSigning(format!("IAM signBlob request failed: {e}")))?
         } else {
             first_resp
         }
     } else {
-        let mut req = client.post(&url_endpoint).json(&IamSignBlobRequest {
-            payload: payload_b64,
-        });
-        if let Some(ref token) = config.access_token {
-            req = req.bearer_auth(token);
-        }
-        req.send()
+        send_sign_blob(config.access_token.as_deref(), None)
             .await
             .map_err(|e| SigningError::RemoteSigning(format!("IAM signBlob request failed: {e}")))?
     };
@@ -1376,15 +1442,7 @@ pub struct AzureSasConfig {
 }
 
 impl AzureSasConfig {
-    /// Generate a zero-I/O Azure Shared Key Blob SAS URL (`sv=2020-12-06`) with strict base64 key and expiry bounds validation.
-    pub fn sign_sas_url(
-        &self,
-        method: &str,
-        blob_path: &str,
-        expires_in_secs: u64,
-        now_unix: i64,
-    ) -> Result<String, SigningError> {
-        validate_expires_in_secs(expires_in_secs)?;
+    fn validate_base(&self) -> Result<(&str, &str, Vec<u8>, String), SigningError> {
         let account = self.account.trim();
         if account.is_empty() {
             return Err(SigningError::InvalidInput(
@@ -1395,12 +1453,6 @@ impl AzureSasConfig {
         if container.is_empty() {
             return Err(SigningError::InvalidInput(
                 "empty Azure Blob container".to_string(),
-            ));
-        }
-        let trimmed_blob = blob_path.trim_start_matches('/');
-        if trimmed_blob.is_empty() {
-            return Err(SigningError::InvalidInput(
-                "empty Azure blob_path".to_string(),
             ));
         }
         let key_b64 = self.access_key_b64.trim();
@@ -1417,18 +1469,39 @@ impl AzureSasConfig {
                 "decoded Azure Shared Key must not be empty".to_string(),
             ));
         }
+        let base_endpoint = self
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
+        Ok((account, container, raw_key, base_endpoint))
+    }
 
-        let start_dt: DateTime<Utc> = Utc
-            .timestamp_opt(now_unix, 0)
-            .single()
-            .ok_or_else(|| SigningError::InvalidExpiry("invalid unix timestamp".to_string()))?;
+    /// Generate a zero-I/O Azure Shared Key Blob SAS URL (`sv=2020-12-06`) with strict base64 key and expiry bounds validation.
+    pub fn sign_sas_url(
+        &self,
+        method: &str,
+        blob_path: &str,
+        expires_in_secs: u64,
+        now_unix: i64,
+    ) -> Result<String, SigningError> {
+        validate_expires_in_secs(expires_in_secs)?;
+        let (account, container, raw_key, base_endpoint) = self.validate_base()?;
+        let trimmed_blob = blob_path.trim_start_matches('/');
+        if trimmed_blob.is_empty() {
+            return Err(SigningError::InvalidInput(
+                "empty Azure blob_path".to_string(),
+            ));
+        }
+
+        let start_dt = parse_unix_timestamp(now_unix)?;
         let expiry_unix = now_unix
             .checked_add(expires_in_secs as i64)
             .ok_or_else(|| SigningError::InvalidExpiry("expiry timestamp overflow".to_string()))?;
-        let expiry_dt: DateTime<Utc> = Utc
-            .timestamp_opt(expiry_unix, 0)
-            .single()
-            .ok_or_else(|| SigningError::InvalidExpiry("invalid expiry timestamp".to_string()))?;
+        let expiry_dt = parse_unix_timestamp(expiry_unix)
+            .map_err(|_| SigningError::InvalidExpiry("invalid expiry timestamp".to_string()))?;
         let st = start_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let se = expiry_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let sp = match method.trim().to_ascii_uppercase().as_str() {
@@ -1445,13 +1518,6 @@ impl AzureSasConfig {
         let sig_bytes = hmac_sha256(&raw_key, string_to_sign.as_bytes());
         let sig_b64 = BASE64_STANDARD.encode(sig_bytes);
 
-        let base_endpoint = self
-            .endpoint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
         let encoded_container = rfc3986_encode(container, true);
         let encoded_blob = rfc3986_encode(trimmed_blob, false);
         let query = format!(
@@ -1475,40 +1541,7 @@ pub fn verify_azure_sas_url(
     signed_url: &str,
     now_unix: i64,
 ) -> Result<bool, SigningError> {
-    let account = config.account.trim();
-    if account.is_empty() {
-        return Err(SigningError::InvalidInput(
-            "empty Azure Storage account".to_string(),
-        ));
-    }
-    let container = config.container.trim();
-    if container.is_empty() {
-        return Err(SigningError::InvalidInput(
-            "empty Azure Blob container".to_string(),
-        ));
-    }
-    let key_b64 = config.access_key_b64.trim();
-    if key_b64.is_empty() {
-        return Err(SigningError::InvalidKey(
-            "Azure account access_key_b64 must not be empty".to_string(),
-        ));
-    }
-    let raw_key = BASE64_STANDARD
-        .decode(key_b64.as_bytes())
-        .map_err(|e| SigningError::InvalidKey(format!("invalid Azure Shared Key base64: {e}")))?;
-    if raw_key.is_empty() {
-        return Err(SigningError::InvalidKey(
-            "decoded Azure Shared Key must not be empty".to_string(),
-        ));
-    }
-
-    let base_endpoint = config
-        .endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
+    let (account, container, raw_key, base_endpoint) = config.validate_base()?;
     let expected_origin = Url::parse(&base_endpoint).map_err(|e| {
         SigningError::InvalidInput(format!("invalid Azure endpoint `{base_endpoint}`: {e}"))
     })?;
@@ -1521,13 +1554,7 @@ pub fn verify_azure_sas_url(
     let Ok(parsed) = Url::parse(signed_url) else {
         return Ok(false);
     };
-    if parsed.fragment().is_some() {
-        return Ok(false);
-    }
-    if parsed.scheme() != expected_origin.scheme()
-        || parsed.host_str() != expected_origin.host_str()
-        || parsed.port_or_known_default() != expected_origin.port_or_known_default()
-    {
+    if parsed.fragment().is_some() || !url_origin_matches(&parsed, &expected_origin) {
         return Ok(false);
     }
 
@@ -1738,5 +1765,112 @@ mod tests {
         assert!(auth.ends_with(
             "Signature=b942fe705c72ba2256d03ed11e5e30b4a40778bd9c187ec872e41c940c5c45ac"
         ));
+    }
+
+    #[test]
+    fn test_bounded_key_cache_ttl_eviction_and_clear() {
+        let ttl = Duration::from_secs(60);
+        let mut cache = BoundedKeyCache::with_limits(2, ttl);
+        let t0 = Instant::now();
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+        let k3 = [3u8; 32];
+
+        let v1 = Arc::new(10u32);
+        let v2 = Arc::new(20u32);
+        let v1_refreshed = Arc::new(11u32);
+        let v3 = Arc::new(30u32);
+
+        cache.insert_at(k1, Arc::clone(&v1), t0);
+        assert!(Arc::ptr_eq(
+            &cache.get_at(&k1, t0 + Duration::from_secs(59)).unwrap(),
+            &v1
+        ));
+        assert!(cache.get_at(&k1, t0 + ttl).is_none());
+
+        // Insert k2 at t0 + 30s; at t0 + 60s k1 is expired while k2 is still fresh.
+        cache.insert_at(k2, Arc::clone(&v2), t0 + Duration::from_secs(30));
+        cache.insert_at(k3, Arc::clone(&v3), t0 + ttl);
+        assert!(!cache.entries.contains_key(&k1));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.order.len(), 2);
+        assert!(Arc::ptr_eq(&cache.get_at(&k2, t0 + ttl).unwrap(), &v2));
+        assert!(Arc::ptr_eq(&cache.get_at(&k3, t0 + ttl).unwrap(), &v3));
+
+        // FIFO eviction removes the oldest fresh entry (k2) once at capacity.
+        cache.insert_at(k1, Arc::clone(&v1_refreshed), t0 + Duration::from_secs(70));
+        assert!(cache.get_at(&k2, t0 + Duration::from_secs(70)).is_none());
+        assert!(Arc::ptr_eq(
+            &cache.get_at(&k1, t0 + Duration::from_secs(70)).unwrap(),
+            &v1_refreshed
+        ));
+
+        // Re-inserting an expired key replaces the old Arc rather than returning it.
+        let v1_new = Arc::new(12u32);
+        let stored = cache.insert_at(k1, Arc::clone(&v1_new), t0 + Duration::from_secs(200));
+        assert!(Arc::ptr_eq(&stored, &v1_new));
+        assert_eq!(cache.entries.len(), 1);
+
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert!(cache.order.is_empty());
+
+        let priv_key = RsaPrivateKey::from_components(
+            rsa::BigUint::from(3233u32),
+            rsa::BigUint::from(17u32),
+            rsa::BigUint::from(2753u32),
+            vec![rsa::BigUint::from(61u32), rsa::BigUint::from(53u32)],
+        )
+        .expect("construct small RSA key");
+        let pub_key = RsaPublicKey::from(&priv_key);
+        RSA_SIGNING_KEY_CACHE
+            .write()
+            .unwrap()
+            .insert(k1, Arc::new(SigningKey::<Sha256>::new(priv_key)));
+        RSA_VERIFYING_KEY_CACHE
+            .write()
+            .unwrap()
+            .insert(k1, Arc::new(VerifyingKey::<Sha256>::new(pub_key)));
+        assert!(
+            RSA_SIGNING_KEY_CACHE
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&k1)
+        );
+        assert!(
+            RSA_VERIFYING_KEY_CACHE
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&k1)
+        );
+
+        clear_rsa_key_cache();
+        assert!(RSA_SIGNING_KEY_CACHE.read().unwrap().entries.is_empty());
+        assert!(RSA_VERIFYING_KEY_CACHE.read().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn test_build_sign_blob_request_sets_30s_timeout() {
+        let client = select_iam_http_client("http://127.0.0.1:9");
+        let req = build_sign_blob_request(
+            &client,
+            "http://127.0.0.1:9/v1/projects/-/serviceAccounts/sa@example.com:signBlob",
+            "cGF5bG9hZA==",
+            Some("tok-123"),
+            Some("  quota-proj  "),
+        )
+        .build()
+        .expect("build signBlob request");
+        assert_eq!(req.timeout(), Some(&Duration::from_secs(30)));
+        assert_eq!(
+            req.headers().get("authorization").unwrap(),
+            "Bearer tok-123"
+        );
+        assert_eq!(
+            req.headers().get("x-goog-user-project").unwrap(),
+            "quota-proj"
+        );
     }
 }

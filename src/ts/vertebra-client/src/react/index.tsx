@@ -14,6 +14,7 @@ import type { ACPClient } from "../acp/client";
 import type { ACPUpdateHandler } from "../acp/types";
 import { HttpClient } from "../client/client";
 import type { ClientCallOptions, ClientConfig } from "../client/types";
+import { forwardAbort } from "../internal/abort";
 import { toError } from "../internal/async_runner";
 import { pickCallOptions } from "../internal/call_options";
 import {
@@ -31,6 +32,66 @@ import type { SseClient, SseEventHandler } from "../sse";
 import type { PubSubWireFrame, WebSocketClient } from "../websocket";
 
 const noopUnsubscribe = (): void => undefined;
+
+interface QueryConsumer {
+  promise: Promise<unknown>;
+  subscribe(): () => void;
+}
+
+// React discards memoized values when the initial render suspends. Reuse
+// one cache subscription per signal for all retries of the same request.
+const queryConsumers = new WeakMap<Promise<unknown>, Map<AbortSignal | undefined, QueryConsumer>>();
+
+function suspenseConsumer(
+  cache: QueryCache,
+  key: string,
+  signal: AbortSignal | undefined,
+  load: (signal: AbortSignal) => Promise<unknown>,
+): QueryConsumer {
+  if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  const pending = cache.pendingPromise(key);
+  const existing = pending && queryConsumers.get(pending)?.get(signal);
+  if (existing) return existing;
+
+  const controller = new AbortController();
+  const promise = load(controller.signal);
+  const request = cache.pendingPromise(key);
+  if (!request) return { promise, subscribe: () => noopUnsubscribe };
+  const consumers = queryConsumers.get(request) ?? new Map<AbortSignal | undefined, QueryConsumer>();
+  queryConsumers.set(request, consumers);
+  let subscribers = 0;
+  let released = false;
+  let detach: (() => void) | undefined;
+  const attach = () => {
+    if (signal && !released && !detach) detach = forwardAbort(signal, controller);
+  };
+  const release = () => {
+    released = true;
+    detach?.();
+    consumers.delete(signal);
+  };
+  const consumer = {
+    promise,
+    subscribe() {
+      subscribers += 1;
+      attach();
+      return () => {
+        if (--subscribers === 0 && !released) {
+          release();
+          controller.abort();
+        }
+      };
+    },
+  };
+  consumers.set(signal, consumer);
+  // Suspense can prevent effects from ever committing. Register outside
+  // render and detach even if the component never mounts. Without a caller
+  // signal, an abandoned render stays pending until settlement, timeout,
+  // eviction, or invalidation because a grace timer could cancel slow renders.
+  if (signal) queueMicrotask(attach);
+  void promise.then(release, release);
+  return consumer;
+}
 
 export const ClientContext = createContext<HttpClient | null>(null);
 export const QueryCacheContext = createContext<QueryCache | null>(null);
@@ -116,6 +177,12 @@ export function useQueryCache(): QueryCache {
  *
  * Uses Suspense-ready `use()` for data fetching. Cached results avoid
  * redundant fetches for the same key. In-flight requests are deduplicated.
+ *
+ * When React discards a suspended render before effects commit, a request
+ * without `options.signal` is not aborted and remains pending in the
+ * `QueryCache` until it settles, times out, is evicted, or is invalidated.
+ * Pass `options.signal` or configure `options.timeout` (or the `HttpClient`
+ * timeout) on Suspense routes to bound abandoned requests.
  */
 export function useQuery<TInput = unknown, TOutput = unknown>(
   method: string,
@@ -144,67 +211,24 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
   const version = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
   const inputRef = useRef(input);
-  inputRef.current = input;
   const callMetaRef = useRef({ headers, timeout, retry, retryUnauthorized, requireBearer, signal });
-  callMetaRef.current = { headers, timeout, retry, retryUnauthorized, requireBearer, signal };
 
-  const queryFetch = useMemo(() => {
+  useEffect(() => {
+    inputRef.current = input;
+    callMetaRef.current = { headers, timeout, retry, retryUnauthorized, requireBearer, signal };
+  });
+
+  const consumer = useMemo(() => {
     if (!enabled) return null;
-    const controller = new AbortController();
-    let removeAbortListener: (() => void) | undefined;
-    if (signal) {
-      if (signal.aborted) {
-        controller.abort(signal.reason);
-      } else {
-        const onAbort = () => controller.abort(signal.reason);
-        signal.addEventListener("abort", onAbort, { once: true });
-        removeAbortListener = () => signal.removeEventListener("abort", onAbort);
-      }
-    }
-
-    const callOptions = pickCallOptions(
-      { headers, timeout, retry, retryUnauthorized, requireBearer },
-      controller.signal,
+    const callOptions = pickCallOptions({ headers, timeout, retry, retryUnauthorized, requireBearer });
+    return suspenseConsumer(cache, key, signal, (consumerSignal) =>
+      cache.getOrCreate<TOutput>(
+        key,
+        staleTime,
+        (fetchSignal) => client.call<TInput, TOutput>(method, path, input, { ...callOptions, signal: fetchSignal }),
+        { signal: consumerSignal, retainError: true },
+      ),
     );
-
-    let settled = false;
-    let cleanedUp = false;
-    const promise = cache.getOrCreate<TOutput>(
-      key,
-      staleTime,
-      (fetchSignal) =>
-        client.call<TInput, TOutput>(method, path, input, {
-          ...callOptions,
-          signal: fetchSignal,
-        }),
-      { signal: controller.signal, retainError: true },
-    );
-
-    promise.then(
-      () => {
-        settled = true;
-        if (!cleanedUp) {
-          removeAbortListener?.();
-        }
-      },
-      () => {
-        settled = true;
-        if (!cleanedUp) {
-          removeAbortListener?.();
-        }
-      },
-    );
-
-    const cleanup = () => {
-      if (cleanedUp) return;
-      cleanedUp = true;
-      removeAbortListener?.();
-      if (!settled) {
-        controller.abort();
-      }
-    };
-
-    return { promise, cleanup };
   }, [
     client,
     cache,
@@ -222,11 +246,7 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     version,
   ]);
 
-  useEffect(() => {
-    return () => {
-      queryFetch?.cleanup();
-    };
-  }, [queryFetch]);
+  useEffect(() => consumer?.subscribe(), [consumer]);
 
   const refresh = useCallback(async (): Promise<void> => {
     if (!enabled || !key) return;
@@ -251,7 +271,7 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     );
   }, [cache, client, enabled, key, method, path, staleTime]);
 
-  const data = queryFetch ? use(queryFetch.promise) : null;
+  const data = consumer ? use(consumer.promise as Promise<TOutput>) : null;
   return useMemo(() => ({ data, refresh }), [data, refresh]);
 }
 
@@ -346,14 +366,21 @@ export function useInvalidateQueries() {
   );
 }
 
+function useLatestHandler<T>(handler: T) {
+  const handlerRef = useRef(handler);
+  useEffect(() => {
+    handlerRef.current = handler;
+  });
+  return handlerRef;
+}
+
 export function useSubscription<T = unknown>(
   client: WebSocketClient,
   topic: string,
   handler: (data: T, frame: PubSubWireFrame<T>) => void,
   signal?: AbortSignal,
 ): RealtimeDisposer {
-  const handlerRef = useRef(handler);
-  handlerRef.current = handler;
+  const handlerRef = useLatestHandler(handler);
   const disposeRef = useRef<RealtimeDisposer | null>(null);
 
   useEffect(() => {
@@ -378,8 +405,7 @@ export function useSse<T = unknown>(
   handler: SseEventHandler<T>,
   signal?: AbortSignal,
 ): RealtimeDisposer {
-  const handlerRef = useRef(handler);
-  handlerRef.current = handler;
+  const handlerRef = useLatestHandler(handler);
   const disposeRef = useRef<RealtimeDisposer | null>(null);
 
   useEffect(() => {
@@ -403,8 +429,7 @@ export function useLiveState<S extends Record<string, unknown>>(
   handler: (state: Readonly<S>) => void,
   signal?: AbortSignal,
 ): RealtimeDisposer {
-  const handlerRef = useRef(handler);
-  handlerRef.current = handler;
+  const handlerRef = useLatestHandler(handler);
   const disposeRef = useRef<RealtimeDisposer | null>(null);
 
   useEffect(() => {
@@ -424,8 +449,7 @@ export function useLiveState<S extends Record<string, unknown>>(
 }
 
 export function useACP(client: ACPClient, handler: ACPUpdateHandler, signal?: AbortSignal): RealtimeDisposer {
-  const handlerRef = useRef(handler);
-  handlerRef.current = handler;
+  const handlerRef = useLatestHandler(handler);
   const disposeRef = useRef<RealtimeDisposer | null>(null);
 
   useEffect(() => {

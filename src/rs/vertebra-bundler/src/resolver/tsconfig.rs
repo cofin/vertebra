@@ -5,32 +5,96 @@ use super::{
     match_single_wildcard, probe_module_path, substitute_wildcard,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-pub(super) fn resolve_from_tsconfig(
-    tsconfig_path: &Path,
-    tsconfig_dir: &Path,
-    specifier: &str,
-    project_root: Option<&Path>,
-) -> Option<PathBuf> {
+pub(super) struct ParsedTsConfig {
+    base_dir: PathBuf,
+    has_base_url: bool,
+    paths: Vec<(String, Vec<String>)>,
+}
+
+pub(super) enum CachedTsConfig {
+    Missing,
+    Invalid,
+    Parsed(Rc<ParsedTsConfig>),
+}
+
+pub(super) fn load_cached_tsconfig(
+    dir: &Path,
+    cache: &mut HashMap<PathBuf, CachedTsConfig>,
+) -> Option<Option<Rc<ParsedTsConfig>>> {
+    if let Some(entry) = cache.get(dir) {
+        return match entry {
+            CachedTsConfig::Missing => None,
+            CachedTsConfig::Invalid => Some(None),
+            CachedTsConfig::Parsed(cfg) => Some(Some(Rc::clone(cfg))),
+        };
+    }
+
+    let tsconfig_path = dir.join("tsconfig.json");
+    if !tsconfig_path.is_file() {
+        cache.insert(dir.to_path_buf(), CachedTsConfig::Missing);
+        return None;
+    }
+
+    let parsed = parse_tsconfig(&tsconfig_path, dir);
+    match parsed {
+        Some(cfg) => {
+            let rc = Rc::new(cfg);
+            cache.insert(dir.to_path_buf(), CachedTsConfig::Parsed(Rc::clone(&rc)));
+            Some(Some(rc))
+        }
+        None => {
+            cache.insert(dir.to_path_buf(), CachedTsConfig::Invalid);
+            Some(None)
+        }
+    }
+}
+
+fn parse_tsconfig(tsconfig_path: &Path, tsconfig_dir: &Path) -> Option<ParsedTsConfig> {
     let raw = fs::read_to_string(tsconfig_path).ok()?;
     let cleaned = strip_jsonc(&raw);
     let parsed: Value = serde_json::from_str(&cleaned).ok()?;
     let compiler_options = parsed.get("compilerOptions")?.as_object()?;
 
-    let base_url = compiler_options.get("baseUrl").and_then(|v| v.as_str());
+    let base_url = compiler_options.get("baseUrl").and_then(Value::as_str);
     let base_dir = match base_url {
         Some(base) => tsconfig_dir.join(base),
         None => tsconfig_dir.to_path_buf(),
     };
 
-    if let Some(paths_map) = compiler_options.get("paths").and_then(|v| v.as_object()) {
-        let mut matches: Vec<((usize, usize), &str, &Vec<Value>)> = Vec::new();
+    let mut paths = Vec::new();
+    if let Some(paths_map) = compiler_options.get("paths").and_then(Value::as_object) {
         for (pattern, targets_val) in paths_map {
-            let Some(targets) = targets_val.as_array() else {
-                continue;
-            };
+            if let Some(targets) = targets_val.as_array() {
+                let target_strs: Vec<String> = targets
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect();
+                paths.push((pattern.clone(), target_strs));
+            }
+        }
+    }
+
+    Some(ParsedTsConfig {
+        base_dir,
+        has_base_url: base_url.is_some(),
+        paths,
+    })
+}
+
+pub(super) fn resolve_from_parsed_tsconfig(
+    config: &ParsedTsConfig,
+    specifier: &str,
+    project_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if !config.paths.is_empty() {
+        let mut matches: Vec<((usize, usize), &str, &[String])> = Vec::new();
+        for (pattern, targets) in &config.paths {
             if pattern == specifier {
                 matches.push(((usize::MAX, usize::MAX), "", targets));
             } else if pattern.contains('*')
@@ -47,16 +111,13 @@ pub(super) fn resolve_from_tsconfig(
             if !captured.is_empty() && !is_safe_relative_subpath(captured) {
                 continue;
             }
-            for target_val in targets {
-                let Some(target_str) = target_val.as_str() else {
-                    continue;
-                };
+            for target_str in targets {
                 let substituted = if target_str.contains('*') {
                     substitute_wildcard(target_str, captured)
                 } else {
-                    target_str.to_string()
+                    target_str.clone()
                 };
-                let candidate = anchor_target(&base_dir, &substituted);
+                let candidate = anchor_target(&config.base_dir, &substituted);
                 if let Some(found) = probe_module_path(&candidate)
                     && project_root.is_none_or(|root| is_within_root(&found, root))
                 {
@@ -66,11 +127,11 @@ pub(super) fn resolve_from_tsconfig(
         }
     }
 
-    if base_url.is_some()
+    if config.has_base_url
         && !is_relative_specifier(specifier)
         && !Path::new(specifier).is_absolute()
         && is_safe_relative_subpath(specifier)
-        && let Some(found) = probe_module_path(&base_dir.join(specifier))
+        && let Some(found) = probe_module_path(&config.base_dir.join(specifier))
         && project_root.is_none_or(|root| is_within_root(&found, root))
     {
         return Some(found);

@@ -4,9 +4,9 @@ import contextlib
 import inspect
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self, overload
 
-from vertebra._vertebra import NotFoundError, OperationalError
+from vertebra._vertebra import OperationalError
 from vertebra.db.adapters.sybase.config import SYBASE_DIALECT_TAG, SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
 from vertebra.db.adapters.sybase.pipeline import AsyncSybasePipeline, SyncSybasePipeline
@@ -401,14 +401,49 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
             return 0
         return int(client.execute_many(sql, list(parameter_sets)))
 
+    @overload
     def execute_with_description(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[False] = False,
         **kwargs: Any,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+
+    @overload
+    def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[True],
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+
+    @overload
+    def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: bool = False,
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
+
+    def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: bool = False,
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Execute a query via ``fetch_rows`` and return ``(tuple_rows, column_names)``."""
-        return self._ensure_open().fetch_rows(sql, parameters)
+        client = self._ensure_open()
+        if list_names:
+            return client.fetch_rows(sql, parameters, list_names=True)
+        return client.fetch_rows(sql, parameters)
 
     def execute_tuples(
         self,
@@ -434,33 +469,6 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
             return client.fetch_dicts(sql, parameters)
         rows, cols = client.fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
-
-    def select_one(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a query and return the first row, raising ``NotFoundError`` when empty."""
-        rows = self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        if not rows:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
-        return rows[0]
-
-    def select_one_or_none(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any | None:
-        """Execute a query and return the first row or ``None`` when empty."""
-        rows = self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        return rows[0] if rows else None
 
     def select_value(
         self,
@@ -720,14 +728,48 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
             return 0
         return int(await client.execute_many(sql, list(parameter_sets)))
 
+    @overload
     async def execute_with_description(
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[False] = False,
         **kwargs: Any,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+
+    @overload
+    async def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[True],
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+
+    @overload
+    async def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: bool = False,
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
+
+    async def execute_with_description(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: bool = False,
+        **kwargs: Any,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Execute a query asynchronously via ``fetch_rows`` and return ``(tuple_rows, column_names)``."""
         client = await self._ensure_open_async()
+        if list_names:
+            return await client.fetch_rows(sql, parameters, list_names=True)
         return await client.fetch_rows(sql, parameters)
 
     async def execute_tuples(
@@ -755,33 +797,6 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
             return await client.fetch_dicts(sql, parameters)
         rows, cols = await client.fetch_rows(sql, parameters)
         return self.hydrate_rows(rows, cols, schema_type)
-
-    async def select_one(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a query asynchronously and return the first row, raising ``NotFoundError`` when empty."""
-        rows = await self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        if not rows:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
-        return rows[0]
-
-    async def select_one_or_none(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any | None:
-        """Execute a query asynchronously and return the first row or ``None`` when empty."""
-        rows = await self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        return rows[0] if rows else None
 
     async def select_value(
         self,

@@ -1,6 +1,7 @@
 """Unit tests for bidirectional ACPConnection framing, cancellation, and error bounds."""
 
 import asyncio
+import logging
 from typing import Any
 
 import pytest
@@ -11,7 +12,7 @@ from vertebra.agent.acp.connection import (
     create_memory_acp_pair,
 )
 from vertebra.agent.acp.models import ACP_REQUEST_CANCELLED
-from vertebra.utils.concurrency import TaskGroup
+from vertebra.utils.concurrency import TaskGroup, create_memory_channel
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -249,4 +250,128 @@ async def test_acp_connection_dispatches_notifications_in_fifo_order_before_resp
         assert observed == [0, 1, 2, 3, 4]
         assert max_concurrent == 1
         await client.aclose()
+        await server_t.aclose()
+
+
+async def test_acp_connection_bounded_notification_channel_preserves_barrier(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """ACPConnection drops overflowing notifications with a warning and preserves retained order and barrier."""
+    client_t, server_t = create_memory_acp_pair(max_buffer_size=32)
+    observed: list[int] = []
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def on_notification(method: str, params: dict[str, Any]) -> None:
+        assert method == "session/update"
+        seq = int(params["seq"])
+        if seq == 0:
+            first_entered.set()
+            await release_first.wait()
+        observed.append(seq)
+
+    with pytest.raises(ValueError, match="max_queued_notifications"):
+        ACPConnection(client_t, max_queued_notifications=0)
+
+    client = ACPConnection(client_t, on_notification=on_notification, max_queued_notifications=2)
+
+    async def server_loop() -> None:
+        async for raw in server_t.receive():
+            msg = decode_json(raw)
+            await server_t.send(encode_json_bytes({"jsonrpc": "2.0", "method": "session/update", "params": {"seq": 0}}))
+            await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+            for seq in range(1, 8):
+                await server_t.send(
+                    encode_json_bytes({"jsonrpc": "2.0", "method": "session/update", "params": {"seq": seq}})
+                )
+            await server_t.send(encode_json_bytes({"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}}))
+            loop = asyncio.get_running_loop()
+            while not client._pending_barriers:
+                tick: asyncio.Future[None] = loop.create_future()
+                loop.call_soon(tick.set_result, None)
+                await tick
+            release_first.set()
+            break
+
+    with caplog.at_level(logging.WARNING, logger="vertebra.agent.acp.connection"):
+        async with TaskGroup() as tg:
+            tg.start_soon(client.run)
+            tg.start_soon(server_loop)
+            result = await asyncio.wait_for(client.send_request("session/prompt", {}), timeout=2.0)
+            assert result == {"ok": True}
+            assert observed == [0, 1, 2]
+            await client.aclose()
+            await server_t.aclose()
+
+    assert "Dropped ACP notification session/update because queue is full" in caplog.text
+
+
+async def test_acp_connection_full_queue_notification_send_request_does_not_deadlock() -> None:
+    """A notification handler calling send_request completes even when the notification queue is full."""
+    client_t, server_t = create_memory_acp_pair(max_buffer_size=32)
+    first_entered = asyncio.Event()
+    burst_sent = asyncio.Event()
+    nested_done = asyncio.Event()
+    nested_results: list[Any] = []
+    client_holder: list[ACPConnection] = []
+
+    async def on_notification(_method: str, params: dict[str, Any]) -> None:
+        if int(params["seq"]) == 0:
+            first_entered.set()
+            await burst_sent.wait()
+            reply = await client_holder[0].send_request("client/ping", {}, timeout_s=2.0)
+            nested_results.append(reply)
+            nested_done.set()
+
+    client = ACPConnection(client_t, on_notification=on_notification, max_queued_notifications=1)
+    client_holder.append(client)
+
+    async def server_loop() -> None:
+        await server_t.send(encode_json_bytes({"jsonrpc": "2.0", "method": "session/update", "params": {"seq": 0}}))
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+        for seq in range(1, 6):
+            await server_t.send(
+                encode_json_bytes({"jsonrpc": "2.0", "method": "session/update", "params": {"seq": seq}})
+            )
+        burst_sent.set()
+        async for raw in server_t.receive():
+            msg = decode_json(raw)
+            if msg.get("method") == "client/ping":
+                await server_t.send(encode_json_bytes({"jsonrpc": "2.0", "id": msg["id"], "result": {"pong": True}}))
+                break
+
+    async with TaskGroup() as tg:
+        tg.start_soon(client.run)
+        tg.start_soon(server_loop)
+        await asyncio.wait_for(nested_done.wait(), timeout=2.0)
+        assert nested_results == [{"pong": True}]
+        await client.aclose()
+        await server_t.aclose()
+
+
+async def test_acp_connection_enqueue_barrier_clears_on_cancellation() -> None:
+    """Cancelling a blocked _enqueue_barrier discards and sets the barrier event."""
+    client_t, server_t = create_memory_acp_pair()
+    conn = ACPConnection(client_t)
+    send_stream: Any
+    recv_stream: Any
+    send_stream, recv_stream = create_memory_channel(1)
+    send_stream.send_nowait(("session/update", {}))
+    barrier = asyncio.Event()
+    conn._pending_barriers.add(barrier)
+    try:
+        task = asyncio.create_task(conn._enqueue_barrier(send_stream, barrier))
+        loop = asyncio.get_running_loop()
+        tick: asyncio.Future[None] = loop.create_future()
+        loop.call_soon(tick.set_result, None)
+        await tick
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert barrier.is_set()
+        assert barrier not in conn._pending_barriers
+    finally:
+        await send_stream.aclose()
+        await recv_stream.aclose()
+        await client_t.aclose()
         await server_t.aclose()

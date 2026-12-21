@@ -4,13 +4,14 @@ import fnmatch
 import os
 import re
 import shutil
+import stat
 import tempfile
 from collections.abc import Buffer, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Self
 from urllib.parse import unquote, urlparse
 
-from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
+from vertebra._vertebra import AsyncGcpTokenCache, GoogleCloudAuthError, SyncGcpTokenCache
 from vertebra.storage.config import (
     _EXPLICIT_GCS_CREDENTIAL_KEYS,
     GCS_DEFAULT_SCOPES,
@@ -60,11 +61,54 @@ _SUPPORTED_SCHEMES: Final[frozenset[str]] = frozenset(
         "b2",
     }
 )
-
 _AZURE_SCHEME_ALIASES: Final[dict[str, str]] = {"wasb": "abfs", "wasbs": "abfss"}
 _GLOB_WILDCARD_RE: Final[re.Pattern[str]] = re.compile(r"[*?\[]")
 _LOWERCASE_HEX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]+$")
 _SHM_STAGING_DIR: Final[Path] = Path("/dev/shm")
+_FILE_ATTRIBUTE_REPARSE_POINT: Final[int] = stat.FILE_ATTRIBUTE_REPARSE_POINT
+_SIGNING_BACKFILL_RULES: Final[tuple[tuple[frozenset[str], str, tuple[tuple[str, str], ...], bool], ...]] = (
+    (
+        frozenset({"s3", "s3a", "r2", "b2"}),
+        "s3",
+        (
+            ("region", "region"),
+            ("access_key_id", "access_key_id"),
+            ("secret_access_key", "secret_access_key"),
+            ("endpoint", "endpoint"),
+        ),
+        True,
+    ),
+    (
+        frozenset({"az", "azure", "abfs", "abfss", "adl"}),
+        "azure",
+        (("account", "account"), ("azure_access_key", "access_key"), ("endpoint", "endpoint")),
+        True,
+    ),
+    (
+        frozenset({"gs", "gcs"}),
+        "gcs",
+        (
+            ("access_token", "access_token"),
+            ("service_account_email", "service_account_email"),
+            ("target_service_account", "target_service_account"),
+            ("iam_endpoint", "iam_endpoint"),
+            ("endpoint", "endpoint"),
+        ),
+        True,
+    ),
+    (
+        frozenset({"oci"}),
+        "oci",
+        (
+            ("namespace", "namespace"),
+            ("region", "region"),
+            ("par_token", "par_token"),
+            ("par_url_prefix", "par_url_prefix"),
+            ("endpoint", "endpoint"),
+        ),
+        False,
+    ),
+)
 
 
 class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectStore]:
@@ -227,17 +271,19 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         signing: "SigningConfig | None" = None,
     ) -> Self:
         """Construct an ObjectStore backed by AWS S3 or an S3-compatible endpoint."""
-        cfg = S3Config(
-            bucket=bucket,
-            region=region,
-            endpoint=endpoint,
-            access_key_id=access_key_id,
-            secret_access_key=secret_access_key,
-            session_token=session_token,
-            virtual_hosted_style=virtual_hosted_style,
-            allow_http=allow_http,
+        return cls.from_config(
+            S3Config(
+                bucket=bucket,
+                region=region,
+                endpoint=endpoint,
+                access_key_id=access_key_id,
+                secret_access_key=secret_access_key,
+                session_token=session_token,
+                virtual_hosted_style=virtual_hosted_style,
+                allow_http=allow_http,
+            ),
+            signing=signing,
         )
-        return cls.from_config(cfg, signing=signing)
 
     @classmethod
     def from_gcs(
@@ -259,21 +305,24 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
     ) -> Self:
         """Construct an ObjectStore backed by Google Cloud Storage."""
-        cfg = GCSConfig(
-            bucket=bucket,
-            service_account_path=service_account_path,
-            service_account_key=service_account_key,
-            application_credentials=application_credentials,
-            service_account_email=service_account_email,
-            target_service_account=target_service_account,
-            iam_endpoint=iam_endpoint,
-            access_token=access_token,
-            kms_key_name=kms_key_name,
-            endpoint=endpoint,
-            allow_http=allow_http,
-            skip_signature=skip_signature,
+        return cls.from_config(
+            GCSConfig(
+                bucket=bucket,
+                service_account_path=service_account_path,
+                service_account_key=service_account_key,
+                application_credentials=application_credentials,
+                service_account_email=service_account_email,
+                target_service_account=target_service_account,
+                iam_endpoint=iam_endpoint,
+                access_token=access_token,
+                kms_key_name=kms_key_name,
+                endpoint=endpoint,
+                allow_http=allow_http,
+                skip_signature=skip_signature,
+            ),
+            signing=signing,
+            token_cache=token_cache,
         )
-        return cls.from_config(cfg, signing=signing, token_cache=token_cache)
 
     @classmethod
     def from_azure(
@@ -291,18 +340,20 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         signing: "SigningConfig | None" = None,
     ) -> Self:
         """Construct an ObjectStore backed by Azure Blob Storage or ADLS Gen2."""
-        cfg = AzureConfig(
-            container=container,
-            account=account,
-            access_key=access_key,
-            sas_token=sas_token,
-            tenant_id=tenant_id,
-            client_id=client_id,
-            client_secret=client_secret,
-            endpoint=endpoint,
-            use_emulator=use_emulator,
+        return cls.from_config(
+            AzureConfig(
+                container=container,
+                account=account,
+                access_key=access_key,
+                sas_token=sas_token,
+                tenant_id=tenant_id,
+                client_id=client_id,
+                client_secret=client_secret,
+                endpoint=endpoint,
+                use_emulator=use_emulator,
+            ),
+            signing=signing,
         )
-        return cls.from_config(cfg, signing=signing)
 
     @classmethod
     def from_oci(
@@ -354,17 +405,19 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         signing: "SigningConfig | None" = None,
     ) -> Self:
         """Construct an ObjectStore backed by Cloudflare R2."""
-        cfg = R2Config(
-            bucket=bucket,
-            account_id=account_id,
-            access_key_id=access_key_id,
-            secret_access_key=secret_access_key,
-            jurisdiction=jurisdiction,
-            custom_domain=custom_domain,
-            endpoint=endpoint,
-            allow_http=allow_http,
+        return cls.from_config(
+            R2Config(
+                bucket=bucket,
+                account_id=account_id,
+                access_key_id=access_key_id,
+                secret_access_key=secret_access_key,
+                jurisdiction=jurisdiction,
+                custom_domain=custom_domain,
+                endpoint=endpoint,
+                allow_http=allow_http,
+            ),
+            signing=signing,
         )
-        return cls.from_config(cfg, signing=signing)
 
     @classmethod
     def from_http(cls, url: str, *, headers: dict[str, str] | None = None) -> Self:
@@ -376,13 +429,62 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         """Construct an in-memory ObjectStore."""
         return cls.from_config(MemoryConfig(namespace=namespace))
 
+    def _init_native_store(
+        self,
+        target: str | StorageConfig,
+        *,
+        options: dict[str, str] | None,
+        signing: "SigningConfig | None",
+        token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None,
+        native_instance: NativeStoreT | None,
+        asynchronous: bool,
+    ) -> None:
+        resolved_cache = self._coerce_token_cache(token_cache, asynchronous=asynchronous)
+        _BaseObjectStore.__init__(self, target, options=options, signing=signing, token_cache=resolved_cache)
+        native_mod = self._ensure_native_module()
+        if native_instance is not None:
+            self._native = native_instance
+            return
+        cache_cls: type[SyncGcpTokenCache | AsyncGcpTokenCache] = (
+            AsyncGcpTokenCache if asynchronous else SyncGcpTokenCache
+        )
+        if self._gcp_token_cache is None and (cache_opts := self._auto_build_gcs_token_cache_options()) is not None:
+            explicit = self._has_explicit_gcs_credentials()
+            if explicit:
+                self._validate_explicit_gcs_credentials()
+            try:
+                self._gcp_token_cache = cache_cls(
+                    cache_opts, list(GCS_DEFAULT_SCOPES), allow_ambient_adc=self._allow_ambient_adc()
+                )
+            except (ValueError, GoogleCloudAuthError, OSError) as exc:
+                if explicit:
+                    raise ImproperConfigurationError(str(exc)) from exc
+        capsule = self._gcp_token_cache._capsule() if self._gcp_token_cache is not None else None
+        native_cls = native_mod.AsyncObjectStore if asynchronous else native_mod.SyncObjectStore
+        try:
+            self._native = native_cls(self._url, self._options or None, capsule)
+        except ValueError as exc:
+            raise ImproperConfigurationError(str(exc)) from exc
+
+    @staticmethod
+    def _coerce_token_cache(
+        token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None,
+        *,
+        asynchronous: bool,
+    ) -> SyncGcpTokenCache | AsyncGcpTokenCache | None:
+        raw_cache: Any = token_cache
+        if raw_cache is None:
+            return None
+        if not isinstance(raw_cache, (SyncGcpTokenCache, AsyncGcpTokenCache)):
+            msg = f"token_cache must be a SyncGcpTokenCache or AsyncGcpTokenCache, got {type(raw_cache).__name__}"
+            raise ImproperConfigurationError(msg)
+        if asynchronous:
+            return raw_cache if isinstance(raw_cache, AsyncGcpTokenCache) else raw_cache.to_async()
+        return raw_cache if isinstance(raw_cache, SyncGcpTokenCache) else raw_cache.to_sync()
+
     @staticmethod
     def _validate_url(url: str) -> tuple[str, str, Any]:
-        """Validate a storage target URL and return `(cleaned_url, scheme, parsed)`.
-
-        The Hadoop-style `wasb://` and `wasbs://` Azure Blob aliases are rewritten to `abfs://` and
-        `abfss://`, which share the same `container@account` authority layout.
-        """
+        """Validate a storage target URL and return `(cleaned_url, scheme, parsed)`."""
         cleaned = url.strip()
         if not cleaned or "://" not in cleaned:
             msg = f"Storage target URI must include a valid scheme: {url!r}"
@@ -401,8 +503,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             if parsed.netloc and parsed.netloc.lower() != "localhost":
                 msg = f"Local filesystem storage URI must not specify a remote host: {url!r}"
                 raise ImproperConfigurationError(msg)
-            local_root_str = unquote(parsed.path)
-            if not local_root_str:
+            if not unquote(parsed.path):
                 msg = f"Local filesystem storage URI is missing root path: {url!r}"
                 raise ImproperConfigurationError(msg)
         elif scheme != "memory" and not parsed.netloc:
@@ -431,52 +532,17 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         if self._signer is None:
             return
         signing = self._signer.config
-        if self._scheme in {"s3", "s3a", "r2", "b2"} and signing.provider == "s3":
-            if signing.region:
-                self._options.setdefault("region", signing.region)
-            if signing.access_key_id:
-                self._options.setdefault("access_key_id", signing.access_key_id)
-            if signing.secret_access_key:
-                self._options.setdefault("secret_access_key", signing.secret_access_key)
-            if signing.endpoint:
-                self._options.setdefault("endpoint", signing.endpoint)
-                if signing.endpoint.startswith("http://"):
+        for schemes, provider, field_pairs, allow_http_on_plain in _SIGNING_BACKFILL_RULES:
+            if self._scheme in schemes and signing.provider == provider:
+                for attr_name, opt_key in field_pairs:
+                    val = getattr(signing, attr_name)
+                    if val:
+                        self._options.setdefault(opt_key, val)
+                if allow_http_on_plain and signing.endpoint and signing.endpoint.startswith("http://"):
                     self._options.setdefault("allow_http", "true")
-            if signing.virtual_hosted_style:
-                self._options.setdefault("virtual_hosted_style", "true")
-        elif self._scheme in {"az", "azure", "abfs", "abfss", "adl"} and signing.provider == "azure":
-            if signing.account:
-                self._options.setdefault("account", signing.account)
-            if signing.azure_access_key:
-                self._options.setdefault("access_key", signing.azure_access_key)
-            if signing.endpoint:
-                self._options.setdefault("endpoint", signing.endpoint)
-                if signing.endpoint.startswith("http://"):
-                    self._options.setdefault("allow_http", "true")
-        elif self._scheme in {"gs", "gcs"} and signing.provider == "gcs":
-            if signing.access_token:
-                self._options.setdefault("access_token", signing.access_token)
-            if signing.service_account_email:
-                self._options.setdefault("service_account_email", signing.service_account_email)
-            if signing.target_service_account:
-                self._options.setdefault("target_service_account", signing.target_service_account)
-            if signing.iam_endpoint:
-                self._options.setdefault("iam_endpoint", signing.iam_endpoint)
-            if signing.endpoint:
-                self._options.setdefault("endpoint", signing.endpoint)
-                if signing.endpoint.startswith("http://"):
-                    self._options.setdefault("allow_http", "true")
-        elif self._scheme == "oci" and signing.provider == "oci":
-            if signing.namespace:
-                self._options.setdefault("namespace", signing.namespace)
-            if signing.region:
-                self._options.setdefault("region", signing.region)
-            if signing.par_token:
-                self._options.setdefault("par_token", signing.par_token)
-            if signing.par_url_prefix:
-                self._options.setdefault("par_url_prefix", signing.par_url_prefix)
-            if signing.endpoint:
-                self._options.setdefault("endpoint", signing.endpoint)
+                if provider == "s3" and signing.virtual_hosted_style:
+                    self._options.setdefault("virtual_hosted_style", "true")
+                return
 
     def _require_native(self) -> NativeStoreT:
         """Return the bound native store instance or raise RuntimeError if closed."""
@@ -487,20 +553,18 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
 
     @staticmethod
     def _native_payload(data: Buffer) -> Buffer:
-        """Return a buffer the native layer accepts as unsigned bytes without wrapping plain byte buffers.
-
-        ``bytes``, ``bytearray``, and ``"B"``-format buffers (``memoryview``, ``StorageBuffer``) pass through
-        unchanged so ``bytes`` and ``StorageBuffer`` stay zero-copy in native extraction. Typed buffers such as
-        ``pyarrow.Buffer`` (``"b"``) or NumPy arrays need a flat ``"B"`` view because native extraction only
-        accepts ``u8`` element formats.
-        """
-        if isinstance(data, bytes | bytearray):
+        """Return a buffer the native layer accepts as unsigned bytes without wrapping plain byte buffers."""
+        if type(data) is bytes or type(data) is bytearray:
             return data
         view = memoryview(data)
         if view.format == "B":
             view.release()
             return data
         return view.cast("B")
+
+    @staticmethod
+    def _normalize_attributes(attributes: Mapping[str, str] | None) -> dict[str, str] | None:
+        return {str(k): str(v) for k, v in attributes.items()} if attributes is not None else None
 
     @staticmethod
     def _validate_expected_hex(field: str, value: str | None, expected_len: int) -> None:
@@ -524,8 +588,8 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         cls._validate_expected_hex("expected_crc32c", expected_crc32c, 8)
         cls._validate_expected_hex("expected_md5", expected_md5, 32)
 
-    @classmethod
-    def _native_to_put_result(cls, native_meta: "NativeObjectMeta") -> PutResult:
+    @staticmethod
+    def _native_to_put_result(native_meta: "NativeObjectMeta") -> PutResult:
         """Convert a native ObjectMeta instance into a PutResult."""
         path, size, last_modified, etag, version, content_type, attributes, sha256, crc32c, md5 = native_meta.fields()
         return PutResult(
@@ -541,8 +605,8 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             md5=md5,
         )
 
-    @classmethod
-    def _native_to_object_meta(cls, native_meta: "NativeObjectMeta") -> ObjectMeta:
+    @staticmethod
+    def _native_to_object_meta(native_meta: "NativeObjectMeta") -> ObjectMeta:
         """Convert a native ObjectMeta instance into an ObjectMeta."""
         path, size, last_modified, etag, version, content_type, attributes, sha256, crc32c, md5 = native_meta.fields()
         return ObjectMeta(
@@ -558,35 +622,18 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             md5=md5,
         )
 
-    def _presign(
-        self,
-        path: str,
-        *,
-        method: str,
-        expires_in_secs: int,
-        timestamp: int | None,
-    ) -> str:
+    def _presign(self, path: str, *, method: str, expires_in_secs: int, timestamp: int | None) -> str:
         if self._signer is None:
             msg = "SigningConfig is required for presigned URL generation"
             raise RuntimeError(msg)
         return self._signer.presign(path, method=method, expires_in_secs=expires_in_secs, timestamp=timestamp)
 
-    async def _presign_async(
-        self,
-        path: str,
-        *,
-        method: str,
-        expires_in_secs: int,
-        timestamp: int | None,
-    ) -> str:
+    async def _presign_async(self, path: str, *, method: str, expires_in_secs: int, timestamp: int | None) -> str:
         if self._signer is None:
             msg = "SigningConfig is required for presigned URL generation"
             raise RuntimeError(msg)
         return await self._signer.presign_async(
-            path,
-            method=method,
-            expires_in_secs=expires_in_secs,
-            timestamp=timestamp,
+            path, method=method, expires_in_secs=expires_in_secs, timestamp=timestamp
         )
 
     def _allow_ambient_adc(self) -> bool:
@@ -617,15 +664,83 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         return opts
 
     def _resolve_local(self, key: str) -> str:
-        """Resolve the current symlink target of a normalized key under the configured root."""
+        """Verify confinement of a normalized key under the local root without unconditional realpath calls.
+
+        Rejects backslash separators and drive/stream colons on Windows (and backslash-delimited
+        parent traversal on all platforms), and resolves symlinks as well as NTFS reparse points
+        and junctions before checking containment against the storage root.
+        """
         root, prefix = self._local_root_resolved, self._local_root_prefix
         assert root is not None
         assert prefix is not None
-        resolved = os.path.realpath(str(Path(root) / key))
-        if resolved != root and not resolved.startswith(prefix):
+        if not key:
+            return root
+        is_windows = os.name == "nt"
+        if ("\\" in key and (is_windows or ".." in key.replace("\\", "/").split("/"))) or (is_windows and ":" in key):
+            msg = f"Path traversal outside storage root rejected: {key}"
+            raise ValueError(msg)
+        trimmed = key.rstrip("/")
+        if not trimmed:
+            return root
+        rel = key if os.sep == "/" else key.replace("/", os.sep)
+        candidate = f"{prefix}{rel}"
+        segments = trimmed.split("/")
+        needs_realpath = any(
+            segment in {".", ".."} or (is_windows and segment.endswith((".", " "))) for segment in segments
+        )
+        current = root[:-1] if root.endswith(os.sep) else root
+        for segment in segments:
+            if segment == ".":
+                continue
+            if segment == ".." or (is_windows and segment.endswith((".", " "))):
+                needs_realpath = True
+                break
+            current = f"{current}{os.sep}{segment}"
+            try:
+                st = os.lstat(current)
+            except (FileNotFoundError, NotADirectoryError):
+                if needs_realpath:
+                    break
+                return candidate
+            except OSError:
+                needs_realpath = True
+                break
+            if stat.S_ISLNK(st.st_mode):
+                needs_realpath = True
+                break
+            file_attrs = getattr(st, "st_file_attributes", None)
+            is_reparse = (
+                bool(file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+                if file_attrs is not None
+                else os.path.isjunction(current)
+            ) or bool(getattr(st, "st_reparse_tag", 0))
+            if is_reparse:
+                try:
+                    reparse_target = os.path.realpath(current, strict=True)
+                except OSError as exc:
+                    msg = f"Path traversal outside storage root rejected: {key}"
+                    raise ValueError(msg) from exc
+                if (
+                    os.path.normcase(reparse_target) == os.path.normcase(current) and os.path.isjunction(current)
+                ) or not self._is_within_local_root(reparse_target, root, prefix, is_windows=is_windows):
+                    msg = f"Path traversal outside storage root rejected: {key}"
+                    raise ValueError(msg)
+                current = reparse_target[:-1] if reparse_target.endswith(os.sep) else reparse_target
+                needs_realpath = True
+        if not needs_realpath:
+            return candidate
+        resolved = os.path.realpath(candidate)
+        if not self._is_within_local_root(resolved, root, prefix, is_windows=is_windows):
             msg = f"Path traversal outside storage root rejected: {key}"
             raise ValueError(msg)
         return resolved
+
+    @staticmethod
+    def _is_within_local_root(path: str, root: str, prefix: str, *, is_windows: bool) -> bool:
+        if is_windows:
+            norm_path = os.path.normcase(path)
+            return norm_path == os.path.normcase(root) or norm_path.startswith(os.path.normcase(prefix))
+        return path == root or path.startswith(prefix)
 
     @classmethod
     def _ensure_native_module(cls) -> Any:
@@ -633,14 +748,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
 
     @staticmethod
     def _normalize_key(path: str) -> str:
-        """Strip surrounding whitespace and leading `/`, collapse empty segments, and drop `.` segments.
-
-        A trailing `/` is kept so directory-placeholder keys and list prefixes keep their meaning; `~`
-        and `%` pass through unchanged for native validation.
-
-        Raises:
-            ValueError: If the key contains a `..` segment.
-        """
+        """Strip surrounding whitespace and leading `/`, collapse empty segments, and drop `.` segments."""
         cleaned = path.strip()
         if cleaned and cleaned[0] != "/" and cleaned[0] != "." and "//" not in cleaned and "/." not in cleaned:
             return cleaned
@@ -659,6 +767,21 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         if _SHM_STAGING_DIR.is_dir() and os.access(_SHM_STAGING_DIR, os.W_OK):
             return _SHM_STAGING_DIR
         return Path(tempfile.gettempdir())
+
+    @classmethod
+    def _prepare_staged_download(
+        cls, targets: Sequence[tuple[str, str]], destination: str | Path | None
+    ) -> tuple[Path | None, Path, list[Path], list[Path]]:
+        """Create an owned staging directory when needed and snapshot which target paths did not yet exist."""
+        owned_dir = (
+            Path(tempfile.mkdtemp(prefix="vertebra-staged-", dir=cls._staging_base_dir()))
+            if destination is None
+            else None
+        )
+        staging_dir = owned_dir if owned_dir is not None else Path(str(destination))
+        staged = [staging_dir / name for _, name in targets]
+        created = [path for path in staged if not path.exists(follow_symlinks=False)]
+        return owned_dir, staging_dir, staged, created
 
     @staticmethod
     def _discard_staged(created: Sequence[Path], staging_dir: Path | None) -> None:
@@ -681,10 +804,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         use_byte_stream_split: bool | Sequence[str],
         options: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
-        """Merge explicit Parquet encoding keywords with caller `ParquetWriter` options, letting `options` win.
-
-        A single column name passed as `str` selects that one column rather than its characters.
-        """
+        """Merge explicit Parquet encoding keywords with caller `ParquetWriter` options, letting `options` win."""
         encodings = {"use_dictionary": use_dictionary, "use_byte_stream_split": use_byte_stream_split}
         return {
             "compression": compression,
@@ -696,22 +816,31 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         }
 
     def _key(self, path: str) -> str:
-        """Return the normalized object key, rejecting keys that escape a local storage root.
-
-        Raises:
-            ValueError: If the key contains a `..` segment or resolves outside the local root.
-        """
+        """Return the normalized object key, rejecting keys that escape a local storage root."""
         key = self._normalize_key(path)
         if self._local_root_resolved is not None:
             self._resolve_local(key)
         return key
 
-    def _download_targets(self, keys: Sequence[str]) -> list[tuple[str, str]]:
-        """Return `(key, file_name)` pairs, rejecting keys without a basename or with duplicate basenames.
+    def _prepare_delete_many(self, paths: Sequence[str], batch_size: int) -> list[str]:
+        if isinstance(paths, (str, bytes, bytearray, Path)):
+            msg = "delete_many paths must be a sequence of object keys, not a single str, bytes, or Path"
+            raise TypeError(msg)
+        if batch_size < 1:
+            msg = "batch_size must be >= 1"
+            raise ValueError(msg)
+        self._require_native()
+        return [self._key(path) for path in paths]
 
-        Raises:
-            ValueError: If a key has no file name or two keys share a basename.
-        """
+    def _filter_listed(self, items: Iterable["NativeObjectMeta"], norm_prefix: str) -> list[ObjectMeta]:
+        return [
+            self._native_to_object_meta(item)
+            for item in items
+            if not norm_prefix or str(item.path).startswith(norm_prefix)
+        ]
+
+    def _download_targets(self, keys: Sequence[str]) -> list[tuple[str, str]]:
+        """Return `(key, file_name)` pairs, rejecting keys without a basename or with duplicate basenames."""
         targets: dict[str, str] = {}
         for raw_key in keys:
             key = self._key(raw_key)
@@ -726,12 +855,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         return [(key, name) for name, key in targets.items()]
 
     def _upload_sources(self, paths: Sequence[str | Path], destination_prefix: str) -> list[tuple[str, Path]]:
-        """Return `(key, local_path)` pairs keyed by `destination_prefix` joined with each file name.
-
-        Raises:
-            ValueError: If two local files map to the same object key.
-            FileNotFoundError: If a local source file does not exist.
-        """
+        """Return `(key, local_path)` pairs keyed by `destination_prefix` joined with each file name."""
         prefix = destination_prefix.strip().strip("/")
         sources: dict[str, Path] = {}
         for raw_path in paths:
@@ -747,14 +871,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         return list(sources.items())
 
     def _glob_query(self, pattern: str) -> tuple[str, str | None]:
-        """Return the normalized key pattern and its segment-aligned list prefix, or `None` for literal keys.
-
-        A leading store URL is stripped. The list prefix ends at the last `/` before the first wildcard
-        because native listings match whole path segments.
-
-        Raises:
-            ValueError: If the pattern is empty after normalization.
-        """
+        """Return the normalized key pattern and its segment-aligned list prefix, or `None` for literal keys."""
         base = self._url.rstrip("/")
         relative = pattern[len(base) + 1 :] if pattern.startswith(f"{base}/") else pattern
         key_pattern = self._normalize_key(relative)
@@ -768,11 +885,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         return key_pattern, literal[: literal.rfind("/") + 1]
 
     def _compose_keys(self, sources: Sequence[str], dst: str) -> tuple[list[str], str]:
-        """Normalize compose source keys and destination key.
-
-        Raises:
-            ValueError: If `sources` is empty.
-        """
+        """Normalize compose source keys and destination key."""
         if not sources:
             msg = "compose requires at least one source object"
             raise ValueError(msg)

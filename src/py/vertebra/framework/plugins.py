@@ -7,6 +7,7 @@ container, ``FieldDefinition``, and ``MsgspecDIPlugin``.
 
 import contextlib
 import inspect
+import threading
 from collections.abc import Generator, Iterator, Sequence
 from typing import (
     TYPE_CHECKING,
@@ -339,20 +340,24 @@ class RouteLabels:
     their indexes merge without conflict.
     """
 
-    __slots__ = ("_apps", "_handler_count", "_labels", "_unindexed")
+    __slots__ = ("_apps", "_handler_count", "_labels", "_lock", "_unindexed")
+
+    _MAX_UNINDEXED: int = 4096
 
     def __init__(self) -> None:
         """Create an empty lookup that labels nothing until an application is bound."""
-        self._apps: list[Vertebra] = []
+        self._lock = threading.Lock()
+        self._apps: tuple[Vertebra, ...] = ()
         self._labels: dict[int, str] = {}
         self._unindexed: set[int] = set()
         self._handler_count = 0
 
     def bind(self, app: "Vertebra") -> None:
         """Index the routes registered on ``app``; suitable as an ``on_app_ready`` callback."""
-        if not any(bound is app for bound in self._apps):
-            self._apps.append(app)
-        self._load([bound.handler_index for bound in self._apps])
+        with self._lock:
+            apps = self._apps if any(bound is app for bound in self._apps) else (*self._apps, app)
+            self._load([bound.handler_index for bound in apps])
+            self._apps = apps
 
     def label_for(self, request: "Request") -> str | None:
         """Return the label of the route ``request`` matched, or ``None`` when it matched no indexed route.
@@ -365,23 +370,44 @@ class RouteLabels:
         label = self._labels.get(handler_id)
         if label is not None or not handler_id:
             return label
-        indexes = [bound.handler_index for bound in self._apps]
-        if handler_id in self._unindexed and sum(map(len, indexes)) == self._handler_count:
+        apps = self._apps
+        if not apps:
             return None
-        self._load(indexes)
-        label = self._labels.get(handler_id)
-        if label is None:
-            self._unindexed.add(handler_id)
-        return label
+        if handler_id in self._unindexed:
+            current_total = (
+                len(apps[0].handler_index) if len(apps) == 1 else sum(len(bound.handler_index) for bound in apps)
+            )
+            if current_total == self._handler_count:
+                return self._labels.get(handler_id)
+        with self._lock:
+            label = self._labels.get(handler_id)
+            if label is not None:
+                return label
+            indexes = [bound.handler_index for bound in self._apps]
+            total_handlers = sum(map(len, indexes))
+            if handler_id in self._unindexed and total_handlers == self._handler_count:
+                return None
+            self._load(indexes, total_handlers=total_handlers)
+            label = self._labels.get(handler_id)
+            if label is None:
+                if len(self._unindexed) >= self._MAX_UNINDEXED:
+                    self._unindexed.clear()
+                self._unindexed.add(handler_id)
+            return label
 
-    def _load(self, indexes: "list[dict[int, HandlerInfo]]") -> None:
+    def _load(
+        self,
+        indexes: "list[dict[int, HandlerInfo]]",
+        *,
+        total_handlers: int | None = None,
+    ) -> None:
         labels: dict[int, str] = {}
         for index in indexes:
             for handler_id, info in index.items():
                 labels[handler_id] = f"{info.method} {info.path}"
         self._labels = labels
-        self._handler_count = sum(map(len, indexes))
-        self._unindexed.difference_update(labels)
+        self._unindexed.difference_update(labels.keys())
+        self._handler_count = sum(map(len, indexes)) if total_handlers is None else total_handlers
 
 
 class MsgspecDIPlugin(DIPlugin, OpenAPISchemaPlugin, SerializationPlugin):

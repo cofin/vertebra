@@ -1,7 +1,9 @@
 """Unit tests for SQLAlchemy Vector, StructuredJSON, and Oracle JSONB column types."""
 
 import array
+import struct
 import warnings
+from datetime import timedelta
 from typing import Any, cast
 
 import pytest
@@ -13,6 +15,7 @@ from sqlalchemy.dialects import oracle as sa_oracle
 from sqlalchemy.dialects import postgresql as sa_postgresql
 from sqlalchemy.dialects import sqlite as sa_sqlite
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateTable
 from sqlalchemy.types import UserDefinedType
 
@@ -63,6 +66,8 @@ from vertebra.extensions.sqlalchemy.dialects import (
     SyncSpannerDialect,
 )
 from vertebra.extensions.sqlalchemy.dialects.postgresql import _PGVectorCast
+from vertebra.extensions.sqlalchemy.store import SQLAlchemyStore
+from vertebra.extensions.sqlalchemy.types import _bind_vector_text
 
 
 def test_vector_and_msgspec_json_types_across_dialects() -> None:
@@ -643,3 +648,103 @@ async def test_advanced_alchemy_1130b2_oracle_jsonb_blob_transport_and_returning
         assert aexec_calls[0]["out_binds"] == {"ret_0": "BLOB", "ret_1": "BLOB"}
     finally:
         await async_engine.dispose()
+
+
+@pytest.mark.parametrize("dialect_name", ["postgresql", "oracle", "sqlite", "duckdb", "bigquery", "spanner"])
+def test_vector_hoisted_processors_across_dialects(dialect_name: str) -> None:
+    """Verify Vector.bind_processor and result_processor hoist dialect specialization once."""
+    vec = Vector(3, precision="float32")
+    sample = [0.25, 0.5, 1.0]
+    dialect_stub = type("_Dialect", (), {"name": dialect_name})()
+    binder = vec.bind_processor(dialect_stub)
+    result_proc = vec.result_processor(dialect_stub, None)
+    bound = binder(sample)
+    assert bound == vec.process_bind_param(sample, dialect_name)
+    assert result_proc(bound) == pytest.approx(sample)
+    assert binder(None) is None
+    assert result_proc(None) is None
+
+
+def test_vector_hoisted_processors_share_identical_callables() -> None:
+    """Verify compatible dialects share the same hoisted Vector processor function."""
+    vec = Vector(3, precision="float32")
+    assert vec.bind_processor(type("_Pg", (), {"name": "postgresql"})()) is vec.bind_processor(
+        type("_My", (), {"name": "mysql"})()
+    )
+    assert vec.result_processor(type("_Duck", (), {"name": "duckdb"})(), None) is vec.result_processor(
+        type("_Bq", (), {"name": "bigquery"})(), None
+    )
+
+
+def test_bind_vector_text_non_finite_and_halfvector_raw_f16_bytes() -> None:
+    """_bind_vector_text preserves NaN/Inf/-Inf tokens and HalfVector decodes raw little-endian float16 bytes."""
+    assert _bind_vector_text([float("nan"), float("inf"), float("-inf")]) == "[nan,inf,-inf]"
+    assert _bind_vector_text(None) is None
+
+    half_proc = HalfVector(3).result_processor(type("_Pg", (), {"name": "postgresql"})(), None)
+    raw = struct.pack("<3e", 0.5, -1.5, 2.0)
+    assert half_proc(raw) == [0.5, -1.5, 2.0]
+    assert half_proc(memoryview(raw)) == [0.5, -1.5, 2.0]
+
+
+async def test_sqlalchemy_store_reuses_precompiled_asts_and_upsert_cache() -> None:
+    """Verify SQLAlchemyStore pre-compiles bindparam ASTs and caches dialect upsert statements."""
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    try:
+        store = SQLAlchemyStore(engine, table_name="precompiled_kv")
+        await store.create_table()
+        stmt_ids = (
+            id(store._stmt_get),
+            id(store._stmt_renew),
+            id(store._stmt_delete),
+            id(store._stmt_delete_all),
+            id(store._stmt_exists),
+            id(store._stmt_delete_expired),
+            id(store._stmt_fallback_update),
+            id(store._stmt_fallback_insert),
+        )
+        assert len(set(stmt_ids)) == 8
+
+        await store.set("k1", b"v1", expires_in=60)
+        assert "sqlite" in store._upsert_cache
+        cached_sqlite_upsert = store._upsert_cache["sqlite"]
+        await store.set("k1", b"v2", expires_in=60)
+        assert store._upsert_cache["sqlite"] is cached_sqlite_upsert
+
+        assert await store.get("k1", renew_for=timedelta(seconds=90)) == b"v2"
+        assert await store.exists("k1") is True
+        remaining = await store.expires_in("k1")
+        assert remaining is not None and remaining > 0
+        assert await store.delete_expired() == 0
+        await store.delete("k1")
+        assert await store.exists("k1") is False
+
+        assert (
+            id(store._stmt_get),
+            id(store._stmt_renew),
+            id(store._stmt_delete),
+            id(store._stmt_delete_all),
+            id(store._stmt_exists),
+            id(store._stmt_delete_expired),
+            id(store._stmt_fallback_update),
+            id(store._stmt_fallback_insert),
+        ) == stmt_ids
+    finally:
+        engine.dispose()
+
+
+def test_halfvec_decodes_pgvector_header_raw_zeros_and_colliding_fixed_dimension() -> None:
+    """HalfVector decodes pgvector >HH f16 wire bytes, raw zero bytes, and colliding HalfVector(3) raw bytes."""
+    dialect = cast("Any", sa_postgresql.dialect)()
+    untyped_proc = HalfVector().result_processor(dialect, None)
+    assert untyped_proc is not None
+
+    pg_wire = struct.pack(">HHee", 2, 0, 1.5, -2.0)
+    assert untyped_proc(pg_wire) == [1.5, -2.0]
+    assert untyped_proc(b"\x00\x00\x00\x00") == [0.0, 0.0]
+
+    colliding = b"\x00\x01\x00\x00" + struct.pack("<e", 1.0)
+    fixed_proc = HalfVector(3).result_processor(dialect, None)
+    assert fixed_proc is not None
+    assert fixed_proc(colliding) == list(struct.unpack("<3e", colliding))
+    assert untyped_proc(colliding) == list(struct.unpack(">e", struct.pack("<e", 1.0)))

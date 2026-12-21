@@ -14,7 +14,7 @@ use pyo3::types::{
 use rusqlite::ToSql;
 use rusqlite::types::{ToSqlOutput, ValueRef};
 
-use vertebra_db::py_cursor::{encode_json_param, rows_to_structs};
+use vertebra_db::py_cursor::{encode_json_param, rows_to_structs_or_raw};
 use vertebra_db::wire_encode::{
     RowWireEncoder, WireCell, WireCellSink, validate_json, write_json_cell,
 };
@@ -438,12 +438,14 @@ impl SqliteRowsWireEncoder {
         &self,
         py: Python<'py>,
         schema: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyList>> {
-        rows_to_structs(
+        return_raw_on_mismatch: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        rows_to_structs_or_raw(
             py,
             self.column_names(),
             &self.outcome.rows,
             schema,
+            return_raw_on_mismatch,
             |py, col, value| value.to_py_with_raw_json(py, self.json_column(col)),
         )
     }
@@ -482,6 +484,19 @@ impl SqliteRowsWireEncoder {
     }
 }
 
+impl SqliteRowsWireEncoder {
+    fn encode_row_with<S: WireCellSink + ?Sized>(
+        &self,
+        row_idx: usize,
+        sink: &mut S,
+    ) -> Result<(), String> {
+        for (col, value) in self.outcome.rows[row_idx].iter().enumerate() {
+            sink.write_cell(col, value.wire_cell(self.json_column(col)))?;
+        }
+        Ok(())
+    }
+}
+
 impl RowWireEncoder for SqliteRowsWireEncoder {
     fn column_names(&self) -> &[String] {
         self.outcome.columns.as_deref().unwrap_or_default()
@@ -492,10 +507,11 @@ impl RowWireEncoder for SqliteRowsWireEncoder {
     }
 
     fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
-        for (col, value) in self.outcome.rows[row_idx].iter().enumerate() {
-            sink.write_cell(col, value.wire_cell(self.json_column(col)))?;
-        }
-        Ok(())
+        self.encode_row_with(row_idx, sink)
+    }
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
     }
 }
 

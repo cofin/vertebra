@@ -864,3 +864,35 @@ def test_adapter_init_param_names_handles_unhashable_classes(
 ) -> None:
     """Verify _adapter_init_param_names handles unhashable adapter classes without raising TypeError."""
     assert sqlspec_driver_config._adapter_init_param_names(unhashable_adapter) == expected_params
+
+
+def test_declarative_derive_pool_and_memory_share_pool_default() -> None:
+    """Derived configs clone overrides without mutating source, and :memory: preserves share_pool=False default."""
+    mem_sqlite = SQLiteSyncConfig(connection_config={"database": ":memory:"})
+    assert mem_sqlite.share_pool is False
+    mem_file_uri = SQLiteSyncConfig(connection_config={"path": "file::memory:?cache=shared"})
+    assert mem_file_uri.share_pool is False
+    explicit_shared = SQLiteSyncConfig(connection_config={"database": ":memory:"}, share_pool=True)
+    assert explicit_shared.share_pool is True
+    assert sqlspec_driver_config._AdapterLifecycleMixin._resolve_share_pool(None, {"database": ":memory:"}) is False
+    assert sqlspec_driver_config._AdapterLifecycleMixin._resolve_share_pool(None, {"url": "sqlite:///app.db"}) is True
+
+    source = SQLiteSyncConfig(
+        path=":memory:",
+        bind_key="primary",
+        share_pool=False,
+        driver_features={"reset_session_on_release": False},
+    )
+    derived = source._derive_declarative_pool(
+        {
+            "bind_key": "replica",
+            "reset_session_on_release": True,
+            "connection_config_overrides": {"timeout": 15.0},
+        }
+    )
+    assert derived.bind_key == "replica"
+    assert derived.driver_features["reset_session_on_release"] is True
+    assert derived.connection_config["timeout"] == 15.0
+    assert source.bind_key == "primary"
+    assert source.driver_features["reset_session_on_release"] is False
+    assert "timeout" not in source.connection_config

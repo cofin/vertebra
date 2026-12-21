@@ -81,6 +81,26 @@ export class TraceContext {
     return ctx.format();
   }
 
+  private static createChild(ctx?: TraceContext | null): TraceContext {
+    const validCtx =
+      ctx &&
+      HEX_32_RE.test(ctx.traceId) &&
+      !/^0+$/.test(ctx.traceId) &&
+      HEX_16_RE.test(ctx.spanId) &&
+      !/^0+$/.test(ctx.spanId) &&
+      ctx.version.toLowerCase() !== "ff"
+        ? ctx
+        : null;
+
+    return validCtx
+      ? new TraceContext("00", validCtx.traceId, randomHex(8), validCtx.traceFlags, validCtx.traceState)
+      : new TraceContext("00", randomHex(16), randomHex(8), 1);
+  }
+
+  static formatChild(ctx?: TraceContext | null): string {
+    return TraceContext.createChild(ctx).format();
+  }
+
   static injectHeader(
     headers: Record<string, string> | Headers = {},
     ctx?: TraceContext | null,
@@ -109,19 +129,7 @@ export class TraceContext {
       }
     }
 
-    const validCtx =
-      ctx &&
-      HEX_32_RE.test(ctx.traceId) &&
-      !/^0+$/.test(ctx.traceId) &&
-      HEX_16_RE.test(ctx.spanId) &&
-      !/^0+$/.test(ctx.spanId) &&
-      ctx.version.toLowerCase() !== "ff"
-        ? ctx
-        : null;
-
-    const child = validCtx
-      ? new TraceContext("00", validCtx.traceId, randomHex(8), validCtx.traceFlags, validCtx.traceState)
-      : new TraceContext("00", randomHex(16), randomHex(8), 1);
+    const child = TraceContext.createChild(ctx);
 
     const out: Record<string, string> = {
       ...normalized,

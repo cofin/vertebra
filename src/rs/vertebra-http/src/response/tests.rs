@@ -1779,3 +1779,268 @@ async fn html_mode_mount_root_serves_index_when_only_other_method_is_registered(
         );
     }
 }
+
+#[tokio::test]
+async fn single_pass_proxy_headers_strip_untrusted_and_inject_trusted_xfcc() {
+    use crate::tls::{IpCidr, ProxyHeadersOffloadConfig, TrustedProxyConfig};
+
+    let make_state = |config: ServerConfig| {
+        let mut table = RouteTable::new();
+        table.insert("GET", "/whoami");
+        let router = Router::from_table(table).unwrap();
+        let (dispatcher, _batch_rx) = Dispatcher::new_direct(16);
+        let (collector_tx, collector_rx) = mpsc::channel(16);
+        let state = Arc::new(ServerState::new(
+            Arc::new(router),
+            Arc::new(dispatcher),
+            Arc::new(config),
+            vec![collector_tx],
+        ));
+        (state, collector_rx)
+    };
+
+    let collect_headers = |headers_mp: &Bytes| -> std::collections::HashMap<String, String> {
+        iter_raw_headers(headers_mp)
+            .map(|(k, v)| {
+                (
+                    String::from_utf8_lossy(k).to_ascii_lowercase(),
+                    String::from_utf8_lossy(v).into_owned(),
+                )
+            })
+            .collect()
+    };
+
+    let trusted_cidr = IpCidr::parse("10.0.0.0/8").unwrap();
+    let trusted_peer: SocketAddr = "10.1.2.3:44321".parse().unwrap();
+    let untrusted_peer: SocketAddr = "203.0.113.5:55555".parse().unwrap();
+
+    // 1. Without proxy_headers: untrusted peer strips both identity and forwarding headers;
+    //    trusted peer injects XFCC identity headers.
+    let (state_no_ph, mut rx_no_ph) = make_state(ServerConfig {
+        trusted_proxies: TrustedProxyConfig {
+            trusted_cidrs: vec![trusted_cidr],
+        },
+        ..ServerConfig::default()
+    });
+
+    let untrusted_req = Request::builder()
+        .uri("/whoami")
+        .header("x-forwarded-for", "1.2.3.4")
+        .header("x-forwarded-proto", "https")
+        .header("x-vertebra-mtls-subject", "CN=spoofed")
+        .header(
+            "x-forwarded-client-cert",
+            "Subject=\"CN=spoofed\";URI=spiffe://evil/ns/a;Hash=deadbeef",
+        )
+        .body(Bytes::new())
+        .unwrap();
+    let task = tokio::spawn(handle_buffered_with_peer(
+        untrusted_req,
+        untrusted_peer,
+        Arc::clone(&state_no_ph),
+    ));
+    let pending = rx_no_ph.recv().await.unwrap();
+    let hdrs = collect_headers(&pending.headers_mp);
+    assert!(!hdrs.contains_key("x-forwarded-for"));
+    assert!(!hdrs.contains_key("x-forwarded-proto"));
+    assert!(!hdrs.contains_key("x-vertebra-mtls-subject"));
+    assert!(!hdrs.contains_key("x-forwarded-client-cert"));
+    assert_eq!(pending.peer_addr, Some(untrusted_peer));
+    pending
+        .reply
+        .send(PendingResponse::unary(200, Bytes::new(), Bytes::new()))
+        .unwrap();
+    assert_eq!(task.await.unwrap().unwrap().status(), StatusCode::OK);
+
+    let trusted_req = Request::builder()
+        .uri("/whoami")
+        .header(
+            "x-forwarded-client-cert",
+            "Subject=\"CN=svc-a\";URI=spiffe://mesh/ns/prod/sa/a;Hash=abcd1234",
+        )
+        .body(Bytes::new())
+        .unwrap();
+    let task = tokio::spawn(handle_buffered_with_peer(
+        trusted_req,
+        trusted_peer,
+        Arc::clone(&state_no_ph),
+    ));
+    let pending = rx_no_ph.recv().await.unwrap();
+    let hdrs = collect_headers(&pending.headers_mp);
+    assert_eq!(
+        hdrs.get("x-vertebra-mtls-subject").map(String::as_str),
+        Some("CN=svc-a")
+    );
+    assert_eq!(
+        hdrs.get("x-client-ssl-san-uri").map(String::as_str),
+        Some("spiffe://mesh/ns/prod/sa/a")
+    );
+    assert_eq!(
+        hdrs.get("x-vertebra-mtls-sha256").map(String::as_str),
+        Some("abcd1234")
+    );
+    pending
+        .reply
+        .send(PendingResponse::unary(200, Bytes::new(), Bytes::new()))
+        .unwrap();
+    assert_eq!(task.await.unwrap().unwrap().status(), StatusCode::OK);
+
+    // 2. With proxy_headers (wildcard forwarding, restricted identity): untrusted identity peer
+    //    still has identity headers stripped while XFF resolves effective peer.
+    let (state_ph, mut rx_ph) = make_state(ServerConfig {
+        trusted_proxies: TrustedProxyConfig {
+            trusted_cidrs: vec![trusted_cidr],
+        },
+        proxy_headers: Some(ProxyHeadersOffloadConfig {
+            trusted_hosts: vec!["*".to_owned()],
+            trusted_proxy_hops: Some(1),
+            strip_untrusted: true,
+        }),
+        ..ServerConfig::default()
+    });
+
+    let ph_req = Request::builder()
+        .uri("/whoami")
+        .header("x-forwarded-for", "198.51.100.42")
+        .header("x-vertebra-mtls-subject", "CN=spoofed")
+        .header("x-goog-iap-jwt-assertion", "spoofed.jwt")
+        .body(Bytes::new())
+        .unwrap();
+    let task = tokio::spawn(handle_buffered_with_peer(
+        ph_req,
+        untrusted_peer,
+        Arc::clone(&state_ph),
+    ));
+    let pending = rx_ph.recv().await.unwrap();
+    let hdrs = collect_headers(&pending.headers_mp);
+    assert!(!hdrs.contains_key("x-vertebra-mtls-subject"));
+    assert!(!hdrs.contains_key("x-goog-iap-jwt-assertion"));
+    assert_eq!(pending.peer_addr, Some("198.51.100.42:0".parse().unwrap()));
+    pending
+        .reply
+        .send(PendingResponse::unary(200, Bytes::new(), Bytes::new()))
+        .unwrap();
+    assert_eq!(task.await.unwrap().unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn validate_multipart_request_returns_exact_statuses_for_valid_and_invalid_uploads() {
+    use crate::multipart::MultipartLimits;
+
+    let mut table = RouteTable::new();
+    table.insert("POST", "/upload");
+    let router = Router::from_table(table).unwrap();
+    let (dispatcher, _batch_rx) = Dispatcher::new_direct(16);
+    let (collector_tx, mut collector_rx) = mpsc::channel(16);
+    let state = Arc::new(ServerState::new(
+        Arc::new(router),
+        Arc::new(dispatcher),
+        Arc::new(ServerConfig {
+            multipart_limits: MultipartLimits {
+                max_fields: 4,
+                max_file_size: 8,
+                max_total_size: 256,
+            },
+            ..ServerConfig::default()
+        }),
+        vec![collector_tx],
+    ));
+
+    let boundary = "----VertebraMultipartBoundary";
+    let ct = format!("multipart/form-data; boundary={boundary}");
+    let make_body = |payload: &str| {
+        Bytes::from(format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\n\
+             {payload}\r\n\
+             --{boundary}--\r\n"
+        ))
+    };
+
+    // Valid upload -> reaches worker -> 200
+    let valid_req = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::CONTENT_TYPE, &ct)
+        .body(make_body("12345678"))
+        .unwrap();
+    let task = tokio::spawn(handle_buffered(valid_req, Arc::clone(&state)));
+    let pending = collector_rx.recv().await.unwrap();
+    pending
+        .reply
+        .send(PendingResponse::unary(
+            200,
+            Bytes::new(),
+            Bytes::from_static(b"ok"),
+        ))
+        .unwrap();
+    let resp = task.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Oversized file (> 8 bytes) -> 413
+    let oversized_file_req = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::CONTENT_TYPE, &ct)
+        .body(make_body("123456789"))
+        .unwrap();
+    let resp = handle_buffered(oversized_file_req, Arc::clone(&state))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Oversized total (> 256 bytes) -> 413
+    let oversized_total_req = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::CONTENT_TYPE, &ct)
+        .body(Bytes::from(vec![b'x'; 300]))
+        .unwrap();
+    let resp = handle_buffered(oversized_total_req, Arc::clone(&state))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Missing boundary -> 400
+    let bad_boundary_req = Request::builder()
+        .method(Method::POST)
+        .uri("/upload")
+        .header(header::CONTENT_TYPE, "multipart/form-data")
+        .body(make_body("ok"))
+        .unwrap();
+    let resp = handle_buffered(bad_boundary_req, Arc::clone(&state))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(collector_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn build_response_with_offloads_preserves_inline_frame_receiver_without_channel() {
+    use std::collections::VecDeque;
+
+    let mut frames = VecDeque::new();
+    frames.push_back(hyper::body::Frame::data(Bytes::from_static(b"chunk-a")));
+    let mut trailers = HeaderMap::new();
+    trailers.insert("grpc-status", HeaderValue::from_static("0"));
+    frames.push_back(hyper::body::Frame::trailers(trailers));
+
+    let pending = PendingResponse {
+        status: 200,
+        headers_mp: Bytes::new(),
+        body: Bytes::new(),
+        stream_rx: Some(FrameReceiver::from_frames(frames)),
+    };
+    let resp = build_response(pending);
+    assert_eq!(resp.status(), StatusCode::OK);
+    let collected = resp.into_body().collect().await.unwrap();
+    assert_eq!(
+        collected
+            .trailers()
+            .and_then(|t| t.get("grpc-status"))
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(collected.to_bytes(), Bytes::from_static(b"chunk-a"));
+}

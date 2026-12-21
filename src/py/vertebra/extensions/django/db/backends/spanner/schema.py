@@ -1,16 +1,12 @@
 """Django Cloud Spanner DDL schema editor for GoogleSQL and Spangres."""
 
-from decimal import Decimal
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
-from vertebra.utils.module_loader import ensure_module
-
-if TYPE_CHECKING:
-    from django.db.backends.base.schema import BaseDatabaseSchemaEditor
-else:
-    BaseDatabaseSchemaEditor = ensure_module(
-        "django.db.backends.base.schema", package="django"
-    ).BaseDatabaseSchemaEditor
+from vertebra.extensions.django.db.backends._common import (
+    BaseDatabaseSchemaEditor,
+    extract_primary_key_columns,
+    quote_sql_literal,
+)
 
 __all__ = ("SpannerSchemaEditor",)
 
@@ -50,7 +46,7 @@ class SpannerSchemaEditor(BaseDatabaseSchemaEditor):
             self._defer_field_unique_index(model, field)
         if self._is_spangres():
             return sql, params
-        pk_columns = self._primary_key_columns(model)
+        pk_columns = extract_primary_key_columns(model, fallback_local_fields=True)
         if not pk_columns:
             return sql, params
         quoted_pks = ", ".join(self.quote_name(col) for col in pk_columns)
@@ -61,36 +57,13 @@ class SpannerSchemaEditor(BaseDatabaseSchemaEditor):
 
     def quote_value(self, value: Any) -> str:
         """Render a Python literal as a GoogleSQL or Spangres DDL constant."""
-        if value is None:
-            return "NULL"
-        if isinstance(value, bool):
-            return "TRUE" if value else "FALSE"
-        if isinstance(value, (int, float, Decimal)):
-            return str(value)
-        if isinstance(value, (bytes, bytearray, memoryview)):
-            hex_data = bytes(value).hex()
-            if self._is_spangres():
-                return f"'\\x{hex_data}'::bytea"
-            return f"FROM_HEX('{hex_data}')"
-        text = str(value)
-        if self._is_spangres():
-            escaped = text.replace("'", "''")
-            return f"'{escaped}'"
-        escaped = (
-            text.replace("\\", "\\\\")
-            .replace("'", "\\'")
-            .replace("\n", "\\n")
-            .replace("\r", "\\r")
-            .replace("\t", "\\t")
-        )
-        return f"'{escaped}'"
+        return quote_sql_literal(value, mode="postgres" if self._is_spangres() else "googlesql")
 
     def prepare_default(self, value: Any) -> str:
         """Prepare a literal default value for DDL statements."""
         return self.quote_value(value)
 
     def _column_default_sql(self, field: Any) -> str:
-        """Wrap column defaults in parentheses for GoogleSQL ``DEFAULT (expr)`` syntax."""
         _ = field
         return "%s" if self._is_spangres() else "(%s)"
 
@@ -129,14 +102,3 @@ class SpannerSchemaEditor(BaseDatabaseSchemaEditor):
 
     def _is_spangres(self) -> bool:
         return getattr(self.connection, "dialect", "googlesql") == "spangres"
-
-    def _primary_key_columns(self, model: Any) -> list[str]:
-        pk = model._meta.pk
-        if pk is not None:
-            pk_fields = getattr(pk, "fields", None)
-            if pk_fields:
-                return [field.column for field in pk_fields]
-            pk_col = getattr(pk, "column", None)
-            if pk_col:
-                return [str(pk_col)]
-        return [field.column for field in model._meta.local_fields if field.primary_key]

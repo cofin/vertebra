@@ -14,7 +14,7 @@ from vertebra.agent.a2a.service import A2AService, serialize_struct
 from vertebra.agent.acp.client import ACPClient
 from vertebra.agent.acp.models import ACPSessionUpdate
 from vertebra.agent.services import AgentServices
-from vertebra.cli.ai._helpers import fetch_remote_json
+from vertebra.cli.ai._helpers import fetch_remote_json, validate_exclusive_ai_sources
 from vertebra.cli.plugin_registry import app_options, command_app_options_provided, resolve_command_env
 from vertebra.utils.concurrency import run_async
 from vertebra.utils.http_client import AsyncHttpClient
@@ -49,17 +49,12 @@ def send(
     as_json: bool,
 ) -> None:
     """Send a message to a local or remote A2A agent, or prompt an ACP agent."""
-    active_sources = sum(
-        bool(flag)
-        for flag in (
-            command_app_options_provided(ctx),
-            url is not None,
-            command is not None,
-        )
+    validate_exclusive_ai_sources(
+        ctx,
+        has_app_opt=command_app_options_provided(ctx),
+        url=url,
+        command=command,
     )
-    if active_sources > 1:
-        msg = "Options '--url', '--command', and '--app'/'--app-dir' are mutually exclusive."
-        raise click.UsageError(msg)
 
     is_acp = command is not None or (url is not None and url.strip().lower().startswith(("ws://", "wss://")))
     if is_acp:

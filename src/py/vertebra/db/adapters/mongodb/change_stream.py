@@ -2,8 +2,6 @@
 
 import asyncio
 import contextlib
-import math
-import threading
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
@@ -11,6 +9,13 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkabl
 from vertebra._vertebra import OperationalError, SerializationFailure
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
 from vertebra.db.driver.capabilities import AsyncChangeSource, SyncChangeSource
+from vertebra.db.driver.change_stream import (
+    _BaseChangeStreamSource,
+    _compute_backoff_delay,
+    _SyncMemoryCASCheckpointStore,
+    _validate_int_min,
+    _validate_non_negative_float,
+)
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -56,64 +61,6 @@ class _AsyncAggregateDriver(Protocol):
     ) -> Any:
         """Execute an aggregation pipeline asynchronously and return a cursor."""
         ...
-
-
-@runtime_checkable
-class _HasDatabaseConfig(Protocol):
-    """Structural protocol for drivers exposing a ``config`` object with ``database``."""
-
-    @property
-    def config(self) -> Any: ...
-
-
-@runtime_checkable
-class _HasClosed(Protocol):
-    """Structural protocol for cursors exposing a ``closed`` property."""
-
-    @property
-    def closed(self) -> bool: ...
-
-
-@runtime_checkable
-class _SyncCloseable(Protocol):
-    """Structural protocol for cursors exposing ``close()``."""
-
-    def close(self) -> Any: ...
-
-
-@runtime_checkable
-class _AsyncAcloseable(Protocol):
-    """Structural protocol for async cursors exposing ``aclose()``."""
-
-    def aclose(self) -> Any: ...
-
-
-@runtime_checkable
-class _SyncFetchOneCursor(Protocol):
-    """Structural protocol for cursors exposing synchronous ``fetch_one()``."""
-
-    def fetch_one(self) -> Mapping[str, Any] | None: ...
-
-
-@runtime_checkable
-class _SyncFetchBatchCursor(Protocol):
-    """Structural protocol for cursors exposing synchronous ``fetch_batch()``."""
-
-    def fetch_batch(self, max_docs: int | None = None) -> Sequence[Mapping[str, Any]]: ...
-
-
-@runtime_checkable
-class _AsyncFetchOneCursor(Protocol):
-    """Structural protocol for async cursors exposing ``fetch_one()``."""
-
-    def fetch_one(self) -> Any: ...
-
-
-@runtime_checkable
-class _AsyncFetchBatchCursor(Protocol):
-    """Structural protocol for async cursors exposing ``fetch_batch()``."""
-
-    def fetch_batch(self, max_docs: int | None = None) -> Any: ...
 
 
 class MongoDBChangeConfig(FrozenBaseStruct, frozen=True):
@@ -178,27 +125,12 @@ class MongoDBChangeConfig(FrozenBaseStruct, frozen=True):
         if self.resume_after is not None and self.start_after is not None:
             msg = "resume_after and start_after are mutually exclusive"
             raise ImproperConfigurationError(msg)
-        if isinstance(self.max_await_time_ms, bool) or self.max_await_time_ms < 0:
-            msg = "max_await_time_ms must be >= 0"
-            raise ImproperConfigurationError(msg)
-        if isinstance(self.batch_size, bool) or self.batch_size < 1:
-            msg = "batch_size must be >= 1"
-            raise ImproperConfigurationError(msg)
-        if isinstance(self.max_reconnect_attempts, bool) or self.max_reconnect_attempts < 0:
-            msg = "max_reconnect_attempts must be >= 0"
-            raise ImproperConfigurationError(msg)
-        if (
-            isinstance(self.reconnect_backoff_seconds, bool)
-            or not math.isfinite(self.reconnect_backoff_seconds)
-            or self.reconnect_backoff_seconds < 0.0
-        ):
-            msg = "reconnect_backoff_seconds must be >= 0.0"
-            raise ImproperConfigurationError(msg)
-        if (
-            isinstance(self.max_reconnect_backoff_seconds, bool)
-            or not math.isfinite(self.max_reconnect_backoff_seconds)
-            or self.max_reconnect_backoff_seconds < self.reconnect_backoff_seconds
-        ):
+        _validate_int_min(self.max_await_time_ms, "max_await_time_ms", 0)
+        _validate_int_min(self.batch_size, "batch_size", 1)
+        _validate_int_min(self.max_reconnect_attempts, "max_reconnect_attempts", 0)
+        _validate_non_negative_float(self.reconnect_backoff_seconds, "reconnect_backoff_seconds")
+        _validate_non_negative_float(self.max_reconnect_backoff_seconds, "max_reconnect_backoff_seconds")
+        if self.max_reconnect_backoff_seconds < self.reconnect_backoff_seconds:
             msg = "max_reconnect_backoff_seconds must be >= reconnect_backoff_seconds"
             raise ImproperConfigurationError(msg)
         if self.full_document not in {"default", "updateLookup", "whenAvailable", "required"}:
@@ -232,12 +164,8 @@ class MongoDBCheckpoint(FrozenBaseStruct, frozen=True):
         if not self.resume_token:
             msg = "resume_token must not be empty"
             raise ValueError(msg)
-        if isinstance(self.next_event_id, bool) or self.next_event_id < 1:
-            msg = "next_event_id must be >= 1"
-            raise ValueError(msg)
-        if isinstance(self.version, bool) or self.version < 1:
-            msg = "version must be >= 1"
-            raise ValueError(msg)
+        _validate_int_min(self.next_event_id, "next_event_id", 1, error_cls=ValueError)
+        _validate_int_min(self.version, "version", 1, error_cls=ValueError)
 
     def advance(self, *, resume_token: Mapping[str, Any], next_event_id: int) -> "MongoDBCheckpoint":
         """Return the next monotonic checkpoint with ``version + 1``."""
@@ -270,86 +198,48 @@ class MongoDBCheckpointStore(Protocol):
         ...
 
 
-class MemoryMongoDBCheckpointStore:
+class MemoryMongoDBCheckpointStore(_SyncMemoryCASCheckpointStore[str, MongoDBCheckpoint]):
     """Thread-safe in-memory optimistic CAS checkpoint store for MongoDB change streams."""
 
-    __slots__ = ("_checkpoints", "_lock")
+    __slots__ = ()
 
-    def __init__(self) -> None:
-        """Initialize an empty in-memory checkpoint store."""
-        self._checkpoints: dict[str, MongoDBCheckpoint] = {}
-        self._lock = threading.Lock()
+    _key_field = "stream_key"
 
     def load(self, stream_key: str) -> MongoDBCheckpoint | None:
         """Return the stored checkpoint for ``stream_key`` or ``None``."""
-        with self._lock:
-            stored = self._checkpoints.get(stream_key)
-            if stored is None:
-                return None
-            return MongoDBCheckpoint(
-                stream_key=stored.stream_key,
-                resume_token=dict(stored.resume_token),
-                next_event_id=stored.next_event_id,
-                version=stored.version,
-            )
+        return self._load(stream_key)
 
-    def save(
+    def _get_key(self, checkpoint: MongoDBCheckpoint) -> str:
+        return checkpoint.stream_key
+
+    def _build_conflict(
         self,
-        checkpoint: MongoDBCheckpoint,
-        *,
-        expected: MongoDBCheckpoint | None = None,
-    ) -> MongoDBCheckpoint:
-        """Persist ``checkpoint`` atomically using expected-version CAS checks."""
-        with self._lock:
-            current = self._checkpoints.get(checkpoint.stream_key)
-            if expected is None:
-                if current is not None:
-                    msg = f"Checkpoint already exists for stream_key {checkpoint.stream_key!r}"
-                    raise SerializationFailure(msg)
-                if checkpoint.version != 1:
-                    msg = f"Initial checkpoint save requires version == 1, got {checkpoint.version}"
-                    raise SerializationFailure(msg)
-            else:
-                if expected.stream_key != checkpoint.stream_key:
-                    msg = "Checkpoint stream_key does not match expected checkpoint"
-                    raise SerializationFailure(msg)
-                if current is None or current.version != expected.version:
-                    msg = "Stale checkpoint writer detected during CAS save"
-                    raise SerializationFailure(msg)
-                if checkpoint.version != expected.version + 1:
-                    msg = f"Checkpoint CAS version must increment by 1, got {checkpoint.version}"
-                    raise SerializationFailure(msg)
-                if checkpoint.next_event_id < current.next_event_id:
-                    msg = "Checkpoint next_event_id cannot regress"
-                    raise SerializationFailure(msg)
-            stored = MongoDBCheckpoint(
-                stream_key=checkpoint.stream_key,
-                resume_token=dict(checkpoint.resume_token),
-                next_event_id=checkpoint.next_event_id,
-                version=checkpoint.version,
-            )
-            self._checkpoints[checkpoint.stream_key] = stored
-            return MongoDBCheckpoint(
-                stream_key=stored.stream_key,
-                resume_token=dict(stored.resume_token),
-                next_event_id=stored.next_event_id,
-                version=stored.version,
-            )
+        message: str,
+        key: str,
+        expected_version: int | None,
+        actual_version: int | None,
+    ) -> Exception:
+        return SerializationFailure(message)
+
+    def _clone(self, checkpoint: MongoDBCheckpoint) -> MongoDBCheckpoint:
+        return MongoDBCheckpoint(
+            stream_key=checkpoint.stream_key,
+            resume_token=dict(checkpoint.resume_token),
+            next_event_id=checkpoint.next_event_id,
+            version=checkpoint.version,
+        )
 
 
-class _BaseMongoDBChangeStreamSource[DriverT]:
+class _BaseMongoDBChangeStreamSource[DriverT](_BaseChangeStreamSource[DriverT]):
     """Shared MongoDB ``$changeStream`` pipeline assembly, checkpoint state, and ``ChangeFeed`` bridge."""
 
     __slots__ = (
         "_checkpoint",
         "_checkpoint_store",
-        "_closed",
         "_config",
         "_cursor",
         "_cursor_iter",
-        "_driver",
         "_event_tokens",
-        "_feed",
         "_initialized",
         "_last_event_invalidated",
         "_last_resume_token",
@@ -366,18 +256,17 @@ class _BaseMongoDBChangeStreamSource[DriverT]:
         store: "SyncObjectStore | None" = None,
     ) -> None:
         """Initialize the change stream source without opening a cursor yet."""
-        self._driver = driver
-        self._config = config if config is not None else MongoDBChangeConfig()
+        resolved_config = config if config is not None else MongoDBChangeConfig()
+        effective_cdc = resolved_config.cdc_config if resolved_config.cdc_config is not None else CDCConfig()
+        resolved_feed = feed if feed is not None else ChangeFeed(config=effective_cdc, store=store)
+        super().__init__(driver, resolved_feed)
+        self._config = resolved_config
         self._checkpoint_store: MongoDBCheckpointStore = (
             checkpoint_store if checkpoint_store is not None else MemoryMongoDBCheckpointStore()
         )
-        effective_cdc = self._config.cdc_config if self._config.cdc_config is not None else CDCConfig()
-        self._feed = feed if feed is not None else ChangeFeed(config=effective_cdc, store=store)
-        driver_db: str | None = None
-        if isinstance(driver, _HasDatabaseConfig):
-            cfg_db = driver.config.database
-            if isinstance(cfg_db, str) and cfg_db:
-                driver_db = cfg_db
+        driver_cfg = getattr(driver, "config", None)
+        cfg_db = getattr(driver_cfg, "database", None) if driver_cfg is not None else None
+        driver_db = cfg_db if isinstance(cfg_db, str) and cfg_db else None
         db_part = self._config.database or driver_db or "*"
         coll_part = self._config.collection or "*"
         self._stream_key = f"mongodb:{db_part}:{coll_part}"
@@ -387,7 +276,6 @@ class _BaseMongoDBChangeStreamSource[DriverT]:
         self._event_tokens: dict[int, dict[str, Any]] = {}
         self._cursor: Any = None
         self._cursor_iter: Any = None
-        self._closed = False
         self._initialized = False
 
     @property
@@ -409,16 +297,6 @@ class _BaseMongoDBChangeStreamSource[DriverT]:
     def checkpoint_store(self) -> MongoDBCheckpointStore:
         """Return the configured ``MongoDBCheckpointStore``."""
         return self._checkpoint_store
-
-    @property
-    def feed(self) -> ChangeFeed:
-        """Return the backing ``ChangeFeed`` managing history and ``ObjectStore`` spills."""
-        return self._feed
-
-    @property
-    def closed(self) -> bool:
-        """Return ``True`` once this change stream source has been closed."""
-        return self._closed
 
     def build_pipeline(self) -> list[dict[str, Any]]:
         """Prepend the configured ``$changeStream`` stage ahead of ``config.pipeline``."""
@@ -442,15 +320,6 @@ class _BaseMongoDBChangeStreamSource[DriverT]:
         elif self._config.start_after is not None:
             cs_stage["startAfter"] = dict(self._config.start_after)
         return [{"$changeStream": cs_stage}, *[dict(stage) for stage in self._config.pipeline]]
-
-    def replay_since(self, last_event_id: int) -> list[ChangeEvent]:
-        """Return buffered ``ChangeEvent`` items emitted after ``last_event_id``."""
-        return self._feed.replay_since(last_event_id)
-
-    def _ensure_open(self) -> None:
-        if self._closed:
-            msg = f"{type(self).__name__} is closed"
-            raise OperationalError(msg)
 
     def _apply_loaded_checkpoint(self, loaded: MongoDBCheckpoint | None) -> None:
         if loaded is None:
@@ -482,20 +351,28 @@ class _BaseMongoDBChangeStreamSource[DriverT]:
             return True
         return self._checkpoint.resume_token == resolved_token and resolved_next_id <= self._checkpoint.next_event_id
 
-    def _sync_feed_cursor(self, next_event_id: int) -> None:
-        with self._feed._id_lock:
-            self._feed._next_id = max(self._feed._next_id, 1, int(next_event_id))
-
     def _reconnect_delay(self, attempt: int) -> float:
-        base = self._config.reconnect_backoff_seconds
-        if base <= 0.0:
-            return 0.0
-        exponent = max(0, attempt - 1)
-        return float(min(self._config.max_reconnect_backoff_seconds, base * (2**exponent)))
+        return _compute_backoff_delay(
+            attempt,
+            self._config.reconnect_backoff_seconds,
+            self._config.max_reconnect_backoff_seconds,
+        )
+
+    def _next_reconnect_delay(self, exc: Exception, attempts: int) -> float | None:
+        if not self._config.reconnect or not self._is_transient_error(exc):
+            return None
+        next_attempt = attempts + 1
+        if next_attempt > self._config.max_reconnect_attempts:
+            return None
+        return self._reconnect_delay(next_attempt)
 
     @staticmethod
     def _is_transient_error(exc: BaseException) -> bool:
         return isinstance(exc, (OperationalError, ConnectionError))
+
+    @staticmethod
+    def _is_cursor_closed(cursor: Any) -> bool:
+        return bool(getattr(cursor, "closed", False))
 
     @staticmethod
     def _extract_event_fields(
@@ -522,6 +399,14 @@ class _BaseMongoDBChangeStreamSource[DriverT]:
             raw_update = doc.get("updateDescription")
             payload["update_description"] = dict(raw_update) if isinstance(raw_update, Mapping) else raw_update
         return operation, payload, resume_token
+
+    def _prepare_document(
+        self,
+        doc: Mapping[str, Any],
+    ) -> tuple[ChangeEvent, str, dict[str, Any] | None]:
+        operation, payload, resume_token = self._extract_event_fields(doc)
+        _, event = self._feed.publish_event(operation, payload)
+        return event, operation, resume_token
 
     def _record_event_token(self, event: ChangeEvent, resume_token: dict[str, Any]) -> None:
         self._last_resume_token = dict(resume_token)
@@ -578,9 +463,30 @@ class _BaseMongoDBChangeStreamSource[DriverT]:
         if resolved_token is None and self._last_resume_token is not None:
             resolved_token = dict(self._last_resume_token)
         if resolved_next_id is None:
-            with self._feed._id_lock:
-                resolved_next_id = self._feed._next_id
+            resolved_next_id = self._read_feed_next_id()
         return resolved_token, max(1, resolved_next_id)
+
+    def _prepare_ack_request(
+        self,
+        target: ChangeEvent | int | Mapping[str, Any] | None,
+        resume_token: Mapping[str, Any] | None,
+        next_event_id: int | None,
+    ) -> tuple[dict[str, Any] | None, int, MongoDBCheckpoint | None]:
+        resolved_token, resolved_next_id = self._resolve_ack_target(
+            target,
+            resume_token=resume_token,
+            next_event_id=next_event_id,
+        )
+        if resolved_token is None:
+            if self._checkpoint is not None:
+                return None, resolved_next_id, self._checkpoint
+            msg = "No resume token available to acknowledge"
+            raise ValueError(msg)
+        if self._checkpoint is not None and self._should_skip_ack(
+            target, resume_token, resolved_token, resolved_next_id
+        ):
+            return None, resolved_next_id, self._checkpoint
+        return resolved_token, resolved_next_id, None
 
 
 class SyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_SyncAggregateDriver], SyncChangeSource):
@@ -603,20 +509,12 @@ class SyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_SyncAggregat
         """Persist a checkpoint for ``target`` (event, event id, token, or latest seen)."""
         self._ensure_open()
         self._load_initial_checkpoint_sync()
-        resolved_token, resolved_next_id = self._resolve_ack_target(
-            target,
-            resume_token=resume_token,
-            next_event_id=next_event_id,
-        )
+        resolved_token, resolved_next_id, cached = self._prepare_ack_request(target, resume_token, next_event_id)
+        if cached is not None:
+            return cached
         if resolved_token is None:
-            if self._checkpoint is not None:
-                return self._checkpoint
-            msg = "No resume token available to acknowledge"
+            msg = "Cannot acknowledge MongoDB change stream without a resume token or cached checkpoint"
             raise ValueError(msg)
-        if self._checkpoint is not None and self._should_skip_ack(
-            target, resume_token, resolved_token, resolved_next_id
-        ):
-            return self._checkpoint
         return self._persist_checkpoint(resolved_token, resolved_next_id)
 
     def poll_once(self) -> list[ChangeEvent]:
@@ -635,12 +533,10 @@ class SyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_SyncAggregat
                 break
             except Exception as exc:
                 self._close_cursor()
-                if not self._config.reconnect or not self._is_transient_error(exc):
+                delay = self._next_reconnect_delay(exc, attempts)
+                if delay is None:
                     raise
                 attempts += 1
-                if attempts > self._config.max_reconnect_attempts:
-                    raise
-                delay = self._reconnect_delay(attempts)
                 if delay > 0.0:
                     time.sleep(delay)
         events: list[ChangeEvent] = []
@@ -662,12 +558,10 @@ class SyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_SyncAggregat
                 doc, exhausted = self._next_stream_doc(cursor)
             except Exception as exc:
                 self._close_cursor()
-                if not self._config.reconnect or not self._is_transient_error(exc):
+                delay = self._next_reconnect_delay(exc, attempts)
+                if delay is None:
                     raise
                 attempts += 1
-                if attempts > self._config.max_reconnect_attempts:
-                    raise
-                delay = self._reconnect_delay(attempts)
                 if delay > 0.0:
                     time.sleep(delay)
                 continue
@@ -696,9 +590,10 @@ class SyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_SyncAggregat
         cursor = self._cursor
         self._cursor = None
         self._cursor_iter = None
-        if cursor is not None and isinstance(cursor, _SyncCloseable):
+        close_fn = getattr(cursor, "close", None) if cursor is not None else None
+        if callable(close_fn):
             with contextlib.suppress(Exception):
-                cursor.close()
+                close_fn()
 
     def _open_cursor(self) -> Any:
         self._close_cursor()
@@ -719,14 +614,6 @@ class SyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_SyncAggregat
         self._checkpoint = saved
         return saved
 
-    def _prepare_document(
-        self,
-        doc: Mapping[str, Any],
-    ) -> tuple[ChangeEvent, str, dict[str, Any] | None]:
-        operation, payload, resume_token = self._extract_event_fields(doc)
-        _, event = self._feed.publish_event(operation, payload)
-        return event, operation, resume_token
-
     def _finalize_document(
         self,
         event: ChangeEvent,
@@ -738,18 +625,16 @@ class SyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_SyncAggregat
             self._record_event_token(event, resume_token)
             self._persist_checkpoint(resume_token, event.event_id + 1)
 
-    @staticmethod
-    def _is_cursor_closed(cursor: Any) -> bool:
-        return isinstance(cursor, _HasClosed) and bool(cursor.closed)
-
     def _read_batch_from_cursor(self, cursor: Any) -> tuple[list[Mapping[str, Any]], bool]:
-        if isinstance(cursor, _SyncFetchOneCursor):
-            doc = cursor.fetch_one()
+        fetch_one = getattr(cursor, "fetch_one", None)
+        if callable(fetch_one):
+            doc = fetch_one()
             if doc is None:
                 return [], True
-            return [doc], self._is_cursor_closed(cursor)
-        if isinstance(cursor, _SyncFetchBatchCursor):
-            batch = list(cursor.fetch_batch(1))
+            return [cast("Mapping[str, Any]", doc)], self._is_cursor_closed(cursor)
+        fetch_batch = getattr(cursor, "fetch_batch", None)
+        if callable(fetch_batch):
+            batch = list(cast("Sequence[Mapping[str, Any]]", fetch_batch(1)))
             exhausted = not batch or self._is_cursor_closed(cursor)
             return batch, exhausted
         if self._cursor_iter is None:
@@ -766,13 +651,15 @@ class SyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_SyncAggregat
                 return next(cursor), False
             except StopIteration:
                 return None, True
-        if isinstance(cursor, _SyncFetchOneCursor):
-            doc = cursor.fetch_one()
+        fetch_one = getattr(cursor, "fetch_one", None)
+        if callable(fetch_one):
+            doc = fetch_one()
             if doc is None:
                 return None, True
-            return doc, False
-        if isinstance(cursor, _SyncFetchBatchCursor):
-            batch = list(cursor.fetch_batch(1))
+            return cast("Mapping[str, Any]", doc), False
+        fetch_batch = getattr(cursor, "fetch_batch", None)
+        if callable(fetch_batch):
+            batch = list(cast("Sequence[Mapping[str, Any]]", fetch_batch(1)))
             if not batch:
                 return None, True
             return batch[0], False
@@ -799,20 +686,12 @@ class AsyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_AsyncAggreg
         """Persist a checkpoint asynchronously for ``target`` (event, event id, token, or latest seen)."""
         self._ensure_open()
         await self._ensure_checkpoint_loaded()
-        resolved_token, resolved_next_id = self._resolve_ack_target(
-            target,
-            resume_token=resume_token,
-            next_event_id=next_event_id,
-        )
+        resolved_token, resolved_next_id, cached = self._prepare_ack_request(target, resume_token, next_event_id)
+        if cached is not None:
+            return cached
         if resolved_token is None:
-            if self._checkpoint is not None:
-                return self._checkpoint
-            msg = "No resume token available to acknowledge"
+            msg = "Cannot acknowledge MongoDB change stream without a resume token or cached checkpoint"
             raise ValueError(msg)
-        if self._checkpoint is not None and self._should_skip_ack(
-            target, resume_token, resolved_token, resolved_next_id
-        ):
-            return self._checkpoint
         return await self._persist_checkpoint(resolved_token, resolved_next_id)
 
     async def poll_once(self) -> list[ChangeEvent]:
@@ -831,12 +710,10 @@ class AsyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_AsyncAggreg
                 break
             except Exception as exc:
                 await self._close_cursor()
-                if not self._config.reconnect or not self._is_transient_error(exc):
+                delay = self._next_reconnect_delay(exc, attempts)
+                if delay is None:
                     raise
                 attempts += 1
-                if attempts > self._config.max_reconnect_attempts:
-                    raise
-                delay = self._reconnect_delay(attempts)
                 if delay > 0.0:
                     await asyncio.sleep(delay)
         events: list[ChangeEvent] = []
@@ -858,12 +735,10 @@ class AsyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_AsyncAggreg
                 doc, exhausted = await self._next_stream_doc(cursor)
             except Exception as exc:
                 await self._close_cursor()
-                if not self._config.reconnect or not self._is_transient_error(exc):
+                delay = self._next_reconnect_delay(exc, attempts)
+                if delay is None:
                     raise
                 attempts += 1
-                if attempts > self._config.max_reconnect_attempts:
-                    raise
-                delay = self._reconnect_delay(attempts)
                 if delay > 0.0:
                     await asyncio.sleep(delay)
                 continue
@@ -910,13 +785,15 @@ class AsyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_AsyncAggreg
         self._cursor_iter = None
         if cursor is None:
             return
-        if isinstance(cursor, _AsyncAcloseable):
+        aclose_fn = getattr(cursor, "aclose", None)
+        if callable(aclose_fn):
             with contextlib.suppress(Exception):
-                await self._resolve_maybe_awaitable(cursor.aclose())
+                await self._resolve_maybe_awaitable(aclose_fn())
             return
-        if isinstance(cursor, _SyncCloseable):
+        close_fn = getattr(cursor, "close", None)
+        if callable(close_fn):
             with contextlib.suppress(Exception):
-                await self._resolve_maybe_awaitable(cursor.close())
+                await self._resolve_maybe_awaitable(close_fn())
 
     async def _open_cursor(self) -> Any:
         await self._close_cursor()
@@ -946,14 +823,6 @@ class AsyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_AsyncAggreg
         self._checkpoint = saved
         return saved
 
-    def _prepare_document(
-        self,
-        doc: Mapping[str, Any],
-    ) -> tuple[ChangeEvent, str, dict[str, Any] | None]:
-        operation, payload, resume_token = self._extract_event_fields(doc)
-        _, event = self._feed.publish_event(operation, payload)
-        return event, operation, resume_token
-
     async def _finalize_document(
         self,
         event: ChangeEvent,
@@ -965,18 +834,16 @@ class AsyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_AsyncAggreg
             self._record_event_token(event, resume_token)
             await self._persist_checkpoint(resume_token, event.event_id + 1)
 
-    @staticmethod
-    def _is_cursor_closed(cursor: Any) -> bool:
-        return isinstance(cursor, _HasClosed) and bool(cursor.closed)
-
     async def _read_batch_from_cursor(self, cursor: Any) -> tuple[list[Mapping[str, Any]], bool]:
-        if isinstance(cursor, _AsyncFetchOneCursor):
-            doc = await self._resolve_maybe_awaitable(cursor.fetch_one())
+        fetch_one = getattr(cursor, "fetch_one", None)
+        if callable(fetch_one):
+            doc = await self._resolve_maybe_awaitable(fetch_one())
             if doc is None:
                 return [], True
             return [doc], self._is_cursor_closed(cursor)
-        if isinstance(cursor, _AsyncFetchBatchCursor):
-            batch = list(await self._resolve_maybe_awaitable(cursor.fetch_batch(1)))
+        fetch_batch = getattr(cursor, "fetch_batch", None)
+        if callable(fetch_batch):
+            batch = list(await self._resolve_maybe_awaitable(fetch_batch(1)))
             exhausted = not batch or self._is_cursor_closed(cursor)
             return batch, exhausted
         if isinstance(cursor, AsyncIterator):
@@ -1014,13 +881,15 @@ class AsyncMongoDBChangeStreamSource(_BaseMongoDBChangeStreamSource[_AsyncAggreg
                 return await anext(self._cursor_iter), False
             except StopAsyncIteration:
                 return None, True
-        if isinstance(cursor, _AsyncFetchOneCursor):
-            doc = await self._resolve_maybe_awaitable(cursor.fetch_one())
+        fetch_one = getattr(cursor, "fetch_one", None)
+        if callable(fetch_one):
+            doc = await self._resolve_maybe_awaitable(fetch_one())
             if doc is None:
                 return None, True
             return doc, False
-        if isinstance(cursor, _AsyncFetchBatchCursor):
-            batch = list(await self._resolve_maybe_awaitable(cursor.fetch_batch(1)))
+        fetch_batch = getattr(cursor, "fetch_batch", None)
+        if callable(fetch_batch):
+            batch = list(await self._resolve_maybe_awaitable(fetch_batch(1)))
             if not batch:
                 return None, True
             return batch[0], False

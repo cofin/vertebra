@@ -80,6 +80,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "server-graceful", "tokio"] }
 libc = "0.2"
+memchr = "2.8"
 notify = { package = "rolldown-notify", version = "11.0" }
 notify-debouncer-mini = { package = "rolldown-notify-debouncer-mini", version = "0.9" }
 proptest = "1.12"
@@ -120,6 +121,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 opt-level = 3
 
 [profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.libsqlite3-sys]
 opt-level = 3
 
 [profile.release]

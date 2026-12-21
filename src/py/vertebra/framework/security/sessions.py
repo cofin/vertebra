@@ -10,14 +10,15 @@ import math
 import secrets
 import threading
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
 import msgspec
 
 from vertebra.framework.security.events import SecurityEvent, SecurityEventSink, emit_security_event
+from vertebra.framework.security.operations import _KeyedAsyncLocks
 from vertebra.framework.security.policy import (
     Authenticated,
     AuthenticationMechanism,
@@ -30,10 +31,18 @@ from vertebra.framework.security.principal import (
     NoCredentials,
     Principal,
 )
+from vertebra.framework.security.revocation import (
+    _AMORTIZED_PRUNE_LIMIT,
+    _aware_utc,
+    _ExpiryHeap,
+    _is_strict_text,
+    _resolve_sqlspec_store,
+    _utc_now,
+    _valid_security_epoch,
+)
 from vertebra.framework.security.surface import _find_cookie
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
-from vertebra.utils.module_loader import import_string
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.validation import FrozenDict
 
@@ -178,33 +187,19 @@ class SessionBindingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def build_cookie_header(self, token: str) -> str:
         """Build the active HttpOnly ``Set-Cookie`` header value carrying ``token``."""
-        parts: list[str] = [
-            f"{self.cookie_name}={token}",
-            f"Path={self.path}",
-            f"Max-Age={self.max_age}",
-        ]
-        if self.domain is not None:
-            parts.append(f"Domain={self.domain}")
-        if self.secure:
-            parts.append("Secure")
-        parts.append("HttpOnly")
-        parts.append(f"SameSite={_SAMESITE_WIRE[self.same_site]}")
-        return "; ".join(parts)
+        return self._format_cookie_header(f"{self.cookie_name}={token}", f"Max-Age={self.max_age}")
 
     def build_expired_cookie_header(self) -> str:
         """Build the ``Set-Cookie`` header value expiring and clearing the binding cookie."""
-        parts: list[str] = [
-            f"{self.cookie_name}=",
-            f"Path={self.path}",
-            "Max-Age=0",
-            f"Expires={_EXPIRED_COOKIE_DATE}",
-        ]
+        return self._format_cookie_header(f"{self.cookie_name}=", "Max-Age=0", f"Expires={_EXPIRED_COOKIE_DATE}")
+
+    def _format_cookie_header(self, name_value: str, *lifetime_attrs: str) -> str:
+        parts = [name_value, f"Path={self.path}", *lifetime_attrs]
         if self.domain is not None:
             parts.append(f"Domain={self.domain}")
         if self.secure:
             parts.append("Secure")
-        parts.append("HttpOnly")
-        parts.append(f"SameSite={_SAMESITE_WIRE[self.same_site]}")
+        parts.extend(("HttpOnly", f"SameSite={_SAMESITE_WIRE[self.same_site]}"))
         return "; ".join(parts)
 
     def __repr__(self) -> str:
@@ -415,27 +410,31 @@ class SessionStore(Protocol):
 
 
 class MemorySessionStore:
-    """Thread-safe in-memory ``SessionStore`` with UTC expiry pruning and atomic rebind."""
+    """Thread-safe in-memory ``SessionStore`` with bounded UTC expiry pruning and atomic rebind."""
 
-    __slots__ = ("_by_account", "_clock", "_lock", "_sessions")
+    __slots__ = ("_by_account", "_clock", "_expiry_heap", "_lock", "_sessions")
 
     def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
         """Initialize an empty in-memory session store with an optional UTC clock."""
         self._clock: Callable[[], datetime] = clock or _utc_now
         self._sessions: dict[str, AuthSession] = {}
         self._by_account: dict[str, set[str]] = {}
+        self._expiry_heap: _ExpiryHeap[str, datetime] = _ExpiryHeap()
         self._lock = threading.Lock()
 
     async def create(self, session: AuthSession) -> AuthSession:
-        """Persist ``session``, rejecting duplicate session identifiers."""
+        """Persist ``session``, rejecting duplicate active session identifiers."""
         now = _aware_utc(self._clock())
         with self._lock:
-            self._prune_locked(now)
-            if session.session_id in self._sessions:
-                msg = f"AuthSession {session.session_id!r} already exists"
-                raise ValueError(msg)
-            self._sessions[session.session_id] = session
-            self._by_account.setdefault(session.account_id, set()).add(session.session_id)
+            self._prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
+            existing = self._sessions.get(session.session_id)
+            if existing is not None:
+                if existing.expires_at <= now:
+                    self._remove_locked(session.session_id)
+                else:
+                    msg = f"AuthSession {session.session_id!r} already exists"
+                    raise ValueError(msg)
+            self._insert_locked(session)
             return session
 
     async def get(self, session_id: str) -> AuthSession | None:
@@ -454,11 +453,19 @@ class MemorySessionStore:
         """Return all active unexpired sessions owned by ``account_id``."""
         now = _aware_utc(self._clock())
         with self._lock:
-            self._prune_locked(now)
             session_ids = self._by_account.get(account_id)
             if not session_ids:
                 return ()
-            return tuple(self._sessions[sid] for sid in sorted(session_ids) if sid in self._sessions)
+            active: list[AuthSession] = []
+            for sid in sorted(session_ids):
+                rec = self._sessions.get(sid)
+                if rec is None:
+                    continue
+                if rec.expires_at <= now:
+                    self._remove_locked(sid)
+                else:
+                    active.append(rec)
+            return tuple(active)
 
     async def touch(self, session_id: str, *, now: datetime) -> AuthSession | None:
         """Advance ``last_seen_at`` to ``now`` for an active unexpired session."""
@@ -478,9 +485,7 @@ class MemorySessionStore:
         """Remove ``session_id``, verifying ``account_id`` ownership when supplied."""
         with self._lock:
             record = self._sessions.get(session_id)
-            if record is None:
-                return False
-            if account_id is not None and record.account_id != account_id:
+            if record is None or (account_id is not None and record.account_id != account_id):
                 return False
             self._remove_locked(session_id)
             return True
@@ -489,11 +494,7 @@ class MemorySessionStore:
         """Remove every session belonging to ``account_id`` and return the count removed."""
         with self._lock:
             session_ids = list(self._by_account.pop(account_id, ()))
-            removed = 0
-            for sid in session_ids:
-                if self._sessions.pop(sid, None) is not None:
-                    removed += 1
-            return removed
+            return sum(1 for sid in session_ids if self._sessions.pop(sid, None) is not None)
 
     async def revoke_others(self, account_id: str, current_session_id: str) -> int:
         """Remove every session belonging to ``account_id`` except ``current_session_id``."""
@@ -515,17 +516,39 @@ class MemorySessionStore:
         """Atomically replace ``prior_session_id`` with ``replacement`` under the store lock."""
         now = _aware_utc(self._clock())
         with self._lock:
-            self._prune_locked(now)
+            self._prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
             prior = self._sessions.get(prior_session_id)
             if prior is None:
                 return None
-            if replacement.session_id in self._sessions and replacement.session_id != prior_session_id:
-                msg = f"AuthSession {replacement.session_id!r} already exists"
-                raise ValueError(msg)
+            if prior.expires_at <= now:
+                self._remove_locked(prior_session_id)
+                return None
+            if replacement.session_id != prior_session_id:
+                existing = self._sessions.get(replacement.session_id)
+                if existing is not None:
+                    if existing.expires_at <= now:
+                        self._remove_locked(replacement.session_id)
+                    else:
+                        msg = f"AuthSession {replacement.session_id!r} already exists"
+                        raise ValueError(msg)
             self._remove_locked(prior_session_id)
-            self._sessions[replacement.session_id] = replacement
-            self._by_account.setdefault(replacement.account_id, set()).add(replacement.session_id)
+            self._insert_locked(replacement)
             return replacement
+
+    async def purge_expired(self, *, now: datetime | None = None) -> int:
+        """Remove all expired sessions and return the count pruned."""
+        current = _aware_utc(self._clock() if now is None else now)
+        with self._lock:
+            return self._prune_locked(current)
+
+    def _insert_locked(self, session: AuthSession) -> None:
+        self._sessions[session.session_id] = session
+        self._by_account.setdefault(session.account_id, set()).add(session.session_id)
+        self._expiry_heap.push(session.expires_at, session.session_id)
+        self._expiry_heap.compact_if_needed(
+            len(self._sessions),
+            lambda: ((rec.expires_at, sid) for sid, rec in self._sessions.items()),
+        )
 
     def _remove_locked(self, session_id: str) -> None:
         record = self._sessions.pop(session_id, None)
@@ -536,24 +559,26 @@ class MemorySessionStore:
                 if not account_set:
                     self._by_account.pop(record.account_id, None)
 
-    def _prune_locked(self, now: datetime) -> None:
-        expired = [sid for sid, rec in self._sessions.items() if rec.expires_at <= now]
-        for sid in expired:
-            self._remove_locked(sid)
+    def _prune_locked(self, now: datetime, *, limit: int | None = None) -> int:
+        return self._expiry_heap.prune(
+            now,
+            get_expiry=lambda sid: rec.expires_at if (rec := self._sessions.get(sid)) is not None else None,
+            remove=self._remove_locked,
+            limit=limit,
+        )
 
 
 class KVSessionStore:
     """``SessionStore`` implementation persisted over any ``KeyValueStoreProtocol``."""
 
     __slots__ = (
-        "_account_locks",
-        "_account_locks_guard",
         "_clock",
         "_key_prefix",
         "_lease_backoff_base",
         "_lease_backoff_max",
         "_lease_max_attempts",
         "_lease_ttl_seconds",
+        "_locks",
         "_store",
     )
 
@@ -599,8 +624,7 @@ class KVSessionStore:
         self._lease_max_attempts = lease_max_attempts
         self._lease_backoff_base = float(lease_backoff_base)
         self._lease_backoff_max = float(lease_backoff_max)
-        self._account_locks: dict[tuple[int, str], _AccountLockEntry] = {}
-        self._account_locks_guard = threading.Lock()
+        self._locks = _KeyedAsyncLocks()
 
     @property
     def store(self) -> "KeyValueStoreProtocol":
@@ -633,7 +657,7 @@ class KVSessionStore:
     async def list_for_account(self, account_id: str) -> tuple[AuthSession, ...]:
         """List active unexpired sessions for ``account_id`` without a write lease unless pruning stale entries."""
         has_stale = False
-        async with self._acquire_local_account_lock(account_id):
+        async with self._locks.lock(account_id):
             indexed = await self._load_account_index(account_id)
             if not indexed:
                 return ()
@@ -772,37 +796,17 @@ class KVSessionStore:
         return max(1, math.ceil(remaining))
 
     @asynccontextmanager
-    async def _account_mutation_lock(self, *account_ids: str) -> AsyncIterator[None]:
+    async def _account_mutation_lock(self, *account_ids: str) -> AsyncGenerator[None]:
         ordered_ids = sorted(set(account_ids))
         async with AsyncExitStack() as stack:
-            for aid in ordered_ids:
-                await stack.enter_async_context(self._acquire_local_account_lock(aid))
+            await stack.enter_async_context(self._locks.lock_many(ordered_ids))
             if _supports_atomic_claim(self._store):
                 for aid in ordered_ids:
                     await stack.enter_async_context(self._acquire_distributed_account_lease(aid))
             yield
 
     @asynccontextmanager
-    async def _acquire_local_account_lock(self, account_id: str) -> AsyncIterator[None]:
-        native_loop = asyncio.get_running_loop()
-        lock_key = (id(native_loop), account_id)
-        with self._account_locks_guard:
-            entry = self._account_locks.get(lock_key)
-            if entry is None:
-                entry = _AccountLockEntry(native_loop)
-                self._account_locks[lock_key] = entry
-            entry.waiters += 1
-        try:
-            async with entry.lock:
-                yield
-        finally:
-            with self._account_locks_guard:
-                entry.waiters -= 1
-                if entry.waiters == 0 and self._account_locks.get(lock_key) is entry:
-                    self._account_locks.pop(lock_key, None)
-
-    @asynccontextmanager
-    async def _acquire_distributed_account_lease(self, account_id: str) -> AsyncIterator[None]:
+    async def _acquire_distributed_account_lease(self, account_id: str) -> AsyncGenerator[None]:
         """Acquire a short-lived distributed account lease and release via CAS when supported.
 
         Uses ``delete_if_equal``, ``delete_if_match``, or ``cas`` when implemented by the
@@ -928,12 +932,7 @@ class SQLSpecSessionStore(KVSessionStore):
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         """Initialize a SQLSpec-backed session store for a sync or async SQLSpec config."""
-        resolve_factory = import_string("vertebra.framework.stores.resolve_store_factory")
-        try:
-            store_factory: Any = resolve_factory("sqlspec")
-        except LookupError:
-            store_factory = import_string("vertebra.extensions.sqlspec.store.SQLSpecStore")
-        backing_store: TableBackedStoreProtocol = store_factory(config, table_name=table_name)
+        backing_store: TableBackedStoreProtocol = _resolve_sqlspec_store(config, table_name=table_name)
         super().__init__(backing_store, key_prefix=key_prefix, clock=clock)
 
     async def create_table(self) -> None:
@@ -1373,7 +1372,6 @@ _BINDING_ID_BYTES: Final[int] = 16
 _BINDING_SECRET_BYTES: Final[int] = 32
 _BINDING_PREFIX: Final[str] = "sb_"
 _SESSION_BINDING_DOMAIN: Final[bytes] = b"vertebra:session-binding\x00"
-_MAX_SECURITY_EPOCH: Final[int] = 9_223_372_036_854_775_807
 _MAX_DISPLAY_METADATA_ITEMS: Final[int] = 32
 _MAX_DISPLAY_METADATA_BYTES: Final[int] = 4096
 _EXPIRED_COOKIE_DATE: Final[str] = "Thu, 01 Jan 1970 00:00:00 GMT"
@@ -1385,15 +1383,6 @@ _SAMESITE_WIRE: Final[dict[SessionSameSite, str]] = {
 _COOKIE_NAME_FORBIDDEN: Final[frozenset[str]] = frozenset('()<>@,;:\\"/[]?={} \t\r\n')
 _COOKIE_ATTR_FORBIDDEN: Final[frozenset[str]] = frozenset(";\r\n \t")
 _logger = logging.getLogger(__name__)
-
-
-class _AccountLockEntry:
-    __slots__ = ("lock", "token", "waiters")
-
-    def __init__(self, token: object) -> None:
-        self.lock = asyncio.Lock()
-        self.token = token
-        self.waiters = 0
 
 
 @runtime_checkable
@@ -1418,25 +1407,6 @@ def _supports_atomic_claim(store: "KeyValueStoreProtocol") -> bool:
     while hasattr(current, "store") and hasattr(current, "namespace"):
         current = current.store
     return callable(getattr(current, "set_if_absent", None))
-
-
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
-def _aware_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        msg = "Session timestamp must be timezone-aware"
-        raise ValueError(msg)
-    return value.astimezone(UTC)
-
-
-def _is_strict_text(value: str) -> bool:
-    return bool(value) and value == value.strip() and all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
-
-
-def _valid_security_epoch(value: int) -> bool:
-    return type(value) is int and 0 <= value <= _MAX_SECURITY_EPOCH
 
 
 def _urlsafe_segment(raw: bytes) -> str:

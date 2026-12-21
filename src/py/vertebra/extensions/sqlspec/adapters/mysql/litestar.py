@@ -11,9 +11,28 @@ from vertebra.extensions.sqlspec.adapters.mysql.core import (
     mysql_index_options,
     mysql_table_options,
 )
-from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
+from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore, LitestarSQLTemplates
 
 __all__ = ("MySQLLitestarConfig", "MySQLLitestarStore")
+
+_MYSQL_TEMPLATES = LitestarSQLTemplates(
+    get_sql=(
+        "SELECT data, expires_at FROM {table} "
+        "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))"
+    ),
+    renew_sql="UPDATE {table} SET expires_at = ?, updated_at = UTC_TIMESTAMP(6) WHERE session_id = ?",
+    set_sql=(
+        "INSERT INTO {table} (session_id, data, expires_at) VALUES (?, ?, ?) "
+        "ON DUPLICATE KEY UPDATE data = VALUES(data), expires_at = VALUES(expires_at), updated_at = UTC_TIMESTAMP(6)"
+    ),
+    delete_sql="DELETE FROM {table} WHERE session_id = ?",
+    delete_all_sql="DELETE FROM {table}",
+    exists_sql=(
+        "SELECT 1 AS found FROM {table} WHERE session_id = ? AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))"
+    ),
+    expires_in_sql="SELECT expires_at FROM {table} WHERE session_id = ?",
+    delete_expired_sql="DELETE FROM {table} WHERE expires_at <= UTC_TIMESTAMP(6)",
+)
 
 
 class MySQLLitestarConfig(LitestarConfig):
@@ -34,6 +53,7 @@ class MySQLLitestarStore(AdapterLitestarStore):
     adapter_name = "vertebra_mysql"
     _dialect: ClassVar[str] = "mysql"
     _reconcile_after_create_table: ClassVar[bool] = True
+    _templates: ClassVar[LitestarSQLTemplates | None] = _MYSQL_TEMPLATES
     extension_config_options = BaseSQLSpecStore.extension_config_options | frozenset({"index_options", "table_options"})
 
     def __init__(self, config: Any) -> None:
@@ -66,46 +86,3 @@ class MySQLLitestarStore(AdapterLitestarStore):
 
     def _encode_expires_at(self, expires_at: datetime | None) -> datetime | None:
         return None if expires_at is None else expires_at.replace(tzinfo=None)
-
-    def _get_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        sql = (
-            f"SELECT data, expires_at FROM {self._table_name} "
-            "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))"
-        )
-        return sql, (key,)
-
-    def _renew_query(self, key: str, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        return (
-            f"UPDATE {self._table_name} SET expires_at = ?, updated_at = UTC_TIMESTAMP(6) WHERE session_id = ?",
-            (encoded_expires_at, key),
-        )
-
-    def _set_query(self, key: str, data: bytes, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        sql = (
-            f"INSERT INTO {self._table_name} (session_id, data, expires_at) "
-            "VALUES (?, ?, ?) "
-            "ON DUPLICATE KEY UPDATE "
-            "data = VALUES(data), "
-            "expires_at = VALUES(expires_at), "
-            "updated_at = UTC_TIMESTAMP(6)"
-        )
-        return sql, (key, data, encoded_expires_at)
-
-    def _delete_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        return f"DELETE FROM {self._table_name} WHERE session_id = ?", (key,)
-
-    def _delete_all_query(self) -> tuple[str, tuple[Any, ...]]:
-        return f"DELETE FROM {self._table_name}", ()
-
-    def _exists_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        sql = (
-            f"SELECT 1 AS found FROM {self._table_name} "
-            "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP(6))"
-        )
-        return sql, (key,)
-
-    def _expires_in_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        return f"SELECT expires_at FROM {self._table_name} WHERE session_id = ?", (key,)
-
-    def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        return f"DELETE FROM {self._table_name} WHERE expires_at <= UTC_TIMESTAMP(6)", ()

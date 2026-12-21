@@ -1,4 +1,4 @@
-import { MCPClient, MCPClientError, type MCPClientOptions } from "./agent/index";
+import { MCPClient, MCPClientError, type MCPClientOptions } from "./agent/mcp";
 import { MCP_CONFIRMATION_REQUIRED_CODE, MCP_CONFIRMATION_TOKEN_META_KEY } from "./agent/mcp_protocol";
 import { type CsrfFetchOptions, csrfFetch } from "./csrf";
 import {

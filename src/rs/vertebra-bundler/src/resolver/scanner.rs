@@ -1,26 +1,33 @@
 //! AST import/require specifier scanner and module format detection.
 
 use super::ModuleFormat;
-use super::package::classify_js_format;
+use super::package::{CachedPackageJson, classify_js_format};
 use crate::errors::{BundlerError, Result};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, AssignmentTarget, BindingPattern, BlockStatement,
-    CallExpression, Class, ClassElement, Declaration, ExportAllDeclaration, ExportFromDeclaration,
-    Expression, ForStatementInit, FormalParameters, ImportDeclaration, ImportDeclarationSpecifier,
-    ImportOrExportKind, JSXAttributeItem, JSXAttributeValue, JSXChild, JSXExpression,
-    ObjectPropertyKind, PropertyKey, Statement, VariableDeclaration,
+    CallExpression, Class, ExportAllDeclaration, ExportDeclaration, ExportDefaultDeclaration,
+    ExportFromDeclaration, ExportNamedDeclaration, Expression, Function, IdentifierReference,
+    ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ImportOrExportKind,
+    JSXElement, JSXFragment, Program, PropertyDefinition, TSClassImplements, TSEnumDeclaration,
+    TSExternalModuleDeclaration, TSGlobalDeclaration, TSImportEqualsDeclaration,
+    TSInterfaceDeclaration, TSNamespaceDeclaration, TSNamespaceExportDeclaration, TSType,
+    TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeParameterDeclaration,
+    TSTypeParameterInstantiation, VariableDeclaration,
 };
+use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
+use oxc_semantic::ScopeFlags;
 use oxc_span::SourceType;
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-pub(super) fn inspect_module(
+pub(super) fn inspect_module<'a>(
+    allocator: &'a Allocator,
     path: &Path,
-    source: &str,
+    source: &'a str,
     project_root: Option<&Path>,
-) -> Result<(ModuleFormat, Vec<String>)> {
+    package_cache: &mut HashMap<PathBuf, CachedPackageJson>,
+) -> Result<(ModuleFormat, Vec<String>, Option<Program<'a>>)> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -28,12 +35,11 @@ pub(super) fn inspect_module(
         .unwrap_or_default();
 
     if ext == "json" {
-        return Ok((ModuleFormat::Json, Vec::new()));
+        return Ok((ModuleFormat::Json, Vec::new(), None));
     }
 
-    let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let ret = Parser::new(&allocator, source, source_type).parse();
+    let ret = Parser::new(allocator, source, source_type).parse();
     if !ret.diagnostics.is_empty() {
         return Err(BundlerError::Parse {
             path: path.to_string_lossy().into_owned(),
@@ -47,7 +53,9 @@ pub(super) fn inspect_module(
     }
 
     let mut scanner = ImportScanner::default();
-    scanner.scan_statements(&ret.program.body);
+    if !source_type.is_typescript_definition() {
+        scanner.visit_program(&ret.program);
+    }
 
     let format = match ext.as_str() {
         "cjs" | "cts" => ModuleFormat::Cjs,
@@ -57,10 +65,11 @@ pub(super) fn inspect_module(
             project_root,
             scanner.has_esm_syntax,
             scanner.has_cjs_syntax,
+            package_cache,
         ),
     };
 
-    Ok((format, scanner.specifiers))
+    Ok((format, scanner.specifiers, Some(ret.program)))
 }
 
 #[derive(Default)]
@@ -77,426 +86,70 @@ impl ImportScanner {
             self.specifiers.push(spec.to_string());
         }
     }
+}
 
-    fn scan_statements(&mut self, stmts: &[Statement<'_>]) {
-        for stmt in stmts {
-            self.scan_statement(stmt);
+impl<'a> Visit<'a> for ImportScanner {
+    fn visit_import_declaration(&mut self, decl: &ImportDeclaration<'a>) {
+        self.has_esm_syntax = true;
+        if !is_type_only_import(decl)
+            && let Some(spec) = decl.source.value.as_str()
+        {
+            self.record_specifier(spec);
         }
     }
 
-    fn scan_statement(&mut self, stmt: &Statement<'_>) {
-        match stmt {
-            Statement::ImportDeclaration(decl) => {
-                self.has_esm_syntax = true;
-                if !is_type_only_import(decl)
-                    && let Some(spec) = decl.source.value.as_str()
-                {
-                    self.record_specifier(spec);
-                }
-            }
-            Statement::ExportFromDeclaration(decl) => {
-                self.has_esm_syntax = true;
-                if !is_type_only_export_from(decl)
-                    && let Some(spec) = decl.source.value.as_str()
-                {
-                    self.record_specifier(spec);
-                }
-            }
-            Statement::ExportAllDeclaration(decl) => {
-                self.has_esm_syntax = true;
-                if !is_type_only_export_all(decl)
-                    && let Some(spec) = decl.source.value.as_str()
-                {
-                    self.record_specifier(spec);
-                }
-            }
-            Statement::ExportNamedDeclaration(_) => {
-                self.has_esm_syntax = true;
-            }
-            Statement::ExportDefaultDeclaration(decl) => {
-                self.has_esm_syntax = true;
-                if let Some(expr) = decl.declaration.as_expression() {
-                    self.scan_expression(expr);
-                } else {
-                    match &decl.declaration {
-                        oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
-                            self.scan_formal_parameters(&func.params);
-                            if let Some(body) = &func.body {
-                                self.scan_statements(&body.statements);
-                            }
-                        }
-                        oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-                            self.scan_class(class);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Statement::ExportDeclaration(decl) => {
-                self.has_esm_syntax = true;
-                self.scan_declaration(&decl.declaration);
-            }
-            Statement::BlockStatement(block) => self.scan_block(block),
-            Statement::DoWhileStatement(stmt) => {
-                self.scan_statement(&stmt.body);
-                self.scan_expression(&stmt.test);
-            }
-            Statement::ExpressionStatement(stmt) => self.scan_expression(&stmt.expression),
-            Statement::ForInStatement(stmt) => {
-                self.scan_expression(&stmt.right);
-                self.scan_statement(&stmt.body);
-            }
-            Statement::ForOfStatement(stmt) => {
-                self.scan_expression(&stmt.right);
-                self.scan_statement(&stmt.body);
-            }
-            Statement::ForStatement(stmt) => {
-                if let Some(init) = &stmt.init {
-                    match init {
-                        ForStatementInit::VariableDeclaration(var_decl) => {
-                            self.scan_variable_declaration(var_decl);
-                        }
-                        _ => {
-                            if let Some(expr) = init.as_expression() {
-                                self.scan_expression(expr);
-                            }
-                        }
-                    }
-                }
-                if let Some(test) = &stmt.test {
-                    self.scan_expression(test);
-                }
-                if let Some(update) = &stmt.update {
-                    self.scan_expression(update);
-                }
-                self.scan_statement(&stmt.body);
-            }
-            Statement::IfStatement(stmt) => {
-                self.scan_expression(&stmt.test);
-                self.scan_statement(&stmt.consequent);
-                if let Some(alt) = &stmt.alternate {
-                    self.scan_statement(alt);
-                }
-            }
-            Statement::LabeledStatement(stmt) => self.scan_statement(&stmt.body),
-            Statement::ReturnStatement(stmt) => {
-                if let Some(arg) = &stmt.argument {
-                    self.scan_expression(arg);
-                }
-            }
-            Statement::SwitchStatement(stmt) => {
-                self.scan_expression(&stmt.discriminant);
-                for case in &stmt.cases {
-                    if let Some(test) = &case.test {
-                        self.scan_expression(test);
-                    }
-                    self.scan_statements(&case.consequent);
-                }
-            }
-            Statement::ThrowStatement(stmt) => self.scan_expression(&stmt.argument),
-            Statement::TryStatement(stmt) => {
-                self.scan_block(&stmt.block);
-                if let Some(handler) = &stmt.handler {
-                    if let Some(param) = &handler.param {
-                        self.scan_binding_pattern(&param.pattern);
-                    }
-                    self.scan_block(&handler.body);
-                }
-                if let Some(finalizer) = &stmt.finalizer {
-                    self.scan_block(finalizer);
-                }
-            }
-            Statement::WhileStatement(stmt) => {
-                self.scan_expression(&stmt.test);
-                self.scan_statement(&stmt.body);
-            }
-            Statement::WithStatement(stmt) => {
-                self.scan_expression(&stmt.object);
-                self.scan_statement(&stmt.body);
-            }
-            Statement::VariableDeclaration(var_decl) => self.scan_variable_declaration(var_decl),
-            Statement::FunctionDeclaration(func) => {
-                self.scan_formal_parameters(&func.params);
-                if let Some(body) = &func.body {
-                    self.scan_statements(&body.statements);
-                }
-            }
-            Statement::ClassDeclaration(class) => self.scan_class(class),
-            _ => {}
+    fn visit_export_from_declaration(&mut self, decl: &ExportFromDeclaration<'a>) {
+        self.has_esm_syntax = true;
+        if !is_type_only_export_from(decl)
+            && let Some(spec) = decl.source.value.as_str()
+        {
+            self.record_specifier(spec);
         }
     }
 
-    fn scan_block(&mut self, block: &BlockStatement<'_>) {
-        self.scan_statements(&block.body);
-    }
-
-    fn scan_declaration(&mut self, decl: &Declaration<'_>) {
-        match decl {
-            Declaration::VariableDeclaration(var_decl) => self.scan_variable_declaration(var_decl),
-            Declaration::FunctionDeclaration(func) => {
-                self.scan_formal_parameters(&func.params);
-                if let Some(body) = &func.body {
-                    self.scan_statements(&body.statements);
-                }
-            }
-            Declaration::ClassDeclaration(class) => self.scan_class(class),
-            _ => {}
+    fn visit_export_all_declaration(&mut self, decl: &ExportAllDeclaration<'a>) {
+        self.has_esm_syntax = true;
+        if !is_type_only_export_all(decl)
+            && let Some(spec) = decl.source.value.as_str()
+        {
+            self.record_specifier(spec);
         }
     }
 
-    fn scan_variable_declaration(&mut self, var_decl: &VariableDeclaration<'_>) {
-        for declarator in &var_decl.declarations {
-            self.scan_binding_pattern(&declarator.id);
-            if let Some(init) = &declarator.init {
-                self.scan_expression(init);
-            }
+    fn visit_export_named_declaration(&mut self, _decl: &ExportNamedDeclaration<'a>) {
+        self.has_esm_syntax = true;
+    }
+
+    fn visit_export_default_declaration(&mut self, decl: &ExportDefaultDeclaration<'a>) {
+        self.has_esm_syntax = true;
+        walk::walk_export_default_declaration(self, decl);
+    }
+
+    fn visit_export_declaration(&mut self, decl: &ExportDeclaration<'a>) {
+        self.has_esm_syntax = true;
+        walk::walk_export_declaration(self, decl);
+    }
+
+    fn visit_identifier_reference(&mut self, ident: &IdentifierReference<'a>) {
+        if matches!(ident.name.as_str(), "exports" | "module") {
+            self.has_cjs_syntax = true;
         }
     }
 
-    fn scan_formal_parameters(&mut self, params: &FormalParameters<'_>) {
-        for param in &params.items {
-            self.scan_binding_pattern(&param.pattern);
-            if let Some(init) = &param.initializer {
-                self.scan_expression(init);
+    fn visit_import_expression(&mut self, import_expr: &ImportExpression<'a>) {
+        if let Expression::StringLiteral(lit) = import_expr.source.without_parentheses() {
+            if let Some(spec) = lit.value.as_str() {
+                self.record_specifier(spec);
             }
+            if let Some(opts) = &import_expr.options {
+                self.visit_expression(opts);
+            }
+            return;
         }
-        if let Some(rest) = &params.rest {
-            self.scan_binding_pattern(&rest.rest.argument);
-        }
+        walk::walk_import_expression(self, import_expr);
     }
 
-    fn scan_binding_pattern(&mut self, pattern: &BindingPattern<'_>) {
-        match pattern {
-            BindingPattern::BindingIdentifier(_) => {}
-            BindingPattern::ObjectPattern(obj) => {
-                for prop in &obj.properties {
-                    if prop.computed
-                        && let Some(key_expr) = prop.key.as_expression()
-                    {
-                        self.scan_expression(key_expr);
-                    }
-                    self.scan_binding_pattern(&prop.value);
-                }
-                if let Some(rest) = &obj.rest {
-                    self.scan_binding_pattern(&rest.argument);
-                }
-            }
-            BindingPattern::ArrayPattern(arr) => {
-                for elem in arr.elements.iter().flatten() {
-                    self.scan_binding_pattern(elem);
-                }
-                if let Some(rest) = &arr.rest {
-                    self.scan_binding_pattern(&rest.argument);
-                }
-            }
-            BindingPattern::AssignmentPattern(assign) => {
-                self.scan_binding_pattern(&assign.left);
-                self.scan_expression(&assign.right);
-            }
-        }
-    }
-
-    fn scan_class(&mut self, class: &Class<'_>) {
-        if let Some(heritage) = &class.heritage {
-            self.scan_expression(&heritage.expression);
-        }
-        for elem in &class.body.body {
-            match elem {
-                ClassElement::StaticBlock(block) => self.scan_statements(&block.body),
-                ClassElement::MethodDefinition(method) => {
-                    if let PropertyKey::PrivateIdentifier(_) = &method.key {
-                    } else if method.computed
-                        && let Some(expr) = method.key.as_expression()
-                    {
-                        self.scan_expression(expr);
-                    }
-                    self.scan_formal_parameters(&method.value.params);
-                    if let Some(body) = &method.value.body {
-                        self.scan_statements(&body.statements);
-                    }
-                }
-                ClassElement::PropertyDefinition(prop) => {
-                    if prop.computed
-                        && let Some(expr) = prop.key.as_expression()
-                    {
-                        self.scan_expression(expr);
-                    }
-                    if let Some(val) = &prop.value {
-                        self.scan_expression(val);
-                    }
-                }
-                ClassElement::AccessorProperty(acc) => {
-                    if acc.computed
-                        && let Some(expr) = acc.key.as_expression()
-                    {
-                        self.scan_expression(expr);
-                    }
-                    if let Some(val) = &acc.value {
-                        self.scan_expression(val);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn scan_expression(&mut self, expr: &Expression<'_>) {
-        match expr {
-            Expression::Identifier(ident) => {
-                if matches!(ident.name.as_str(), "exports" | "module") {
-                    self.has_cjs_syntax = true;
-                }
-            }
-            Expression::ImportExpression(import_expr) => {
-                if let Expression::StringLiteral(lit) = import_expr.source.without_parentheses() {
-                    if let Some(spec) = lit.value.as_str() {
-                        self.record_specifier(spec);
-                    }
-                } else {
-                    self.scan_expression(&import_expr.source);
-                }
-                if let Some(opts) = &import_expr.options {
-                    self.scan_expression(opts);
-                }
-            }
-            Expression::CallExpression(call) => self.scan_call_expression(call),
-            Expression::NewExpression(new_expr) => {
-                self.scan_expression(&new_expr.callee);
-                self.scan_arguments(&new_expr.arguments);
-            }
-            Expression::ArrayExpression(arr) => {
-                for elem in &arr.elements {
-                    match elem {
-                        ArrayExpressionElement::SpreadElement(spread) => {
-                            self.scan_expression(&spread.argument);
-                        }
-                        ArrayExpressionElement::Elision(_) => {}
-                        _ => {
-                            if let Some(inner) = elem.as_expression() {
-                                self.scan_expression(inner);
-                            }
-                        }
-                    }
-                }
-            }
-            Expression::ObjectExpression(obj) => {
-                for prop in &obj.properties {
-                    match prop {
-                        ObjectPropertyKind::ObjectProperty(p) => {
-                            if p.computed
-                                && let Some(key_expr) = p.key.as_expression()
-                            {
-                                self.scan_expression(key_expr);
-                            }
-                            self.scan_expression(&p.value);
-                        }
-                        ObjectPropertyKind::SpreadProperty(spread) => {
-                            self.scan_expression(&spread.argument);
-                        }
-                    }
-                }
-            }
-            Expression::ArrowFunctionExpression(arrow) => {
-                self.scan_formal_parameters(&arrow.params);
-                match &arrow.body {
-                    oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
-                        self.scan_statements(&body.statements);
-                    }
-                    body => {
-                        if let Some(expr) = body.as_expression() {
-                            self.scan_expression(expr);
-                        }
-                    }
-                }
-            }
-            Expression::FunctionExpression(func) => {
-                self.scan_formal_parameters(&func.params);
-                if let Some(body) = &func.body {
-                    self.scan_statements(&body.statements);
-                }
-            }
-            Expression::ClassExpression(class) => self.scan_class(class),
-            Expression::AssignmentExpression(assign) => {
-                self.check_cjs_assignment_target(&assign.left);
-                self.scan_expression(&assign.right);
-            }
-            Expression::AwaitExpression(await_expr) => self.scan_expression(&await_expr.argument),
-            Expression::BinaryExpression(bin) => {
-                self.scan_expression(&bin.left);
-                self.scan_expression(&bin.right);
-            }
-            Expression::LogicalExpression(log) => {
-                self.scan_expression(&log.left);
-                self.scan_expression(&log.right);
-            }
-            Expression::ConditionalExpression(cond) => {
-                self.scan_expression(&cond.test);
-                self.scan_expression(&cond.consequent);
-                self.scan_expression(&cond.alternate);
-            }
-            Expression::ParenthesizedExpression(paren) => self.scan_expression(&paren.expression),
-            Expression::SequenceExpression(seq) => {
-                for inner in &seq.expressions {
-                    self.scan_expression(inner);
-                }
-            }
-            Expression::TemplateLiteral(tpl) => {
-                for inner in &tpl.expressions {
-                    self.scan_expression(inner);
-                }
-            }
-            Expression::TaggedTemplateExpression(tagged) => {
-                self.scan_expression(&tagged.tag);
-                for inner in &tagged.quasi.expressions {
-                    self.scan_expression(inner);
-                }
-            }
-            Expression::UnaryExpression(unary) => self.scan_expression(&unary.argument),
-            Expression::YieldExpression(yield_expr) => {
-                if let Some(arg) = &yield_expr.argument {
-                    self.scan_expression(arg);
-                }
-            }
-            Expression::ChainExpression(chain) => match &chain.expression {
-                oxc_ast::ast::ChainElement::CallExpression(call) => self.scan_call_expression(call),
-                oxc_ast::ast::ChainElement::TSNonNullExpression(nn) => {
-                    self.scan_expression(&nn.expression);
-                }
-                oxc_ast::ast::ChainElement::StaticMemberExpression(mem) => {
-                    self.check_cjs_static_member(&mem.object, mem.property.name.as_str());
-                    self.scan_expression(&mem.object);
-                }
-                oxc_ast::ast::ChainElement::ComputedMemberExpression(mem) => {
-                    self.check_cjs_computed_member(&mem.object, &mem.expression);
-                    self.scan_expression(&mem.object);
-                    self.scan_expression(&mem.expression);
-                }
-                oxc_ast::ast::ChainElement::PrivateFieldExpression(mem) => {
-                    self.scan_expression(&mem.object);
-                }
-            },
-            Expression::StaticMemberExpression(mem) => {
-                self.check_cjs_static_member(&mem.object, mem.property.name.as_str());
-                self.scan_expression(&mem.object);
-            }
-            Expression::ComputedMemberExpression(mem) => {
-                self.check_cjs_computed_member(&mem.object, &mem.expression);
-                self.scan_expression(&mem.object);
-                self.scan_expression(&mem.expression);
-            }
-            Expression::PrivateFieldExpression(mem) => self.scan_expression(&mem.object),
-            Expression::JSXElement(elem) => self.scan_jsx_element(elem),
-            Expression::JSXFragment(frag) => self.scan_jsx_fragment(frag),
-            Expression::TSAsExpression(ts) => self.scan_expression(&ts.expression),
-            Expression::TSSatisfiesExpression(ts) => self.scan_expression(&ts.expression),
-            Expression::TSTypeAssertion(ts) => self.scan_expression(&ts.expression),
-            Expression::TSNonNullExpression(ts) => self.scan_expression(&ts.expression),
-            Expression::TSInstantiationExpression(ts) => self.scan_expression(&ts.expression),
-            _ => {}
-        }
-    }
-
-    fn scan_call_expression(&mut self, call: &CallExpression<'_>) {
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Expression::Identifier(ident) = call.callee.without_parentheses()
             && ident.name == "require"
         {
@@ -511,123 +164,80 @@ impl ImportScanner {
                 return;
             }
         }
-        self.scan_expression(&call.callee);
-        self.scan_arguments(&call.arguments);
+        walk::walk_call_expression(self, call);
     }
 
-    fn scan_arguments(&mut self, args: &[Argument<'_>]) {
-        for arg in args {
-            match arg {
-                Argument::SpreadElement(spread) => self.scan_expression(&spread.argument),
-                _ => {
-                    if let Some(expr) = arg.as_expression() {
-                        self.scan_expression(expr);
-                    }
-                }
-            }
-        }
-    }
-
-    fn scan_jsx_element(&mut self, elem: &oxc_ast::ast::JSXElement<'_>) {
+    fn visit_jsx_element(&mut self, elem: &JSXElement<'a>) {
         self.record_specifier("react/jsx-runtime");
-        for attr in &elem.opening_element.attributes {
-            match attr {
-                JSXAttributeItem::Attribute(a) => {
-                    if let Some(val) = &a.value {
-                        match val {
-                            JSXAttributeValue::ExpressionContainer(container) => {
-                                if let Some(expr) = container.expression.as_expression() {
-                                    self.scan_expression(expr);
-                                }
-                            }
-                            JSXAttributeValue::Element(inner) => self.scan_jsx_element(inner),
-                            JSXAttributeValue::Fragment(frag) => self.scan_jsx_fragment(frag),
-                            JSXAttributeValue::StringLiteral(_) => {}
-                        }
-                    }
-                }
-                JSXAttributeItem::SpreadAttribute(spread) => {
-                    self.scan_expression(&spread.argument);
-                }
-            }
-        }
-        for child in &elem.children {
-            self.scan_jsx_child(child);
-        }
+        walk::walk_jsx_element(self, elem);
     }
 
-    fn scan_jsx_fragment(&mut self, frag: &oxc_ast::ast::JSXFragment<'_>) {
+    fn visit_jsx_fragment(&mut self, frag: &JSXFragment<'a>) {
         self.record_specifier("react/jsx-runtime");
-        for child in &frag.children {
-            self.scan_jsx_child(child);
+        walk::walk_jsx_fragment(self, frag);
+    }
+
+    fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+        if !it.declare {
+            walk::walk_variable_declaration(self, it);
         }
     }
 
-    fn scan_jsx_child(&mut self, child: &JSXChild<'_>) {
-        match child {
-            JSXChild::Element(elem) => self.scan_jsx_element(elem),
-            JSXChild::Fragment(frag) => self.scan_jsx_fragment(frag),
-            JSXChild::ExpressionContainer(container) => {
-                if !matches!(container.expression, JSXExpression::EmptyExpression(_))
-                    && let Some(expr) = container.expression.as_expression()
-                {
-                    self.scan_expression(expr);
-                }
-            }
-            JSXChild::Spread(spread) => self.scan_expression(&spread.expression),
-            JSXChild::Text(_) => {}
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        if !it.declare {
+            walk::walk_function(self, it, flags);
         }
     }
 
-    fn check_cjs_assignment_target(&mut self, target: &AssignmentTarget<'_>) {
-        match target {
-            AssignmentTarget::AssignmentTargetIdentifier(ident) => {
-                if matches!(ident.name.as_str(), "exports" | "module") {
-                    self.has_cjs_syntax = true;
-                }
-            }
-            AssignmentTarget::StaticMemberExpression(mem) => {
-                self.check_cjs_static_member(&mem.object, mem.property.name.as_str());
-                self.scan_expression(&mem.object);
-            }
-            AssignmentTarget::ComputedMemberExpression(mem) => {
-                self.check_cjs_computed_member(&mem.object, &mem.expression);
-                self.scan_expression(&mem.object);
-                self.scan_expression(&mem.expression);
-            }
-            AssignmentTarget::TSAsExpression(ts) => {
-                self.scan_expression(&ts.expression);
-            }
-            AssignmentTarget::TSSatisfiesExpression(ts) => {
-                self.scan_expression(&ts.expression);
-            }
-            AssignmentTarget::TSNonNullExpression(ts) => {
-                self.scan_expression(&ts.expression);
-            }
-            AssignmentTarget::TSTypeAssertion(ts) => {
-                self.scan_expression(&ts.expression);
-            }
-            _ => {}
+    fn visit_class(&mut self, it: &Class<'a>) {
+        if !it.declare {
+            walk::walk_class(self, it);
         }
     }
 
-    fn check_cjs_static_member(&mut self, object: &Expression<'_>, prop: &str) {
-        if let Expression::Identifier(ident) = object.without_parentheses()
-            && ((ident.name == "module" && prop == "exports") || ident.name == "exports")
-        {
-            self.has_cjs_syntax = true;
+    fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+        if !it.declare {
+            walk::walk_property_definition(self, it);
         }
     }
 
-    fn check_cjs_computed_member(&mut self, object: &Expression<'_>, prop: &Expression<'_>) {
-        if let Expression::Identifier(ident) = object.without_parentheses()
-            && ident.name == "module"
-            && let Expression::StringLiteral(lit) = prop.without_parentheses()
-            && lit.value == "exports"
-        {
-            self.has_cjs_syntax = true;
+    fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+        if !it.declare {
+            walk::walk_ts_enum_declaration(self, it);
         }
     }
+
+    fn visit_ts_external_module_declaration(&mut self, _it: &TSExternalModuleDeclaration<'a>) {}
+
+    fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
+        if !it.declare {
+            walk::walk_ts_namespace_declaration(self, it);
+        }
+    }
+
+    fn visit_ts_global_declaration(&mut self, _it: &TSGlobalDeclaration<'a>) {}
+
+    fn visit_ts_interface_declaration(&mut self, _it: &TSInterfaceDeclaration<'a>) {}
+
+    fn visit_ts_type_alias_declaration(&mut self, _it: &TSTypeAliasDeclaration<'a>) {}
+
+    fn visit_ts_class_implements(&mut self, _it: &TSClassImplements<'a>) {}
+
+    fn visit_ts_type_parameter_declaration(&mut self, _it: &TSTypeParameterDeclaration<'a>) {}
+
+    fn visit_ts_type_parameter_instantiation(&mut self, _it: &TSTypeParameterInstantiation<'a>) {}
+
+    fn visit_ts_namespace_export_declaration(&mut self, _it: &TSNamespaceExportDeclaration<'a>) {}
+
+    fn visit_ts_import_equals_declaration(&mut self, it: &TSImportEqualsDeclaration<'a>) {
+        if it.import_kind != ImportOrExportKind::Type {
+            walk::walk_ts_import_equals_declaration(self, it);
+        }
+    }
+
+    fn visit_ts_type(&mut self, _it: &TSType<'a>) {}
+
+    fn visit_ts_type_annotation(&mut self, _it: &TSTypeAnnotation<'a>) {}
 }
 
 fn is_type_only_import(decl: &ImportDeclaration<'_>) -> bool {
@@ -663,4 +273,101 @@ fn is_type_only_export_from(decl: &ExportFromDeclaration<'_>) -> bool {
 
 fn is_type_only_export_all(decl: &ExportAllDeclaration<'_>) -> bool {
     decl.export_kind == ImportOrExportKind::Type
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan_ts(source: &str) -> ImportScanner {
+        let allocator = Allocator::default();
+        let ret = Parser::new(&allocator, source, SourceType::ts()).parse();
+        assert!(
+            ret.diagnostics.is_empty(),
+            "unexpected parse errors: {:?}",
+            ret.diagnostics
+        );
+        let mut scanner = ImportScanner::default();
+        scanner.visit_program(&ret.program);
+        scanner
+    }
+
+    #[test]
+    fn skips_ambient_typescript_declarations_and_type_only_nodes() {
+        let source = r#"
+            declare module "foo" {
+                import { Bar } from "types-only";
+                export { Baz } from "reexported-types";
+                const x: typeof module;
+            }
+            declare global {
+                interface Window {
+                    prop: typeof exports;
+                }
+            }
+            declare namespace AmbientNs {
+                import Alias = module.Bar;
+                const value: typeof module;
+                class Inner extends module.Base {}
+            }
+            interface Foo extends module.Bar {}
+            type Alias = typeof exports;
+            import type TypeAlias = require("types-only-eq");
+            declare class DeclaredClass extends module.Base {}
+            declare const declaredValue: typeof module;
+            declare function declaredFn(arg: typeof exports): void;
+            declare enum DeclaredEnum { A = 1 }
+            class Concrete implements module.Qux {
+                declare [module.key]: string;
+            }
+        "#;
+        let scanner = scan_ts(source);
+        assert!(
+            scanner.specifiers.is_empty(),
+            "unexpected specifiers: {:?}",
+            scanner.specifiers
+        );
+        assert!(!scanner.has_esm_syntax);
+        assert!(!scanner.has_cjs_syntax);
+    }
+
+    #[test]
+    fn preserves_runtime_imports_alongside_ambient_declarations() {
+        let source = r#"
+            declare module "virtual:env" {
+                import { Secret } from "ambient-only";
+            }
+            import type { OnlyType } from "type-only";
+            import { real } from "./real";
+            const cjs = require("./cjs");
+            namespace RuntimeNs {
+                export const nested = require("./ns-cjs");
+            }
+            void real;
+            void cjs;
+            void RuntimeNs;
+        "#;
+        let scanner = scan_ts(source);
+        assert_eq!(scanner.specifiers, vec!["./real", "./cjs", "./ns-cjs"]);
+        assert!(scanner.has_esm_syntax);
+        assert!(scanner.has_cjs_syntax);
+    }
+
+    #[test]
+    fn inspect_module_skips_declaration_file_imports() {
+        let allocator = Allocator::default();
+        let mut cache = HashMap::new();
+        let source = r#"import { Foo } from "missing-types"; export declare const x: Foo;"#;
+        let (format, specifiers, program) = inspect_module(
+            &allocator,
+            Path::new("types.d.ts"),
+            source,
+            None,
+            &mut cache,
+        )
+        .expect("parse .d.ts");
+        assert_eq!(format, ModuleFormat::Esm);
+        assert!(specifiers.is_empty());
+        assert!(program.is_some());
+    }
 }

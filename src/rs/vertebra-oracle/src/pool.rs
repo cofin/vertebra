@@ -8,12 +8,14 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use tokio::sync::Notify;
 use vertebra_db::py_async::{
-    TaskAwaitable, db_runtime_handle, spawn_blocking_completion, spawn_rust_db_task_with_attr,
+    TaskAwaitable, WireResult, db_runtime_handle, raw_status, spawn_blocking_completion,
+    spawn_rust_db_task_with_attr,
 };
+use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
 use crate::client::{
     AsyncOracleClient, ORACLE_COMPLETION_DRAINER_ATTR, OracleWorkerHandle, SyncOracleClient,
-    WorkerCommand, build_raw_oracle_options,
+    WorkerCommand, build_raw_oracle_options, encode_oracle_wire_reply, reply_rows_and_names_list,
 };
 use crate::config::OracleClientConfig;
 use crate::cursor::{
@@ -23,7 +25,7 @@ use crate::cursor::{
 use crate::errors::OracleError;
 use crate::types::{OracleValueOptions, VectorReturnFormat};
 
-fn is_fatal_transport(err: &OracleError) -> bool {
+pub(crate) fn is_fatal_transport(err: &OracleError) -> bool {
     let classification = err.classify();
     classification.sqlstate == "08006"
         || matches!(classification.vendor_code, Some(3113 | 3114 | 3135 | 12537))
@@ -790,6 +792,52 @@ impl SyncOraclePool {
         let built = build_reply(py, reply, facts, options, lowercase, &out_spec, &out_vars)?;
         shape(py, built)
     }
+
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        enable_lowercase_column_names: bool,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        let prepared = prepare_pool_single_call(
+            py,
+            PoolSingleCallArgs {
+                sql,
+                params,
+                out_binds: None,
+                enable_uuid_binary: true,
+                fetch_decimals: false,
+                vector_return_format: "list",
+                enable_lowercase_column_names,
+            },
+        )?;
+        let lowercase = prepared.lowercase;
+        let inner = Arc::clone(&self.inner);
+        let encoded = py
+            .detach(|| {
+                let worker = inner.acquire_sync(OracleCheckoutRequest::default())?;
+                let exec_res = worker.dispatch_sync(prepared.cmd);
+                let discard =
+                    worker.is_closed() || exec_res.as_ref().is_err_and(is_fatal_transport);
+                let release_res = inner.release_sync(&worker, None, discard);
+                match exec_res {
+                    Ok(reply) => {
+                        release_res?;
+                        Ok(encode_oracle_wire_reply(reply, query, lowercase))
+                    }
+                    Err(err) => {
+                        let _ = release_res;
+                        Err(err)
+                    }
+                }
+            })
+            .map_err(|e| e.to_py_err(py))?;
+        encoded.into_response(py, status)
+    }
 }
 
 macro_rules! impl_oracle_pool_pymethods {
@@ -1072,6 +1120,109 @@ macro_rules! impl_oracle_pool_pymethods {
                 }
             )*
 
+            #[pyo3(
+                signature = (
+                    sql,
+                    params = None,
+                    *,
+                    out_binds = None,
+                    enable_uuid_binary = true,
+                    fetch_decimals = false,
+                    vector_return_format = "list",
+                    enable_lowercase_column_names = true,
+                    list_names = false,
+                ),
+                text_signature = "($self, sql, params=(), *, out_binds=None, enable_uuid_binary=True, fetch_decimals=False, vector_return_format='list', enable_lowercase_column_names=True, list_names=False)"
+            )]
+            pub fn fetch_rows(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                out_binds: Option<&Bound<'_, PyAny>>,
+                enable_uuid_binary: bool,
+                fetch_decimals: bool,
+                vector_return_format: &str,
+                enable_lowercase_column_names: bool,
+                list_names: bool,
+            ) -> PyResult<$single_ret> {
+                let shape = if list_names {
+                    reply_rows_and_names_list
+                } else {
+                    reply_rows_and_names
+                };
+                self.single_call(
+                    py,
+                    PoolSingleCallArgs {
+                        sql,
+                        params,
+                        out_binds,
+                        enable_uuid_binary,
+                        fetch_decimals,
+                        vector_return_format,
+                        enable_lowercase_column_names,
+                    },
+                    shape,
+                )
+            }
+
+            #[pyo3(signature = (sql, params = None, *, status = 200, enable_lowercase_column_names = true))]
+            pub fn fetch_json_bytes(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                status: i64,
+                enable_lowercase_column_names: bool,
+            ) -> PyResult<$single_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    enable_lowercase_column_names,
+                    WireQuery::Rows(WireOutputFormat::JsonBytes),
+                )
+            }
+
+            #[pyo3(signature = (sql, params = None, *, status = 200, enable_lowercase_column_names = true))]
+            pub fn fetch_msgpack_bytes(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                status: i64,
+                enable_lowercase_column_names: bool,
+            ) -> PyResult<$single_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    enable_lowercase_column_names,
+                    WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+                )
+            }
+
+            #[pyo3(signature = (sql, params = None, *, status = 200, enable_lowercase_column_names = true))]
+            pub fn fetch_raw_json_value(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                status: i64,
+                enable_lowercase_column_names: bool,
+            ) -> PyResult<$single_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    enable_lowercase_column_names,
+                    WireQuery::JsonValue,
+                )
+            }
+
             $($extra)*
         }
     };
@@ -1084,7 +1235,6 @@ impl_oracle_pool_pymethods!(
     unit_ret = (),
     single_ret = Py<PyAny>,
     single_calls = [
-        fetch_rows => reply_rows_and_names,
         fetch_dicts => reply_dicts,
         fetch_value => reply_first_value,
         execute_dml => reply_dml,
@@ -1262,6 +1412,66 @@ impl AsyncOraclePool {
             ORACLE_COMPLETION_DRAINER_ATTR,
         )
     }
+
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        enable_lowercase_column_names: bool,
+        query: WireQuery,
+    ) -> PyResult<TaskAwaitable> {
+        let status = raw_status(status)?;
+        let prepared = prepare_pool_single_call(
+            py,
+            PoolSingleCallArgs {
+                sql,
+                params,
+                out_binds: None,
+                enable_uuid_binary: true,
+                fetch_decimals: false,
+                vector_return_format: "list",
+                enable_lowercase_column_names,
+            },
+        )?;
+        let lowercase = prepared.lowercase;
+        let inner = Arc::clone(&self.inner);
+        spawn_rust_db_task_with_attr(
+            py,
+            async move {
+                let worker = Arc::clone(&inner)
+                    .acquire_async(OracleCheckoutRequest::default())
+                    .await?;
+                let guard = AsyncPoolReleaseGuard::new(inner, worker);
+                let exec_res = guard.worker().dispatch_async_raw(prepared.cmd).await;
+                let discard =
+                    guard.worker().is_closed() || exec_res.as_ref().is_err_and(is_fatal_transport);
+                let (release_inner, release_worker) = guard.disarm();
+                let release_res = tokio::task::spawn_blocking(move || {
+                    release_inner.release_sync(&release_worker, None, discard)
+                })
+                .await
+                .map_err(|e| OracleError::Interface(format!("pool release task panicked: {e}")))
+                .and_then(|res| res);
+                match exec_res {
+                    Ok(reply) => {
+                        release_res?;
+                        Ok::<WireResult, OracleError>(encode_oracle_wire_reply(
+                            reply, query, lowercase,
+                        ))
+                    }
+                    Err(err) => {
+                        let _ = release_res;
+                        Err(err)
+                    }
+                }
+            },
+            move |py, encoded| encoded.into_response(py, status),
+            |py, err| err.to_py_err(py),
+            ORACLE_COMPLETION_DRAINER_ATTR,
+        )
+    }
 }
 
 impl_oracle_pool_pymethods!(
@@ -1271,7 +1481,6 @@ impl_oracle_pool_pymethods!(
     unit_ret = TaskAwaitable,
     single_ret = TaskAwaitable,
     single_calls = [
-        fetch_rows => reply_rows_and_names,
         fetch_dicts => reply_dicts,
         fetch_value => reply_first_value,
         execute_dml => reply_dml,

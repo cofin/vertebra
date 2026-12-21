@@ -1,23 +1,25 @@
 import type { ClientCallOptions } from "../client/types";
+import { raceWithAbort } from "./abort";
 
 const PRIVATE_KEY_MARKER = "\0private:";
 
-function canonicalize(value: unknown, seen = new WeakSet<object>()): unknown {
+function canonicalize(value: unknown, seen?: WeakSet<object>): unknown {
   if (value === null || typeof value !== "object") {
     return value;
   }
   if (value instanceof Date) return value.toJSON();
-  if (seen.has(value)) {
+  const activeSeen = seen ?? new WeakSet<object>();
+  if (activeSeen.has(value)) {
     return "[Circular]";
   }
-  seen.add(value);
+  activeSeen.add(value);
   try {
     if (Array.isArray(value)) {
-      return value.map((item) => canonicalize(item, seen));
+      return value.map((item) => canonicalize(item, activeSeen));
     }
     if (value instanceof Set) {
       const keyed = Array.from(value, (item) => {
-        const canonical = canonicalize(item, seen);
+        const canonical = canonicalize(item, activeSeen);
         return [JSON.stringify(canonical) ?? "", canonical] as const;
       });
       keyed.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -26,8 +28,8 @@ function canonicalize(value: unknown, seen = new WeakSet<object>()): unknown {
     if (value instanceof Map) {
       const entries: [string, unknown][] = [];
       for (const [k, v] of value.entries()) {
-        const keyStr = typeof k === "string" ? k : (JSON.stringify(canonicalize(k, seen)) ?? String(k));
-        entries.push([keyStr, canonicalize(v, seen)]);
+        const keyStr = typeof k === "string" ? k : (JSON.stringify(canonicalize(k, activeSeen)) ?? String(k));
+        entries.push([keyStr, canonicalize(v, activeSeen)]);
       }
       entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
       const result: Record<string, unknown> = Object.create(null);
@@ -40,11 +42,11 @@ function canonicalize(value: unknown, seen = new WeakSet<object>()): unknown {
     const sortedKeys = Object.keys(obj).sort();
     const result: Record<string, unknown> = Object.create(null);
     for (const key of sortedKeys) {
-      result[key] = canonicalize(obj[key], seen);
+      result[key] = canonicalize(obj[key], activeSeen);
     }
     return result;
   } finally {
-    seen.delete(value);
+    activeSeen.delete(value);
   }
 }
 
@@ -111,28 +113,11 @@ function raceConsumerAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise
   if (signal.aborted) {
     return Promise.reject(createAbortError(signal.reason));
   }
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      reject(createAbortError(signal.reason));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (err: unknown) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
+  return raceWithAbort(promise, signal).catch((err: unknown) => {
+    if (signal.aborted) {
+      throw createAbortError(signal.reason);
+    }
+    throw err;
   });
 }
 
@@ -283,6 +268,11 @@ export class QueryCache {
     }
     this.touchEntry(key, entry);
     return entry;
+  }
+
+  /** Identify the current request generation without subscribing to it. */
+  pendingPromise(key: string): Promise<unknown> | undefined {
+    return this.entries.get(key)?.promise ?? undefined;
   }
 
   /** Get or create a pending promise for a cache key. */
@@ -539,6 +529,7 @@ export class QueryCache {
   }
 
   private touchEntry(key: string, entry: CacheEntry): void {
+    if (this.entries.size === 1) return;
     this.entries.delete(key);
     this.entries.set(key, entry);
   }
@@ -554,15 +545,17 @@ export class QueryCache {
   private evictOne(excludeKey?: string): void {
     let fallbackKey: string | undefined;
     for (const candidate of this.entries.keys()) {
-      if (candidate === excludeKey) continue;
-      fallbackKey ??= candidate;
+      if (candidate === excludeKey) {
+        continue;
+      }
       if (!this.keyListeners.has(candidate)) {
         this.evictKey(candidate, true);
         return;
       }
+      fallbackKey ??= candidate;
     }
     if (fallbackKey !== undefined) {
-      this.evictKey(fallbackKey, !this.keyListeners.has(fallbackKey));
+      this.evictKey(fallbackKey, false);
     }
   }
 
@@ -637,28 +630,21 @@ export class QueryCache {
   }
 
   private trimMetadataMap(map: Map<string, number>, excludeKey?: string): void {
-    while (map.size > this.maxEntries) {
-      let target: string | undefined;
-      for (const candidate of map.keys()) {
-        if (candidate === excludeKey) continue;
-        if (!this.entries.has(candidate) && !this.keyListeners.has(candidate)) {
-          target = candidate;
-          break;
-        }
+    if (map.size <= this.maxEntries) return;
+    for (const candidate of map.keys()) {
+      if (map.size <= this.maxEntries) return;
+      if (candidate === excludeKey) continue;
+      if (!this.entries.has(candidate) && !this.keyListeners.has(candidate)) {
+        map.delete(candidate);
       }
-      if (target === undefined) {
-        for (const candidate of map.keys()) {
-          if (candidate === excludeKey) continue;
-          if (!this.keyListeners.has(candidate)) {
-            target = candidate;
-            break;
-          }
-        }
+    }
+    if (map.size <= this.maxEntries) return;
+    for (const candidate of map.keys()) {
+      if (map.size <= this.maxEntries) return;
+      if (candidate === excludeKey) continue;
+      if (!this.keyListeners.has(candidate)) {
+        map.delete(candidate);
       }
-      if (target === undefined) {
-        break;
-      }
-      map.delete(target);
     }
   }
 

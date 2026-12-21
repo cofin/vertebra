@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import inspect
 import threading
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterator, Mapping
@@ -56,8 +57,12 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleSyncDriver as SQLSpecOracleSyncDriver,
 )
 from vertebra.extensions.sqlspec.adapters.oracle.core import build_oracle_statement_config
-from vertebra.extensions.sqlspec.adapters.oracle.driver import _execute_accepts_suspend_on_success
+from vertebra.extensions.sqlspec.adapters.oracle.driver import (
+    _execute_accepts_suspend_on_success,
+    _oracle_cache_hit_callables,
+)
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
+from vertebra.extensions.sqlspec.driver import _helpers as helpers_mod
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, decode_msgpack
 
@@ -750,7 +755,7 @@ def _build_oracle_cache_hit_fixture(
 def _wrap_oracle_cache_hit_state(adapter: Any, mode: str) -> dict[str, int]:
     """Wrap the first two callables in `adapter._cache_hit_state` to count cached invocations."""
     counts = {"fetch": 0, "dml": 0}
-    orig_fetch, orig_dml, mapper = adapter._cache_hit_state
+    orig_fetch, orig_dml, mapper, *rest = adapter._cache_hit_state
     is_async = mode == "async"
 
     def _wrap(fn: Any, key: str) -> Any:
@@ -769,7 +774,9 @@ def _wrap_oracle_cache_hit_state(adapter: Any, mode: str) -> dict[str, int]:
         return _sync
 
     runner = BaseAsyncDriver._run_cached_statement if is_async else BaseSyncDriver._run_cached_statement
-    adapter.set_cached_statement_executor(runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), mapper))
+    adapter.set_cached_statement_executor(
+        runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), mapper, *rest)
+    )
     return counts
 
 
@@ -879,7 +886,7 @@ async def test_oracle_cached_out_vars_require_cursors(mode: Literal["sync", "asy
     """An OUT descriptor on a cached statement still populates the variable and the connection."""
     adapter, proxy, _ = _build_oracle_cache_hit_fixture(mode, client_factory=_OracleMatrixStubClient)
     sql = "INSERT INTO items (name) VALUES (:name) RETURNING id INTO :id"
-    _, run_dml, _ = adapter._cache_hit_state
+    _, run_dml, *_ = adapter._cache_hit_state
     out = _oracle_native.OracleOutBindVar("NUMBER")
     rowcount, _ = await settle(mode, run_dml(sql, {"name": "b", "id": out}))
     assert proxy.checkout_calls == 1 and rowcount == 1 and out.getvalue() == 42 and proxy.out_binds == {"id": 42}
@@ -1654,3 +1661,133 @@ async def test_oracle_events_preserve_unacked_on_transient_failure_and_restart_p
         assert tx_source.rollbacks == 1
     finally:
         await settle(mode, backend.shutdown())
+
+
+def test_oracle_suspend_on_success_signature_probe_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated `_execute_accepts_suspend_on_success` checks reuse cached signature inspection."""
+
+    class _Conn:
+        def execute(self, sql: str, params: Any = None, *, suspend_on_success: bool = False) -> None:
+            _ = (sql, params, suspend_on_success)
+
+    helpers_mod._fn_accepts_param_cached.cache_clear()
+    calls = 0
+    real_signature = inspect.signature
+
+    def _counting_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_signature(obj, *args, **kwargs)
+
+    monkeypatch.setattr(inspect, "signature", _counting_signature)
+    conn = _Conn()
+    assert _execute_accepts_suspend_on_success(conn) is True
+    assert _execute_accepts_suspend_on_success(conn) is True
+    assert _execute_accepts_suspend_on_success(conn) is True
+    assert calls == 1
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_cache_hit_callables_list_names_native_out_bind_and_cursor_only(
+    mode: Literal["sync", "async"],
+) -> None:
+    """_oracle_cache_hit_callables and _cached_fetch_rows honor list_names across native, out-bind, and cursor-only paths."""
+    is_async = mode == "async"
+    routes: list[tuple[str, bool]] = []
+
+    class _Cursor:
+        def __init__(self, *, empty_desc: bool = False) -> None:
+            self.description = None if empty_desc else (("id", None, None, None, None, None, None),)
+            self.rowcount = 1
+            self.lastrowid = None
+            self.out_binds: dict[str, Any] = {}
+
+        def execute(self, _sql: str, _params: Any = None) -> Any:
+            routes.append(("cursor", True))
+            if is_async:
+
+                async def _done() -> None:
+                    return None
+
+                return _done()
+            return None
+
+        def fetchall(self) -> Any:
+            if is_async:
+
+                async def _rows() -> list[tuple[int]]:
+                    return [(11,)]
+
+                return _rows()
+            return [(11,)]
+
+    def _make_checkout(*, empty_desc: bool = False) -> Any:
+        if is_async:
+
+            @contextlib.asynccontextmanager
+            async def _actx() -> AsyncGenerator[_Cursor, None]:
+                yield _Cursor(empty_desc=empty_desc)
+
+            return _actx()
+
+        @contextlib.contextmanager
+        def _sctx() -> Generator[_Cursor, None, None]:
+            yield _Cursor(empty_desc=empty_desc)
+
+        return _sctx()
+
+    class _FullConn:
+        _last_out_binds: Any = {"stale": 1}
+
+        def execute_with_description(self, _sql: str, _params: Any = (), *, list_names: bool = False) -> Any:
+            routes.append(("native", list_names))
+            result: tuple[list[tuple[int]], tuple[str, ...] | list[str]] = ([(7,)], ["id"] if list_names else ("id",))
+            if is_async:
+
+                async def _coro() -> Any:
+                    return result
+
+                return _coro()
+            return result
+
+        def execute_dml(self, _sql: str, _params: Any = ()) -> Any:
+            return (1, None)
+
+        def checkout_cursor(self) -> Any:
+            return _make_checkout()
+
+    class _CursorOnlyConn:
+        def __init__(self, *, empty_desc: bool = False) -> None:
+            self._empty_desc = empty_desc
+
+        def checkout_cursor(self) -> Any:
+            return _make_checkout(empty_desc=self._empty_desc)
+
+    driver_cls: Any = SQLSpecOracleAsyncDriver if is_async else SQLSpecOracleSyncDriver
+    full_conn = _FullConn()
+    full_driver = driver_cls(full_conn)
+    pair = _oracle_cache_hit_callables(full_driver)
+    assert pair is not None
+    run_fetch, _ = pair
+
+    assert await settle(mode, run_fetch("SELECT 7 AS id FROM dual", ())) == ([(7,)], ("id",))
+    assert full_conn._last_out_binds is None
+    assert await settle(mode, run_fetch("SELECT 7 AS id FROM dual", (), list_names=True)) == ([(7,)], ["id"])
+
+    out_var = _oracle_native.OracleOutBindVar(int)
+    assert await settle(mode, run_fetch("SELECT :v AS id FROM dual", {"v": out_var}, list_names=True)) == (
+        [(11,)],
+        ["id"],
+    )
+    assert await settle(mode, run_fetch("SELECT :v AS id FROM dual", {"v": out_var})) == ([(11,)], ("id",))
+    assert routes == [("native", False), ("native", True), ("cursor", True), ("cursor", True)]
+
+    cursor_driver = driver_cls(_CursorOnlyConn())
+    cursor_pair = _oracle_cache_hit_callables(cursor_driver)
+    assert cursor_pair is not None
+    cursor_fetch, _ = cursor_pair
+    assert await settle(mode, cursor_fetch("SELECT 11 AS id FROM dual", (), list_names=True)) == ([(11,)], ["id"])
+    assert await settle(mode, cursor_fetch("SELECT 11 AS id FROM dual", ())) == ([(11,)], ("id",))
+
+    empty_driver = driver_cls(_CursorOnlyConn(empty_desc=True))
+    assert await settle(mode, empty_driver._cached_fetch_rows("BEGIN NULL; END;", (), list_names=True)) == ([], [])

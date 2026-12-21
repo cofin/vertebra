@@ -6,7 +6,7 @@ import logging
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -63,7 +63,123 @@ def _sql_integrity_error_types() -> tuple[type[Exception], ...]:
     return tuple(dict.fromkeys(types))
 
 
-class SQLSpecSessionStore:
+class _BaseSQLSessionStore:
+    """Shared SQL query templates, locking, and CAS transition logic for SQL session stores."""
+
+    def __init__(self, *, table_name: str, distributed: bool) -> None:
+        self.table_name = validate_identifier(table_name, "table_name")
+        self.distributed = distributed
+        self._locks = LockManager()
+        self._select_sql = f"SELECT messages FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
+        self._select_cas_sql = (
+            f"SELECT messages, updated_at FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
+        )
+        self._load_state_sql = (
+            f"SELECT owner, session_id, messages FROM {self.table_name} "
+            "WHERE (owner = :app_owner AND session_id = :app_session_id) "
+            "OR (owner = :user_owner AND session_id = :user_session_id) "
+            "OR (owner = :owner AND session_id = :session_id)"
+        )
+        self._delete_sql = f"DELETE FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
+        self._insert_sql = (
+            f"INSERT INTO {self.table_name} (owner, session_id, messages, updated_at) "
+            "VALUES (:owner, :session_id, :messages, :updated_at)"
+        )
+        self._update_cas_sql = (
+            f"UPDATE {self.table_name} SET messages = :messages, updated_at = :updated_at "
+            "WHERE owner = :owner AND session_id = :session_id AND messages = :expected_messages"
+        )
+
+    def lock(self, owner: str, session_id: str) -> AbstractAsyncContextManager[None]:
+        """Acquire a per-session lock for mutual exclusion."""
+        _validate_sql_owner(owner)
+        return self._locks.acquire(owner, session_id)
+
+    @staticmethod
+    def _load_state_params(owner: str, session_id: str) -> dict[str, str]:
+        return {
+            "app_owner": _SQL_APP_OWNER,
+            "app_session_id": _SQL_APP_SESSION_ID,
+            "user_owner": _sql_user_owner(owner),
+            "user_session_id": _SQL_USER_SESSION_ID,
+            "owner": owner,
+            "session_id": session_id,
+        }
+
+    @staticmethod
+    def _decode_loaded(data: Any) -> list[AgentMessage] | None:
+        if data is None:
+            return None
+        messages, revision, _ = decode_envelope(data)
+        if is_absent_session(messages, revision):
+            return None
+        return messages
+
+    @staticmethod
+    def _decode_state_rows(
+        owner: str,
+        session_id: str,
+        rows: Sequence[tuple[Any, Any, Any]],
+    ) -> dict[str, Any]:
+        if not rows:
+            return {}
+        user_owner = _sql_user_owner(owner)
+        app_raw: Any = None
+        user_raw: Any = None
+        session_raw: Any = None
+        for row_owner, row_session_id, raw_messages in rows:
+            if row_owner == _SQL_APP_OWNER and row_session_id == _SQL_APP_SESSION_ID:
+                app_raw = raw_messages
+            elif row_owner == user_owner and row_session_id == _SQL_USER_SESSION_ID:
+                user_raw = raw_messages
+            elif row_owner == owner and row_session_id == session_id:
+                session_raw = raw_messages
+        app_state = decode_scope_state(app_raw) if app_raw is not None else {}
+        user_state = decode_scope_state(user_raw) if user_raw is not None else {}
+        session_state = decode_envelope(session_raw)[2] if session_raw is not None else {}
+        return {**app_state, **user_state, **session_state}
+
+    @staticmethod
+    def _prepare_session_transition(
+        owner: str,
+        session_id: str,
+        raw_existing: Any,
+        existing_updated_at: Any,
+        *,
+        messages: Sequence[AgentMessage] | None,
+        expected_revision: int | None,
+        state_updates: Mapping[str, Any] | None,
+        rewind_to: int | None,
+    ) -> tuple[list[AgentMessage], int, str, str]:
+        if raw_existing is None:
+            current_msgs: list[AgentMessage] = []
+            current_rev = 0
+            current_state: dict[str, Any] = {}
+        else:
+            current_msgs, current_rev, current_state = decode_envelope(raw_existing)
+        if expected_revision is not None and current_rev != expected_revision:
+            raise SessionRevisionConflictError(owner, session_id, expected_revision, current_rev)
+        if rewind_to is not None:
+            if raw_existing is None or is_absent_session(current_msgs, current_rev):
+                raise KeyError(session_id)
+            validate_rewind_index(rewind_to, len(current_msgs))
+            next_msgs: list[AgentMessage] = list(current_msgs[:rewind_to])
+            next_rev = current_rev + 1
+            next_state = current_state
+        elif messages is not None:
+            next_msgs = list(messages)
+            next_rev = current_rev + 1
+            next_state = current_state
+        else:
+            next_msgs = current_msgs
+            next_rev = current_rev
+            next_state = {**current_state, **(state_updates or {})}
+        serialized = encode_envelope(next_msgs, next_rev, next_state).decode("utf-8")
+        next_updated_at = _next_cas_timestamp(existing_updated_at)
+        return next_msgs, current_rev, serialized, next_updated_at
+
+
+class SQLSpecSessionStore(_BaseSQLSessionStore):
     """Session store persisting conversation history via an async SQLSpec driver."""
 
     def __init__(
@@ -76,34 +192,18 @@ class SQLSpecSessionStore:
         """Initialize a SQLSpec-backed session store.
 
         Args:
-            driver: Async SQLSpec driver adapter implementing ``execute`` and ``select_one_or_none``.
+            driver: Async SQLSpec driver adapter implementing ``execute``, ``select``, and ``select_one_or_none``.
             table_name: Validated SQL table name storing session rows.
-            distributed: Accepted for interface parity; SQL updates always use atomic payload comparison.
+            distributed: Accepted for interface parity; SQL updates always use atomic payload CAS.
         """
+        super().__init__(table_name=table_name, distributed=distributed)
         self.driver = driver
-        self.table_name = validate_identifier(table_name, "table_name")
-        self.distributed = distributed
-        self._locks = LockManager()
-
-    def lock(self, owner: str, session_id: str) -> AbstractAsyncContextManager[None]:
-        """Acquire a per-session lock for mutual exclusion."""
-        _validate_sql_owner(owner)
-        return self._locks.acquire(owner, session_id)
 
     async def load(self, owner: str, session_id: str) -> list[AgentMessage] | None:
         """Load session messages from the configured SQL table."""
         _validate_sql_owner(owner)
-        query = f"SELECT messages FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
-        row = await self.driver.select_one_or_none(query, {"owner": owner, "session_id": session_id})
-        if row is None:
-            return None
-        data = row.get("messages")
-        if data is None:
-            return None
-        messages, revision, _ = decode_envelope(data)
-        if is_absent_session(messages, revision):
-            return None
-        return messages
+        row = await self.driver.select_one_or_none(self._select_sql, {"owner": owner, "session_id": session_id})
+        return self._decode_loaded(row.get("messages") if row is not None else None)
 
     async def save(
         self,
@@ -125,42 +225,24 @@ class SQLSpecSessionStore:
     async def delete(self, owner: str, session_id: str) -> None:
         """Delete the session row from the configured SQL table."""
         _validate_sql_owner(owner)
-        query = f"DELETE FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
-        await self.driver.execute(query, {"owner": owner, "session_id": session_id})
+        await self.driver.execute(self._delete_sql, {"owner": owner, "session_id": session_id})
 
     async def get_revision(self, owner: str, session_id: str) -> int:
         """Return the current stored revision for a session, or 0 if absent."""
         _validate_sql_owner(owner)
-        query = f"SELECT messages FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
-        row = await self.driver.select_one_or_none(query, {"owner": owner, "session_id": session_id})
-        if row is None:
-            return 0
-        data = row.get("messages")
-        if data is None:
-            return 0
-        _, revision, _ = decode_envelope(data)
-        return revision
+        row = await self.driver.select_one_or_none(self._select_sql, {"owner": owner, "session_id": session_id})
+        data = row.get("messages") if row is not None else None
+        return decode_envelope(data)[1] if data is not None else 0
 
     async def load_state(self, owner: str, session_id: str) -> dict[str, Any]:
         """Return merged app, user, and session-local state as a fresh dictionary."""
         _validate_sql_owner(owner)
-        query = f"SELECT messages FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
-        app_row = await self.driver.select_one_or_none(
-            query,
-            {"owner": _SQL_APP_OWNER, "session_id": _SQL_APP_SESSION_ID},
+        rows = await self.driver.select(self._load_state_sql, self._load_state_params(owner, session_id))
+        return self._decode_state_rows(
+            owner,
+            session_id,
+            [(row.get("owner"), row.get("session_id"), row.get("messages")) for row in rows],
         )
-        user_row = await self.driver.select_one_or_none(
-            query,
-            {"owner": _sql_user_owner(owner), "session_id": _SQL_USER_SESSION_ID},
-        )
-        session_row = await self.driver.select_one_or_none(query, {"owner": owner, "session_id": session_id})
-        app_raw = app_row.get("messages") if app_row is not None else None
-        user_raw = user_row.get("messages") if user_row is not None else None
-        session_raw = session_row.get("messages") if session_row is not None else None
-        app_state = decode_scope_state(app_raw) if app_raw is not None else {}
-        user_state = decode_scope_state(user_raw) if user_raw is not None else {}
-        session_state = decode_envelope(session_raw)[2] if session_raw is not None else {}
-        return {**app_state, **user_state, **session_state}
 
     async def save_state(self, owner: str, session_id: str, state: Mapping[str, Any]) -> None:
         """Persist scoped state updates while stripping ``temp:`` keys."""
@@ -196,59 +278,41 @@ class SQLSpecSessionStore:
         state_updates: Mapping[str, Any] | None = None,
         rewind_to: int | None = None,
     ) -> list[AgentMessage] | None:
-        select_query = f"SELECT messages FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
-        update_query = (
-            f"UPDATE {self.table_name} SET messages = :messages, updated_at = :updated_at "
-            f"WHERE owner = :owner AND session_id = :session_id AND messages = :expected_messages"
-        )
-        insert_query = (
-            f"INSERT INTO {self.table_name} (owner, session_id, messages, updated_at) "
-            f"VALUES (:owner, :session_id, :messages, :updated_at)"
-        )
         attempts = 1 if expected_revision is not None or rewind_to is not None else CAS_MAX_ATTEMPTS
         for _ in range(attempts):
-            row = await self.driver.select_one_or_none(select_query, {"owner": owner, "session_id": session_id})
+            row = await self.driver.select_one_or_none(
+                self._select_cas_sql,
+                {"owner": owner, "session_id": session_id},
+            )
             raw_existing = row.get("messages") if row is not None else None
+            existing_updated_at = row.get("updated_at") if row is not None else None
+            next_msgs, current_rev, serialized, next_updated_at = self._prepare_session_transition(
+                owner,
+                session_id,
+                raw_existing,
+                existing_updated_at,
+                messages=messages,
+                expected_revision=expected_revision,
+                state_updates=state_updates,
+                rewind_to=rewind_to,
+            )
             if raw_existing is None:
-                current_msgs: list[AgentMessage] = []
-                current_rev = 0
-                current_state: dict[str, Any] = {}
-            else:
-                current_msgs, current_rev, current_state = decode_envelope(raw_existing)
-            if expected_revision is not None and current_rev != expected_revision:
-                raise SessionRevisionConflictError(owner, session_id, expected_revision, current_rev)
-            if rewind_to is not None:
-                if raw_existing is None or is_absent_session(current_msgs, current_rev):
-                    raise KeyError(session_id)
-                validate_rewind_index(rewind_to, len(current_msgs))
-                next_msgs: list[AgentMessage] = list(current_msgs[:rewind_to])
-                next_rev = current_rev + 1
-                next_state = current_state
-            elif messages is not None:
-                next_msgs = list(messages)
-                next_rev = current_rev + 1
-                next_state = current_state
-            else:
-                next_msgs = current_msgs
-                next_rev = current_rev
-                next_state = {**current_state, **(state_updates or {})}
-            serialized = encode_envelope(next_msgs, next_rev, next_state).decode("utf-8")
-            now_iso = datetime.now(UTC).isoformat()
-            if raw_existing is None:
-                insert_params = {
-                    "owner": owner,
-                    "session_id": session_id,
-                    "messages": serialized,
-                    "updated_at": now_iso,
-                }
                 try:
-                    await self.driver.execute(insert_query, insert_params)
+                    await self.driver.execute(
+                        self._insert_sql,
+                        {
+                            "owner": owner,
+                            "session_id": session_id,
+                            "messages": serialized,
+                            "updated_at": next_updated_at,
+                        },
+                    )
                 except Exception as exc:
                     if not isinstance(exc, _sql_integrity_error_types()):
                         raise
                     _logger.debug("SQLSpec session insert hit integrity conflict; checking concurrent row")
                     after_row = await self.driver.select_one_or_none(
-                        select_query,
+                        self._select_sql,
                         {"owner": owner, "session_id": session_id},
                     )
                     after_raw = after_row.get("messages") if after_row is not None else None
@@ -259,19 +323,21 @@ class SQLSpecSessionStore:
                         raise SessionRevisionConflictError(owner, session_id, expected_revision, actual_rev) from exc
                     continue
                 return list(next_msgs) if rewind_to is not None else None
-            update_params = {
-                "owner": owner,
-                "session_id": session_id,
-                "messages": serialized,
-                "updated_at": now_iso,
-                "expected_messages": raw_existing,
-            }
-            result = await self.driver.execute(update_query, update_params)
+            result = await self.driver.execute(
+                self._update_cas_sql,
+                {
+                    "owner": owner,
+                    "session_id": session_id,
+                    "messages": serialized,
+                    "updated_at": next_updated_at,
+                    "expected_messages": raw_existing,
+                },
+            )
             if result.rows_affected > 0:
                 return list(next_msgs) if rewind_to is not None else None
             if expected_revision is not None or rewind_to is not None:
                 after_row = await self.driver.select_one_or_none(
-                    select_query,
+                    self._select_sql,
                     {"owner": owner, "session_id": session_id},
                 )
                 after_raw = after_row.get("messages") if after_row is not None else None
@@ -282,33 +348,25 @@ class SQLSpecSessionStore:
         raise RuntimeError(msg)
 
     async def _merge_sql_scope_state(self, scope_owner: str, scope_session_id: str, updates: Mapping[str, Any]) -> None:
-        select_query = f"SELECT messages FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
-        update_query = (
-            f"UPDATE {self.table_name} SET messages = :messages, updated_at = :updated_at "
-            f"WHERE owner = :owner AND session_id = :session_id AND messages = :expected_messages"
-        )
-        insert_query = (
-            f"INSERT INTO {self.table_name} (owner, session_id, messages, updated_at) "
-            f"VALUES (:owner, :session_id, :messages, :updated_at)"
-        )
         for _ in range(CAS_MAX_ATTEMPTS):
             row = await self.driver.select_one_or_none(
-                select_query,
+                self._select_cas_sql,
                 {"owner": scope_owner, "session_id": scope_session_id},
             )
             raw_existing = row.get("messages") if row is not None else None
+            existing_updated_at = row.get("updated_at") if row is not None else None
             existing = decode_scope_state(raw_existing) if raw_existing is not None else {}
             serialized = encode_scope_state({**existing, **updates}).decode("utf-8")
-            now_iso = datetime.now(UTC).isoformat()
+            next_updated_at = _next_cas_timestamp(existing_updated_at)
             if raw_existing is None:
                 try:
                     await self.driver.execute(
-                        insert_query,
+                        self._insert_sql,
                         {
                             "owner": scope_owner,
                             "session_id": scope_session_id,
                             "messages": serialized,
-                            "updated_at": now_iso,
+                            "updated_at": next_updated_at,
                         },
                     )
                 except Exception:
@@ -316,12 +374,12 @@ class SQLSpecSessionStore:
                     continue
                 return
             result = await self.driver.execute(
-                update_query,
+                self._update_cas_sql,
                 {
                     "owner": scope_owner,
                     "session_id": scope_session_id,
                     "messages": serialized,
-                    "updated_at": now_iso,
+                    "updated_at": next_updated_at,
                     "expected_messages": raw_existing,
                 },
             )
@@ -331,7 +389,7 @@ class SQLSpecSessionStore:
         raise RuntimeError(msg)
 
 
-class AlchemySessionStore:
+class AlchemySessionStore(_BaseSQLSessionStore):
     """Session store persisting session rows via an SQLAlchemy async session factory."""
 
     def __init__(
@@ -341,32 +399,22 @@ class AlchemySessionStore:
         table_name: str = "vertebra_agent_sessions",
         distributed: bool = False,
     ) -> None:
+        super().__init__(table_name=table_name, distributed=distributed)
         self.session_factory = session_factory
-        self.table_name = validate_identifier(table_name, "table_name")
-        self.distributed = distributed
-        self._locks = LockManager()
-
-    def lock(self, owner: str, session_id: str) -> AbstractAsyncContextManager[None]:
-        """Acquire a per-session lock for mutual exclusion."""
-        _validate_sql_owner(owner)
-        return self._locks.acquire(owner, session_id)
+        self._select_clause = _sql_text(self._select_sql)
+        self._select_cas_clause = _sql_text(self._select_cas_sql)
+        self._load_state_clause = _sql_text(self._load_state_sql)
+        self._delete_clause = _sql_text(self._delete_sql)
+        self._insert_clause = _sql_text(self._insert_sql)
+        self._update_cas_clause = _sql_text(self._update_cas_sql)
 
     async def load(self, owner: str, session_id: str) -> list[AgentMessage] | None:
         """Load conversation messages using SQLAlchemy async session."""
         _validate_sql_owner(owner)
-        query = _sql_text(f"SELECT messages FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id")
         async with self.session_factory() as session:
-            result = await session.execute(query, {"owner": owner, "session_id": session_id})
+            result = await session.execute(self._select_clause, {"owner": owner, "session_id": session_id})
             row = result.fetchone()
-            if row is None:
-                return None
-            data = row[0]
-            if data is None:
-                return None
-            messages, revision, _ = decode_envelope(data)
-        if is_absent_session(messages, revision):
-            return None
-        return messages
+            return self._decode_loaded(row[0] if row is not None else None)
 
     async def save(
         self,
@@ -388,44 +436,27 @@ class AlchemySessionStore:
     async def delete(self, owner: str, session_id: str) -> None:
         """Delete conversation row using SQLAlchemy async session."""
         _validate_sql_owner(owner)
-        query = _sql_text(f"DELETE FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id")
         async with self.session_factory() as session:
-            await session.execute(query, {"owner": owner, "session_id": session_id})
+            await session.execute(self._delete_clause, {"owner": owner, "session_id": session_id})
             await session.commit()
 
     async def get_revision(self, owner: str, session_id: str) -> int:
         """Return the current stored revision for a session, or 0 if absent."""
         _validate_sql_owner(owner)
-        query = _sql_text(f"SELECT messages FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id")
         async with self.session_factory() as session:
-            result = await session.execute(query, {"owner": owner, "session_id": session_id})
+            result = await session.execute(self._select_clause, {"owner": owner, "session_id": session_id})
             row = result.fetchone()
             if row is None or row[0] is None:
                 return 0
-            _, revision, _ = decode_envelope(row[0])
-            return revision
+            return decode_envelope(row[0])[1]
 
     async def load_state(self, owner: str, session_id: str) -> dict[str, Any]:
         """Return merged app, user, and session-local state as a fresh dictionary."""
         _validate_sql_owner(owner)
-        query = _sql_text(f"SELECT messages FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id")
         async with self.session_factory() as session:
-            app_res = await session.execute(query, {"owner": _SQL_APP_OWNER, "session_id": _SQL_APP_SESSION_ID})
-            app_row = app_res.fetchone()
-            user_res = await session.execute(
-                query,
-                {"owner": _sql_user_owner(owner), "session_id": _SQL_USER_SESSION_ID},
-            )
-            user_row = user_res.fetchone()
-            session_res = await session.execute(query, {"owner": owner, "session_id": session_id})
-            session_row = session_res.fetchone()
-        app_raw = app_row[0] if app_row is not None else None
-        user_raw = user_row[0] if user_row is not None else None
-        session_raw = session_row[0] if session_row is not None else None
-        app_state = decode_scope_state(app_raw) if app_raw is not None else {}
-        user_state = decode_scope_state(user_raw) if user_raw is not None else {}
-        session_state = decode_envelope(session_raw)[2] if session_raw is not None else {}
-        return {**app_state, **user_state, **session_state}
+            res = await session.execute(self._load_state_clause, self._load_state_params(owner, session_id))
+            rows = res.fetchall()
+        return self._decode_state_rows(owner, session_id, [(row[0], row[1], row[2]) for row in rows])
 
     async def save_state(self, owner: str, session_id: str, state: Mapping[str, Any]) -> None:
         """Persist scoped state updates while stripping ``temp:`` keys."""
@@ -461,64 +492,42 @@ class AlchemySessionStore:
         state_updates: Mapping[str, Any] | None = None,
         rewind_to: int | None = None,
     ) -> list[AgentMessage] | None:
-        select_query = _sql_text(
-            f"SELECT messages FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
-        )
-        update_query = _sql_text(
-            f"UPDATE {self.table_name} SET messages = :messages, updated_at = :updated_at "
-            f"WHERE owner = :owner AND session_id = :session_id AND messages = :expected_messages"
-        )
-        insert_query = _sql_text(
-            f"INSERT INTO {self.table_name} (owner, session_id, messages, updated_at) "
-            f"VALUES (:owner, :session_id, :messages, :updated_at)"
-        )
         attempts = 1 if expected_revision is not None or rewind_to is not None else CAS_MAX_ATTEMPTS
         for _ in range(attempts):
             async with self.session_factory() as session:
-                res = await session.execute(select_query, {"owner": owner, "session_id": session_id})
+                res = await session.execute(self._select_cas_clause, {"owner": owner, "session_id": session_id})
                 row = res.fetchone()
                 raw_existing = row[0] if row is not None else None
-                if raw_existing is None:
-                    current_msgs: list[AgentMessage] = []
-                    current_rev = 0
-                    current_state: dict[str, Any] = {}
-                else:
-                    current_msgs, current_rev, current_state = decode_envelope(raw_existing)
-                if expected_revision is not None and current_rev != expected_revision:
-                    raise SessionRevisionConflictError(owner, session_id, expected_revision, current_rev)
-                if rewind_to is not None:
-                    if raw_existing is None or is_absent_session(current_msgs, current_rev):
-                        raise KeyError(session_id)
-                    validate_rewind_index(rewind_to, len(current_msgs))
-                    next_msgs: list[AgentMessage] = list(current_msgs[:rewind_to])
-                    next_rev = current_rev + 1
-                    next_state = current_state
-                elif messages is not None:
-                    next_msgs = list(messages)
-                    next_rev = current_rev + 1
-                    next_state = current_state
-                else:
-                    next_msgs = current_msgs
-                    next_rev = current_rev
-                    next_state = {**current_state, **(state_updates or {})}
-                serialized = encode_envelope(next_msgs, next_rev, next_state).decode("utf-8")
-                now_iso = datetime.now(UTC).isoformat()
+                existing_updated_at = row[1] if row is not None else None
+                next_msgs, current_rev, serialized, next_updated_at = self._prepare_session_transition(
+                    owner,
+                    session_id,
+                    raw_existing,
+                    existing_updated_at,
+                    messages=messages,
+                    expected_revision=expected_revision,
+                    state_updates=state_updates,
+                    rewind_to=rewind_to,
+                )
                 if raw_existing is None:
                     try:
                         await session.execute(
-                            insert_query,
+                            self._insert_clause,
                             {
                                 "owner": owner,
                                 "session_id": session_id,
                                 "messages": serialized,
-                                "updated_at": now_iso,
+                                "updated_at": next_updated_at,
                             },
                         )
                         await session.commit()
                     except Exception as exc:
                         _logger.debug("SQLAlchemy session insert failed; checking concurrent row", exc_info=True)
                         await _rollback_session(session)
-                        after_res = await session.execute(select_query, {"owner": owner, "session_id": session_id})
+                        after_res = await session.execute(
+                            self._select_clause,
+                            {"owner": owner, "session_id": session_id},
+                        )
                         after_row = after_res.fetchone()
                         after_raw = after_row[0] if after_row is not None else None
                         if after_raw is None:
@@ -534,12 +543,12 @@ class AlchemySessionStore:
                         continue
                     return list(next_msgs) if rewind_to is not None else None
                 result = await session.execute(
-                    update_query,
+                    self._update_cas_clause,
                     {
                         "owner": owner,
                         "session_id": session_id,
                         "messages": serialized,
-                        "updated_at": now_iso,
+                        "updated_at": next_updated_at,
                         "expected_messages": raw_existing,
                     },
                 )
@@ -548,7 +557,10 @@ class AlchemySessionStore:
                     return list(next_msgs) if rewind_to is not None else None
                 await _rollback_session(session)
                 if expected_revision is not None or rewind_to is not None:
-                    after_res = await session.execute(select_query, {"owner": owner, "session_id": session_id})
+                    after_res = await session.execute(
+                        self._select_clause,
+                        {"owner": owner, "session_id": session_id},
+                    )
                     after_row = after_res.fetchone()
                     after_raw = after_row[0] if after_row is not None else None
                     actual_rev = decode_envelope(after_raw)[1] if after_raw is not None else 0
@@ -563,34 +575,27 @@ class AlchemySessionStore:
         scope_session_id: str,
         updates: Mapping[str, Any],
     ) -> None:
-        select_query = _sql_text(
-            f"SELECT messages FROM {self.table_name} WHERE owner = :owner AND session_id = :session_id"
-        )
-        update_query = _sql_text(
-            f"UPDATE {self.table_name} SET messages = :messages, updated_at = :updated_at "
-            f"WHERE owner = :owner AND session_id = :session_id AND messages = :expected_messages"
-        )
-        insert_query = _sql_text(
-            f"INSERT INTO {self.table_name} (owner, session_id, messages, updated_at) "
-            f"VALUES (:owner, :session_id, :messages, :updated_at)"
-        )
         for _ in range(CAS_MAX_ATTEMPTS):
             async with self.session_factory() as session:
-                res = await session.execute(select_query, {"owner": scope_owner, "session_id": scope_session_id})
+                res = await session.execute(
+                    self._select_cas_clause,
+                    {"owner": scope_owner, "session_id": scope_session_id},
+                )
                 row = res.fetchone()
                 raw_existing = row[0] if row is not None else None
+                existing_updated_at = row[1] if row is not None else None
                 existing = decode_scope_state(raw_existing) if raw_existing is not None else {}
                 serialized = encode_scope_state({**existing, **updates}).decode("utf-8")
-                now_iso = datetime.now(UTC).isoformat()
+                next_updated_at = _next_cas_timestamp(existing_updated_at)
                 if raw_existing is None:
                     try:
                         await session.execute(
-                            insert_query,
+                            self._insert_clause,
                             {
                                 "owner": scope_owner,
                                 "session_id": scope_session_id,
                                 "messages": serialized,
-                                "updated_at": now_iso,
+                                "updated_at": next_updated_at,
                             },
                         )
                         await session.commit()
@@ -600,12 +605,12 @@ class AlchemySessionStore:
                         continue
                     return
                 result = await session.execute(
-                    update_query,
+                    self._update_cas_clause,
                     {
                         "owner": scope_owner,
                         "session_id": scope_session_id,
                         "messages": serialized,
-                        "updated_at": now_iso,
+                        "updated_at": next_updated_at,
                         "expected_messages": raw_existing,
                     },
                 )
@@ -615,6 +620,24 @@ class AlchemySessionStore:
                 await _rollback_session(session)
         msg = f"SQLAlchemy scope CAS exhausted retries for ({scope_owner!r}, {scope_session_id!r})"
         raise RuntimeError(msg)
+
+
+def _next_cas_timestamp(existing: Any) -> str:
+    """Return a UTC ISO-8601 timestamp strictly greater than ``existing`` when parseable."""
+    now = datetime.now(UTC)
+    prev: datetime | None = None
+    if isinstance(existing, str):
+        try:
+            prev = datetime.fromisoformat(existing)
+        except ValueError:
+            return now.isoformat()
+    elif isinstance(existing, datetime):
+        prev = existing
+    if prev is not None:
+        prev_utc = prev.replace(tzinfo=UTC) if prev.tzinfo is None else prev.astimezone(UTC)
+        if prev_utc >= now:
+            return (prev_utc + timedelta(microseconds=1)).isoformat()
+    return now.isoformat()
 
 
 def _validate_sql_owner(owner: Any) -> None:

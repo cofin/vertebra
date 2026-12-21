@@ -241,6 +241,15 @@ impl CompiledProxyHeaders {
             };
         }
 
+        self.apply_forwarding(headers, peer, secure)
+    }
+
+    fn apply_forwarding(
+        &self,
+        headers: &mut HeaderMap,
+        peer: SocketAddr,
+        secure: bool,
+    ) -> ProxyForwardingOutcome {
         if self.trusted_proxy_hops == Some(0) || headers.is_empty() {
             return ProxyForwardingOutcome {
                 effective_peer: peer,
@@ -337,17 +346,6 @@ pub struct ClientIdentity {
     pub subject_cn: Option<String>,
     pub subject_alt_names: Vec<String>,
     pub sha256_fingerprint: String,
-}
-
-/// Normalized authentication metadata extracted from trusted-proxy headers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProxyAuthMetadata {
-    pub iap_jwt_assertion: Option<String>,
-    pub xfcc_raw: Option<String>,
-    pub xfcc_subject: Option<String>,
-    pub xfcc_uri: Option<String>,
-    pub xfcc_hash: Option<String>,
-    pub bearer_token: Option<String>,
 }
 
 /// Extract X.509 subject Common Name (CN), Subject Alternative Names (dNSName / URI),
@@ -558,74 +556,6 @@ fn is_valid_forwarded_host(host: &str) -> bool {
             .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
 }
 
-/// Strip proxy-only identity headers (and forwarding headers when `trusted_cidrs` is non-empty)
-/// whenever `peer` is outside `proxy_config.trusted_cidrs`.
-///
-/// Performs no work when `peer` is trusted and allocates nothing when untrusted.
-pub fn strip_untrusted_proxy_headers(
-    headers: &mut HeaderMap,
-    peer: SocketAddr,
-    proxy_config: &TrustedProxyConfig,
-) {
-    if proxy_config.is_trusted(peer) || headers.is_empty() {
-        return;
-    }
-    remove_proxy_headers(headers, true, !proxy_config.trusted_cidrs.is_empty());
-}
-
-/// Normalize proxy-injected identity headers (`x-goog-iap-jwt-assertion`,
-/// `x-forwarded-client-cert`, `ssl-client-subject-dn`, `x-client-ssl-san-uri`,
-/// `x-vertebra-mtls-subject`, `x-vertebra-mtls-sha256`) and `authorization` bearer tokens.
-///
-/// When `peer` does not match `proxy_config.trusted_cidrs`, all proxy-only identity headers
-/// are removed from `headers`.
-pub fn normalize_trusted_proxy_headers(
-    headers: &mut HeaderMap,
-    peer: SocketAddr,
-    proxy_config: &TrustedProxyConfig,
-) -> ProxyAuthMetadata {
-    let bearer_token = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            s.strip_prefix("Bearer ")
-                .or_else(|| s.strip_prefix("bearer "))
-        })
-        .map(|s| s.trim().to_string());
-
-    if !proxy_config.is_trusted(peer) {
-        remove_proxy_headers(headers, true, false);
-        return ProxyAuthMetadata {
-            bearer_token,
-            ..Default::default()
-        };
-    }
-
-    let iap_jwt_assertion = headers
-        .get(&PROXY_HDR_IAP_JWT)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
-
-    let xfcc_raw = headers
-        .get(&PROXY_HDR_XFCC)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
-
-    let (xfcc_subject, xfcc_uri, xfcc_hash) = match xfcc_raw.as_deref() {
-        Some(raw) => parse_xfcc_fields(raw),
-        None => (None, None, None),
-    };
-
-    ProxyAuthMetadata {
-        iap_jwt_assertion,
-        xfcc_raw,
-        xfcc_subject,
-        xfcc_uri,
-        xfcc_hash,
-        bearer_token,
-    }
-}
-
 /// Inject verified mTLS client certificate identity attributes into request headers.
 ///
 /// Removes any pre-existing `x-vertebra-mtls-subject`, `x-client-ssl-san-uri`, and
@@ -669,23 +599,83 @@ pub fn inject_verified_client_identity_headers(headers: &mut HeaderMap, identity
     }
 }
 
-/// Inject parsed XFCC client identity fields from trusted proxy metadata into canonical headers.
-pub fn inject_xfcc_identity_headers(headers: &mut HeaderMap, auth: &ProxyAuthMetadata) {
-    if let Some(subject) = auth.xfcc_subject.as_deref()
+/// Strip untrusted proxy headers, inject trusted XFCC identity headers, and resolve effective
+/// client forwarding metadata in a single header-stripping pass.
+pub fn apply_ingress_proxy_headers(
+    headers: &mut HeaderMap,
+    raw_tcp_peer: SocketAddr,
+    secure: bool,
+    trusted_proxies: &TrustedProxyConfig,
+    proxy_headers: Option<&CompiledProxyHeaders>,
+) -> ProxyForwardingOutcome {
+    if let Some(ph) = proxy_headers {
+        let identity_trusted = ph.identity_trusted.is_trusted(raw_tcp_peer);
+        let forwarding_trusted = ph.trusted.is_trusted(raw_tcp_peer);
+        if !headers.is_empty() {
+            remove_proxy_headers(
+                headers,
+                !identity_trusted,
+                !forwarding_trusted && ph.strip_untrusted,
+            );
+        }
+        if identity_trusted {
+            inject_xfcc_from_headers(headers);
+        }
+        if forwarding_trusted {
+            return ph.apply_forwarding(headers, raw_tcp_peer, secure);
+        }
+        return ProxyForwardingOutcome {
+            effective_peer: raw_tcp_peer,
+            effective_secure: secure,
+        };
+    }
+
+    if trusted_proxies.is_trusted(raw_tcp_peer) {
+        inject_xfcc_from_headers(headers);
+    } else if !headers.is_empty() {
+        remove_proxy_headers(headers, true, !trusted_proxies.trusted_cidrs.is_empty());
+    }
+
+    ProxyForwardingOutcome {
+        effective_peer: raw_tcp_peer,
+        effective_secure: secure,
+    }
+}
+
+fn inject_xfcc_from_headers(headers: &mut HeaderMap) {
+    let Some(xfcc_raw) = headers
+        .get(&PROXY_HDR_XFCC)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let (subject, uri, hash) = parse_xfcc_fields(xfcc_raw);
+    inject_xfcc_fields(headers, subject.as_deref(), uri.as_deref(), hash.as_deref());
+}
+
+fn inject_xfcc_fields(
+    headers: &mut HeaderMap,
+    subject: Option<&str>,
+    uri: Option<&str>,
+    hash: Option<&str>,
+) {
+    if let Some(subject) = subject
         && !subject.is_empty()
         && let Ok(val) = HeaderValue::from_str(subject)
     {
         headers.insert(PROXY_HDR_MTLS_SUBJECT, val);
     }
 
-    if let Some(uri) = auth.xfcc_uri.as_deref()
+    if let Some(uri) = uri
         && !uri.is_empty()
         && let Ok(val) = HeaderValue::from_str(uri)
     {
         headers.insert(PROXY_HDR_SAN_URI, val);
     }
 
-    if let Some(hash) = auth.xfcc_hash.as_deref()
+    if let Some(hash) = hash
         && !hash.is_empty()
         && let Ok(val) = HeaderValue::from_str(hash)
     {
@@ -1264,9 +1254,16 @@ mod tests {
             http::HeaderValue::from_static("Bearer ok"),
         );
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 443);
-        let meta =
-            normalize_trusted_proxy_headers(&mut headers, peer, &TrustedProxyConfig::default());
-        assert_eq!(meta.bearer_token.as_deref(), Some("ok"));
+        let outcome = apply_ingress_proxy_headers(
+            &mut headers,
+            peer,
+            false,
+            &TrustedProxyConfig::default(),
+            None,
+        );
+        assert_eq!(outcome.effective_peer, peer);
+        assert!(!outcome.effective_secure);
+        assert_eq!(headers[http::header::AUTHORIZATION], "Bearer ok");
         for name in [
             "x-goog-iap-jwt-assertion",
             "x-forwarded-client-cert",
@@ -1288,12 +1285,14 @@ mod tests {
             headers.append(name, http::HeaderValue::from_static("one"));
             headers.append(name, http::HeaderValue::from_static("two"));
         }
-        strip_untrusted_proxy_headers(
+        apply_ingress_proxy_headers(
             &mut headers,
             "192.0.2.1:8080".parse().unwrap(),
+            false,
             &TrustedProxyConfig {
                 trusted_cidrs: Vec::new(),
             },
+            None,
         );
         for name in &PROXY_IDENTITY_HEADERS {
             assert!(!headers.contains_key(name));
@@ -1329,7 +1328,7 @@ mod tests {
         let cfg = TrustedProxyConfig {
             trusted_cidrs: vec![IpCidr::parse("10.0.0.0/8").unwrap()],
         };
-        strip_untrusted_proxy_headers(&mut headers, untrusted, &cfg);
+        apply_ingress_proxy_headers(&mut headers, untrusted, false, &cfg, None);
 
         for name in [
             &PROXY_HDR_IAP_JWT,
@@ -1344,7 +1343,7 @@ mod tests {
         assert_eq!(headers["x-request-id"], "req-42");
 
         let mut empty = HeaderMap::new();
-        strip_untrusted_proxy_headers(&mut empty, untrusted, &cfg);
+        apply_ingress_proxy_headers(&mut empty, untrusted, false, &cfg, None);
         assert!(empty.is_empty());
     }
 
@@ -1375,7 +1374,7 @@ mod tests {
             ),
             SocketAddr::new(IpAddr::V6("fd00::1".parse::<Ipv6Addr>().unwrap()), 8443),
         ] {
-            strip_untrusted_proxy_headers(&mut headers, trusted_peer, &cfg);
+            apply_ingress_proxy_headers(&mut headers, trusted_peer, false, &cfg, None);
             for name in [
                 &PROXY_HDR_IAP_JWT,
                 &PROXY_HDR_XFCC,
@@ -1408,7 +1407,7 @@ mod tests {
         let cfg = TrustedProxyConfig {
             trusted_cidrs: vec![IpCidr::parse("10.0.0.0/8").unwrap()],
         };
-        strip_untrusted_proxy_headers(&mut headers, untrusted, &cfg);
+        apply_ingress_proxy_headers(&mut headers, untrusted, false, &cfg, None);
 
         for name in [
             "x-forwarded-for",
@@ -1419,6 +1418,18 @@ mod tests {
             assert!(!headers.contains_key(name), "expected {name} removed");
         }
         assert_eq!(headers["x-request-id"], "req-1");
+    }
+
+    #[test]
+    fn inject_xfcc_fields_skips_control_characters_and_empty_values() {
+        let mut headers = HeaderMap::new();
+        inject_xfcc_fields(
+            &mut headers,
+            Some("CN=bad\r\nvalue"),
+            Some(""),
+            Some("dead\nbeef"),
+        );
+        assert!(headers.is_empty());
     }
 
     #[test]

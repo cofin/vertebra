@@ -27,6 +27,7 @@ from vertebra.extensions.sqlalchemy.store import SQLAlchemyStore
 from vertebra.extensions.sqlspec.store import SQLSpecStore
 from vertebra.framework.middleware import MiddlewareProtocol
 from vertebra.framework.security import AuthSession, KVSessionStore
+from vertebra.framework.security.sessions import MemorySessionStore
 from vertebra.framework.sessions import ServerSideSessionMiddleware
 from vertebra.framework.stores import KeyValueStoreProtocol, MemoryStore, NamespacedStore, StoresPlugin
 from vertebra.testing import AsyncTestClient, SyncTestClient
@@ -938,7 +939,7 @@ async def test_kv_session_store_concurrent_creates_preserve_account_index(mode: 
     for idx in range(session_count):
         assert await stores[0].get(f"sid-{idx}") is None
     for store_instance in stores:
-        assert store_instance._account_locks == {}
+        assert store_instance._locks.active_entries() == {}
 
 
 @pytest.mark.parametrize("multi_worker", [False, True])
@@ -1179,3 +1180,18 @@ async def test_kv_session_store_read_only_listing_cas_release_and_cross_loop_loc
     t2.join()
     listed = await shared_loop_store.list_for_account("acct-cross-loop")
     assert {item.session_id for item in listed} == {"sid-loop-1", "sid-loop-2"}
+
+
+async def test_memory_session_store_bounded_heap_pruning_and_purge_expired() -> None:
+    """MemorySessionStore prunes via heap heads without scanning 5,000 live sessions and reports exact purge counts."""
+    now = [datetime(2026, 12, 17, 0, 0, tzinfo=UTC)]
+    store = MemorySessionStore(clock=lambda: now[0])
+    for idx in range(5000):
+        await store.create(_make_auth_session(f"live-sid-{idx}", "acct-live", now[0], ttl=timedelta(hours=2)))
+    for idx in range(6):
+        await store.create(_make_auth_session(f"exp-sid-{idx}", "acct-exp", now[0], ttl=timedelta(seconds=30)))
+
+    now[0] = now[0] + timedelta(seconds=45)
+    assert await store.purge_expired() == 6
+    assert len(store._sessions) == 5000
+    assert await store.list_for_account("acct-exp") == ()

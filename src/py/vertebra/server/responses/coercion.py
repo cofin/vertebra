@@ -2,6 +2,7 @@
 
 import functools
 import inspect
+import logging
 from collections.abc import AsyncIterable, Buffer, Callable, Coroutine
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -15,11 +16,19 @@ from vertebra._vertebra import (
     TopicSubscription,
     submit_batch_raw,
 )
-from vertebra.framework.exceptions import NotFoundException, get_exception_handler
+from vertebra.framework.exceptions import (
+    BeforeSendHookHandler,
+    HTTPException,
+    NotFoundException,
+    ValidationException,
+    get_exception_handler,
+)
 from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     apply_before_send_async,
     apply_before_send_sync,
+    apply_observation_before_send_async,
+    apply_observation_before_send_sync,
     handle_exception_async,
     handle_exception_sync,
     prepare_response_coercer,
@@ -32,11 +41,13 @@ from vertebra.server.responses.background import (
     _invoke_on_complete,
     _is_queued_background_task,
     _notify_direct_submit_async,
+    _notify_direct_submit_from_box,
     _run_after_special_dispatch,
     _run_background_tasks_async,
     _run_background_tasks_sync,
     _run_or_schedule_coro,
     _schedule_coros,
+    _set_status_box,
 )
 from vertebra.server.responses.media import (
     _DEFAULT_CONTENT_TYPE,
@@ -67,6 +78,7 @@ from vertebra.server.responses.streaming import (
 )
 from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.storage.streaming import StreamingStorageResponse
+from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.concurrency import run_async
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
 
@@ -78,6 +90,7 @@ if TYPE_CHECKING:
 __all__ = (
     "_DEFAULT_EXCEPTION_CONTEXT",
     "_RETURN_KIND_BYTES",
+    "_RETURN_KIND_CACHE",
     "_RETURN_KIND_CACHE_MAX",
     "_RETURN_KIND_DIRECT_SUBMIT",
     "_RETURN_KIND_OTHER",
@@ -88,11 +101,14 @@ __all__ = (
     "_build_route_exception_context",
     "_classify_return_type",
     "_coerce_response",
+    "_combine_raw_headers",
     "_direct_submit_status",
     "_dispatch_special_return",
+    "_dispatch_sync_native_result",
     "_format_default_native_error",
     "_has_custom_not_found",
     "_materialize_response",
+    "_observe_native_coro",
     "_run_before_send_sync",
     "_runs_before_send",
     "_submit_coerced",
@@ -130,8 +146,12 @@ _BASE_RETURN_KINDS: Final = {
 }
 
 
-@functools.lru_cache(maxsize=_RETURN_KIND_CACHE_MAX)
-def _cached_return_kind(raw_type: type[Any]) -> int:
+_RETURN_KIND_CACHE: Final[CopyOnWriteBoundedCache[type[Any], int]] = CopyOnWriteBoundedCache(
+    maxsize=_RETURN_KIND_CACHE_MAX,
+)
+
+
+def _compute_return_kind(raw_type: type[Any]) -> int:
     """Classify nominal types only. Dynamic response attributes need an instance check."""
     if issubclass(raw_type, _RAW_BUFFER_TYPES):
         return _RETURN_KIND_BYTES
@@ -145,10 +165,152 @@ def _cached_return_kind(raw_type: type[Any]) -> int:
 
 
 def _classify_return_type(raw_type: type[Any]) -> int:
-    """Avoid invoking user metaclass equality and hash functions on response objects."""
-    if type(raw_type) is not type:
-        return _cached_return_kind.__wrapped__(raw_type)
-    return _BASE_RETURN_KINDS.get(raw_type) or _cached_return_kind(cast("Any", raw_type))
+    """Classify a return value type using a lock-free CoW cache for identity-safe metaclasses."""
+    meta: Any = type(raw_type)
+    if meta is type:
+        base_kind = _BASE_RETURN_KINDS.get(raw_type)
+        if base_kind is not None:
+            return base_kind
+    elif meta.__hash__ is not type.__hash__ or meta.__eq__ is not type.__eq__:
+        return _compute_return_kind(raw_type)
+    cached = _RETURN_KIND_CACHE.get(raw_type)
+    if cached is not None:
+        return cached
+    return _RETURN_KIND_CACHE.set(raw_type, _compute_return_kind(raw_type))
+
+
+def _combine_raw_headers(base: bytes | None, extra: bytes | None) -> bytes | None:
+    """Concatenate optional compact binary header frames for ``submit_batch_raw``."""
+    if extra is None:
+        return base
+    if base is None:
+        return extra
+    return base + extra
+
+
+async def _observe_native_coro(
+    coro: Coroutine[Any, Any, Any],
+    request: Request,
+    default_status: int,
+    hooks: tuple[BeforeSendHookHandler, ...],
+) -> Any:
+    """Await a native coroutine and invoke zero-header observation hooks with its resolved status."""
+    try:
+        raw = await coro
+    except Exception as exc:
+        if isinstance(exc, HTTPException):
+            status = exc.status_code
+        elif isinstance(exc, msgspec.ValidationError):
+            status = ValidationException.status_code
+        else:
+            status = 500
+        try:
+            apply_observation_before_send_sync(request, status, hooks)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Observation before_send hook failed while handling error for request %s",
+                request.request_id,
+            )
+        raise
+    if isinstance(raw, Response):
+        status = raw.status
+    elif raw is None or type(raw) in _PLAIN_RETURN_TYPES:
+        status = default_status
+    else:
+        status = _direct_submit_status(raw, default_status)
+    apply_observation_before_send_sync(request, status, hooks)
+    return raw
+
+
+def _dispatch_sync_native_result(
+    raw: Any,
+    request: Request,
+    req_id: int,
+    status: int,
+    content_type: ResponseContentType,
+    effective_ctx: ExceptionDispatchContext,
+    raw_batch: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]],
+    scheduler: "EventLoopPool | None",
+    *,
+    submit: Callable[[Any], None],
+    submit_raw: Callable[..., None],
+    submit_batch: Callable[[Any], None],
+) -> None:
+    """Submit a synchronous native handler result, keeping observation-only hooks on ``raw_batch``."""
+    kind = _classify_return_type(type(raw))
+    if (
+        effective_ctx.has_mutating_before_send or effective_ctx.has_async_observation_before_send
+    ) and _runs_before_send(raw):
+        _submit_with_before_send(
+            _apply_content_type(raw, req_id, status, content_type, effective_ctx.type_encoders),
+            request,
+            req_id,
+            status,
+            effective_ctx,
+            submit,
+            scheduler,
+        )
+        return
+    obs_hooks = effective_ctx.observation_before_send
+    if kind in (_RETURN_KIND_BYTES, _RETURN_KIND_STR):
+        body = raw.encode("utf-8") if kind == _RETURN_KIND_STR else raw
+        raw_header = content_type.raw_header
+        if obs_hooks:
+            raw_header = _combine_raw_headers(
+                raw_header, apply_observation_before_send_sync(request, status, obs_hooks)
+            )
+        raw_batch.append((req_id, status, body) if raw_header is None else (req_id, status, body, raw_header))
+        return
+    if kind == _RETURN_KIND_RESPONSE:
+        if raw.request_id == 0:
+            raw.request_id = req_id
+        if obs_hooks:
+            submit(_run_before_send_sync(raw, request, effective_ctx))
+        else:
+            submit(raw)
+        return
+    if kind == _RETURN_KIND_DIRECT_SUBMIT or (kind == _RETURN_KIND_OTHER and _is_potential_special_return(raw)):
+        if obs_hooks and _runs_before_send(raw):
+            _submit_with_before_send(
+                _apply_content_type(raw, req_id, status, content_type, effective_ctx.type_encoders),
+                request,
+                req_id,
+                status,
+                effective_ctx,
+                submit,
+                scheduler,
+            )
+            return
+        if raw_batch:
+            submit_batch(raw_batch)
+            raw_batch.clear()
+        status_box = [_direct_submit_status(raw, status)]
+        direct_complete = (
+            functools.partial(_notify_direct_submit_from_box, effective_ctx, request, status_box)
+            if effective_ctx.before_send
+            else None
+        )
+        _submit_coerced(
+            raw,
+            req_id,
+            submit,
+            submit_raw,
+            status_code=status,
+            type_encoders=effective_ctx.type_encoders,
+            scheduler=scheduler,
+            on_complete=direct_complete,
+            before_send_ctx=effective_ctx if effective_ctx.before_send else None,
+            request=request if effective_ctx.before_send else None,
+            on_status=functools.partial(_set_status_box, status_box),
+        )
+        return
+    body = content_type.encode_body(raw, effective_ctx.type_encoders)
+    encoded_header = content_type.encoded_header
+    if obs_hooks:
+        obs_header = apply_observation_before_send_sync(request, status, obs_hooks)
+        if obs_header is not None:
+            encoded_header = encoded_header + obs_header
+    raw_batch.append((req_id, status, body, encoded_header))
 
 
 _DEFAULT_EXCEPTION_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()
@@ -205,7 +367,8 @@ def _build_route_exception_context(
 def _has_custom_not_found(ctx: ExceptionDispatchContext) -> bool:
     """Return True when unmatched requests need the exception policy instead of the raw 404 fast path."""
     return (
-        bool(ctx.before_send)
+        ctx.has_mutating_before_send
+        or ctx.has_async_observation_before_send
         or bool(ctx.after_exception)
         or get_exception_handler(ctx.exception_handlers, _SYNTHETIC_NOT_FOUND) is not None
     )
@@ -662,25 +825,40 @@ async def _await_async_item(
 ) -> None:
     """Await a pre-invoked handler coroutine and submit its response or policy error response."""
     ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
+    obs_hooks = ctx.observation_before_send
+    has_mutating = ctx.has_mutating_before_send
     try:
         raw = await coro
         raw_type = type(raw)
         if (
             (raw_type is dict or raw_type is list)
-            and not ctx.before_send
+            and not has_mutating
             and (content_type is None or content_type.raw is None)
         ):
-            if active_submit_raw is None:
-                active_submit(
-                    _coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders)
-                )
-            else:
+            if active_submit_raw is not None:
                 encoded = (
                     encode_json_bytes_with_encoders(raw, ctx.type_encoders)
                     if ctx.type_encoders
                     else _DEFAULT_JSON_ENCODE(raw)
                 )
-                active_submit_raw(request_id, status_code, encoded, _JSON_CONTENT_TYPE_COMPACT)
+                header_bytes = _JSON_CONTENT_TYPE_COMPACT
+                if obs_hooks:
+                    resolved_target = (
+                        err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                    )
+                    obs_headers = await apply_observation_before_send_async(resolved_target, status_code, obs_hooks)
+                    if obs_headers is not None:
+                        header_bytes = header_bytes + obs_headers
+                active_submit_raw(request_id, status_code, encoded, header_bytes)
+                return
+            if obs_hooks:
+                resolved_target = (
+                    err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                )
+                response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
+                active_submit(await _run_before_send_async(response, resolved_target, ctx))
+                return
+            active_submit(_coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders))
             return
         if _is_background_response(raw):
             await _submit_background_response_async(
@@ -695,26 +873,66 @@ async def _await_async_item(
                 err_path=err_path,
             )
             return
-        if content_type is not None and content_type.raw is not None:
+        if (has_mutating or active_submit_raw is None) and content_type is not None and content_type.raw is not None:
             raw = _apply_content_type(raw, request_id, status_code, content_type, ctx.type_encoders)
-        if ctx.before_send and _runs_before_send(raw):
+        if has_mutating and _runs_before_send(raw):
             resolved_target = (
                 err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
             )
             response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
             active_submit(await _run_before_send_async(response, resolved_target, ctx))
             return
-        if active_submit_raw is not None:
-            if isinstance(raw, _RAW_BUFFER_TYPES):
-                active_submit_raw(request_id, status_code, raw)
-                return
-            if isinstance(raw, str):
-                active_submit_raw(request_id, status_code, raw.encode("utf-8"))
-                return
         if isinstance(raw, Response):
             if raw.request_id == 0:
                 raw.request_id = request_id
+            if obs_hooks:
+                resolved_target = (
+                    err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                )
+                active_submit(await _run_before_send_async(raw, resolved_target, ctx))
+                return
             active_submit(raw)
+            return
+        if active_submit_raw is not None:
+            if isinstance(raw, _RAW_BUFFER_TYPES):
+                obs_headers = None
+                if obs_hooks:
+                    resolved_target = (
+                        err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                    )
+                    obs_headers = await apply_observation_before_send_async(resolved_target, status_code, obs_hooks)
+                combined_hdr = _combine_raw_headers(
+                    content_type.raw_header if content_type is not None else None,
+                    obs_headers,
+                )
+                if combined_hdr is not None:
+                    active_submit_raw(request_id, status_code, raw, combined_hdr)
+                else:
+                    active_submit_raw(request_id, status_code, raw)
+                return
+            if isinstance(raw, str):
+                obs_headers = None
+                if obs_hooks:
+                    resolved_target = (
+                        err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                    )
+                    obs_headers = await apply_observation_before_send_async(resolved_target, status_code, obs_hooks)
+                combined_hdr = _combine_raw_headers(
+                    content_type.raw_header if content_type is not None else None,
+                    obs_headers,
+                )
+                encoded_str = raw.encode("utf-8")
+                if combined_hdr is not None:
+                    active_submit_raw(request_id, status_code, encoded_str, combined_hdr)
+                else:
+                    active_submit_raw(request_id, status_code, encoded_str)
+                return
+        if obs_hooks and _is_potential_special_return(raw) and _runs_before_send(raw):
+            resolved_target = (
+                err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+            )
+            response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
+            active_submit(await _run_before_send_async(response, resolved_target, ctx))
             return
         resolved_special_target = (
             (err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path))
@@ -745,16 +963,30 @@ async def _await_async_item(
             return
         if active_submit_raw is not None:
             encoded = (
-                encode_json_bytes_with_encoders(raw, ctx.type_encoders)
-                if ctx.type_encoders
-                else _DEFAULT_JSON_ENCODE(raw)
+                content_type.encode_body(raw, ctx.type_encoders)
+                if content_type is not None
+                else (
+                    encode_json_bytes_with_encoders(raw, ctx.type_encoders)
+                    if ctx.type_encoders
+                    else _DEFAULT_JSON_ENCODE(raw)
+                )
             )
-            active_submit_raw(request_id, status_code, encoded, _JSON_CONTENT_TYPE_COMPACT)
-            if ctx.before_send:
+            base_hdr = content_type.encoded_header if content_type is not None else _JSON_CONTENT_TYPE_COMPACT
+            if obs_hooks:
                 resolved_target = (
                     err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
                 )
-                await _notify_direct_submit_async(ctx, resolved_target, status_code)
+                obs_headers = await apply_observation_before_send_async(resolved_target, status_code, obs_hooks)
+                if obs_headers is not None:
+                    base_hdr = base_hdr + obs_headers
+            active_submit_raw(request_id, status_code, encoded, base_hdr)
+            return
+        if obs_hooks:
+            resolved_target = (
+                err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+            )
+            response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
+            active_submit(await _run_before_send_async(response, resolved_target, ctx))
             return
         active_submit(_coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders))
         if ctx.before_send:

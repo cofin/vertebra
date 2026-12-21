@@ -898,7 +898,6 @@ async def test_service_unlink_stages_retry_when_stored_tokens_cannot_be_decrypte
         assert outcome_tampered.provider_account_id == linked_tampered.provider_account_id
         assert outcome_tampered.revocation_failed is True
         assert stub.revoke_calls == []
-
         retries = {r.provider_account_id: r for r in await v1_service.list_revocation_retries(account_id="acct-1")}
         assert retries[linked_tampered.provider_account_id].last_error == "token_decryption_failed"
         assert retries[linked_tampered.provider_account_id].protected == corrupted_protected
@@ -908,3 +907,110 @@ async def test_service_unlink_stages_retry_when_stored_tokens_cannot_be_decrypte
 
     with pytest.raises(ValueError):
         OAuthLinkProof(account_id="acct\x7f1", purpose="oauth-link", security_epoch=0)
+
+
+async def test_memory_oauth_account_store_indexed_operations_at_scale() -> None:
+    """MemoryOAuthAccountStore indexes lookups, unlinks, and provisioning across 1,000 linked accounts."""
+    store = MemoryOAuthAccountStore(login_method_counts={f"account-{i}": 1 for i in range(1, 501)})
+    protector = AESGCMSecretProtector(SecretProtectorKey(key_version="v1", key=b"\x33" * 32))
+    for i in range(1000):
+        identity = OAuthIdentity(issuer=_ISSUER, subject=f"sub-{i}")
+        outcome = await store.login(
+            "oidc",
+            identity,
+            protected_tokens=protector.protect(f"tok-{i}".encode(), associated_data=b"oauth"),
+            scopes=frozenset({"openid"}),
+            now=_NOW,
+        )
+        assert outcome.provisioned is True
+        assert outcome.tokens_retained is True
+
+    target_identity = OAuthIdentity(issuer=_ISSUER, subject="sub-750")
+    login_again = await store.login("oidc", target_identity, now=_NOW)
+    assert login_again.provisioned is False
+    account_id = login_again.linked.account_id
+
+    tokens = await store.get_tokens(account_id, "oidc", "sub-750")
+    assert tokens is not None
+    resolved = await store.resolve_provider_account(account_id, "oidc", "sub-750")
+    assert resolved is not None and resolved.account_id == account_id
+    listed = await store.list_for_account(account_id)
+    assert len(listed) == 1 and listed[0].subject == "sub-750"
+
+    unlinked = await store.unlink(account_id, "oidc", "sub-750", require_remaining=False, now=_NOW)
+    assert unlinked.status is UnlinkStatus.UNLINKED
+    assert await store.get_tokens(account_id, "oidc", "sub-750") is None
+    assert await store.list_for_account(account_id) == ()
+
+
+def test_oauth_account_service_refresh_lock_across_sequential_event_loops() -> None:
+    """OAuthAccountService.refresh works across sequential asyncio.run() loops without cross-loop lock errors."""
+    stub = _OAuthHTTPStub()
+
+    async def issue(identity: OAuthIdentity, context: OAuthContext) -> str:
+        _ = (identity, context)
+        return "sess"
+
+    client = OAuthClient(
+        {"oidc": _make_provider()},
+        MemoryOAuthTransactionStore(),
+        issue,
+        client=stub,
+        clock=_NOW.timestamp,
+    )
+    store = MemoryOAuthAccountStore(login_method_counts={"acct-loop": 1})
+    protector = AESGCMSecretProtector(SecretProtectorKey(key_version="v1", key=b"\x44" * 32))
+    service = OAuthAccountService(store, protector=protector, oauth_client=client, clock=lambda: _NOW)
+
+    async def _seed_and_refresh_first() -> ProviderTokenSet:
+        await service.link(
+            "acct-loop",
+            "oidc",
+            OAuthIdentity(issuer=_ISSUER, subject="sub-loop"),
+            proof=OAuthLinkProof(account_id="acct-loop", purpose="oauth-link", security_epoch=0),
+            tokens=ProviderTokenSet(access_token="acc-0", refresh_token="ref-0", scope="openid"),
+        )
+        return await service.refresh("acct-loop", "oidc", "sub-loop")
+
+    async def _refresh_second() -> ProviderTokenSet:
+        try:
+            return await service.refresh("acct-loop", "oidc", "sub-loop")
+        finally:
+            await client.aclose()
+
+    first = asyncio.run(_seed_and_refresh_first())
+    second = asyncio.run(_refresh_second())
+    assert first.access_token == "rotated-access-token"
+    assert second.access_token == "rotated-access-token"
+    assert len(stub.refresh_calls) == 2
+
+
+async def test_memory_oauth_account_store_multi_issuer_link_and_unlink() -> None:
+    """MemoryOAuthAccountStore retains sibling issuers sharing (account_id, provider, subject) across unlink."""
+    store = MemoryOAuthAccountStore(login_method_counts={"acct-multi": 1})
+    link_a = await store.link(
+        "acct-multi",
+        "oidc",
+        OAuthIdentity(issuer="https://issuer-a.example", subject="shared-sub"),
+        now=_NOW,
+    )
+    link_b = await store.link(
+        "acct-multi",
+        "oidc",
+        OAuthIdentity(issuer="https://issuer-b.example", subject="shared-sub"),
+        now=_NOW,
+    )
+    assert link_a.provider_account_id != link_b.provider_account_id
+    assert {item.issuer for item in await store.list_for_account("acct-multi")} == {
+        "https://issuer-a.example",
+        "https://issuer-b.example",
+    }
+
+    first_unlink = await store.unlink("acct-multi", "oidc", "shared-sub", require_remaining=True, now=_NOW)
+    assert first_unlink.status is UnlinkStatus.UNLINKED
+    remaining = await store.list_for_account("acct-multi")
+    assert [item.issuer for item in remaining] == ["https://issuer-b.example"]
+
+    second_unlink = await store.unlink("acct-multi", "oidc", "shared-sub", require_remaining=True, now=_NOW)
+    assert second_unlink.status is UnlinkStatus.UNLINKED
+    assert await store.list_for_account("acct-multi") == ()

@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -473,6 +474,41 @@ class _ItemSchema(msgspec.Struct, frozen=True, gc=False):
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_first_dict_completes_statement(mode: Literal["sync", "async"]) -> None:
+    """First-row projection preserves later errors, RETURNING effects and duplicate-column semantics."""
+    driver = SyncSQLiteDriver() if mode == "sync" else AsyncSQLiteDriver()
+    try:
+        sql = "SELECT 1 AS n, 2 AS n UNION ALL SELECT 3, 4"
+        assert await settle(mode, driver.select_one(sql)) == {"n": 2}
+        assert await settle(mode, driver.select_one_or_none(sql, schema_type=dict)) == {"n": 2}
+        assert await settle(mode, driver.select(sql)) == [{"n": 2}, {"n": 4}]
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)"))
+        result = await settle(mode, driver.select_one("INSERT INTO items VALUES (1), (2), (3) RETURNING id"))
+        assert result == {"id": 1}
+        assert driver.lastrowid == 3
+        assert await settle(mode, driver.select_value("SELECT count(*) FROM items")) == 3
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("method_name", ["select_one", "select_one_or_none"])
+async def test_sqlite_first_dict_propagates_late_error(
+    mode: Literal["sync", "async"],
+    method_name: Literal["select_one", "select_one_or_none"],
+) -> None:
+    """First-row projection still drains trailing rows and surfaces later SQLite errors."""
+    driver = SyncSQLiteDriver() if mode == "sync" else AsyncSQLiteDriver()
+    try:
+        late_error = "SELECT 1 AS n UNION ALL SELECT abs(-9223372036854775808)"
+        method = getattr(driver, method_name)
+        with pytest.raises(DatabaseError, match="integer overflow"):
+            await settle(mode, method(late_error))
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_driver_single_call_dispatch_and_hydration(mode: Literal["sync", "async"]) -> None:
     """Each SQLite driver query method dispatches through one bound native client call."""
     client_cls: Any = {"sync": SyncSQLiteClient, "async": AsyncSQLiteClient}[mode]
@@ -499,14 +535,13 @@ async def test_sqlite_driver_single_call_dispatch_and_hydration(mode: Literal["s
             "id": 1,
             "label": "alpha",
         }
-        assert counter.calls == ["fetch_dicts"]
+        assert counter.calls == ["fetch_dict"]
 
         counter.calls.clear()
-        assert await settle(mode, driver.select_one_or_none("SELECT id, label FROM items WHERE id = ?", (1,))) == {
-            "id": 1,
-            "label": "alpha",
-        }
-        assert counter.calls == ["fetch_dicts"]
+        assert await settle(
+            mode, driver.select_one_or_none("SELECT id, label FROM items WHERE id = ?", (1,), schema_type=dict)
+        ) == {"id": 1, "label": "alpha"}
+        assert counter.calls == ["fetch_dict"]
 
         counter.calls.clear()
         assert await settle(mode, driver.select_value("SELECT label FROM items WHERE id = ?", (1,))) == "alpha"
@@ -532,7 +567,7 @@ async def test_sqlite_driver_single_call_dispatch_and_hydration(mode: Literal["s
             mode,
             driver.select("SELECT id, label FROM items ORDER BY id", schema_type=_ItemSchema),
         ) == [_ItemSchema(id=1, label="alpha")]
-        assert counter.calls == ["fetch_rows"]
+        assert counter.calls == ["fetch_structs"]
 
         counter.calls.clear()
         assert await settle(
@@ -723,11 +758,13 @@ def test_sqlite_driver_base_mro_slots_and_direct_bound_methods() -> None:
     try:
         assert sync_driver._client is not None
         assert async_driver._client is not None
+        assert sync_driver._fetch_dict == sync_driver._client.fetch_dict
         assert sync_driver._fetch_dicts == sync_driver._client.fetch_dicts
         assert sync_driver._fetch_rows == sync_driver._client.fetch_rows
         assert sync_driver._fetch_value == sync_driver._client.fetch_value
         assert sync_driver._run_dml == sync_driver._client.execute_dml
         assert sync_driver.cursor == sync_driver._client.cursor
+        assert async_driver._fetch_dict == async_driver._client.fetch_dict
         assert async_driver._fetch_dicts == async_driver._client.fetch_dicts
         assert async_driver._fetch_rows == async_driver._client.fetch_rows
         assert async_driver._fetch_value == async_driver._client.fetch_value
@@ -1246,11 +1283,25 @@ def test_sqlite_driver_open_in_memory_and_loose_config_coercion(
         in_transaction = False
         last_statement_rowid: int | None = None
 
+        def fetch_dict(self, sql: str, params: Any = None) -> Any:
+            return None
+
         def fetch_dicts(self, sql: str, params: Any = None) -> Any:
             return []
 
-        def fetch_rows(self, sql: str, params: Any = None) -> Any:
-            return ([], ())
+        def fetch_rows(self, sql: str, params: Any = None, *, list_names: bool = False) -> Any:
+            return ([], [] if list_names else ())
+
+        def fetch_structs(
+            self,
+            sql: str,
+            params: Any,
+            schema_type: type[Any],
+            *,
+            json_decode_mode: str = "decode",
+            return_raw_on_mismatch: bool = False,
+        ) -> Any:
+            return []
 
         def fetch_value(self, sql: str, params: Any = None) -> Any:
             return None
@@ -1359,3 +1410,178 @@ def test_sqlite_config_shared_in_memory_uri_parsing(
     assert cfg.path == expected_path
     assert cfg.is_in_memory is True
     assert (cfg.pool_key() is not None) is expect_shared_pool_key
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_select_routes_msgspec_struct_and_single_row_hydration(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`select(schema_type=Struct)` uses native `fetch_structs` and `select_one*` hydrates only one row."""
+
+    class ItemStruct(msgspec.Struct, frozen=True, gc=False):
+        id: int
+        name: str
+
+    @dataclass(frozen=True)
+    class ItemData:
+        id: int
+        name: str
+
+    driver_cls: Any = SyncSQLiteDriver if mode == "sync" else AsyncSQLiteDriver
+    driver = driver_cls(SQLiteConfig(path=":memory:"))
+    try:
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER, name TEXT)"))
+        await settle(mode, driver.execute_many("INSERT INTO items VALUES (?, ?)", [(1, "a"), (2, "b"), (3, "c")]))
+
+        fetch_structs_calls = 0
+        orig_fetch_structs = driver._fetch_structs
+
+        def _spy_fetch_structs(*args: Any, **kwargs: Any) -> Any:
+            nonlocal fetch_structs_calls
+            fetch_structs_calls += 1
+            return orig_fetch_structs(*args, **kwargs)
+
+        monkeypatch.setattr(driver, "_fetch_structs", _spy_fetch_structs)
+        structs = await settle(mode, driver.select("SELECT id, name FROM items ORDER BY id", schema_type=ItemStruct))
+        assert fetch_structs_calls == 1
+        assert structs == [ItemStruct(1, "a"), ItemStruct(2, "b"), ItemStruct(3, "c")]
+
+        extra_col = await settle(
+            mode, driver.select("SELECT id, name, 99 AS extra FROM items ORDER BY id", schema_type=ItemStruct)
+        )
+        assert fetch_structs_calls == 2
+        assert extra_col == [ItemStruct(1, "a"), ItemStruct(2, "b"), ItemStruct(3, "c")]
+
+        dc_rows = await settle(mode, driver.select("SELECT id, name FROM items ORDER BY id", schema_type=ItemData))
+        assert fetch_structs_calls == 2
+        assert dc_rows == [ItemData(1, "a"), ItemData(2, "b"), ItemData(3, "c")]
+
+        hydrated_lengths: list[int] = []
+        orig_hydrate = driver_cls.hydrate_rows
+
+        def _spy_hydrate(self_drv: Any, rows: Any, cols: Any, schema_type: Any = None) -> Any:
+            hydrated_lengths.append(len(rows))
+            return orig_hydrate(self_drv, rows, cols, schema_type)
+
+        monkeypatch.setattr(driver_cls, "hydrate_rows", _spy_hydrate)
+        first = await settle(mode, driver.select_one("SELECT id, name FROM items ORDER BY id", schema_type=ItemStruct))
+        first_opt = await settle(
+            mode, driver.select_one_or_none("SELECT id, name FROM items ORDER BY id", schema_type=ItemData)
+        )
+        assert first == ItemStruct(1, "a")
+        assert first_opt == ItemData(1, "a")
+        assert hydrated_lengths == [1, 1]
+    finally:
+        await settle(mode, driver.close())
+
+
+class _SqliteInnerStruct(msgspec.Struct, frozen=True):
+    x: int
+
+
+class _SqliteRenamedStruct(msgspec.Struct, frozen=True, rename="camel"):
+    item_id: int
+
+
+class _SqliteNestedStruct(msgspec.Struct, frozen=True):
+    inner: _SqliteInnerStruct
+
+
+class _SqliteStrictStruct(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    id: int
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_select_returning_mismatch_executes_once(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`INSERT ... RETURNING` with mismatched columns hydrates from the single `fetch_structs` execution."""
+
+    class ItemStruct(msgspec.Struct, frozen=True):
+        id: int
+        name: str
+
+    driver_cls: Any = SyncSQLiteDriver if mode == "sync" else AsyncSQLiteDriver
+    driver = driver_cls(SQLiteConfig(path=":memory:"))
+    try:
+        await settle(mode, driver.execute("CREATE TABLE items (id INTEGER, name TEXT)"))
+        fetch_structs_calls: list[bool] = []
+        fetch_rows_calls = 0
+        orig_fetch_structs = driver._fetch_structs
+        orig_fetch_rows = driver._fetch_rows
+
+        def _spy_structs(*args: Any, **kwargs: Any) -> Any:
+            fetch_structs_calls.append(bool(kwargs.get("return_raw_on_mismatch")))
+            return orig_fetch_structs(*args, **kwargs)
+
+        def _spy_rows(*args: Any, **kwargs: Any) -> Any:
+            nonlocal fetch_rows_calls
+            fetch_rows_calls += 1
+            return orig_fetch_rows(*args, **kwargs)
+
+        monkeypatch.setattr(driver, "_fetch_structs", _spy_structs)
+        monkeypatch.setattr(driver, "_fetch_rows", _spy_rows)
+        inserted = await settle(
+            mode,
+            driver.select(
+                "INSERT INTO items VALUES (1, 'once') RETURNING id, name, 99 AS extra",
+                schema_type=ItemStruct,
+            ),
+        )
+        assert inserted == [ItemStruct(1, "once")]
+        assert fetch_structs_calls == [True]
+        assert fetch_rows_calls == 0
+        assert await settle(mode, driver.select_value("SELECT count(*) FROM items")) == 1
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("schema_type", "raw_result", "expected"),
+    [
+        pytest.param(_SqliteRenamedStruct, ([(5,)], ("itemId",)), [_SqliteRenamedStruct(item_id=5)], id="renamed"),
+        pytest.param(
+            _SqliteNestedStruct,
+            ([({"x": 2},)], ("inner",)),
+            [_SqliteNestedStruct(inner=_SqliteInnerStruct(x=2))],
+            id="nested",
+        ),
+        pytest.param(_SqliteStrictStruct, ([(8,)], ("id",)), [_SqliteStrictStruct(id=8)], id="forbid-unknown"),
+    ],
+)
+async def test_sqlite_select_skips_fetch_structs_for_ineligible_schemas(
+    mode: Literal["sync", "async"],
+    schema_type: type[Any],
+    raw_result: tuple[list[tuple[Any, ...]], tuple[str, ...]],
+    expected: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Renamed, nested, and forbid_unknown_fields structs bypass SQLite native `fetch_structs`."""
+    driver_cls: Any = SyncSQLiteDriver if mode == "sync" else AsyncSQLiteDriver
+    driver = driver_cls(SQLiteConfig(path=":memory:"))
+    try:
+        rows_calls = 0
+
+        def _forbid_structs(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("fetch_structs must not be called")
+
+        def _fake_rows(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal rows_calls
+            rows_calls += 1
+            if mode == "async":
+
+                async def _coro() -> Any:
+                    return raw_result
+
+                return _coro()
+            return raw_result
+
+        monkeypatch.setattr(driver, "_fetch_structs", _forbid_structs)
+        monkeypatch.setattr(driver, "_fetch_rows", _fake_rows)
+        assert await settle(mode, driver.select("SELECT 1", schema_type=schema_type)) == expected
+        assert rows_calls == 1
+    finally:
+        await settle(mode, driver.close())

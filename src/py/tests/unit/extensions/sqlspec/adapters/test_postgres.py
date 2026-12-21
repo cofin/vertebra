@@ -26,15 +26,22 @@ from vertebra.extensions.sqlspec.adapters import (
 from vertebra.extensions.sqlspec.adapters import (
     PostgresSyncDriver as SQLSpecPostgresSyncDriver,
 )
+from vertebra.extensions.sqlspec.adapters.databricks.driver import DatabricksAsyncDriver, DatabricksSyncDriver
+from vertebra.extensions.sqlspec.adapters.datafusion.driver import DataFusionAsyncDriver, DataFusionSyncDriver
+from vertebra.extensions.sqlspec.adapters.db2.driver import DB2AsyncDriver, DB2SyncDriver
+from vertebra.extensions.sqlspec.adapters.mssql.driver import MSSQLAsyncDriver, MSSQLSyncDriver
+from vertebra.extensions.sqlspec.adapters.mysql.driver import MySQLAsyncDriver, MySQLSyncDriver
 from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleAsyncConfig,
     OracleSyncConfig,
 )
+from vertebra.extensions.sqlspec.adapters.oracle.driver import OracleAsyncDriver, OracleSyncDriver
 from vertebra.extensions.sqlspec.adapters.postgres import (
     PostgresConnectionParams,
     PostgresDriverFeatures,
     PostgresPoolParams,
 )
+from vertebra.extensions.sqlspec.adapters.sybase.driver import SybaseAsyncDriver, SybaseSyncDriver
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 from vertebra.typing import ImproperConfigurationError
 
@@ -50,7 +57,7 @@ async def test_postgres_inherits_direct_cached_calls(mode: Literal["sync", "asyn
     native.execute_dml = make_call(return_value=(2, None))
     driver = driver_type(native)
     assert driver_type._cache_hit_callables is base._cache_hit_callables
-    fetch, dml, _ = driver._cache_hit_state
+    fetch, dml, *_ = driver._cache_hit_state
     assert fetch is native.execute_with_description
     assert dml is native.execute_dml
     assert await settle(mode, fetch("SELECT 7 AS n", ())) == ([(7,)], ("n",))
@@ -473,3 +480,123 @@ def test_postgres_session_reset_statement_rejects_invalid_values(
             dsn="postgresql://replica.internal:5432/app",
             driver_features_overrides={"session_reset_statement": invalid_statement},
         )
+
+
+@pytest.mark.parametrize(
+    "engine_name",
+    ["postgres", "mysql", "mssql", "db2", "sybase", "databricks", "datafusion", "oracle"],
+)
+async def test_newly_enabled_engines_hit_raw_select_executor(
+    mode: Literal["sync", "async"],
+    engine_name: str,
+) -> None:
+    """Verify warm `select()` and `select_one()` hit `_raw_select_executor` on all 8 newly enabled engines."""
+    drivers: dict[str, tuple[type[Any], type[Any]]] = {
+        "postgres": (SQLSpecPostgresSyncDriver, SQLSpecPostgresAsyncDriver),
+        "mysql": (MySQLSyncDriver, MySQLAsyncDriver),
+        "mssql": (MSSQLSyncDriver, MSSQLAsyncDriver),
+        "db2": (DB2SyncDriver, DB2AsyncDriver),
+        "sybase": (SybaseSyncDriver, SybaseAsyncDriver),
+        "databricks": (DatabricksSyncDriver, DatabricksAsyncDriver),
+        "datafusion": (DataFusionSyncDriver, DataFusionAsyncDriver),
+        "oracle": (OracleSyncDriver, OracleAsyncDriver),
+    }
+    is_async = mode == "async"
+    driver_cls = drivers[engine_name][1 if is_async else 0]
+    assert driver_cls._enable_raw_select_executor is True
+
+    class _RawSelectCursor:
+        def __init__(self) -> None:
+            self.description = (("n", None, None, None, None, None, None),)
+            self.rowcount = 1
+            self.lastrowid = None
+
+        def execute(self, _sql: str, _params: Any = None) -> None:
+            return None
+
+        def fetchall(self) -> list[tuple[int]]:
+            return [(7,)]
+
+        def close(self) -> None:
+            return None
+
+    class _AsyncRawSelectCursor:
+        def __init__(self) -> None:
+            self.description = (("n", None, None, None, None, None, None),)
+            self.rowcount = 1
+            self.lastrowid = None
+
+        async def execute(self, _sql: str, _params: Any = None) -> None:
+            return None
+
+        async def fetchall(self) -> list[tuple[int]]:
+            return [(7,)]
+
+        async def close(self) -> None:
+            return None
+
+    class _SyncNative:
+        def execute_with_description(
+            self, _sql: str, _params: Any = (), *, list_names: bool = False
+        ) -> tuple[list[tuple[int]], tuple[str] | list[str]]:
+            return ([(7,)], ["n"] if list_names else ("n",))
+
+        def execute_dml(self, _sql: str, _params: Any = ()) -> tuple[int, None]:
+            return (1, None)
+
+        def cursor(self) -> _RawSelectCursor:
+            return _RawSelectCursor()
+
+        def checkout_cursor(self) -> Any:
+            @contextlib.contextmanager
+            def _ctx() -> Any:
+                yield _RawSelectCursor()
+
+            return _ctx()
+
+    class _AsyncNative:
+        async def execute_with_description(
+            self, _sql: str, _params: Any = (), *, list_names: bool = False
+        ) -> tuple[list[tuple[int]], tuple[str] | list[str]]:
+            return ([(7,)], ["n"] if list_names else ("n",))
+
+        async def execute_dml(self, _sql: str, _params: Any = ()) -> tuple[int, None]:
+            return (1, None)
+
+        def cursor(self) -> _AsyncRawSelectCursor:
+            return _AsyncRawSelectCursor()
+
+        def checkout_cursor(self) -> Any:
+            @contextlib.asynccontextmanager
+            async def _ctx() -> Any:
+                yield _AsyncRawSelectCursor()
+
+            return _ctx()
+
+    driver = driver_cls(_AsyncNative() if is_async else _SyncNative())
+    assert driver._raw_select_executor is not None
+    raw_hits = 0
+    orig_raw = driver._raw_select_executor
+
+    if is_async:
+
+        async def _counting_raw(*args: Any, **kwargs: Any) -> Any:
+            nonlocal raw_hits
+            raw_hits += 1
+            return await orig_raw(*args, **kwargs)
+
+        driver._raw_select_executor = _counting_raw
+    else:
+
+        def _counting_raw_sync(*args: Any, **kwargs: Any) -> Any:
+            nonlocal raw_hits
+            raw_hits += 1
+            return orig_raw(*args, **kwargs)
+
+        driver._raw_select_executor = _counting_raw_sync
+
+    sql = "SELECT 7 AS n"
+    assert await settle(mode, driver.select(sql)) == [{"n": 7}]
+    assert await settle(mode, driver.select(sql)) == [{"n": 7}]
+    assert await settle(mode, driver.select_one(sql)) == {"n": 7}
+    assert raw_hits == 2

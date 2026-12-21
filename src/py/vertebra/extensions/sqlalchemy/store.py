@@ -36,10 +36,19 @@ class SQLAlchemyStore:
         "_sa",
         "_sa_exc",
         "_schema",
+        "_stmt_delete",
+        "_stmt_delete_all",
+        "_stmt_delete_expired",
+        "_stmt_exists",
+        "_stmt_fallback_insert",
+        "_stmt_fallback_update",
+        "_stmt_get",
+        "_stmt_renew",
         "_table",
         "_table_ensured",
         "_table_name",
         "_target",
+        "_upsert_cache",
     )
 
     def __init__(
@@ -74,6 +83,12 @@ class SQLAlchemyStore:
                 schema=resolved_schema,
             )
 
+        bp_key = sa.bindparam("p_key")
+        bp_now = sa.bindparam("p_now")
+        bp_value = sa.bindparam("p_value")
+        bp_expires_at = sa.bindparam("p_expires_at")
+        live_filter = sa.or_(table.c.expires_at.is_(None), table.c.expires_at > bp_now)
+
         self._sa = sa
         self._sa_exc = sa_exc
         self._target = engine_or_sessionmaker
@@ -86,6 +101,22 @@ class SQLAlchemyStore:
         self._auto_create = create_table_if_not_exists
         self._table_ensured = False
         self._ensure_lock: asyncio.Lock | None = None
+        self._stmt_get: Any = sa.select(table.c.value, table.c.expires_at).where(table.c.key == bp_key, live_filter)
+        self._stmt_renew: Any = (
+            sa.update(table).where(table.c.key == bp_key, live_filter).values(expires_at=bp_expires_at)
+        )
+        self._stmt_delete: Any = sa.delete(table).where(table.c.key == bp_key)
+        self._stmt_delete_all: Any = sa.delete(table)
+        self._stmt_exists: Any = sa.select(table.c.expires_at).where(table.c.key == bp_key, live_filter)
+        self._stmt_delete_expired: Any = sa.delete(table).where(
+            table.c.expires_at.is_not(None),
+            table.c.expires_at <= bp_now,
+        )
+        self._stmt_fallback_update: Any = (
+            sa.update(table).where(table.c.key == bp_key).values(value=bp_value, expires_at=bp_expires_at)
+        )
+        self._stmt_fallback_insert: Any = sa.insert(table).values(key=bp_key, value=bp_value, expires_at=bp_expires_at)
+        self._upsert_cache: dict[str, Any] = {}
 
     @property
     def table(self) -> "Table":
@@ -192,30 +223,29 @@ class SQLAlchemyStore:
     async def delete(self, key: str) -> None:
         """Delete the entry associated with ``key`` if present."""
         await self._ensure_table()
-        stmt = self._sa.delete(self._table).where(self._table.c.key == key)
+        params = {"p_key": key}
         if self._kind == "async_engine":
             async with self._target.begin() as conn:
-                await conn.execute(stmt)
+                await conn.execute(self._stmt_delete, params)
             return
         if self._kind == "async_sessionmaker":
             async with self._target() as session, session.begin():
-                await session.execute(stmt)
+                await session.execute(self._stmt_delete, params)
             return
-        await run_sync(self._exec_write_sync, stmt)
+        await run_sync(self._exec_write_sync, self._stmt_delete, params)
 
     async def delete_all(self) -> None:
         """Delete every entry stored in this table."""
         await self._ensure_table()
-        stmt = self._sa.delete(self._table)
         if self._kind == "async_engine":
             async with self._target.begin() as conn:
-                await conn.execute(stmt)
+                await conn.execute(self._stmt_delete_all)
             return
         if self._kind == "async_sessionmaker":
             async with self._target() as session, session.begin():
-                await session.execute(stmt)
+                await session.execute(self._stmt_delete_all)
             return
-        await run_sync(self._exec_write_sync, stmt)
+        await run_sync(self._exec_write_sync, self._stmt_delete_all, None)
 
     async def exists(self, key: str) -> bool:
         """Return True when ``key`` exists and has not expired."""
@@ -247,14 +277,15 @@ class SQLAlchemyStore:
         now = datetime.now(UTC)
         if self._kind == "async_engine":
             async with self._target.begin() as conn:
-                stmt = self._delete_expired_stmt(now, conn.dialect.name)
-                result = await conn.execute(stmt)
+                result = await conn.execute(
+                    self._stmt_delete_expired,
+                    {"p_now": _bind_timestamp(now, conn.dialect.name)},
+                )
                 return _normalize_rowcount(result.rowcount)
         if self._kind == "async_sessionmaker":
             async with self._target() as session, session.begin():
                 dialect = self._dialect_name or (await session.connection()).dialect.name
-                stmt = self._delete_expired_stmt(now, dialect)
-                result = await session.execute(stmt)
+                result = await session.execute(self._stmt_delete_expired, {"p_now": _bind_timestamp(now, dialect)})
                 return _normalize_rowcount(result.rowcount)
         return await run_sync(self._delete_expired_sync, now)
 
@@ -296,47 +327,40 @@ class SQLAlchemyStore:
         with self._target() as session, session.begin():
             self._drop_table_on_conn(session.connection())
 
-    def _live_filter(self, now_bound: datetime) -> Any:
-        return self._sa.or_(self._table.c.expires_at.is_(None), self._table.c.expires_at > now_bound)
-
-    def _delete_expired_stmt(self, now: datetime, dialect: str) -> Any:
-        now_bound = _bind_timestamp(now, dialect)
-        return self._sa.delete(self._table).where(
-            self._table.c.expires_at.is_not(None),
-            self._table.c.expires_at <= now_bound,
-        )
-
-    def _build_upsert_stmt(
-        self,
-        key: str,
-        payload: bytes,
-        expires_at: datetime | None,
-        dialect: str,
-    ) -> Any | None:
-        bound_exp = _bind_timestamp(expires_at, dialect) if expires_at is not None else None
+    def _get_upsert_stmt(self, dialect: str) -> Any | None:
         normalized = dialect.lower()
+        if normalized in self._upsert_cache:
+            return self._upsert_cache[normalized]
+        sa = self._sa
+        bp_values = {
+            "key": sa.bindparam("p_key"),
+            "value": sa.bindparam("p_value"),
+            "expires_at": sa.bindparam("p_expires_at"),
+        }
+        compiled: Any | None = None
         if normalized in {"postgresql", "postgres", "spangres"}:
             pg_mod = ensure_module("sqlalchemy.dialects.postgresql", package="sqlalchemy", install_package="sqlalchemy")
-            stmt = pg_mod.insert(self._table).values(key=key, value=payload, expires_at=bound_exp)
-            return stmt.on_conflict_do_update(
+            stmt = pg_mod.insert(self._table).values(**bp_values)
+            compiled = stmt.on_conflict_do_update(
                 index_elements=[self._table.c.key],
                 set_={"value": stmt.excluded.value, "expires_at": stmt.excluded.expires_at},
             )
-        if normalized == "sqlite":
+        elif normalized == "sqlite":
             sqlite_mod = ensure_module("sqlalchemy.dialects.sqlite", package="sqlalchemy", install_package="sqlalchemy")
-            stmt = sqlite_mod.insert(self._table).values(key=key, value=payload, expires_at=bound_exp)
-            return stmt.on_conflict_do_update(
+            stmt = sqlite_mod.insert(self._table).values(**bp_values)
+            compiled = stmt.on_conflict_do_update(
                 index_elements=[self._table.c.key],
                 set_={"value": stmt.excluded.value, "expires_at": stmt.excluded.expires_at},
             )
-        if normalized in {"mysql", "mariadb"}:
+        elif normalized in {"mysql", "mariadb"}:
             mysql_mod = ensure_module("sqlalchemy.dialects.mysql", package="sqlalchemy", install_package="sqlalchemy")
-            stmt = mysql_mod.insert(self._table).values(key=key, value=payload, expires_at=bound_exp)
-            return stmt.on_duplicate_key_update(
+            stmt = mysql_mod.insert(self._table).values(**bp_values)
+            compiled = stmt.on_duplicate_key_update(
                 value=stmt.inserted.value,
                 expires_at=stmt.inserted.expires_at,
             )
-        return None
+        self._upsert_cache[normalized] = compiled
+        return compiled
 
     async def _upsert_async(
         self,
@@ -346,21 +370,20 @@ class SQLAlchemyStore:
         expires_at: datetime | None,
         dialect: str,
     ) -> None:
-        upsert_stmt = self._build_upsert_stmt(key, payload, expires_at, dialect)
-        if upsert_stmt is not None:
-            await executor.execute(upsert_stmt)
-            return
         bound_exp = _bind_timestamp(expires_at, dialect) if expires_at is not None else None
-        upd = self._sa.update(self._table).where(self._table.c.key == key).values(value=payload, expires_at=bound_exp)
-        res = await executor.execute(upd)
+        params = {"p_key": key, "p_value": payload, "p_expires_at": bound_exp}
+        upsert_stmt = self._get_upsert_stmt(dialect)
+        if upsert_stmt is not None:
+            await executor.execute(upsert_stmt, params)
+            return
+        res = await executor.execute(self._stmt_fallback_update, params)
         if _normalize_rowcount(res.rowcount) > 0:
             return
-        ins = self._sa.insert(self._table).values(key=key, value=payload, expires_at=bound_exp)
         try:
             async with executor.begin_nested():
-                await executor.execute(ins)
+                await executor.execute(self._stmt_fallback_insert, params)
         except self._sa_exc.IntegrityError:
-            await executor.execute(upd)
+            await executor.execute(self._stmt_fallback_update, params)
 
     def _upsert_sync(
         self,
@@ -370,21 +393,20 @@ class SQLAlchemyStore:
         expires_at: datetime | None,
         dialect: str,
     ) -> None:
-        upsert_stmt = self._build_upsert_stmt(key, payload, expires_at, dialect)
-        if upsert_stmt is not None:
-            executor.execute(upsert_stmt)
-            return
         bound_exp = _bind_timestamp(expires_at, dialect) if expires_at is not None else None
-        upd = self._sa.update(self._table).where(self._table.c.key == key).values(value=payload, expires_at=bound_exp)
-        res = executor.execute(upd)
+        params = {"p_key": key, "p_value": payload, "p_expires_at": bound_exp}
+        upsert_stmt = self._get_upsert_stmt(dialect)
+        if upsert_stmt is not None:
+            executor.execute(upsert_stmt, params)
+            return
+        res = executor.execute(self._stmt_fallback_update, params)
         if _normalize_rowcount(res.rowcount) > 0:
             return
-        ins = self._sa.insert(self._table).values(key=key, value=payload, expires_at=bound_exp)
         try:
             with executor.begin_nested():
-                executor.execute(ins)
+                executor.execute(self._stmt_fallback_insert, params)
         except self._sa_exc.IntegrityError:
-            executor.execute(upd)
+            executor.execute(self._stmt_fallback_update, params)
 
     async def _get_async_exec(
         self,
@@ -395,11 +417,7 @@ class SQLAlchemyStore:
     ) -> bytes | None:
         now = datetime.now(UTC)
         now_bound = _bind_timestamp(now, dialect)
-        stmt = self._sa.select(self._table.c.value, self._table.c.expires_at).where(
-            self._table.c.key == key,
-            self._live_filter(now_bound),
-        )
-        row = (await executor.execute(stmt)).first()
+        row = (await executor.execute(self._stmt_get, {"p_key": key, "p_now": now_bound})).first()
         if row is None:
             return None
         expires_dt = ensure_utc(row[1])
@@ -408,12 +426,10 @@ class SQLAlchemyStore:
         if renew_for is not None:
             new_exp = calculate_expires_at(renew_for, now, param_name="renew_for")
             bound_new_exp = _bind_timestamp(new_exp, dialect) if new_exp is not None else None
-            upd = (
-                self._sa.update(self._table)
-                .where(self._table.c.key == key, self._live_filter(now_bound))
-                .values(expires_at=bound_new_exp)
+            await executor.execute(
+                self._stmt_renew,
+                {"p_key": key, "p_now": now_bound, "p_expires_at": bound_new_exp},
             )
-            await executor.execute(upd)
         return coerce_bytes(row[0])
 
     def _get_sync_exec(
@@ -425,11 +441,7 @@ class SQLAlchemyStore:
     ) -> bytes | None:
         now = datetime.now(UTC)
         now_bound = _bind_timestamp(now, dialect)
-        stmt = self._sa.select(self._table.c.value, self._table.c.expires_at).where(
-            self._table.c.key == key,
-            self._live_filter(now_bound),
-        )
-        row = executor.execute(stmt).first()
+        row = executor.execute(self._stmt_get, {"p_key": key, "p_now": now_bound}).first()
         if row is None:
             return None
         expires_dt = ensure_utc(row[1])
@@ -438,44 +450,25 @@ class SQLAlchemyStore:
         if renew_for is not None:
             new_exp = calculate_expires_at(renew_for, now, param_name="renew_for")
             bound_new_exp = _bind_timestamp(new_exp, dialect) if new_exp is not None else None
-            upd = (
-                self._sa.update(self._table)
-                .where(self._table.c.key == key, self._live_filter(now_bound))
-                .values(expires_at=bound_new_exp)
+            executor.execute(
+                self._stmt_renew,
+                {"p_key": key, "p_now": now_bound, "p_expires_at": bound_new_exp},
             )
-            executor.execute(upd)
         return coerce_bytes(row[0])
 
     async def _exists_async(self, executor: Any, key: str, dialect: str) -> bool:
         now = datetime.now(UTC)
-        now_bound = _bind_timestamp(now, dialect)
-        stmt = self._sa.select(self._table.c.expires_at).where(
-            self._table.c.key == key,
-            self._live_filter(now_bound),
-        )
-        row = (await executor.execute(stmt)).first()
-        if row is None:
-            return False
-        expires_dt = ensure_utc(row[0])
-        return expires_dt is None or expires_dt > now
+        row = (
+            await executor.execute(self._stmt_exists, {"p_key": key, "p_now": _bind_timestamp(now, dialect)})
+        ).first()
+        return _row_is_live(row, now)
 
     async def _expires_in_async(self, executor: Any, key: str, dialect: str) -> int | None:
         now = datetime.now(UTC)
-        now_bound = _bind_timestamp(now, dialect)
-        stmt = self._sa.select(self._table.c.expires_at).where(
-            self._table.c.key == key,
-            self._live_filter(now_bound),
-        )
-        row = (await executor.execute(stmt)).first()
-        if row is None:
-            return None
-        expires_dt = ensure_utc(row[0])
-        if expires_dt is None:
-            return None
-        remaining = (expires_dt - datetime.now(UTC)).total_seconds()
-        if remaining <= 0:
-            return None
-        return int(remaining)
+        row = (
+            await executor.execute(self._stmt_exists, {"p_key": key, "p_now": _bind_timestamp(now, dialect)})
+        ).first()
+        return _row_remaining_seconds(row)
 
     def _get_sync(self, key: str, renew_for: int | float | timedelta | None) -> bytes | None:
         if self._kind == "sync_engine":
@@ -497,77 +490,44 @@ class SQLAlchemyStore:
             dialect = self._dialect_name or session.connection().dialect.name
             self._upsert_sync(session, key, payload, expires_at, dialect)
 
-    def _exec_write_sync(self, stmt: Any) -> None:
+    def _exec_write_sync(self, stmt: Any, params: dict[str, Any] | None) -> None:
         if self._kind == "sync_engine":
             with self._target.begin() as conn:
-                conn.execute(stmt)
+                if params is None:
+                    conn.execute(stmt)
+                else:
+                    conn.execute(stmt, params)
             return
         with self._target() as session, session.begin():
-            session.execute(stmt)
+            if params is None:
+                session.execute(stmt)
+            else:
+                session.execute(stmt, params)
+
+    def _fetch_expiry_row_sync(self, stmt: Any, key: str, now: datetime) -> Any:
+        if self._kind == "sync_engine":
+            with self._target.connect() as conn:
+                return conn.execute(stmt, {"p_key": key, "p_now": _bind_timestamp(now, conn.dialect.name)}).first()
+        with self._target() as session:
+            dialect = self._dialect_name or session.connection().dialect.name
+            return session.execute(stmt, {"p_key": key, "p_now": _bind_timestamp(now, dialect)}).first()
 
     def _exists_sync(self, key: str) -> bool:
         now = datetime.now(UTC)
-        if self._kind == "sync_engine":
-            with self._target.connect() as conn:
-                now_bound = _bind_timestamp(now, conn.dialect.name)
-                stmt = self._sa.select(self._table.c.expires_at).where(
-                    self._table.c.key == key,
-                    self._live_filter(now_bound),
-                )
-                row = conn.execute(stmt).first()
-        else:
-            with self._target() as session:
-                dialect = self._dialect_name or session.connection().dialect.name
-                now_bound = _bind_timestamp(now, dialect)
-                stmt = self._sa.select(self._table.c.expires_at).where(
-                    self._table.c.key == key,
-                    self._live_filter(now_bound),
-                )
-                row = session.execute(stmt).first()
-        if row is None:
-            return False
-        expires_dt = ensure_utc(row[0])
-        return expires_dt is None or expires_dt > now
+        return _row_is_live(self._fetch_expiry_row_sync(self._stmt_exists, key, now), now)
 
     def _expires_in_sync(self, key: str) -> int | None:
         now = datetime.now(UTC)
-        if self._kind == "sync_engine":
-            with self._target.connect() as conn:
-                now_bound = _bind_timestamp(now, conn.dialect.name)
-                stmt = self._sa.select(self._table.c.expires_at).where(
-                    self._table.c.key == key,
-                    self._live_filter(now_bound),
-                )
-                row = conn.execute(stmt).first()
-        else:
-            with self._target() as session:
-                dialect = self._dialect_name or session.connection().dialect.name
-                now_bound = _bind_timestamp(now, dialect)
-                stmt = self._sa.select(self._table.c.expires_at).where(
-                    self._table.c.key == key,
-                    self._live_filter(now_bound),
-                )
-                row = session.execute(stmt).first()
-        if row is None:
-            return None
-        expires_dt = ensure_utc(row[0])
-        if expires_dt is None:
-            return None
-        remaining = (expires_dt - datetime.now(UTC)).total_seconds()
-        if remaining <= 0:
-            return None
-        return int(remaining)
+        return _row_remaining_seconds(self._fetch_expiry_row_sync(self._stmt_exists, key, now))
 
     def _delete_expired_sync(self, now: datetime) -> int:
         if self._kind == "sync_engine":
             with self._target.begin() as conn:
-                stmt = self._delete_expired_stmt(now, conn.dialect.name)
-                result = conn.execute(stmt)
+                result = conn.execute(self._stmt_delete_expired, {"p_now": _bind_timestamp(now, conn.dialect.name)})
                 return _normalize_rowcount(result.rowcount)
         with self._target() as session, session.begin():
             dialect = self._dialect_name or session.connection().dialect.name
-            stmt = self._delete_expired_stmt(now, dialect)
-            result = session.execute(stmt)
+            result = session.execute(self._stmt_delete_expired, {"p_now": _bind_timestamp(now, dialect)})
             return _normalize_rowcount(result.rowcount)
 
 
@@ -621,6 +581,25 @@ def _bind_timestamp(value: datetime, dialect: str) -> datetime:
     if dialect.lower() in {"mysql", "mariadb"}:
         return utc_dt.replace(tzinfo=None)
     return utc_dt
+
+
+def _row_is_live(row: Any, now: datetime) -> bool:
+    if row is None:
+        return False
+    expires_dt = ensure_utc(row[0])
+    return expires_dt is None or expires_dt > now
+
+
+def _row_remaining_seconds(row: Any) -> int | None:
+    if row is None:
+        return None
+    expires_dt = ensure_utc(row[0])
+    if expires_dt is None:
+        return None
+    remaining = (expires_dt - datetime.now(UTC)).total_seconds()
+    if remaining <= 0:
+        return None
+    return int(remaining)
 
 
 def _normalize_rowcount(rowcount: Any) -> int:

@@ -3,7 +3,7 @@
 import re
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, cast
 
 from sqlspec.core import ArrowResult, ParameterStyle, StatementConfig, create_arrow_result
 from sqlspec.exceptions import DialectNotSupportedError
@@ -27,8 +27,6 @@ from vertebra.utils.concurrency import run_sync
 if TYPE_CHECKING:
     from types import TracebackType
 
-    from vertebra.extensions.sqlspec.adapters.datafusion._typing import DataFusionDriverFeatures
-
 __all__ = (
     "DataFusionAsyncDriver",
     "DataFusionSyncDriver",
@@ -41,44 +39,92 @@ _LEADING_SQL_COMMENT_RE: Final[re.Pattern[str]] = re.compile(
 _FIRST_WORD_RE: Final[re.Pattern[str]] = re.compile(r"([A-Za-z_]+)")
 
 
-class DataFusionSyncDriver(BaseSyncDriver):
-    """Synchronous Apache DataFusion SQLSpec driver over `DataFusionEngine`."""
+class _DataFusionDriverMixin:
+    """Shared dialect helpers inherited by synchronous and asynchronous DataFusion drivers."""
 
-    __slots__ = ("_data_dictionary",)
+    __slots__ = ()
 
-    dialect: str = "datafusion"
-    _execution_parameter_style = ParameterStyle.NUMERIC
+    dialect: Any = "datafusion"
+    _enable_raw_select_executor: ClassVar[bool] = True
+    _execution_parameter_style: ClassVar[ParameterStyle | None] = ParameterStyle.NUMERIC
 
-    def __init__(
-        self,
-        connection: Any,
-        statement_config: StatementConfig | None = None,
-        driver_features: "DataFusionDriverFeatures | dict[str, Any] | None" = None,
-        observability: Any = None,
-        *,
-        shared_pool: bool = False,
-    ) -> None:
-        """Initialize the synchronous DataFusion SQLSpec driver adapter."""
-        super().__init__(
-            connection,
-            statement_config=statement_config,
-            driver_features=cast("dict[str, Any] | None", driver_features),
-            observability=observability,
-            shared_pool=shared_pool,
-        )
-        self._data_dictionary: DataFusionSyncDataDictionary | None = None
-
-    @property
-    def data_dictionary(self) -> DataFusionSyncDataDictionary:
-        """Return lazily instantiated synchronous DataFusion data dictionary."""
-        if self._data_dictionary is None:
-            self._data_dictionary = DataFusionSyncDataDictionary()
-        return self._data_dictionary
+    if TYPE_CHECKING:
+        connection: Any
 
     def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
         """Return `None` because DataFusion does not produce auto-increment row identifiers."""
         _ = cursor
         return None
+
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        """Build default DataFusion `StatementConfig` targeting `$1` over PostgreSQL AST parsing."""
+        return default_statement_config()
+
+    def _map_exception(self, exc: BaseException) -> Exception | None:
+        return map_datafusion_exception(exc)
+
+    def _uses_super_arrow(self) -> bool:
+        return callable(getattr(self.connection, "select_to_arrow", None)) or (
+            not hasattr(self.connection, "_ensure_context") and callable(getattr(self.connection, "cursor", None))
+        )
+
+    def _prepare_arrow_query(
+        self,
+        statement: Any,
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+    ) -> tuple[Any, str, Sequence[Any] | Mapping[str, Any] | None]:
+        driver = cast("Any", self)
+        sql_statement = driver.prepare_statement(
+            statement,
+            parameters,
+            statement_config=statement_config or driver.statement_config,
+            kwargs=kwargs,
+        )
+        if not sql_statement.is_processed:
+            sql_statement.compile()
+        sql, compiled_params = driver._compiled_sql(sql_statement, sql_statement.statement_config)
+        arrow_params = cast("Sequence[Any] | Mapping[str, Any] | None", compiled_params or None)
+        return sql_statement, sql, arrow_params
+
+    @staticmethod
+    def _finish_arrow_result(
+        sql_statement: Any,
+        table: Any,
+        return_format: Literal["table", "reader", "batch", "batches"],
+        batch_size: int | None,
+        arrow_schema: Any | None,
+    ) -> ArrowResult:
+        arrow_data, table_rows = BaseSyncDriver._coerce_arrow_payload(
+            table,
+            return_format=return_format,
+            batch_size=batch_size,
+            arrow_schema=arrow_schema,
+        )
+        return create_arrow_result(
+            statement=sql_statement,
+            data=arrow_data,
+            rows_affected=table_rows,
+        )
+
+    @staticmethod
+    def _raise_unsupported_tx(*, savepoints: bool = False) -> NoReturn:
+        msg = (
+            "DataFusion does not support transactions or savepoints"
+            if savepoints
+            else "DataFusion does not support transactions"
+        )
+        raise DialectNotSupportedError(msg)
+
+
+class DataFusionSyncDriver(_DataFusionDriverMixin, BaseSyncDriver):
+    """Synchronous Apache DataFusion SQLSpec driver over `DataFusionEngine`."""
+
+    __slots__ = ()
+
+    _data_dictionary_cls = DataFusionSyncDataDictionary
 
     def with_cursor(self, connection: Any) -> AbstractContextManager[Any]:
         """Delegate to `connection.cursor()` when present, otherwise yield `_DataFusionSyncCursor`."""
@@ -99,9 +145,7 @@ class DataFusionSyncDriver(BaseSyncDriver):
         **kwargs: Any,
     ) -> ArrowResult:
         """Execute a query returning zero-copy PyArrow results wrapped in `ArrowResult`."""
-        if callable(getattr(self.connection, "select_to_arrow", None)) or (
-            not hasattr(self.connection, "_ensure_context") and callable(getattr(self.connection, "cursor", None))
-        ):
+        if self._uses_super_arrow():
             return super().select_to_arrow(
                 statement,
                 *parameters,
@@ -112,16 +156,7 @@ class DataFusionSyncDriver(BaseSyncDriver):
                 arrow_schema=arrow_schema,
                 **kwargs,
             )
-        sql_statement = self.prepare_statement(
-            statement,
-            parameters,
-            statement_config=statement_config or self.statement_config,
-            kwargs=kwargs,
-        )
-        if not sql_statement.is_processed:
-            sql_statement.compile()
-        sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
-        arrow_params = cast("Sequence[Any] | Mapping[str, Any] | None", compiled_params or None)
+        sql_statement, sql, arrow_params = self._prepare_arrow_query(statement, parameters, statement_config, kwargs)
         table: Any = None
         with (
             self.handle_database_exceptions() as exc_handler,
@@ -130,107 +165,55 @@ class DataFusionSyncDriver(BaseSyncDriver):
             table = cursor.execute_arrow(sql, arrow_params)
         if exc_handler.pending_exception is not None:
             raise exc_handler.pending_exception
-        arrow_data, table_rows = self._coerce_arrow_payload(
-            table,
-            return_format=return_format,
-            batch_size=batch_size,
-            arrow_schema=arrow_schema,
-        )
-        return create_arrow_result(
-            statement=sql_statement,
-            data=arrow_data,
-            rows_affected=table_rows,
-        )
+        return self._finish_arrow_result(sql_statement, table, return_format, batch_size, arrow_schema)
 
     def begin(self) -> None:
         """Delegate to test-double `begin()` or raise `DialectNotSupportedError`."""
         if callable(getattr(self.connection, "begin", None)):
             super().begin()
             return
-        msg = "DataFusion does not support transactions"
-        raise DialectNotSupportedError(msg)
+        self._raise_unsupported_tx()
 
     def commit(self) -> None:
         """Delegate to test-double `commit()` or raise `DialectNotSupportedError`."""
         if callable(getattr(self.connection, "commit", None)):
             super().commit()
             return
-        msg = "DataFusion does not support transactions"
-        raise DialectNotSupportedError(msg)
+        self._raise_unsupported_tx()
 
     def rollback(self) -> None:
         """Delegate to test-double `rollback()` or raise `DialectNotSupportedError`."""
         if callable(getattr(self.connection, "rollback", None)):
             super().rollback()
             return
-        msg = "DataFusion does not support transactions"
-        raise DialectNotSupportedError(msg)
+        self._raise_unsupported_tx()
 
     def create_savepoint(self, name: str) -> None:
         """Raise `DialectNotSupportedError` because DataFusion has no transaction savepoints."""
         _ = name
-        msg = "DataFusion does not support transactions or savepoints"
-        raise DialectNotSupportedError(msg)
+        self._raise_unsupported_tx(savepoints=True)
 
     def release_savepoint(self, name: str) -> None:
         """Raise `DialectNotSupportedError` because DataFusion has no transaction savepoints."""
         _ = name
-        msg = "DataFusion does not support transactions or savepoints"
-        raise DialectNotSupportedError(msg)
+        self._raise_unsupported_tx(savepoints=True)
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Raise `DialectNotSupportedError` because DataFusion has no transaction savepoints."""
         _ = name
-        msg = "DataFusion does not support transactions or savepoints"
-        raise DialectNotSupportedError(msg)
+        self._raise_unsupported_tx(savepoints=True)
 
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default DataFusion `StatementConfig` targeting `$1` over PostgreSQL AST parsing."""
-        return default_statement_config()
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_datafusion_exception(exc)
+    def _cache_hit_owner(self) -> type[BaseSyncDriver]:
+        """Return `DataFusionSyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
+        return DataFusionSyncDriver
 
 
-class DataFusionAsyncDriver(BaseAsyncDriver):
+class DataFusionAsyncDriver(_DataFusionDriverMixin, BaseAsyncDriver):
     """Asynchronous Apache DataFusion SQLSpec driver over `DataFusionEngine`."""
 
-    __slots__ = ("_data_dictionary",)
+    __slots__ = ()
 
-    dialect: str = "datafusion"
-    _execution_parameter_style = ParameterStyle.NUMERIC
-
-    def __init__(
-        self,
-        connection: Any,
-        statement_config: StatementConfig | None = None,
-        driver_features: "DataFusionDriverFeatures | dict[str, Any] | None" = None,
-        observability: Any = None,
-        *,
-        shared_pool: bool = False,
-    ) -> None:
-        """Initialize the asynchronous DataFusion SQLSpec driver adapter."""
-        super().__init__(
-            connection,
-            statement_config=statement_config,
-            driver_features=cast("dict[str, Any] | None", driver_features),
-            observability=observability,
-            shared_pool=shared_pool,
-        )
-        self._data_dictionary: DataFusionAsyncDataDictionary | None = None
-
-    @property
-    def data_dictionary(self) -> DataFusionAsyncDataDictionary:
-        """Return lazily instantiated asynchronous DataFusion data dictionary."""
-        if self._data_dictionary is None:
-            self._data_dictionary = DataFusionAsyncDataDictionary()
-        return self._data_dictionary
-
-    def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
-        """Return `None` because DataFusion does not produce auto-increment row identifiers."""
-        _ = cursor
-        return None
+    _data_dictionary_cls = DataFusionAsyncDataDictionary
 
     def with_cursor(self, connection: Any) -> AbstractAsyncContextManager[Any]:
         """Delegate to `connection.cursor()` when present, otherwise yield `_DataFusionAsyncCursor`."""
@@ -251,9 +234,7 @@ class DataFusionAsyncDriver(BaseAsyncDriver):
         **kwargs: Any,
     ) -> ArrowResult:
         """Execute a query asynchronously returning zero-copy PyArrow results wrapped in `ArrowResult`."""
-        if callable(getattr(self.connection, "select_to_arrow", None)) or (
-            not hasattr(self.connection, "_ensure_context") and callable(getattr(self.connection, "cursor", None))
-        ):
+        if self._uses_super_arrow():
             return await super().select_to_arrow(
                 statement,
                 *parameters,
@@ -264,16 +245,7 @@ class DataFusionAsyncDriver(BaseAsyncDriver):
                 arrow_schema=arrow_schema,
                 **kwargs,
             )
-        sql_statement = self.prepare_statement(
-            statement,
-            parameters,
-            statement_config=statement_config or self.statement_config,
-            kwargs=kwargs,
-        )
-        if not sql_statement.is_processed:
-            sql_statement.compile()
-        sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
-        arrow_params = cast("Sequence[Any] | Mapping[str, Any] | None", compiled_params or None)
+        sql_statement, sql, arrow_params = self._prepare_arrow_query(statement, parameters, statement_config, kwargs)
         table: Any = None
         async with (
             self.handle_database_exceptions() as exc_handler,
@@ -282,67 +254,47 @@ class DataFusionAsyncDriver(BaseAsyncDriver):
             table = await cursor.execute_arrow(sql, arrow_params)
         if exc_handler.pending_exception is not None:
             raise exc_handler.pending_exception
-        arrow_data, table_rows = BaseSyncDriver._coerce_arrow_payload(
-            table,
-            return_format=return_format,
-            batch_size=batch_size,
-            arrow_schema=arrow_schema,
-        )
-        return create_arrow_result(
-            statement=sql_statement,
-            data=arrow_data,
-            rows_affected=table_rows,
-        )
+        return self._finish_arrow_result(sql_statement, table, return_format, batch_size, arrow_schema)
 
     async def begin(self) -> None:
         """Delegate to test-double `begin()` or raise `DialectNotSupportedError`."""
         if callable(getattr(self.connection, "begin", None)):
             await super().begin()
             return
-        msg = "DataFusion does not support transactions"
-        raise DialectNotSupportedError(msg)
+        self._raise_unsupported_tx()
 
     async def commit(self) -> None:
         """Delegate to test-double `commit()` or raise `DialectNotSupportedError`."""
         if callable(getattr(self.connection, "commit", None)):
             await super().commit()
             return
-        msg = "DataFusion does not support transactions"
-        raise DialectNotSupportedError(msg)
+        self._raise_unsupported_tx()
 
     async def rollback(self) -> None:
         """Delegate to test-double `rollback()` or raise `DialectNotSupportedError`."""
         if callable(getattr(self.connection, "rollback", None)):
             await super().rollback()
             return
-        msg = "DataFusion does not support transactions"
-        raise DialectNotSupportedError(msg)
+        self._raise_unsupported_tx()
 
     async def create_savepoint(self, name: str) -> None:
         """Raise `DialectNotSupportedError` because DataFusion has no transaction savepoints."""
         _ = name
-        msg = "DataFusion does not support transactions or savepoints"
-        raise DialectNotSupportedError(msg)
+        self._raise_unsupported_tx(savepoints=True)
 
     async def release_savepoint(self, name: str) -> None:
         """Raise `DialectNotSupportedError` because DataFusion has no transaction savepoints."""
         _ = name
-        msg = "DataFusion does not support transactions or savepoints"
-        raise DialectNotSupportedError(msg)
+        self._raise_unsupported_tx(savepoints=True)
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Raise `DialectNotSupportedError` because DataFusion has no transaction savepoints."""
         _ = name
-        msg = "DataFusion does not support transactions or savepoints"
-        raise DialectNotSupportedError(msg)
+        self._raise_unsupported_tx(savepoints=True)
 
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default DataFusion `StatementConfig` targeting `$1` over PostgreSQL AST parsing."""
-        return default_statement_config()
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_datafusion_exception(exc)
+    def _cache_hit_owner(self) -> type[BaseAsyncDriver]:
+        """Return `DataFusionAsyncDriver` because it overrides `with_cursor` and `resolve_last_inserted_id`."""
+        return DataFusionAsyncDriver
 
 
 class _DataFusionSyncCursor:

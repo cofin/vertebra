@@ -754,3 +754,179 @@ def test_embeddings_import_without_posixshmem() -> None:
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=60)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "StaticEmbedder"
+
+
+async def test_embedding_broker_314t_quarantine_coalesces_submit_single(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under 3.14t subprocess quarantine, concurrent submit_single calls coalesce into micro-batches."""
+    monkeypatch.setattr("vertebra.embeddings._broker.is_free_threaded", lambda: True)
+    broker = EmbeddingBroker(
+        dimensions=4,
+        config=EmbeddingBrokerConfig(
+            max_batch_requests=16,
+            coalesce_window_ms=10.0,
+            isolate_gil_subprocess=True,
+        ),
+        backend_factory=BackendFactory(target=_LENGTH_BACKEND_TARGET),
+    )
+    assert broker.should_quarantine_subprocess() is True
+
+    sub_calls: list[list[str]] = []
+    orig_submit_sub = broker.submit_batch_in_subprocess
+
+    async def _spy_submit_sub(texts: Any) -> VectorBatchView:
+        text_list = list(texts)
+        sub_calls.append(text_list)
+        return await orig_submit_sub(text_list)
+
+    monkeypatch.setattr(broker, "submit_batch_in_subprocess", _spy_submit_sub)
+    try:
+        inputs = [f"q-{i}-{'x' * i}" for i in range(8)]
+        views = await asyncio.gather(*(broker.submit_single(text) for text in inputs))
+        assert 1 <= len(sub_calls) <= 2
+        assert sum(len(call) for call in sub_calls) == 8
+        for text, view in zip(inputs, views, strict=True):
+            norm = math.sqrt(len(text) * len(text) + 1.0)
+            assert view.to_list() == pytest.approx([len(text) / norm, 1.0 / norm, 0.0, 0.0], rel=1e-5)
+    finally:
+        await broker.close()
+
+
+async def test_embedding_broker_subprocess_readline_timeout_resets_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wedged sidecar exceeding subprocess_timeout_s raises TimeoutError, kills/resets sidecar, and cleans SHM."""
+    with pytest.raises(ValueError, match="subprocess_timeout_s"):
+        EmbeddingBrokerConfig(subprocess_timeout_s=0.0)
+    with pytest.raises(ValueError, match="subprocess_timeout_s"):
+        EmbeddingBrokerConfig(subprocess_timeout_s=-1.5)
+
+    generated_names = _record_broker_shm_names(monkeypatch)
+    broker = EmbeddingBroker(
+        dimensions=4,
+        config=EmbeddingBrokerConfig(
+            isolate_gil_subprocess=True,
+            coalesce_window_ms=0.0,
+            subprocess_timeout_s=0.8,
+        ),
+        backend_factory=BackendFactory(
+            target="tests.unit.embeddings.test_embedding_broker:build_slow_tagged_backend",
+            options={"delay_s": 2.0},
+        ),
+    )
+    try:
+        warmup = await broker.submit_batch_in_subprocess(["ok"])
+        assert warmup.count == 1
+        first_proc = broker._state_for_loop().subprocess
+        assert first_proc is not None
+        first_pid = first_proc.pid
+
+        with pytest.raises(TimeoutError):
+            await broker.submit_batch_in_subprocess(["slow-cancel"])
+        assert broker._state_for_loop().subprocess is None
+        assert [name for name in generated_names if shm_exists(name)] == []
+
+        recovered = await broker.submit_batch_in_subprocess(["abc"])
+        assert recovered.count == 1
+        second_proc = broker._state_for_loop().subprocess
+        assert second_proc is not None and second_proc.pid != first_pid
+        assert [name for name in generated_names if shm_exists(name)] == []
+    finally:
+        await broker.close()
+
+
+def test_fast_embedder_build_backend_concurrent_lazy_load_initializes_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent threads invoking FastEmbedder.build_backend initialize TextEmbedding exactly once."""
+    init_count = 0
+    init_lock = threading.Lock()
+    init_entered = threading.Event()
+    init_release = threading.Event()
+
+    class _SlowTextEmbedding:
+        def __init__(self, **kwargs: Any) -> None:
+            nonlocal init_count
+            _ = kwargs
+            init_entered.set()
+            assert init_release.wait(timeout=5.0)
+            with init_lock:
+                init_count += 1
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+    fake_module = types.ModuleType("fastembed")
+    monkeypatch.setattr(fake_module, "TextEmbedding", _SlowTextEmbedding, raising=False)
+    monkeypatch.setitem(sys.modules, "fastembed", fake_module)
+
+    backend = FastEmbedder.build_backend("BAAI/bge-small-en-v1.5")
+    barrier = threading.Barrier(9)
+
+    def _call(idx: int) -> list[list[float]]:
+        barrier.wait(timeout=5.0)
+        return backend([f"item-{idx}"], 4)
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [executor.submit(_call, i) for i in range(8)]
+        try:
+            barrier.wait(timeout=5.0)
+            assert init_entered.wait(timeout=5.0)
+        finally:
+            init_release.set()
+        results = [fut.result(timeout=10.0) for fut in futures]
+
+    assert init_count == 1
+    assert all(res == [[1.0, 0.0, 0.0, 0.0]] for res in results)
+
+
+@pytest.mark.parametrize("timeout_s", [math.nan, math.inf, -math.inf, 0.0, -1.0])
+def test_embedding_broker_config_rejects_non_finite_or_non_positive_timeout(timeout_s: float) -> None:
+    """EmbeddingBrokerConfig requires a strictly positive finite subprocess_timeout_s."""
+    with pytest.raises(ValueError, match="subprocess_timeout_s must be > 0 and finite"):
+        EmbeddingBrokerConfig(subprocess_timeout_s=timeout_s)
+
+
+async def test_embedding_broker_subprocess_timeout_covers_stdin_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """submit_batch_in_subprocess enforces subprocess_timeout_s when stdin.drain() blocks and resets the sidecar."""
+    broker = EmbeddingBroker(
+        dimensions=4,
+        config=EmbeddingBrokerConfig(subprocess_timeout_s=0.02),
+        backend_factory=BackendFactory(target=_LENGTH_BACKEND_TARGET),
+    )
+    drain_started = asyncio.Event()
+    reset_calls = 0
+
+    class _BlockedStdin:
+        def write(self, data: bytes) -> None:
+            _ = data
+
+        async def drain(self) -> None:
+            drain_started.set()
+            await asyncio.Event().wait()
+
+    class _UnusedStdout:
+        async def readline(self) -> bytes:
+            raise AssertionError("readline must not run while stdin.drain() is blocked")
+
+    fake_proc = types.SimpleNamespace(stdin=_BlockedStdin(), stdout=_UnusedStdout())
+
+    async def _fake_ensure(_state: Any) -> Any:
+        return fake_proc
+
+    async def _fake_reset(_state: Any) -> None:
+        nonlocal reset_calls
+        reset_calls += 1
+
+    monkeypatch.setattr(broker, "_ensure_subprocess", _fake_ensure)
+    monkeypatch.setattr(broker, "_reset_subprocess", _fake_reset)
+    try:
+        with pytest.raises(TimeoutError):
+            await broker.submit_batch_in_subprocess(["blocked"])
+        assert drain_started.is_set()
+        assert reset_calls == 1
+    finally:
+        await broker.close()

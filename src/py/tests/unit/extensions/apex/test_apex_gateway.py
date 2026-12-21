@@ -1,5 +1,6 @@
-"""Unit tests for APEX gateway page bindings, policy limits, and mutation approval (t15-t16)."""
+"""Unit tests for APEX gateway page bindings, policy limits, and mutation approval."""
 
+import asyncio
 import math
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -12,6 +13,7 @@ from tests.unit._wire import StubRequester
 from vertebra._vertebra import HttpResponse
 from vertebra.agent.a2a.models import AgentSkill
 from vertebra.agent.confirmation import AsyncConfirmationGate
+from vertebra.extensions.apex import gateway as gateway_mod
 from vertebra.extensions.apex.gateway import (
     ApexAccessPolicy,
     ApexGateway,
@@ -345,3 +347,44 @@ async def test_default_ords_transport_error_is_sanitized() -> None:
     assert secret_marker not in message
     assert "internal.secret.example.com" not in message
     assert "bearer-secret-xyz" not in message
+
+
+async def test_gateway_concurrent_requests_initialize_single_async_http_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent ApexGateway ORDS requests before first init construct exactly one AsyncHttpClient."""
+    created_clients: list[Any] = []
+    barrier = asyncio.Barrier(8)
+
+    class _FakeResp:
+        status = 200
+        content = b'{"ok": true}'
+
+    class _FakeAsyncHttpClient:
+        def __init__(self, *, follow_redirects: bool = False) -> None:
+            assert follow_redirects is False
+            self.closed = False
+            created_clients.append(self)
+
+        async def request(self, *_args: Any, **_kwargs: Any) -> _FakeResp:
+            await asyncio.wait_for(barrier.wait(), timeout=5.0)
+            return _FakeResp()
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(gateway_mod, "AsyncHttpClient", _FakeAsyncHttpClient)
+    gw = ApexGateway("gw", "https://agent.example/a2a", ords_base_url="https://ords.example/hr")
+    policy = ApexAccessPolicy(principal_email="u@example.com", app_id=100, allowed_targets=("orders",))
+
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(*(gw.execute_ords_rest(policy, "orders", {"i": idx}) for idx in range(8))),
+            timeout=5.0,
+        )
+        assert len(results) == 8
+        assert len(created_clients) == 1
+        assert not created_clients[0].closed
+    finally:
+        await gw.aclose()
+    assert created_clients[0].closed

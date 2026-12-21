@@ -184,6 +184,7 @@ class HmrEventRouter:
         self._hmr_clients: set[Any] = set()
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._pending_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def client_count(self) -> int:
@@ -234,16 +235,24 @@ class HmrEventRouter:
 
     def set_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Bind an asyncio event loop for broadcasting to WebSocket clients."""
-        self._loop = loop
+        with self._lock:
+            self._loop = loop
 
     def _broadcast(self, message: dict[str, Any]) -> None:
         payload = encode_json(message)
-        loop = self._loop
+        with self._lock:
+            loop = self._loop
         if loop is None:
             logger.warning("Skipping HMR broadcast %r because no event loop is bound", message.get("type"))
             return
+
+        def _schedule_send() -> None:
+            task = loop.create_task(self._send_to_clients(payload))
+            self._pending_tasks.add(task)
+            task.add_done_callback(self._pending_tasks.discard)
+
         try:
-            loop.call_soon_threadsafe(lambda: loop.create_task(self._send_to_clients(payload)))
+            loop.call_soon_threadsafe(_schedule_send)
         except RuntimeError:
             logger.warning("Skipping HMR broadcast %r because the event loop is closed", message.get("type"))
 

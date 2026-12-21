@@ -1676,3 +1676,102 @@ def test_jwks_offload_spec_serialization_and_decode_ingress_jwt_claims() -> None
     assert decode_ingress_jwt_claims({"x-vertebra-jwt-claims": "not-valid-b64!!!"}) is None
     non_dict = base64.urlsafe_b64encode(b"[1,2,3]").rstrip(b"=").decode("ascii")
     assert decode_ingress_jwt_claims({"x-vertebra-jwt-claims": non_dict}) is None
+
+
+@pytest.mark.parametrize(
+    "state_key",
+    ["sqlspec_plugin", "alchemy_plugin", "custom_session_plugin", "session_teardown_plugins"],
+)
+def test_route_captures_response_status_queries_all_session_teardown_plugins(state_key: str) -> None:
+    """_route_captures_response_status queries sqlspec_plugin, alchemy_plugin, and any session-teardown plugin."""
+    probe = _SessionProbe()
+    disabled_probe = _SessionProbe(enabled=False)
+
+    @get("/with-session", status_code=201)
+    def with_session(session: Annotated[str, Dependency("session")]) -> str:
+        return session
+
+    @get("/without-session", status_code=200)
+    def without_session() -> str:
+        return "plain"
+
+    state_payload: dict[str, Any] = {"sqlspec_plugin": disabled_probe}
+    if state_key == "session_teardown_plugins":
+        state_payload[state_key] = [probe]
+    else:
+        state_payload[state_key] = probe
+
+    app = Vertebra(
+        route_handlers=[with_session, without_session],
+        state=state_payload,
+        dependencies={"session": Provider(probe.session, scope="request")},
+    )
+    compiled = compile_handler_table(app._handlers)
+    req_with = make_request(handler_id=handler_id("GET", "/with-session"))
+    req_without = make_request(handler_id=handler_id("GET", "/without-session"))
+    responses = dispatch_collect(partition_batch([req_with, req_without], compiled, []))
+    by_status = [r.status for r in responses]
+    assert by_status == [201, 200]
+    assert probe.observed == [(201, None)]
+
+
+def test_sync_fast_zero_dep_and_single_arg_specialization() -> None:
+    """Zero-dep and 1-arg sync fast paths return identical results and preserve error semantics."""
+    app_calls = 0
+    req_calls = 0
+
+    def make_app_val() -> str:
+        nonlocal app_calls
+        app_calls += 1
+        return f"app-{app_calls}"
+
+    def make_req_val(x_hdr: FromHeader[str] = "default") -> str:
+        nonlocal req_calls
+        req_calls += 1
+        return f"req-{x_hdr}-{req_calls}"
+
+    @get("/zero")
+    def zero_arg() -> str:
+        return "zero"
+
+    @get("/req-only")
+    def req_only(request: Request) -> str:
+        return request.path
+
+    @get("/app-di")
+    def single_app_di(val: Annotated[str, Dependency("app_val")]) -> str:
+        return val
+
+    @get("/req-di")
+    def single_req_di(val: Annotated[str, Dependency("req_val")]) -> str:
+        return val
+
+    @get("/multi")
+    def multi_arg(
+        app_v: Annotated[str, Dependency("app_val")],
+        req_v: Annotated[str, Dependency("req_val")],
+    ) -> str:
+        return f"{app_v}+{req_v}"
+
+    app = Vertebra(
+        route_handlers=[zero_arg, req_only, single_app_di, single_req_di, multi_arg],
+        dependencies={
+            "app_val": Provider(make_app_val, scope="app"),
+            "req_val": Provider(make_req_val, scope="request"),
+        },
+    )
+    compiled = compile_handler_table(app._handlers)
+    assert compiled[handler_id("GET", "/zero")].invoker(make_request(path="/zero")) == "zero"
+    assert compiled[handler_id("GET", "/req-only")].invoker(make_request(path="/req-only")) == "/req-only"
+    assert compiled[handler_id("GET", "/app-di")].invoker(make_request(path="/app-di")) == "app-1"
+    assert compiled[handler_id("GET", "/app-di")].invoker(make_request(path="/app-di")) == "app-1"
+    assert (
+        compiled[handler_id("GET", "/req-di")].invoker(make_request(path="/req-di", headers={"x-hdr": "hi"}))
+        == "req-hi-1"
+    )
+    assert (
+        compiled[handler_id("GET", "/multi")].invoker(make_request(path="/multi", headers={"x-hdr": "yo"}))
+        == "app-1+req-yo-2"
+    )
+    assert app_calls == 1
+    assert req_calls == 2

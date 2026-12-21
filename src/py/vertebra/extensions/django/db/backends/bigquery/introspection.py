@@ -1,22 +1,21 @@
 """Dataset-scoped INFORMATION_SCHEMA introspection for the Django BigQuery backend."""
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from vertebra.db.adapters.bigquery.config import BigQueryConfig
 from vertebra.db.adapters.bigquery.core import BigQueryTableIdentifier
+from vertebra.extensions.django.db.backends._common import (
+    BaseDatabaseIntrospection,
+    FieldInfo,
+    TableInfo,
+    build_field_info,
+    make_constraint_entry,
+)
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
-
-    from django.db.backends.base.introspection import BaseDatabaseIntrospection, FieldInfo, TableInfo
-else:
-    _introspection_mod = ensure_module("django.db.backends.base.introspection", package="django")
-    BaseDatabaseIntrospection = _introspection_mod.BaseDatabaseIntrospection
-    FieldInfo = _introspection_mod.FieldInfo
-    TableInfo = _introspection_mod.TableInfo
 
 __all__ = ("BigQueryIntrospection",)
 
@@ -60,29 +59,18 @@ class BigQueryIntrospection(BaseDatabaseIntrospection):
         cursor.execute(
             f"SELECT column_name, data_type, is_nullable, column_default "
             f"FROM {prefix}.INFORMATION_SCHEMA.COLUMNS "
-            f"WHERE table_name = %s "
-            f"ORDER BY ordinal_position",
+            f"WHERE table_name = %s ORDER BY ordinal_position",
             [table_name],
         )
-        fields: list[FieldInfo] = []
-        for row in cursor.fetchall():
-            raw_type = str(row[1]).split("(", 1)[0].split("<", 1)[0].strip().upper()
-            raw_nullable = row[2]
-            null_ok = raw_nullable if isinstance(raw_nullable, bool) else str(raw_nullable).upper() == "YES"
-            fields.append(
-                FieldInfo(
-                    name=row[0],
-                    type_code=cast("Any", raw_type),
-                    display_size=cast("Any", None),
-                    internal_size=cast("Any", None),
-                    precision=cast("Any", None),
-                    scale=cast("Any", None),
-                    null_ok=null_ok,
-                    default=row[3],
-                    collation=cast("Any", None),
-                )
+        return [
+            build_field_info(
+                name=row[0],
+                type_code=str(row[1]).split("(", 1)[0].split("<", 1)[0].strip().upper(),
+                null_ok=row[2] if isinstance(row[2], bool) else str(row[2]).upper() == "YES",
+                default=row[3],
             )
-        return fields
+            for row in cursor.fetchall()
+        ]
 
     def get_sequences(self, cursor: Any, table_name: str, table_fields: "Iterable[Any]" = ()) -> list[Any]:
         """Return an empty list because BigQuery has no auto-increment sequences."""
@@ -96,11 +84,9 @@ class BigQueryIntrospection(BaseDatabaseIntrospection):
             f"SELECT kcu.column_name, ccu.column_name, ccu.table_name "
             f"FROM {prefix}.INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc "
             f"JOIN {prefix}.INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu "
-            f"ON tc.constraint_name = kcu.constraint_name "
-            f"AND tc.constraint_schema = kcu.constraint_schema "
+            f"ON tc.constraint_name = kcu.constraint_name AND tc.constraint_schema = kcu.constraint_schema "
             f"JOIN {prefix}.INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE ccu "
-            f"ON tc.constraint_name = ccu.constraint_name "
-            f"AND tc.constraint_schema = ccu.constraint_schema "
+            f"ON tc.constraint_name = ccu.constraint_name AND tc.constraint_schema = ccu.constraint_schema "
             f"WHERE tc.table_name = %s AND tc.constraint_type = 'FOREIGN KEY'",
             [table_name],
         )
@@ -113,15 +99,12 @@ class BigQueryIntrospection(BaseDatabaseIntrospection):
             f"SELECT tc.constraint_name, tc.constraint_type, kcu.column_name, ccu.table_name, ccu.column_name "
             f"FROM {prefix}.INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc "
             f"LEFT JOIN {prefix}.INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu "
-            f"ON tc.constraint_name = kcu.constraint_name "
-            f"AND tc.constraint_schema = kcu.constraint_schema "
+            f"ON tc.constraint_name = kcu.constraint_name AND tc.constraint_schema = kcu.constraint_schema "
             f"AND tc.table_name = kcu.table_name "
             f"LEFT JOIN {prefix}.INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE ccu "
-            f"ON tc.constraint_name = ccu.constraint_name "
-            f"AND tc.constraint_schema = ccu.constraint_schema "
+            f"ON tc.constraint_name = ccu.constraint_name AND tc.constraint_schema = ccu.constraint_schema "
             f"AND tc.constraint_type = 'FOREIGN KEY' "
-            f"WHERE tc.table_name = %s "
-            f"ORDER BY tc.constraint_name, kcu.ordinal_position",
+            f"WHERE tc.table_name = %s ORDER BY tc.constraint_name, kcu.ordinal_position",
             [table_name],
         )
         constraints: dict[str, dict[str, Any]] = {}
@@ -132,16 +115,12 @@ class BigQueryIntrospection(BaseDatabaseIntrospection):
             entry = constraints.get(name)
             if entry is None:
                 fk = (ref_table, ref_col) if kind_raw == "FOREIGN KEY" and ref_table and ref_col else None
-                entry = {
-                    "columns": [],
-                    "primary_key": kind_raw == "PRIMARY KEY",
-                    "unique": kind_raw in {"PRIMARY KEY", "UNIQUE"},
-                    "foreign_key": fk,
-                    "check": kind_raw == "CHECK",
-                    "index": False,
-                    "definition": None,
-                    "options": None,
-                }
+                entry = make_constraint_entry(
+                    primary_key=kind_raw == "PRIMARY KEY",
+                    unique=kind_raw in {"PRIMARY KEY", "UNIQUE"},
+                    foreign_key=fk,
+                    check=kind_raw == "CHECK",
+                )
                 constraints[name] = entry
             if col_name is not None and col_name not in entry["columns"]:
                 entry["columns"].append(col_name)

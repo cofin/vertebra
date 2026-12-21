@@ -1,6 +1,8 @@
 """Unit tests for account lifecycle flows, purpose tokens, local password auth, RFC 6238 TOTP MFA, and API keys."""
 
+import asyncio
 import base64
+import hashlib
 import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -8,12 +10,14 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from tests.async_helpers import wait_all_tasks_blocked
 from vertebra._vertebra import Request
 from vertebra.framework.auth.accounts import (
     InvalidInvitation,
     LifecycleAccepted,
     LifecycleRejected,
     LocalAccountState,
+    LoginMethod,
     MemoryAccountStore,
     MemoryPurposeTokenStore,
     NotificationCommand,
@@ -60,9 +64,11 @@ from vertebra.framework.auth.local import (
 from vertebra.framework.auth.mfa import (
     MemoryMFALoginChallengeStore,
     MemoryMFAStore,
+    MFALoginChallenge,
     MFALoginService,
     MFARequired,
     MFAService,
+    PendingTOTPEnrollment,
     RecoveryCodePepper,
     TOTPMethod,
     TOTPPolicy,
@@ -1315,3 +1321,295 @@ async def test_local_bearer_identity_resolver_propagates_tenant_id() -> None:
     resolved_plain = await resolver.resolve(token_without_tenant.access_token)
     assert isinstance(resolved_plain, Authenticated)
     assert resolved_plain.principal.tenant_id is None
+
+
+async def test_local_bearer_identity_resolver_skips_duplicate_epoch_rtt_when_same_store() -> None:
+    """LocalBearerIdentityResolver skips current_epoch when epoch_store is accounts, but calls separate stores."""
+    clock = _MutableClock()
+
+    class _SpyAccountStore(MemoryAccountStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.epoch_calls = 0
+
+        async def current_epoch(self, subject: str) -> int:
+            self.epoch_calls += 1
+            return await super().current_epoch(subject)
+
+    class _SeparateEpochStore:
+        def __init__(self, epoch: int, *, fail: bool = False) -> None:
+            self.epoch = epoch
+            self.fail = fail
+            self.calls = 0
+
+        async def current_epoch(self, subject: str) -> int:
+            _ = subject
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("epoch store down")
+            return self.epoch
+
+        async def bump_epoch(self, subject: str) -> int:
+            _ = subject
+            self.epoch += 1
+            return self.epoch
+
+    store = _SpyAccountStore()
+    hasher = _fast_scrypt(n=1024)
+    account = store.add_account(
+        identifier="single-rtt@example.com",
+        password_hash=hasher.hash("strong-password-1234"),
+        verified=True,
+        security_epoch=3,
+    )
+    issuer = LocalAccessTokenIssuer(KeyRing(_PEPPER), issuer="https://auth.example.com", audience="api", clock=clock)
+    token = await issuer.issue(account)
+    assert isinstance(token, LocalAccessToken)
+
+    same_store_resolver = LocalBearerIdentityResolver(issuer, store, clock=clock)
+    resolved = await same_store_resolver.resolve(token.access_token)
+    assert isinstance(resolved, Authenticated)
+    assert store.epoch_calls == 0
+
+    explicit_same_resolver = LocalBearerIdentityResolver(issuer, store, epoch_store=store, clock=clock)
+    assert isinstance(await explicit_same_resolver.resolve(token.access_token), Authenticated)
+    assert store.epoch_calls == 0
+
+    separate_store = _SeparateEpochStore(3)
+    separate_resolver = LocalBearerIdentityResolver(issuer, store, epoch_store=separate_store, clock=clock)
+    assert isinstance(await separate_resolver.resolve(token.access_token), Authenticated)
+    assert separate_store.calls == 1
+
+    failing_epoch_store = _SeparateEpochStore(3, fail=True)
+    failing_resolver = LocalBearerIdentityResolver(issuer, store, epoch_store=failing_epoch_store, clock=clock)
+    assert isinstance(await failing_resolver.resolve(token.access_token), VerificationUnavailable)
+    assert failing_epoch_store.calls == 1
+
+
+async def test_indexed_mfa_stores_and_bounded_challenge_expiration() -> None:
+    """MemoryMFAStore and MemoryMFALoginChallengeStore index lookups in O(1) and prune expired entries."""
+    clock = _MutableClock()
+    mfa_store = MemoryMFAStore(max_enrollments=50)
+    protector = AESGCMSecretProtector(SecretProtectorKey(key_version="v1", key=_PEPPER))
+    policy = TOTPPolicy()
+    now = clock()
+    event = SecurityEvent(
+        event_id="evt-mfa-index",
+        occurred_at=now,
+        operation="mfa.totp.enroll",
+        outcome="activated",
+        account_id="acc-0",
+        mechanism="totp",
+    )
+
+    for idx in range(100):
+        enrollment = PendingTOTPEnrollment(
+            enrollment_id=f"exp-{idx}",
+            method_id=f"m-exp-{idx}",
+            account_id=f"acc-{idx}",
+            protected_secret=protector.protect(b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", associated_data=b"aad"),
+            policy=policy,
+            created_at=now,
+            expires_at=now + timedelta(minutes=1),
+        )
+        await mfa_store.create_totp_enrollment(enrollment)
+    assert len(mfa_store._enrollments) <= 50
+
+    clock.advance(timedelta(minutes=2))
+    later = clock()
+    for idx in range(1000):
+        account_id = f"acc-{idx}"
+        enrollment = PendingTOTPEnrollment(
+            enrollment_id=f"enr-{idx}",
+            method_id=f"m-{idx}",
+            account_id=account_id,
+            protected_secret=protector.protect(b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", associated_data=b"aad"),
+            policy=policy,
+            created_at=later,
+            expires_at=later + timedelta(minutes=5),
+        )
+        await mfa_store.create_totp_enrollment(enrollment)
+        method = await mfa_store.activate_totp(
+            account_id,
+            f"enr-{idx}",
+            accepted_counter=1,
+            login_method=LoginMethod(method_id=f"m-{idx}", kind="totp", created_at=later),
+            event=event,
+            now=later,
+        )
+        assert method is not None
+
+    assert len(mfa_store._enrollments) == 0
+    listed = await mfa_store.list_totp_methods("acc-500")
+    assert len(listed) == 1
+    assert listed[0].method_id == "m-500"
+    assert await mfa_store.remove_totp_method("acc-500", "m-500", now=later, event=event) is True
+    assert await mfa_store.list_totp_methods("acc-500") == ()
+
+    challenge_store = MemoryMFALoginChallengeStore(max_challenges=1000)
+    digests: list[bytes] = []
+    for idx in range(1000):
+        digest = hashlib.sha256(f"challenge-{idx}".encode()).digest()
+        digests.append(digest)
+        await challenge_store.put(
+            MFALoginChallenge(
+                challenge_digest=digest,
+                account_id=f"acc-{idx}",
+                security_epoch=0,
+                client_key=None,
+                issued_at=later,
+                expires_at=later + timedelta(minutes=2),
+            )
+        )
+    consumed = await challenge_store.consume(digests[500], account_id="acc-500", security_epoch=0, now=later)
+    assert consumed is not None
+    assert consumed.account_id == "acc-500"
+    assert await challenge_store.consume(digests[500], account_id="acc-500", security_epoch=0, now=later) is None
+
+    clock.advance(timedelta(minutes=3))
+    expired_now = clock()
+    fresh_digest = hashlib.sha256(b"fresh-challenge").digest()
+    await challenge_store.put(
+        MFALoginChallenge(
+            challenge_digest=fresh_digest,
+            account_id="acc-fresh",
+            security_epoch=0,
+            client_key=None,
+            issued_at=expired_now,
+            expires_at=expired_now + timedelta(minutes=5),
+        )
+    )
+    assert len(challenge_store._challenges) == 1
+
+
+async def test_buffered_api_key_usage_flush_concurrency_failure_and_observe_race() -> None:
+    """BufferedAPIKeyUsage.flush serializes concurrent flushes, retains failures, and keeps newer observations."""
+    t0 = _BASE_TIME
+    t1 = t0 + timedelta(seconds=10)
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+    recorded: list[tuple[str, datetime]] = []
+    fail_once = True
+
+    class _ControlledSink:
+        async def record(self, *, key_id: str, used_at: datetime) -> None:
+            nonlocal fail_once
+            entered.set()
+            await gate.wait()
+            if fail_once:
+                fail_once = False
+                raise RuntimeError("transient sink failure")
+            recorded.append((key_id, used_at))
+
+    usage = BufferedAPIKeyUsage(_ControlledSink(), interval=timedelta(minutes=1), capacity=16)
+    usage.observe("k-race", t0)
+
+    first_flush = asyncio.create_task(usage.flush(force=True))
+    second_flush = asyncio.create_task(usage.flush(force=True))
+    await entered.wait()
+    gate.set()
+    results = await asyncio.gather(first_flush, second_flush)
+    assert list(results) == [0, 1]
+    assert recorded == [("k-race", t0)]
+    assert usage.pending_count == 0
+
+    recorded.clear()
+    gate.clear()
+    entered.clear()
+    usage.observe("k-newer", t0)
+    in_flight = asyncio.create_task(usage.flush(force=True))
+    await entered.wait()
+    usage.observe("k-newer", t1)
+    gate.set()
+    assert await in_flight == 1
+    assert recorded == [("k-newer", t0)]
+    assert usage.pending_count == 1
+    assert await usage.flush(force=True) == 1
+    assert recorded == [("k-newer", t0), ("k-newer", t1)]
+    assert usage.pending_count == 0
+
+
+def test_buffered_api_key_usage_serializes_cross_loop_flush() -> None:
+    """BufferedAPIKeyUsage serializes concurrent flush() calls running on separate event loops."""
+    t0 = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    recorded: list[tuple[str, datetime]] = []
+    entered = threading.Event()
+    release = threading.Event()
+    second_started = threading.Event()
+
+    class _CrossLoopSink:
+        async def record(self, *, key_id: str, used_at: datetime) -> None:
+            entered.set()
+            await asyncio.to_thread(release.wait, 5.0)
+            recorded.append((key_id, used_at))
+
+    usage = BufferedAPIKeyUsage(_CrossLoopSink(), interval=timedelta(minutes=1), capacity=16)
+    usage.observe("k-cross", t0)
+    results: dict[str, int] = {}
+
+    def _run_first() -> None:
+        results["first"] = asyncio.run(usage.flush(force=True))
+
+    def _run_second() -> None:
+        async def _wait_and_flush() -> int:
+            task = asyncio.create_task(usage.flush(force=True))
+            await wait_all_tasks_blocked()
+            second_started.set()
+            return await task
+
+        results["second"] = asyncio.run(_wait_and_flush())
+
+    th1 = threading.Thread(target=_run_first)
+    th2 = threading.Thread(target=_run_second)
+    th2_started = False
+    th1.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        th2.start()
+        th2_started = True
+        assert second_started.wait(timeout=5.0)
+    finally:
+        release.set()
+        th1.join(timeout=5.0)
+        if th2_started:
+            th2.join(timeout=5.0)
+    assert not th1.is_alive()
+    assert not th2.is_alive()
+    assert results == {"first": 1, "second": 0}
+    assert recorded == [("k-cross", t0)]
+    assert usage.pending_count == 0
+
+
+async def test_memory_mfa_login_challenge_store_compacts_expiry_heap_under_churn() -> None:
+    """MemoryMFALoginChallengeStore bounds its expiry heap as live challenges are repeatedly consumed."""
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    store = MemoryMFALoginChallengeStore(max_challenges=1000)
+    anchor_digest = hashlib.sha256(b"anchor").digest()
+    await store.put(
+        MFALoginChallenge(
+            challenge_digest=anchor_digest,
+            account_id="acct-1",
+            security_epoch=0,
+            client_key=None,
+            issued_at=now,
+            expires_at=now + timedelta(minutes=10),
+        )
+    )
+    for idx in range(300):
+        digest = hashlib.sha256(f"c-{idx}".encode()).digest()
+        await store.put(
+            MFALoginChallenge(
+                challenge_digest=digest,
+                account_id="acct-1",
+                security_epoch=0,
+                client_key=None,
+                issued_at=now,
+                expires_at=now + timedelta(minutes=1, seconds=idx),
+            )
+        )
+        consumed = await store.consume(digest, account_id="acct-1", security_epoch=0, now=now)
+        assert consumed is not None
+        assert len(store._expiry_heap) <= 2 * len(store._challenges) + 64
+
+    assert await store.consume(anchor_digest, account_id="acct-1", security_epoch=0, now=now) is not None
+    assert store._expiry_heap == []

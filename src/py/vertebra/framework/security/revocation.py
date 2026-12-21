@@ -1,9 +1,10 @@
 """Access-token JTI revocation stores and per-subject security epoch stores."""
 
 import hashlib
+import heapq
 import logging
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -62,9 +63,9 @@ class SecurityEpochStore(Protocol):
 
 
 class MemoryAccessTokenRevocationStore:
-    """Thread-safe in-memory access-token JTI revocation store with UTC TTL pruning."""
+    """Thread-safe in-memory access-token JTI revocation store with bounded UTC TTL pruning."""
 
-    __slots__ = ("_clock", "_entries", "_lock", "_max_entries")
+    __slots__ = ("_clock", "_entries", "_expiry_heap", "_lock", "_max_entries")
 
     def __init__(
         self,
@@ -79,7 +80,7 @@ class MemoryAccessTokenRevocationStore:
             max_entries: Optional upper bound on retained live revocations.
 
         Raises:
-            ImproperConfigurationError: When ``max_entries`` is non-positive or ``clock`` is not callable.
+            ImproperConfigurationError: When ``max_entries`` is non-positive.
         """
         if max_entries is not None and (type(max_entries) is not int or max_entries < 1):
             msg = "MemoryAccessTokenRevocationStore.max_entries must be a positive integer"
@@ -87,6 +88,7 @@ class MemoryAccessTokenRevocationStore:
         self._clock: Callable[[], datetime] = clock or _utc_now
         self._max_entries = max_entries
         self._entries: dict[tuple[str, str], datetime | None] = {}
+        self._expiry_heap: _ExpiryHeap[tuple[str, str], datetime] = _ExpiryHeap()
         self._lock = threading.Lock()
 
     async def revoke(
@@ -116,11 +118,19 @@ class MemoryAccessTokenRevocationStore:
             return
         key = (subject, jti)
         with self._lock:
-            self._prune_locked(now)
+            self._prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
             if key not in self._entries and self._max_entries is not None and len(self._entries) >= self._max_entries:
-                msg = "MemoryAccessTokenRevocationStore capacity reached"
-                raise RuntimeError(msg)
+                self._prune_locked(now)
+                if len(self._entries) >= self._max_entries:
+                    msg = "MemoryAccessTokenRevocationStore capacity reached"
+                    raise RuntimeError(msg)
             self._entries[key] = expiry_utc
+            if expiry_utc is not None:
+                self._expiry_heap.push(expiry_utc, key)
+                self._expiry_heap.compact_if_needed(
+                    len(self._entries),
+                    lambda: ((exp, k) for k, exp in self._entries.items() if exp is not None),
+                )
 
     async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool:
         """Return True when ``(subject, jti)`` has an active unexpired revocation record."""
@@ -148,12 +158,14 @@ class MemoryAccessTokenRevocationStore:
         with self._lock:
             return len(self._entries)
 
-    def _prune_locked(self, now: datetime) -> int:
-        """Delete entries whose ``expires_at`` is at or before ``now`` while holding ``self._lock``."""
-        expired = [key for key, expiry in self._entries.items() if expiry is not None and expiry <= now]
-        for key in expired:
-            del self._entries[key]
-        return len(expired)
+    def _prune_locked(self, now: datetime, *, limit: int | None = None) -> int:
+        """Pop expired heap heads while holding ``self._lock``."""
+        return self._expiry_heap.prune(
+            now,
+            get_expiry=self._entries.get,
+            remove=self._entries.pop,
+            limit=limit,
+        )
 
 
 class KVAccessTokenRevocationStore:
@@ -263,12 +275,7 @@ class SQLSpecAccessTokenRevocationStore(KVAccessTokenRevocationStore):
             default_ttl: Fallback TTL applied when ``revoke`` omits ``expires_at``.
             clock: Callable returning timezone-aware UTC ``datetime``.
         """
-        resolve_factory = import_string("vertebra.framework.stores.resolve_store_factory")
-        try:
-            store_factory: Any = resolve_factory("sqlspec")
-        except LookupError:
-            store_factory = import_string("vertebra.extensions.sqlspec.store.SQLSpecStore")
-        backing_store: TableBackedStoreProtocol = store_factory(config, table_name=table_name)
+        backing_store: TableBackedStoreProtocol = _resolve_sqlspec_store(config, table_name=table_name)
         super().__init__(
             backing_store,
             key_prefix=key_prefix,
@@ -305,7 +312,7 @@ class MemorySecurityEpochStore:
                 if not _is_strict_text(subject):
                     msg = "SecurityEpochStore subject must be a non-empty string without control characters"
                     raise ImproperConfigurationError(msg)
-                if type(epoch) is not int or not 0 <= epoch <= _MAX_SECURITY_EPOCH:
+                if not _valid_security_epoch(epoch):
                     msg = f"SecurityEpochStore epoch must be an integer between 0 and {_MAX_SECURITY_EPOCH}"
                     raise ImproperConfigurationError(msg)
                 epochs[subject] = epoch
@@ -337,12 +344,90 @@ class MemorySecurityEpochStore:
 
 
 _MAX_SECURITY_EPOCH = 9_223_372_036_854_775_807
+_AMORTIZED_PRUNE_LIMIT = 16
 _logger = logging.getLogger(__name__)
 
 
-def _is_strict_text(value: str) -> bool:
+class _ExpiryHeap[K, T: (datetime, float)]:
+    """Min-heap tracking ``(expires_at, key)`` deadlines with lazy stale-entry skipping."""
+
+    __slots__ = ("_heap",)
+
+    def __init__(self) -> None:
+        self._heap: list[tuple[Any, Any]] = []
+
+    def push(self, expires_at: T, key: K) -> None:
+        """Push an expiration deadline for ``key``."""
+        heapq.heappush(self._heap, (expires_at, key))
+
+    def prune(
+        self,
+        now: T,
+        *,
+        get_expiry: Callable[[K], T | None],
+        remove: Callable[[K], Any],
+        limit: int | None = None,
+    ) -> int:
+        """Pop expired heap heads up to ``limit`` (unbounded when None) and return removed live count."""
+        removed = 0
+        steps = 0
+        heap = self._heap
+        while heap and heap[0][0] <= now:
+            if limit is not None and steps >= limit:
+                break
+            steps += 1
+            exp, key = heapq.heappop(heap)
+            current = get_expiry(key)
+            if current is not None and current == exp:
+                remove(key)
+                removed += 1
+        return removed
+
+    def pop_live(
+        self,
+        *,
+        get_expiry: Callable[[K], T | None],
+        remove: Callable[[K], Any],
+    ) -> bool:
+        """Evict the earliest-expiring live entry from the heap, returning True if evicted."""
+        heap = self._heap
+        while heap:
+            exp, key = heapq.heappop(heap)
+            current = get_expiry(key)
+            if current is not None and current == exp:
+                remove(key)
+                return True
+        return False
+
+    def compact_if_needed(self, live_count: int, live_items: Callable[[], Iterable[tuple[T, K]]]) -> None:
+        """Rebuild the heap from live items when stale entries exceed ``2 * live_count + 64``."""
+        if len(self._heap) > 2 * live_count + 64:
+            self._heap = list(live_items())
+            heapq.heapify(self._heap)
+
+
+def _resolve_sqlspec_store(config: Any, *, table_name: str) -> Any:
+    """Resolve and instantiate a SQLSpec-backed table store for ``config`` and ``table_name``."""
+    resolve_factory = import_string("vertebra.framework.stores.resolve_store_factory")
+    try:
+        store_factory: Any = resolve_factory("sqlspec")
+    except LookupError:
+        store_factory = import_string("vertebra.extensions.sqlspec.store.SQLSpecStore")
+    return store_factory(config, table_name=table_name)
+
+
+def _is_strict_text(value: str, *, max_bytes: int | None = None) -> bool:
     """Return True when ``value`` is non-empty trimmed text without ASCII control characters."""
-    return bool(value) and value == value.strip() and all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
+    if not value or value != value.strip():
+        return False
+    if max_bytes is not None and len(value.encode("utf-8")) > max_bytes:
+        return False
+    return all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
+
+
+def _valid_security_epoch(value: int) -> bool:
+    """Return True when ``value`` is a non-negative 64-bit signed integer (excluding bool)."""
+    return type(value) is int and 0 <= value <= _MAX_SECURITY_EPOCH
 
 
 def _utc_now() -> datetime:

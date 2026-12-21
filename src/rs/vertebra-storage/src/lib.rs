@@ -16,8 +16,8 @@ use futures::stream::BoxStream;
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{
-    PyBufferError, PyFileExistsError, PyFileNotFoundError, PyOSError, PyPermissionError,
-    PyRuntimeError, PyStopAsyncIteration, PyStopIteration, PyValueError,
+    PyBufferError, PyFileExistsError, PyFileNotFoundError, PyNotImplementedError, PyOSError,
+    PyPermissionError, PyRuntimeError, PyStopAsyncIteration, PyStopIteration, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
@@ -84,6 +84,7 @@ fn to_py_err(err: StorageError) -> PyErr {
             std::io::ErrorKind::PermissionDenied => PyPermissionError::new_err(io_err.to_string()),
             _ => PyRuntimeError::new_err(io_err.to_string()),
         },
+        StorageError::NotSupported(msg) => PyNotImplementedError::new_err(msg),
         other => PyRuntimeError::new_err(other.to_string()),
     }
 }
@@ -114,6 +115,32 @@ fn validate_limit(limit: usize) -> PyResult<usize> {
         return Err(PyValueError::new_err("limit must be >= 1"));
     }
     Ok(limit)
+}
+
+fn build_put_opts(
+    content_type: Option<String>,
+    attributes: Option<HashMap<String, String>>,
+    if_not_exists: bool,
+    if_match: Option<String>,
+    if_none_match: Option<String>,
+    checksum: bool,
+    expected_sha256: Option<String>,
+    expected_crc32c: Option<String>,
+    expected_md5: Option<String>,
+    kms_key_name: Option<String>,
+) -> PutConditionalOptions {
+    PutConditionalOptions {
+        if_not_exists,
+        if_match,
+        if_none_match,
+        content_type,
+        attributes: attributes.unwrap_or_default(),
+        checksum,
+        expected_sha256,
+        expected_crc32c,
+        expected_md5,
+        kms_key_name,
+    }
 }
 
 fn build_put_file_opts(
@@ -589,6 +616,11 @@ struct AsyncStreamState {
 }
 
 impl AsyncStreamState {
+    fn clear(&mut self) {
+        self.init = AsyncStreamInit::Open(None);
+        self.pending = Bytes::new();
+    }
+
     async fn next_bytes(&mut self) -> Result<Option<Bytes>, StorageError> {
         if matches!(self.init, AsyncStreamInit::Pending { .. })
             && let AsyncStreamInit::Pending {
@@ -652,9 +684,7 @@ impl PyAsyncStreamReader {
     fn aclose(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
         let state = Arc::clone(&self.state);
         spawn_async(py, async move {
-            let mut guard = state.lock().await;
-            guard.init = AsyncStreamInit::Open(None);
-            guard.pending = Bytes::new();
+            state.lock().await.clear();
             Ok(())
         })
     }
@@ -663,13 +693,10 @@ impl PyAsyncStreamReader {
         let state = Arc::clone(&self.state);
         py.detach(move || {
             if let Ok(mut guard) = state.try_lock() {
-                guard.init = AsyncStreamInit::Open(None);
-                guard.pending = Bytes::new();
+                guard.clear();
             } else {
                 drop(runtime_handle().spawn(async move {
-                    let mut guard = state.lock().await;
-                    guard.init = AsyncStreamInit::Open(None);
-                    guard.pending = Bytes::new();
+                    state.lock().await.clear();
                 }));
             }
         });
@@ -829,18 +856,18 @@ impl PySyncObjectStore {
                 .map(PyObjectMeta::from)
                 .map_err(to_py_err);
         }
-        let opts = PutConditionalOptions {
+        let opts = build_put_opts(
+            content_type,
+            attributes,
             if_not_exists,
             if_match,
             if_none_match,
-            content_type,
-            attributes: attributes.unwrap_or_default(),
             checksum,
             expected_sha256,
             expected_crc32c,
             expected_md5,
             kms_key_name,
-        };
+        );
         run_sync(py, self.engine.put_opts(path, payload, opts)).map(PyObjectMeta::from)
     }
 
@@ -930,18 +957,18 @@ impl PySyncObjectStore {
         expected_md5: Option<String>,
         kms_key_name: Option<String>,
     ) -> PyResult<PySyncMultipartUpload> {
-        let opts = PutConditionalOptions {
+        let opts = build_put_opts(
+            content_type,
+            attributes,
             if_not_exists,
             if_match,
             if_none_match,
-            content_type,
-            attributes: attributes.unwrap_or_default(),
             checksum,
             expected_sha256,
             expected_crc32c,
             expected_md5,
             kms_key_name,
-        };
+        );
         let session = run_sync(py, self.engine.create_multipart(path, opts))?;
         Ok(PySyncMultipartUpload {
             session: Mutex::new(session),
@@ -1187,18 +1214,18 @@ impl PyAsyncObjectStore {
         kms_key_name: Option<String>,
     ) -> PyResult<TaskAwaitable> {
         let payload = extract_buffer_bytes(py, data)?;
-        let opts = PutConditionalOptions {
+        let opts = build_put_opts(
+            content_type,
+            attributes,
             if_not_exists,
             if_match,
             if_none_match,
-            content_type,
-            attributes: attributes.unwrap_or_default(),
             checksum,
             expected_sha256,
             expected_crc32c,
             expected_md5,
             kms_key_name,
-        };
+        );
         self.spawn(
             py,
             |e| async move { e.put_opts(&path, payload, opts).await },
@@ -1293,18 +1320,18 @@ impl PyAsyncObjectStore {
         expected_md5: Option<String>,
         kms_key_name: Option<String>,
     ) -> PyResult<TaskAwaitable> {
-        let opts = PutConditionalOptions {
+        let opts = build_put_opts(
+            content_type,
+            attributes,
             if_not_exists,
             if_match,
             if_none_match,
-            content_type,
-            attributes: attributes.unwrap_or_default(),
             checksum,
             expected_sha256,
             expected_crc32c,
             expected_md5,
             kms_key_name,
-        };
+        );
         self.spawn(py, |e| async move { e.create_multipart(&path, opts).await })
     }
 
@@ -2005,9 +2032,26 @@ mod tests {
                 })
                 .expect("spawn_err");
 
+            let spawn_not_supported =
+                PyCFunction::new_closure(py, None, None, |args: &Bound<'_, PyTuple>, _| {
+                    spawn_rust_task(
+                        args.py(),
+                        async {
+                            Err::<i64, StorageError>(StorageError::NotSupported(
+                                "conditional multipart not supported".to_string(),
+                            ))
+                        },
+                        |py, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+                    )
+                })
+                .expect("spawn_not_supported");
+
             let globals = PyDict::new(py);
             globals.set_item("spawn_ok", spawn_ok).unwrap();
             globals.set_item("spawn_err", spawn_err).unwrap();
+            globals
+                .set_item("spawn_not_supported", spawn_not_supported)
+                .unwrap();
             globals
                 .set_item("drainer_attr", STORAGE_COMPLETION_DRAINER_ATTR)
                 .unwrap();
@@ -2022,18 +2066,23 @@ mod tests {
                 "        await spawn_err()\n",
                 "    except FileNotFoundError:\n",
                 "        not_found = True\n",
-                "    return (val, not_found, hasattr(loop, drainer_attr))\n",
+                "    not_impl = False\n",
+                "    try:\n",
+                "        await spawn_not_supported()\n",
+                "    except NotImplementedError:\n",
+                "        not_impl = True\n",
+                "    return (val, not_found, not_impl, hasattr(loop, drainer_attr))\n",
                 "result = asyncio.run(main())\n",
             ))
             .unwrap();
             py.run(&script, Some(&globals), None).unwrap();
-            let res: (i64, bool, bool) = globals
+            let res: (i64, bool, bool, bool) = globals
                 .get_item("result")
                 .unwrap()
                 .unwrap()
                 .extract()
                 .unwrap();
-            assert_eq!(res, (77, true, true));
+            assert_eq!(res, (77, true, true, true));
         });
     }
 }

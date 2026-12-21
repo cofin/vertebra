@@ -7,10 +7,21 @@ import sysconfig
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any, cast
 
 import pytest
 
-from vertebra._vertebra import ArrowCursor, Headers
+from vertebra._vertebra import (
+    ArrowCursor,
+    Headers,
+    JWTGuard,
+    LogSink,
+    RateLimiter,
+    SharedCache,
+    SharedQueue,
+    StatementCache,
+    stable_hash64,
+)
 from vertebra.db.driver import InterfaceError
 
 _GIL_EXEMPT_MODULES: tuple[str, ...] = (
@@ -438,3 +449,58 @@ def test_postgres_import_preserves_disabled_gil_in_child() -> None:
         text=True,
         timeout=30,
     )
+
+
+def test_stable_hash64_bytearray_and_strided_memoryview_parity() -> None:
+    """Verify stable_hash64 hashes bytearray and strided memoryview via PEP 3118 without UAF."""
+    payload = b"vertebra-pep3118-buffer-hash"
+    ba = bytearray(payload)
+    mv = memoryview(payload)
+    strided = memoryview(b"a0b1c2d3")[::2]
+
+    expected = stable_hash64(payload)
+    assert stable_hash64(cast("Any", ba)) == expected
+    assert stable_hash64(cast("Any", mv)) == expected
+    assert stable_hash64(cast("Any", strided)) == stable_hash64(b"abcd")
+
+
+def test_frozen_vertebra_py_classes_concurrent_access() -> None:
+    """Verify frozen vertebra-py classes handle concurrent access and SharedQueue.close without BorrowMutError."""
+    queue_name = f"ft-queue-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    cache_name = f"ft-cache-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    queue = SharedQueue(queue_name, capacity=64, slot_bytes=128)
+    limiter = RateLimiter(10_000, 1000.0)
+    sink = LogSink("memory", 1024, "drop_newest", 50)
+    guard = JWTGuard(b"super-secret-key-for-testing", 60)
+    stmt_cache = StatementCache(64)
+    shared_cache = SharedCache(cache_name, 65536, 64, 256, 0)
+    barrier = threading.Barrier(8)
+
+    try:
+
+        def _worker(worker_id: int) -> None:
+            barrier.wait(timeout=5.0)
+            limiter.acquire(f"k-{worker_id}", 1)
+            sink.emit(b"hello\n")
+            stmt_cache.insert(1, f"SELECT {worker_id}".encode(), 0, b"SELECT 1", b"")
+            shared_cache.set(f"key-{worker_id}", b"val")
+            stats = shared_cache.stats()
+            assert stats.capacity >= 64
+            with pytest.raises(ValueError, match="invalid JWT"):
+                guard.validate("not-a-jwt")
+            try:
+                if worker_id == 0:
+                    queue.close()
+                else:
+                    queue.push(f"msg-{worker_id}".encode())
+                    queue.pop()
+            except RuntimeError as exc:
+                assert "closed" in str(exc).lower()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(_worker, range(8)))
+    finally:
+        queue.close()
+        SharedQueue.unlink(queue_name)
+        shared_cache.unlink()
+        stmt_cache.unlink()

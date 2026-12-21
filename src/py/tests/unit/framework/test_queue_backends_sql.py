@@ -1,6 +1,7 @@
 """Unit tests for SQL, DuckDB, Oracle, Postgres, MySQL, MSSQL, Spanner, and MongoDB queue backends."""
 
 import asyncio
+import concurrent.futures
 import contextlib
 import sys
 import time
@@ -14,8 +15,12 @@ from typing import Any, Literal, cast
 import msgspec
 import pytest
 
+import vertebra.framework.queues.backends.mongodb as mongodb_queue_mod
 import vertebra.framework.queues.backends.mssql as mssql_queue_mod
 import vertebra.framework.queues.backends.mysql as mysql_queue_mod
+import vertebra.framework.queues.backends.oracle as oracle_queue_mod
+import vertebra.framework.queues.backends.postgres as postgres_queue_mod
+import vertebra.framework.queues.backends.spanner as spanner_queue_mod
 import vertebra.framework.queues.backends.sql as sql_queue_mod
 from tests._support.broker import (
     InMemoryAsyncNotificationSource,
@@ -56,6 +61,7 @@ from vertebra.framework.queues import (
     QueueConfig,
     QueueService,
     SpannerQueueBackend,
+    SQLiteQueueBackend,
     TaskEnvelope,
     TaskRecord,
     TaskResultRecord,
@@ -72,8 +78,6 @@ from vertebra.framework.queues.backends.sql import (
     unpack_queue_settings,
 )
 from vertebra.framework.queues.backends.sqlite import (
-    SQLiteQueueBackend,
-    _deserialize_result,
     _resolve_sqlite_config,
     _serialize_result,
 )
@@ -1450,6 +1454,234 @@ async def test_sql_backends_ddl_parity_owned_drivers_and_zero_delay_nack() -> No
     assert recorded_delays == [0.0]
 
 
+@pytest.mark.parametrize(
+    ("backend_cls", "url"),
+    [
+        pytest.param(PostgreSQLQueueBackend, "postgresql://localhost:5432/vtb", id="postgres"),
+        pytest.param(MySQLQueueBackend, "mysql://user:pw@localhost/db", id="mysql"),
+        pytest.param(MSSQLQueueBackend, "mssql://sa:pw@localhost/db", id="mssql"),
+        pytest.param(OracleQueueBackend, "oracle://localhost:1521/FREEPDB1", id="oracle"),
+        pytest.param(SpannerQueueBackend, "spanner://projects/p/instances/i/databases/d", id="spanner"),
+        pytest.param(MongoDBQueueBackend, "mongodb://localhost:27017/app", id="mongodb"),
+        pytest.param(SQLiteQueueBackend, "sqlite:///:memory:", id="sqlite"),
+        pytest.param(DuckDBQueueBackend, "duckdb:///:memory:", id="duckdb"),
+    ],
+)
+async def test_sql_nosql_backends_preserve_caller_owned_stores_on_close(
+    backend_cls: type[Any],
+    url: str,
+) -> None:
+    """Calling close() on any SQL/NoSQL queue backend never closes caller-injected stores."""
+    closed_calls: list[str] = []
+
+    class _SpyAsyncStore(StatefulAsyncQueueStore):
+        async def aclose(self) -> None:
+            closed_calls.append("async")
+
+    class _SpySyncStore:
+        def close(self) -> None:
+            closed_calls.append("sync")
+
+    async_store = _SpyAsyncStore()
+    sync_store = _SpySyncStore()
+    backend = backend_cls(
+        QueueConfig(backend_url=url), store=cast("Any", async_store), sync_store=cast("Any", sync_store)
+    )
+    assert backend.store is async_store
+    assert backend.sync_store is sync_store
+
+    await backend.close()
+    assert closed_calls == []
+
+
+@pytest.mark.parametrize(
+    ("backend_mod", "backend_cls", "async_drv_name", "sync_drv_name", "native_module", "url"),
+    [
+        pytest.param(
+            postgres_queue_mod,
+            PostgreSQLQueueBackend,
+            "AsyncPostgreSQLDriver",
+            "SyncPostgreSQLDriver",
+            "vertebra.db.adapters.postgres._native",
+            "postgresql://localhost:5432/vtb",
+            id="postgres",
+        ),
+        pytest.param(
+            mysql_queue_mod,
+            MySQLQueueBackend,
+            "AsyncMySQLDriver",
+            "SyncMySQLDriver",
+            "vertebra.db.adapters.mysql._native",
+            "mysql://user:pw@localhost/db",
+            id="mysql",
+        ),
+        pytest.param(
+            mssql_queue_mod,
+            MSSQLQueueBackend,
+            "AsyncMSSQLDriver",
+            "SyncMSSQLDriver",
+            "vertebra.db.adapters.mssql._native",
+            "mssql://sa:pw@localhost/db",
+            id="mssql",
+        ),
+        pytest.param(
+            oracle_queue_mod,
+            OracleQueueBackend,
+            "AsyncOracleDriver",
+            "SyncOracleDriver",
+            "vertebra.db.adapters.oracle._native",
+            "oracle://localhost:1521/FREEPDB1",
+            id="oracle",
+        ),
+        pytest.param(
+            spanner_queue_mod,
+            SpannerQueueBackend,
+            "AsyncSpannerDriver",
+            "SyncSpannerDriver",
+            "vertebra.db.adapters.spanner._native",
+            "spanner://projects/p/instances/i/databases/d",
+            id="spanner",
+        ),
+        pytest.param(
+            mongodb_queue_mod,
+            MongoDBQueueBackend,
+            "AsyncMongoDBDriver",
+            "SyncMongoDBDriver",
+            "vertebra.db.adapters.mongodb._native",
+            "mongodb://localhost:27017/app",
+            id="mongodb",
+        ),
+    ],
+)
+async def test_remote_queue_backends_defer_sync_driver_and_close_owned_pools(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_mod: types.ModuleType,
+    backend_cls: type[Any],
+    async_drv_name: str,
+    sync_drv_name: str,
+    native_module: str,
+    url: str,
+) -> None:
+    """Remote queue backends defer Sync*Driver creation until first sync access and close owned pools idempotently."""
+    monkeypatch.setitem(sys.modules, native_module, types.ModuleType(native_module))
+    reset_dependency_cache(native_module)
+
+    async_created: list[Any] = []
+    sync_created: list[Any] = []
+    closed_events: list[str] = []
+
+    class _FakeAsyncDriver:
+        def __init__(self, cfg: Any) -> None:
+            self.config = cfg
+            self.dialect = getattr(cfg, "dialect", "googlesql")
+            async_created.append(self)
+
+        async def close(self) -> None:
+            closed_events.append("async")
+
+        async def aclose(self) -> None:
+            closed_events.append("async")
+
+    class _FakeSyncDriver:
+        def __init__(self, cfg: Any) -> None:
+            self.config = cfg
+            self.dialect = getattr(cfg, "dialect", "googlesql")
+            sync_created.append(self)
+
+        def close(self) -> None:
+            closed_events.append("sync")
+
+    monkeypatch.setattr(backend_mod, async_drv_name, _FakeAsyncDriver)
+    monkeypatch.setattr(backend_mod, sync_drv_name, _FakeSyncDriver)
+
+    try:
+        async_only = backend_cls(QueueConfig(backend_url=url))
+        assert len(async_created) == 1
+        assert len(sync_created) == 0
+        assert async_only.store is not None
+        await async_only.close()
+        assert len(sync_created) == 0
+        assert closed_events == ["async"]
+        await async_only.close()
+        assert closed_events == ["async"]
+
+        closed_events.clear()
+        both = backend_cls(QueueConfig(backend_url=url))
+        assert len(async_created) == 2
+        assert len(sync_created) == 0
+        first_sync = both.sync_store
+        second_sync = both.sync_store
+        assert first_sync is not None
+        assert first_sync is second_sync
+        assert len(sync_created) == 1
+        await both.close()
+        assert closed_events == ["async", "sync"]
+        await both.close()
+        assert closed_events == ["async", "sync"]
+    finally:
+        reset_dependency_cache(native_module)
+
+
+@pytest.mark.parametrize("backend_cls", [SQLiteQueueBackend, DuckDBQueueBackend], ids=["sqlite", "duckdb"])
+async def test_embedded_queue_backends_concurrent_schema_ready_and_failure_recovery(
+    backend_cls: type[Any],
+) -> None:
+    """Concurrent enqueue() calls run ensure_schema() once and recover cleanly if the first attempt fails."""
+    ensure_calls = 0
+    fail_once = True
+    ensure_started = asyncio.Event()
+    ensure_release = asyncio.Event()
+
+    class _SlowSchemaAsyncStore(StatefulAsyncQueueStore):
+        async def ensure_schema(self) -> None:
+            nonlocal ensure_calls, fail_once
+            ensure_calls += 1
+            if fail_once:
+                fail_once = False
+                raise RuntimeError("transient ddl failure")
+            ensure_started.set()
+            await ensure_release.wait()
+
+    store = _SlowSchemaAsyncStore()
+    backend = backend_cls(store=cast("Any", store), auto_create_schema=True)
+
+    with pytest.raises(RuntimeError, match="transient ddl failure"):
+        await backend.enqueue(TaskEnvelope(task_id="fail-1", task_name="t.fail", lane="io"))
+    assert ensure_calls == 1
+
+    envelopes = [TaskEnvelope(task_id=f"conc-{idx}", task_name="t.conc", lane="io") for idx in range(16)]
+    tasks = [asyncio.create_task(backend.enqueue(env)) for env in envelopes]
+    await asyncio.wait_for(ensure_started.wait(), timeout=2.0)
+    ensure_release.set()
+    await asyncio.gather(*tasks)
+    assert ensure_calls == 2
+
+    await backend.enqueue(TaskEnvelope(task_id="after-ready", task_name="t.after", lane="io"))
+    assert ensure_calls == 2
+
+    sync_ensure_calls = 0
+
+    class _SlowSchemaSyncStore:
+        def ensure_schema(self) -> None:
+            nonlocal sync_ensure_calls
+            sync_ensure_calls += 1
+
+        def enqueue(self, entry: QueueEntry) -> str:
+            return entry.job_id
+
+    sync_backend = backend_cls(sync_store=cast("Any", _SlowSchemaSyncStore()), auto_create_schema=True)
+
+    def _enqueue_one(idx: int) -> str:
+        return str(
+            sync_backend.enqueue_sync(TaskEnvelope(task_id=f"sync-{idx}", task_name="t.sync", lane="io")).task_id
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_enqueue_one, range(16)))
+    assert len(results) == 16
+    assert sync_ensure_calls == 1
+
+
 def _make_envelope(
     *,
     task_id: str | None = None,
@@ -1482,14 +1714,16 @@ def _make_envelope(
     )
 
 
-class _DummySqlBackend(_SqlQueueBackendBase):
+class _DummySqlBackend(_SqlQueueBackendBase[Any, Any]):
     """Concrete _SqlQueueBackendBase subclass for exercising fallback store seams."""
 
     def __init__(self, *, store: Any = None, sync_store: Any = None, config: QueueConfig | None = None) -> None:
-        self._config = config or QueueConfig(poll_interval_seconds=0.001, visibility_timeout_seconds=10.0)
+        self._init_base(config or QueueConfig(poll_interval_seconds=0.001, visibility_timeout_seconds=10.0))
         self._claim_id = "worker-test"
         self._store = store
         self._sync_store = sync_store
+        self._owns_store = store is not None
+        self._owns_sync_store = sync_store is not None
 
 
 class _MinimalFallbackSqlStore:
@@ -1737,8 +1971,8 @@ async def test_sqlite_and_duckdb_queue_backend_branches(tmp_path: Path) -> None:
     assert _serialize_result(b"raw") == b"raw"
     assert _serialize_result(bytearray(b"ba")) == b"ba"
     assert _serialize_result(memoryview(b"mv")) == b"mv"
-    assert _deserialize_result(b'{"k": 1}') == {"k": 1}
-    assert _deserialize_result(b"\xff\x00") == b"\xff\x00"
+    assert decode_queue_result(b'{"k": 1}') == {"k": 1}
+    assert decode_queue_result(b"\xff\x00") == b"\xff\x00"
 
     sq_backend = SQLiteQueueBackend.from_settings(
         QueueConfig(backend_url="sqlite:///:memory:", visibility_timeout_seconds=1.0),

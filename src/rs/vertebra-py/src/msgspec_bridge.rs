@@ -418,21 +418,30 @@ fn is_safe_positional_attrs<'py>(
 }
 
 impl TypeDispatchEntry {
-    fn classify(py: Python<'_>, target_type: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let json_decoder = PyOnceLock::new();
-        let msgpack_decoder = PyOnceLock::new();
-        let pydantic_validate_json = PyOnceLock::new();
-        let pydantic_validate_python = PyOnceLock::new();
-        let pydantic_list_validate_python = PyOnceLock::new();
-        let protobuf_decoder = PyOnceLock::new();
-        let struct_fields = PyOnceLock::new();
+    fn new(kind: DispatchKind, positional_safe: bool, has_pydantic_core_schema: bool) -> Self {
+        Self {
+            kind,
+            positional_safe,
+            has_pydantic_core_schema,
+            json_decoder: PyOnceLock::new(),
+            msgpack_decoder: PyOnceLock::new(),
+            pydantic_validate_json: PyOnceLock::new(),
+            pydantic_validate_python: PyOnceLock::new(),
+            pydantic_list_validate_python: PyOnceLock::new(),
+            protobuf_decoder: PyOnceLock::new(),
+            struct_fields: PyOnceLock::new(),
+            pydantic_accepts_memoryview: AtomicBool::new(true),
+        }
+    }
 
+    fn classify(py: Python<'_>, target_type: &Bound<'_, PyAny>) -> PyResult<Self> {
         if is_msgspec_struct_type(py, target_type) {
+            let mut entry = Self::new(DispatchKind::Msgspec, false, false);
             let fields_len = if let Ok(sf) = target_type.getattr(intern!(py, "__struct_fields__"))
                 && let Ok(t) = sf.cast::<PyTuple>()
             {
                 let len = t.len();
-                let _ = struct_fields.set(py, t.clone().unbind());
+                let _ = entry.struct_fields.set(py, t.clone().unbind());
                 len
             } else {
                 0
@@ -444,46 +453,24 @@ impl TypeDispatchEntry {
             } else {
                 true
             };
+            entry.positional_safe = !kw_only;
             let proto = target_type
                 .getattr(intern!(py, "FromString"))
                 .or_else(|_| target_type.getattr(intern!(py, "from_bytes")))
                 .ok()
                 .map(Bound::unbind);
-            let _ = protobuf_decoder.set(py, proto);
-            let _ = pydantic_validate_python.set(py, None);
-            let _ = pydantic_list_validate_python.set(py, None);
-            return Ok(Self {
-                kind: DispatchKind::Msgspec,
-                positional_safe: !kw_only,
-                has_pydantic_core_schema: false,
-                json_decoder,
-                msgpack_decoder,
-                pydantic_validate_json,
-                pydantic_validate_python,
-                pydantic_list_validate_python,
-                protobuf_decoder,
-                struct_fields,
-                pydantic_accepts_memoryview: AtomicBool::new(true),
-            });
+            let _ = entry.protobuf_decoder.set(py, proto);
+            let _ = entry.pydantic_validate_python.set(py, None);
+            let _ = entry.pydantic_list_validate_python.set(py, None);
+            return Ok(entry);
         }
 
         if let Ok(from_string) = target_type.getattr(intern!(py, "FromString")) {
-            let _ = protobuf_decoder.set(py, Some(from_string.unbind()));
-            let _ = pydantic_validate_python.set(py, None);
-            let _ = pydantic_list_validate_python.set(py, None);
-            return Ok(Self {
-                kind: DispatchKind::Protobuf,
-                positional_safe: false,
-                has_pydantic_core_schema: false,
-                json_decoder,
-                msgpack_decoder,
-                pydantic_validate_json,
-                pydantic_validate_python,
-                pydantic_list_validate_python,
-                protobuf_decoder,
-                struct_fields,
-                pydantic_accepts_memoryview: AtomicBool::new(true),
-            });
+            let entry = Self::new(DispatchKind::Protobuf, false, false);
+            let _ = entry.protobuf_decoder.set(py, Some(from_string.unbind()));
+            let _ = entry.pydantic_validate_python.set(py, None);
+            let _ = entry.pydantic_list_validate_python.set(py, None);
+            return Ok(entry);
         }
 
         if let Ok(validator) = target_type.getattr(intern!(py, "__pydantic_validator__")) {
@@ -493,55 +480,33 @@ impl TypeDispatchEntry {
                 || target_type
                     .hasattr(intern!(py, "__get_pydantic_core_schema__"))
                     .unwrap_or(false);
-            let val_json = validator
-                .getattr(intern!(py, "validate_json"))
-                .ok()
-                .map(Bound::unbind);
+            let entry = Self::new(DispatchKind::Pydantic, false, has_core_schema);
+            if let Ok(val_json) = validator.getattr(intern!(py, "validate_json")) {
+                let _ = entry
+                    .pydantic_validate_json
+                    .set(py, Some(val_json.unbind()));
+            }
             let val_py = validator
                 .getattr(intern!(py, "validate_python"))
                 .ok()
                 .map(Bound::unbind);
-            if val_json.is_some() {
-                let _ = pydantic_validate_json.set(py, val_json);
-            }
-            let _ = pydantic_validate_python.set(py, val_py);
+            let _ = entry.pydantic_validate_python.set(py, val_py);
             if !has_core_schema {
-                let _ = pydantic_list_validate_python.set(py, None);
+                let _ = entry.pydantic_list_validate_python.set(py, None);
             }
-            let _ = protobuf_decoder.set(py, None);
-            return Ok(Self {
-                kind: DispatchKind::Pydantic,
-                positional_safe: false,
-                has_pydantic_core_schema: has_core_schema,
-                json_decoder,
-                msgpack_decoder,
-                pydantic_validate_json,
-                pydantic_validate_python,
-                pydantic_list_validate_python,
-                protobuf_decoder,
-                struct_fields,
-                pydantic_accepts_memoryview: AtomicBool::new(true),
-            });
+            let _ = entry.protobuf_decoder.set(py, None);
+            return Ok(entry);
         }
 
         if let Ok(model_val_json) = target_type.getattr(intern!(py, "model_validate_json")) {
-            let _ = pydantic_validate_json.set(py, Some(model_val_json.unbind()));
-            let _ = pydantic_validate_python.set(py, None);
-            let _ = pydantic_list_validate_python.set(py, None);
-            let _ = protobuf_decoder.set(py, None);
-            return Ok(Self {
-                kind: DispatchKind::Pydantic,
-                positional_safe: false,
-                has_pydantic_core_schema: false,
-                json_decoder,
-                msgpack_decoder,
-                pydantic_validate_json,
-                pydantic_validate_python,
-                pydantic_list_validate_python,
-                protobuf_decoder,
-                struct_fields,
-                pydantic_accepts_memoryview: AtomicBool::new(true),
-            });
+            let entry = Self::new(DispatchKind::Pydantic, false, false);
+            let _ = entry
+                .pydantic_validate_json
+                .set(py, Some(model_val_json.unbind()));
+            let _ = entry.pydantic_validate_python.set(py, None);
+            let _ = entry.pydantic_list_validate_python.set(py, None);
+            let _ = entry.protobuf_decoder.set(py, None);
+            return Ok(entry);
         }
 
         // SAFETY: `target_type` is bound to an active `Python<'_>` token.
@@ -553,118 +518,66 @@ impl TypeDispatchEntry {
         if (is_non_type || has_get_core_schema) && is_pydantic_schema_type_py(py, target_type)? {
             let adapter = get_pydantic_type_adapter_py(py, target_type)?;
             let validator = adapter.getattr(intern!(py, "validator"))?;
-            let val_json = validator
-                .getattr(intern!(py, "validate_json"))
-                .ok()
-                .map(Bound::unbind);
+            let entry = Self::new(DispatchKind::Pydantic, false, true);
+            if let Ok(val_json) = validator.getattr(intern!(py, "validate_json")) {
+                let _ = entry
+                    .pydantic_validate_json
+                    .set(py, Some(val_json.unbind()));
+            }
             let val_py = validator
                 .getattr(intern!(py, "validate_python"))
                 .ok()
                 .map(Bound::unbind);
-            if val_json.is_some() {
-                let _ = pydantic_validate_json.set(py, val_json);
-            }
-            let _ = pydantic_validate_python.set(py, val_py);
-            let _ = protobuf_decoder.set(py, None);
-            return Ok(Self {
-                kind: DispatchKind::Pydantic,
-                positional_safe: false,
-                has_pydantic_core_schema: true,
-                json_decoder,
-                msgpack_decoder,
-                pydantic_validate_json,
-                pydantic_validate_python,
-                pydantic_list_validate_python,
-                protobuf_decoder,
-                struct_fields,
-                pydantic_accepts_memoryview: AtomicBool::new(true),
-            });
+            let _ = entry.pydantic_validate_python.set(py, val_py);
+            let _ = entry.protobuf_decoder.set(py, None);
+            return Ok(entry);
         }
 
         if !is_python_int_subtype(target_type)
             && let Ok(from_bytes) = target_type.getattr(intern!(py, "from_bytes"))
         {
-            let _ = protobuf_decoder.set(py, Some(from_bytes.unbind()));
-            let _ = pydantic_validate_python.set(py, None);
-            let _ = pydantic_list_validate_python.set(py, None);
-            return Ok(Self {
-                kind: DispatchKind::Protobuf,
-                positional_safe: false,
-                has_pydantic_core_schema: false,
-                json_decoder,
-                msgpack_decoder,
-                pydantic_validate_json,
-                pydantic_validate_python,
-                pydantic_list_validate_python,
-                protobuf_decoder,
-                struct_fields,
-                pydantic_accepts_memoryview: AtomicBool::new(true),
-            });
+            let entry = Self::new(DispatchKind::Protobuf, false, false);
+            let _ = entry.protobuf_decoder.set(py, Some(from_bytes.unbind()));
+            let _ = entry.pydantic_validate_python.set(py, None);
+            let _ = entry.pydantic_list_validate_python.set(py, None);
+            return Ok(entry);
         }
 
         if let Ok(df) = target_type.getattr(intern!(py, "__dataclass_fields__"))
             && let Ok(df_dict) = df.cast::<PyDict>()
             && let Ok(params) = target_type.getattr(intern!(py, "__dataclass_params__"))
         {
-            let positional_safe =
-                is_safe_positional_dataclass(py, target_type, df_dict, &params, &struct_fields);
-            let _ = protobuf_decoder.set(py, None);
-            let _ = pydantic_validate_python.set(py, None);
-            let _ = pydantic_list_validate_python.set(py, None);
-            return Ok(Self {
-                kind: DispatchKind::Generic,
-                positional_safe,
-                has_pydantic_core_schema: false,
-                json_decoder,
-                msgpack_decoder,
-                pydantic_validate_json,
-                pydantic_validate_python,
-                pydantic_list_validate_python,
-                protobuf_decoder,
-                struct_fields,
-                pydantic_accepts_memoryview: AtomicBool::new(true),
-            });
+            let mut entry = Self::new(DispatchKind::Generic, false, false);
+            entry.positional_safe = is_safe_positional_dataclass(
+                py,
+                target_type,
+                df_dict,
+                &params,
+                &entry.struct_fields,
+            );
+            let _ = entry.protobuf_decoder.set(py, None);
+            let _ = entry.pydantic_validate_python.set(py, None);
+            let _ = entry.pydantic_list_validate_python.set(py, None);
+            return Ok(entry);
         }
 
         if let Ok(af) = target_type.getattr(intern!(py, "__attrs_attrs__"))
             && let Ok(af_tuple) = af.cast::<PyTuple>()
         {
-            let positional_safe =
-                is_safe_positional_attrs(py, target_type, af_tuple, &struct_fields);
-            let _ = protobuf_decoder.set(py, None);
-            let _ = pydantic_validate_python.set(py, None);
-            let _ = pydantic_list_validate_python.set(py, None);
-            return Ok(Self {
-                kind: DispatchKind::Generic,
-                positional_safe,
-                has_pydantic_core_schema: false,
-                json_decoder,
-                msgpack_decoder,
-                pydantic_validate_json,
-                pydantic_validate_python,
-                pydantic_list_validate_python,
-                protobuf_decoder,
-                struct_fields,
-                pydantic_accepts_memoryview: AtomicBool::new(true),
-            });
+            let mut entry = Self::new(DispatchKind::Generic, false, false);
+            entry.positional_safe =
+                is_safe_positional_attrs(py, target_type, af_tuple, &entry.struct_fields);
+            let _ = entry.protobuf_decoder.set(py, None);
+            let _ = entry.pydantic_validate_python.set(py, None);
+            let _ = entry.pydantic_list_validate_python.set(py, None);
+            return Ok(entry);
         }
 
-        let _ = protobuf_decoder.set(py, None);
-        let _ = pydantic_validate_python.set(py, None);
-        let _ = pydantic_list_validate_python.set(py, None);
-        Ok(Self {
-            kind: DispatchKind::Generic,
-            positional_safe: false,
-            has_pydantic_core_schema: false,
-            json_decoder,
-            msgpack_decoder,
-            pydantic_validate_json,
-            pydantic_validate_python,
-            pydantic_list_validate_python,
-            protobuf_decoder,
-            struct_fields,
-            pydantic_accepts_memoryview: AtomicBool::new(true),
-        })
+        let entry = Self::new(DispatchKind::Generic, false, false);
+        let _ = entry.protobuf_decoder.set(py, None);
+        let _ = entry.pydantic_validate_python.set(py, None);
+        let _ = entry.pydantic_list_validate_python.set(py, None);
+        Ok(entry)
     }
 
     fn get_or_init_msgspec_decoder(
@@ -1425,76 +1338,23 @@ pub fn call_vectorcall<'py>(
             _ => ptr::null_mut(),
         };
 
-        if nargs == 0 && kwargs_ptr.is_null() {
-            let mut stack_buf: [*mut ffi::PyObject; 1] = [ptr::null_mut()];
-            let res = ffi::PyObject_Vectorcall(
-                callable.as_ptr(),
-                stack_buf.as_mut_ptr().add(1),
-                ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                ptr::null_mut(),
-            );
-            if res.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            return Ok(Bound::from_owned_ptr(py, res));
-        }
-
-        if nargs <= 16 {
-            let mut stack_buf: [*mut ffi::PyObject; 17] = [ptr::null_mut(); 17];
+        let res = if nargs == 0 && kwargs_ptr.is_null() {
+            call_vectorcall_noargs(callable.as_ptr())
+        } else {
+            let mut arg_buf = SmallPyArgs::with_len(nargs);
             if let Some(t) = args {
                 let tuple_ptr = t.as_ptr();
-                for i in 0..nargs {
-                    stack_buf[i + 1] = ffi::PyTuple_GET_ITEM(tuple_ptr, i as ffi::Py_ssize_t);
+                for (i, slot) in arg_buf.as_items_mut_slice().iter_mut().enumerate() {
+                    *slot = ffi::PyTuple_GET_ITEM(tuple_ptr, i as ffi::Py_ssize_t);
                 }
             }
-            let res = if kwargs_ptr.is_null() {
-                ffi::PyObject_Vectorcall(
-                    callable.as_ptr(),
-                    stack_buf.as_mut_ptr().add(1),
-                    nargs | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                    ptr::null_mut(),
-                )
+            if kwargs_ptr.is_null() {
+                arg_buf.invoke(callable.as_ptr(), nargs, ptr::null_mut())
             } else {
-                ffi::PyObject_VectorcallDict(
-                    callable.as_ptr(),
-                    stack_buf.as_mut_ptr().add(1),
-                    nargs | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                    kwargs_ptr,
-                )
-            };
-            if res.is_null() {
-                return Err(PyErr::fetch(py));
+                arg_buf.invoke_dict(callable.as_ptr(), nargs, kwargs_ptr)
             }
-            return Ok(Bound::from_owned_ptr(py, res));
-        }
-
-        let mut heap_buf: Vec<*mut ffi::PyObject> = Vec::with_capacity(nargs + 1);
-        heap_buf.push(ptr::null_mut());
-        if let Some(t) = args {
-            let tuple_ptr = t.as_ptr();
-            for i in 0..nargs {
-                heap_buf.push(ffi::PyTuple_GET_ITEM(tuple_ptr, i as ffi::Py_ssize_t));
-            }
-        }
-        let res = if kwargs_ptr.is_null() {
-            ffi::PyObject_Vectorcall(
-                callable.as_ptr(),
-                heap_buf.as_mut_ptr().add(1),
-                nargs | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                ptr::null_mut(),
-            )
-        } else {
-            ffi::PyObject_VectorcallDict(
-                callable.as_ptr(),
-                heap_buf.as_mut_ptr().add(1),
-                nargs | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                kwargs_ptr,
-            )
         };
-        if res.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        Ok(Bound::from_owned_ptr(py, res))
+        Ok(Bound::from_owned_ptr(py, check_vectorcall_ptr(py, res)?))
     }
 }
 
@@ -1546,50 +1406,32 @@ impl Drop for PyListSnapshot {
     }
 }
 
-/// Stack-or-heap RAII snapshot for single-row `PyList` vectorcall arguments (slot 0 reserved).
+const SMALL_PY_ARGS_CAP: usize = 32;
+
+/// Stack-or-heap vectorcall argument buffer reserving slot 0 for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
 #[allow(
     clippy::large_enum_variant,
-    reason = "inline 33-slot stack buffer avoids heap allocation on rows with <= 32 columns"
+    reason = "inline 33-slot stack buffer avoids heap allocation on calls with <= 32 arguments"
 )]
-enum ListRowSnapshot {
+enum SmallPyArgs {
     Stack {
-        buf: [*mut ffi::PyObject; 33],
+        buf: [*mut ffi::PyObject; SMALL_PY_ARGS_CAP + 1],
         len: usize,
     },
     Heap(Vec<*mut ffi::PyObject>),
 }
 
-impl ListRowSnapshot {
-    // SAFETY: `py` witnesses an attached thread state and `list_ptr` is a valid borrowed `PyList*`.
+impl SmallPyArgs {
     #[inline]
-    unsafe fn capture(py: Python<'_>, list_ptr: *mut ffi::PyObject) -> Self {
-        // SAFETY: `list_ptr` is a valid borrowed `PyList*` kept alive by the caller under `py`.
-        let list_bound = unsafe { Bound::from_borrowed_ptr(py, list_ptr) };
-        pyo3::sync::critical_section::with_critical_section(&list_bound, || {
-            // SAFETY: Inside the critical section on `list_ptr`, reading size and elements with
-            // `Py_NewRef` is safe against concurrent list mutation on free-threaded Python.
-            unsafe {
-                let len = ffi::PyList_GET_SIZE(list_ptr) as usize;
-                if len <= 32 {
-                    let mut buf: [*mut ffi::PyObject; 33] = [ptr::null_mut(); 33];
-                    for (i, slot) in buf.iter_mut().skip(1).take(len).enumerate() {
-                        *slot =
-                            ffi::Py_NewRef(ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t));
-                    }
-                    Self::Stack { buf, len }
-                } else {
-                    let mut heap = Vec::with_capacity(len + 1);
-                    heap.push(ptr::null_mut());
-                    for i in 0..len {
-                        heap.push(ffi::Py_NewRef(ffi::PyList_GET_ITEM(
-                            list_ptr,
-                            i as ffi::Py_ssize_t,
-                        )));
-                    }
-                    Self::Heap(heap)
-                }
+    fn with_len(len: usize) -> Self {
+        if len <= SMALL_PY_ARGS_CAP {
+            Self::Stack {
+                buf: [ptr::null_mut(); SMALL_PY_ARGS_CAP + 1],
+                len,
             }
-        })
+        } else {
+            Self::Heap(vec![ptr::null_mut(); len + 1])
+        }
     }
 
     #[inline]
@@ -1597,6 +1439,14 @@ impl ListRowSnapshot {
         match self {
             Self::Stack { len, .. } => *len,
             Self::Heap(v) => v.len() - 1,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize, ptr_val: *mut ffi::PyObject) {
+        match self {
+            Self::Stack { buf, .. } => buf[idx + 1] = ptr_val,
+            Self::Heap(v) => v[idx + 1] = ptr_val,
         }
     }
 
@@ -1615,30 +1465,79 @@ impl ListRowSnapshot {
             Self::Heap(v) => &v[1..],
         }
     }
+
+    #[inline]
+    fn as_items_mut_slice(&mut self) -> &mut [*mut ffi::PyObject] {
+        match self {
+            Self::Stack { buf, len } => &mut buf[1..=*len],
+            Self::Heap(v) => &mut v[1..],
+        }
+    }
+
+    #[inline]
+    // SAFETY: `callable_ptr` is a valid callable `PyObject*`, all active slots `1..=len` hold
+    // valid `PyObject*` references kept alive across the call, and `kwnames_ptr` is either null
+    // or a valid `PyTuple*` of length `len - n_pos`.
+    unsafe fn invoke(
+        &mut self,
+        callable_ptr: *mut ffi::PyObject,
+        n_pos: usize,
+        kwnames_ptr: *mut ffi::PyObject,
+    ) -> *mut ffi::PyObject {
+        // SAFETY: Slot 0 is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
+        unsafe {
+            ffi::PyObject_Vectorcall(
+                callable_ptr,
+                self.as_mut_buf_ptr().add(1),
+                n_pos | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                kwnames_ptr,
+            )
+        }
+    }
+
+    #[inline]
+    // SAFETY: `callable_ptr` is a valid callable `PyObject*`, all active slots `1..=n_pos` hold
+    // valid `PyObject*` references kept alive across the call, and `kwargs_ptr` is a valid
+    // non-null `PyDict*`.
+    unsafe fn invoke_dict(
+        &mut self,
+        callable_ptr: *mut ffi::PyObject,
+        n_pos: usize,
+        kwargs_ptr: *mut ffi::PyObject,
+    ) -> *mut ffi::PyObject {
+        // SAFETY: Slot 0 is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
+        unsafe {
+            ffi::PyObject_VectorcallDict(
+                callable_ptr,
+                self.as_mut_buf_ptr().add(1),
+                n_pos | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                kwargs_ptr,
+            )
+        }
+    }
 }
 
-impl Drop for ListRowSnapshot {
-    fn drop(&mut self) {
-        // SAFETY: Every pointer in slots `1..=len` is an owned reference acquired via `Py_NewRef`
-        // under an active `Python<'_>` token that outlives this guard.
-        unsafe {
-            match self {
-                Self::Stack { buf, len } => {
-                    for &ptr_val in buf.iter().skip(1).take(*len) {
-                        if !ptr_val.is_null() {
-                            ffi::Py_DECREF(ptr_val);
-                        }
-                    }
-                }
-                Self::Heap(v) => {
-                    for &ptr_val in &v[1..] {
-                        if !ptr_val.is_null() {
-                            ffi::Py_DECREF(ptr_val);
-                        }
-                    }
-                }
-            }
-        }
+#[inline]
+// SAFETY: `callable_ptr` is a valid callable `PyObject*` under an attached thread state.
+unsafe fn call_vectorcall_noargs(callable_ptr: *mut ffi::PyObject) -> *mut ffi::PyObject {
+    let mut buf: [*mut ffi::PyObject; 1] = [ptr::null_mut()];
+    // SAFETY: Slot 0 is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
+    unsafe {
+        ffi::PyObject_Vectorcall(
+            callable_ptr,
+            buf.as_mut_ptr().add(1),
+            ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+            ptr::null_mut(),
+        )
+    }
+}
+
+#[inline]
+fn check_vectorcall_ptr(py: Python<'_>, res: *mut ffi::PyObject) -> PyResult<*mut ffi::PyObject> {
+    if res.is_null() {
+        Err(PyErr::fetch(py))
+    } else {
+        Ok(res)
     }
 }
 
@@ -1667,8 +1566,6 @@ fn build_column_permutation_plan(
         return ColumnPermutationPlan::Keywords;
     }
 
-    let mut perm = vec![usize::MAX; col_count];
-    let mut is_identity = true;
     let kwnames_ptr = kwnames.as_ptr();
     let fields_ptr = struct_fields.as_ptr();
 
@@ -1676,7 +1573,40 @@ fn build_column_permutation_plan(
     // `PyTuple` instances with `col_count <= field_count`, so `PyTuple_GET_ITEM` reads in-bounds
     // borrowed pointers, and `PyUnicode_Check` guards `cast_into_unchecked::<PyString>()`.
     unsafe {
+        // Fast O(N) zero-allocation identity check before allocating a permutation Vec.
+        let mut first_mismatch: Option<usize> = None;
         for col_idx in 0..col_count {
+            let col_ptr = ffi::PyTuple_GET_ITEM(kwnames_ptr, col_idx as ffi::Py_ssize_t);
+            let field_ptr = ffi::PyTuple_GET_ITEM(fields_ptr, col_idx as ffi::Py_ssize_t);
+            if col_ptr == field_ptr {
+                continue;
+            }
+            if ffi::PyUnicode_Check(col_ptr) == 0 || ffi::PyUnicode_Check(field_ptr) == 0 {
+                return ColumnPermutationPlan::Keywords;
+            }
+            let col_bound = Bound::from_borrowed_ptr(py, col_ptr).cast_into_unchecked::<PyString>();
+            let Ok(col_str) = col_bound.to_str() else {
+                return ColumnPermutationPlan::Keywords;
+            };
+            let field_bound =
+                Bound::from_borrowed_ptr(py, field_ptr).cast_into_unchecked::<PyString>();
+            if field_bound.to_str().ok() == Some(col_str) {
+                continue;
+            }
+            first_mismatch = Some(col_idx);
+            break;
+        }
+
+        let Some(start) = first_mismatch else {
+            return ColumnPermutationPlan::Identity(col_count);
+        };
+
+        let mut perm = vec![usize::MAX; col_count];
+        for (i, slot) in perm.iter_mut().take(start).enumerate() {
+            *slot = i;
+        }
+
+        for col_idx in start..col_count {
             let col_ptr = ffi::PyTuple_GET_ITEM(kwnames_ptr, col_idx as ffi::Py_ssize_t);
             let mut found_dst: Option<usize> = None;
 
@@ -1718,15 +1648,8 @@ fn build_column_permutation_plan(
                 return ColumnPermutationPlan::Keywords;
             }
             perm[dst] = col_idx;
-            if dst != col_idx {
-                is_identity = false;
-            }
         }
-    }
 
-    if is_identity {
-        ColumnPermutationPlan::Identity(col_count)
-    } else {
         ColumnPermutationPlan::Permuted(perm)
     }
 }
@@ -1796,67 +1719,99 @@ pub(crate) unsafe fn dict_get_item_ref(
     }
 }
 
-/// Stack-or-heap RAII guard for owned `PyObject*` vectorcall arguments (slot 0 reserved).
-#[allow(
-    clippy::large_enum_variant,
-    reason = "inline 33-slot stack buffer avoids heap allocation on rows with <= 32 columns"
-)]
-enum OwnedPtrs {
-    Stack {
-        buf: [*mut ffi::PyObject; 33],
-        cap: usize,
-    },
-    Heap(Vec<*mut ffi::PyObject>),
+/// Thin RAII decref wrapper over `SmallPyArgs` for owned `PyObject*` vectorcall arguments.
+struct OwnedPtrs {
+    args: SmallPyArgs,
 }
 
 impl OwnedPtrs {
     #[inline]
     fn with_capacity(n: usize) -> Self {
-        if n <= 32 {
-            Self::Stack {
-                buf: [ptr::null_mut(); 33],
-                cap: n,
-            }
-        } else {
-            Self::Heap(vec![ptr::null_mut(); n + 1])
+        Self {
+            args: SmallPyArgs::with_len(n),
         }
+    }
+
+    #[inline]
+    // SAFETY: `py` witnesses an attached thread state and `list_ptr` is a valid borrowed `PyList*`.
+    unsafe fn capture_pylist(py: Python<'_>, list_ptr: *mut ffi::PyObject) -> Self {
+        // SAFETY: `list_ptr` is a valid borrowed `PyList*` kept alive by the caller under `py`.
+        let list_bound = unsafe { Bound::from_borrowed_ptr(py, list_ptr) };
+        pyo3::sync::critical_section::with_critical_section(&list_bound, || {
+            // SAFETY: Inside the critical section on `list_ptr`, reading size and elements with
+            // `Py_NewRef` is safe against concurrent list mutation on free-threaded Python.
+            unsafe {
+                let len = ffi::PyList_GET_SIZE(list_ptr) as usize;
+                let mut owned = Self::with_capacity(len);
+                for (i, slot) in owned.args.as_items_mut_slice().iter_mut().enumerate() {
+                    *slot = ffi::Py_NewRef(ffi::PyList_GET_ITEM(list_ptr, i as ffi::Py_ssize_t));
+                }
+                owned
+            }
+        })
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.args.len()
     }
 
     #[inline]
     fn set(&mut self, idx: usize, ptr_val: *mut ffi::PyObject) {
-        match self {
-            Self::Stack { buf, .. } => buf[idx + 1] = ptr_val,
-            Self::Heap(v) => v[idx + 1] = ptr_val,
-        }
-    }
-
-    #[inline]
-    fn as_mut_buf_ptr(&mut self) -> *mut *mut ffi::PyObject {
-        match self {
-            Self::Stack { buf, .. } => buf.as_mut_ptr(),
-            Self::Heap(v) => v.as_mut_ptr(),
-        }
+        self.args.set(idx, ptr_val);
     }
 
     #[inline]
     fn as_items_slice(&self) -> &[*mut ffi::PyObject] {
-        match self {
-            Self::Stack { buf, cap } => &buf[1..=*cap],
-            Self::Heap(v) => &v[1..],
+        self.args.as_items_slice()
+    }
+
+    #[inline]
+    // SAFETY: Caller guarantees valid `callable_ptr`, populated active slots, and valid optional
+    // `kwnames_ptr`.
+    unsafe fn invoke(
+        &mut self,
+        callable_ptr: *mut ffi::PyObject,
+        n_pos: usize,
+        kwnames_ptr: *mut ffi::PyObject,
+    ) -> *mut ffi::PyObject {
+        // SAFETY: Caller guarantees valid `callable_ptr`, populated active slots, and valid
+        // optional `kwnames_ptr`.
+        unsafe { self.args.invoke(callable_ptr, n_pos, kwnames_ptr) }
+    }
+
+    #[inline]
+    // SAFETY: Caller guarantees valid `callable_ptr`, populated slots matching `plan` / `kwnames_ptr`.
+    unsafe fn invoke_with_plan(
+        &mut self,
+        callable_ptr: *mut ffi::PyObject,
+        kwnames_ptr: *mut ffi::PyObject,
+        plan: &ColumnPermutationPlan,
+    ) -> *mut ffi::PyObject {
+        // SAFETY: Caller guarantees valid `callable_ptr`, populated active slots in `self.args`
+        // matching `plan`, and a valid `kwnames_ptr` for the `Keywords` branch.
+        unsafe {
+            match plan {
+                ColumnPermutationPlan::Identity(n) => {
+                    self.args.invoke(callable_ptr, *n, ptr::null_mut())
+                }
+                ColumnPermutationPlan::Permuted(perm) => call_vectorcall_permuted_borrowed(
+                    callable_ptr,
+                    self.args.as_items_slice(),
+                    perm,
+                ),
+                ColumnPermutationPlan::Keywords => self.args.invoke(callable_ptr, 0, kwnames_ptr),
+            }
         }
     }
 }
 
 impl Drop for OwnedPtrs {
     fn drop(&mut self) {
-        // SAFETY: Every non-null pointer in slots `1..` is an owned reference under an active
+        // SAFETY: Every non-null pointer in `self.args` is an owned reference under an active
         // `Python<'_>` token that outlives this guard.
         unsafe {
-            let slice = match self {
-                Self::Stack { buf, cap } => &buf[1..=*cap],
-                Self::Heap(v) => &v[1..],
-            };
-            for &ptr_val in slice {
+            for &ptr_val in self.args.as_items_slice() {
                 if !ptr_val.is_null() {
                     ffi::Py_DECREF(ptr_val);
                 }
@@ -1873,34 +1828,12 @@ unsafe fn call_vectorcall_permuted_borrowed(
     items: &[*mut ffi::PyObject],
     indices: &[usize],
 ) -> *mut ffi::PyObject {
-    // SAFETY: Caller guarantees live `callable_ptr` and `items[src]` for every `src` in `indices`;
-    // slot 0 is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
-    unsafe {
-        if indices.len() <= 32 {
-            let mut buf: [*mut ffi::PyObject; 33] = [ptr::null_mut(); 33];
-            for (dst, &src) in indices.iter().enumerate() {
-                buf[dst + 1] = items[src];
-            }
-            ffi::PyObject_Vectorcall(
-                callable_ptr,
-                buf.as_mut_ptr().add(1),
-                indices.len() | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                ptr::null_mut(),
-            )
-        } else {
-            let mut heap_buf: Vec<*mut ffi::PyObject> = Vec::with_capacity(indices.len() + 1);
-            heap_buf.push(ptr::null_mut());
-            for &src in indices {
-                heap_buf.push(items[src]);
-            }
-            ffi::PyObject_Vectorcall(
-                callable_ptr,
-                heap_buf.as_mut_ptr().add(1),
-                indices.len() | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                ptr::null_mut(),
-            )
-        }
+    let mut args = SmallPyArgs::with_len(indices.len());
+    for (dst, &src) in indices.iter().enumerate() {
+        args.set(dst, items[src]);
     }
+    // SAFETY: Caller guarantees live `callable_ptr` and `items[src]` for every `src` in `indices`.
+    unsafe { args.invoke(callable_ptr, indices.len(), ptr::null_mut()) }
 }
 
 #[inline]
@@ -1912,33 +1845,14 @@ unsafe fn call_vectorcall_slice_from_tuple(
     count: usize,
     kwnames_ptr: *mut ffi::PyObject,
 ) -> *mut ffi::PyObject {
-    let nargsf = if kwnames_ptr.is_null() {
-        count | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET
-    } else {
-        ffi::PY_VECTORCALL_ARGUMENTS_OFFSET
-    };
-    // SAFETY: `count <= PyTuple_GET_SIZE(tuple_ptr)` is verified by caller and slot 0 is
-    // reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
+    let n_pos = if kwnames_ptr.is_null() { count } else { 0 };
+    let mut args = SmallPyArgs::with_len(count);
+    // SAFETY: `count <= PyTuple_GET_SIZE(tuple_ptr)` is verified by caller.
     unsafe {
-        if count <= 32 {
-            let mut buf: [*mut ffi::PyObject; 33] = [ptr::null_mut(); 33];
-            for (i, slot) in buf.iter_mut().skip(1).take(count).enumerate() {
-                *slot = ffi::PyTuple_GET_ITEM(tuple_ptr, i as ffi::Py_ssize_t);
-            }
-            ffi::PyObject_Vectorcall(callable_ptr, buf.as_mut_ptr().add(1), nargsf, kwnames_ptr)
-        } else {
-            let mut heap_buf: Vec<*mut ffi::PyObject> = Vec::with_capacity(count + 1);
-            heap_buf.push(ptr::null_mut());
-            for i in 0..count {
-                heap_buf.push(ffi::PyTuple_GET_ITEM(tuple_ptr, i as ffi::Py_ssize_t));
-            }
-            ffi::PyObject_Vectorcall(
-                callable_ptr,
-                heap_buf.as_mut_ptr().add(1),
-                nargsf,
-                kwnames_ptr,
-            )
+        for (i, slot) in args.as_items_mut_slice().iter_mut().enumerate() {
+            *slot = ffi::PyTuple_GET_ITEM(tuple_ptr, i as ffi::Py_ssize_t);
         }
+        args.invoke(callable_ptr, n_pos, kwnames_ptr)
     }
 }
 
@@ -1952,33 +1866,21 @@ unsafe fn call_vectorcall_indices_from_tuple(
     indices: &[usize],
     kwnames_ptr: *mut ffi::PyObject,
 ) -> *mut ffi::PyObject {
-    let nargsf = if kwnames_ptr.is_null() {
-        indices.len() | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET
+    let n_pos = if kwnames_ptr.is_null() {
+        indices.len()
     } else {
-        ffi::PY_VECTORCALL_ARGUMENTS_OFFSET
+        0
     };
-    // SAFETY: Caller verified all `src` in `indices` are in bounds of `tuple_ptr`; slot 0 is
-    // reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
+    let mut args = SmallPyArgs::with_len(indices.len());
+    // SAFETY: Caller verified all `src` in `indices` are in bounds of `tuple_ptr`.
     unsafe {
-        if indices.len() <= 32 {
-            let mut buf: [*mut ffi::PyObject; 33] = [ptr::null_mut(); 33];
-            for (dst, &src) in indices.iter().enumerate() {
-                buf[dst + 1] = ffi::PyTuple_GET_ITEM(tuple_ptr, src as ffi::Py_ssize_t);
-            }
-            ffi::PyObject_Vectorcall(callable_ptr, buf.as_mut_ptr().add(1), nargsf, kwnames_ptr)
-        } else {
-            let mut heap_buf: Vec<*mut ffi::PyObject> = Vec::with_capacity(indices.len() + 1);
-            heap_buf.push(ptr::null_mut());
-            for &src in indices {
-                heap_buf.push(ffi::PyTuple_GET_ITEM(tuple_ptr, src as ffi::Py_ssize_t));
-            }
-            ffi::PyObject_Vectorcall(
-                callable_ptr,
-                heap_buf.as_mut_ptr().add(1),
-                nargsf,
-                kwnames_ptr,
-            )
+        for (dst, &src) in indices.iter().enumerate() {
+            args.set(
+                dst,
+                ffi::PyTuple_GET_ITEM(tuple_ptr, src as ffi::Py_ssize_t),
+            );
         }
+        args.invoke(callable_ptr, n_pos, kwnames_ptr)
     }
 }
 
@@ -2142,6 +2044,106 @@ fn build_base_row_plan(
     }
 }
 
+/// Fetch one owned `PyObject*` per `kwnames` entry via `fetch` into `OwnedPtrs` and invoke `schema_type`.
+#[inline]
+// SAFETY: `py` witnesses the attached GIL, `schema_type` is callable, `kwnames` is a valid
+// `PyTuple*` of string keys, and `fetch(key_ptr)` returns a fresh owned `PyObject*` on `Ok`.
+unsafe fn hydrate_by_kwnames<'py, F>(
+    py: Python<'py>,
+    schema_type: &Bound<'py, PyAny>,
+    kwnames: &Bound<'py, PyTuple>,
+    mut fetch: F,
+) -> PyResult<*mut ffi::PyObject>
+where
+    F: FnMut(*mut ffi::PyObject) -> PyResult<*mut ffi::PyObject>,
+{
+    let n = kwnames.len();
+    let kwnames_ptr = kwnames.as_ptr();
+    let mut owned = OwnedPtrs::with_capacity(n);
+    // SAFETY: `kwnames_ptr` is a live `PyTuple*` of length `n`, `owned` decrefs every populated
+    // slot on early error return or drop after `invoke`.
+    unsafe {
+        for i in 0..n {
+            let key_ptr = ffi::PyTuple_GET_ITEM(kwnames_ptr, i as ffi::Py_ssize_t);
+            owned.set(i, fetch(key_ptr)?);
+        }
+        let res = owned.invoke(schema_type.as_ptr(), 0, kwnames_ptr);
+        drop(owned);
+        check_vectorcall_ptr(py, res)
+    }
+}
+
+/// Hydrate a `PyList`, `PyTuple`, or generic Python iterable into a new `PyList`.
+///
+/// The `hydrate_item` closure receives `(item_ptr, is_generic_iter)` and must return a freshly
+/// owned `PyObject*`.
+#[inline]
+// SAFETY: `py` witnesses the attached GIL and `source` is a live Python sequence/iterable.
+unsafe fn map_batch_to_pylist<'py, F>(
+    py: Python<'py>,
+    source: &Bound<'py, PyAny>,
+    mut hydrate_item: F,
+) -> PyResult<Bound<'py, PyList>>
+where
+    F: FnMut(*mut ffi::PyObject, bool) -> PyResult<*mut ffi::PyObject>,
+{
+    let src_ptr = source.as_ptr();
+    // SAFETY: `PyList` elements are snapshotted via `Py_NewRef` inside a critical section before
+    // invoking `hydrate_item`, `PyTuple` elements stay borrowed, `PyList_SET_ITEM` steals each
+    // freshly owned pointer at `i < len` (decref'ing `out_list` on error), and
+    // `Bound::from_owned_ptr` adopts the populated `PyList*`.
+    unsafe {
+        if ffi::PyList_Check(src_ptr) != 0 {
+            let snapshot = PyListSnapshot {
+                items: snapshot_pylist_items(py, src_ptr),
+            };
+            let out_list = ffi::PyList_New(snapshot.items.len() as ffi::Py_ssize_t);
+            if out_list.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            for (i, &item_ptr) in snapshot.items.iter().enumerate() {
+                match hydrate_item(item_ptr, false) {
+                    Ok(hydrated) => ffi::PyList_SET_ITEM(out_list, i as ffi::Py_ssize_t, hydrated),
+                    Err(err) => {
+                        ffi::Py_DECREF(out_list);
+                        return Err(err);
+                    }
+                }
+            }
+            return Ok(Bound::from_owned_ptr(py, out_list).cast_into_unchecked());
+        }
+
+        if ffi::PyTuple_Check(src_ptr) != 0 {
+            let len = ffi::PyTuple_GET_SIZE(src_ptr);
+            let out_list = ffi::PyList_New(len);
+            if out_list.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            for i in 0..len {
+                let item_ptr = ffi::PyTuple_GET_ITEM(src_ptr, i);
+                match hydrate_item(item_ptr, false) {
+                    Ok(hydrated) => ffi::PyList_SET_ITEM(out_list, i, hydrated),
+                    Err(err) => {
+                        ffi::Py_DECREF(out_list);
+                        return Err(err);
+                    }
+                }
+            }
+            return Ok(Bound::from_owned_ptr(py, out_list).cast_into_unchecked());
+        }
+    }
+
+    let out = PyList::empty(py);
+    for item_res in source.try_iter()? {
+        let item = item_res?;
+        let hydrated_ptr = hydrate_item(item.as_ptr(), true)?;
+        // SAFETY: `hydrate_item` returned a non-null freshly owned `PyObject*` under `py`.
+        let hydrated = unsafe { Bound::from_owned_ptr(py, hydrated_ptr) };
+        out.append(hydrated)?;
+    }
+    Ok(out)
+}
+
 #[inline]
 // SAFETY: `py` witnesses the attached GIL and `item_ptr` is a valid non-null borrowed
 // `PyObject*` kept alive by the caller for the hydration call; returns a fresh owned `PyObject*`.
@@ -2175,10 +2177,7 @@ unsafe fn hydrate_single_item<'py>(
                     1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
                     ptr::null_mut(),
                 );
-                if res.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                return Ok(res);
+                return check_vectorcall_ptr(py, res);
             }
 
             let kw_len = kwnames.len();
@@ -2187,13 +2186,14 @@ unsafe fn hydrate_single_item<'py>(
                 if explicit_columns {
                     let mut owned = OwnedPtrs::with_capacity(kw_len);
                     let mut present_count = 0usize;
-                    let mut present_mask_stack: [bool; 32] = [false; 32];
-                    let mut present_mask_heap: Vec<bool> = if kw_len > 32 {
+                    let mut present_mask_stack: [bool; SMALL_PY_ARGS_CAP] =
+                        [false; SMALL_PY_ARGS_CAP];
+                    let mut present_mask_heap: Vec<bool> = if kw_len > SMALL_PY_ARGS_CAP {
                         vec![false; kw_len]
                     } else {
                         Vec::new()
                     };
-                    let present_mask: &mut [bool] = if kw_len <= 32 {
+                    let present_mask: &mut [bool] = if kw_len <= SMALL_PY_ARGS_CAP {
                         &mut present_mask_stack[..kw_len]
                     } else {
                         &mut present_mask_heap[..]
@@ -2209,35 +2209,9 @@ unsafe fn hydrate_single_item<'py>(
                     }
 
                     let res = if present_count == kw_len {
-                        match plan {
-                            ColumnPermutationPlan::Identity(n) => ffi::PyObject_Vectorcall(
-                                schema_type.as_ptr(),
-                                owned.as_mut_buf_ptr().add(1),
-                                *n | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                                ptr::null_mut(),
-                            ),
-                            ColumnPermutationPlan::Permuted(perm) => {
-                                call_vectorcall_permuted_borrowed(
-                                    schema_type.as_ptr(),
-                                    owned.as_items_slice(),
-                                    perm,
-                                )
-                            }
-                            ColumnPermutationPlan::Keywords => ffi::PyObject_Vectorcall(
-                                schema_type.as_ptr(),
-                                owned.as_mut_buf_ptr().add(1),
-                                ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                                kwnames_ptr,
-                            ),
-                        }
+                        owned.invoke_with_plan(schema_type.as_ptr(), kwnames_ptr, plan)
                     } else if present_count == 0 {
-                        let mut empty_buf: [*mut ffi::PyObject; 1] = [ptr::null_mut()];
-                        ffi::PyObject_Vectorcall(
-                            schema_type.as_ptr(),
-                            empty_buf.as_mut_ptr().add(1),
-                            ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                            ptr::null_mut(),
-                        )
+                        call_vectorcall_noargs(schema_type.as_ptr())
                     } else {
                         let subset_kwnames = ffi::PyTuple_New(present_count as ffi::Py_ssize_t);
                         if subset_kwnames.is_null() {
@@ -2245,61 +2219,25 @@ unsafe fn hydrate_single_item<'py>(
                         }
                         let subset_kwnames_guard = Bound::from_owned_ptr(py, subset_kwnames);
                         let items = owned.as_items_slice();
-                        let res = if present_count <= 32 {
-                            let mut sub_vals: [*mut ffi::PyObject; 33] = [ptr::null_mut(); 33];
-                            let mut sub_idx = 0usize;
-                            for (i, &is_present) in present_mask.iter().enumerate() {
-                                if is_present {
-                                    let key_ptr =
-                                        ffi::PyTuple_GET_ITEM(kwnames_ptr, i as ffi::Py_ssize_t);
-                                    ffi::PyTuple_SET_ITEM(
-                                        subset_kwnames_guard.as_ptr(),
-                                        sub_idx as ffi::Py_ssize_t,
-                                        ffi::Py_NewRef(key_ptr),
-                                    );
-                                    sub_vals[sub_idx + 1] = items[i];
-                                    sub_idx += 1;
-                                }
+                        let mut sub_args = SmallPyArgs::with_len(present_count);
+                        let mut sub_idx = 0usize;
+                        for (i, &is_present) in present_mask.iter().enumerate() {
+                            if is_present {
+                                let key_ptr =
+                                    ffi::PyTuple_GET_ITEM(kwnames_ptr, i as ffi::Py_ssize_t);
+                                ffi::PyTuple_SET_ITEM(
+                                    subset_kwnames_guard.as_ptr(),
+                                    sub_idx as ffi::Py_ssize_t,
+                                    ffi::Py_NewRef(key_ptr),
+                                );
+                                sub_args.set(sub_idx, items[i]);
+                                sub_idx += 1;
                             }
-                            ffi::PyObject_Vectorcall(
-                                schema_type.as_ptr(),
-                                sub_vals.as_mut_ptr().add(1),
-                                ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                                subset_kwnames_guard.as_ptr(),
-                            )
-                        } else {
-                            let mut sub_vals: Vec<*mut ffi::PyObject> =
-                                Vec::with_capacity(present_count + 1);
-                            sub_vals.push(ptr::null_mut());
-                            let mut sub_idx = 0usize;
-                            for (i, &is_present) in present_mask.iter().enumerate() {
-                                if is_present {
-                                    let key_ptr =
-                                        ffi::PyTuple_GET_ITEM(kwnames_ptr, i as ffi::Py_ssize_t);
-                                    ffi::PyTuple_SET_ITEM(
-                                        subset_kwnames_guard.as_ptr(),
-                                        sub_idx as ffi::Py_ssize_t,
-                                        ffi::Py_NewRef(key_ptr),
-                                    );
-                                    sub_vals.push(items[i]);
-                                    sub_idx += 1;
-                                }
-                            }
-                            ffi::PyObject_Vectorcall(
-                                schema_type.as_ptr(),
-                                sub_vals.as_mut_ptr().add(1),
-                                ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                                subset_kwnames_guard.as_ptr(),
-                            )
-                        };
-                        drop(subset_kwnames_guard);
-                        res
+                        }
+                        sub_args.invoke(schema_type.as_ptr(), 0, subset_kwnames_guard.as_ptr())
                     };
                     drop(owned);
-                    if res.is_null() {
-                        return Err(PyErr::fetch(py));
-                    }
-                    return Ok(res);
+                    return check_vectorcall_ptr(py, res);
                 } else if matches!(
                     plan,
                     ColumnPermutationPlan::Identity(_) | ColumnPermutationPlan::Permuted(_)
@@ -2319,194 +2257,65 @@ unsafe fn hydrate_single_item<'py>(
                             }
                         }
                         if all_hit {
-                            let res = match plan {
-                                ColumnPermutationPlan::Identity(n) => ffi::PyObject_Vectorcall(
-                                    schema_type.as_ptr(),
-                                    owned.as_mut_buf_ptr().add(1),
-                                    *n | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                                    ptr::null_mut(),
-                                ),
-                                ColumnPermutationPlan::Permuted(perm) => {
-                                    call_vectorcall_permuted_borrowed(
-                                        schema_type.as_ptr(),
-                                        owned.as_items_slice(),
-                                        perm,
-                                    )
-                                }
-                                ColumnPermutationPlan::Keywords => unreachable!(),
-                            };
+                            let res =
+                                owned.invoke_with_plan(schema_type.as_ptr(), kwnames_ptr, plan);
                             drop(owned);
-                            if res.is_null() {
-                                return Err(PyErr::fetch(py));
-                            }
-                            return Ok(res);
+                            return check_vectorcall_ptr(py, res);
                         }
-                        drop(owned);
                     }
                 }
             }
 
             let res = ffi::PyObject_VectorcallDict(schema_type.as_ptr(), ptr::null(), 0, item_ptr);
-            if res.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            return Ok(res);
+            return check_vectorcall_ptr(py, res);
         }
 
         if ffi::PyTuple_Check(item_ptr) != 0 {
             let seq_len = ffi::PyTuple_GET_SIZE(item_ptr) as usize;
             let kw_len = kwnames.len();
-            let use_kw = kw_len > 0 && kw_len == seq_len;
-
-            if seq_len <= 32 {
-                let mut buf: [*mut ffi::PyObject; 33] = [ptr::null_mut(); 33];
-                let res = if use_kw {
-                    match plan {
-                        ColumnPermutationPlan::Identity(n) => {
-                            for i in 0..seq_len {
-                                buf[i + 1] = ffi::PyTuple_GET_ITEM(item_ptr, i as ffi::Py_ssize_t);
-                            }
-                            ffi::PyObject_Vectorcall(
-                                schema_type.as_ptr(),
-                                buf.as_mut_ptr().add(1),
-                                *n | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                                ptr::null_mut(),
-                            )
-                        }
-                        ColumnPermutationPlan::Permuted(perm) => {
-                            for (dst, &src) in perm.iter().enumerate() {
-                                buf[dst + 1] =
-                                    ffi::PyTuple_GET_ITEM(item_ptr, src as ffi::Py_ssize_t);
-                            }
-                            ffi::PyObject_Vectorcall(
-                                schema_type.as_ptr(),
-                                buf.as_mut_ptr().add(1),
-                                perm.len() | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                                ptr::null_mut(),
-                            )
-                        }
-                        ColumnPermutationPlan::Keywords => {
-                            for i in 0..seq_len {
-                                buf[i + 1] = ffi::PyTuple_GET_ITEM(item_ptr, i as ffi::Py_ssize_t);
-                            }
-                            ffi::PyObject_Vectorcall(
-                                schema_type.as_ptr(),
-                                buf.as_mut_ptr().add(1),
-                                ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                                kwnames.as_ptr(),
-                            )
-                        }
-                    }
-                } else {
-                    for i in 0..seq_len {
-                        buf[i + 1] = ffi::PyTuple_GET_ITEM(item_ptr, i as ffi::Py_ssize_t);
-                    }
-                    ffi::PyObject_Vectorcall(
-                        schema_type.as_ptr(),
-                        buf.as_mut_ptr().add(1),
-                        seq_len | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                        ptr::null_mut(),
-                    )
-                };
-                if res.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                return Ok(res);
-            }
-
-            let mut heap_buf: Vec<*mut ffi::PyObject> = Vec::with_capacity(seq_len + 1);
-            heap_buf.push(ptr::null_mut());
-            let res = if use_kw {
+            let res = if kw_len > 0 && kw_len == seq_len {
                 match plan {
-                    ColumnPermutationPlan::Identity(n) => {
-                        for i in 0..seq_len {
-                            heap_buf.push(ffi::PyTuple_GET_ITEM(item_ptr, i as ffi::Py_ssize_t));
-                        }
-                        ffi::PyObject_Vectorcall(
-                            schema_type.as_ptr(),
-                            heap_buf.as_mut_ptr().add(1),
-                            *n | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                            ptr::null_mut(),
-                        )
-                    }
-                    ColumnPermutationPlan::Permuted(perm) => {
-                        for &src in perm {
-                            heap_buf.push(ffi::PyTuple_GET_ITEM(item_ptr, src as ffi::Py_ssize_t));
-                        }
-                        ffi::PyObject_Vectorcall(
-                            schema_type.as_ptr(),
-                            heap_buf.as_mut_ptr().add(1),
-                            perm.len() | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                            ptr::null_mut(),
-                        )
-                    }
-                    ColumnPermutationPlan::Keywords => {
-                        for i in 0..seq_len {
-                            heap_buf.push(ffi::PyTuple_GET_ITEM(item_ptr, i as ffi::Py_ssize_t));
-                        }
-                        ffi::PyObject_Vectorcall(
-                            schema_type.as_ptr(),
-                            heap_buf.as_mut_ptr().add(1),
-                            ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                            kwnames.as_ptr(),
-                        )
-                    }
-                }
-            } else {
-                for i in 0..seq_len {
-                    heap_buf.push(ffi::PyTuple_GET_ITEM(item_ptr, i as ffi::Py_ssize_t));
-                }
-                ffi::PyObject_Vectorcall(
-                    schema_type.as_ptr(),
-                    heap_buf.as_mut_ptr().add(1),
-                    seq_len | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                    ptr::null_mut(),
-                )
-            };
-            if res.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            return Ok(res);
-        }
-
-        if ffi::PyList_Check(item_ptr) != 0 {
-            let mut snapshot = ListRowSnapshot::capture(py, item_ptr);
-            let seq_len = snapshot.len();
-            let kw_len = kwnames.len();
-            let use_kw = kw_len > 0 && kw_len == seq_len;
-            let res = if use_kw {
-                match plan {
-                    ColumnPermutationPlan::Identity(n) => ffi::PyObject_Vectorcall(
+                    ColumnPermutationPlan::Identity(n) => call_vectorcall_slice_from_tuple(
                         schema_type.as_ptr(),
-                        snapshot.as_mut_buf_ptr().add(1),
-                        *n | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                        item_ptr,
+                        *n,
                         ptr::null_mut(),
                     ),
-                    ColumnPermutationPlan::Permuted(perm) => call_vectorcall_permuted_borrowed(
+                    ColumnPermutationPlan::Permuted(perm) => call_vectorcall_indices_from_tuple(
                         schema_type.as_ptr(),
-                        snapshot.as_items_slice(),
+                        item_ptr,
                         perm,
+                        ptr::null_mut(),
                     ),
-                    ColumnPermutationPlan::Keywords => ffi::PyObject_Vectorcall(
+                    ColumnPermutationPlan::Keywords => call_vectorcall_slice_from_tuple(
                         schema_type.as_ptr(),
-                        snapshot.as_mut_buf_ptr().add(1),
-                        ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                        item_ptr,
+                        seq_len,
                         kwnames.as_ptr(),
                     ),
                 }
             } else {
-                ffi::PyObject_Vectorcall(
+                call_vectorcall_slice_from_tuple(
                     schema_type.as_ptr(),
-                    snapshot.as_mut_buf_ptr().add(1),
-                    seq_len | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                    item_ptr,
+                    seq_len,
                     ptr::null_mut(),
                 )
             };
+            return check_vectorcall_ptr(py, res);
+        }
+
+        if ffi::PyList_Check(item_ptr) != 0 {
+            let mut snapshot = OwnedPtrs::capture_pylist(py, item_ptr);
+            let seq_len = snapshot.len();
+            let kw_len = kwnames.len();
+            let res = if kw_len > 0 && kw_len == seq_len {
+                snapshot.invoke_with_plan(schema_type.as_ptr(), kwnames.as_ptr(), plan)
+            } else {
+                snapshot.invoke(schema_type.as_ptr(), seq_len, ptr::null_mut())
+            };
             drop(snapshot);
-            if res.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            return Ok(res);
+            return check_vectorcall_ptr(py, res);
         }
 
         if pydantic_validate_python.is_none()
@@ -2529,222 +2338,60 @@ unsafe fn hydrate_single_item<'py>(
                 }
                 let data_ptr = data_obj.as_ptr();
                 let data_len = ffi::PyTuple_GET_SIZE(data_ptr) as usize;
-                let mut fallback = false;
-                let res = match &base_row_cache.plan {
-                    BaseRowPlan::Identity(n) => {
-                        if *n <= data_len {
-                            call_vectorcall_slice_from_tuple(
-                                schema_type.as_ptr(),
-                                data_ptr,
-                                *n,
-                                ptr::null_mut(),
-                            )
-                        } else {
-                            fallback = true;
-                            ptr::null_mut()
-                        }
+                let maybe_res = match &base_row_cache.plan {
+                    BaseRowPlan::Identity(n) if *n <= data_len => {
+                        Some(call_vectorcall_slice_from_tuple(
+                            schema_type.as_ptr(),
+                            data_ptr,
+                            *n,
+                            ptr::null_mut(),
+                        ))
                     }
-                    BaseRowPlan::Positional { src_indices } => {
-                        if src_indices.iter().all(|&s| s < data_len) {
-                            call_vectorcall_indices_from_tuple(
-                                schema_type.as_ptr(),
-                                data_ptr,
-                                src_indices,
-                                ptr::null_mut(),
-                            )
-                        } else {
-                            fallback = true;
-                            ptr::null_mut()
-                        }
+                    BaseRowPlan::Positional { src_indices }
+                        if src_indices.iter().all(|&s| s < data_len) =>
+                    {
+                        Some(call_vectorcall_indices_from_tuple(
+                            schema_type.as_ptr(),
+                            data_ptr,
+                            src_indices,
+                            ptr::null_mut(),
+                        ))
                     }
-                    BaseRowPlan::Keywords { src_indices } => {
-                        if src_indices.iter().all(|&s| s < data_len) {
-                            call_vectorcall_indices_from_tuple(
-                                schema_type.as_ptr(),
-                                data_ptr,
-                                src_indices,
-                                kwnames.as_ptr(),
-                            )
-                        } else {
-                            fallback = true;
-                            ptr::null_mut()
-                        }
+                    BaseRowPlan::Keywords { src_indices }
+                        if src_indices.iter().all(|&s| s < data_len) =>
+                    {
+                        Some(call_vectorcall_indices_from_tuple(
+                            schema_type.as_ptr(),
+                            data_ptr,
+                            src_indices,
+                            kwnames.as_ptr(),
+                        ))
                     }
-                    BaseRowPlan::Fallback => {
-                        fallback = true;
-                        ptr::null_mut()
-                    }
+                    _ => None,
                 };
-                if !fallback {
-                    if res.is_null() {
-                        return Err(PyErr::fetch(py));
-                    }
-                    return Ok(res);
+                if let Some(res) = maybe_res {
+                    return check_vectorcall_ptr(py, res);
                 }
             }
         }
 
         if ffi::PyMapping_Check(item_ptr) != 0 && !kwnames.is_empty() {
-            let kw_len = kwnames.len();
-            let kwnames_ptr = kwnames.as_ptr();
-            if kw_len <= 32 {
-                let mut buf: [*mut ffi::PyObject; 33] = [ptr::null_mut(); 33];
-                let mut fetched = 0usize;
-                for i in 0..kw_len {
-                    let key_ptr = ffi::PyTuple_GET_ITEM(kwnames_ptr, i as ffi::Py_ssize_t);
-                    let val_ptr = ffi::PyObject_GetItem(item_ptr, key_ptr);
-                    if val_ptr.is_null() {
-                        if ffi::PyErr_ExceptionMatches(ffi::PyExc_KeyError) == 0 {
-                            for &ptr_val in buf.iter().take(fetched + 1).skip(1) {
-                                ffi::Py_DECREF(ptr_val);
-                            }
-                            return Err(PyErr::fetch(py));
-                        }
-                        ffi::PyErr_Clear();
-                        let attr_ptr = ffi::PyObject_GetAttr(item_ptr, key_ptr);
-                        if attr_ptr.is_null() {
-                            for &ptr_val in buf.iter().take(fetched + 1).skip(1) {
-                                ffi::Py_DECREF(ptr_val);
-                            }
-                            return Err(PyErr::fetch(py));
-                        }
-                        buf[i + 1] = attr_ptr;
-                    } else {
-                        buf[i + 1] = val_ptr;
-                    }
-                    fetched += 1;
-                }
-                let res = ffi::PyObject_Vectorcall(
-                    schema_type.as_ptr(),
-                    buf.as_mut_ptr().add(1),
-                    ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                    kwnames_ptr,
-                );
-                for &ptr_val in buf.iter().take(fetched + 1).skip(1) {
-                    ffi::Py_DECREF(ptr_val);
-                }
-                if res.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                return Ok(res);
-            }
-
-            let mut heap_buf: Vec<*mut ffi::PyObject> = Vec::with_capacity(kw_len + 1);
-            heap_buf.push(ptr::null_mut());
-            for i in 0..kw_len {
-                let key_ptr = ffi::PyTuple_GET_ITEM(kwnames_ptr, i as ffi::Py_ssize_t);
+            return hydrate_by_kwnames(py, schema_type, kwnames, |key_ptr| {
                 let val_ptr = ffi::PyObject_GetItem(item_ptr, key_ptr);
-                if val_ptr.is_null() {
-                    if ffi::PyErr_ExceptionMatches(ffi::PyExc_KeyError) == 0 {
-                        for &ptr_val in &heap_buf[1..] {
-                            ffi::Py_DECREF(ptr_val);
-                        }
-                        return Err(PyErr::fetch(py));
-                    }
-                    ffi::PyErr_Clear();
-                    let attr_ptr = ffi::PyObject_GetAttr(item_ptr, key_ptr);
-                    if attr_ptr.is_null() {
-                        for &ptr_val in &heap_buf[1..] {
-                            ffi::Py_DECREF(ptr_val);
-                        }
-                        return Err(PyErr::fetch(py));
-                    }
-                    heap_buf.push(attr_ptr);
-                } else {
-                    heap_buf.push(val_ptr);
+                if !val_ptr.is_null() {
+                    return Ok(val_ptr);
                 }
-            }
-            let res = ffi::PyObject_Vectorcall(
-                schema_type.as_ptr(),
-                heap_buf.as_mut_ptr().add(1),
-                ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                kwnames_ptr,
-            );
-            for &ptr_val in &heap_buf[1..] {
-                ffi::Py_DECREF(ptr_val);
-            }
-            if res.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            return Ok(res);
-        }
-
-        hydrate_orm_ptr(py, schema_type, item_ptr, kwnames)
-    }
-}
-
-#[inline]
-// SAFETY: `py` witnesses the attached GIL and `orm_ptr` is a valid non-null borrowed `PyObject*`
-// kept alive by the caller for attribute lookup and vectorcall; returns a fresh owned `PyObject*`.
-unsafe fn hydrate_orm_ptr<'py>(
-    py: Python<'py>,
-    schema_type: &Bound<'py, PyAny>,
-    orm_ptr: *mut ffi::PyObject,
-    kwnames: &Bound<'py, PyTuple>,
-) -> PyResult<*mut ffi::PyObject> {
-    // SAFETY: `orm_ptr` and `kwnames` are valid borrowed pointers under `py`; `PyTuple_GET_ITEM`
-    // reads in-bounds `0..n`, every owned attribute from `PyObject_GetAttr` is decref'd on error
-    // or after `PyObject_Vectorcall` (slot 0 reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`), and
-    // `Ok` returns a freshly owned `PyObject*`.
-    unsafe {
-        let n = kwnames.len();
-        let kwnames_ptr = kwnames.as_ptr();
-        if n <= 32 {
-            let mut buf: [*mut ffi::PyObject; 33] = [ptr::null_mut(); 33];
-            let mut fetched = 0usize;
-            for i in 0..n {
-                let attr_name = ffi::PyTuple_GET_ITEM(kwnames_ptr, i as ffi::Py_ssize_t);
-                let val = ffi::PyObject_GetAttr(orm_ptr, attr_name);
-                if val.is_null() {
-                    for &ptr_val in buf.iter().take(fetched + 1).skip(1) {
-                        ffi::Py_DECREF(ptr_val);
-                    }
+                if ffi::PyErr_ExceptionMatches(ffi::PyExc_KeyError) == 0 {
                     return Err(PyErr::fetch(py));
                 }
-                buf[i + 1] = val;
-                fetched += 1;
-            }
-            let res = ffi::PyObject_Vectorcall(
-                schema_type.as_ptr(),
-                buf.as_mut_ptr().add(1),
-                ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                kwnames_ptr,
-            );
-            for &ptr_val in buf.iter().take(fetched + 1).skip(1) {
-                ffi::Py_DECREF(ptr_val);
-            }
-            if res.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            return Ok(res);
+                ffi::PyErr_Clear();
+                check_vectorcall_ptr(py, ffi::PyObject_GetAttr(item_ptr, key_ptr))
+            });
         }
 
-        let mut heap_buf: Vec<*mut ffi::PyObject> = Vec::with_capacity(n + 1);
-        heap_buf.push(ptr::null_mut());
-        for i in 0..n {
-            let attr_name = ffi::PyTuple_GET_ITEM(kwnames_ptr, i as ffi::Py_ssize_t);
-            let val = ffi::PyObject_GetAttr(orm_ptr, attr_name);
-            if val.is_null() {
-                for &ptr_val in &heap_buf[1..] {
-                    ffi::Py_DECREF(ptr_val);
-                }
-                return Err(PyErr::fetch(py));
-            }
-            heap_buf.push(val);
-        }
-        let res = ffi::PyObject_Vectorcall(
-            schema_type.as_ptr(),
-            heap_buf.as_mut_ptr().add(1),
-            ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-            kwnames_ptr,
-        );
-        for &ptr_val in &heap_buf[1..] {
-            ffi::Py_DECREF(ptr_val);
-        }
-        if res.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        Ok(res)
+        hydrate_by_kwnames(py, schema_type, kwnames, |key_ptr| {
+            check_vectorcall_ptr(py, ffi::PyObject_GetAttr(item_ptr, key_ptr))
+        })
     }
 }
 
@@ -2865,6 +2512,81 @@ fn can_use_pydantic_list_shortcut<'py>(
     Ok(true)
 }
 
+/// Reusable per-schema vectorcall hydrator for callers that decode column values directly
+/// without allocating intermediate `PyList<PyTuple>` rows.
+pub(crate) struct RowVectorcallHydrator<'py> {
+    schema_type: Bound<'py, PyAny>,
+    kwnames: Bound<'py, PyTuple>,
+    plan: ColumnPermutationPlan,
+    tuple_is_instance: Option<bool>,
+}
+
+impl<'py> RowVectorcallHydrator<'py> {
+    pub(crate) fn new(
+        py: Python<'py>,
+        schema_type: &Bound<'py, PyAny>,
+        columns: &Bound<'py, PyTuple>,
+    ) -> PyResult<Self> {
+        let dispatch_box = lookup_or_create_dispatch_box(py, schema_type)?;
+        let entry = &dispatch_box.get().entry;
+        let kwnames =
+            normalize_columns_tuple_with_entry(py, Some(columns.as_any()), schema_type, entry)?;
+        let plan = build_column_permutation_plan(py, entry, schema_type, &kwnames);
+        if matches!(plan, ColumnPermutationPlan::Keywords) {
+            validate_unique_kwnames(&kwnames)?;
+        }
+        Ok(Self {
+            schema_type: schema_type.clone(),
+            kwnames,
+            plan,
+            tuple_is_instance: None,
+        })
+    }
+
+    pub(crate) fn hydrate_row(
+        &mut self,
+        py: Python<'py>,
+        col_count: usize,
+        mut read_col: impl FnMut(usize) -> PyResult<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let as_tuple = match self.tuple_is_instance {
+            Some(flag) => flag,
+            None => {
+                let flag = PyTuple::empty(py).is_instance(&self.schema_type)?;
+                self.tuple_is_instance = Some(flag);
+                flag
+            }
+        };
+        if as_tuple {
+            let mut items = Vec::with_capacity(col_count);
+            for idx in 0..col_count {
+                items.push(read_col(idx)?);
+            }
+            return Ok(PyTuple::new(py, items)?.into_any());
+        }
+        let mut owned = OwnedPtrs::with_capacity(col_count);
+        for idx in 0..col_count {
+            owned.set(idx, read_col(idx)?.into_ptr());
+        }
+        let kw_len = self.kwnames.len();
+        // SAFETY: `py` witnesses the attached thread state, `self.schema_type` and `self.kwnames`
+        // are live borrowed references, and all `0..col_count` slots of `owned` hold valid owned
+        // `PyObject*` references kept alive across the vectorcall.
+        let res = unsafe {
+            if kw_len > 0 && kw_len == col_count {
+                owned.invoke_with_plan(self.schema_type.as_ptr(), self.kwnames.as_ptr(), &self.plan)
+            } else {
+                owned.invoke(self.schema_type.as_ptr(), col_count, ptr::null_mut())
+            }
+        };
+        let checked = check_vectorcall_ptr(py, res);
+        drop(owned);
+        let ptr = checked?;
+        // SAFETY: `check_vectorcall_ptr` returns a non-null freshly owned `PyObject*`.
+        Ok(unsafe { Bound::from_owned_ptr(py, ptr) })
+    }
+}
+
 /// Hydrate a sequence of database rows (`list`/`tuple` of `dict`, `tuple`, `Record`, or ORM objects) into `list[schema_type]`.
 #[pyfunction]
 #[pyo3(signature = (schema_type, rows, columns=None))]
@@ -2918,98 +2640,21 @@ pub fn hydrate_rows_vectorcall<'py>(
         .map(|v| v.bind(py));
     let mut base_row_cache = BaseRowBatchCache::new();
 
-    // SAFETY: `py` witnesses the attached GIL; `rows_ptr` is a live `PyList*` or `PyTuple*`,
-    // `PyList` items are snapshotted via `Py_NewRef` inside a critical section before vectorcall,
-    // `PyTuple` items are immutable borrowed references, `PyList_SET_ITEM` steals each freshly
-    // owned hydrated pointer at `i < len` (decref'ing `out_list` on error), and
-    // `Bound::from_owned_ptr` adopts the populated `PyList*`.
+    // SAFETY: `py` witnesses the attached GIL and `rows_source` is a live Python iterable.
     unsafe {
-        let rows_ptr = rows_source.as_ptr();
-        if ffi::PyList_Check(rows_ptr) != 0 {
-            let snapshot = PyListSnapshot {
-                items: snapshot_pylist_items(py, rows_ptr),
-            };
-            let len = snapshot.items.len();
-            let out_list = ffi::PyList_New(len as ffi::Py_ssize_t);
-            if out_list.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            for (i, &item_ptr) in snapshot.items.iter().enumerate() {
-                match hydrate_single_item(
-                    py,
-                    schema_type,
-                    pydantic_val,
-                    item_ptr,
-                    &kwnames,
-                    &plan,
-                    explicit_columns,
-                    &mut base_row_cache,
-                ) {
-                    Ok(hydrated) => {
-                        ffi::PyList_SET_ITEM(out_list, i as ffi::Py_ssize_t, hydrated);
-                    }
-                    Err(err) => {
-                        ffi::Py_DECREF(out_list);
-                        return Err(err);
-                    }
-                }
-            }
-            return Ok(Bound::from_owned_ptr(py, out_list).cast_into_unchecked());
-        }
-
-        if ffi::PyTuple_Check(rows_ptr) != 0 {
-            let len = ffi::PyTuple_GET_SIZE(rows_ptr);
-            let out_list = ffi::PyList_New(len);
-            if out_list.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            for i in 0..len {
-                let item_ptr = ffi::PyTuple_GET_ITEM(rows_ptr, i);
-                match hydrate_single_item(
-                    py,
-                    schema_type,
-                    pydantic_val,
-                    item_ptr,
-                    &kwnames,
-                    &plan,
-                    explicit_columns,
-                    &mut base_row_cache,
-                ) {
-                    Ok(hydrated) => {
-                        ffi::PyList_SET_ITEM(out_list, i, hydrated);
-                    }
-                    Err(err) => {
-                        ffi::Py_DECREF(out_list);
-                        return Err(err);
-                    }
-                }
-            }
-            return Ok(Bound::from_owned_ptr(py, out_list).cast_into_unchecked());
-        }
-    }
-
-    let out = PyList::empty(py);
-    for item_res in rows_source.try_iter()? {
-        let item = item_res?;
-        // SAFETY: `py` witnesses the attached GIL and `item.as_ptr()` is a valid borrowed
-        // `PyObject*` kept alive by `item` for `hydrate_single_item`.
-        let hydrated_ptr = unsafe {
+        map_batch_to_pylist(py, &rows_source, |item_ptr, _| {
             hydrate_single_item(
                 py,
                 schema_type,
                 pydantic_val,
-                item.as_ptr(),
+                item_ptr,
                 &kwnames,
                 &plan,
                 explicit_columns,
                 &mut base_row_cache,
-            )?
-        };
-        // SAFETY: `hydrate_single_item` returned a non-null freshly owned `PyObject*` under `py`.
-        let hydrated = unsafe { Bound::from_owned_ptr(py, hydrated_ptr) };
-        out.append(hydrated)?;
+            )
+        })
     }
-    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3590,20 +3235,8 @@ unsafe fn hydrate_orm_with_plan<'py>(
 ) -> PyResult<*mut ffi::PyObject> {
     let n = kwnames.len();
     if n == 0 {
-        let mut dummy: [*mut ffi::PyObject; 1] = [ptr::null_mut()];
         // SAFETY: `schema_type` is a valid callable `PyObject*` under `py`.
-        let res = unsafe {
-            ffi::PyObject_Vectorcall(
-                schema_type.as_ptr(),
-                dummy.as_mut_ptr().add(1),
-                ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                ptr::null_mut(),
-            )
-        };
-        if res.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        return Ok(res);
+        return check_vectorcall_ptr(py, unsafe { call_vectorcall_noargs(schema_type.as_ptr()) });
     }
 
     let _inst_dict_guard = if plan.needs_dict || no_lazy_load {
@@ -3716,39 +3349,11 @@ unsafe fn hydrate_orm_with_plan<'py>(
         owned_ptrs.set(i, attr_ptr);
     }
 
-    let res = match &plan.col_plan {
-        // SAFETY: `schema_type` is callable and `owned_ptrs` holds live owned `PyObject*` values
-        // across `PyObject_Vectorcall`; slot 0 is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
-        ColumnPermutationPlan::Identity(count) => unsafe {
-            ffi::PyObject_Vectorcall(
-                schema_type.as_ptr(),
-                owned_ptrs.as_mut_buf_ptr().add(1),
-                *count | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                ptr::null_mut(),
-            )
-        },
-        // SAFETY: `perm` indices are `< n` and all `owned_ptrs` slots `0..n` are populated.
-        ColumnPermutationPlan::Permuted(perm) => unsafe {
-            call_vectorcall_permuted_borrowed(
-                schema_type.as_ptr(),
-                owned_ptrs.as_items_slice(),
-                perm,
-            )
-        },
-        // SAFETY: `kwnames_ptr` is a `PyTuple*` of length `n` matching `owned_ptrs`.
-        ColumnPermutationPlan::Keywords => unsafe {
-            ffi::PyObject_Vectorcall(
-                schema_type.as_ptr(),
-                owned_ptrs.as_mut_buf_ptr().add(1),
-                ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                kwnames_ptr,
-            )
-        },
-    };
-    if res.is_null() {
-        return Err(PyErr::fetch(py));
-    }
-    Ok(res)
+    // SAFETY: `schema_type` is callable, `owned_ptrs` holds live owned `PyObject*` values for
+    // `0..n`, and `kwnames_ptr` matches `plan.col_plan`.
+    let res =
+        unsafe { owned_ptrs.invoke_with_plan(schema_type.as_ptr(), kwnames_ptr, &plan.col_plan) };
+    check_vectorcall_ptr(py, res)
 }
 
 fn is_batch_iterable(py: Python<'_>, orm_obj: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -3843,128 +3448,27 @@ pub fn orm_to_struct_vectorcall<'py>(
     let fields_hash = hash_kwnames_tuple(py, &kwnames)?;
     let obj_ptr = orm_obj.as_ptr();
 
-    // SAFETY: `py` witnesses the attached GIL; `PyList` items are snapshotted via `Py_NewRef`
-    // inside a critical section, `PyTuple` elements stay borrowed from `orm_obj`,
-    // `PyList_SET_ITEM` steals each freshly owned hydrated pointer into `out_list` (decref'd on
-    // error), and `Bound::from_owned_ptr` adopts the non-null owned result.
-    unsafe {
-        if ffi::PyList_Check(obj_ptr) != 0 {
-            let snapshot = PyListSnapshot {
-                items: snapshot_pylist_items(py, obj_ptr),
-            };
-            let len = snapshot.items.len();
-            let out_list = ffi::PyList_New(len as ffi::Py_ssize_t);
-            if out_list.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            let mut last_plan: Option<(usize, Arc<OrmExtractionPlan>)> = None;
-            for (i, &elem_ptr) in snapshot.items.iter().enumerate() {
-                let plan = match resolve_batch_item_plan(
-                    py,
-                    elem_ptr,
-                    schema_type,
-                    entry,
-                    &kwnames,
-                    fields_hash,
-                    &mut last_plan,
-                    false,
-                ) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        ffi::Py_DECREF(out_list);
-                        return Err(err);
-                    }
-                };
-                match hydrate_orm_with_plan(
-                    py,
-                    schema_type,
-                    elem_ptr,
-                    &kwnames,
-                    &plan,
-                    no_lazy_load,
-                ) {
-                    Ok(hydrated) => {
-                        ffi::PyList_SET_ITEM(out_list, i as ffi::Py_ssize_t, hydrated);
-                    }
-                    Err(err) => {
-                        ffi::Py_DECREF(out_list);
-                        return Err(err);
-                    }
-                }
-            }
-            return Ok(Bound::from_owned_ptr(py, out_list));
-        }
-
-        if ffi::PyTuple_Check(obj_ptr) != 0 {
-            let len = ffi::PyTuple_GET_SIZE(obj_ptr);
-            let out_list = ffi::PyList_New(len);
-            if out_list.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            let mut last_plan: Option<(usize, Arc<OrmExtractionPlan>)> = None;
-            for i in 0..len {
-                let elem_ptr = ffi::PyTuple_GET_ITEM(obj_ptr, i);
-                let plan = match resolve_batch_item_plan(
-                    py,
-                    elem_ptr,
-                    schema_type,
-                    entry,
-                    &kwnames,
-                    fields_hash,
-                    &mut last_plan,
-                    false,
-                ) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        ffi::Py_DECREF(out_list);
-                        return Err(err);
-                    }
-                };
-                match hydrate_orm_with_plan(
-                    py,
-                    schema_type,
-                    elem_ptr,
-                    &kwnames,
-                    &plan,
-                    no_lazy_load,
-                ) {
-                    Ok(hydrated) => {
-                        ffi::PyList_SET_ITEM(out_list, i, hydrated);
-                    }
-                    Err(err) => {
-                        ffi::Py_DECREF(out_list);
-                        return Err(err);
-                    }
-                }
-            }
-            return Ok(Bound::from_owned_ptr(py, out_list));
-        }
-    }
-
-    if is_batch_iterable(py, orm_obj)? {
-        let out = PyList::empty(py);
+    // SAFETY: `obj_ptr` is a live `PyObject*` under `py`.
+    let is_seq_batch =
+        unsafe { ffi::PyList_Check(obj_ptr) != 0 || ffi::PyTuple_Check(obj_ptr) != 0 };
+    if is_seq_batch || is_batch_iterable(py, orm_obj)? {
         let mut last_plan: Option<(usize, Arc<OrmExtractionPlan>)> = None;
-        for item_res in orm_obj.try_iter()? {
-            let item = item_res?;
-            let elem_ptr = item.as_ptr();
-            let plan = resolve_batch_item_plan(
-                py,
-                elem_ptr,
-                schema_type,
-                entry,
-                &kwnames,
-                fields_hash,
-                &mut last_plan,
-                true,
-            )?;
-            // SAFETY: `elem_ptr` is alive in `item` and `kwnames` contains validated `PyString`s.
-            let hydrated_ptr = unsafe {
-                hydrate_orm_with_plan(py, schema_type, elem_ptr, &kwnames, &plan, no_lazy_load)?
-            };
-            // SAFETY: `hydrated_ptr` is a freshly owned `PyObject*` under `py`.
-            let hydrated = unsafe { Bound::from_owned_ptr(py, hydrated_ptr) };
-            out.append(hydrated)?;
-        }
+        // SAFETY: `py` witnesses the attached GIL and `orm_obj` is a live batch iterable.
+        let out = unsafe {
+            map_batch_to_pylist(py, orm_obj, |elem_ptr, verify_weakrefs| {
+                let plan = resolve_batch_item_plan(
+                    py,
+                    elem_ptr,
+                    schema_type,
+                    entry,
+                    &kwnames,
+                    fields_hash,
+                    &mut last_plan,
+                    verify_weakrefs,
+                )?;
+                hydrate_orm_with_plan(py, schema_type, elem_ptr, &kwnames, &plan, no_lazy_load)
+            })?
+        };
         return Ok(out.into_any());
     }
 
@@ -6878,6 +6382,196 @@ class OrmItem:
                         .unwrap(),
                     1
                 );
+            }
+        });
+    }
+
+    #[test]
+    fn test_build_column_permutation_plan_identity_utf8_and_partial_prefix() {
+        Python::initialize();
+        Python::attach(|py| {
+            let code = CString::new(concat!(
+                "import msgspec\n",
+                "class Quad(msgspec.Struct):\n",
+                "    alpha: int\n",
+                "    beta: int\n",
+                "    gamma: int\n",
+                "    delta: int\n",
+                "Wide = msgspec.defstruct('Wide', [(f'col_{i}', int) for i in range(36)])\n",
+            ))
+            .unwrap();
+            let module = PyModule::from_code(py, &code, c"perm_fast.py", c"perm_fast").unwrap();
+            let quad_cls = module.getattr("Quad").unwrap();
+            let quad_box = lookup_or_create_dispatch_box(py, &quad_cls).unwrap();
+            let quad_entry = &quad_box.get().entry;
+
+            // Dynamic non-interned strings matching in identity order exercise the UTF-8 fallback.
+            let dyn_id = py
+                .eval(
+                    c"tuple(''.join(list(name)) for name in ('alpha', 'beta', 'gamma', 'delta'))",
+                    None,
+                    None,
+                )
+                .unwrap()
+                .cast_into::<PyTuple>()
+                .unwrap();
+            assert_eq!(
+                build_column_permutation_plan(py, quad_entry, &quad_cls, &dyn_id),
+                ColumnPermutationPlan::Identity(4)
+            );
+
+            // Matching prefix 0..2 followed by mismatch at index 2.
+            let partial_perm = PyTuple::new(py, ["alpha", "beta", "delta", "gamma"]).unwrap();
+            assert_eq!(
+                build_column_permutation_plan(py, quad_entry, &quad_cls, &partial_perm),
+                ColumnPermutationPlan::Permuted(vec![0, 1, 3, 2])
+            );
+
+            // Duplicate after a matching prefix falls back to Keywords.
+            let dup_after_prefix = PyTuple::new(py, ["alpha", "beta", "alpha"]).unwrap();
+            assert_eq!(
+                build_column_permutation_plan(py, quad_entry, &quad_cls, &dup_after_prefix),
+                ColumnPermutationPlan::Keywords
+            );
+
+            // Wide (> 32) dynamic identity and partial-prefix permutation.
+            let wide_cls = module.getattr("Wide").unwrap();
+            let wide_box = lookup_or_create_dispatch_box(py, &wide_cls).unwrap();
+            let wide_entry = &wide_box.get().entry;
+            let wide_dyn_id = py
+                .eval(c"tuple(f'col_{i}' + '' for i in range(36))", None, None)
+                .unwrap()
+                .cast_into::<PyTuple>()
+                .unwrap();
+            assert_eq!(
+                build_column_permutation_plan(py, wide_entry, &wide_cls, &wide_dyn_id),
+                ColumnPermutationPlan::Identity(36)
+            );
+            let mut wide_swap_names: Vec<String> = (0..36).map(|i| format!("col_{i}")).collect();
+            wide_swap_names.swap(34, 35);
+            let wide_swap = PyTuple::new(py, wide_swap_names).unwrap();
+            let mut expected_perm: Vec<usize> = (0..36).collect();
+            expected_perm.swap(34, 35);
+            assert_eq!(
+                build_column_permutation_plan(py, wide_entry, &wide_cls, &wide_swap),
+                ColumnPermutationPlan::Permuted(expected_perm)
+            );
+        });
+    }
+
+    #[test]
+    fn test_small_py_args_stack_heap_and_owned_ptrs_decref() {
+        Python::initialize();
+        Python::attach(|py| {
+            let code = CString::new(concat!(
+                "def collect(*args, **kwargs):\n",
+                "    return (args, kwargs)\n",
+                "def fail(*args, **kwargs):\n",
+                "    raise ValueError('boom')\n",
+                "class Marker:\n",
+                "    pass\n",
+            ))
+            .unwrap();
+            let module =
+                PyModule::from_code(py, &code, c"small_args_test.py", c"small_args_test").unwrap();
+            let collect_fn = module.getattr("collect").unwrap();
+            let fail_fn = module.getattr("fail").unwrap();
+            let marker_cls = module.getattr("Marker").unwrap();
+
+            for count in [3usize, SMALL_PY_ARGS_CAP, SMALL_PY_ARGS_CAP + 1, 40] {
+                let objs: Vec<Bound<'_, PyAny>> =
+                    (0..count).map(|_| marker_cls.call0().unwrap()).collect();
+                let kwnames = PyTuple::new(py, (0..count).map(|i| format!("k{i}"))).unwrap();
+
+                // Verify SmallPyArgs selects Stack for <= 32 and Heap for > 32.
+                let mut pos_args = SmallPyArgs::with_len(count);
+                assert_eq!(
+                    matches!(pos_args, SmallPyArgs::Stack { .. }),
+                    count <= SMALL_PY_ARGS_CAP
+                );
+                for (i, obj) in objs.iter().enumerate() {
+                    pos_args.set(i, obj.as_ptr());
+                }
+                // SAFETY: `py` is attached, `collect_fn` and all `count` borrowed pointers in
+                // `pos_args` remain live across `invoke`, and `check_vectorcall_ptr` returns a
+                // non-null owned `PyObject*`.
+                let pos_res = unsafe {
+                    Bound::from_owned_ptr(
+                        py,
+                        check_vectorcall_ptr(
+                            py,
+                            pos_args.invoke(collect_fn.as_ptr(), count, ptr::null_mut()),
+                        )
+                        .unwrap(),
+                    )
+                };
+                let got_pos = pos_res.get_item(0).unwrap().cast_into::<PyTuple>().unwrap();
+                assert_eq!(got_pos.len(), count);
+                assert!(got_pos.get_item(0).unwrap().is(&objs[0]));
+                assert!(got_pos.get_item(count - 1).unwrap().is(&objs[count - 1]));
+
+                let mut kw_args = SmallPyArgs::with_len(count);
+                for (i, obj) in objs.iter().enumerate() {
+                    kw_args.set(i, obj.as_ptr());
+                }
+                // SAFETY: `py` is attached, `collect_fn`, `kwnames`, and all `count` borrowed
+                // pointers in `kw_args` remain live across `invoke`, and `check_vectorcall_ptr`
+                // returns a non-null owned `PyObject*`.
+                let kw_res = unsafe {
+                    Bound::from_owned_ptr(
+                        py,
+                        check_vectorcall_ptr(
+                            py,
+                            kw_args.invoke(collect_fn.as_ptr(), 0, kwnames.as_ptr()),
+                        )
+                        .unwrap(),
+                    )
+                };
+                let got_kw = kw_res.get_item(1).unwrap().cast_into::<PyDict>().unwrap();
+                assert_eq!(got_kw.len(), count);
+                assert!(got_kw.get_item("k0").unwrap().unwrap().is(&objs[0]));
+                assert!(
+                    got_kw
+                        .get_item(format!("k{}", count - 1))
+                        .unwrap()
+                        .unwrap()
+                        .is(&objs[count - 1])
+                );
+
+                // Verify OwnedPtrs cleanly decrefs all owned references on error.
+                let baseline_refcnts: Vec<isize> = objs
+                    .iter()
+                    .map(|o| {
+                        // SAFETY: `py` is attached and `o` is a live `PyObject*`.
+                        unsafe { ffi::Py_REFCNT(o.as_ptr()) }
+                    })
+                    .collect();
+                {
+                    let mut owned = OwnedPtrs::with_capacity(count);
+                    for (i, obj) in objs.iter().enumerate() {
+                        // SAFETY: `py` is attached and `obj` is a live `PyObject*`; `owned` takes
+                        // ownership of the new reference and decrefs it on drop.
+                        owned.set(i, unsafe { ffi::Py_NewRef(obj.as_ptr()) });
+                    }
+                    // SAFETY: `py` is attached, `fail_fn` and `kwnames` are live, and all `count`
+                    // slots of `owned` hold valid owned references.
+                    let err = unsafe {
+                        check_vectorcall_ptr(
+                            py,
+                            owned.invoke(fail_fn.as_ptr(), 0, kwnames.as_ptr()),
+                        )
+                    }
+                    .unwrap_err();
+                    assert!(err.is_instance_of::<PyValueError>(py));
+                }
+                let after_refcnts: Vec<isize> = objs
+                    .iter()
+                    .map(|o| {
+                        // SAFETY: `py` is attached and `o` is a live `PyObject*`.
+                        unsafe { ffi::Py_REFCNT(o.as_ptr()) }
+                    })
+                    .collect();
+                assert_eq!(after_refcnts, baseline_refcnts);
             }
         });
     }

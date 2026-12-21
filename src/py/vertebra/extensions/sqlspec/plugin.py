@@ -4,7 +4,7 @@ import contextlib
 import copy
 from collections.abc import AsyncGenerator, Awaitable, Generator, Mapping
 from contextlib import asynccontextmanager, contextmanager
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast, overload
 
 from vertebra.extensions.broker import (
     AsyncBrokerTransport,
@@ -84,6 +84,8 @@ class _BaseProxyConfig:
 
     __slots__ = ()
     _DEFAULT_DSN: ClassVar[str] = "sqlite:///:memory:"
+    _PROVIDER_CLS: ClassVar[type[Any]]
+    _SESSION_CONTEXT_CLS: ClassVar[type[Any]]
     config: Any
     extension_config: dict[str, Any]
     broker: Any
@@ -107,32 +109,17 @@ class _BaseProxyConfig:
     @property
     def session_key(self) -> str:
         """Return configured session key."""
-        return str(
-            self.extension_config.get("litestar", {}).get(
-                "session_key",
-                getattr(self.config, "session_key", "db_session"),
-            )
-        )
+        return self._litestar_key("session_key", "db_session")
 
     @property
     def connection_key(self) -> str:
         """Return configured connection key."""
-        return str(
-            self.extension_config.get("litestar", {}).get(
-                "connection_key",
-                getattr(self.config, "connection_key", "db_connection"),
-            )
-        )
+        return self._litestar_key("connection_key", "db_connection")
 
     @property
     def pool_key(self) -> str:
         """Return configured pool key."""
-        return str(
-            self.extension_config.get("litestar", {}).get(
-                "pool_key",
-                getattr(self.config, "pool_key", "db_pool"),
-            )
-        )
+        return self._litestar_key("pool_key", "db_pool")
 
     @property
     def pool_config(self) -> dict[str, Any]:
@@ -176,26 +163,9 @@ class _BaseProxyConfig:
         **kwargs: Any,
     ) -> Any:
         """Provide a replica session from local replica groups or delegate to the wrapped configuration."""
-        if self._replica_groups:
-            return cast("Any", super()).provide_replica_session(
-                *args,
-                replica_group=replica_group,
-                statement_config=statement_config,
-                tenant=tenant,
-                bypass_tenant=bypass_tenant,
-                **kwargs,
-            )
-        fn = getattr(self.config, "provide_replica_session", None)
-        if callable(fn):
-            return fn(
-                *args,
-                replica_group=replica_group,
-                statement_config=statement_config,
-                tenant=tenant,
-                bypass_tenant=bypass_tenant,
-                **kwargs,
-            )
-        return cast("Any", super()).provide_replica_session(
+        return self._delegate_or_super(
+            "provide_replica_session",
+            bool(self._replica_groups),
             *args,
             replica_group=replica_group,
             statement_config=statement_config,
@@ -206,12 +176,13 @@ class _BaseProxyConfig:
 
     def provide_replica_connection(self, *args: Any, replica_group: str | None = None, **kwargs: Any) -> Any:
         """Provide a replica connection from local replica groups or delegate to the wrapped configuration."""
-        if self._replica_groups:
-            return cast("Any", super()).provide_replica_connection(*args, replica_group=replica_group, **kwargs)
-        fn = getattr(self.config, "provide_replica_connection", None)
-        if callable(fn):
-            return fn(*args, replica_group=replica_group, **kwargs)
-        return cast("Any", super()).provide_replica_connection(*args, replica_group=replica_group, **kwargs)
+        return self._delegate_or_super(
+            "provide_replica_connection",
+            bool(self._replica_groups),
+            *args,
+            replica_group=replica_group,
+            **kwargs,
+        )
 
     def provide_routing_session(
         self,
@@ -223,26 +194,9 @@ class _BaseProxyConfig:
         **kwargs: Any,
     ) -> Any:
         """Provide a read/write routing session using proxied replica groups or wrapped configuration."""
-        if self._replica_groups or self.provider is not None or self.broker is not None:
-            return cast("Any", super()).provide_routing_session(
-                *args,
-                replica_group=replica_group,
-                statement_config=statement_config,
-                tenant=tenant,
-                bypass_tenant=bypass_tenant,
-                **kwargs,
-            )
-        fn = getattr(self.config, "provide_routing_session", None)
-        if callable(fn):
-            return fn(
-                *args,
-                replica_group=replica_group,
-                statement_config=statement_config,
-                tenant=tenant,
-                bypass_tenant=bypass_tenant,
-                **kwargs,
-            )
-        return cast("Any", super()).provide_routing_session(
+        return self._delegate_or_super(
+            "provide_routing_session",
+            bool(self._replica_groups or self.provider is not None or self.broker is not None),
             *args,
             replica_group=replica_group,
             statement_config=statement_config,
@@ -250,6 +204,24 @@ class _BaseProxyConfig:
             bypass_tenant=bypass_tenant,
             **kwargs,
         )
+
+    def provide_session(self, *args: Any, **kwargs: Any) -> Any:
+        """Delegate session provision to the proxy session context when proxied, or inner config."""
+        if self.provider is not None or self.broker is not None:
+            return self._make_proxied_session_context(
+                worker_pid=kwargs.get("worker_pid"),
+                statement_config=kwargs.get("statement_config"),
+            )
+        fn = getattr(self.config, "provide_session", None)
+        return fn(*args, **kwargs) if callable(fn) else None
+
+    def derive_pool(self, **overrides: Any) -> Self:
+        """Delegate per-pool configuration cloning to the wrapped configuration."""
+        return cast("Self", self._derive_proxy_pool(overrides))
+
+    def derive_direct_config(self) -> Self:
+        """Delegate direct-session configuration derivation to the wrapped configuration."""
+        return cast("Self", self._derive_proxy_direct())
 
     def create_pool(self) -> Any:
         """Delegate pool creation to the wrapped configuration."""
@@ -259,6 +231,16 @@ class _BaseProxyConfig:
     def __getattr__(self, name: str) -> Any:
         """Forward attribute lookups to the underlying configuration instance."""
         return getattr(self.config, name)
+
+    def _litestar_key(self, key: str, default: str) -> str:
+        return str(self.extension_config.get("litestar", {}).get(key, getattr(self.config, key, default)))
+
+    def _delegate_or_super(self, method: str, use_super: bool, *args: Any, **kwargs: Any) -> Any:
+        if not use_super:
+            fn = getattr(self.config, method, None)
+            if callable(fn):
+                return fn(*args, **kwargs)
+        return getattr(super(), method)(*args, **kwargs)
 
     @classmethod
     def _deep_merge_dicts(cls, base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
@@ -352,22 +334,23 @@ class _BaseProxyConfig:
 
     def _make_proxied_session_context(
         self,
-        provider_cls: type[SQLSpecSyncProvider] | type[SQLSpecAsyncProvider],
-        context_cls: type[ProxySyncSessionContext] | type[ProxyAsyncSessionContext],
         *,
         worker_pid: int | None = None,
         statement_config: Any = None,
     ) -> ProxySyncSessionContext | ProxyAsyncSessionContext:
         resolved_bind_key = self.bind_key or "default"
         if self.provider is None:
-            self.provider = provider_cls(self.config, broker=self.broker, pool_name=resolved_bind_key)
-        return context_cls(
-            self.provider,
-            broker=self.broker,
-            pool_name=resolved_bind_key,
-            worker_pid=worker_pid,
-            statement_config=statement_config or self.statement_config,
-            dialect=getattr(self.config, "dialect", None),
+            self.provider = self._PROVIDER_CLS(self.config, broker=self.broker, pool_name=resolved_bind_key)
+        return cast(
+            "ProxySyncSessionContext | ProxyAsyncSessionContext",
+            self._SESSION_CONTEXT_CLS(
+                self.provider,
+                broker=self.broker,
+                pool_name=resolved_bind_key,
+                worker_pid=worker_pid,
+                statement_config=statement_config or self.statement_config,
+                dialect=getattr(self.config, "dialect", None),
+            ),
         )
 
     def _derive_proxy_pool(self, overrides: dict[str, Any]) -> Any:
@@ -414,6 +397,8 @@ class ProxySyncConfig[SyncConfigT](_BaseProxyConfig, SyncDatabaseConfig[Any, Any
     """Generic synchronous SQLSpec proxy configuration preserving inner SyncConfigT types."""
 
     __slots__ = ("broker", "config", "provider")
+    _PROVIDER_CLS: ClassVar[type[Any]] = SQLSpecSyncProvider
+    _SESSION_CONTEXT_CLS: ClassVar[type[Any]] = ProxySyncSessionContext
     is_async: ClassVar[bool] = False
     supports_connection_pooling: ClassVar[bool] = True
 
@@ -449,22 +434,7 @@ class ProxySyncConfig[SyncConfigT](_BaseProxyConfig, SyncDatabaseConfig[Any, Any
 
     def provide_proxied_session(self, *, worker_pid: int | None = None) -> ProxySyncSessionContext:
         """Return a synchronous session context manager backed by SQLSpecSyncProvider and SHM leases."""
-        return cast(
-            "ProxySyncSessionContext",
-            self._make_proxied_session_context(SQLSpecSyncProvider, ProxySyncSessionContext, worker_pid=worker_pid),
-        )
-
-    def provide_session(self, *args: Any, **kwargs: Any) -> Any:
-        """Delegate session provision to ProxySyncSessionContext when proxied, or inner SyncConfigT."""
-        if self.provider is not None or self.broker is not None:
-            return self._make_proxied_session_context(
-                SQLSpecSyncProvider,
-                ProxySyncSessionContext,
-                worker_pid=kwargs.get("worker_pid"),
-                statement_config=kwargs.get("statement_config"),
-            )
-        fn = getattr(self.config, "provide_session", None)
-        return fn(*args, **kwargs) if callable(fn) else None
+        return cast("ProxySyncSessionContext", self._make_proxied_session_context(worker_pid=worker_pid))
 
     def provide_connection(self, *args: Any, **kwargs: Any) -> Any:
         """Acquire a broker-leased connection via provide_session when proxied, or delegate to inner SyncConfigT."""
@@ -479,14 +449,6 @@ class ProxySyncConfig[SyncConfigT](_BaseProxyConfig, SyncDatabaseConfig[Any, Any
         fn = getattr(self.config, "provide_connection", None)
         return fn(*args, **kwargs) if callable(fn) else None
 
-    def derive_pool(self, **overrides: Any) -> "ProxySyncConfig[SyncConfigT]":
-        """Delegate per-pool configuration cloning to the wrapped SyncConfigT."""
-        return cast("ProxySyncConfig[SyncConfigT]", self._derive_proxy_pool(overrides))
-
-    def derive_direct_config(self) -> "ProxySyncConfig[SyncConfigT]":
-        """Delegate direct-session configuration derivation to the wrapped SyncConfigT."""
-        return cast("ProxySyncConfig[SyncConfigT]", self._derive_proxy_direct())
-
     def _close_pool(self) -> None:
         """Delegate pool close to wrapped configuration."""
         fn = getattr(self.config, "_close_pool", None) or getattr(self.config, "close_pool", None)
@@ -499,6 +461,8 @@ class ProxyAsyncConfig[AsyncConfigT](_BaseProxyConfig, AsyncDatabaseConfig[Any, 
 
     __slots__ = ("broker", "config", "provider")
     _DEFAULT_DSN: ClassVar[str] = "sqlite+aiosqlite:///:memory:"
+    _PROVIDER_CLS: ClassVar[type[Any]] = SQLSpecAsyncProvider
+    _SESSION_CONTEXT_CLS: ClassVar[type[Any]] = ProxyAsyncSessionContext
     is_async: ClassVar[bool] = True
     supports_connection_pooling: ClassVar[bool] = True
 
@@ -534,22 +498,7 @@ class ProxyAsyncConfig[AsyncConfigT](_BaseProxyConfig, AsyncDatabaseConfig[Any, 
 
     def provide_proxied_session(self, *, worker_pid: int | None = None) -> ProxyAsyncSessionContext:
         """Return an asynchronous session context manager backed by SQLSpecAsyncProvider and SHM leases."""
-        return cast(
-            "ProxyAsyncSessionContext",
-            self._make_proxied_session_context(SQLSpecAsyncProvider, ProxyAsyncSessionContext, worker_pid=worker_pid),
-        )
-
-    def provide_session(self, *args: Any, **kwargs: Any) -> Any:
-        """Delegate session provision to ProxyAsyncSessionContext when proxied, or inner AsyncConfigT."""
-        if self.provider is not None or self.broker is not None:
-            return self._make_proxied_session_context(
-                SQLSpecAsyncProvider,
-                ProxyAsyncSessionContext,
-                worker_pid=kwargs.get("worker_pid"),
-                statement_config=kwargs.get("statement_config"),
-            )
-        fn = getattr(self.config, "provide_session", None)
-        return fn(*args, **kwargs) if callable(fn) else None
+        return cast("ProxyAsyncSessionContext", self._make_proxied_session_context(worker_pid=worker_pid))
 
     def provide_connection(self, *args: Any, **kwargs: Any) -> Any:
         """Acquire a broker-leased async connection via provide_session when proxied, or delegate to inner AsyncConfigT."""
@@ -563,14 +512,6 @@ class ProxyAsyncConfig[AsyncConfigT](_BaseProxyConfig, AsyncDatabaseConfig[Any, 
             return _leased_connection()
         fn = getattr(self.config, "provide_connection", None)
         return fn(*args, **kwargs) if callable(fn) else None
-
-    def derive_pool(self, **overrides: Any) -> "ProxyAsyncConfig[AsyncConfigT]":
-        """Delegate per-pool configuration cloning to the wrapped AsyncConfigT."""
-        return cast("ProxyAsyncConfig[AsyncConfigT]", self._derive_proxy_pool(overrides))
-
-    def derive_direct_config(self) -> "ProxyAsyncConfig[AsyncConfigT]":
-        """Delegate direct-session configuration derivation to the wrapped AsyncConfigT."""
-        return cast("ProxyAsyncConfig[AsyncConfigT]", self._derive_proxy_direct())
 
     async def _close_pool(self) -> None:
         """Delegate pool close to wrapped configuration asynchronously."""

@@ -883,3 +883,33 @@ async fn test_verified_reads_get_get_file_and_verifying_stream() {
         drop(early_drop_stream);
     }
 }
+
+#[tokio::test]
+async fn test_hardware_crc32c_matches_reference_across_sizes_and_large_payload() {
+    use _storage::store::PutConditionalOptions;
+
+    let engine = ObjectStoreEngine::new(BackendConfig::Memory).expect("memory engine");
+    for (idx, len) in [0usize, 1, 7, 8, 15, 63, 64, 4097, 65_536, 1_048_576 + 19]
+        .into_iter()
+        .enumerate()
+    {
+        let payload = patterned_payload(len, (idx as u8).wrapping_mul(29).wrapping_add(3));
+        let expected_crc = ref_crc32c_hex(&payload);
+        let meta = engine
+            .put_opts(
+                &format!("crc/{idx}.bin"),
+                Bytes::from(payload),
+                PutConditionalOptions {
+                    checksum: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("put with checksum");
+        assert_eq!(
+            meta.crc32c.as_deref(),
+            Some(expected_crc.as_str()),
+            "CRC32C mismatch for len={len}"
+        );
+    }
+}

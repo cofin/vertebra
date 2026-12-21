@@ -172,7 +172,7 @@ def stage_model(
 
     dst_store, dst_prefix = _open_uri_store(to_uri)
     for entry in manifest.files:
-        payload = (local_dir / entry.path).read_bytes()
+        payload = _resolve_contained_path(local_dir, entry.path).read_bytes()
         dst_store.put(_join_store_key(dst_prefix, entry.path), payload)
     dst_store.put(_join_store_key(dst_prefix, "manifest.json"), encode_json_bytes(manifest))
     click.echo(f"Staged {manifest.model} ({len(manifest.files)} files) to {to_uri}")
@@ -215,8 +215,8 @@ def warm_model(
         shm_target = shm_root / f"vtb-model-{slug}"
         shm_target.mkdir(parents=True, exist_ok=True)
         for entry in manifest.files:
-            src_file = local_dir / entry.path
-            dst_file = shm_target / entry.path
+            src_file = _resolve_contained_path(local_dir, entry.path)
+            dst_file = _resolve_contained_path(shm_target, entry.path)
             dst_file.parent.mkdir(parents=True, exist_ok=True)
             dst_file.write_bytes(src_file.read_bytes())
             if dst_file.stat().st_size > 0:
@@ -289,6 +289,23 @@ def _join_store_key(prefix: str, rel_path: str) -> str:
     return f"{prefix}/{clean_rel}" if prefix else clean_rel
 
 
+def _resolve_contained_path(target_dir: Path, rel_path: str) -> Path:
+    """Resolve ``rel_path`` within ``target_dir`` while rejecting absolute, NUL, or traversal paths."""
+    if not rel_path or "\x00" in rel_path or "\\" in rel_path:
+        msg = f"Unsafe model bundle file path {rel_path!r}"
+        raise click.ClickException(msg)
+    candidate_rel = Path(rel_path)
+    if candidate_rel.is_absolute() or ".." in candidate_rel.parts:
+        msg = f"Model bundle file path {rel_path!r} escapes target directory {target_dir}"
+        raise click.ClickException(msg)
+    resolved_root = target_dir.resolve()
+    resolved_target = (resolved_root / candidate_rel).resolve()
+    if not resolved_target.is_relative_to(resolved_root) or resolved_target == resolved_root:
+        msg = f"Model bundle file path {rel_path!r} escapes target directory {target_dir}"
+        raise click.ClickException(msg)
+    return resolved_target
+
+
 def _pull_bundle_to_cache(
     *,
     spec: ModelSpec,
@@ -311,6 +328,7 @@ def _pull_bundle_to_cache(
 
     if remote_manifest is not None:
         for entry in remote_manifest.files:
+            dst_path = _resolve_contained_path(target_dir, entry.path)
             try:
                 data = store.get(_join_store_key(prefix, entry.path))
             except (FileNotFoundError, OSError) as exc:
@@ -323,7 +341,6 @@ def _pull_bundle_to_cache(
                     f"expected {entry.sha256} ({entry.size}B), got {actual_sha} ({len(data)}B)"
                 )
                 raise click.ClickException(msg)
-            dst_path = target_dir / entry.path
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             dst_path.write_bytes(data)
         (target_dir / "manifest.json").write_bytes(encode_json_bytes(remote_manifest))
@@ -332,13 +349,13 @@ def _pull_bundle_to_cache(
     files_to_pull = spec.default_files or ("tokenizer.json", "model.onnx")
     entries: list[ModelFileEntry] = []
     for rel_path in files_to_pull:
+        dst_path = _resolve_contained_path(target_dir, rel_path)
         try:
             data = store.get(_join_store_key(prefix, rel_path))
         except (FileNotFoundError, OSError) as exc:
             msg = f"Failed to pull {rel_path!r} from {source_uri}: {exc}"
             raise click.ClickException(msg) from exc
         digest = hashlib.sha256(data).hexdigest()
-        dst_path = target_dir / rel_path
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         dst_path.write_bytes(data)
         entries.append(ModelFileEntry(path=rel_path, size=len(data), sha256=digest))
@@ -361,7 +378,7 @@ def _verify_local_bundle(local_dir: Path) -> ModelBundleManifest:
         raise click.ClickException(msg)
     manifest: ModelBundleManifest = decode_json(manifest_path.read_bytes(), type=ModelBundleManifest)
     for entry in manifest.files:
-        file_path = local_dir / entry.path
+        file_path = _resolve_contained_path(local_dir, entry.path)
         if not file_path.is_file():
             msg = f"Missing model artifact {entry.path!r} in {local_dir}"
             raise click.ClickException(msg)

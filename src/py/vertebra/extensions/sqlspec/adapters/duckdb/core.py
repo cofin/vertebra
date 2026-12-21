@@ -103,7 +103,7 @@ driver_profile: DriverParameterProfile = build_profile()
 
 def build_statement_config(*, json_serializer: Callable[[Any], str] | None = None) -> StatementConfig:
     """Construct a DuckDB `StatementConfig` targeting SQLGlot dialect `'duckdb'`."""
-    return build_cached_statement_config("duckdb", driver_profile, json_serializer=json_serializer)
+    return build_cached_statement_config("duckdb", build_profile, json_serializer=json_serializer)
 
 
 def default_statement_config() -> StatementConfig:

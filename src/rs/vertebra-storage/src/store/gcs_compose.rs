@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
 
 use object_store::gcp::GcpCredentialProvider;
 use object_store::path::Path as StorePath;
@@ -10,9 +10,8 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use serde::Deserialize;
 use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
-use vertebra_core::util::url_is_local_endpoint;
 
-use super::config::{HttpTimeoutConfig, StoredObjectMeta, build_http_client};
+use super::config::{HttpTimeoutConfig, StoredObjectMeta, select_http_client};
 use super::engine::{ObjectStoreEngine, runtime_handle};
 use super::error::StorageError;
 
@@ -34,80 +33,6 @@ fn compose_unique_tag() -> String {
     let nonce_hi = RandomState::new().hash_one((pid, seq));
     let nonce_lo = RandomState::new().hash_one((seq, pid));
     format!("{pid:x}-{nonce_hi:016x}{nonce_lo:016x}-{seq:012x}")
-}
-
-static GCS_LOOPBACK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    build_http_client(
-        TlsProfile::Compatible,
-        HttpTimeoutConfig::default(),
-        true,
-        32,
-        None,
-    )
-    .unwrap_or_default()
-});
-
-static GCS_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    build_http_client(
-        TlsProfile::Compatible,
-        HttpTimeoutConfig::default(),
-        false,
-        32,
-        None,
-    )
-    .unwrap_or_default()
-});
-
-static GCS_STRICT_LOOPBACK_CLIENT: LazyLock<Result<reqwest::Client, String>> =
-    LazyLock::new(|| {
-        build_http_client(
-            TlsProfile::Strict,
-            HttpTimeoutConfig::default(),
-            true,
-            32,
-            None,
-        )
-        .map_err(|e| e.to_string())
-    });
-
-static GCS_STRICT_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
-    build_http_client(
-        TlsProfile::Strict,
-        HttpTimeoutConfig::default(),
-        false,
-        32,
-        None,
-    )
-    .map_err(|e| e.to_string())
-});
-
-fn select_gcs_compose_client(
-    base_url: &str,
-    tls_profile: TlsProfile,
-    timeouts: HttpTimeoutConfig,
-) -> Result<reqwest::Client, StorageError> {
-    let loopback = url_is_local_endpoint(base_url);
-    if timeouts == HttpTimeoutConfig::default() {
-        return match tls_profile {
-            TlsProfile::Compatible => Ok(if loopback {
-                GCS_LOOPBACK_CLIENT.clone()
-            } else {
-                GCS_HTTP_CLIENT.clone()
-            }),
-            TlsProfile::Strict => {
-                let client = if loopback {
-                    &*GCS_STRICT_LOOPBACK_CLIENT
-                } else {
-                    &*GCS_STRICT_HTTP_CLIENT
-                };
-                client
-                    .as_ref()
-                    .cloned()
-                    .map_err(|msg| StorageError::InvalidInput(msg.clone()))
-            }
-        };
-    }
-    build_http_client(tls_profile, timeouts, loopback, 32, None)
 }
 
 /// Delete GCS compose temporaries on a detached runtime task when dropped with entries left.
@@ -174,7 +99,7 @@ impl GcsComposeContext {
         tls_profile: TlsProfile,
         timeouts: HttpTimeoutConfig,
     ) -> Result<Self, StorageError> {
-        let client = select_gcs_compose_client(&base_url, tls_profile, timeouts)?;
+        let client = select_http_client(&base_url, tls_profile, timeouts)?;
         Ok(Self {
             bucket,
             base_url,

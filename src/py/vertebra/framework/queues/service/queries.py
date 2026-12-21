@@ -51,7 +51,7 @@ async def get_task(service: "QueueService", task_id: str) -> TaskRecord | None:
         raw = await service._backend.get_task(task_id)
         if raw is not None:
             return coerce_task_record(raw)
-    cached = service._results_cache.get(task_id)
+    cached = service._get_cached_result(task_id)
     if cached is not None:
         return TaskRecord(
             task_id=cached.task_id,
@@ -78,7 +78,7 @@ async def get_result(service: "QueueService", task_id: str) -> TaskResultRecord 
             res = await res
         if res is not None:
             return cast("TaskResultRecord", res)
-    return service._results_cache.get(task_id)
+    return service._get_cached_result(task_id)
 
 
 async def list_tasks(
@@ -128,11 +128,12 @@ async def cancel_task(service: "QueueService", task_id: str, *, include_running:
     """Cancel a queued task and optionally signal/cancel a locally running task."""
     cancelled = False
     if include_running:
-        ctx = service._running_contexts.get(task_id)
+        with service._state_lock:
+            ctx = service._running_contexts.get(task_id)
+            running_task = service._running_tasks.get(task_id)
         if ctx is not None:
             ctx.mark_cancelled("Cancelled via QueueService.cancel_task")
             cancelled = True
-        running_task = service._running_tasks.get(task_id)
         if running_task is not None and not running_task.done():
             running_task.cancel()
             cancelled = True
@@ -195,9 +196,10 @@ async def purge_terminal(
     """Purge terminal task records older than ``older_than_seconds`` up to ``limit``."""
     now = time.time()
     cutoff = (now - older_than_seconds) if older_than_seconds is not None else (now + 1.0)
-    for tid, rec in list(service._results_cache.items()):
-        if rec.status in TERMINAL_STATUSES and rec.completed_at <= cutoff:
-            service._results_cache.pop(tid, None)
+    with service._state_lock:
+        for tid, rec in list(service._results_cache.items()):
+            if rec.status in TERMINAL_STATUSES and rec.completed_at <= cutoff:
+                service._results_cache.pop(tid, None)
 
     if isinstance(service._backend, QueuePurgeCapable):
         return int(await service._backend.purge_terminal(older_than_seconds=older_than_seconds, limit=limit))

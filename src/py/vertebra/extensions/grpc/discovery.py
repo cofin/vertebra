@@ -35,6 +35,23 @@ HEALTH_WATCH_PATH = f"/{HEALTH_SERVICE_NAME}/Watch"
 REFLECTION_SERVICE_NAME = "grpc.reflection.v1alpha.ServerReflection"
 REFLECTION_INFO_PATH = f"/{REFLECTION_SERVICE_NAME}/ServerReflectionInfo"
 
+_HEALTH_WATCH_QUEUE_MAXSIZE = 64
+_REPEATED_INSPECT_TYPES = (
+    msgspec.inspect.ListType,
+    msgspec.inspect.SetType,
+    msgspec.inspect.FrozenSetType,
+)
+
+
+def _enqueue_coalesced(queue: asyncio.Queue[int | None], item: int | None) -> None:
+    """Push ``item`` into a bounded watch queue, evicting the oldest entry if full."""
+    while queue.full():
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+    queue.put_nowait(item)
+
 
 class GrpcHealthService:
     """Stateful ``grpc.health.v1.Health`` controller managing Check, Watch, and shutdown transitions."""
@@ -80,7 +97,7 @@ class GrpcHealthService:
         self._service_overrides[service] = status
         for watched_service, queue in list(self._watchers):
             if watched_service == service:
-                queue.put_nowait(status)
+                _enqueue_coalesced(queue, status)
 
     async def watch_stream(self, req: Any) -> AsyncIterator[Any]:
         """Yield initial health status and subsequent updates until shutdown or client cancellation."""
@@ -89,15 +106,12 @@ class GrpcHealthService:
         if self._shutting_down:
             yield self._health_pb2.HealthCheckResponse(status=initial)
             return
-        queue: asyncio.Queue[int | None] = asyncio.Queue()
+        queue: asyncio.Queue[int | None] = asyncio.Queue(maxsize=_HEALTH_WATCH_QUEUE_MAXSIZE)
         entry = (service, queue)
         self._watchers.add(entry)
         try:
             yield self._health_pb2.HealthCheckResponse(status=initial)
-            while True:
-                next_status = await queue.get()
-                if next_status is None:
-                    return
+            while (next_status := await queue.get()) is not None:
                 yield self._health_pb2.HealthCheckResponse(status=next_status)
         finally:
             self._watchers.discard(entry)
@@ -112,24 +126,17 @@ class GrpcHealthService:
         self._watchers.clear()
         for service, queue in watchers:
             if service == "" or self._is_known_service(service):
-                queue.put_nowait(not_serving)
-            queue.put_nowait(None)
+                _enqueue_coalesced(queue, not_serving)
+            _enqueue_coalesced(queue, None)
 
     def _is_known_service(self, service: str) -> bool:
-        if service in self._service_overrides:
-            return True
-        return service in _registered_service_names(self._registry)
+        return service in self._service_overrides or service in _registered_service_names(self._registry)
 
 
 class GrpcReflectionService:
     """Stateful ``grpc.reflection.v1alpha.ServerReflection`` controller backed by a ``GrpcServiceRegistry``."""
 
-    __slots__ = (
-        "_cached_index",
-        "_cached_key",
-        "_reflection_pb2",
-        "_registry",
-    )
+    __slots__ = ("_cached_index", "_cached_key", "_reflection_pb2", "_registry")
 
     def __init__(self, registry: "GrpcServiceRegistry", reflection_pb2: Any) -> None:
         self._registry = registry
@@ -143,61 +150,30 @@ class GrpcReflectionService:
         async for req in requests:
             which = req.WhichOneof("message_request")
             if which == "list_services":
-                names = sorted(_registered_service_names(self._registry))
-                yield pb.ServerReflectionResponse(
-                    valid_host=req.host,
-                    original_request=req,
-                    list_services_response=pb.ListServiceResponse(
-                        service=[pb.ServiceResponse(name=name) for name in names]
-                    ),
-                )
-            elif which == "file_by_filename":
+                services = [pb.ServiceResponse(name=n) for n in sorted(_registered_service_names(self._registry))]
+                payload: dict[str, Any] = {"list_services_response": pb.ListServiceResponse(service=services)}
+            elif which in ("file_by_filename", "file_containing_symbol"):
                 index = self._index()
-                filename = str(req.file_by_filename)
-                protos = index.reachable_for_file(filename)
+                is_file = which == "file_by_filename"
+                target = str(req.file_by_filename) if is_file else str(req.file_containing_symbol).lstrip(".")
+                protos = index.reachable_for_file(target) if is_file else index.reachable_for_symbol(target)
                 if protos is None:
-                    yield pb.ServerReflectionResponse(
-                        valid_host=req.host,
-                        original_request=req,
-                        error_response=pb.ErrorResponse(
-                            error_code=int(GrpcStatus.NOT_FOUND),
-                            error_message=f"file not found: {filename}",
-                        ),
-                    )
+                    kind = "file" if is_file else "symbol"
+                    payload = {
+                        "error_response": pb.ErrorResponse(
+                            error_code=int(GrpcStatus.NOT_FOUND), error_message=f"{kind} not found: {target}"
+                        )
+                    }
                 else:
-                    yield pb.ServerReflectionResponse(
-                        valid_host=req.host,
-                        original_request=req,
-                        file_descriptor_response=pb.FileDescriptorResponse(file_descriptor_proto=protos),
-                    )
-            elif which == "file_containing_symbol":
-                index = self._index()
-                symbol = str(req.file_containing_symbol).lstrip(".")
-                protos = index.reachable_for_symbol(symbol)
-                if protos is None:
-                    yield pb.ServerReflectionResponse(
-                        valid_host=req.host,
-                        original_request=req,
-                        error_response=pb.ErrorResponse(
-                            error_code=int(GrpcStatus.NOT_FOUND),
-                            error_message=f"symbol not found: {symbol}",
-                        ),
-                    )
-                else:
-                    yield pb.ServerReflectionResponse(
-                        valid_host=req.host,
-                        original_request=req,
-                        file_descriptor_response=pb.FileDescriptorResponse(file_descriptor_proto=protos),
-                    )
+                    payload = {"file_descriptor_response": pb.FileDescriptorResponse(file_descriptor_proto=protos)}
             else:
-                yield pb.ServerReflectionResponse(
-                    valid_host=req.host,
-                    original_request=req,
-                    error_response=pb.ErrorResponse(
+                payload = {
+                    "error_response": pb.ErrorResponse(
                         error_code=int(GrpcStatus.UNIMPLEMENTED),
                         error_message=f"unsupported reflection request: {which or 'empty'}",
-                    ),
-                )
+                    )
+                }
+            yield pb.ServerReflectionResponse(valid_host=req.host, original_request=req, **payload)
 
     def _index(self) -> "_DescriptorIndex":
         methods = self._registry.methods
@@ -220,15 +196,9 @@ def register_health_service(registry: "GrpcServiceRegistry") -> GrpcHealthServic
         package="grpcio-health-checking",
         install_package="grpcio-health-checking",
     )
-    existing = registry.methods
-    for path in (HEALTH_CHECK_PATH, HEALTH_WATCH_PATH):
-        if path in existing:
-            msg = f"gRPC path collision: {path} is already registered"
-            raise ValueError(msg)
-
+    _check_path_collisions(registry, (HEALTH_CHECK_PATH, HEALTH_WATCH_PATH))
     service = GrpcHealthService(registry, health_pb2)
-    req_cls = health_pb2.HealthCheckRequest
-    resp_cls = health_pb2.HealthCheckResponse
+    req_cls, resp_cls = health_pb2.HealthCheckRequest, health_pb2.HealthCheckResponse
 
     async def check(req: Any) -> Any:
         return resp_cls(status=service.check_status(str(req.service)))
@@ -237,35 +207,19 @@ def register_health_service(registry: "GrpcServiceRegistry") -> GrpcHealthServic
         async for item in service.watch_stream(req):
             yield item
 
-    _attach_and_register(
-        registry,
-        check,
-        GrpcMethodSpec(
-            service="Health",
-            package="grpc.health.v1",
-            method_name="Check",
-            full_path=HEALTH_CHECK_PATH,
-            kind=GrpcMethodKind.UNARY,
-            input_type=req_cls,
-            output_type=resp_cls,
-            handler=check,
-            accepts_context=False,
-        ),
+    _register_builtin_method(
+        registry, check, "Health", "grpc.health.v1", "Check", HEALTH_CHECK_PATH, GrpcMethodKind.UNARY, req_cls, resp_cls
     )
-    _attach_and_register(
+    _register_builtin_method(
         registry,
         watch,
-        GrpcMethodSpec(
-            service="Health",
-            package="grpc.health.v1",
-            method_name="Watch",
-            full_path=HEALTH_WATCH_PATH,
-            kind=GrpcMethodKind.SERVER_STREAMING,
-            input_type=req_cls,
-            output_type=resp_cls,
-            handler=watch,
-            accepts_context=False,
-        ),
+        "Health",
+        "grpc.health.v1",
+        "Watch",
+        HEALTH_WATCH_PATH,
+        GrpcMethodKind.SERVER_STREAMING,
+        req_cls,
+        resp_cls,
     )
     return service
 
@@ -282,32 +236,23 @@ def register_reflection_service(registry: "GrpcServiceRegistry") -> GrpcReflecti
         package="grpcio-reflection",
         install_package="grpcio-reflection",
     )
-    if REFLECTION_INFO_PATH in registry.methods:
-        msg = f"gRPC path collision: {REFLECTION_INFO_PATH} is already registered"
-        raise ValueError(msg)
-
+    _check_path_collisions(registry, (REFLECTION_INFO_PATH,))
     service = GrpcReflectionService(registry, reflection_pb2)
-    req_cls = reflection_pb2.ServerReflectionRequest
-    resp_cls = reflection_pb2.ServerReflectionResponse
 
     async def server_reflection_info(requests: AsyncIterator[Any]) -> AsyncIterator[Any]:
         async for response in service.server_reflection_info(requests):
             yield response
 
-    _attach_and_register(
+    _register_builtin_method(
         registry,
         server_reflection_info,
-        GrpcMethodSpec(
-            service="ServerReflection",
-            package="grpc.reflection.v1alpha",
-            method_name="ServerReflectionInfo",
-            full_path=REFLECTION_INFO_PATH,
-            kind=GrpcMethodKind.BIDI_STREAMING,
-            input_type=req_cls,
-            output_type=resp_cls,
-            handler=server_reflection_info,
-            accepts_context=False,
-        ),
+        "ServerReflection",
+        "grpc.reflection.v1alpha",
+        "ServerReflectionInfo",
+        REFLECTION_INFO_PATH,
+        GrpcMethodKind.BIDI_STREAMING,
+        reflection_pb2.ServerReflectionRequest,
+        reflection_pb2.ServerReflectionResponse,
     )
     return service
 
@@ -339,31 +284,23 @@ class _DescriptorIndex:
 
         synthetic_by_package: dict[str, list[GrpcMethodSpec]] = {}
         for spec in methods:
-            qualified_service = _qualified_service_name(spec)
-            if qualified_service not in index.file_for_symbol:
+            if _qualified_service_name(spec) not in index.file_for_symbol:
                 synthetic_by_package.setdefault(spec.package, []).append(spec)
 
         if synthetic_by_package:
             descriptor_pb2 = ensure_module(
-                "google.protobuf.descriptor_pb2",
-                package="protobuf",
-                install_package="protobuf",
+                "google.protobuf.descriptor_pb2", package="protobuf", install_package="protobuf"
             )
             for package, specs in synthetic_by_package.items():
                 index._add_synthetic_package_file(descriptor_pb2, package, specs)
-
         return index
 
     def reachable_for_file(self, filename: str) -> list[bytes] | None:
-        if filename not in self.files_by_name:
-            return None
-        return self._collect_reachable(filename)
+        return self._collect_reachable(filename) if filename in self.files_by_name else None
 
     def reachable_for_symbol(self, symbol: str) -> list[bytes] | None:
         filename = self.file_for_symbol.get(symbol)
-        if filename is None:
-            return None
-        return self._collect_reachable(filename)
+        return self._collect_reachable(filename) if filename is not None else None
 
     def _collect_reachable(self, root_filename: str) -> list[bytes]:
         visited: set[str] = set()
@@ -371,16 +308,11 @@ class _DescriptorIndex:
         queue: deque[str] = deque([root_filename])
         while queue:
             current = queue.popleft()
-            if current in visited:
-                continue
-            payload = self.files_by_name.get(current)
-            if payload is None:
+            if current in visited or (payload := self.files_by_name.get(current)) is None:
                 continue
             visited.add(current)
             ordered.append(payload)
-            for dep in self.deps_by_name.get(current, ()):
-                if dep not in visited:
-                    queue.append(dep)
+            queue.extend(dep for dep in self.deps_by_name.get(current, ()) if dep not in visited)
         return ordered
 
     def _add_protobuf_file(self, file_desc: Any) -> None:
@@ -416,37 +348,29 @@ class _DescriptorIndex:
         specs: list[GrpcMethodSpec],
     ) -> None:
         base_name = f"{package.replace('.', '/')}.proto" if package else "vertebra_services.proto"
-        filename = base_name
-        if filename in self.files_by_name:
-            filename = base_name.removesuffix(".proto") + "_vertebra.proto"
+        filename = (
+            base_name.removesuffix(".proto") + "_vertebra.proto" if base_name in self.files_by_name else base_name
+        )
 
-        file_proto = descriptor_pb2.FileDescriptorProto()
-        file_proto.name = filename
+        file_proto = descriptor_pb2.FileDescriptorProto(name=filename, syntax="proto3")
         if package:
             file_proto.package = package
-        file_proto.syntax = "proto3"
 
         pkg_prefix = f"{package}." if package else ""
         dependencies: list[str] = []
         seen_structs: dict[str, type[Any]] = {}
 
-        def _collect_type(msg_cls: type[Any]) -> None:
-            descriptor = getattr(msg_cls, "DESCRIPTOR", None)
-            if descriptor is not None:
-                dep_name = str(descriptor.file.name)
-                if dep_name not in dependencies:
-                    dependencies.append(dep_name)
-                return
-            if is_struct_type(msg_cls):
-                _collect_struct_tree(msg_cls, seen_structs)
-
         for spec in specs:
-            _collect_type(spec.input_type)
-            _collect_type(spec.output_type)
+            for msg_cls in (spec.input_type, spec.output_type):
+                descriptor = getattr(msg_cls, "DESCRIPTOR", None)
+                if descriptor is not None:
+                    dep_name = str(descriptor.file.name)
+                    if dep_name not in dependencies:
+                        dependencies.append(dep_name)
+                elif is_struct_type(msg_cls):
+                    _collect_struct_tree(msg_cls, seen_structs)
 
-        for dep in dependencies:
-            file_proto.dependency.append(dep)
-
+        file_proto.dependency.extend(dependencies)
         for struct_cls in seen_structs.values():
             msg_proto = file_proto.message_type.add()
             _populate_struct_descriptor(descriptor_pb2, msg_proto, struct_cls, pkg_prefix)
@@ -464,30 +388,48 @@ class _DescriptorIndex:
             full_svc = f"{pkg_prefix}{service_name}"
             self.file_for_symbol[full_svc] = filename
             for spec in svc_specs:
-                method_proto = svc_proto.method.add()
-                method_proto.name = spec.method_name
-                method_proto.input_type = _proto_type_ref(spec.input_type, pkg_prefix)
-                method_proto.output_type = _proto_type_ref(spec.output_type, pkg_prefix)
-                method_proto.client_streaming = spec.kind in (
-                    GrpcMethodKind.CLIENT_STREAMING,
-                    GrpcMethodKind.BIDI_STREAMING,
+                method_proto = svc_proto.method.add(
+                    name=spec.method_name,
+                    input_type=_proto_type_ref(spec.input_type, pkg_prefix),
+                    output_type=_proto_type_ref(spec.output_type, pkg_prefix),
+                    client_streaming=spec.kind in (GrpcMethodKind.CLIENT_STREAMING, GrpcMethodKind.BIDI_STREAMING),
+                    server_streaming=spec.kind in (GrpcMethodKind.SERVER_STREAMING, GrpcMethodKind.BIDI_STREAMING),
                 )
-                method_proto.server_streaming = spec.kind in (
-                    GrpcMethodKind.SERVER_STREAMING,
-                    GrpcMethodKind.BIDI_STREAMING,
-                )
-                self.file_for_symbol[f"{full_svc}.{spec.method_name}"] = filename
+                self.file_for_symbol[f"{full_svc}.{method_proto.name}"] = filename
 
         self.files_by_name[filename] = bytes(file_proto.SerializeToString())
         self.deps_by_name[filename] = tuple(dependencies)
 
 
-def _attach_and_register(
+def _check_path_collisions(registry: "GrpcServiceRegistry", paths: tuple[str, ...]) -> None:
+    existing = registry.methods
+    for path in paths:
+        if path in existing:
+            raise ValueError(f"gRPC path collision: {path} is already registered")
+
+
+def _register_builtin_method(
     registry: "GrpcServiceRegistry",
     handler: Any,
-    spec: GrpcMethodSpec,
+    service: str,
+    package: str,
+    method_name: str,
+    full_path: str,
+    kind: GrpcMethodKind,
+    input_type: type[Any],
+    output_type: type[Any],
 ) -> None:
-    handler.__dict__["__grpc_method__"] = spec
+    handler.__dict__["__grpc_method__"] = GrpcMethodSpec(
+        service=service,
+        package=package,
+        method_name=method_name,
+        full_path=full_path,
+        kind=kind,
+        input_type=input_type,
+        output_type=output_type,
+        handler=handler,
+        accepts_context=False,
+    )
     registry.register(handler)
 
 
@@ -501,9 +443,7 @@ def _registered_service_names(registry: "GrpcServiceRegistry") -> set[str]:
 
 def _proto_type_ref(msg_cls: type[Any], pkg_prefix: str) -> str:
     descriptor = getattr(msg_cls, "DESCRIPTOR", None)
-    if descriptor is not None:
-        return f".{descriptor.full_name}"
-    return f".{pkg_prefix}{msg_cls.__name__}"
+    return f".{descriptor.full_name}" if descriptor is not None else f".{pkg_prefix}{msg_cls.__name__}"
 
 
 def _collect_struct_tree(struct_cls: Any, seen: dict[str, type[Any]]) -> None:
@@ -520,10 +460,7 @@ def _collect_struct_tree(struct_cls: Any, seen: dict[str, type[Any]]) -> None:
 def _discover_nested_structs(type_info: msgspec.inspect.Type, seen: dict[str, type[Any]]) -> None:
     if isinstance(type_info, msgspec.inspect.StructType):
         _collect_struct_tree(type_info.cls, seen)
-    elif isinstance(
-        type_info,
-        msgspec.inspect.ListType | msgspec.inspect.SetType | msgspec.inspect.FrozenSetType,
-    ):
+    elif isinstance(type_info, _REPEATED_INSPECT_TYPES):
         _discover_nested_structs(type_info.item_type, seen)
     elif isinstance(type_info, msgspec.inspect.DictType):
         _discover_nested_structs(type_info.value_type, seen)
@@ -545,59 +482,36 @@ def _populate_struct_descriptor(
         return
 
     for index, fld in enumerate(info.fields, start=1):
-        field_proto = msg_proto.field.add()
-        field_proto.name = fld.name
-        field_proto.number = index
-        field_proto.json_name = _lower_camel(fld.name)
-
+        field_proto = msg_proto.field.add(name=fld.name, number=index, json_name=_lower_camel(fld.name))
         type_info = fld.type
-        if isinstance(
-            type_info,
-            msgspec.inspect.ListType | msgspec.inspect.SetType | msgspec.inspect.FrozenSetType,
-        ):
+
+        if isinstance(type_info, _REPEATED_INSPECT_TYPES):
             field_proto.label = fdp.LABEL_REPEATED
             _assign_scalar_or_message_field(fdp, field_proto, type_info.item_type, pkg_prefix)
             continue
 
         if isinstance(type_info, msgspec.inspect.DictType):
             entry_name = f"{pascalize(fld.name)}Entry"
-            entry_proto = msg_proto.nested_type.add()
-            entry_proto.name = entry_name
+            entry_proto = msg_proto.nested_type.add(name=entry_name)
             entry_proto.options.map_entry = True
-
-            key_field = entry_proto.field.add()
-            key_field.name = "key"
-            key_field.number = 1
-            key_field.label = fdp.LABEL_OPTIONAL
-            key_field.json_name = "key"
-            _assign_scalar_or_message_field(fdp, key_field, type_info.key_type, pkg_prefix)
-
-            val_field = entry_proto.field.add()
-            val_field.name = "value"
-            val_field.number = 2
-            val_field.label = fdp.LABEL_OPTIONAL
-            val_field.json_name = "value"
-            _assign_scalar_or_message_field(fdp, val_field, type_info.value_type, pkg_prefix)
-
+            for num, fname, ftype in ((1, "key", type_info.key_type), (2, "value", type_info.value_type)):
+                sub = entry_proto.field.add(name=fname, number=num, label=fdp.LABEL_OPTIONAL, json_name=fname)
+                _assign_scalar_or_message_field(fdp, sub, ftype, pkg_prefix)
             field_proto.label = fdp.LABEL_REPEATED
             field_proto.type = fdp.TYPE_MESSAGE
             field_proto.type_name = f".{pkg_prefix}{struct_cls.__name__}.{entry_name}"
             continue
 
+        field_proto.label = fdp.LABEL_OPTIONAL
         if isinstance(type_info, msgspec.inspect.UnionType):
             non_none = [t for t in type_info.types if not isinstance(t, msgspec.inspect.NoneType)]
-            has_none = any(isinstance(t, msgspec.inspect.NoneType) for t in type_info.types)
-            if len(non_none) == 1 and has_none:
-                field_proto.label = fdp.LABEL_OPTIONAL
+            if len(non_none) == 1 and len(non_none) < len(type_info.types):
                 field_proto.proto3_optional = True
-                oneof_idx = len(msg_proto.oneof_decl)
-                oneof_decl = msg_proto.oneof_decl.add()
-                oneof_decl.name = f"_{fld.name}"
-                field_proto.oneof_index = oneof_idx
+                field_proto.oneof_index = len(msg_proto.oneof_decl)
+                msg_proto.oneof_decl.add().name = f"_{fld.name}"
                 _assign_scalar_or_message_field(fdp, field_proto, non_none[0], pkg_prefix)
                 continue
 
-        field_proto.label = fdp.LABEL_OPTIONAL
         _assign_scalar_or_message_field(fdp, field_proto, type_info, pkg_prefix)
 
 
@@ -607,6 +521,10 @@ def _assign_scalar_or_message_field(
     type_info: msgspec.inspect.Type,
     pkg_prefix: str,
 ) -> None:
+    if isinstance(type_info, msgspec.inspect.StructType):
+        field_proto.type = fdp.TYPE_MESSAGE
+        field_proto.type_name = f".{pkg_prefix}{type_info.cls.__name__}"
+        return
     if isinstance(type_info, msgspec.inspect.IntType):
         field_proto.type = fdp.TYPE_INT64
     elif isinstance(type_info, msgspec.inspect.FloatType):
@@ -615,17 +533,10 @@ def _assign_scalar_or_message_field(
         field_proto.type = fdp.TYPE_STRING
     elif isinstance(type_info, msgspec.inspect.BoolType):
         field_proto.type = fdp.TYPE_BOOL
-    elif isinstance(type_info, msgspec.inspect.BytesType | msgspec.inspect.ByteArrayType):
-        field_proto.type = fdp.TYPE_BYTES
-    elif isinstance(type_info, msgspec.inspect.StructType):
-        field_proto.type = fdp.TYPE_MESSAGE
-        field_proto.type_name = f".{pkg_prefix}{type_info.cls.__name__}"
     else:
         field_proto.type = fdp.TYPE_BYTES
 
 
 def _lower_camel(snake: str) -> str:
     parts = snake.split("_")
-    if not parts:
-        return snake
-    return parts[0] + "".join(part.capitalize() for part in parts[1:])
+    return parts[0] + "".join(part.capitalize() for part in parts[1:]) if parts else snake

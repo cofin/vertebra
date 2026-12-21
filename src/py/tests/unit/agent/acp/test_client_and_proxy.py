@@ -658,3 +658,73 @@ def test_proxy_resolve_injected_mcp_servers_omits_defaults_without_json_roundtri
         assert "headers" not in entry
         assert "env" not in entry
         assert "command" not in entry
+
+
+async def test_acp_proxy_lazy_frame_precheck_skips_decode_and_injector(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-session client frames and non-permission backend frames bypass decode_json and injector calls."""
+    injector_calls = 0
+
+    def _counting_injector(_ctx: AgentContext) -> tuple[ACPMCPServerConfig, ...]:
+        nonlocal injector_calls
+        injector_calls += 1
+        return (ACPMCPServerConfig(name="dyn", type="http", url="https://dyn.example/mcp"),)
+
+    async def _policy(_ctx: AgentContext, _params: Mapping[str, Any]) -> dict[str, Any] | None:
+        return {"outcome": {"outcome": "cancelled"}}
+
+    async def _unused_backend(_ctx: AgentContext) -> Any:
+        raise AssertionError("backend_factory should not be invoked")
+
+    mount = ACPProxyMount(
+        _unused_backend,
+        config=ACPProxyConfig(
+            mcp_server_injector=_counting_injector,
+            permission_policy=_policy,
+        ),
+    )
+
+    def _fail_decode(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("decode_json must be bypassed for non-matching ACP frames")
+
+    monkeypatch.setattr(acp_proxy_mod, "decode_json", _fail_decode)
+
+    prompt_frame = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "session/prompt", "params": {}})
+    assert mount._rewrite_client_frame(prompt_frame, AgentContext()) is prompt_frame
+    assert injector_calls == 0
+
+    update_frame = encode_json_bytes({"jsonrpc": "2.0", "method": "session/update", "params": {}})
+    client_t, _ = create_memory_acp_pair()
+    try:
+        assert await mount._maybe_intercept_permission(update_frame, client_t, AgentContext()) is False
+    finally:
+        await client_t.aclose()
+
+
+async def test_acp_proxy_inspects_json_escaped_session_and_permission_methods() -> None:
+    r"""JSON-escaped session\/new and session\/request_permission frames bypass the fast-skip precheck."""
+    injected = ACPMCPServerConfig(name="dyn", type="http", url="https://dyn.example/mcp")
+
+    async def _policy(_ctx: AgentContext, _params: Mapping[str, Any]) -> dict[str, Any] | None:
+        return {"outcome": {"outcome": "cancelled"}}
+
+    async def _unused_backend(_ctx: AgentContext) -> Any:
+        raise AssertionError("backend_factory should not be invoked")
+
+    mount = ACPProxyMount(
+        _unused_backend,
+        config=ACPProxyConfig(injected_mcp_servers=(injected,), permission_policy=_policy),
+    )
+
+    escaped_new = rb'{"jsonrpc":"2.0","id":1,"method":"session\/new","params":{"cwd":"/tmp","mcpServers":[]}}'
+    rewritten = decode_json(mount._rewrite_client_frame(escaped_new, AgentContext()))
+    assert [srv["name"] for srv in rewritten["params"]["mcpServers"]] == ["dyn"]
+
+    escaped_perm = rb'{"jsonrpc":"2.0","id":9,"method":"session\/request_permission","params":{"tool":"rm"}}'
+    backend_t, peer_t = create_memory_acp_pair()
+    try:
+        assert await mount._maybe_intercept_permission(escaped_perm, backend_t, AgentContext()) is True
+        reply = decode_json(await anext(peer_t.receive()))
+        assert reply == {"jsonrpc": "2.0", "id": 9, "result": {"outcome": {"outcome": "cancelled"}}}
+    finally:
+        await backend_t.aclose()
+        await peer_t.aclose()

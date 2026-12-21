@@ -1,15 +1,16 @@
 //! Shared PEP 249 buffered cursor state, generic SQL plan LRU cache, and column-description helpers
 //! for `vertebra-*` SQL PyO3 extensions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use pyo3::exceptions::{PyModuleNotFoundError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyList, PyString, PyTuple};
+use pyo3::types::{PyList, PyString, PyTuple, PyWeakrefMethods, PyWeakrefReference};
 
 use crate::py_errors::{cursor_interface_err, cursor_programming_err};
 
@@ -443,26 +444,426 @@ pub fn encode_json_param(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     encoder.bind(py).call1((obj,))?.extract()
 }
 
-enum StructHydrationPlan<'py> {
-    Identity,
-    Permuted(Vec<usize>),
-    Keywords(Bound<'py, PyTuple>),
+/// Build a pre-allocated Python `list[str]` of column names for opt-in `list_names=True` paths.
+pub fn names_to_py_list<'py, S: AsRef<str>>(
+    py: Python<'py>,
+    columns: &[S],
+) -> PyResult<Bound<'py, PyList>> {
+    let len = isize::try_from(columns.len())
+        .map_err(|_| PyValueError::new_err("column count exceeds Python list capacity"))?;
+    // SAFETY: `PyList_New(len)` allocates a fresh `list` of `len` NULL slots when `len >= 0`.
+    let list_ptr = unsafe { ffi::PyList_New(len) };
+    if list_ptr.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    // SAFETY: `list_ptr` is a newly allocated owned `PyList` reference.
+    let list = unsafe { Bound::from_owned_ptr(py, list_ptr).cast_into_unchecked::<PyList>() };
+    for (idx, col) in columns.iter().enumerate() {
+        let item = PyString::new(py, col.as_ref()).into_ptr();
+        // SAFETY: `idx < columns.len()` and `PyList_SET_ITEM` steals the owned `PyString` reference.
+        unsafe {
+            ffi::PyList_SET_ITEM(list.as_ptr(), idx as isize, item);
+        }
+    }
+    Ok(list)
 }
 
-impl<'py> StructHydrationPlan<'py> {
-    fn compile(py: Python<'py>, schema: &Bound<'py, PyAny>, columns: &[String]) -> PyResult<Self> {
+/// Generate PEP 249 buffered cursor `#[pymethods]` delegating to a [`BufferedCursorState`] mutex.
+///
+/// Supports either a struct field (`impl_sync_buffered_cursor_methods!(MyCursor, state, { ... })`)
+/// or a state accessor closure (`impl_sync_buffered_cursor_methods!(MyCursor, state = |slf| &slf.core.state, { ... })`).
+#[macro_export]
+macro_rules! impl_sync_buffered_cursor_methods {
+    ($ty:ty, $state:ident $(, { $($extra:tt)* })?) => {
+        $crate::impl_sync_buffered_cursor_methods!($ty, state = |slf| &slf.$state $(, { $($extra)* })?);
+    };
+    ($ty:ty, state = |$slf:ident| $state_expr:expr $(, { $($extra:tt)* })?) => {
+        #[::pyo3::pymethods]
+        impl $ty {
+            #[getter]
+            pub fn description(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> Option<::pyo3::Py<::pyo3::types::PyTuple>> {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).description(py)
+            }
+
+            #[getter]
+            pub fn rowcount(&self) -> i64 {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).rowcount()
+            }
+
+            #[getter]
+            pub fn lastrowid(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> Option<::pyo3::Py<::pyo3::PyAny>> {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).lastrowid(py)
+            }
+
+            #[getter]
+            pub fn arraysize(&self) -> usize {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).arraysize()
+            }
+
+            #[setter]
+            pub fn set_arraysize(
+                &self,
+                py: ::pyo3::Python<'_>,
+                value: i64,
+            ) -> ::pyo3::PyResult<()> {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).set_arraysize(py, value)
+            }
+
+            pub fn fetchone(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> ::pyo3::PyResult<Option<::pyo3::Py<::pyo3::types::PyTuple>>> {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).fetchone(py)
+            }
+
+            #[pyo3(signature = (size = None))]
+            pub fn fetchmany(
+                &self,
+                py: ::pyo3::Python<'_>,
+                size: Option<i64>,
+            ) -> ::pyo3::PyResult<::pyo3::Py<::pyo3::types::PyList>> {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).fetchmany(py, size)
+            }
+
+            pub fn fetchall(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> ::pyo3::PyResult<::pyo3::Py<::pyo3::types::PyList>> {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).fetchall(py)
+            }
+
+            pub fn close(&self) {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).close();
+            }
+
+            pub fn __enter__<'py>(
+                slf: ::pyo3::PyRef<'py, Self>,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::PyRef<'py, Self>> {
+                {
+                    let $slf = &*slf;
+                    $crate::py_cursor::lock_state($state_expr).ensure_open(py)?;
+                }
+                Ok(slf)
+            }
+
+            #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
+            pub fn __exit__(
+                &self,
+                exc_type: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>,
+                exc_val: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>,
+                exc_tb: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>,
+            ) -> bool {
+                let _ = (exc_type, exc_val, exc_tb);
+                self.close();
+                false
+            }
+
+            pub fn __iter__<'py>(
+                slf: ::pyo3::PyRef<'py, Self>,
+                py: ::pyo3::Python<'py>,
+            ) -> ::pyo3::PyResult<::pyo3::PyRef<'py, Self>> {
+                {
+                    let $slf = &*slf;
+                    $crate::py_cursor::lock_state($state_expr).ensure_open(py)?;
+                }
+                Ok(slf)
+            }
+
+            pub fn __next__(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> ::pyo3::PyResult<Option<::pyo3::Py<::pyo3::types::PyTuple>>> {
+                self.fetchone(py)
+            }
+
+            $($($extra)*)?
+        }
+    };
+}
+
+/// Generate async PEP 249 buffered cursor `#[pymethods]` delegating to a [`BufferedCursorState`]
+/// mutex and returning [`crate::py_async::ReadyAwaitable`] futures for fetch/close/context ops.
+#[macro_export]
+macro_rules! impl_async_buffered_cursor_methods {
+    ($ty:ty, $state:ident $(, { $($extra:tt)* })?) => {
+        $crate::impl_async_buffered_cursor_methods!($ty, state = |slf| &slf.$state $(, { $($extra)* })?);
+    };
+    ($ty:ty, state = |$slf:ident| $state_expr:expr $(, { $($extra:tt)* })?) => {
+        #[::pyo3::pymethods]
+        impl $ty {
+            #[getter]
+            pub fn description(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> Option<::pyo3::Py<::pyo3::types::PyTuple>> {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).description(py)
+            }
+
+            #[getter]
+            pub fn rowcount(&self) -> i64 {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).rowcount()
+            }
+
+            #[getter]
+            pub fn lastrowid(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> Option<::pyo3::Py<::pyo3::PyAny>> {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).lastrowid(py)
+            }
+
+            #[getter]
+            pub fn arraysize(&self) -> usize {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).arraysize()
+            }
+
+            #[setter]
+            pub fn set_arraysize(
+                &self,
+                py: ::pyo3::Python<'_>,
+                value: i64,
+            ) -> ::pyo3::PyResult<()> {
+                let $slf = self;
+                $crate::py_cursor::lock_state($state_expr).set_arraysize(py, value)
+            }
+
+            pub fn fetchone(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> ::pyo3::PyResult<::pyo3::Py<$crate::py_async::ReadyAwaitable>> {
+                let res = {
+                    let $slf = self;
+                    $crate::py_cursor::lock_state($state_expr).fetchone(py)
+                };
+                match res {
+                    Ok(row) => $crate::py_async::ready_ok(
+                        py,
+                        row.map_or_else(|| py.None(), ::pyo3::Py::into_any),
+                    ),
+                    Err(err) => $crate::py_async::ready_err(py, err),
+                }
+            }
+
+            #[pyo3(signature = (size = None))]
+            pub fn fetchmany(
+                &self,
+                py: ::pyo3::Python<'_>,
+                size: Option<i64>,
+            ) -> ::pyo3::PyResult<::pyo3::Py<$crate::py_async::ReadyAwaitable>> {
+                let res = {
+                    let $slf = self;
+                    $crate::py_cursor::lock_state($state_expr).fetchmany(py, size)
+                };
+                match res {
+                    Ok(rows) => $crate::py_async::ready_ok(py, rows.into_any()),
+                    Err(err) => $crate::py_async::ready_err(py, err),
+                }
+            }
+
+            pub fn fetchall(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> ::pyo3::PyResult<::pyo3::Py<$crate::py_async::ReadyAwaitable>> {
+                let res = {
+                    let $slf = self;
+                    $crate::py_cursor::lock_state($state_expr).fetchall(py)
+                };
+                match res {
+                    Ok(rows) => $crate::py_async::ready_ok(py, rows.into_any()),
+                    Err(err) => $crate::py_async::ready_err(py, err),
+                }
+            }
+
+            pub fn close(
+                &self,
+                py: ::pyo3::Python<'_>,
+            ) -> ::pyo3::PyResult<::pyo3::Py<$crate::py_async::ReadyAwaitable>> {
+                {
+                    let $slf = self;
+                    $crate::py_cursor::lock_state($state_expr).close();
+                }
+                $crate::py_async::ready_ok(py, py.None())
+            }
+
+            pub fn __aenter__(
+                slf: ::pyo3::Py<Self>,
+                py: ::pyo3::Python<'_>,
+            ) -> ::pyo3::PyResult<::pyo3::Py<$crate::py_async::ReadyAwaitable>> {
+                $crate::py_async::ready_ok(py, slf.into_any())
+            }
+
+            #[pyo3(signature = (exc_type = None, exc_val = None, exc_tb = None))]
+            pub fn __aexit__(
+                &self,
+                py: ::pyo3::Python<'_>,
+                exc_type: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>,
+                exc_val: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>,
+                exc_tb: Option<&::pyo3::Bound<'_, ::pyo3::PyAny>>,
+            ) -> ::pyo3::PyResult<::pyo3::Py<$crate::py_async::ReadyAwaitable>> {
+                let _ = (exc_type, exc_val, exc_tb);
+                {
+                    let $slf = self;
+                    $crate::py_cursor::lock_state($state_expr).close();
+                }
+                $crate::py_async::ready_ok(
+                    py,
+                    ::pyo3::types::PyBool::new(py, false)
+                        .to_owned()
+                        .into_any()
+                        .unbind(),
+                )
+            }
+
+            $($($extra)*)?
+        }
+    };
+}
+
+pub use crate::{impl_async_buffered_cursor_methods, impl_sync_buffered_cursor_methods};
+
+const STRUCT_PLAN_CACHE_CAPACITY: usize = 256;
+
+enum StructHydrationPlan {
+    Identity,
+    Permuted(Box<[usize]>),
+    Keywords(Py<PyTuple>),
+}
+
+struct CachedStructPlan {
+    type_ptr: usize,
+    weakref: Py<PyWeakrefReference>,
+    columns: Box<[Box<str>]>,
+    plan: StructHydrationPlan,
+}
+
+struct StructPlanCache {
+    entries: HashMap<u64, Arc<CachedStructPlan>>,
+    order: VecDeque<u64>,
+}
+
+impl StructPlanCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::with_capacity(STRUCT_PLAN_CACHE_CAPACITY),
+            order: VecDeque::with_capacity(STRUCT_PLAN_CACHE_CAPACITY),
+        }
+    }
+
+    fn get(&self, key_hash: u64) -> Option<Arc<CachedStructPlan>> {
+        self.entries.get(&key_hash).cloned()
+    }
+
+    /// Insert a plan and return any evicted entry so the caller can drop Python references
+    /// after releasing the cache mutex.
+    fn insert(
+        &mut self,
+        key_hash: u64,
+        entry: Arc<CachedStructPlan>,
+    ) -> Option<Arc<CachedStructPlan>> {
+        if let Some(prev) = self.entries.insert(key_hash, entry) {
+            return Some(prev);
+        }
+        self.order.push_back(key_hash);
+        while self.entries.len() > STRUCT_PLAN_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                return Some(evicted);
+            }
+        }
+        None
+    }
+}
+
+static STRUCT_PLAN_CACHE: LazyLock<Mutex<StructPlanCache>> =
+    LazyLock::new(|| Mutex::new(StructPlanCache::new()));
+
+fn hash_plan_key<S: AsRef<str>>(type_ptr: usize, columns: &[S]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    type_ptr.hash(&mut hasher);
+    columns.len().hash(&mut hasher);
+    for col in columns {
+        col.as_ref().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn columns_equal<S: AsRef<str>>(cached: &[Box<str>], columns: &[S]) -> bool {
+    cached.len() == columns.len()
+        && cached
+            .iter()
+            .zip(columns.iter())
+            .all(|(lhs, rhs)| lhs.as_ref() == rhs.as_ref())
+}
+
+enum ResolvedStructPlan {
+    Cached(Arc<CachedStructPlan>),
+    Uncached(StructHydrationPlan),
+}
+
+impl ResolvedStructPlan {
+    #[inline]
+    fn as_plan(&self) -> &StructHydrationPlan {
+        match self {
+            Self::Cached(entry) => &entry.plan,
+            Self::Uncached(plan) => plan,
+        }
+    }
+}
+
+impl StructHydrationPlan {
+    fn compile<S: AsRef<str>>(
+        py: Python<'_>,
+        schema: &Bound<'_, PyAny>,
+        columns: &[S],
+    ) -> PyResult<Self> {
         let mut sources = HashMap::with_capacity(columns.len());
         for (index, name) in columns.iter().enumerate() {
-            if sources.insert(name.as_str(), index).is_some() {
+            let name_str = name.as_ref();
+            if sources.insert(name_str, index).is_some() {
                 return Err(PyTypeError::new_err(format!(
-                    "duplicate column name {name:?}"
+                    "duplicate column name {name_str:?}"
                 )));
             }
         }
 
-        let keywords = || PyTuple::new(py, columns).map(Self::Keywords);
+        let keywords = || -> PyResult<Self> {
+            let tuple = PyTuple::new(py, columns.iter().map(AsRef::as_ref))?;
+            Ok(Self::Keywords(tuple.unbind()))
+        };
         static IS_STRUCT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-        let is_struct = IS_STRUCT.import(py, "msgspec.inspect", "is_struct_type")?;
+        // Import the parent `msgspec` package first so CPython's per-module import lock order
+        // matches `import msgspec` (whose `__init__.py` imports `msgspec.inspect`).
+        let is_struct = IS_STRUCT
+            .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+                Ok(py
+                    .import("msgspec")?
+                    .getattr(pyo3::intern!(py, "inspect"))?
+                    .getattr(pyo3::intern!(py, "is_struct_type"))?
+                    .unbind())
+            })?
+            .bind(py);
         if columns.is_empty() || !is_struct.call1((schema,))?.is_truthy()? {
             return keywords();
         }
@@ -499,33 +900,98 @@ impl<'py> StructHydrationPlan<'py> {
         Ok(if order.is_empty() {
             Self::Identity
         } else {
-            Self::Permuted(order)
+            Self::Permuted(order.into_boxed_slice())
         })
+    }
+
+    fn resolve<S: AsRef<str>>(
+        py: Python<'_>,
+        schema: &Bound<'_, PyAny>,
+        columns: &[S],
+    ) -> PyResult<ResolvedStructPlan> {
+        let type_ptr = schema.as_ptr() as usize;
+        let key_hash = hash_plan_key(type_ptr, columns);
+
+        let candidate = lock_state(&STRUCT_PLAN_CACHE).get(key_hash);
+        if let Some(entry) = candidate
+            && entry.type_ptr == type_ptr
+            && columns_equal(&entry.columns, columns)
+            && entry
+                .weakref
+                .bind(py)
+                .upgrade()
+                .is_some_and(|obj| obj.as_ptr() as usize == type_ptr)
+        {
+            return Ok(ResolvedStructPlan::Cached(entry));
+        }
+
+        let plan = Self::compile(py, schema, columns)?;
+        let Ok(weakref) = PyWeakrefReference::new(schema) else {
+            return Ok(ResolvedStructPlan::Uncached(plan));
+        };
+        let entry = Arc::new(CachedStructPlan {
+            type_ptr,
+            weakref: weakref.unbind(),
+            columns: columns
+                .iter()
+                .map(|c| Box::<str>::from(c.as_ref()))
+                .collect(),
+            plan,
+        });
+        let evicted = lock_state(&STRUCT_PLAN_CACHE).insert(key_hash, Arc::clone(&entry));
+        drop(evicted);
+        Ok(ResolvedStructPlan::Cached(entry))
     }
 }
 
-/// Convert cells in source order and call the schema once per row, reusing the
-/// column plan, keyword names, argument storage, and owned cell references.
-pub fn rows_to_structs<'py, T, F>(
+enum StructHydrationFailure {
+    Mismatch {
+        row_idx: Option<usize>,
+        converted_row: Vec<Py<PyAny>>,
+    },
+    Error(PyErr),
+}
+
+fn hydrate_rows_to_structs<'py, S, T, F>(
     py: Python<'py>,
-    columns: &[String],
+    columns: &[S],
     rows: &[Vec<T>],
     schema_type: &Bound<'py, PyAny>,
-    mut convert_cell: F,
-) -> PyResult<Bound<'py, PyList>>
+    capture_mismatch: bool,
+    convert_cell: &mut F,
+) -> Result<Bound<'py, PyList>, StructHydrationFailure>
 where
+    S: AsRef<str>,
     F: FnMut(Python<'py>, usize, &T) -> PyResult<Py<PyAny>>,
 {
-    let output = PyList::empty(py);
     if rows.is_empty() {
-        return Ok(output);
+        return Ok(PyList::empty(py));
     }
-    let plan = StructHydrationPlan::compile(py, schema_type, columns)?;
+    let list_len = isize::try_from(rows.len()).map_err(|_| {
+        StructHydrationFailure::Error(PyValueError::new_err(
+            "row count exceeds Python list capacity",
+        ))
+    })?;
+    let resolved = match StructHydrationPlan::resolve(py, schema_type, columns) {
+        Ok(resolved) => resolved,
+        Err(err) if capture_mismatch && err.is_instance_of::<PyTypeError>(py) => {
+            return Err(StructHydrationFailure::Mismatch {
+                row_idx: None,
+                converted_row: Vec::new(),
+            });
+        }
+        Err(err) => return Err(StructHydrationFailure::Error(err)),
+    };
+    let plan = resolved.as_plan();
     let width = columns.len();
-    let (nargs, names) = match &plan {
+    let (nargs, names) = match plan {
         StructHydrationPlan::Keywords(names) => (0, names.as_ptr()),
         _ => (width, std::ptr::null_mut()),
     };
+
+    // Collect into a Rust Vec before allocating the GC-tracked PyList so callbacks or
+    // concurrent free-threaded GC walks never observe NULL-initialized list elements.
+    let mut instances: Vec<Py<PyAny>> = Vec::with_capacity(rows.len());
     let mut cells = Vec::with_capacity(width);
     let mut stack = [std::ptr::null_mut(); 33];
     let mut heap;
@@ -536,19 +1002,18 @@ where
         heap.as_mut_slice()
     };
 
-    for row in rows {
+    for (row_idx, row) in rows.iter().enumerate() {
         if row.len() != width {
-            return Err(PyValueError::new_err(format!(
-                "expected {width} columns, got {}",
-                row.len()
+            return Err(StructHydrationFailure::Error(PyValueError::new_err(
+                format!("expected {width} columns, got {}", row.len()),
             )));
         }
         cells.clear();
         for (index, cell) in row.iter().enumerate() {
-            cells.push(convert_cell(py, index, cell)?);
+            cells.push(convert_cell(py, index, cell).map_err(StructHydrationFailure::Error)?);
         }
-        if let StructHydrationPlan::Permuted(order) = &plan {
-            for (slot, &index) in args[1..].iter_mut().zip(order) {
+        if let StructHydrationPlan::Permuted(order) = plan {
+            for (slot, &index) in args[1..].iter_mut().zip(order.iter()) {
                 *slot = cells[index].as_ptr();
             }
         } else {
@@ -556,23 +1021,104 @@ where
                 *slot = value.as_ptr();
             }
         }
-        // SAFETY: The attached thread owns cells and the unique keyword tuple
-        // throughout the call. The array has one writable scratch slot before
-        // the width initialized pointers and is private even on free-threaded Python.
-        let instance = unsafe {
-            Bound::from_owned_ptr_or_err(
-                py,
-                ffi::PyObject_Vectorcall(
-                    schema_type.as_ptr(),
-                    args.as_mut_ptr().add(1),
-                    nargs | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                    names,
-                ),
-            )?
+        // SAFETY: The attached thread owns `cells` and `resolved` (keeping any `Keywords` tuple
+        // alive) throughout the call. `args` has one writable scratch slot before the `width`
+        // initialized pointers and is private even on free-threaded Python.
+        let instance_ptr = unsafe {
+            ffi::PyObject_Vectorcall(
+                schema_type.as_ptr(),
+                args.as_mut_ptr().add(1),
+                nargs | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                names,
+            )
         };
-        output.append(instance)?;
+        if instance_ptr.is_null() {
+            let err = PyErr::fetch(py);
+            if capture_mismatch && err.is_instance_of::<PyTypeError>(py) {
+                return Err(StructHydrationFailure::Mismatch {
+                    row_idx: Some(row_idx),
+                    converted_row: cells,
+                });
+            }
+            return Err(StructHydrationFailure::Error(err));
+        }
+        // SAFETY: `instance_ptr` is a non-null new reference returned by `PyObject_Vectorcall`.
+        instances.push(unsafe { Bound::from_owned_ptr(py, instance_ptr).unbind() });
     }
-    Ok(output)
+
+    // SAFETY: `list_len == instances.len()` and every slot is populated immediately below with
+    // no intervening Python calls or GC safepoints.
+    let list_ptr = unsafe { ffi::PyList_New(list_len) };
+    if list_ptr.is_null() {
+        return Err(StructHydrationFailure::Error(PyErr::fetch(py)));
+    }
+    for (row_idx, instance) in instances.into_iter().enumerate() {
+        // SAFETY: `row_idx < list_len`, `list_ptr` is a fresh unshared `PyList`, and
+        // `PyList_SET_ITEM` steals the owned reference from `instance.into_ptr()`.
+        unsafe {
+            ffi::PyList_SET_ITEM(list_ptr, row_idx as isize, instance.into_ptr());
+        }
+    }
+    // SAFETY: `list_ptr` is a fresh owned `PyList` with all `list_len` elements initialized.
+    Ok(unsafe { Bound::from_owned_ptr(py, list_ptr).cast_into_unchecked::<PyList>() })
+}
+
+/// Hydrate `rows` into `schema_type` instances, or return `(rows, column_names)` when
+/// `return_raw_on_mismatch` is `true` and struct plan resolution or `schema_type`
+/// construction fails with `TypeError`.
+///
+/// Errors raised by `convert_cell` (including `TypeError`) and non-`TypeError` exceptions raised
+/// by `schema_type` propagate unchanged.
+pub fn rows_to_structs_or_raw<'py, S, T, F>(
+    py: Python<'py>,
+    columns: &[S],
+    rows: &[Vec<T>],
+    schema_type: &Bound<'py, PyAny>,
+    return_raw_on_mismatch: bool,
+    mut convert_cell: F,
+) -> PyResult<Bound<'py, PyAny>>
+where
+    S: AsRef<str>,
+    F: FnMut(Python<'py>, usize, &T) -> PyResult<Py<PyAny>>,
+{
+    match hydrate_rows_to_structs(
+        py,
+        columns,
+        rows,
+        schema_type,
+        return_raw_on_mismatch,
+        &mut convert_cell,
+    ) {
+        Ok(list) => Ok(list.into_any()),
+        Err(StructHydrationFailure::Error(err)) => Err(err),
+        Err(StructHydrationFailure::Mismatch {
+            row_idx,
+            mut converted_row,
+        }) => {
+            let width = columns.len();
+            let mut raw_rows = Vec::with_capacity(rows.len());
+            let mut items = Vec::with_capacity(width);
+            for (idx, row) in rows.iter().enumerate() {
+                if row_idx == Some(idx) {
+                    raw_rows.push(PyTuple::new(py, converted_row.drain(..))?);
+                    continue;
+                }
+                if row.len() != width {
+                    return Err(PyValueError::new_err(format!(
+                        "expected {width} columns, got {}",
+                        row.len()
+                    )));
+                }
+                for (col_idx, cell) in row.iter().enumerate() {
+                    items.push(convert_cell(py, col_idx, cell)?);
+                }
+                raw_rows.push(PyTuple::new(py, items.drain(..))?);
+            }
+            let list = PyList::new(py, raw_rows)?;
+            let names = PyTuple::new(py, columns.iter().map(AsRef::as_ref))?;
+            Ok(PyTuple::new(py, [list.as_any(), names.as_any()])?.into_any())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -586,7 +1132,7 @@ mod tests {
 
     use super::{
         BufferedCursorState, BufferedExecutingGuard, CursorResultState, PlanLruCache,
-        build_description_7tuple, lock_state, rows_to_structs, rows_to_tuples,
+        build_description_7tuple, lock_state, rows_to_structs_or_raw, rows_to_tuples,
     };
 
     fn hydrate<'py>(
@@ -599,9 +1145,11 @@ mod tests {
             .iter()
             .map(|name| name.to_string())
             .collect::<Vec<_>>();
-        rows_to_structs(py, &columns, rows, schema, |py, _, value| {
+        rows_to_structs_or_raw(py, &columns, rows, schema, false, |py, _, value| {
             Ok(value.into_pyobject(py)?.into_any().unbind())
-        })
+        })?
+        .cast_into::<PyList>()
+        .map_err(Into::into)
     }
 
     #[test]
@@ -1025,6 +1573,266 @@ def custom(**kwargs):
                     .bind(py)
                     .is_empty()
             );
+        });
+    }
+
+    #[test]
+    fn names_to_py_list_and_zero_one_wide_struct_hydration() {
+        Python::initialize();
+        Python::attach(|py| {
+            let empty = super::names_to_py_list(py, &[] as &[&str]).unwrap();
+            assert!(empty.is_empty());
+            let list = super::names_to_py_list(py, &["id", "name", "email"]).unwrap();
+            assert_eq!(
+                list.extract::<Vec<String>>().unwrap(),
+                vec!["id", "name", "email"]
+            );
+
+            // 0 columns with a callable accepting no args.
+            let zero_factory = py.eval(c"lambda: 'zero'", None, None).expect("zero lambda");
+            let zero_res = rows_to_structs_or_raw(
+                py,
+                &[] as &[&str],
+                &[Vec::<usize>::new(), Vec::new()],
+                &zero_factory,
+                false,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap();
+            assert_eq!(
+                zero_res.extract::<Vec<String>>().unwrap(),
+                vec!["zero", "zero"]
+            );
+
+            // 1 column with &[&str] directly (no Vec<String> allocation).
+            let one_factory = py
+                .eval(c"lambda *, x: x * 10", None, None)
+                .expect("one lambda");
+            let one_res = rows_to_structs_or_raw(
+                py,
+                &["x"],
+                &[vec![2usize], vec![5usize]],
+                &one_factory,
+                false,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap();
+            assert_eq!(one_res.extract::<Vec<usize>>().unwrap(), vec![20, 50]);
+        });
+    }
+
+    #[test]
+    fn struct_hydration_plan_cache_handles_gc_aba_and_non_weakrefable_callables() {
+        Python::initialize();
+        Python::attach(|py| {
+            let gc = py.import("gc").unwrap();
+            let msgspec = py.import("msgspec").unwrap();
+
+            // Repeatedly define dynamic msgspec.Struct types with opposite field orders,
+            // hydrate, drop, and run gc.collect() so CPython can recycle type addresses.
+            for round in 0..16 {
+                let fields: [&str; 2] = if round % 2 == 0 {
+                    ["a", "b"]
+                } else {
+                    ["b", "a"]
+                };
+                let cls = msgspec
+                    .call_method1("defstruct", (format!("DynStruct{round}"), fields))
+                    .unwrap();
+                let rows = rows_to_structs_or_raw(
+                    py,
+                    &["a", "b"],
+                    &[vec![10usize, 20usize]],
+                    &cls,
+                    false,
+                    |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+                )
+                .unwrap();
+                let item = rows.get_item(0).unwrap();
+                assert_eq!(item.getattr("a").unwrap().extract::<usize>().unwrap(), 10);
+                assert_eq!(item.getattr("b").unwrap().extract::<usize>().unwrap(), 20);
+                drop(item);
+                drop(rows);
+                drop(cls);
+                gc.call_method0("collect").unwrap();
+            }
+
+            // Builtin C callable (`dict`) is not weakrefable in CPython; must fall back cleanly.
+            let dict_cls = py.get_type::<pyo3::types::PyDict>();
+            let dict_rows = rows_to_structs_or_raw(
+                py,
+                &["k1", "k2"],
+                &[vec![1usize, 2usize]],
+                dict_cls.as_any(),
+                false,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap();
+            let first = dict_rows.get_item(0).unwrap();
+            assert_eq!(first.get_item("k1").unwrap().extract::<usize>().unwrap(), 1);
+            assert_eq!(first.get_item("k2").unwrap().extract::<usize>().unwrap(), 2);
+        });
+    }
+
+    #[test]
+    fn rows_to_structs_does_not_expose_partial_list_to_gc_and_supports_raw_mismatch() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::from_code(
+                py,
+                pyo3::ffi::c_str!(
+                    r#"
+import gc
+import msgspec
+
+class Item(msgspec.Struct):
+    a: int
+    b: int
+
+seen = []
+observed_list_referrers = []
+
+def probe(*, a):
+    if seen:
+        refs = [obj for obj in gc.get_referrers(seen[0]) if type(obj) is list and obj is not seen]
+        observed_list_referrers.extend(refs)
+    marker = {"a": a}
+    seen.append(marker)
+    return marker
+
+def raise_value_error(*, a):
+    raise ValueError("bad value")
+
+def fail_second(*, a):
+    if a == 2:
+        raise TypeError("row 2 mismatch")
+    return a
+"#
+                ),
+                c"struct_gc_probe.py",
+                c"struct_gc_probe",
+            )
+            .unwrap();
+
+            let probe = module.getattr("probe").unwrap();
+            let hydrated = rows_to_structs_or_raw(
+                py,
+                &["a"],
+                &[vec![1usize], vec![2usize], vec![3usize]],
+                &probe,
+                false,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap()
+            .cast_into::<PyList>()
+            .unwrap();
+            assert_eq!(hydrated.len(), 3);
+            assert_eq!(
+                module
+                    .getattr("observed_list_referrers")
+                    .unwrap()
+                    .len()
+                    .unwrap(),
+                0
+            );
+
+            let item = module.getattr("Item").unwrap();
+            let rows = vec![vec![10usize, 20usize], vec![30usize, 40usize]];
+
+            let mut conversions = 0usize;
+            let raw = super::rows_to_structs_or_raw(
+                py,
+                &["a", "unexpected"],
+                &rows,
+                &item,
+                true,
+                |py, _, v| {
+                    conversions += 1;
+                    Ok(v.into_pyobject(py)?.into_any().unbind())
+                },
+            )
+            .unwrap();
+            let (raw_rows, raw_cols): (Vec<(usize, usize)>, (String, String)) =
+                raw.extract().unwrap();
+            assert_eq!(raw_rows, vec![(10, 20), (30, 40)]);
+            assert_eq!(raw_cols, ("a".to_string(), "unexpected".to_string()));
+            assert_eq!(conversions, 4);
+
+            let dup =
+                super::rows_to_structs_or_raw(py, &["a", "a"], &rows, &item, true, |py, _, v| {
+                    Ok(v.into_pyobject(py)?.into_any().unbind())
+                })
+                .unwrap();
+            let (dup_rows, dup_cols): (Vec<(usize, usize)>, (String, String)) =
+                dup.extract().unwrap();
+            assert_eq!(dup_rows, vec![(10, 20), (30, 40)]);
+            assert_eq!(dup_cols, ("a".to_string(), "a".to_string()));
+
+            let fail_second = module.getattr("fail_second").unwrap();
+            let second = super::rows_to_structs_or_raw(
+                py,
+                &["a"],
+                &[vec![1usize], vec![2usize], vec![3usize]],
+                &fail_second,
+                true,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap();
+            let (second_rows, second_cols): (Vec<(usize,)>, (String,)) = second.extract().unwrap();
+            assert_eq!(second_rows, vec![(1,), (2,), (3,)]);
+            assert_eq!(second_cols, ("a".to_string(),));
+
+            let strict_err = super::rows_to_structs_or_raw(
+                py,
+                &["a", "unexpected"],
+                &rows,
+                &item,
+                false,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap_err();
+            assert!(strict_err.is_instance_of::<PyTypeError>(py));
+
+            let raise_val = module.getattr("raise_value_error").unwrap();
+            let val_err = super::rows_to_structs_or_raw(
+                py,
+                &["a"],
+                &[vec![1usize]],
+                &raise_val,
+                true,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap_err();
+            assert!(val_err.is_instance_of::<PyValueError>(py));
+
+            let cell_err =
+                super::rows_to_structs_or_raw(py, &["a", "b"], &rows, &item, true, |_py, _, _| {
+                    Err(PyTypeError::new_err("cell conversion failed"))
+                })
+                .unwrap_err();
+            assert!(cell_err.is_instance_of::<PyTypeError>(py));
+
+            let ragged_plan_err = rows_to_structs_or_raw(
+                py,
+                &["a", "unexpected"],
+                &[vec![1usize]],
+                &item,
+                true,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap_err();
+            assert!(ragged_plan_err.is_instance_of::<PyValueError>(py));
+
+            let ragged_tail_err = rows_to_structs_or_raw(
+                py,
+                &["a"],
+                &[vec![2usize], vec![3usize, 4usize]],
+                &fail_second,
+                true,
+                |py, _, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+            )
+            .unwrap_err();
+            assert!(ragged_tail_err.is_instance_of::<PyValueError>(py));
         });
     }
 }

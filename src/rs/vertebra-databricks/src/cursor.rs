@@ -9,7 +9,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use vertebra_db::py_async::run_sync_with_completion_queue;
 use vertebra_db::py_cursor::{
     BufferedCursorState, BufferedExecutingGuard, CursorResultState, build_description_7tuple,
-    lock_state, rows_to_tuples as shared_rows_to_tuples,
+    impl_sync_buffered_cursor_methods, lock_state, rows_to_tuples as shared_rows_to_tuples,
 };
 use vertebra_db::py_errors::cursor_interface_err;
 
@@ -379,33 +379,7 @@ impl SyncDatabricksCursor {
     }
 }
 
-#[pymethods]
-impl SyncDatabricksCursor {
-    #[getter]
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        lock_state(&self.state).description(py)
-    }
-
-    #[getter]
-    fn rowcount(&self) -> i64 {
-        lock_state(&self.state).rowcount()
-    }
-
-    #[getter]
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        lock_state(&self.state).lastrowid(py)
-    }
-
-    #[getter]
-    fn arraysize(&self) -> usize {
-        lock_state(&self.state).arraysize()
-    }
-
-    #[setter]
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        lock_state(&self.state).set_arraysize(py, value)
-    }
-
+impl_sync_buffered_cursor_methods!(SyncDatabricksCursor, state, {
     #[getter]
     fn query_metadata(&self, py: Python<'_>) -> Option<Py<PyDict>> {
         lock_state(&self.state)
@@ -512,27 +486,10 @@ impl SyncDatabricksCursor {
         }
     }
 
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        lock_state(&self.state).fetchone(py)
-    }
-
-    #[pyo3(signature = (size=None))]
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        lock_state(&self.state).fetchmany(py, size)
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        lock_state(&self.state).fetchall(py)
-    }
-
     fn cancel(&self, py: Python<'_>) -> PyResult<()> {
         let client = Arc::clone(&self.client);
         run_sync_with_completion_queue(py, async move { client.cancel_active(None).await })
             .map_err(|e| databricks_error_to_py(py, e))
-    }
-
-    fn close(&self) {
-        lock_state(&self.state).close();
     }
 
     fn setinputsizes(&self, sizes: &Bound<'_, PyAny>) {
@@ -543,31 +500,7 @@ impl SyncDatabricksCursor {
     fn setoutputsize(&self, size: i64, column: Option<i64>) {
         let _ = (size, column);
     }
-
-    fn __enter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
-        slf
-    }
-
-    #[pyo3(signature = (exc_type=None, exc_value=None, traceback=None))]
-    fn __exit__(
-        &self,
-        exc_type: Option<&Bound<'_, PyAny>>,
-        exc_value: Option<&Bound<'_, PyAny>>,
-        traceback: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
-        let _ = (exc_type, exc_value, traceback);
-        self.close();
-        false
-    }
-
-    fn __iter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
-        slf
-    }
-
-    fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        lock_state(&self.state).fetchone(py)
-    }
-}
+});
 
 /// Register `SyncDatabricksCursor` on `vertebra.db.adapters.databricks._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

@@ -24,6 +24,9 @@ sources:
   - id: core-client
     resource: repo:src/rs/vertebra-core/src/outbound/client.rs::OutboundClient
     title: "Pooled reqwest client, permits, timeouts, and address policy"
+  - id: core-lines
+    resource: repo:src/rs/vertebra-core/src/outbound/lines.rs
+    title: "SIMD memchr2 incremental WHATWG line and SSE scanner"
   - id: core-provider
     resource: repo:src/rs/vertebra-core/src/outbound/provider/stream.rs::ProviderStreamHandle
     title: "Provider stream reader task and bounded delta queue"
@@ -51,7 +54,7 @@ sources:
 | Layer | Path | Holds |
 | --- | --- | --- |
 | Client | `vertebra-core/src/outbound/client.rs`, `outbound/resolve.rs` | One `reqwest::Client` (HTTP/2, rustls, keep-alive), a `Semaphore` of in-flight permits, timeouts, redirect policy, address policy and its DNS resolver, `BodyChunks` prefetch reader [^core-client] |
-| Framing | `outbound/lines.rs`, `outbound/eventstream.rs` | Incremental WHATWG line splitter, SSE decoder, AWS event-stream decoder with CRC checks |
+| Framing | `outbound/lines.rs`, `outbound/eventstream.rs` | Incremental WHATWG line splitter using `memchr::memchr2` for `\n`/`\r` scanning, SSE decoder, AWS event-stream decoder with CRC checks [^core-lines] |
 | Signing | `sigv4.rs`, `util.rs`, `outbound/sigv4.rs` | Shared ungated SigV4 primitives (`sigv4.rs`), HMAC/SHA-256/clock helpers (`util.rs`), and the `outbound-http` SigV4 header signer (`outbound/sigv4.rs`); `vertebra-storage` delegates to them |
 | Provider streams | `outbound/provider/` | Driver, queue, and seven dialect state machines [^core-provider] |
 | Bindings | `vertebra-py/src/http_client.rs`, `provider_stream.rs` | Python classes and exception mapping [^py-http] [^py-provider] |
@@ -61,7 +64,7 @@ Both Rust layers ship in the `vertebra-core` wheel, which already links `reqwest
 
 ## Delivery
 
-- `request` and `stream` spawn one Tokio task through `async_bridge::spawn_rust_db_task`; the result resolves on the caller's loop. Clients hold only `Arc<OutboundClient>`, so one client serves any number of loops and free-threaded threads.
+- `request` and `stream` spawn one Tokio task through `async_bridge::spawn_rust_db_task` and drive `BodyChunks` directly without unconditional `tokio::task::yield_now()` hops; the result resolves on the caller's loop. Clients hold only `Arc<OutboundClient>`, so one client serves any number of loops and free-threaded threads.
 - `ProviderStream.next_batch`, `HttpResponseStream.next_chunk`, and `next_events` return a ready awaitable when data is queued and spawn one waiter otherwise. A second concurrent await raises `RuntimeError`.
 - The provider reader publishes decoded deltas to the queue once per network chunk. Python receives every delta queued since the last wake as one `ProviderDeltaBatch`; the final batch carries the `ProviderStreamSummary` in `summary`.
 - `SyncHttpClient.request` blocks on the shared runtime with the GIL released.
@@ -110,6 +113,7 @@ Text deltas keep upstream fragment boundaries. Tool-call arguments are joined in
 | Closed client or stream | `HttpClientError` |
 
 [^core-client]: [`client.rs`](../../../../../src/rs/vertebra-core/src/outbound/client.rs)
+[^core-lines]: [`lines.rs`](../../../../../src/rs/vertebra-core/src/outbound/lines.rs) — SIMD `memchr2` incremental WHATWG line and SSE scanner.
 [^core-provider]: [`stream.rs`](../../../../../src/rs/vertebra-core/src/outbound/provider/stream.rs)
 [^py-http]: [`http_client.rs`](../../../../../src/rs/vertebra-py/src/http_client.rs)
 [^py-provider]: [`provider_stream.rs`](../../../../../src/rs/vertebra-py/src/provider_stream.rs)

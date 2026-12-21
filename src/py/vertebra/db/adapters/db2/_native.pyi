@@ -2,9 +2,9 @@
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import TracebackType
-from typing import Any, final
+from typing import Any, Literal, final, overload
 
-from vertebra._vertebra import ArrowCursor
+from vertebra._vertebra import ArrowCursor, RawJsonResponse, RawMsgPackResponse
 
 __version__: str
 FREE_THREADED: bool
@@ -231,11 +231,51 @@ class SyncDB2Client:
     def release_lease(self) -> None: ...
     def cancel(self) -> None: ...
     def cursor(self, *, lazy_begin: bool = False) -> SyncDB2Cursor: ...
+    @overload
     def fetch_rows(
         self,
         sql: str,
         params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[False] = False,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[True],
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawMsgPackResponse: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse | None: ...
     def fetch_dicts(
         self,
         sql: str,
@@ -354,11 +394,51 @@ class AsyncDB2Client:
     def release_lease(self) -> None: ...
     def cancel(self) -> None: ...
     def cursor(self, *, lazy_begin: bool = False) -> AsyncDB2Cursor: ...
+    @overload
     def fetch_rows(
         self,
         sql: str,
         params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[False] = False,
     ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[True],
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], list[str]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: bool = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]: ...
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse]: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawMsgPackResponse]: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse | None]: ...
     def fetch_dicts(
         self,
         sql: str,
@@ -464,11 +544,51 @@ class SyncDB2Pool:
     def acquire(self) -> SyncDB2Client: ...
     def release(self, client: SyncDB2Client) -> None: ...
     def close(self) -> None: ...
+    @overload
     def fetch_rows(
         self,
         sql: str,
         params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[False] = False,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[True],
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawMsgPackResponse: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse | None: ...
     def fetch_dicts(
         self,
         sql: str,
@@ -550,11 +670,51 @@ class AsyncDB2Pool:
     def acquire(self) -> Awaitable[AsyncDB2Client]: ...
     def release(self, client: AsyncDB2Client) -> Awaitable[None]: ...
     def close(self) -> Awaitable[None]: ...
+    @overload
     def fetch_rows(
         self,
         sql: str,
         params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[False] = False,
     ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: Literal[True],
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], list[str]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        list_names: bool = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]: ...
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse]: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawMsgPackResponse]: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse | None]: ...
     def fetch_dicts(
         self,
         sql: str,

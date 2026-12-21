@@ -95,24 +95,29 @@ class WorkerRunner:
     """Admission-controlled multi-lane worker runner with QueueService integration and lame-duck drain."""
 
     __slots__ = (
+        "_active_heartbeats",
         "_app_di_context",
         "_cancel_on_claim_loss",
         "_di_registry",
         "_drain_hooks_done",
         "_envelope_tasks",
         "_heartbeat_interval_seconds",
+        "_heartbeat_stop",
+        "_heartbeat_task",
         "_in_flight",
         "_lame_duck",
         "_lane_counters",
         "_lanes",
         "_last_purge_at",
         "_last_reap_at",
+        "_last_scheduler_tick_at",
         "_metrics",
         "_on_drain",
         "_purge_interval_seconds",
         "_queue_service",
         "_reap_interval_seconds",
         "_scheduler",
+        "_scheduler_tick_interval_seconds",
         "_semaphores",
         "_span_exporter",
         "_stopping",
@@ -131,6 +136,7 @@ class WorkerRunner:
         app_di_context: "DIContext | None" = None,
         heartbeat_interval_seconds: float = 10.0,
         reap_interval_seconds: float = 60.0,
+        scheduler_tick_interval_seconds: float = 1.0,
         purge_interval_seconds: float | None = None,
         terminal_retention_seconds: float | None = None,
         cancel_on_claim_loss: bool = True,
@@ -143,6 +149,9 @@ class WorkerRunner:
         }
         self._in_flight: set[asyncio.Task[Any]] = set()
         self._envelope_tasks: set[asyncio.Task[Any]] = set()
+        self._active_heartbeats: dict[str, tuple[TaskEnvelope, asyncio.Task[Any]]] = {}
+        self._heartbeat_task: asyncio.Task[None] | None = None
+        self._heartbeat_stop: asyncio.Event | None = None
         self._stopping = False
         self._drain_hooks_done: asyncio.Event | None = None
         self._queue_service = queue_service
@@ -154,6 +163,8 @@ class WorkerRunner:
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._reap_interval_seconds = max(0.0, reap_interval_seconds)
         self._last_reap_at: float = 0.0
+        self._scheduler_tick_interval_seconds = max(0.001, scheduler_tick_interval_seconds)
+        self._last_scheduler_tick_at: float = 0.0
         self._purge_interval_seconds = purge_interval_seconds
         self._terminal_retention_seconds = terminal_retention_seconds
         self._last_purge_at: float = 0.0
@@ -320,9 +331,7 @@ class WorkerRunner:
 
         total_cap = self._total_concurrency()
         while not self._stopping:
-            if self._scheduler is not None:
-                with contextlib.suppress(Exception):
-                    await self._scheduler.tick()
+            await self._maybe_tick_scheduler()
             await self._maybe_reap_stale()
             await self._maybe_purge_terminal()
             if self._queue_service is None:
@@ -383,6 +392,7 @@ class WorkerRunner:
             except TimeoutError:
                 log.warning("WorkerRunner drain hooks timed out after %.2fs", max_timeout)
         if not self._in_flight:
+            await self._stop_heartbeat_loop()
             return
         while self._in_flight:
             remaining = deadline - time.monotonic()
@@ -395,6 +405,7 @@ class WorkerRunner:
                 await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=remaining)
             if any(not t.done() for t in pending):
                 break
+        await self._stop_heartbeat_loop()
 
     @staticmethod
     def parse_lanes(
@@ -696,6 +707,163 @@ class WorkerRunner:
         task.add_done_callback(self._envelope_tasks.discard)
         return task
 
+    async def _maybe_tick_scheduler(self) -> int:
+        """Run ``self._scheduler.tick()`` at most once per effective scheduler check interval."""
+        if self._scheduler is None:
+            return 0
+        now = time.monotonic()
+        interval = self._scheduler.next_tick_interval(self._scheduler_tick_interval_seconds)
+        if self._last_scheduler_tick_at > 0.0 and (now - self._last_scheduler_tick_at) < interval:
+            return 0
+        self._last_scheduler_tick_at = now
+        with contextlib.suppress(Exception):
+            return int(await self._scheduler.tick())
+        return 0
+
+    def _resolve_heartbeat_target(
+        self,
+    ) -> "tuple[Callable[..., Any] | None, Callable[..., Any] | None, str]":
+        """Resolve the preferred store or backend heartbeat callable and worker claim ID."""
+        assert self._queue_service is not None
+        backend = self._queue_service.backend
+        store = getattr(backend, "store", None) or getattr(backend, "_store", None)
+        store_renew: Callable[..., Any] | None = getattr(store, "renew_claims", None) if store is not None else None
+        if callable(store_renew):
+            store_hb: Callable[..., Any] | None = store_renew
+        else:
+            raw_store_hb: Callable[..., Any] | None = getattr(store, "heartbeat", None) if store is not None else None
+            store_hb = raw_store_hb if callable(raw_store_hb) else None
+        backend_hb: Callable[..., Any] | None = getattr(backend, "heartbeat", None) if store_hb is None else None
+        if not callable(backend_hb):
+            backend_hb = None
+        worker_id = str(getattr(backend, "claim_id", None) or self._queue_service.config.consumer_name)
+        return store_hb, backend_hb, worker_id
+
+    def _ensure_heartbeat_loop(self) -> None:
+        """Ensure the single runner-level batched heartbeat task is active."""
+        if (
+            self._heartbeat_task is not None
+            and not self._heartbeat_task.done()
+            and self._heartbeat_task.cancelling() == 0
+        ):
+            if self._heartbeat_stop is not None and self._heartbeat_stop.is_set():
+                self._heartbeat_stop.clear()
+            return
+        stop_evt = asyncio.Event()
+        self._heartbeat_stop = stop_evt
+        self._heartbeat_task = asyncio.get_running_loop().create_task(
+            self._batched_heartbeat_loop(stop_evt),
+            name="vertebra.worker.heartbeat",
+        )
+
+    async def _stop_heartbeat_loop(self) -> None:
+        """Stop and await the runner-level batched heartbeat task without leaking pending tasks."""
+        if self._heartbeat_stop is not None:
+            self._heartbeat_stop.set()
+        task = self._heartbeat_task
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        if self._heartbeat_task is task:
+            self._heartbeat_task = None
+            self._heartbeat_stop = None
+
+    async def _batched_heartbeat_loop(self, stop_evt: asyncio.Event) -> None:
+        """Periodically renew leases for all active envelopes in a single batched call."""
+        try:
+            while self._active_heartbeats and not self._stopping:
+                try:
+                    await asyncio.wait_for(stop_evt.wait(), timeout=self._heartbeat_interval_seconds)
+                except TimeoutError:
+                    if not self._active_heartbeats or self._stopping:
+                        break
+                    await self._send_batched_heartbeats()
+                else:
+                    if not self._active_heartbeats or self._stopping:
+                        break
+                    stop_evt.clear()
+        finally:
+            if self._heartbeat_task is asyncio.current_task():
+                self._heartbeat_task = None
+                self._heartbeat_stop = None
+
+    async def _send_batched_heartbeats(self) -> None:
+        """Dispatch one batched heartbeat or per-envelope legacy fallback for active tasks."""
+        if self._queue_service is None or not self._active_heartbeats:
+            return
+        snapshot = list(self._active_heartbeats.items())
+        if not snapshot:
+            return
+        store_hb, backend_hb, worker_id = self._resolve_heartbeat_target()
+        if store_hb is None and backend_hb is None:
+            return
+        lease_seconds = self._heartbeat_interval_seconds * 3
+        task_ids = [task_id for task_id, _ in snapshot]
+        heartbeat = store_hb if store_hb is not None else backend_hb
+        assert heartbeat is not None
+        if store_hb is not None or _resolve_heartbeat_mode(heartbeat) == "task_ids":
+            try:
+                res = heartbeat(task_ids, worker_id=worker_id, lease_seconds=lease_seconds)
+                if inspect.isawaitable(res):
+                    res = await res
+            except Exception:
+                log.exception("Batched claim renewal failed")
+                return
+            partial = type(res) is int and 0 < res < len(task_ids)
+            for task_id, (_env, exec_task) in snapshot:
+                active = self._active_heartbeats.get(task_id)
+                if exec_task.done() or active is None or active[1] is not exec_task:
+                    continue
+                outcome = res
+                if partial:
+                    try:
+                        outcome = heartbeat([task_id], worker_id=worker_id, lease_seconds=lease_seconds)
+                        if inspect.isawaitable(outcome):
+                            outcome = await outcome
+                    except Exception:
+                        log.exception("Individual claim renewal failed")
+                        continue
+                self._apply_heartbeat_result(outcome, task_id, exec_task)
+            return
+        assert backend_hb is not None
+        for task_id, (env, exec_task) in snapshot:
+            active = self._active_heartbeats.get(task_id)
+            if exec_task.done() or active is None or active[1] is not exec_task:
+                continue
+            try:
+                res = _invoke_backend_heartbeat(
+                    backend_hb,
+                    env,
+                    worker_id=worker_id,
+                    lease_seconds=lease_seconds,
+                )
+                if inspect.isawaitable(res):
+                    res = await res
+            except Exception:
+                log.exception("Individual claim renewal failed")
+                continue
+            self._apply_heartbeat_result(res, task_id, exec_task)
+
+    def _apply_heartbeat_result(
+        self,
+        result: Any,
+        task_id: str,
+        exec_task: asyncio.Task[Any],
+    ) -> None:
+        """Cancel a specific active task when its claim is lost or cancellation is requested."""
+        if not self._cancel_on_claim_loss or self._queue_service is None or exec_task.done():
+            return
+        active = self._active_heartbeats.get(task_id)
+        if active is None or active[1] is not exec_task:
+            return
+        lost_claim, cancel_reason = _detect_heartbeat_claim_loss(result, task_id)
+        if lost_claim:
+            self._queue_service.mark_task_cancelled(task_id, reason=cancel_reason)
+            exec_task.cancel()
+
     async def _maybe_reap_stale(self, *, force: bool = False) -> int:
         """Run store.reap_stale() at most once per reap_interval_seconds maintenance window."""
         if self._queue_service is None:
@@ -751,87 +919,23 @@ class WorkerRunner:
         err_str: str | None = None
         assert self._queue_service is not None
         queue_service = self._queue_service
-        backend = queue_service.backend
-        store = getattr(backend, "store", None) or getattr(backend, "_store", None)
-        store_renew: Callable[..., Any] | None = getattr(store, "renew_claims", None) if store is not None else None
-        if callable(store_renew):
-            store_hb: Callable[..., Any] | None = store_renew
-        else:
-            raw_store_hb: Callable[..., Any] | None = getattr(store, "heartbeat", None) if store is not None else None
-            store_hb = raw_store_hb if callable(raw_store_hb) else None
-        backend_hb: Callable[..., Any] | None = getattr(backend, "heartbeat", None) if store_hb is None else None
-        if not callable(backend_hb):
-            backend_hb = None
-        worker_id = str(getattr(backend, "claim_id", None) or queue_service.config.consumer_name)
-        heartbeat_task: asyncio.Task[None] | None = None
-        stop_heartbeat = asyncio.Event()
+        store_hb, backend_hb, _ = self._resolve_heartbeat_target()
         outcome_holder = queue_service.new_envelope_outcome()
-        exec_task: asyncio.Task[Any] | None = None
-
-        if store_hb is not None or backend_hb is not None:
-            parent_task = asyncio.current_task()
-            exec_task_name = (
-                parent_task.get_name() if parent_task is not None else f"vertebra.worker.exec.{resolved_key}"
-            )
-            active_exec_task = asyncio.get_running_loop().create_task(
-                queue_service.process_envelope_with_outcome(
-                    env,
-                    di_registry=self._di_registry,
-                    app_di_context=self._app_di_context,
-                    outcome=outcome_holder,
-                ),
-                name=exec_task_name,
-            )
-            exec_task = active_exec_task
-
-            async def _heartbeat_loop() -> None:
-                while not stop_heartbeat.is_set():
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(stop_heartbeat.wait(), timeout=self._heartbeat_interval_seconds)
-                    if stop_heartbeat.is_set():
-                        break
-                    lost_claim = False
-                    cancel_reason = "Worker lost visibility claim"
-                    with contextlib.suppress(Exception):
-                        if store_hb is not None:
-                            res = store_hb(
-                                [env.task_id],
-                                worker_id=worker_id,
-                                lease_seconds=self._heartbeat_interval_seconds * 3,
-                            )
-                        else:
-                            assert backend_hb is not None
-                            res = _invoke_backend_heartbeat(
-                                backend_hb,
-                                env,
-                                worker_id=worker_id,
-                                lease_seconds=self._heartbeat_interval_seconds * 3,
-                            )
-                        if inspect.isawaitable(res):
-                            res = await res
-                        lost_claim, cancel_reason = _detect_heartbeat_claim_loss(res, env.task_id)
-                    if lost_claim and self._cancel_on_claim_loss:
-                        queue_service.mark_task_cancelled(env.task_id, reason=cancel_reason)
-                        if not active_exec_task.done():
-                            active_exec_task.cancel()
-                        break
-
-            heartbeat_task = asyncio.get_running_loop().create_task(
-                _heartbeat_loop(),
-                name=f"vertebra.worker.heartbeat.{resolved_key}",
-            )
+        current_task = asyncio.current_task()
+        registered_heartbeat = False
+        if (store_hb is not None or backend_hb is not None) and current_task is not None:
+            self._active_heartbeats[env.task_id] = (env, current_task)
+            registered_heartbeat = True
+            self._ensure_heartbeat_loop()
 
         processed_count = 0
         try:
-            if exec_task is not None:
-                await exec_task
-            else:
-                await queue_service.process_envelope_with_outcome(
-                    env,
-                    di_registry=self._di_registry,
-                    app_di_context=self._app_di_context,
-                    outcome=outcome_holder,
-                )
+            await queue_service.process_envelope_with_outcome(
+                env,
+                di_registry=self._di_registry,
+                app_di_context=self._app_di_context,
+                outcome=outcome_holder,
+            )
             cur = self._metrics.get(resolved_key) or LaneMetrics(queue_name=resolved_key)
             if outcome_holder.status == "released":
                 status = "released"
@@ -856,11 +960,12 @@ class WorkerRunner:
             )
             raise
         finally:
-            stop_heartbeat.set()
-            if heartbeat_task is not None:
-                heartbeat_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await heartbeat_task
+            if registered_heartbeat:
+                active_entry = self._active_heartbeats.get(env.task_id)
+                if active_entry is not None and active_entry[1] is current_task:
+                    self._active_heartbeats.pop(env.task_id, None)
+                if not self._active_heartbeats and self._heartbeat_stop is not None:
+                    self._heartbeat_stop.set()
             if track_metric:
                 self._adjust_in_flight_metric(resolved_key, -1)
             end_nano = time.time_ns()

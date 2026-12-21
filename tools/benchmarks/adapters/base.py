@@ -7,11 +7,13 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import msgspec
 
+from tools.benchmarks.revision import get_git_commit
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -38,6 +40,7 @@ __all__ = (
     "compute_adapter_case_stats",
     "detect_gil_enabled",
     "format_adapter_report_bytes",
+    "format_capture",
     "from_postgres_report",
     "parse_adapter_report_bytes",
     "redact_target_uri",
@@ -72,6 +75,7 @@ class AdapterBenchmarkReport(msgspec.Struct, frozen=True, gc=False):
     target_redacted: str
     gil_enabled: bool | None
     cases: tuple[AdapterBenchmarkCase, ...]
+    commit: str | None = None
 
 
 class AdapterComparisonOutcome(msgspec.Struct, frozen=True, gc=False):
@@ -244,6 +248,12 @@ def redact_target_uri(uri: str) -> str:
     if parsed.scheme and "://" in uri:
         return f"{parsed.scheme}://{redacted_netloc}{parsed.path}"
     return urlunsplit((parsed.scheme, redacted_netloc, parsed.path, "", ""))
+
+
+def format_capture(report: AdapterBenchmarkReport) -> bytes:
+    """Attach the current checkout revision only to newly captured measurements."""
+    commit = get_git_commit(Path(__file__).resolve().parents[3])
+    return format_adapter_report_bytes(msgspec.structs.replace(report, commit=commit))
 
 
 def format_adapter_report_bytes(report: AdapterBenchmarkReport) -> bytes:

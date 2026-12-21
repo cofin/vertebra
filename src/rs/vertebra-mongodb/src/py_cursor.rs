@@ -69,6 +69,10 @@ pub(crate) fn arrow_part_to_py(py: Python<'_>, part: ShmArrowBatchPart) -> PyRes
     construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
 }
 
+fn decode_raw_doc_to_dict(py: Python<'_>, raw: &[u8], opts: DecodeOptions) -> PyResult<Py<PyDict>> {
+    Ok(raw_bytes_to_py_dict(py, raw, opts)?.unbind())
+}
+
 fn decode_raw_docs_to_list(
     py: Python<'_>,
     raw_docs: &[Vec<u8>],
@@ -76,11 +80,225 @@ fn decode_raw_docs_to_list(
 ) -> PyResult<Py<PyList>> {
     let list = PyList::empty(py);
     for raw in raw_docs {
-        let dict = raw_bytes_to_py_dict(py, raw, opts)?;
-        list.append(dict)?;
+        list.append(raw_bytes_to_py_dict(py, raw, opts)?)?;
     }
     Ok(list.unbind())
 }
+
+macro_rules! impl_mongo_cursor_pair {
+    (
+        sync = $sync_name:ident,
+        async = $async_name:ident,
+        item = $item_ty:ty,
+        decode_one = $decode_one:path,
+        decode_many = $decode_many:path $(,)?
+    ) => {
+        #[pymethods]
+        impl $sync_name {
+            #[getter]
+            pub fn closed(&self) -> bool {
+                self.handle.is_closed()
+            }
+
+            pub fn fetch_one(&self, py: Python<'_>) -> PyResult<Option<$item_ty>> {
+                let handle = Arc::clone(&self.handle);
+                let raw_opt = exec_mongo_sync(py, async move { handle.next_raw_doc().await })?;
+                raw_opt
+                    .map(|raw| $decode_one(py, &raw, self.codec))
+                    .transpose()
+            }
+
+            #[pyo3(signature = (max_docs = None))]
+            pub fn fetch_batch(
+                &self,
+                py: Python<'_>,
+                max_docs: Option<isize>,
+            ) -> PyResult<Py<PyList>> {
+                let limit = parse_max_docs(py, max_docs)?;
+                let handle = Arc::clone(&self.handle);
+                let raw_docs =
+                    exec_mongo_sync(py, async move { handle.next_raw_batch(limit).await })?;
+                $decode_many(py, &raw_docs, self.codec)
+            }
+
+            pub fn fetch_all(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+                let handle = Arc::clone(&self.handle);
+                let raw_docs = exec_mongo_sync(py, async move { handle.drain_all_raw().await })?;
+                $decode_many(py, &raw_docs, self.codec)
+            }
+
+            #[pyo3(signature = (schema = None))]
+            pub fn to_arrow(
+                &self,
+                py: Python<'_>,
+                schema: Option<Vec<(String, String)>>,
+            ) -> PyResult<Py<PyAny>> {
+                if let Some(ref raw_specs) = schema {
+                    parse_schema_specs(raw_specs).map_err(|e| e.to_py_err(py))?;
+                }
+                let handle = Arc::clone(&self.handle);
+                let part =
+                    exec_mongo_sync(
+                        py,
+                        async move { handle.to_shm_arrow(schema.as_deref()).await },
+                    )?;
+                arrow_part_to_py(py, part)
+            }
+
+            pub fn close(&self, py: Python<'_>) {
+                let handle = Arc::clone(&self.handle);
+                py.detach(|| block_on_db(async move { handle.close().await }));
+            }
+
+            pub fn __iter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
+                slf
+            }
+
+            pub fn __next__(&self, py: Python<'_>) -> PyResult<Option<$item_ty>> {
+                self.fetch_one(py)
+            }
+
+            pub fn __enter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
+                slf
+            }
+
+            pub fn __exit__(
+                &self,
+                py: Python<'_>,
+                exc_type: Option<&Bound<'_, PyAny>>,
+                exc_val: Option<&Bound<'_, PyAny>>,
+                exc_tb: Option<&Bound<'_, PyAny>>,
+            ) -> bool {
+                let _ = (exc_type, exc_val, exc_tb);
+                self.close(py);
+                false
+            }
+        }
+
+        #[pymethods]
+        impl $async_name {
+            #[getter]
+            pub fn closed(&self) -> bool {
+                self.handle.is_closed()
+            }
+
+            pub fn fetch_one(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+                let handle = Arc::clone(&self.handle);
+                let codec = self.codec;
+                spawn_mongo_task(
+                    py,
+                    async move { handle.next_raw_doc().await },
+                    move |py, raw_opt| match raw_opt {
+                        Some(raw) => Ok($decode_one(py, &raw, codec)?.into_any()),
+                        None => Ok(py.None()),
+                    },
+                )
+            }
+
+            #[pyo3(signature = (max_docs = None))]
+            pub fn fetch_batch(
+                &self,
+                py: Python<'_>,
+                max_docs: Option<isize>,
+            ) -> PyResult<TaskAwaitable> {
+                let limit = parse_max_docs(py, max_docs)?;
+                let handle = Arc::clone(&self.handle);
+                let codec = self.codec;
+                spawn_mongo_task(
+                    py,
+                    async move { handle.next_raw_batch(limit).await },
+                    move |py, raw_docs| Ok($decode_many(py, &raw_docs, codec)?.into_any()),
+                )
+            }
+
+            pub fn fetch_all(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+                let handle = Arc::clone(&self.handle);
+                let codec = self.codec;
+                spawn_mongo_task(
+                    py,
+                    async move { handle.drain_all_raw().await },
+                    move |py, raw_docs| Ok($decode_many(py, &raw_docs, codec)?.into_any()),
+                )
+            }
+
+            #[pyo3(signature = (schema = None))]
+            pub fn to_arrow(
+                &self,
+                py: Python<'_>,
+                schema: Option<Vec<(String, String)>>,
+            ) -> PyResult<TaskAwaitable> {
+                if let Some(ref raw_specs) = schema {
+                    parse_schema_specs(raw_specs).map_err(|e| e.to_py_err(py))?;
+                }
+                let handle = Arc::clone(&self.handle);
+                spawn_mongo_task(
+                    py,
+                    async move { handle.to_shm_arrow(schema.as_deref()).await },
+                    arrow_part_to_py,
+                )
+            }
+
+            pub fn close(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+                let handle = Arc::clone(&self.handle);
+                spawn_mongo_task(
+                    py,
+                    async move {
+                        handle.close().await;
+                        Ok::<(), MongoError>(())
+                    },
+                    |py, ()| Ok(py.None()),
+                )
+            }
+
+            pub fn aclose(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+                self.close(py)
+            }
+
+            pub fn __aiter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
+                slf
+            }
+
+            pub fn __anext__(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+                let handle = Arc::clone(&self.handle);
+                let codec = self.codec;
+                spawn_mongo_task(
+                    py,
+                    async move { handle.next_raw_doc().await },
+                    move |py, raw_opt| match raw_opt {
+                        Some(raw) => Ok($decode_one(py, &raw, codec)?.into_any()),
+                        None => Err(PyStopAsyncIteration::new_err(())),
+                    },
+                )
+            }
+
+            pub fn __aenter__<'py>(slf: Bound<'py, Self>) -> PyResult<Py<ReadyAwaitable>> {
+                let py = slf.py();
+                ready_ok(py, slf.into_any().unbind())
+            }
+
+            pub fn __aexit__(
+                &self,
+                py: Python<'_>,
+                exc_type: Option<&Bound<'_, PyAny>>,
+                exc_val: Option<&Bound<'_, PyAny>>,
+                exc_tb: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<TaskAwaitable> {
+                let _ = (exc_type, exc_val, exc_tb);
+                let handle = Arc::clone(&self.handle);
+                spawn_mongo_task(
+                    py,
+                    async move {
+                        handle.close().await;
+                        Ok::<(), MongoError>(())
+                    },
+                    |py, ()| Ok(false.into_pyobject(py)?.to_owned().into_any().unbind()),
+                )
+            }
+        }
+    };
+}
+
+pub(crate) use impl_mongo_cursor_pair;
 
 /// Synchronous typed MongoDB document cursor yielding Python `dict` documents.
 #[cfg_attr(
@@ -106,99 +324,7 @@ fn decode_raw_docs_to_list(
 )]
 pub struct SyncMongoDBCursor {
     handle: Arc<MongoCursorHandle>,
-    decode_options: DecodeOptions,
-}
-
-impl SyncMongoDBCursor {
-    /// Wrap a [`MongoCursorHandle`] with decoding options (crate-internal constructor only).
-    pub(crate) fn from_handle(
-        handle: Arc<MongoCursorHandle>,
-        decode_options: DecodeOptions,
-    ) -> Self {
-        Self {
-            handle,
-            decode_options,
-        }
-    }
-}
-
-#[pymethods]
-impl SyncMongoDBCursor {
-    #[getter]
-    pub fn closed(&self) -> bool {
-        self.handle.is_closed()
-    }
-
-    pub fn fetch_one(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
-        let handle = Arc::clone(&self.handle);
-        let raw_opt = exec_mongo_sync(py, async move { handle.next_raw_doc().await })?;
-        match raw_opt {
-            Some(raw) => Ok(Some(
-                raw_bytes_to_py_dict(py, &raw, self.decode_options)?.unbind(),
-            )),
-            None => Ok(None),
-        }
-    }
-
-    #[pyo3(signature = (max_docs = None))]
-    pub fn fetch_batch(&self, py: Python<'_>, max_docs: Option<isize>) -> PyResult<Py<PyList>> {
-        let limit = parse_max_docs(py, max_docs)?;
-        let handle = Arc::clone(&self.handle);
-        let raw_docs = exec_mongo_sync(py, async move { handle.next_raw_batch(limit).await })?;
-        decode_raw_docs_to_list(py, &raw_docs, self.decode_options)
-    }
-
-    pub fn fetch_all(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let handle = Arc::clone(&self.handle);
-        let raw_docs = exec_mongo_sync(py, async move { handle.drain_all_raw().await })?;
-        decode_raw_docs_to_list(py, &raw_docs, self.decode_options)
-    }
-
-    #[pyo3(signature = (schema = None))]
-    pub fn to_arrow(
-        &self,
-        py: Python<'_>,
-        schema: Option<Vec<(String, String)>>,
-    ) -> PyResult<Py<PyAny>> {
-        if let Some(ref raw_specs) = schema {
-            parse_schema_specs(raw_specs).map_err(|e| e.to_py_err(py))?;
-        }
-        let handle = Arc::clone(&self.handle);
-        let part = exec_mongo_sync(
-            py,
-            async move { handle.to_shm_arrow(schema.as_deref()).await },
-        )?;
-        arrow_part_to_py(py, part)
-    }
-
-    pub fn close(&self, py: Python<'_>) {
-        let handle = Arc::clone(&self.handle);
-        py.detach(|| block_on_db(async move { handle.close().await }));
-    }
-
-    pub fn __iter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
-        slf
-    }
-
-    pub fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
-        self.fetch_one(py)
-    }
-
-    pub fn __enter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
-        slf
-    }
-
-    pub fn __exit__(
-        &self,
-        py: Python<'_>,
-        exc_type: Option<&Bound<'_, PyAny>>,
-        exc_val: Option<&Bound<'_, PyAny>>,
-        exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
-        let _ = (exc_type, exc_val, exc_tb);
-        self.close(py);
-        false
-    }
+    codec: DecodeOptions,
 }
 
 /// Asynchronous typed MongoDB document cursor yielding Python `dict` documents.
@@ -225,7 +351,28 @@ impl SyncMongoDBCursor {
 )]
 pub struct AsyncMongoDBCursor {
     handle: Arc<MongoCursorHandle>,
-    decode_options: DecodeOptions,
+    codec: DecodeOptions,
+}
+
+impl_mongo_cursor_pair!(
+    sync = SyncMongoDBCursor,
+    async = AsyncMongoDBCursor,
+    item = Py<PyDict>,
+    decode_one = decode_raw_doc_to_dict,
+    decode_many = decode_raw_docs_to_list,
+);
+
+impl SyncMongoDBCursor {
+    /// Wrap a [`MongoCursorHandle`] with decoding options (crate-internal constructor only).
+    pub(crate) fn from_handle(
+        handle: Arc<MongoCursorHandle>,
+        decode_options: DecodeOptions,
+    ) -> Self {
+        Self {
+            handle,
+            codec: decode_options,
+        }
+    }
 }
 
 impl AsyncMongoDBCursor {
@@ -236,125 +383,8 @@ impl AsyncMongoDBCursor {
     ) -> Self {
         Self {
             handle,
-            decode_options,
+            codec: decode_options,
         }
-    }
-}
-
-#[pymethods]
-impl AsyncMongoDBCursor {
-    #[getter]
-    pub fn closed(&self) -> bool {
-        self.handle.is_closed()
-    }
-
-    pub fn fetch_one(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let handle = Arc::clone(&self.handle);
-        let opts = self.decode_options;
-        spawn_mongo_task(
-            py,
-            async move { handle.next_raw_doc().await },
-            move |py, raw_opt| match raw_opt {
-                Some(raw) => Ok(raw_bytes_to_py_dict(py, &raw, opts)?.into_any().unbind()),
-                None => Ok(py.None()),
-            },
-        )
-    }
-
-    #[pyo3(signature = (max_docs = None))]
-    pub fn fetch_batch(&self, py: Python<'_>, max_docs: Option<isize>) -> PyResult<TaskAwaitable> {
-        let limit = parse_max_docs(py, max_docs)?;
-        let handle = Arc::clone(&self.handle);
-        let opts = self.decode_options;
-        spawn_mongo_task(
-            py,
-            async move { handle.next_raw_batch(limit).await },
-            move |py, raw_docs| Ok(decode_raw_docs_to_list(py, &raw_docs, opts)?.into_any()),
-        )
-    }
-
-    pub fn fetch_all(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let handle = Arc::clone(&self.handle);
-        let opts = self.decode_options;
-        spawn_mongo_task(
-            py,
-            async move { handle.drain_all_raw().await },
-            move |py, raw_docs| Ok(decode_raw_docs_to_list(py, &raw_docs, opts)?.into_any()),
-        )
-    }
-
-    #[pyo3(signature = (schema = None))]
-    pub fn to_arrow(
-        &self,
-        py: Python<'_>,
-        schema: Option<Vec<(String, String)>>,
-    ) -> PyResult<TaskAwaitable> {
-        if let Some(ref raw_specs) = schema {
-            parse_schema_specs(raw_specs).map_err(|e| e.to_py_err(py))?;
-        }
-        let handle = Arc::clone(&self.handle);
-        spawn_mongo_task(
-            py,
-            async move { handle.to_shm_arrow(schema.as_deref()).await },
-            arrow_part_to_py,
-        )
-    }
-
-    pub fn close(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let handle = Arc::clone(&self.handle);
-        spawn_mongo_task(
-            py,
-            async move {
-                handle.close().await;
-                Ok::<(), MongoError>(())
-            },
-            |py, ()| Ok(py.None()),
-        )
-    }
-
-    pub fn aclose(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        self.close(py)
-    }
-
-    pub fn __aiter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
-        slf
-    }
-
-    pub fn __anext__(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let handle = Arc::clone(&self.handle);
-        let opts = self.decode_options;
-        spawn_mongo_task(
-            py,
-            async move { handle.next_raw_doc().await },
-            move |py, raw_opt| match raw_opt {
-                Some(raw) => Ok(raw_bytes_to_py_dict(py, &raw, opts)?.into_any().unbind()),
-                None => Err(PyStopAsyncIteration::new_err(())),
-            },
-        )
-    }
-
-    pub fn __aenter__<'py>(slf: Bound<'py, Self>) -> PyResult<Py<ReadyAwaitable>> {
-        let py = slf.py();
-        ready_ok(py, slf.into_any().unbind())
-    }
-
-    pub fn __aexit__(
-        &self,
-        py: Python<'_>,
-        exc_type: Option<&Bound<'_, PyAny>>,
-        exc_val: Option<&Bound<'_, PyAny>>,
-        exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<TaskAwaitable> {
-        let _ = (exc_type, exc_val, exc_tb);
-        let handle = Arc::clone(&self.handle);
-        spawn_mongo_task(
-            py,
-            async move {
-                handle.close().await;
-                Ok::<(), MongoError>(())
-            },
-            |py, ()| Ok(false.into_pyobject(py)?.to_owned().into_any().unbind()),
-        )
     }
 }
 

@@ -4,9 +4,46 @@ use super::exports::{OrderedJsonValue, resolve_exports_field};
 use super::{
     ModuleFormat, is_safe_relative_subpath, is_within_root, probe_module_path, probe_within_root,
 };
-use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+pub(super) enum CachedPackageJson {
+    Missing,
+    Invalid,
+    Parsed(Rc<OrderedJsonValue>),
+}
+
+fn load_cached_package_json(
+    dir: &Path,
+    cache: &mut HashMap<PathBuf, CachedPackageJson>,
+) -> Option<Option<Rc<OrderedJsonValue>>> {
+    if let Some(entry) = cache.get(dir) {
+        return match entry {
+            CachedPackageJson::Missing => None,
+            CachedPackageJson::Invalid => Some(None),
+            CachedPackageJson::Parsed(val) => Some(Some(Rc::clone(val))),
+        };
+    }
+
+    let pkg_json_path = dir.join("package.json");
+    if !pkg_json_path.is_file() {
+        cache.insert(dir.to_path_buf(), CachedPackageJson::Missing);
+        return None;
+    }
+
+    if let Ok(raw) = fs::read_to_string(&pkg_json_path)
+        && let Ok(val) = serde_json::from_str::<OrderedJsonValue>(&raw)
+    {
+        let rc = Rc::new(val);
+        cache.insert(dir.to_path_buf(), CachedPackageJson::Parsed(Rc::clone(&rc)));
+        return Some(Some(rc));
+    }
+
+    cache.insert(dir.to_path_buf(), CachedPackageJson::Invalid);
+    Some(None)
+}
 
 pub(super) fn split_bare_specifier(spec: &str) -> Option<(String, Option<String>)> {
     if spec.is_empty() {
@@ -38,7 +75,11 @@ pub(super) fn split_bare_specifier(spec: &str) -> Option<(String, Option<String>
     }
 }
 
-pub(super) fn resolve_package_entry(pkg_dir: &Path, subpath: Option<&str>) -> Option<PathBuf> {
+pub(super) fn resolve_package_entry(
+    pkg_dir: &Path,
+    subpath: Option<&str>,
+    package_cache: &mut HashMap<PathBuf, CachedPackageJson>,
+) -> Option<PathBuf> {
     let canonical_pkg_dir = pkg_dir.canonicalize().ok()?;
 
     if let Some(sub) = subpath
@@ -48,10 +89,7 @@ pub(super) fn resolve_package_entry(pkg_dir: &Path, subpath: Option<&str>) -> Op
         return None;
     }
 
-    let pkg_json_path = pkg_dir.join("package.json");
-    if let Ok(raw) = fs::read_to_string(&pkg_json_path)
-        && let Ok(val) = serde_json::from_str::<OrderedJsonValue>(&raw)
-    {
+    if let Some(Some(val)) = load_cached_package_json(&canonical_pkg_dir, package_cache) {
         if let Some(exports) = val.get("exports")
             && !exports.is_null()
         {
@@ -96,8 +134,9 @@ pub(super) fn classify_js_format(
     project_root: Option<&Path>,
     has_esm_syntax: bool,
     has_cjs_syntax: bool,
+    package_cache: &mut HashMap<PathBuf, CachedPackageJson>,
 ) -> ModuleFormat {
-    let pkg_type = nearest_package_type(path, project_root);
+    let pkg_type = nearest_package_type(path, project_root, package_cache);
     if pkg_type.as_deref() == Some("module") {
         return ModuleFormat::Esm;
     }
@@ -110,18 +149,19 @@ pub(super) fn classify_js_format(
     ModuleFormat::Esm
 }
 
-fn nearest_package_type(path: &Path, project_root: Option<&Path>) -> Option<String> {
+fn nearest_package_type(
+    path: &Path,
+    project_root: Option<&Path>,
+    package_cache: &mut HashMap<PathBuf, CachedPackageJson>,
+) -> Option<String> {
     let mut cursor = path.parent();
     while let Some(dir) = cursor {
-        let pkg_json = dir.join("package.json");
-        if pkg_json.is_file() {
-            if let Ok(raw) = fs::read_to_string(&pkg_json)
-                && let Ok(val) = serde_json::from_str::<Value>(&raw)
-                && let Some(pkg_type) = val.get("type").and_then(|v| v.as_str())
-            {
-                return Some(pkg_type.to_string());
-            }
-            return None;
+        if let Some(parsed_opt) = load_cached_package_json(dir, package_cache) {
+            return parsed_opt.and_then(|val| {
+                val.get("type")
+                    .and_then(OrderedJsonValue::as_str)
+                    .map(ToString::to_string)
+            });
         }
         if project_root == Some(dir) {
             break;

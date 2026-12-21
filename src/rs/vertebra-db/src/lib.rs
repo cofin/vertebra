@@ -23,6 +23,8 @@ pub mod arrow_ffi;
 pub mod arrow_shm;
 #[cfg(feature = "broker")]
 pub mod broker_capsule;
+#[cfg(feature = "broker")]
+pub mod broker_state;
 pub mod civil;
 #[cfg(feature = "transport")]
 pub mod connection;
@@ -74,11 +76,13 @@ pub use arrow_ffi::{
 };
 #[cfg(feature = "arrow-shm")]
 pub use arrow_shm::{
-    ACTIVE_ARROW_SHM_REGIONS, ARROW_IPC_EOS_MARKER, SHM_ARROW_MAGIC, ShmArrowFrameHeader,
-    ShmArrowStreamWriter, normalize_shm_name, open_shm_arrow_region, read_shm_arrow_frame,
-    read_shm_arrow_frame_with, release_shm_arrow_frame, write_shm_arrow_frame,
-    write_shm_arrow_region, write_shm_arrow_region_unregistered,
+    ACTIVE_ARROW_SHM_REGIONS, ARROW_IPC_EOS_MARKER, ArrowIpcDelivery, SHM_ARROW_MAGIC,
+    ShmArrowFrameHeader, ShmArrowStreamWriter, normalize_shm_name, open_shm_arrow_region,
+    read_shm_arrow_frame, read_shm_arrow_frame_with, release_shm_arrow_frame,
+    write_shm_arrow_frame, write_shm_arrow_region, write_shm_arrow_region_unregistered,
 };
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+pub use arrow_shm::{ShmArrowBatchWriter, write_batches_to_shm_ipc};
 #[cfg(all(feature = "broker", feature = "pyo3"))]
 pub use broker_capsule::new_broker_engine_pycapsule;
 #[cfg(feature = "broker")]
@@ -90,6 +94,13 @@ pub use broker_capsule::{
     encode_dbrpc_response_frame, encode_stale_generation_err, is_valid_sqlstate,
     new_broker_engine_capsule, normalize_placeholders, validate_broker_savepoint_name,
     validate_dbrpc_request_frame,
+};
+#[cfg(all(feature = "broker", feature = "arrow-ffi"))]
+pub use broker_state::split_ipc_into_pages;
+#[cfg(feature = "broker")]
+pub use broker_state::{
+    BrokerArrowPage, BrokerArrowResult, BrokerDialect, BrokerExecOutcome, BrokerPinnedOp,
+    BrokerUnpinnedOp, GenericBrokerEngine,
 };
 #[cfg(feature = "transport")]
 pub use connection::{

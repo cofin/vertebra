@@ -20,7 +20,7 @@ from tools.benchmarks.adapters.base import (
     assert_free_threaded_gil_disabled,
     compare_adapter_reports,
     compute_adapter_case_stats,
-    format_adapter_report_bytes,
+    format_capture,
     parse_adapter_report_bytes,
     redact_target_uri,
     sample_async,
@@ -28,7 +28,7 @@ from tools.benchmarks.adapters.base import (
     sample_threaded,
 )
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig, RedisNotifyConfig, SyncRedisDriver
-from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver, ValkeyConfig
+from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver, ValkeyConfig, ValkeyNotifyConfig
 from vertebra.utils.module_loader import import_optional
 
 DEFAULT_PIPELINE_SIZES: Final[tuple[int, ...]] = (10, 50)
@@ -244,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
                 strict_free_threading=args.strict_free_threading,
             )
         )
-        encoded = format_adapter_report_bytes(report)
+        encoded = format_capture(report)
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_bytes(encoded + b"\n")
@@ -519,39 +519,44 @@ async def _measure_vertebra_async_pubsub(
     iterations: int,
     warmup: int,
 ) -> list[int]:
-    if isinstance(driver, AsyncRedisDriver):
-        received: asyncio.Queue[Any] = asyncio.Queue()
-        source = driver.notification_source(RedisNotifyConfig(channels=(channel,), timeout_ms=25))
-        async with source:
+    received: asyncio.Queue[Any] = asyncio.Queue()
+    source = (
+        driver.notification_source(RedisNotifyConfig(channels=(channel,), timeout_ms=25))
+        if isinstance(driver, AsyncRedisDriver)
+        else driver.notification_source(ValkeyNotifyConfig(channels=(channel,), timeout_ms=25))
+    )
+    async with source:
 
-            async def _consume() -> None:
-                async for event in source.listen():
-                    received.put_nowait(event)
+        async def _consume() -> None:
+            async for event in source.listen():
+                received.put_nowait(event)
 
-            consumer = asyncio.create_task(_consume())
-            await asyncio.sleep(0.02)
-            try:
+        async def _pubsub_step() -> None:
+            if not await driver.publish(channel, payload):
+                msg = "Pub/Sub benchmark has no active subscriber"
+                raise RuntimeError(msg)
+            event = await asyncio.wait_for(received.get(), timeout=1.0)
+            if event.channel != channel or event.payload != payload:
+                msg = "Pub/Sub benchmark received an unexpected message"
+                raise ValueError(msg)
 
-                async def _redis_pubsub_step() -> Any:
-                    await driver.publish(channel, payload)
-                    return await asyncio.wait_for(received.get(), timeout=1.0)
-
-                return await sample_async(_redis_pubsub_step, iterations=iterations, warmup=warmup)
-            finally:
-                consumer.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await consumer
-
-    await driver.subscribe(channel)
-    try:
-
-        async def _valkey_pubsub_step() -> int:
-            await driver.publish(channel, payload)
-            return len(driver.drain_messages())
-
-        return await sample_async(_valkey_pubsub_step, iterations=iterations, warmup=warmup)
-    finally:
-        await driver.unsubscribe(channel)
+        consumer = asyncio.create_task(_consume())
+        try:
+            async with asyncio.timeout(1):
+                while not await driver.publish(channel, b"ready"):
+                    if consumer.done():
+                        await consumer
+                        msg = "Pub/Sub subscription ended before the readiness check"
+                        raise RuntimeError(msg)
+                ready = await received.get()
+                if ready.channel != channel or ready.payload != b"ready":
+                    msg = "Pub/Sub readiness check received an unexpected message"
+                    raise ValueError(msg)
+            return await sample_async(_pubsub_step, iterations=iterations, warmup=warmup)
+        finally:
+            consumer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await consumer
 
 
 def _normalize_redis_py_url(url: str) -> str:

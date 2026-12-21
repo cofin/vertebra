@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Final
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, ProgressReporter, bind_agent_context, reset_agent_context
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPCError, JSONRPCException
-from vertebra.agent.core.sse import SseFrame
+from vertebra.agent.core.sse import SseFrame, StreamLimitExceededError
 from vertebra.agent.mcp._core.base import CoreBase
 from vertebra.agent.mcp.models import (
     MCP_PROTOCOL_VERSION,
@@ -113,11 +113,11 @@ class StreamHandlers(CoreBase):
             token = bind_agent_context(context)
             try:
                 resp_bytes = await self._dispatch_decoded(decoded_body, context, stateless=negotiated.stateless)
-            except Exception as exc:
+            except Exception:
                 logger.exception("MCP POST stream dispatch failed")
                 req_id = decoded_body.get("id") if isinstance(decoded_body, Mapping) else None
                 resp_bytes = encode_json_bytes(
-                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": INTERNAL_ERROR, "message": str(exc)}}
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": INTERNAL_ERROR, "message": "Internal error"}}
                 )
             finally:
                 reset_agent_context(token)
@@ -128,21 +128,37 @@ class StreamHandlers(CoreBase):
             )
             broker.publish(stream_id, final_frame, terminal=True)
 
+        req_id = decoded_body.get("id") if isinstance(decoded_body, Mapping) else None
         try:
             stream = broker.attach(
                 stream_id,
                 owner_id=owner_id,
                 replay="retained",
                 heartbeat_seconds=self.config.sse_heartbeat_seconds,
+                max_streams_per_owner=self.config.max_streams_per_owner,
+                rejection=self._stream_capacity_rejection(req_id),
                 evict_on_detach=True,
                 on_detach=self._cancel_dispatch,
+            )
+        except StreamLimitExceededError as exc:
+            broker.close_session(stream_id)
+            return self._jsonrpc_http_error(
+                status=503,
+                code=SESSION_CAPACITY_EXHAUSTED,
+                message=str(exc),
+                req_id=req_id,
             )
         except BaseException:
             broker.close_session(stream_id)
             raise
         run = asyncio.get_running_loop().create_task(_run_dispatch())
         self._dispatch_runs[stream_id] = run
-        run.add_done_callback(lambda _: self._dispatch_runs.pop(stream_id, None))
+
+        def _on_post_stream_done(task: asyncio.Task[None]) -> None:
+            self._dispatch_runs.pop(stream_id, None)
+            self._consume_upgraded_task(task)
+
+        run.add_done_callback(_on_post_stream_done)
 
         sse_headers: dict[str, str] = {
             "Content-Type": "text/event-stream",
@@ -155,6 +171,14 @@ class StreamHandlers(CoreBase):
         if not negotiated.stateless and session is not None:
             sse_headers["Mcp-Session-Id"] = session.session_id
         return MCPHttpResponse(status=200, headers=sse_headers, body=b"", stream=stream)
+
+    @staticmethod
+    def _consume_upgraded_task(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("MCP upgraded SSE dispatch task failed", exc_info=exc)
 
     def _cancel_dispatch(self, stream_id: str) -> None:
         """Cancel a POST stream's dispatch task once its client is gone."""
@@ -222,6 +246,8 @@ class StreamHandlers(CoreBase):
         run_task: asyncio.Task[Any] | None = None
         prior_sender = context.metadata.get("mcp_server_request_sender")
 
+        req_id = decoded_body.get("id") if isinstance(decoded_body, Mapping) else None
+
         async def _lazy_sse_sender(payload: bytes) -> None:
             if not stream_id_holder:
                 stream_id = f"req-{secrets.token_hex(12)}"
@@ -232,9 +258,23 @@ class StreamHandlers(CoreBase):
                         owner_id=owner_id,
                         replay="retained",
                         heartbeat_seconds=self.config.sse_heartbeat_seconds,
+                        max_streams_per_owner=self.config.max_streams_per_owner,
+                        rejection=self._stream_capacity_rejection(req_id),
                         evict_on_detach=True,
                         on_detach=self._cancel_dispatch,
                     )
+                except StreamLimitExceededError as exc:
+                    broker.close_session(stream_id)
+                    if not upgrade_future.done():
+                        upgrade_future.set_result(
+                            self._jsonrpc_http_error(
+                                status=503,
+                                code=SESSION_CAPACITY_EXHAUSTED,
+                                message=str(exc),
+                                req_id=req_id,
+                            )
+                        )
+                    raise
                 except BaseException:
                     broker.close_session(stream_id)
                     raise
@@ -268,7 +308,6 @@ class StreamHandlers(CoreBase):
                 raise
             except Exception:
                 logger.exception("MCP stateful POST dispatch failed")
-                req_id = decoded_body.get("id") if isinstance(decoded_body, Mapping) else None
                 resp_bytes = encode_json_bytes(
                     {"jsonrpc": "2.0", "id": req_id, "error": {"code": INTERNAL_ERROR, "message": "Internal error"}}
                 )
@@ -292,20 +331,43 @@ class StreamHandlers(CoreBase):
 
         run_task = loop.create_task(_run_dispatch())
         wait_targets: set[asyncio.Future[Any]] = {run_task, upgrade_future}
-        done, _pending = await asyncio.wait(
-            wait_targets,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        try:
+            done, _pending = await asyncio.wait(
+                wait_targets,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except BaseException:
+            if not run_task.done():
+                run_task.cancel()
+            with contextlib.suppress(BaseException):
+                await run_task
+            if stream_id_holder:
+                broker.close_session(stream_id_holder[0])
+            raise
         if upgrade_future in done and not upgrade_future.cancelled():
-            return upgrade_future.result()
+            upgrade_response = upgrade_future.result()
+            if upgrade_response.stream is None:
+                if not run_task.done():
+                    run_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await run_task
+            else:
+                run_task.add_done_callback(self._consume_upgraded_task)
+            return upgrade_response
 
         resp_bytes = await run_task
         final_version = str(context.metadata.get("mcp_negotiated_protocol_version", negotiated.version))
         resp_headers: dict[str, str] = {
             "Content-Type": "application/json",
             "MCP-Protocol-Version": final_version,
-            "Mcp-Session-Id": session.session_id,
         }
+        if current_etag is not None and not self._has_protected_skills and resp_bytes is not None:
+            resp_headers["ETag"] = current_etag
+        created_sid = context.metadata.get("mcp_created_session_id")
+        if isinstance(created_sid, str) and created_sid:
+            resp_headers["Mcp-Session-Id"] = created_sid
+        else:
+            resp_headers["Mcp-Session-Id"] = session.session_id
         if resp_bytes is None:
             return MCPHttpResponse(status=202, headers=resp_headers, body=b"")
         status = int(context.metadata.get("mcp_http_status", 200))

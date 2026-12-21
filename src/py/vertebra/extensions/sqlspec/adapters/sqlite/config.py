@@ -147,16 +147,20 @@ class _SQLiteConfigMixin(_AdapterLifecycleMixin):
                 merged_conn["database"] = conn_overrides["path"]
             merged_conn.update(conn_overrides)
 
+        if any(
+            key in self._URL_ALIAS_KEYS and key not in self._DERIVE_META_KEYS and key not in self.driver_features
+            for key in overrides
+        ):
+            for alias in (*self._URL_ALIAS_KEYS, "database", "path"):
+                merged_conn.pop(alias, None)
+
         for key, value in overrides.items():
             if key in self._DERIVE_META_KEYS:
                 continue
             if key in self.driver_features or key == "default_transaction_mode":
                 merged_features[key] = value
             else:
-                if key in self._URL_ALIAS_KEYS:
-                    for alias in (*self._URL_ALIAS_KEYS, "database", "path"):
-                        merged_conn.pop(alias, None)
-                elif key == "database" and "path" not in overrides:
+                if key == "database" and "path" not in overrides:
                     merged_conn["path"] = str(value)
                 elif key == "path" and "database" not in overrides:
                     merged_conn["database"] = value
@@ -218,7 +222,6 @@ class _SQLiteConfigMixin(_AdapterLifecycleMixin):
     ) -> tuple[SQLiteConfig, Any, bool, dict[str, Any], dict[str, Any], bool]:
         """Normalize SQLite connection params, pool options, driver features, and read-only constraints."""
         raw_conn = dict(connection_config) if isinstance(connection_config, Mapping) else {}
-        resolved_share_pool = cls._resolve_share_pool(share_pool, raw_conn)
 
         features: dict[str, Any] = dict(driver_features) if isinstance(driver_features, Mapping) else {}
         if reset_session_on_release is not None:
@@ -235,6 +238,20 @@ class _SQLiteConfigMixin(_AdapterLifecycleMixin):
             else:
                 filtered_kwargs[key] = value
                 raw_conn[key] = value
+
+        share_pool_conn = raw_conn
+        if (
+            isinstance(config, SQLiteConfig)
+            and "database" not in raw_conn
+            and "path" not in raw_conn
+            and not any(k in raw_conn for k in cls._URL_ALIAS_KEYS)
+        ):
+            share_pool_conn = {
+                **raw_conn,
+                "database": str(config.database or config.path),
+                "path": str(config.path),
+            }
+        resolved_share_pool = cls._resolve_share_pool(share_pool, share_pool_conn)
 
         build_conn = {k: v for k, v in raw_conn.items() if k not in cls._POOL_PARAM_KEYS and k != "query_only"}
         build_overrides = {

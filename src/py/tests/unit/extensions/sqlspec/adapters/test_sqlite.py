@@ -566,3 +566,22 @@ async def test_sqlite_raw_select_executor_disabled_for_subclass_overrides(mode: 
         assert execute_calls == 2
     finally:
         await settle(mode, native.close())
+
+
+@pytest.mark.parametrize("cfg_cls", [SQLiteSyncConfig, SQLiteAsyncConfig])
+def test_sqlite_derive_pool_explicit_url_overrides_connection_config_overrides_database(
+    cfg_cls: type[Any],
+) -> None:
+    """Explicit url= in derive_pool takes precedence over connection_config_overrides['database']."""
+    base = cfg_cls(database="orig.db", share_pool=False)
+    derived = base.derive_pool(connection_config_overrides={"database": "a.db"}, url="sqlite:///b.db")
+    assert derived.driver_config.path == "b.db"
+    assert base.driver_config.path == "orig.db"
+
+
+@pytest.mark.parametrize("cfg_cls", [SQLiteSyncConfig, SQLiteAsyncConfig])
+def test_sqlite_prebuilt_config_share_pool_defaults(cfg_cls: type[Any]) -> None:
+    """Pre-built SQLiteConfig(':memory:') defaults share_pool to False while file-backed and explicit True stay True."""
+    assert cfg_cls(SQLiteConfig(database=":memory:")).share_pool is False
+    assert cfg_cls(SQLiteConfig(database=":memory:"), share_pool=True).share_pool is True
+    assert cfg_cls(SQLiteConfig(database="/tmp/x.sqlite")).share_pool is True

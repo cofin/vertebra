@@ -1,6 +1,7 @@
 """Unit tests for agent core schema builder, digest cache, and tool descriptors."""
 
 import dataclasses
+import inspect
 from typing import Annotated, Any, Literal, TypedDict
 
 import msgspec
@@ -396,3 +397,31 @@ async def test_execute_tool_calls_sanitizes_unexpected_exceptions() -> None:
     assert results[0].is_error is True
     assert results[0].error == "Tool execution failed"
     assert "/etc/shadow" not in (results[0].error or "")
+
+
+async def test_tool_call_and_should_confirm_avoid_per_call_reflection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hot Tool.call and Tool.should_confirm invocations do not call inspect.signature per request."""
+
+    def confirm_large(arguments: dict[str, Any], context: Any) -> bool:
+        return int(arguments.get("count", 0)) > 5
+
+    @tool(requires_confirmation=confirm_large)
+    async def repeat(text: str, count: int = 1, ctx: AgentContext | None = None) -> str:
+        return text * count
+
+    sig_calls = 0
+    real_signature = inspect.signature
+
+    def counting_signature(obj: Any, *args: Any, **kwargs: Any) -> inspect.Signature:
+        nonlocal sig_calls
+        sig_calls += 1
+        return real_signature(obj, *args, **kwargs)
+
+    monkeypatch.setattr(inspect, "signature", counting_signature)
+
+    agent_ctx = AgentContext()
+    for _ in range(5):
+        assert await repeat.should_confirm({"text": "a", "count": 2}, agent_ctx) is False
+        assert await repeat.should_confirm({"text": "a", "count": 10}, agent_ctx) is True
+        assert await repeat.call({"text": "x", "count": 3}, context=agent_ctx) == "xxx"
+    assert sig_calls == 0

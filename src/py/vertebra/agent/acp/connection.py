@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 import contextvars
 import logging
-import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, Protocol, runtime_checkable
 
@@ -22,6 +21,7 @@ from vertebra.utils.concurrency import (
     MemoryReceiveStream,
     MemorySendStream,
     TaskGroup,
+    WouldBlock,
     create_memory_channel,
     fail_after,
     shield_cleanup,
@@ -153,7 +153,13 @@ def create_memory_acp_pair(max_buffer_size: int = 256) -> tuple[InMemoryACPTrans
 
 
 class ACPConnection:
-    """Bidirectional ACP JSON-RPC 2.0 connection supporting concurrent RPCs in both directions."""
+    """Bidirectional ACP JSON-RPC 2.0 connection supporting concurrent RPCs in both directions.
+
+    Inbound notifications are queued on a bounded channel of size
+    ``max_queued_notifications``. When the channel is full, new notifications
+    are dropped with a warning so the reader loop stays unblocked for outbound
+    RPC responses awaited by notification handlers.
+    """
 
     def __init__(
         self,
@@ -163,6 +169,7 @@ class ACPConnection:
         on_notification: NotificationHandler | None = None,
         max_message_bytes: int = 4_194_304,
         max_pending_requests: int = 64,
+        max_queued_notifications: int = 4096,
         default_request_timeout_s: float = 300.0,
     ) -> None:
         self._transport = transport
@@ -170,6 +177,7 @@ class ACPConnection:
         self._on_notification = on_notification
         self._max_message_bytes = require_positive_int(max_message_bytes, "max_message_bytes")
         self._max_pending_requests = require_positive_int(max_pending_requests, "max_pending_requests")
+        self._max_queued_notifications = require_positive_int(max_queued_notifications, "max_queued_notifications")
         self._default_request_timeout_s = require_positive_finite(
             default_request_timeout_s,
             "default_request_timeout_s",
@@ -283,7 +291,7 @@ class ACPConnection:
         """Read incoming frames until transport EOF and dispatch requests, notifications, and responses."""
         notif_send: MemorySendStream[_NotificationItem]
         notif_recv: MemoryReceiveStream[_NotificationItem]
-        notif_send, notif_recv = create_memory_channel(math.inf)
+        notif_send, notif_recv = create_memory_channel(self._max_queued_notifications)
         self._notif_send = notif_send
         try:
             async with TaskGroup() as tg:
@@ -359,7 +367,7 @@ class ACPConnection:
         if frame_kind == FRAME_KIND_RESPONSE or (
             "method" not in decoded and ("result" in decoded or "error" in decoded)
         ):
-            self._resolve_outbound_response(decoded)
+            self._resolve_outbound_response(decoded, tg)
             return
 
         method = decoded.get("method")
@@ -382,6 +390,12 @@ class ACPConnection:
                 if self._notif_send is not None:
                     try:
                         self._notif_send.send_nowait((method, params))
+                    except WouldBlock:
+                        logger.warning(
+                            "Dropped ACP notification %s because queue is full (max=%d)",
+                            method,
+                            self._max_queued_notifications,
+                        )
                     except (ClosedResourceError, BrokenResourceError):
                         logger.debug("Dropped ACP notification %s on closed queue", method)
                 else:
@@ -468,7 +482,7 @@ class ACPConnection:
 
         await self._send_reply_json({"jsonrpc": "2.0", "id": req_id, "result": result})
 
-    def _resolve_outbound_response(self, decoded: Mapping[str, Any]) -> None:
+    def _resolve_outbound_response(self, decoded: Mapping[str, Any], tg: TaskGroup | None = None) -> None:
         req_key = _normalize_request_key(decoded.get("id"))
         if req_key is None:
             return
@@ -494,11 +508,32 @@ class ACPConnection:
             self._pending_barriers.add(barrier)
             try:
                 self._notif_send.send_nowait(barrier)
+            except WouldBlock:
+                if tg is not None:
+                    tg.start_soon(self._enqueue_barrier, self._notif_send, barrier)
+                else:
+                    self._pending_barriers.discard(barrier)
+                    barrier.set()
             except (ClosedResourceError, BrokenResourceError):
                 self._pending_barriers.discard(barrier)
                 barrier.set()
             waiter.flush_event = barrier
         waiter.event.set()
+
+    async def _enqueue_barrier(
+        self,
+        notif_send: MemorySendStream[_NotificationItem],
+        barrier: asyncio.Event,
+    ) -> None:
+        try:
+            await notif_send.send(barrier)
+        except asyncio.CancelledError:
+            self._pending_barriers.discard(barrier)
+            barrier.set()
+            raise
+        except (ClosedResourceError, BrokenResourceError):
+            self._pending_barriers.discard(barrier)
+            barrier.set()
 
     async def _send_reply_json(self, payload: Any) -> None:
         if self._closed or getattr(self._transport, "is_disconnected", False):

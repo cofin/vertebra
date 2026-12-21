@@ -25,6 +25,7 @@ from vertebra.extensions.sqlspec.driver import (
     SyncAdapterConfig,
     _AdapterLifecycleMixin,
 )
+from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("MSSQLAsyncConfig", "MSSQLSyncConfig")
@@ -183,11 +184,7 @@ class _MSSQLConfigMixin(_AdapterLifecycleMixin):
             else:
                 extra_conn_updates[key] = value
 
-        has_url_override = any(
-            isinstance(extra_conn_updates.get(alias), str) and extra_conn_updates[alias].strip()
-            for alias in self._URL_ALIAS_KEYS
-        )
-        if has_url_override:
+        if extract_url_alias(extra_conn_updates, self._URL_ALIAS_KEYS) is not None:
             for alias in self._URL_ALIAS_KEYS:
                 merged_conn.pop(alias, None)
             for endpoint_key in self._ENDPOINT_KEYS:
@@ -228,23 +225,22 @@ class _MSSQLConfigMixin(_AdapterLifecycleMixin):
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
         """Build SQL Server replica overrides from endpoint URLs, ODBC strings, or explicit dictionaries."""
-        return self._build_endpoint_replica_overrides(spec_input, self._parse_replica_endpoint)
+        return self._build_replica_overrides(spec_input)
 
-    @classmethod
-    def _parse_replica_endpoint(cls, spec_input: str) -> dict[str, Any]:
+    def _parse_replica_endpoint(self, endpoint: str) -> dict[str, Any]:
         """Parse an MSSQL replica URL, host shorthand, or ODBC string into override parameters."""
-        endpoint = spec_input.strip()
-        if not endpoint:
+        cleaned = endpoint.strip()
+        if not cleaned:
             msg = "MSSQL replica endpoint must not be empty"
             raise ImproperConfigurationError(msg)
-        if cls._is_odbc_connection_string(endpoint):
-            return {"connection_config_overrides": {"connection_string": endpoint}}
-        if "://" not in endpoint:
-            endpoint = f"mssql://{endpoint}"
-        if not endpoint.startswith(("mssql://", "sqlserver://")):
+        if self._is_odbc_connection_string(cleaned):
+            return {"connection_config_overrides": {"connection_string": cleaned}}
+        if "://" not in cleaned:
+            cleaned = f"mssql://{cleaned}"
+        if not cleaned.startswith(("mssql://", "sqlserver://")):
             msg = "MSSQL replica endpoint must use mssql://, sqlserver://, or an ODBC connection string"
             raise ImproperConfigurationError(msg)
-        return {"connection_config_overrides": {"url": endpoint}}
+        return {"connection_config_overrides": {"url": cleaned}}
 
     @classmethod
     def _prepare_setup(

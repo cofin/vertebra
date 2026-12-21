@@ -35,6 +35,7 @@ from vertebra.framework.security.jwt import JWKSVerifier, JWTAuthGuard
 from vertebra.framework.security.plugin.mechanisms import (
     _PRESENTED_MECHANISMS_STATE_KEY,
     _is_async_callable,
+    _ordered_participant_names,
     _provider_takes_request,
     _resolver_takes_request,
     apply_authorization_resolver_async,
@@ -46,6 +47,8 @@ from vertebra.framework.security.plugin.mechanisms import (
     challenge_headers,
     evaluate_mechanisms_async,
     evaluate_mechanisms_sync,
+    extract_client_ip,
+    materialize_headers,
     read_request_context,
     resolve_principal_async,
     resolve_principal_sync,
@@ -99,6 +102,7 @@ if TYPE_CHECKING:
 __all__ = ("SecurityPlugin",)
 
 _SECURITY_CONTEXT_STATE_KEY: Final[str] = "_vertebra_security_context"
+_ROUTE_PLAN_STATE_KEY: Final[str] = "_vertebra_security_route_plan"
 _SAFE_CSRF_COOKIE_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
 _logger = logging.getLogger(__name__)
 
@@ -112,12 +116,17 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
 
     __slots__ = (
         "_authorization_resolver_takes_request",
+        "_base_security_cookies",
+        "_base_session_cookie_prefixes",
         "_before_send_hook",
         "_client_hops",
         "_config",
         "_csp_nonce_provider",
         "_csrf_exclude_patterns",
         "_csrf_middleware",
+        "_default_alternatives",
+        "_default_participant_names",
+        "_default_security_cookies",
         "_exclude_patterns",
         "_guards",
         "_has_async_auth",
@@ -127,6 +136,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         "_iap_refcount",
         "_iap_source",
         "_iap_sources",
+        "_iap_sources_by_name",
         "_identity_request_type",
         "_identity_resolver_takes_request",
         "_jwks_audience",
@@ -151,6 +161,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         "_routes_by_handler_id",
         "_security_context_provider",
         "_security_context_provider_takes_request",
+        "_security_cookies_by_app",
         "_session_cookies_by_app",
         "_state_key",
         "_token_endpoint_paths",
@@ -295,6 +306,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             self._owns_iap_sources = True
 
         self._iap_sources: tuple[tuple[str, str, Any], ...] = tuple(iap_entries)
+        self._iap_sources_by_name: dict[str, tuple[str, str, Any]] = {entry[0]: entry for entry in self._iap_sources}
         self._iap_source: Any | None = self._iap_sources[0][2] if self._iap_sources else None
         if self._iap_sources:
             if identity_mod is None:
@@ -355,11 +367,22 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
 
         self._mechanisms: tuple[AuthenticationMechanism, ...] = tuple(mechanisms)
         self._mechanisms_by_name: dict[str, AuthenticationMechanism] = {mech.name: mech for mech in self._mechanisms}
+        self._default_alternatives: tuple[tuple[MechanismRequirement, ...], ...] = tuple(
+            (MechanismRequirement(name=m.name),) for m in self._mechanisms if m.participates_by_default
+        )
+        self._default_participant_names: tuple[str, ...] = tuple(
+            m.name for m in self._mechanisms if m.participates_by_default
+        )
         self._has_session_capable: bool = any(mech.session_capable for mech in self._mechanisms)
 
         self._resolved_session_cookie: str | None = self._config.session_cookie
         self._resolved_binding_cookie: str | None = self._config.binding_cookie
         self._session_cookies_by_app: dict[int, str] = {}
+        self._base_security_cookies, self._base_session_cookie_prefixes = self._collect_base_security_cookies()
+        self._security_cookies_by_app: dict[int, tuple[frozenset[str], tuple[str, ...]]] = {}
+        self._default_security_cookies: tuple[frozenset[str], tuple[str, ...]] = self._combine_security_cookies(
+            self._resolved_session_cookie
+        )
         self._resource_lock = threading.Lock()
         self._jwks_refcount = 0
         self._iap_refcount = 0
@@ -448,45 +471,26 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             eff_cookie = getattr(session_cfg, "effective_cookie_name", None)
             if isinstance(eff_cookie, str) and eff_cookie:
                 self._resolved_session_cookie = eff_cookie
+                self._default_security_cookies = self._combine_security_cookies(eff_cookie)
         if self._resolve_session_cookie_on_ready not in app_config.on_app_ready:
             app_config.on_app_ready.append(self._resolve_session_cookie_on_ready)
 
-        app_config.state[self._state_key] = self._config
         app_config.state["security_plugin"] = self
-        app_config.dependencies.setdefault(
-            SecurityConfig,
-            Provider.value(self._config, key=SecurityConfig, scope="app"),
-        )
+        _register_app_dep(app_config, SecurityConfig, self._config, state_key=self._state_key)
 
         if self._config.revocation_store is not None:
-            app_config.state["revocation_store"] = self._config.revocation_store
-            app_config.dependencies.setdefault(
-                AccessTokenRevocationStore,
-                Provider.value(self._config.revocation_store, key=AccessTokenRevocationStore, scope="app"),
+            _register_app_dep(
+                app_config, AccessTokenRevocationStore, self._config.revocation_store, state_key="revocation_store"
             )
-
         if self._config.epoch_store is not None:
-            app_config.state["epoch_store"] = self._config.epoch_store
-            app_config.dependencies.setdefault(
-                SecurityEpochStore,
-                Provider.value(self._config.epoch_store, key=SecurityEpochStore, scope="app"),
-            )
-
+            _register_app_dep(app_config, SecurityEpochStore, self._config.epoch_store, state_key="epoch_store")
         if self._config.token_cookies is not None:
-            app_config.state["token_cookies"] = self._config.token_cookies
-            app_config.dependencies.setdefault(
-                TokenCookieConfig,
-                Provider.value(self._config.token_cookies, key=TokenCookieConfig, scope="app"),
-            )
+            _register_app_dep(app_config, TokenCookieConfig, self._config.token_cookies, state_key="token_cookies")
 
         if self._config.rate_limit is not None:
             rl_cfg = self._config.rate_limit
             if self._rate_limit_store is not None:
-                app_config.state["rate_limit_store"] = self._rate_limit_store
-                app_config.dependencies.setdefault(
-                    RateLimitStore,
-                    Provider.value(self._rate_limit_store, key=RateLimitStore, scope="app"),
-                )
+                _register_app_dep(app_config, RateLimitStore, self._rate_limit_store, state_key="rate_limit_store")
                 app_config.guards.append(
                     self._make_async_rate_limit_guard(
                         self._rate_limit_store,
@@ -497,16 +501,14 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
                 if not already_attached and self._owns_rate_limit_store:
                     with self._resource_lock:
                         self._rate_limit_refcount += 1
-                    app_config.on_shutdown.append(self._make_rate_limit_shutdown_hook())
+                    app_config.on_shutdown.append(
+                        self._make_refcount_shutdown_hook(
+                            "_rate_limit_refcount", self._close_rate_limit_store, is_async=True
+                        )
+                    )
             elif self._rate_limiter is not None:
-                app_config.state["rate_limiter"] = self._rate_limiter
-                app_config.dependencies.setdefault(
-                    RateLimitGuard,
-                    Provider.value(self._rate_limiter, key=RateLimitGuard, scope="app"),
-                )
-                app_config.dependencies.setdefault(
-                    "rate_limiter",
-                    Provider.value(self._rate_limiter, key="rate_limiter", scope="app"),
+                _register_app_dep(
+                    app_config, RateLimitGuard, self._rate_limiter, state_key="rate_limiter", alias="rate_limiter"
                 )
                 app_config.guards.append(
                     self._make_rate_limit_guard(
@@ -526,39 +528,33 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         app_config.guards.append(self._make_auth_policy_guard())
 
         if self._csrf_middleware is not None:
-            app_config.state["csrf_middleware"] = self._csrf_middleware
-            app_config.dependencies.setdefault(
+            _register_app_dep(
+                app_config,
                 CsrfMiddleware,
-                Provider.value(self._csrf_middleware, key=CsrfMiddleware, scope="app"),
-            )
-            app_config.dependencies.setdefault(
-                "csrf_middleware",
-                Provider.value(self._csrf_middleware, key="csrf_middleware", scope="app"),
+                self._csrf_middleware,
+                state_key="csrf_middleware",
+                alias="csrf_middleware",
             )
             app_config.guards.append(self._make_csrf_guard(self._csrf_middleware, self._csrf_exclude_patterns))
 
         if self._jwt_auth is not None:
-            app_config.state["jwt_auth"] = self._jwt_auth
-            app_config.dependencies.setdefault(
-                JWTAuthGuard,
-                Provider.value(self._jwt_auth, key=JWTAuthGuard, scope="app"),
-            )
+            _register_app_dep(app_config, JWTAuthGuard, self._jwt_auth, state_key="jwt_auth")
 
         if self._jwks_verifier is not None:
-            app_config.state["jwks_verifier"] = self._jwks_verifier
-            app_config.dependencies.setdefault(
-                JWKSVerifier,
-                Provider.value(self._jwks_verifier, key=JWKSVerifier, scope="app"),
-            )
+            _register_app_dep(app_config, JWKSVerifier, self._jwks_verifier, state_key="jwks_verifier")
             if not already_attached and self._owns_jwks_verifier:
                 with self._resource_lock:
                     self._jwks_refcount += 1
-                app_config.on_shutdown.append(self._make_jwks_shutdown_hook())
+                app_config.on_shutdown.append(
+                    self._make_refcount_shutdown_hook("_jwks_refcount", self._close_jwks, is_async=True)
+                )
 
         if not already_attached and self._owns_iap_sources and self._iap_sources:
             with self._resource_lock:
                 self._iap_refcount += 1
-            app_config.on_shutdown.append(self._make_iap_shutdown_hook())
+            app_config.on_shutdown.append(
+                self._make_refcount_shutdown_hook("_iap_refcount", self._close_iap_sources, is_async=False)
+            )
 
         for guard in self._guards:
             app_config.guards.append(guard)
@@ -576,33 +572,17 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         else:
             ctx_fn = SecurityPlugin._default_security_context
 
-        app_config.dependencies.setdefault(
-            SecurityContext,
-            Provider(ctx_fn, key=SecurityContext, scope="request"),
-        )
-        app_config.dependencies.setdefault(
-            "security_context",
-            Provider(SecurityPlugin._alias_security_context, key="security_context", scope="request"),
-        )
-        app_config.dependencies.setdefault(
-            AuthorizationSnapshot,
-            Provider(SecurityPlugin._authorization_from_security_context, key=AuthorizationSnapshot, scope="request"),
-        )
-        app_config.dependencies.setdefault(
-            "authorization_snapshot",
-            Provider(
-                SecurityPlugin._authorization_from_security_context, key="authorization_snapshot", scope="request"
-            ),
-        )
-        app_config.dependencies.setdefault(
-            "current_user",
-            Provider(SecurityPlugin._current_user_from_security_context, key="current_user", scope="request"),
-        )
+        request_deps: list[tuple[Any, Callable[..., Any]]] = [
+            (SecurityContext, ctx_fn),
+            ("security_context", SecurityPlugin._alias_security_context),
+            (AuthorizationSnapshot, SecurityPlugin._authorization_from_security_context),
+            ("authorization_snapshot", SecurityPlugin._authorization_from_security_context),
+            ("current_user", SecurityPlugin._current_user_from_security_context),
+        ]
         if has_auth_source:
-            app_config.dependencies.setdefault(
-                Principal,
-                Provider(SecurityPlugin._principal_from_security_context, key=Principal, scope="request"),
-            )
+            request_deps.append((Principal, SecurityPlugin._principal_from_security_context))
+        for dep_key, dep_fn in request_deps:
+            app_config.dependencies.setdefault(dep_key, Provider(dep_fn, key=dep_key, scope="request"))
 
         headers_cfg = self._config.headers
         if headers_cfg is not None and headers_cfg.csp is not None and headers_cfg.csp.nonce_directives:
@@ -734,6 +714,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             csrf_exempt_header_credentials=csrf_header_exempt,
             csrf_exempt_cookieless=cookieless_opt is True and csrf_required,
             alternatives=alternatives,
+            participant_names=_ordered_participant_names(alternatives, self._mechanisms) if alternatives else (),
             policy_fingerprint=_fingerprint_policy(policy, alternatives),
             is_public=isinstance(policy, PublicPolicy),
             is_excluded=isinstance(policy, ExcludePolicy),
@@ -777,13 +758,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
 
     def _client_key_for(self, request: Request) -> str:
         """Return the trusted client IP used as the refresh rate-limit key."""
-        _headers, client_ip, _excluded, _raw_path = read_request_context(self, request)
-        return client_ip
+        return extract_client_ip(self, request)
 
     async def _verify_access_principal(self, request: Request) -> Principal[Any] | None:
         """Return the principal of a valid Bearer or access-cookie token, or ``None`` when none verifies."""
-        headers, _client_ip, _excluded, _raw_path = read_request_context(self, request)
-        bearer = await authenticate_bearer_async(self, headers, excluded=True)
+        bearer = await authenticate_bearer_async(self, request.headers, excluded=True)
         if isinstance(bearer, Authenticated):
             return bearer.principal
         cookie = await authenticate_cookie_jwt_async(self, request, excluded=True)
@@ -799,15 +778,19 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         }
         if self._config.session_cookie is not None:
             self._session_cookies_by_app[app_id] = self._config.session_cookie
+            self._security_cookies_by_app[app_id] = self._combine_security_cookies(self._config.session_cookie)
             return
         session_cfg = app.state.get("session_config")
         eff_cookie = getattr(session_cfg, "effective_cookie_name", None)
         if isinstance(eff_cookie, str) and eff_cookie:
             self._session_cookies_by_app[app_id] = eff_cookie
+            self._security_cookies_by_app[app_id] = self._combine_security_cookies(eff_cookie)
             if self._resolved_session_cookie is None:
                 self._resolved_session_cookie = eff_cookie
+                self._default_security_cookies = self._combine_security_cookies(eff_cookie)
         else:
             self._session_cookies_by_app.pop(app_id, None)
+            self._security_cookies_by_app[app_id] = (self._base_security_cookies, self._base_session_cookie_prefixes)
 
     def _session_cookie_for(self, app: "Vertebra | None") -> str | None:
         if self._config.session_cookie is not None:
@@ -826,53 +809,38 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             return None
         return self._resolved_session_cookie
 
-    def _make_jwks_shutdown_hook(self) -> Callable[[], Any]:
+    def _make_refcount_shutdown_hook(
+        self,
+        attr: str,
+        closer: Callable[[], Any],
+        *,
+        is_async: bool,
+    ) -> Callable[[], Any]:
         released = False
 
-        async def _release_jwks() -> None:
+        def _decrement() -> bool:
             nonlocal released
             if released:
-                return
+                return False
             released = True
             with self._resource_lock:
-                self._jwks_refcount -= 1
-                should_close = self._jwks_refcount <= 0
-            if should_close:
-                await self._close_jwks()
+                remaining = int(getattr(self, attr)) - 1
+                setattr(self, attr, remaining)
+                return remaining <= 0
 
-        return _release_jwks
+        if is_async:
 
-    def _make_iap_shutdown_hook(self) -> Callable[[], None]:
-        released = False
+            async def _release_async() -> None:
+                if _decrement():
+                    await closer()
 
-        def _release_iap_sources() -> None:
-            nonlocal released
-            if released:
-                return
-            released = True
-            with self._resource_lock:
-                self._iap_refcount -= 1
-                should_close = self._iap_refcount <= 0
-            if should_close:
-                self._close_iap_sources()
+            return _release_async
 
-        return _release_iap_sources
+        def _release_sync() -> None:
+            if _decrement():
+                closer()
 
-    def _make_rate_limit_shutdown_hook(self) -> Callable[[], Any]:
-        released = False
-
-        async def _release_rate_limit_store() -> None:
-            nonlocal released
-            if released:
-                return
-            released = True
-            with self._resource_lock:
-                self._rate_limit_refcount -= 1
-                should_close = self._rate_limit_refcount <= 0
-            if should_close:
-                await self._close_rate_limit_store()
-
-        return _release_rate_limit_store
+        return _release_sync
 
     async def _close_jwks(self) -> None:
         """Close plugin-owned JWKS HTTP clients during application shutdown."""
@@ -896,8 +864,22 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
                 if inspect.isawaitable(res):
                     await res
 
+    def _route_and_plan_for_request(self, request: Request) -> tuple["Route | None", SecurityRuntimePlan | None]:
+        app = getattr(request, "app", None)
+        handler_id = request.handler_id
+        cached: tuple[SecurityPlugin, Any, int, Route | None, SecurityRuntimePlan | None] | None = request.state.get(
+            _ROUTE_PLAN_STATE_KEY
+        )
+        if cached is not None and cached[0] is self and cached[1] is app and cached[2] == handler_id:
+            return cached[3], cached[4]
+        route = self._route_for(app, handler_id)
+        raw_plan = route.opt.get(RUNTIME_PLAN_OPT_KEY) if route is not None else None
+        plan = raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None
+        request.state[_ROUTE_PLAN_STATE_KEY] = (self, app, handler_id, route, plan)
+        return route, plan
+
     def _plan_for_request(self, request: Request) -> SecurityRuntimePlan | None:
-        return self._runtime_plan(getattr(request, "app", None), request.handler_id)
+        return self._route_and_plan_for_request(request)[1]
 
     def _runtime_plan(self, app: "Vertebra | None", route_handler_id: int) -> SecurityRuntimePlan | None:
         """Return the security plan this plugin compiled for a route.
@@ -914,7 +896,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         return raw_plan if isinstance(raw_plan, SecurityRuntimePlan) else None
 
     def _route_for_request(self, request: Request) -> "Route | None":
-        return self._route_for(getattr(request, "app", None), request.handler_id)
+        return self._route_and_plan_for_request(request)[0]
 
     def _route_for(self, app: "Vertebra | None", route_handler_id: int) -> "Route | None":
         app_routes = self._routes_by_app.get(id(app)) if app is not None else None
@@ -1010,23 +992,10 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         if isinstance(raw_sid, str) and raw_sid:
             return raw_sid
         session_obj = state.get("session")
-        if session_obj is not None:
-            session_sid = (
-                session_obj.get("session_id")
-                if isinstance(session_obj, Mapping) and not hasattr(session_obj, "session_id")
-                else getattr(session_obj, "session_id", None)
-            )
-            if isinstance(session_sid, str) and session_sid:
-                return session_sid
-        auth_session = state.get("auth_session")
-        if auth_session is not None:
-            auth_sid = (
-                auth_session.get("session_id")
-                if isinstance(auth_session, Mapping) and not hasattr(auth_session, "session_id")
-                else getattr(auth_session, "session_id", None)
-            )
-            if isinstance(auth_sid, str) and auth_sid:
-                return auth_sid
+        if (session_sid := _extract_session_id(session_obj)) is not None:
+            return session_sid
+        if (auth_sid := _extract_session_id(state.get("auth_session"))) is not None:
+            return auth_sid
         if session_obj is not None and hasattr(session_obj, "session_id"):
             return None
         session_cookie = self._session_cookie_for(getattr(request, "app", None))
@@ -1074,21 +1043,12 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         retry_after = str(max(1, math.ceil(config.window_seconds / config.effective_limit)))
         allow = limiter.allow
         matches_excluded = _matches_excluded_path
-        forwarded_hop = _forwarded_hop
 
         def enforce_rate_limit(request: Request | None = None) -> bool:
             if request is None or matches_excluded(request.path, exclude_patterns):
                 return True
-            client_key: str | None = None
-            if key_extractor is not None:
-                client_key = key_extractor(request)
-            elif key_header is not None:
-                client_key = forwarded_hop(request.headers.get_all(key_header), trusted_hops)
-                if client_key is None and request.client is not None and request.client[0]:
-                    client_key = request.client[0]
-            elif request.client is not None and request.client[0]:
-                client_key = request.client[0]
-            if not allow(client_key or ""):
+            client_key = _extract_rate_limit_key(request, key_extractor, key_header, trusted_hops)
+            if not allow(client_key):
                 raise TooManyRequestsException(
                     "Rate limit exceeded",
                     headers={"Retry-After": retry_after},
@@ -1112,22 +1072,13 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         window_seconds = config.window_seconds
         fail_closed = config.fail_closed
         matches_excluded = _matches_excluded_path
-        forwarded_hop = _forwarded_hop
 
         async def enforce_rate_limit_async(request: Request | None = None) -> bool:
             if request is None or matches_excluded(request.path, exclude_patterns):
                 return True
-            client_key: str | None = None
-            if key_extractor is not None:
-                client_key = key_extractor(request)
-            elif key_header is not None:
-                client_key = forwarded_hop(request.headers.get_all(key_header), trusted_hops)
-                if client_key is None and request.client is not None and request.client[0]:
-                    client_key = request.client[0]
-            elif request.client is not None and request.client[0]:
-                client_key = request.client[0]
+            client_key = _extract_rate_limit_key(request, key_extractor, key_header, trusted_hops)
             try:
-                decision = await store.hit(client_key or "", limit=limit, window_seconds=window_seconds)
+                decision = await store.hit(client_key, limit=limit, window_seconds=window_seconds)
             except Exception as exc:
                 _logger.exception("Shared rate-limit store failure")
                 if fail_closed:
@@ -1283,39 +1234,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
                 return False
         return True
 
-    def _request_has_any_security_cookie(
-        self,
-        present_cookies: frozenset[str],
-        app: "Vertebra | None" = None,
-    ) -> bool:
-        if not present_cookies:
-            return False
-        security_cookies = self._security_cookie_names(app)
-        if not security_cookies.isdisjoint(present_cookies):
-            return True
-        session_prefixes: set[str] = set()
-        session_cookie = self._session_cookie_for(app)
-        if session_cookie is not None:
-            session_prefixes.add(f"{session_cookie}-")
-        for mech in self._mechanisms:
-            if not mech.session_capable:
-                continue
-            for candidate in (mech, getattr(mech.authenticate, "__self__", None)):
-                if candidate is None:
-                    continue
-                for attr in ("session_cookie_name", "session_cookie"):
-                    cookie_val = getattr(candidate, attr, None)
-                    if isinstance(cookie_val, str) and cookie_val:
-                        session_prefixes.add(f"{cookie_val}-")
-        return any(name.startswith(prefix) for prefix in session_prefixes for name in present_cookies)
-
-    def _security_cookie_names(self, app: "Vertebra | None" = None) -> frozenset[str]:
+    def _collect_base_security_cookies(self) -> tuple[frozenset[str], tuple[str, ...]]:
         names: set[str] = set()
+        prefixes: set[str] = set()
         if self._csrf_middleware is not None:
             names.add(self._csrf_middleware.config.cookie_name)
-        session_cookie = self._session_cookie_for(app)
-        if session_cookie is not None:
-            names.add(session_cookie)
         if self._resolved_binding_cookie is not None:
             names.add(self._resolved_binding_cookie)
         if self._config.token_cookies is not None:
@@ -1333,23 +1256,59 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
                     cookie_val = getattr(candidate, attr, None)
                     if isinstance(cookie_val, str) and cookie_val:
                         names.add(cookie_val)
-                binding_cfg = getattr(candidate, "binding", None)
-                binding_name = getattr(binding_cfg, "cookie_name", None)
-                if isinstance(binding_name, str) and binding_name:
-                    names.add(binding_name)
-                cfg = getattr(candidate, "config", None)
-                cfg_cookie = getattr(cfg, "cookie_name", None)
-                if isinstance(cfg_cookie, str) and cfg_cookie:
-                    names.add(cfg_cookie)
-        return frozenset(names)
+                        if mech.session_capable and attr in ("session_cookie_name", "session_cookie"):
+                            prefixes.add(f"{cookie_val}-")
+                for sub_attr, name_attr in (("binding", "cookie_name"), ("config", "cookie_name")):
+                    sub_obj = getattr(candidate, sub_attr, None)
+                    sub_name = getattr(sub_obj, name_attr, None)
+                    if isinstance(sub_name, str) and sub_name:
+                        names.add(sub_name)
+        return frozenset(names), tuple(sorted(prefixes))
+
+    def _combine_security_cookies(self, session_cookie: str | None) -> tuple[frozenset[str], tuple[str, ...]]:
+        if session_cookie is None:
+            return self._base_security_cookies, self._base_session_cookie_prefixes
+        names = self._base_security_cookies | {session_cookie}
+        prefix = f"{session_cookie}-"
+        prefixes = (
+            self._base_session_cookie_prefixes
+            if prefix in self._base_session_cookie_prefixes
+            else (*self._base_session_cookie_prefixes, prefix)
+        )
+        return names, prefixes
+
+    def _security_cookies_for(self, app: "Vertebra | None" = None) -> tuple[frozenset[str], tuple[str, ...]]:
+        if app is not None:
+            cached = self._security_cookies_by_app.get(id(app))
+            if cached is not None:
+                return cached
+            return self._combine_security_cookies(self._session_cookie_for(app))
+        return self._default_security_cookies
+
+    def _request_has_any_security_cookie(
+        self,
+        present_cookies: frozenset[str],
+        app: "Vertebra | None" = None,
+    ) -> bool:
+        if not present_cookies:
+            return False
+        security_cookies, session_prefixes = self._security_cookies_for(app)
+        if not security_cookies.isdisjoint(present_cookies):
+            return True
+        return bool(session_prefixes) and any(name.startswith(session_prefixes) for name in present_cookies)
+
+    def _security_cookie_names(self, app: "Vertebra | None" = None) -> frozenset[str]:
+        return self._security_cookies_for(app)[0]
 
     def _make_sync_custom_context_provider(self) -> Callable[..., SecurityContext]:
         """Build a synchronous request SecurityContext provider backed by ``security_context_provider``."""
 
         def resolve_custom_security_context(request: Request | None = None) -> SecurityContext:
-            if request is None:
-                return self._invoke_custom_context_provider_sync(None)
-            return self._resolve_custom_context_sync(request)
+            return (
+                self._invoke_custom_context_provider_sync(None)
+                if request is None
+                else self._resolve_custom_context_sync(request)
+            )
 
         return resolve_custom_security_context
 
@@ -1357,9 +1316,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         """Build an asynchronous request SecurityContext provider backed by ``security_context_provider``."""
 
         async def resolve_custom_security_context_async(request: Request | None = None) -> SecurityContext:
-            if request is None:
-                return await self._invoke_custom_context_provider_async(None)
-            return await self._resolve_custom_context_async(request)
+            return (
+                await self._invoke_custom_context_provider_async(None)
+                if request is None
+                else await self._resolve_custom_context_async(request)
+            )
 
         return resolve_custom_security_context_async
 
@@ -1383,25 +1344,19 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
         if isinstance(cached, SecurityContext):
             return cached
-        ctx = self._invoke_custom_context_provider_sync(request)
-        request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
-        return ctx
+        return self._cache_context(request, self._invoke_custom_context_provider_sync(request))
 
     async def _resolve_custom_context_async(self, request: Request) -> SecurityContext:
         cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
         if isinstance(cached, SecurityContext):
             return cached
-        ctx = await self._invoke_custom_context_provider_async(request)
-        request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
-        return ctx
+        return self._cache_context(request, await self._invoke_custom_context_provider_async(request))
 
     def _make_sync_context_provider(self) -> Callable[..., SecurityContext]:
         """Build a synchronous request SecurityContext provider backed by JWTAuthGuard, IAP, or sync mechanisms."""
 
         def resolve_security_context(request: Request | None = None) -> SecurityContext:
-            if request is None:
-                return SecurityContext()
-            return self._resolve_context_sync(request)
+            return SecurityContext() if request is None else self._resolve_context_sync(request)
 
         return resolve_security_context
 
@@ -1409,9 +1364,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         """Build an asynchronous request SecurityContext provider backed by JWKS, JWT, IAP, or async mechanisms."""
 
         async def resolve_security_context_async(request: Request | None = None) -> SecurityContext:
-            if request is None:
-                return SecurityContext()
-            return await self._resolve_context_async(request)
+            return SecurityContext() if request is None else await self._resolve_context_async(request)
 
         return resolve_security_context_async
 
@@ -1419,79 +1372,107 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
         if isinstance(cached, SecurityContext):
             return cached
-        headers, client_ip, excluded, raw_path = read_request_context(self, request)
         plan = self._plan_for_request(request)
         if plan is not None and (plan.is_excluded or plan.is_public):
-            ctx = SecurityContext(principal=None, client_ip=client_ip, headers=headers)
-            request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
-            return ctx
-        if (
-            self._config.mechanisms
-            or self._config.token_cookies is not None
-            or (plan is not None and plan.alternatives)
-        ):
+            return self._cache_context(
+                request,
+                SecurityContext(
+                    principal=None,
+                    client_ip=extract_client_ip(self, request),
+                    headers=materialize_headers(self, request),
+                ),
+            )
+        headers_view, client_ip, excluded, raw_path = read_request_context(self, request)
+        materialized_headers: dict[str, str] | None = None
+        if self._iap_sources and any(header_name in headers_view for _name, header_name, _src in self._iap_sources):
+            materialized_headers = materialize_headers(self, request)
+            headers_view = materialized_headers
+        if self._uses_mechanism_pipeline(plan):
             principal, evidence, restrictions = evaluate_mechanisms_sync(
                 self,
                 request,
-                headers=headers,
+                headers=headers_view,
                 excluded=excluded,
                 raw_path=raw_path,
                 plan=plan,
             )
         else:
-            principal = resolve_principal_sync(self, headers, excluded, raw_path)
-            evidence = synthetic_evidence(self, principal, headers)
+            principal = resolve_principal_sync(self, headers_view, excluded, raw_path)
+            evidence = synthetic_evidence(self, principal, headers_view)
             restrictions = ()
         principal = apply_identity_resolver_sync(self, principal, request)
         authorization = apply_authorization_resolver_sync(self, principal, request)
-        ctx = SecurityContext(
-            principal=principal,
-            client_ip=client_ip,
-            headers=headers,
-            authorization=authorization,
-            evidence=evidence,
-            restrictions=restrictions,
+        return self._cache_context(
+            request,
+            SecurityContext(
+                principal=principal,
+                client_ip=client_ip,
+                headers=materialized_headers
+                if materialized_headers is not None
+                else materialize_headers(self, request),
+                authorization=authorization,
+                evidence=evidence,
+                restrictions=restrictions,
+            ),
         )
-        request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
-        return ctx
 
     async def _resolve_context_async(self, request: Request) -> SecurityContext:
         cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
         if isinstance(cached, SecurityContext):
             return cached
-        headers, client_ip, excluded, raw_path = read_request_context(self, request)
         plan = self._plan_for_request(request)
         if plan is not None and (plan.is_excluded or plan.is_public):
-            ctx = SecurityContext(principal=None, client_ip=client_ip, headers=headers)
-            request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
-            return ctx
-        if (
-            self._config.mechanisms
-            or self._config.token_cookies is not None
-            or (plan is not None and plan.alternatives)
-        ):
+            return self._cache_context(
+                request,
+                SecurityContext(
+                    principal=None,
+                    client_ip=extract_client_ip(self, request),
+                    headers=materialize_headers(self, request),
+                ),
+            )
+        headers_view, client_ip, excluded, raw_path = read_request_context(self, request)
+        materialized_headers: dict[str, str] | None = None
+        if self._iap_sources and any(header_name in headers_view for _name, header_name, _src in self._iap_sources):
+            materialized_headers = materialize_headers(self, request)
+            headers_view = materialized_headers
+        if self._uses_mechanism_pipeline(plan):
             principal, evidence, restrictions = await evaluate_mechanisms_async(
                 self,
                 request,
-                headers=headers,
+                headers=headers_view,
                 excluded=excluded,
                 raw_path=raw_path,
                 plan=plan,
             )
         else:
-            principal = await resolve_principal_async(self, headers, excluded, raw_path)
-            evidence = synthetic_evidence(self, principal, headers)
+            principal = await resolve_principal_async(self, headers_view, excluded, raw_path)
+            evidence = synthetic_evidence(self, principal, headers_view)
             restrictions = ()
         principal = await apply_identity_resolver_async(self, principal, request)
         authorization = await apply_authorization_resolver_async(self, principal, request)
-        ctx = SecurityContext(
-            principal=principal,
-            client_ip=client_ip,
-            headers=headers,
-            authorization=authorization,
-            evidence=evidence,
-            restrictions=restrictions,
+        return self._cache_context(
+            request,
+            SecurityContext(
+                principal=principal,
+                client_ip=client_ip,
+                headers=materialized_headers
+                if materialized_headers is not None
+                else materialize_headers(self, request),
+                authorization=authorization,
+                evidence=evidence,
+                restrictions=restrictions,
+            ),
         )
+
+    def _uses_mechanism_pipeline(self, plan: SecurityRuntimePlan | None) -> bool:
+        return bool(
+            self._config.mechanisms
+            or self._config.token_cookies is not None
+            or (plan is not None and plan.alternatives)
+        )
+
+    @staticmethod
+    def _cache_context(request: Request, ctx: SecurityContext) -> SecurityContext:
         request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
         return ctx
 
@@ -1546,6 +1527,49 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             if cached is not None and cached.is_authenticated:
                 return cached
         return SecurityContext(principal=typed_principal if typed_principal is not None else named_principal)
+
+
+def _register_app_dep(
+    app_config: "AppConfig",
+    key: Any,
+    value: Any,
+    *,
+    state_key: str,
+    alias: str | None = None,
+) -> None:
+    app_config.state[state_key] = value
+    app_config.dependencies.setdefault(key, Provider.value(value, key=key, scope="app"))
+    if alias is not None:
+        app_config.dependencies.setdefault(alias, Provider.value(value, key=alias, scope="app"))
+
+
+def _extract_session_id(obj: Any) -> str | None:
+    if obj is None:
+        return None
+    sid = (
+        obj.get("session_id")
+        if isinstance(obj, Mapping) and not hasattr(obj, "session_id")
+        else getattr(obj, "session_id", None)
+    )
+    return sid if isinstance(sid, str) and sid else None
+
+
+def _extract_rate_limit_key(
+    request: Request,
+    key_extractor: Callable[[Request], str | None] | None,
+    key_header: str | None,
+    trusted_hops: int,
+) -> str:
+    client_key: str | None = None
+    if key_extractor is not None:
+        client_key = key_extractor(request)
+    elif key_header is not None:
+        client_key = _forwarded_hop(request.headers.get_all(key_header), trusted_hops)
+        if client_key is None and request.client is not None and request.client[0]:
+            client_key = request.client[0]
+    elif request.client is not None and request.client[0]:
+        client_key = request.client[0]
+    return client_key or ""
 
 
 def _parse_cookie_names(cookie_lines: Sequence[str]) -> frozenset[str]:

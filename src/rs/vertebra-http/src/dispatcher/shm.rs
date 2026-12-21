@@ -40,6 +40,14 @@ pub(crate) const CLOSED_STREAM_PENDING_LIMIT: usize = 4096;
 type ClosedStreamBacklog = Arc<Mutex<VecDeque<(u32, u64)>>>;
 type StreamCreditBacklog = Arc<Mutex<VecDeque<(u32, u64, u64)>>>;
 
+#[inline]
+fn push_bounded<T>(backlog: &mut VecDeque<T>, item: T) {
+    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
+        backlog.pop_front();
+    }
+    backlog.push_back(item);
+}
+
 fn push_closed_stream(
     rings: &[Arc<RingPair>],
     backlog: &mut VecDeque<(u32, u64)>,
@@ -49,13 +57,9 @@ fn push_closed_stream(
     let Some(ring_pair) = rings.get(worker as usize) else {
         return;
     };
-    if ring_pair.push_closed_stream(request_id) {
-        return;
+    if !ring_pair.push_closed_stream(request_id) {
+        push_bounded(backlog, (worker, request_id));
     }
-    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
-        backlog.pop_front();
-    }
-    backlog.push_back((worker, request_id));
 }
 
 fn push_stream_credit(
@@ -71,13 +75,9 @@ fn push_stream_credit(
     let Some(ring_pair) = rings.get(worker as usize) else {
         return;
     };
-    if ring_pair.push_stream_credit(request_id, credits) {
-        return;
+    if !ring_pair.push_stream_credit(request_id, credits) {
+        push_bounded(backlog, (worker, request_id, credits));
     }
-    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
-        backlog.pop_front();
-    }
-    backlog.push_back((worker, request_id, credits));
 }
 
 /// Failure reason when dispatching a targeted single request to a specific SHM worker.
@@ -984,10 +984,7 @@ impl ShmDispatcher {
                 if let Some(state) = self.workers.get(worker_id as usize)
                     && !state.ring_pair.push_closed_stream(cid.raw())
                 {
-                    if backlog.len() >= CLOSED_STREAM_PENDING_LIMIT {
-                        backlog.pop_front();
-                    }
-                    backlog.push_back((worker_id, cid.raw()));
+                    push_bounded(&mut backlog, (worker_id, cid.raw()));
                 }
             }
         }
@@ -1104,14 +1101,43 @@ impl ShmDispatcher {
         }
     }
 
-    /// Complete multiple requests with single-shard fast path or grouped per-shard locks, sending outside locks.
-    pub fn complete_many(&self, mut responses: Vec<(u64, PendingResponse)>) {
+    #[inline]
+    fn drain_shard_completions(
+        &self,
+        shard_idx: usize,
+        items: impl IntoIterator<Item = (CorrelationId, PendingResponse)>,
+        ready: &mut Vec<(oneshot::Sender<PendingResponse>, PendingResponse, u32)>,
+    ) {
+        ready.clear();
+        {
+            let mut slab = self.correlation_shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (cid, response) in items {
+                if let Some((tx, worker_id)) = slab.take_completed_with_worker(cid) {
+                    ready.push((tx, response, worker_id));
+                } else {
+                    debug!(
+                        id = cid.raw(),
+                        shard = shard_idx,
+                        "no pending SHM request for correlation ID"
+                    );
+                }
+            }
+        }
+        self.flush_completed_ready(ready);
+    }
+
+    /// Complete multiple requests with single-shard fast path or grouped per-shard locks,
+    /// draining `responses` while preserving its allocation and sending outside locks.
+    pub fn complete_many(&self, responses: &mut Vec<(u64, PendingResponse)>) {
         if responses.is_empty() {
             return;
         }
         if responses.len() == 1 {
-            let (cid, resp) = responses.pop().unwrap();
-            if !self.complete_one(cid, resp) {
+            if let Some((cid, resp)) = responses.pop()
+                && !self.complete_one(cid, resp)
+            {
                 debug!(id = cid, "no pending SHM request for correlation ID");
             }
             return;
@@ -1122,61 +1148,31 @@ impl ShmDispatcher {
             (CorrelationId::from_raw(*id).shard() & SHM_CORRELATION_MASK) == first_shard
         });
         if all_same_shard {
-            let mut ready: Vec<(oneshot::Sender<PendingResponse>, PendingResponse, u32)> =
-                Vec::with_capacity(responses.len());
-            {
-                let mut slab = self.correlation_shards[first_shard]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for (raw_id, response) in responses {
-                    let cid = CorrelationId::from_raw(raw_id);
-                    if let Some((tx, worker_id)) = slab.take_completed_with_worker(cid) {
-                        ready.push((tx, response, worker_id));
-                    } else {
-                        debug!(
-                            id = cid.raw(),
-                            shard = first_shard,
-                            "no pending SHM request for correlation ID"
-                        );
-                    }
-                }
-            }
-            self.flush_completed_ready(&mut ready);
+            let mut ready = Vec::with_capacity(responses.len());
+            self.drain_shard_completions(
+                first_shard,
+                responses
+                    .drain(..)
+                    .map(|(id, resp)| (CorrelationId::from_raw(id), resp)),
+                &mut ready,
+            );
             return;
         }
 
         let mut buckets: [Vec<(CorrelationId, PendingResponse)>; SHM_CORRELATION_SHARDS] =
             std::array::from_fn(|_| Vec::new());
 
-        for (correlation_id, response) in responses {
+        for (correlation_id, response) in responses.drain(..) {
             let cid = CorrelationId::from_raw(correlation_id);
             let shard_idx = cid.shard() & SHM_CORRELATION_MASK;
             buckets[shard_idx].push((cid, response));
         }
 
-        let mut ready: Vec<(oneshot::Sender<PendingResponse>, PendingResponse, u32)> = Vec::new();
+        let mut ready = Vec::new();
         for (shard_idx, bucket) in buckets.into_iter().enumerate() {
-            if bucket.is_empty() {
-                continue;
+            if !bucket.is_empty() {
+                self.drain_shard_completions(shard_idx, bucket, &mut ready);
             }
-            ready.clear();
-            {
-                let mut slab = self.correlation_shards[shard_idx]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for (cid, response) in bucket {
-                    if let Some((tx, worker_id)) = slab.take_completed_with_worker(cid) {
-                        ready.push((tx, response, worker_id));
-                    } else {
-                        debug!(
-                            id = cid.raw(),
-                            shard = shard_idx,
-                            "no pending SHM request for correlation ID"
-                        );
-                    }
-                }
-            }
-            self.flush_completed_ready(&mut ready);
         }
     }
 
@@ -1330,7 +1326,7 @@ mod tests {
             CorrelationId::from_raw(cid1).shard(),
             CorrelationId::from_raw(cid2).shard()
         );
-        shm.complete_many(vec![
+        shm.complete_many(&mut vec![
             (
                 cid1,
                 PendingResponse {
@@ -1377,7 +1373,7 @@ mod tests {
             CorrelationId::from_raw(cid3).shard(),
             CorrelationId::from_raw(cid4).shard()
         );
-        shm.complete_many(vec![
+        shm.complete_many(&mut vec![
             (
                 cid3,
                 PendingResponse {
@@ -1426,7 +1422,7 @@ mod tests {
         let cid_b = s2.node(0).correlation_id;
         let stale_same_shard =
             CorrelationId::encode(CorrelationId::from_raw(cid_a).shard() as u8, 0, 999).raw();
-        shm.complete_many(vec![
+        shm.complete_many(&mut vec![
             (
                 cid_a,
                 PendingResponse {

@@ -105,3 +105,24 @@ def test_typing_lazy_attributes_raise_with_install_hints(
         assert expected_dist in exc_info.value.hint
     finally:
         reset_dependency_cache(module_name)
+
+
+def test_root_lazy_exports_resolve_all_and_surface_server_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify every symbol in vertebra.__all__ resolves, unknown names raise AttributeError, and slim-wheel hints work."""
+    for name in vertebra.__all__:
+        resolved = getattr(vertebra, name)
+        assert resolved is not None
+
+    missing_attr = "nonexistent_vertebra_symbol"
+    with pytest.raises(AttributeError, match=f"has no attribute {missing_attr!r}"):
+        getattr(vertebra, missing_attr)
+
+    monkeypatch.delitem(vertebra.__dict__, "Vertebra", raising=False)
+
+    def _raise_missing(module_name: str) -> Any:
+        raise ModuleNotFoundError("No module named 'vertebra.framework'", name=module_name)
+
+    monkeypatch.setattr("vertebra.utils.module_loader.import_module", _raise_missing)
+    server_symbol = "Vertebra"
+    with pytest.raises(ModuleNotFoundError, match="vertebra-server"):
+        getattr(vertebra, server_symbol)

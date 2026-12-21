@@ -772,3 +772,171 @@ async fn test_create_only_multipart_atomic_race_and_conditional_rename() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_write_chunk_pipelines_multiple_parts_and_fails_closed_on_error() {
+    use _storage::store::PutConditionalOptions;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let counting = Arc::new(CountingStore::new(std::time::Duration::ZERO));
+    let engine = ObjectStoreEngine::with_store(counting.clone(), "s3");
+    let mut session = engine
+        .create_multipart("mp/parallel-parts.bin", PutConditionalOptions::default())
+        .await
+        .expect("create s3 multipart");
+
+    let payload = patterned_payload(R2_UNIFORM_PART_SIZE * 3 + 1234, 9);
+    session
+        .write_chunk(Bytes::from(payload.clone()))
+        .await
+        .expect("multi-part write_chunk");
+    assert_eq!(
+        session.part_sizes_flushed(),
+        &[
+            R2_UNIFORM_PART_SIZE,
+            R2_UNIFORM_PART_SIZE,
+            R2_UNIFORM_PART_SIZE
+        ]
+    );
+    session.complete().await.expect("complete multi-part");
+    assert_eq!(
+        session.part_sizes_flushed(),
+        &[
+            R2_UNIFORM_PART_SIZE,
+            R2_UNIFORM_PART_SIZE,
+            R2_UNIFORM_PART_SIZE,
+            1234
+        ]
+    );
+    assert_eq!(
+        &engine.get("mp/parallel-parts.bin").await.expect("get")[..],
+        &payload[..]
+    );
+
+    counting.uploads.fail_parts.store(true, Ordering::SeqCst);
+    let mut failing = engine
+        .create_multipart("mp/parallel-fail.bin", PutConditionalOptions::default())
+        .await
+        .expect("create failing multipart");
+    failing
+        .write_chunk(Bytes::from(vec![0x5a; R2_UNIFORM_PART_SIZE * 2]))
+        .await
+        .expect_err("multi-part write_chunk must return error");
+    counting.uploads.fail_parts.store(false, Ordering::SeqCst);
+    failing
+        .complete()
+        .await
+        .expect_err("failed multi-part session must block complete()");
+    failing.abort().await.expect("abort failed session");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_conditional_multipart_unsupported_backends_fail_closed_and_memory_if_match_race() {
+    use _storage::store::{PutConditionalOptions, StorageError};
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    for scheme in ["s3", "r2", "gs", "az", "http"] {
+        let store = Arc::new(CountingStore::new(std::time::Duration::ZERO));
+        let engine = ObjectStoreEngine::with_store(store, scheme);
+        for opts in [
+            PutConditionalOptions {
+                if_not_exists: true,
+                ..Default::default()
+            },
+            PutConditionalOptions {
+                if_match: Some("etag-1".to_string()),
+                ..Default::default()
+            },
+            PutConditionalOptions {
+                if_none_match: Some("etag-1".to_string()),
+                ..Default::default()
+            },
+        ] {
+            let err = engine
+                .create_multipart("guarded/mp.bin", opts)
+                .await
+                .err()
+                .expect("unsupported remote conditional multipart must fail closed");
+            assert!(
+                matches!(err, StorageError::NotSupported(_)),
+                "{scheme}: expected NotSupported, got {err:?}"
+            );
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let local = ObjectStoreEngine::new(BackendConfig::Local {
+        root: tmp.path().to_string_lossy().into_owned(),
+    })
+    .expect("local engine");
+    let local_err = local
+        .create_multipart(
+            "guarded/local.bin",
+            PutConditionalOptions {
+                if_match: Some("etag-1".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("local if_match multipart must fail closed");
+    assert!(matches!(local_err, StorageError::NotSupported(_)));
+
+    let mem = ObjectStoreEngine::new(BackendConfig::Memory).expect("memory engine");
+    let seeded = mem
+        .put("cas/item.bin", Bytes::from_static(b"v0"))
+        .await
+        .expect("seed");
+    let etag = seeded.etag.expect("seeded etag");
+    let mut s1 = mem
+        .create_multipart(
+            "cas/item.bin",
+            PutConditionalOptions {
+                if_match: Some(etag.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("open s1");
+    let mut s2 = mem
+        .create_multipart(
+            "cas/item.bin",
+            PutConditionalOptions {
+                if_match: Some(etag),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("open s2");
+    s1.write_chunk(Bytes::from_static(b"v1-from-s1"))
+        .await
+        .expect("write s1");
+    s2.write_chunk(Bytes::from_static(b"v1-from-s2"))
+        .await
+        .expect("write s2");
+
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+    let (r1, r2) = tokio::join!(
+        async {
+            b1.wait().await;
+            s1.complete_with_meta().await
+        },
+        async {
+            b2.wait().await;
+            s2.complete_with_meta().await
+        }
+    );
+    match (r1, r2) {
+        (Ok(_), Err(err)) | (Err(err), Ok(_)) => {
+            assert!(
+                err.is_precondition(),
+                "expected Precondition for losing if_match race, got {err:?}"
+            );
+        }
+        other => panic!("expected exactly one winner and one Precondition error, got {other:?}"),
+    }
+}

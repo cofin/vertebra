@@ -87,9 +87,9 @@ impl SlotView {
 
         // Advance read head to release the slot
         let next = self.slot_index.wrapping_add(1) & self.ring.mask;
-        self.ring.read_head().store(next, Ordering::Release);
-        self.ring.wait_read_ptr().fetch_add(1, Ordering::SeqCst);
+        SpscRing::publish_cursor(self.ring.read_head(), next);
         if self.ring.send_waiters().load(Ordering::SeqCst) > 0 {
+            self.ring.wait_read_ptr().fetch_add(1, Ordering::SeqCst);
             let _ = self.ring.wake_senders(false);
         }
 
@@ -385,7 +385,11 @@ impl SpscRing {
     #[inline]
     pub fn should_notify_and_clear(&self) -> bool {
         std::sync::atomic::fence(Ordering::SeqCst);
-        self.consumer_sleeping().swap(0, Ordering::SeqCst) != 0
+        let sleeping = self.consumer_sleeping();
+        if sleeping.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        sleeping.swap(0, Ordering::SeqCst) != 0
     }
 
     /// Notify `notifier` only if the consumer has armed `consumer_sleeping == 1`.
@@ -399,6 +403,7 @@ impl SpscRing {
         }
     }
 
+    #[inline]
     pub fn try_send(&self, payload: &[u8], flags: u32) -> Result<(), ChannelError> {
         if payload.len() > self.payload_capacity() {
             return Err(ChannelError::PayloadTooLarge {
@@ -496,10 +501,31 @@ impl SpscRing {
     }
 
     #[inline]
+    fn publish_cursor(cursor: &AtomicU64, next: u64) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // On x86_64, `store(SeqCst)` lowers to `xchg` on the cursor itself, stalling
+            // consecutive same-side reloads during bursts. A `Release` store plus a
+            // `SeqCst` fence keeps a plain store on the cursor and moves the locked
+            // store-load barrier off the shared cursor cache line. The fence enters the
+            // `SeqCst` total order and orders the preceding `Release` store against the
+            // waiter's `SeqCst` registration and cursor recheck (and sleep-side fences).
+            cursor.store(next, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            cursor.store(next, Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    // The SC-ordered cursor publish and waiter load pair with waiter registration
+    // followed by the SC cursor recheck. Only a registered waiter needs a wait-word RMW.
     fn publish_write(&self, next: u64) -> Result<(), ChannelError> {
-        self.write_head().store(next, Ordering::Release);
-        self.wait_write_ptr().fetch_add(1, Ordering::SeqCst);
+        Self::publish_cursor(self.write_head(), next);
         if self.recv_waiters().load(Ordering::SeqCst) > 0 {
+            self.wait_write_ptr().fetch_add(1, Ordering::SeqCst);
             self.wake_receivers()?;
         }
         Ok(())
@@ -507,9 +533,9 @@ impl SpscRing {
 
     #[inline]
     fn publish_read(&self, next: u64) -> Result<(), ChannelError> {
-        self.read_head().store(next, Ordering::Release);
-        self.wait_read_ptr().fetch_add(1, Ordering::SeqCst);
+        Self::publish_cursor(self.read_head(), next);
         if self.send_waiters().load(Ordering::SeqCst) > 0 {
+            self.wait_read_ptr().fetch_add(1, Ordering::SeqCst);
             self.wake_senders(false)?;
         }
         Ok(())
@@ -926,9 +952,8 @@ impl SpscRing {
     /// exceeding [`Self::payload_capacity`]. Any slots validated prior to the corrupted slot are
     /// committed to `read_head`; `read_head` does not advance past the corrupted slot.
     pub fn try_recv_batch(&self, max: usize) -> Result<Vec<(Vec<u8>, u32)>, ChannelError> {
-        let mut results = Vec::with_capacity(max.min(self.layout.slots));
-        if self.slot_borrowed.load(Ordering::Acquire) {
-            return Ok(results);
+        if max == 0 || self.slot_borrowed.load(Ordering::Acquire) {
+            return Ok(Vec::new());
         }
 
         // PERF: Relaxed loads for availability check
@@ -936,8 +961,11 @@ impl SpscRing {
         let tail = self.write_head().load(Ordering::Relaxed);
 
         if head == tail {
-            return Ok(results); // Empty - fast return
+            return Ok(Vec::new()); // Empty - fast return
         }
+
+        let available = (tail.wrapping_sub(head) & self.mask) as usize;
+        let mut results = Vec::with_capacity(max.min(available));
 
         // CRITICAL: Acquire fence before reading any slot data
         std::sync::atomic::fence(Ordering::Acquire);
@@ -961,12 +989,12 @@ impl SpscRing {
 
         if count > 0 {
             // Single atomic store for all reads
-            self.read_head().store(head, Ordering::Release);
-            self.wait_read_ptr()
-                .fetch_add(count as u32, Ordering::SeqCst);
+            Self::publish_cursor(self.read_head(), head);
 
             // PERF: Single conditional wake for entire batch
             if self.send_waiters().load(Ordering::SeqCst) > 0 {
+                self.wait_read_ptr()
+                    .fetch_add(count as u32, Ordering::SeqCst);
                 // Wake all waiting senders since we freed multiple slots
                 let _ = self.wake_senders(true);
             }
@@ -1014,11 +1042,11 @@ impl SpscRing {
         impl Drop for DrainCommitGuard<'_> {
             fn drop(&mut self) {
                 if self.count > 0 {
-                    self.ring.read_head().store(self.head, Ordering::Release);
-                    self.ring
-                        .wait_read_ptr()
-                        .fetch_add(self.count as u32, Ordering::SeqCst);
+                    SpscRing::publish_cursor(self.ring.read_head(), self.head);
                     if self.ring.send_waiters().load(Ordering::SeqCst) > 0 {
+                        self.ring
+                            .wait_read_ptr()
+                            .fetch_add(self.count as u32, Ordering::SeqCst);
                         let _ = self.ring.wake_senders(true);
                     }
                 }

@@ -318,8 +318,8 @@ async def test_async_cursor_ready_methods_complete_without_loop(method: str) -> 
             client.close()
 
 
-async def test_async_cursor_state_errors_raise_at_call() -> None:
-    """Verify AsyncSpannerCursor fetch state errors raise immediately at the call."""
+async def test_async_cursor_state_errors_raise_on_await() -> None:
+    """Verify AsyncSpannerCursor fetch state errors return an awaitable that raises on await."""
     with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, _handler):
         client = AsyncSpannerClient(
             database="projects/p/instances/i/databases/d",
@@ -328,16 +328,20 @@ async def test_async_cursor_state_errors_raise_at_call() -> None:
         )
         try:
             cur = client.cursor()
+            neg_pending = cur.fetchmany(-1)
             with pytest.raises(ProgrammingError):
-                cur.fetchmany(-1)
+                await neg_pending
 
             await cur.close()
+            one_pending = cur.fetchone()
             with pytest.raises(InterfaceError):
-                cur.fetchone()
+                await one_pending
+            many_pending = cur.fetchmany()
             with pytest.raises(InterfaceError):
-                cur.fetchmany()
+                await many_pending
+            all_pending = cur.fetchall()
             with pytest.raises(InterfaceError):
-                cur.fetchall()
+                await all_pending
         finally:
             client.close()
 
@@ -944,7 +948,7 @@ async def test_async_cursor_context_manager_closes_and_propagates(raise_exc: boo
             with pytest.raises(InterfaceError):
                 await cur.execute("SELECT 1")
             with pytest.raises(InterfaceError):
-                cur.fetchone()
+                await cur.fetchone()
             await cur.close()
         finally:
             client.close()

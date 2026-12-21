@@ -1,8 +1,10 @@
 """Signed and isolated wire contracts for the stable MCP HTTP auth extensions."""
 
 import asyncio
+import threading
 from collections import Counter
 from collections.abc import Buffer, Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Self
 from urllib.parse import parse_qs
 
@@ -742,3 +744,101 @@ async def test_oauth_requests_refuse_a_redirect_following_client() -> None:
         await discover_mcp_oauth_metadata(
             RESOURCE, issuer=ISSUER, token_endpoint=TOKEN_URL, client=AsyncHttpClient(follow_redirects=True)
         )
+
+
+def test_mcp_auth_policy_and_token_provider_multithreaded_contention() -> None:
+    """Verify MCPAuthPolicy._verifications and MCPTokenProvider locks/generation are safe under thread contention."""
+    clock = Clock()
+    metadata = server_metadata()
+
+    def verifier(token: str) -> AuthenticatedPrincipal:
+        return verify_signature(ACCESS_KEY, token)
+
+    policy = MCPAuthPolicy(
+        resource=RESOURCE,
+        metadata=metadata,
+        verify_access=verifier,
+        scopes=("mcp:read",),
+        verification_cache_seconds=60.0,
+        clock=clock,
+    )
+    tokens = [signed(scope="mcp:read", expires=int(clock()) + 300, jti=f"tok-{i}") for i in range(8)]
+    thread_count = 6
+    barrier = threading.Barrier(thread_count)
+
+    def _policy_worker(worker_id: int) -> int:
+        async def _run() -> int:
+            count = 0
+            for iteration in range(25):
+                tok = tokens[(worker_id + iteration) % len(tokens)]
+                result = await policy.authorize({"authorization": f"Bearer {tok}"})
+                assert isinstance(result, CallerIdentity)
+                if iteration % 7 == 0:
+                    policy.invalidate_verification(tok)
+                count += 1
+            return count
+
+        barrier.wait(timeout=5.0)
+        return asyncio.run(_run())
+
+    with ThreadPoolExecutor(max_workers=thread_count) as pool:
+        futures = [pool.submit(_policy_worker, idx) for idx in range(thread_count)]
+        assert sum(future.result(timeout=10.0) for future in futures) == thread_count * 25
+
+    calls: dict[str, int] = {}
+    token_seq = 0
+    seq_lock = threading.Lock()
+
+    class _InProcessTokenClient:
+        async def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+            body: Buffer | None = None,
+            timeout_s: float | None = None,
+        ) -> Any:
+            _ = (method, url, headers, body, timeout_s)
+            nonlocal token_seq
+            with seq_lock:
+                token_seq += 1
+                seq = token_seq
+            access = signed(scope="mcp:read", expires=int(clock()) + 300, jti=f"issued-{seq}")
+            payload = encode_json_bytes({"access_token": access, "token_type": "Bearer", "expires_in": 300})
+            return type("_Resp", (), {"status": 200, "content": payload})()
+
+    provider = MCPTokenProvider(
+        resource=RESOURCE,
+        registration=OAuthClientRegistration(
+            metadata=metadata,
+            client_id="client-mt",
+            auth_method="client_secret_basic",
+            secret_provider=lambda: "secret",
+        ),
+        verify_access=verifier,
+        client=_InProcessTokenClient(),
+        scopes=("mcp:read",),
+        max_cache_seconds=60.0,
+        clock=clock,
+    )
+    provider_barrier = threading.Barrier(thread_count)
+
+    def _provider_worker(worker_id: int) -> int:
+        async def _run() -> int:
+            acquired = 0
+            for iteration in range(20):
+                tok = await provider()
+                assert tok
+                if (worker_id + iteration) % 9 == 0:
+                    await provider.invalidate()
+                acquired += 1
+            return acquired
+
+        provider_barrier.wait(timeout=5.0)
+        return asyncio.run(_run())
+
+    with ThreadPoolExecutor(max_workers=thread_count) as pool:
+        futures = [pool.submit(_provider_worker, idx) for idx in range(thread_count)]
+        assert sum(future.result(timeout=10.0) for future in futures) == thread_count * 20
+    assert calls == {}

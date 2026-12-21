@@ -1,0 +1,524 @@
+"""Schema validation and comparator tests for benchmark baseline artifacts."""
+
+import argparse
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Final
+
+import msgspec
+import pytest
+from tools.benchmarks import baseline as baseline_mod
+from tools.benchmarks.adapters.base import (
+    AdapterBenchmarkCase,
+    AdapterBenchmarkReport,
+    format_adapter_report_bytes,
+    parse_adapter_report_bytes,
+)
+from tools.benchmarks.baseline import (
+    DEFAULT_BUILD_PROFILE,
+    DEFAULT_LATENCY_THRESHOLD_PCT,
+    DEFAULT_THROUGHPUT_THRESHOLD_PCT,
+    BaselineRecord,
+    FreeThreadedSummary,
+    check_command,
+    compare_baselines,
+    compare_supplemental,
+    find_criterion_estimates,
+    find_unbaselined_metrics,
+    record_command,
+)
+from tools.benchmarks.revision import get_git_commit
+
+from vertebra.utils.serializers import decode_json, encode_json_bytes, format_json
+
+REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[4]
+BASELINES_DIR: Final[Path] = REPO_ROOT / "tools" / "benchmarks" / "baselines"
+BASELINE_NAME: Final[str] = "pre-perf-20261219"
+CORE_BASELINE_PATH: Final[Path] = BASELINES_DIR / f"{BASELINE_NAME}.json"
+SUBDIR_BASELINES_PATH: Final[Path] = BASELINES_DIR / BASELINE_NAME
+CANDIDATE_TIMESTAMP: Final[str] = "2026-12-21T00:00:00Z"
+
+REQUIRED_ADAPTER_REPORTS: Final[tuple[tuple[str, str, str], ...]] = (
+    ("sql-sqlite.json", "sql", "sqlite"),
+    ("sql-duckdb.json", "sql", "duckdb"),
+    ("sql-sqlspec-sqlite.json", "orm", "sqlspec:sqlite"),
+    ("storage-memory.json", "storage", "memory"),
+    ("storage-local.json", "storage", "local"),
+)
+
+
+def _assert_positive_finite_mapping(mapping: dict[str, float], label: str) -> None:
+    """Assert that a metric dictionary is non-empty and contains only positive finite numbers."""
+    assert mapping, f"{label} must not be empty"
+    for metric_name, value in mapping.items():
+        assert type(value) in (int, float), f"{label}[{metric_name!r}] must be numeric"
+        assert math.isfinite(value), f"{label}[{metric_name!r}] must be finite (got {value!r})"
+        assert value > 0.0, f"{label}[{metric_name!r}] must be > 0 (got {value!r})"
+
+
+def _load_core_baseline() -> BaselineRecord:
+    return decode_json(CORE_BASELINE_PATH.read_bytes(), type=BaselineRecord)
+
+
+def _with_provenance(record: BaselineRecord) -> BaselineRecord:
+    return msgspec.structs.replace(
+        record,
+        host="Linux-6.12 x86_64",
+        platform="Linux",
+        arch="x86_64",
+        python_version="3.12.13",
+        rustc_version="rustc 1.92.0",
+        build_profile="release",
+    )
+
+
+def _check_args(
+    *,
+    baseline: str,
+    current: str | None,
+    iterations: int = 1000,
+    allow_unbaselined: bool = False,
+    require_supplemental: bool = False,
+) -> argparse.Namespace:
+    return argparse.Namespace(
+        baseline=baseline,
+        current=current,
+        iterations=iterations,
+        build_profile=DEFAULT_BUILD_PROFILE,
+        throughput_threshold_pct=DEFAULT_THROUGHPUT_THRESHOLD_PCT,
+        latency_threshold_pct=DEFAULT_LATENCY_THRESHOLD_PCT,
+        allow_unbaselined=allow_unbaselined,
+        require_supplemental=require_supplemental,
+    )
+
+
+def _write_fresh_supplemental(
+    source: Path,
+    dest: Path,
+    *,
+    commit: str | None = "candidate-sha",
+    timestamp: str = CANDIDATE_TIMESTAMP,
+) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    for path in sorted(source.glob("*.json")):
+        payload: dict[str, Any] = decode_json(path.read_bytes())
+        ts_key = "timestamp" if path.name == "ft-summary.json" else "generated_at"
+        payload[ts_key] = timestamp
+        if commit is None:
+            payload.pop("commit", None)
+        else:
+            payload["commit"] = commit
+        (dest / path.name).write_bytes(encode_json_bytes(payload))
+
+
+def test_core_baseline_schema_and_self_comparison() -> None:
+    """Validate pre-perf-20261219.json decodes into BaselineRecord with finite metrics and zero self-regression."""
+    assert CORE_BASELINE_PATH.is_file(), f"Missing core baseline artifact: {CORE_BASELINE_PATH}"
+    assert (BASELINES_DIR / "pre-refactor.json").is_file(), "Existing pre-refactor.json must remain intact"
+
+    record = _load_core_baseline()
+
+    assert record.name == BASELINE_NAME
+    assert record.commit == "924529de8dd97986a500e6a7af74a568a3cd7f91"
+    assert record.timestamp == "2026-12-20T01:01:35Z"
+
+    _assert_positive_finite_mapping(record.criterion_ns_per_iter, "criterion_ns_per_iter")
+    _assert_positive_finite_mapping(record.micro_ops_per_sec, "micro_ops_per_sec")
+    _assert_positive_finite_mapping(record.micro_p99_ns, "micro_p99_ns")
+    _assert_positive_finite_mapping(record.import_ms, "import_ms")
+
+    assert compare_baselines(record, record) == []
+
+
+@pytest.mark.parametrize(("filename", "expected_category", "expected_engine"), REQUIRED_ADAPTER_REPORTS)
+def test_embedded_adapter_baseline_reports(
+    filename: str,
+    expected_category: str,
+    expected_engine: str,
+) -> None:
+    """Validate every embedded SQL and Storage adapter baseline report against the v1 schema."""
+    report_path = SUBDIR_BASELINES_PATH / filename
+    assert report_path.is_file(), f"Missing adapter baseline artifact: {report_path}"
+
+    report = parse_adapter_report_bytes(report_path.read_bytes())
+
+    assert report.schema_version == 1
+    assert report.category == expected_category
+    assert report.engine == expected_engine
+    assert report.cases, f"{filename} must contain at least one measured case"
+
+    for entry in report.cases:
+        assert entry.iterations > 0
+        assert math.isfinite(entry.median_ms) and entry.median_ms > 0.0
+        assert math.isfinite(entry.p99_ms) and entry.p99_ms > 0.0
+        assert math.isfinite(entry.ops_per_sec) and entry.ops_per_sec > 0.0
+
+
+def test_cache_resp_artifact_matches_summary_status() -> None:
+    """Fail loudly when cache-resp.json presence disagrees with ft-summary.json cache_resp_status."""
+    summary = decode_json((SUBDIR_BASELINES_PATH / "ft-summary.json").read_bytes(), type=FreeThreadedSummary)
+    cache_path = SUBDIR_BASELINES_PATH / "cache-resp.json"
+    if summary.cache_resp_status == "skipped_no_broker":
+        assert not cache_path.exists(), "cache-resp.json exists while cache_resp_status is skipped_no_broker"
+    else:
+        assert cache_path.is_file(), f"Expected cache-resp.json for status {summary.cache_resp_status!r}"
+        report = parse_adapter_report_bytes(cache_path.read_bytes())
+        assert report.schema_version == 1
+        assert report.category == "cache"
+        assert report.cases
+
+
+def test_cache_resp_report_schema_roundtrip() -> None:
+    """Validate cache-category adapter report parsing and positive finite metric checks."""
+    sample = AdapterBenchmarkReport(
+        schema_version=1,
+        category="cache",
+        engine="valkey",
+        generated_at=CANDIDATE_TIMESTAMP,
+        target_redacted="valkey://127.0.0.1:6379",
+        gil_enabled=True,
+        commit="candidate-sha",
+        cases=(
+            AdapterBenchmarkCase(
+                case="get_1",
+                driver="vertebra-valkey-sync",
+                category="cache",
+                driver_mode="sync_blocking",
+                iterations=100,
+                median_ms=0.05,
+                p99_ms=0.12,
+                ops_per_sec=20_000.0,
+                gil_enabled=True,
+            ),
+        ),
+    )
+    parsed = parse_adapter_report_bytes(format_adapter_report_bytes(sample))
+    assert parsed == sample
+
+
+def test_free_threaded_baseline_summary() -> None:
+    """Validate ft-summary.json records free-threaded Python metadata and finite E2E throughput."""
+    summary_path = SUBDIR_BASELINES_PATH / "ft-summary.json"
+    assert summary_path.is_file(), f"Missing free-threaded summary artifact: {summary_path}"
+
+    summary = decode_json(summary_path.read_bytes(), type=FreeThreadedSummary)
+    assert summary.commit == "924529de8dd97986a500e6a7af74a568a3cd7f91"
+    assert summary.python_version == "3.15.2"
+    assert summary.ft_python == "3.15t"
+    assert summary.gil_enabled is False
+    assert summary.host == "macOS-27.3-arm64-arm-64bit-Mach-O arm64"
+    assert summary.cache_resp_status == "skipped_no_broker"
+    assert len(summary.e2e_results) == 4
+
+    for entry in summary.e2e_results:
+        assert entry.gil_enabled is False
+        assert math.isfinite(entry.rps) and entry.rps > 0.0
+        assert math.isfinite(entry.latency_p99_s) and entry.latency_p99_s > 0.0
+        assert entry.errors == 0
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, math.inf, math.nan, True, False])
+def test_invalid_metric_values_fail(value: Any) -> None:
+    """Reject zero, negative, non-finite, and boolean measurements in baseline comparisons."""
+    record = _load_core_baseline()
+    first_key = next(iter(record.micro_ops_per_sec))
+    invalid = {**record.micro_ops_per_sec, first_key: value}
+    assert compare_baselines(record, msgspec.structs.replace(record, micro_ops_per_sec=invalid)) == [
+        f"Invalid measurement [micro_ops_per_sec] {first_key}"
+    ]
+    assert compare_baselines(msgspec.structs.replace(record, micro_ops_per_sec=invalid), record) == [
+        f"Invalid measurement [micro_ops_per_sec] {first_key}"
+    ]
+
+
+def test_missing_and_incompatible_iterations_fail() -> None:
+    """Reject missing metrics and mismatched iteration counts with exact failure strings."""
+    record = _load_core_baseline()
+    expected_missing = [f"Missing measurement [import_ms] {name}" for name in record.import_ms]
+    assert compare_baselines(record, msgspec.structs.replace(record, import_ms={})) == expected_missing
+    assert compare_baselines(record, msgspec.structs.replace(record, micro_iterations=1)) == [
+        "Incompatible microbenchmark iteration counts"
+    ]
+
+
+@pytest.mark.parametrize("field", ["host", "platform", "arch", "python_version", "rustc_version", "build_profile"])
+def test_provenance_mismatch_fails(field: str) -> None:
+    """Reject baseline comparisons when any host, platform, toolchain, or profile field differs."""
+    base = _with_provenance(_load_core_baseline())
+    assert compare_baselines(base, base) == []
+    changed = msgspec.structs.replace(base, **{field: "different"})
+    failures = compare_baselines(base, changed)
+    assert len(failures) == 1
+    assert failures[0].startswith(f"Incompatible provenance [{field}]:")
+
+
+def test_legacy_baseline_without_provenance_rejects_populated_candidate() -> None:
+    """Prevent silent cross-machine comparison against a legacy baseline missing provenance."""
+    legacy = _load_core_baseline()
+    candidate = _with_provenance(legacy)
+    failures = compare_baselines(legacy, candidate)
+    assert len(failures) == 6
+    assert all(item.startswith("Incompatible provenance [") for item in failures)
+
+
+def test_unbaselined_metrics_flagged_unless_allowed() -> None:
+    """Surface newly added Criterion benchmarks by default and allow opting in."""
+    record = _load_core_baseline()
+    expanded = msgspec.structs.replace(
+        record,
+        criterion_ns_per_iter={
+            **record.criterion_ns_per_iter,
+            "spsc_waiter_cost::0": 10.0,
+            "spsc_waiter_cost::1": 12.0,
+        },
+    )
+    expected = [
+        "Unbaselined measurement [criterion_ns_per_iter] spsc_waiter_cost::0",
+        "Unbaselined measurement [criterion_ns_per_iter] spsc_waiter_cost::1",
+    ]
+    assert find_unbaselined_metrics(record, expanded) == expected
+    assert compare_baselines(record, expanded) == expected
+    assert compare_baselines(record, expanded, allow_unbaselined=True) == []
+
+
+def test_stale_criterion_estimate_is_excluded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only consume estimates from the current Criterion invocation."""
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    target = tmp_path / "src/rs/target"
+    estimate = target / "criterion/case/new/estimates.json"
+    estimate.parent.mkdir(parents=True)
+    estimate.write_text('{"median":{"point_estimate":1}}', encoding="utf-8")
+    assert find_criterion_estimates(tmp_path) == {}
+    os.utime(estimate, (1, 1))
+    (target / ".criterion-start").touch()
+    assert find_criterion_estimates(tmp_path) == {}
+    estimate.touch()
+    assert find_criterion_estimates(tmp_path) == {"case": 1.0}
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_criterion_estimates_honors_cargo_target_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative: bool,
+) -> None:
+    """Read both estimates and .criterion-start from CARGO_TARGET_DIR instead of src/rs/target."""
+    default_target = tmp_path / "src/rs/target"
+    default_target.mkdir(parents=True)
+    (default_target / ".criterion-start").touch()
+
+    custom_target = tmp_path / "custom-target"
+    estimate = custom_target / "criterion/group/bench/new/estimates.json"
+    estimate.parent.mkdir(parents=True)
+    estimate.write_text('{"median":{"point_estimate":42.5}}', encoding="utf-8")
+
+    monkeypatch.setenv("CARGO_TARGET_DIR", "custom-target" if relative else str(custom_target))
+    assert find_criterion_estimates(tmp_path) == {}
+
+    marker = custom_target / ".criterion-start"
+    marker.touch()
+    os.utime(marker, (10, 10))
+    os.utime(estimate, (20, 20))
+    assert find_criterion_estimates(tmp_path) == {"group::bench": 42.5}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows forbids ':' in directory names")
+def test_criterion_duplicate_name_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail loudly on colliding Criterion benchmark names."""
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    target = tmp_path / "src/rs/target"
+    first = target / "criterion/a/b/new/estimates.json"
+    second = target / "criterion/a::b/new/estimates.json"
+    first.parent.mkdir(parents=True)
+    second.parent.mkdir(parents=True)
+    first.write_text('{"median":{"point_estimate":1.0}}', encoding="utf-8")
+    second.write_text('{"median":{"point_estimate":2.0}}', encoding="utf-8")
+    marker = target / ".criterion-start"
+    marker.touch()
+    os.utime(marker, (1, 1))
+    with pytest.raises(ValueError, match="Duplicate Criterion benchmark name 'a::b'"):
+        find_criterion_estimates(tmp_path)
+
+
+def test_criterion_bool_estimate_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail loudly on boolean Criterion point estimates."""
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    target = tmp_path / "src/rs/target"
+    first = target / "criterion/a/b/new/estimates.json"
+    first.parent.mkdir(parents=True)
+    first.write_text('{"median":{"point_estimate":true}}', encoding="utf-8")
+    marker = target / ".criterion-start"
+    marker.touch()
+    os.utime(marker, (1, 1))
+    with pytest.raises(ValueError, match="Invalid Criterion point_estimate for 'a::b'"):
+        find_criterion_estimates(tmp_path)
+
+
+def test_supplemental_reports_require_freshness_and_all_cases(tmp_path: Path) -> None:
+    """Enforce freshness, commit identity (even when commit=None), and complete report inventory."""
+    fresh = tmp_path / "fresh"
+    _write_fresh_supplemental(SUBDIR_BASELINES_PATH, fresh, commit="candidate-sha")
+    assert compare_supplemental(SUBDIR_BASELINES_PATH, fresh, commit="candidate-sha") == []
+    assert compare_supplemental(SUBDIR_BASELINES_PATH, fresh) == []
+
+    self_failures = compare_supplemental(SUBDIR_BASELINES_PATH, SUBDIR_BASELINES_PATH)
+    assert len(self_failures) == 6
+    assert all(item.startswith("Stale or mismatched report ") for item in self_failures)
+
+    no_commit = tmp_path / "no-commit"
+    _write_fresh_supplemental(SUBDIR_BASELINES_PATH, no_commit, commit=None)
+    no_commit_failures = compare_supplemental(SUBDIR_BASELINES_PATH, no_commit)
+    assert len(no_commit_failures) == 6
+    assert any("missing candidate commit" in item for item in no_commit_failures)
+
+    stale = tmp_path / "stale"
+    _write_fresh_supplemental(SUBDIR_BASELINES_PATH, stale, commit="candidate-sha", timestamp="2020-01-01T00:00:00Z")
+    stale_failures = compare_supplemental(SUBDIR_BASELINES_PATH, stale)
+    assert len(stale_failures) == 6
+    assert all("timestamp is not newer than reference" in item for item in stale_failures)
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    missing_failures = compare_supplemental(SUBDIR_BASELINES_PATH, empty, commit="candidate-sha")
+    assert len(missing_failures) == 6
+    assert all(item.startswith("Missing report ") for item in missing_failures)
+
+    mismatch = compare_supplemental(SUBDIR_BASELINES_PATH, fresh, commit="other")
+    assert len(mismatch) == 6
+    assert all("does not match expected 'other'" in item for item in mismatch)
+
+    assert compare_supplemental(empty, fresh) == [f"Missing reference reports in {empty}"]
+
+
+def test_supplemental_manifest_thresholds_and_malformed_reports(tmp_path: Path) -> None:
+    """Honor manifest.json inventory, custom thresholds, and explicit errors on missing keys."""
+    ref = tmp_path / "custom-ref"
+    cand = tmp_path / "custom-cand"
+    ref.mkdir()
+    cand.mkdir()
+    sqlite_bytes = (SUBDIR_BASELINES_PATH / "sql-sqlite.json").read_bytes()
+    (ref / "sql-sqlite.json").write_bytes(sqlite_bytes)
+    _write_fresh_supplemental(ref, cand, commit="cand-1")
+
+    default_failures = compare_supplemental(ref, cand, commit="cand-1")
+    assert "Missing reference report ft-summary.json" in default_failures
+    assert len(default_failures) == 5
+
+    (ref / "manifest.json").write_bytes(encode_json_bytes({"required": ["sql-sqlite.json"]}))
+    assert compare_supplemental(ref, cand, commit="cand-1") == []
+
+    slowed: dict[str, Any] = decode_json((cand / "sql-sqlite.json").read_bytes())
+    slowed["cases"][0]["ops_per_sec"] *= 0.96
+    (cand / "sql-sqlite.json").write_bytes(encode_json_bytes(slowed))
+    default_reg = compare_supplemental(ref, cand, commit="cand-1")
+    assert len(default_reg) == 1
+    assert "REGRESSION sql-sqlite.json" in default_reg[0]
+    assert compare_supplemental(ref, cand, commit="cand-1", throughput_threshold_pct=-5.0) == []
+
+    missing_ts: dict[str, Any] = decode_json(sqlite_bytes)
+    missing_ts.pop("generated_at")
+    (cand / "sql-sqlite.json").write_bytes(encode_json_bytes(missing_ts))
+    ts_failures = compare_supplemental(ref, cand, commit="cand-1")
+    assert len(ts_failures) == 1
+    assert "Invalid report" in ts_failures[0] and "generated_at" in ts_failures[0]
+
+    missing_key: dict[str, Any] = decode_json(sqlite_bytes)
+    missing_key["cases"][0].pop("case")
+    (cand / "sql-sqlite.json").write_bytes(encode_json_bytes(missing_key))
+    key_failures = compare_supplemental(ref, cand, commit="cand-1")
+    assert len(key_failures) == 1
+    assert "Invalid report" in key_failures[0] and "case" in key_failures[0]
+
+
+def test_offline_check_rejects_reused_and_missing_report(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Reject identical input and missing --current files cleanly without raising FileNotFoundError."""
+    directory = tmp_path / "tools/benchmarks/baselines"
+    directory.mkdir(parents=True)
+    report = directory / "ordinary.json"
+    report.write_bytes(CORE_BASELINE_PATH.read_bytes())
+
+    assert check_command(_check_args(baseline="ordinary", current=str(report)), tmp_path) == 1
+    assert "Expected a newer measurement from an independent candidate revision" in capsys.readouterr().err
+
+    missing = tmp_path / "does-not-exist.json"
+    assert check_command(_check_args(baseline="ordinary", current=str(missing)), tmp_path) == 1
+    assert f"Current report file {missing} does not exist" in capsys.readouterr().err
+
+    base = _load_core_baseline()
+    expanded = msgspec.structs.replace(
+        base,
+        commit="new-sha",
+        timestamp=CANDIDATE_TIMESTAMP,
+        criterion_ns_per_iter={**base.criterion_ns_per_iter, "spsc_waiter_cost::0": 9.0},
+    )
+    expanded_path = tmp_path / "expanded.json"
+    expanded_path.write_text(format_json(expanded) + "\n", encoding="utf-8")
+    assert check_command(_check_args(baseline="ordinary", current=str(expanded_path)), tmp_path) == 1
+    assert "Unbaselined measurement [criterion_ns_per_iter] spsc_waiter_cost::0" in capsys.readouterr().err
+    assert (
+        check_command(_check_args(baseline="ordinary", current=str(expanded_path), allow_unbaselined=True), tmp_path)
+        == 0
+    )
+    assert "INFO Unbaselined measurement [criterion_ns_per_iter] spsc_waiter_cost::0" in capsys.readouterr().out
+
+
+def test_record_command_rejects_non_finite_metrics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Refuse to write NaN metrics that JSON encoding would otherwise turn into null."""
+    base = _with_provenance(_load_core_baseline())
+    first_key = next(iter(base.import_ms))
+    bad = msgspec.structs.replace(base, import_ms={**base.import_ms, first_key: math.nan})
+    monkeypatch.setattr(baseline_mod, "collect_baseline", lambda *_args, **_kwargs: bad)
+
+    args = argparse.Namespace(name="bad", skip_e2e=True, iterations=1000, build_profile="release")
+    assert record_command(args, tmp_path) == 1
+    assert f"Invalid measurement [import_ms] {first_key}" in capsys.readouterr().err
+    assert not (tmp_path / "tools/benchmarks/baselines/bad.json").exists()
+
+    monkeypatch.setattr(baseline_mod, "collect_baseline", lambda *_args, **_kwargs: base)
+    good_args = argparse.Namespace(name="good", skip_e2e=True, iterations=1000, build_profile="release")
+    assert record_command(good_args, tmp_path) == 0
+    written = decode_json((tmp_path / "tools/benchmarks/baselines/good.json").read_bytes(), type=BaselineRecord)
+    assert written == base
+
+
+@pytest.mark.parametrize("commit", [None, "original"])
+def test_adapter_roundtrip_preserves_measurement_revision(commit: str | None) -> None:
+    """Loading old reports cannot attribute their measurements to this checkout."""
+    historic = parse_adapter_report_bytes((SUBDIR_BASELINES_PATH / "sql-sqlite.json").read_bytes())
+    assert historic.commit is None
+    report = historic if commit is None else msgspec.structs.replace(historic, commit=commit)
+    assert parse_adapter_report_bytes(format_adapter_report_bytes(report)) == report
+
+
+def test_get_git_commit_marks_dirty_tree(tmp_path: Path) -> None:
+    """Report clean SHA, append -dirty on uncommitted changes, and return unknown outside Git."""
+    assert get_git_commit(tmp_path) == "unknown"
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, timeout=10)
+    subprocess.run(["git", "config", "user.email", "bench@example.com"], cwd=tmp_path, check=True, timeout=10)
+    subprocess.run(["git", "config", "user.name", "Bench"], cwd=tmp_path, check=True, timeout=10)
+    tracked = tmp_path / "sample.txt"
+    tracked.write_text("one\n", encoding="utf-8")
+    subprocess.run(["git", "add", "sample.txt"], cwd=tmp_path, check=True, timeout=10)
+    subprocess.run(["git", "commit", "-q", "--no-gpg-sign", "-m", "init"], cwd=tmp_path, check=True, timeout=10)
+
+    clean = get_git_commit(tmp_path)
+    assert len(clean) == 40
+    assert not clean.endswith("-dirty")
+
+    tracked.write_text("two\n", encoding="utf-8")
+    assert get_git_commit(tmp_path) == f"{clean}-dirty"
+
+    tracked.write_text("one\n", encoding="utf-8")
+    (tmp_path / "untracked.txt").write_text("extra\n", encoding="utf-8")
+    assert get_git_commit(tmp_path) == f"{clean}-dirty"

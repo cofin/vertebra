@@ -1,15 +1,18 @@
-use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::RecordBatch;
-use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use duckdb::types::Value as DuckValue;
 use duckdb::{CachedStatement, Connection, Statement, params_from_iter};
-use vertebra_db::arrow_ffi::{ArrowFfiInput, project_record_batch, resolve_column_indices};
-use vertebra_db::arrow_shm::{ShmArrowFrameHeader, ShmArrowStreamWriter};
+use vertebra_db::arrow_ffi::{
+    ArrowFfiInput, decode_arrow_ipc_or_vtbarrow, project_record_batch, resolve_column_indices,
+};
+use vertebra_db::arrow_shm::{
+    ArrowIpcDelivery, ShmArrowBatchWriter, write_batches_to_shm_ipc,
+    write_shm_arrow_region_unregistered,
+};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::DuckDBClientError;
@@ -214,47 +217,29 @@ fn collect_rows(
     })
 }
 
-fn serialize_batches_to_ipc_bytes(
-    schema: &Arc<Schema>,
-    batches: &[RecordBatch],
-) -> Result<(Vec<u8>, usize), DuckDBClientError> {
-    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    let mut ipc_buf = Vec::new();
-    {
-        let mut writer = StreamWriter::try_new(&mut ipc_buf, schema)
-            .map_err(|e| DuckDBClientError::ShmArrow(e.to_string()))?;
-        for batch in batches {
-            writer
-                .write(batch)
-                .map_err(|e| DuckDBClientError::ShmArrow(e.to_string()))?;
-        }
-        writer
-            .finish()
-            .map_err(|e| DuckDBClientError::ShmArrow(e.to_string()))?;
-    }
-    Ok((ipc_buf, total_rows))
-}
-
 fn serialize_batches_to_shm_payload(
     schema: &Arc<Schema>,
     batches: &[RecordBatch],
 ) -> Result<ShmArrowPayload, DuckDBClientError> {
-    let (ipc_buf, total_rows) = serialize_batches_to_ipc_bytes(schema, batches)?;
     let seg_name = next_shm_name("/vtb-dd", '-');
-    let mut shm_writer = ShmArrowStreamWriter::create(&seg_name, ipc_buf.len() + 64, &[])
-        .map_err(DuckDBClientError::ShmArrow)?;
-    shm_writer
-        .append_raw_stream_chunk(&ipc_buf, total_rows)
-        .map_err(DuckDBClientError::ShmArrow)?;
-    let (shm_name, byte_len, region) = shm_writer
-        .finish_unregistered()
-        .map_err(DuckDBClientError::ShmArrow)?;
-    Ok(ShmArrowPayload {
-        shm_name,
-        byte_len,
-        row_count: total_rows,
-        region,
-    })
+    match write_batches_to_shm_ipc(&seg_name, schema, batches, 0)
+        .map_err(DuckDBClientError::ShmArrow)?
+    {
+        ArrowIpcDelivery::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        } => Ok(ShmArrowPayload {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        }),
+        ArrowIpcDelivery::Inline { .. } => {
+            unreachable!("inline_threshold == 0 always delivers Shm")
+        }
+    }
 }
 
 fn rechunk_record_batches(batches: Vec<RecordBatch>, target_batch_size: usize) -> Vec<RecordBatch> {
@@ -278,26 +263,31 @@ fn rechunk_record_batches(batches: Vec<RecordBatch>, target_batch_size: usize) -
     out
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ArrowPayloadMode {
+    Auto { threshold_rows: usize },
+    NamedShm,
+}
+
 pub(crate) fn query_arrow_payload_on_conn(
     conn: &mut Connection,
     sql: &str,
     params: &BoundParams,
     batch_size: usize,
-    threshold_rows: usize,
+    mode: ArrowPayloadMode,
     cancel_flag: &Arc<AtomicBool>,
     use_statement_cache: bool,
 ) -> Result<ArrowResultPayload, DuckDBClientError> {
     let prepared = prepare_statement(conn, sql, use_statement_cache)
         .map_err(DuckDBClientError::from_duckdb)?;
-    prepared
-        .run(|stmt| collect_arrow_payload(stmt, params, batch_size, threshold_rows, cancel_flag))
+    prepared.run(|stmt| collect_arrow_payload(stmt, params, batch_size, mode, cancel_flag))
 }
 
 fn collect_arrow_payload(
     stmt: &mut Statement<'_>,
     params: &BoundParams,
     batch_size: usize,
-    threshold_rows: usize,
+    mode: ArrowPayloadMode,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<ArrowResultPayload, DuckDBClientError> {
     let ordered = resolve_ordered_params(stmt, params)?;
@@ -315,30 +305,88 @@ fn collect_arrow_payload(
         raw_batches.push(batch);
     }
     let batches = rechunk_record_batches(raw_batches, batch_size);
-    let (ipc_buf, total_rows) = serialize_batches_to_ipc_bytes(&schema, &batches)?;
-    if threshold_rows > 0 && total_rows < threshold_rows && ipc_buf.len() < 65_536 {
-        let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
-        return Ok(ArrowResultPayload::Inline {
-            ipc_bytes: ipc_buf,
-            row_count: total_rows,
-            columns,
+    let threshold_rows = match mode {
+        ArrowPayloadMode::Auto { threshold_rows } => threshold_rows,
+        ArrowPayloadMode::NamedShm => {
+            let seg_name = next_shm_name("/vtb-dd", '-');
+            let mut writer =
+                ShmArrowBatchWriter::create_named(&seg_name, 64 * 1024, schema.as_ref())
+                    .map_err(DuckDBClientError::ShmArrow)?;
+            for batch in &batches {
+                writer.write(batch).map_err(DuckDBClientError::ShmArrow)?;
+            }
+            let (shm_name, byte_len, row_count, region) = writer
+                .finish_unregistered()
+                .map_err(DuckDBClientError::ShmArrow)?;
+            return Ok(ArrowResultPayload::Shm {
+                shm_name,
+                byte_len,
+                row_count,
+                region,
+            });
+        }
+    };
+    let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if row_count < threshold_rows {
+        let mut ipc_bytes = Vec::new();
+        {
+            let mut writer =
+                StreamWriter::try_new(&mut ipc_bytes, schema.as_ref()).map_err(|e| {
+                    DuckDBClientError::ShmArrow(format!(
+                        "failed to initialize Arrow IPC stream writer: {e}"
+                    ))
+                })?;
+            for batch in &batches {
+                writer.write(batch).map_err(|e| {
+                    DuckDBClientError::ShmArrow(format!(
+                        "failed to write Arrow IPC record batch: {e}"
+                    ))
+                })?;
+            }
+            writer.finish().map_err(|e| {
+                DuckDBClientError::ShmArrow(format!(
+                    "failed to finish Arrow IPC stream writer: {e}"
+                ))
+            })?;
+        }
+        if ipc_bytes.len() < 65_536 {
+            let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
+            return Ok(ArrowResultPayload::Inline {
+                ipc_bytes,
+                row_count,
+                columns,
+            });
+        }
+        let seg_name = next_shm_name("/vtb-dd", '-');
+        let (shm_name, byte_len, region) =
+            write_shm_arrow_region_unregistered(&seg_name, &ipc_bytes)
+                .map_err(DuckDBClientError::ShmArrow)?;
+        return Ok(ArrowResultPayload::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
         });
     }
     let seg_name = next_shm_name("/vtb-dd", '-');
-    let mut shm_writer = ShmArrowStreamWriter::create(&seg_name, ipc_buf.len() + 64, &[])
-        .map_err(DuckDBClientError::ShmArrow)?;
-    shm_writer
-        .append_raw_stream_chunk(&ipc_buf, total_rows)
-        .map_err(DuckDBClientError::ShmArrow)?;
-    let (shm_name, byte_len, region) = shm_writer
-        .finish_unregistered()
-        .map_err(DuckDBClientError::ShmArrow)?;
-    Ok(ArrowResultPayload::Shm {
-        shm_name,
-        byte_len,
-        row_count: total_rows,
-        region,
-    })
+    match write_batches_to_shm_ipc(&seg_name, &schema, &batches, 0)
+        .map_err(DuckDBClientError::ShmArrow)?
+    {
+        ArrowIpcDelivery::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        } => Ok(ArrowResultPayload::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        }),
+        ArrowIpcDelivery::Inline { .. } => {
+            unreachable!("inline_threshold == 0 always delivers Shm")
+        }
+    }
 }
 
 pub(crate) fn stream_arrow_shm_batches_on_conn(
@@ -464,53 +512,26 @@ fn quote_qualified_table(
 pub(crate) fn parse_arrow_ipc_batches(
     bytes: &[u8],
 ) -> Result<(Arc<Schema>, Vec<RecordBatch>), DuckDBClientError> {
-    let payload = if bytes.len() >= 8 && &bytes[..8] == b"VTBARROW" {
-        let header = ShmArrowFrameHeader::from_slice(bytes).map_err(DuckDBClientError::Data)?;
-        let byte_len = usize::try_from(header.byte_len).map_err(|_| {
-            DuckDBClientError::Data("VTBARROW frame byte_len overflows usize".to_string())
-        })?;
-        let frame_end = ShmArrowFrameHeader::SIZE
-            .checked_add(byte_len)
-            .ok_or_else(|| DuckDBClientError::Data("VTBARROW frame size overflow".to_string()))?;
-        bytes
-            .get(ShmArrowFrameHeader::SIZE..frame_end)
-            .ok_or_else(|| {
-                DuckDBClientError::Data(format!(
-                    "VTBARROW frame declares {frame_end} bytes but buffer holds {}",
-                    bytes.len()
-                ))
-            })?
-    } else {
-        bytes
-    };
-    if payload.is_empty() {
+    if bytes.is_empty() {
         return Err(DuckDBClientError::InvalidInput(
             "Arrow IPC payload is empty".to_string(),
         ));
     }
-    if payload.starts_with(b"ARROW1") {
-        let reader = FileReader::try_new(Cursor::new(payload), None)
-            .map_err(|e| DuckDBClientError::Data(format!("Invalid Arrow IPC file: {e}")))?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res
-                .map_err(|e| DuckDBClientError::Data(format!("Invalid Arrow IPC batch: {e}")))?;
-            batches.push(batch);
+    let input = decode_arrow_ipc_or_vtbarrow(bytes).map_err(|msg| {
+        if msg.contains("payload is empty") {
+            DuckDBClientError::InvalidInput(msg)
+        } else {
+            DuckDBClientError::Data(msg)
         }
-        Ok((schema, batches))
-    } else {
-        let reader = StreamReader::try_new(Cursor::new(payload), None)
-            .map_err(|e| DuckDBClientError::Data(format!("Invalid Arrow IPC stream: {e}")))?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res
-                .map_err(|e| DuckDBClientError::Data(format!("Invalid Arrow IPC batch: {e}")))?;
-            batches.push(batch);
-        }
-        Ok((schema, batches))
+    })?;
+    let schema = input.schema();
+    let mut batches = Vec::new();
+    for batch_res in input {
+        let batch = batch_res
+            .map_err(|e| DuckDBClientError::Data(format!("Invalid Arrow IPC batch: {e}")))?;
+        batches.push(batch);
     }
+    Ok((schema, batches))
 }
 
 fn load_arrow_stream_on_conn(

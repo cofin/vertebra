@@ -272,10 +272,10 @@ class _OracleOperations(BaseDatabaseOperations):
     def limit_offset_sql(self, low_mark: int, high_mark: int | None) -> str:
         """Render ANSI OFFSET/FETCH SQL clauses for Oracle."""
         offset = low_mark or 0
-        fetch = (high_mark - offset) if high_mark is not None else None
+        fetch = max(0, high_mark - offset) if high_mark is not None else None
         clauses = [
             f"OFFSET {offset} ROWS" if offset else None,
-            f"FETCH FIRST {fetch} ROWS ONLY" if fetch else None,
+            f"FETCH FIRST {fetch} ROWS ONLY" if fetch is not None else None,
         ]
         return " ".join(clause for clause in clauses if clause)
 

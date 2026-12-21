@@ -9,12 +9,14 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, Self, cast
+from urllib.parse import parse_qs, urlsplit
 
 import msgspec
 from msgspec.inspect import is_struct
 
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
+from vertebra.extensions.sqlspec.driver._helpers import URL_ALIAS_KEYS
 from vertebra.extensions.sqlspec.driver.contexts import (
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
@@ -34,8 +36,6 @@ except ImportError as exc:
 
 if TYPE_CHECKING:
     from uuid import UUID
-
-    from sqlspec.driver import AsyncRoutingSession, SyncRoutingSession
 
 __all__ = (
     "AsyncAdapterConfig",
@@ -98,12 +98,19 @@ class _AdapterLifecycleMixin:
         }
     )
     _DERIVE_META_KEYS: ClassVar[frozenset[str]] = _ADAPTER_META_KEYS | frozenset({"reset_session_on_release"})
-    _URL_ALIAS_KEYS: ClassVar[tuple[str, ...]] = ("url", "dsn", "conninfo", "connection_string")
+    _URL_ALIAS_KEYS: ClassVar[tuple[str, ...]] = URL_ALIAS_KEYS
     _RETRY_FEATURE_KEYS: ClassVar[tuple[str, ...]] = (
         "connector_retry_count",
         "connector_retry_delay",
         "connector_retry_max_delay",
     )
+    _derive_has_retry_keys: ClassVar[bool] = False
+    _derive_drop_connection_keys: ClassVar[tuple[str, ...]] = ()
+    _POOL_MODE_UNKNOWN: ClassVar[int] = 0
+    _POOL_MODE_GET_CONNECTION: ClassVar[int] = 1
+    _POOL_MODE_LEASE: ClassVar[int] = 2
+    _POOL_MODE_ACQUIRE_RELEASE: ClassVar[int] = 3
+    _POOL_MODE_DIRECT: ClassVar[int] = 4
 
     if TYPE_CHECKING:
         connection_type: ClassVar[type[Any]]
@@ -113,12 +120,34 @@ class _AdapterLifecycleMixin:
         _session_context_class: ClassVar[type[Any]]
         connection_config: dict[str, Any]
         driver_features: dict[str, Any]
+        _cached_pool_ref: Any
+        _cached_pool_mode: int
 
     def _on_pool_close(self) -> None:
         """Clear adapter-specific per-pool tracking state before releasing or closing the pool."""
         initialized = getattr(self, "_initialized_conns", None)
         if initialized is not None:
             initialized.clear()
+        adapter: Any = self
+        adapter._cached_pool_ref = None
+        adapter._cached_pool_mode = 0
+
+    def _resolve_pool_dispatch_mode(self, pool: Any) -> int:
+        """Return and cache the connection acquisition dispatch mode for ``pool``."""
+        adapter: Any = self
+        if pool is adapter._cached_pool_ref and adapter._cached_pool_mode:
+            return int(adapter._cached_pool_mode)
+        if callable(getattr(pool, "get_connection", None)):
+            mode = self._POOL_MODE_GET_CONNECTION
+        elif callable(getattr(pool, "lease", None)):
+            mode = self._POOL_MODE_LEASE
+        elif callable(getattr(pool, "acquire", None)) and callable(getattr(pool, "release", None)):
+            mode = self._POOL_MODE_ACQUIRE_RELEASE
+        else:
+            mode = self._POOL_MODE_DIRECT
+        adapter._cached_pool_ref = pool
+        adapter._cached_pool_mode = mode
+        return mode
 
     def _update_signature_namespace(
         self,
@@ -150,13 +179,32 @@ class _AdapterLifecycleMixin:
         return None
 
     @staticmethod
-    def _resolve_share_pool(share_pool: bool | None, raw_conn: Mapping[str, Any]) -> bool:
-        """Normalize `share_pool` from explicit argument, connection mapping, or default `True`."""
+    def _is_memory_connection_target(raw_conn: Mapping[str, Any]) -> bool:
+        """Return whether `raw_conn` targets an in-memory database such as `:memory:`, `file::memory:`, or `mode=memory`."""
+        for key in ("database", "path", *URL_ALIAS_KEYS):
+            candidate = raw_conn.get(key)
+            if not isinstance(candidate, str):
+                continue
+            normalized = candidate.strip().lower()
+            if (
+                normalized == ":memory:"
+                or normalized.startswith("file::memory:")
+                or normalized.endswith(":memory:")
+                or "/:memory:" in normalized
+            ):
+                return True
+            if "?" in normalized and "memory" in parse_qs(urlsplit(normalized).query).get("mode", ()):
+                return True
+        return False
+
+    @classmethod
+    def _resolve_share_pool(cls, share_pool: bool | None, raw_conn: Mapping[str, Any]) -> bool:
+        """Normalize `share_pool`, defaulting `:memory:` targets to `False` unless explicitly enabled."""
         if share_pool is not None:
             return bool(share_pool)
         if "share_pool" in raw_conn:
             return bool(raw_conn["share_pool"])
-        return True
+        return not cls._is_memory_connection_target(raw_conn)
 
     @classmethod
     def _resolve_engine_config[ConfigT](
@@ -255,6 +303,49 @@ class _AdapterLifecycleMixin:
         if conn_overrides:
             meta["connection_config_overrides"] = conn_overrides
         return meta
+
+    def _parse_replica_endpoint(self, endpoint: str) -> dict[str, Any]:
+        """Parse a string replica endpoint into ``derive_pool`` override kwargs."""
+        _ = endpoint
+        msg = f"{type(self).__name__} requires explicit replica overrides"
+        raise VertebraImproperConfigurationError(msg)
+
+    def _build_replica_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
+        """Build declarative replica ``derive_pool`` overrides using ``_parse_replica_endpoint``."""
+        return self._build_endpoint_replica_overrides(spec_input, self._parse_replica_endpoint)
+
+    def _derive_declarative_pool(self, overrides: Mapping[str, Any]) -> Any:
+        """Clone this adapter declaratively using class-level retry and drop-key settings."""
+        merged_features = self._merge_derived_features(self, overrides)
+        merged_conn = dict(self.connection_config)
+        for drop_key in self._derive_drop_connection_keys:
+            merged_conn.pop(drop_key, None)
+        explicit_conn: dict[str, Any] = {}
+        override_conn = overrides.get("connection_config")
+        if isinstance(override_conn, Mapping):
+            explicit_conn.update(override_conn)
+        conn_overrides = overrides.get("connection_config_overrides")
+        if isinstance(conn_overrides, Mapping):
+            explicit_conn.update(conn_overrides)
+        explicit_conn.update({key: value for key, value in overrides.items() if key not in self._DERIVE_META_KEYS})
+        if any(alias in explicit_conn for alias in self._URL_ALIAS_KEYS):
+            for alias in self._URL_ALIAS_KEYS:
+                merged_conn.pop(alias, None)
+        merged_conn.update(explicit_conn)
+        if self._derive_has_retry_keys:
+            self._reconcile_derived_retry_keys(
+                self,
+                merged_conn,
+                explicit_conn=explicit_conn,
+                merged_features=merged_features,
+                feature_overrides=overrides.get("driver_features_overrides"),
+            )
+        return self._clone_derived_adapter(
+            self,
+            overrides,
+            connection_config=merged_conn,
+            driver_features=merged_features,
+        )
 
     def _build_endpoint_replica_overrides(
         self,
@@ -378,7 +469,12 @@ class _AdapterLifecycleMixin:
         """Remove a closed shared driver entry from the default `DatabaseRegistry` caches."""
         reg = DatabaseRegistry.default()
         with reg._lock:
-            for cache in (reg._shared_sync_drivers, reg._shared_async_drivers):
+            caches: list[dict[Any, Any]] = [
+                reg._shared_sync_drivers,
+                reg._shared_async_drivers_no_loop,
+                *reg._shared_async_drivers.values(),
+            ]
+            for cache in caches:
                 stale_keys = [cache_key for cache_key, cached in cache.items() if cached is native_driver]
                 for cache_key in stale_keys:
                     cache.pop(cache_key, None)
@@ -642,6 +738,8 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
 
     __slots__ = (
         "__weakref__",
+        "_cached_pool_mode",
+        "_cached_pool_ref",
         "_pool_finalizer",
         "_pool_is_shared",
         "arrow_threshold_rows",
@@ -711,6 +809,8 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
             replicas=replicas,
             is_replica=is_replica,
         )
+        self._cached_pool_ref: Any = None
+        self._cached_pool_mode: int = 0
 
     def create_driver(self) -> DriverT:
         """Construct a fresh synchronous adapter driver over the active pool."""
@@ -747,53 +847,6 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
     def provide_connection(self, *args: Any, **kwargs: Any) -> AbstractContextManager[ConnectionT]:
         """Yield a synchronous connection context, forwarding arguments to `_connection_context_class`."""
         return cast("AbstractContextManager[ConnectionT]", self._provide_connection_impl(*args, **kwargs))
-
-    def provide_replica_session(
-        self,
-        *args: Any,
-        replica_group: str | None = None,
-        statement_config: StatementConfig | None = None,
-        tenant: "str | UUID | Any | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> AbstractContextManager[DriverT]:
-        """Provide a synchronous replica session with primary fallback support."""
-        return super().provide_replica_session(
-            *args,
-            replica_group=replica_group,
-            statement_config=statement_config,
-            tenant=tenant,
-            bypass_tenant=bypass_tenant,
-            **kwargs,
-        )
-
-    def provide_routing_session(
-        self,
-        *args: Any,
-        replica_group: str | None = None,
-        statement_config: StatementConfig | None = None,
-        tenant: "str | UUID | Any | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "SyncRoutingSession[DriverT]":
-        """Construct a lazy synchronous session routing reads to replicas and writes to primary."""
-        return super().provide_routing_session(
-            *args,
-            replica_group=replica_group,
-            statement_config=statement_config,
-            tenant=tenant,
-            bypass_tenant=bypass_tenant,
-            **kwargs,
-        )
-
-    def provide_replica_connection(
-        self,
-        *args: Any,
-        replica_group: str | None = None,
-        **kwargs: Any,
-    ) -> AbstractContextManager[Any]:
-        """Provide a synchronous replica connection with primary fallback support."""
-        return super().provide_replica_connection(*args, replica_group=replica_group, **kwargs)
 
     def close(self) -> None:
         """Close the primary pool and every configured replica pool."""
@@ -889,6 +942,8 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
 
     __slots__ = (
         "__weakref__",
+        "_cached_pool_mode",
+        "_cached_pool_ref",
         "_pool_finalizer",
         "_pool_is_shared",
         "arrow_threshold_rows",
@@ -958,6 +1013,8 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
             replicas=replicas,
             is_replica=is_replica,
         )
+        self._cached_pool_ref: Any = None
+        self._cached_pool_mode: int = 0
 
     def create_driver(self) -> DriverT:
         """Construct a fresh asynchronous adapter driver over the active pool."""
@@ -994,53 +1051,6 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
     def provide_connection(self, *args: Any, **kwargs: Any) -> AbstractAsyncContextManager[ConnectionT]:
         """Yield an asynchronous connection context, forwarding arguments to `_connection_context_class`."""
         return cast("AbstractAsyncContextManager[ConnectionT]", self._provide_connection_impl(*args, **kwargs))
-
-    def provide_replica_session(
-        self,
-        *args: Any,
-        replica_group: str | None = None,
-        statement_config: StatementConfig | None = None,
-        tenant: "str | UUID | Any | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> AbstractAsyncContextManager[DriverT]:
-        """Provide an asynchronous replica session with primary fallback support."""
-        return super().provide_replica_session(
-            *args,
-            replica_group=replica_group,
-            statement_config=statement_config,
-            tenant=tenant,
-            bypass_tenant=bypass_tenant,
-            **kwargs,
-        )
-
-    def provide_routing_session(
-        self,
-        *args: Any,
-        replica_group: str | None = None,
-        statement_config: StatementConfig | None = None,
-        tenant: "str | UUID | Any | None" = None,
-        bypass_tenant: bool = False,
-        **kwargs: Any,
-    ) -> "AsyncRoutingSession[DriverT]":
-        """Construct a lazy asynchronous session routing reads to replicas and writes to primary."""
-        return super().provide_routing_session(
-            *args,
-            replica_group=replica_group,
-            statement_config=statement_config,
-            tenant=tenant,
-            bypass_tenant=bypass_tenant,
-            **kwargs,
-        )
-
-    def provide_replica_connection(
-        self,
-        *args: Any,
-        replica_group: str | None = None,
-        **kwargs: Any,
-    ) -> AbstractAsyncContextManager[Any]:
-        """Provide an asynchronous replica connection with primary fallback support."""
-        return super().provide_replica_connection(*args, replica_group=replica_group, **kwargs)
 
     async def close(self) -> None:
         """Close the primary async pool and every configured replica pool."""

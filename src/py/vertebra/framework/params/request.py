@@ -10,15 +10,18 @@ from urllib.parse import parse_qsl
 import msgspec
 
 from vertebra.framework.exceptions import PayloadTooLargeException
-from vertebra.framework.params._multipart import decode_multipart_body, is_multipart_upload_annotation
-from vertebra.framework.params.declaration import _allows_none, _attach_merged_meta, _is_sequence_type
+from vertebra.framework.params._multipart import compile_multipart_plan, is_multipart_upload_annotation
+from vertebra.framework.params.declaration import _attach_merged_meta
 from vertebra.framework.params.markers import (
     _DEFAULT_BODY_MEDIA_TYPE,
     ParamConflictError,
     ParamValidationError,
     RawBody,
+    _allows_none,
+    _build_body_validation_error,
     _constraint_signature,
     _extract_pydantic_validation_entries,
+    _is_sequence_type,
     _parse_msgspec_error,
     _pydantic_dec_hook,
 )
@@ -37,6 +40,7 @@ type TypeDecodersInput = Sequence[TypeDecoderEntry] | Mapping[Any, Callable[[Any
 
 __all__ = (
     "RequestParams",
+    "_lookup_request_content_type",
     "compile_request_params",
 )
 
@@ -48,6 +52,7 @@ class RequestParams:
     """Startup-compiled request parameter and body extractor backed by one msgspec.Struct."""
 
     __slots__ = (
+        "_body_decoder",
         "_body_plan",
         "_cookie_decls",
         "_dec_hook",
@@ -103,8 +108,8 @@ class RequestParams:
         self._validated_entries: tuple[tuple[ParamKey, str], ...] = tuple(self.field_names_by_key.items())
 
         path_decls: list[_CompiledParamDecl] = []
-        query_raw_decls: list[_CompiledQueryMultiDecl] = []
-        header_decls: list[_CompiledParamDecl] = []
+        query_raw_decls: list[_CompiledMultiDecl] = []
+        header_decls: list[_CompiledMultiDecl] = []
         cookie_decls: list[_CompiledParamDecl] = []
         has_sequence_query = False
 
@@ -119,13 +124,13 @@ class RequestParams:
                     has_sequence_query = True
                 query_raw_decls.append((decl.wire_name, key, field_name, decl, is_seq))
             elif decl.location == "header":
-                header_decls.append((decl.wire_name, key, field_name, decl))
+                header_decls.append((decl.wire_name, key, field_name, decl, _is_sequence_type(decl.annotation)))
             elif decl.location == "cookie":
                 cookie_decls.append((decl.wire_name, key, field_name, decl))
 
         self._path_decls: tuple[_CompiledParamDecl, ...] = tuple(path_decls)
         self._query_decls: tuple[_CompiledParamDecl, ...]
-        self._query_multi_decls: tuple[_CompiledQueryMultiDecl, ...]
+        self._query_multi_decls: tuple[_CompiledMultiDecl, ...]
         if has_sequence_query:
             self._query_decls = ()
             self._query_multi_decls = tuple(query_raw_decls)
@@ -134,12 +139,26 @@ class RequestParams:
                 (wire_name, key, field_name, decl) for wire_name, key, field_name, decl, _ in query_raw_decls
             )
             self._query_multi_decls = ()
-        self._header_decls: tuple[_CompiledParamDecl, ...] = tuple(header_decls)
+        self._header_decls: tuple[_CompiledMultiDecl, ...] = tuple(header_decls)
         self._cookie_decls: tuple[_CompiledParamDecl, ...] = tuple(cookie_decls)
         self.needs_path = bool(path_decls)
         self.needs_query = bool(query_raw_decls)
         self.needs_headers = bool(header_decls)
         self.needs_cookies = bool(cookie_decls)
+
+        if body_declaration is not None:
+            target_type = body_declaration.annotation
+            self._body_decoder: Callable[[Request], Any] | None = _compile_body_decoder(
+                body_declaration,
+                body_plan,
+                is_multipart_target=is_multipart_upload_annotation(target_type),
+                is_static_multipart_media=bool(
+                    body_declaration.media_type and "multipart/form-data" in body_declaration.media_type.lower()
+                ),
+                allows_none_body=_allows_none(target_type),
+            )
+        else:
+            self._body_decoder = None
 
     def extract_and_validate(
         self,
@@ -180,19 +199,24 @@ class RequestParams:
         header_decls = self._header_decls
         if header_decls:
             headers = request.headers
-            if len(header_decls) <= _DIRECT_HEADER_LOOKUP_LIMIT:
-                for wire_name, key, field_name, decl in header_decls:
+            header_dict: Mapping[str, str] | None = (
+                None if len(header_decls) <= _DIRECT_HEADER_LOOKUP_LIMIT else headers.as_dict()
+            )
+            for wire_name, key, field_name, decl, is_seq in header_decls:
+                if is_seq:
                     values = headers.get_all(wire_name)
-                    if values:
-                        header_val = values[-1]
-                        if field_name is None:
-                            result[key] = header_val
-                        elif raw is not None:
-                            raw[field_name] = header_val
-                    elif field_name is None:
-                        result[key] = _resolve_missing_skip_validation(decl)
-            else:
-                _assign_map(header_decls, headers.as_dict(), raw, result)
+                    header_val: Any = values or None
+                elif header_dict is not None:
+                    header_val = header_dict.get(wire_name)
+                else:
+                    header_val = headers.get_last(wire_name)
+                if header_val is not None:
+                    if field_name is None:
+                        result[key] = header_val
+                    elif raw is not None:
+                        raw[field_name] = header_val
+                elif field_name is None:
+                    result[key] = _resolve_missing_skip_validation(decl)
 
         cookie_decls = self._cookie_decls
         if cookie_decls:
@@ -238,6 +262,11 @@ class RequestParams:
                 return None
             ordered_field_names.append(field_name)
 
+        if self._dec_hook is None and len(param_keys) == len(self.canonical_declarations) == 1:
+            decl = self.canonical_declarations[0]
+            if _is_unconstrained_scalar_decl(decl):
+                return _compile_scalar_positional_extractor(decl)
+
         is_single = len(ordered_field_names) == 1
         field0 = ordered_field_names[0]
         getter: Callable[[Any], tuple[Any, ...]] = operator.attrgetter(*ordered_field_names)
@@ -254,7 +283,9 @@ class RequestParams:
             (wire_name, field_name) for wire_name, _, field_name, _ in self._query_decls if field_name is not None
         )
         header_fields = tuple(
-            (wire_name, field_name) for wire_name, _, field_name, _ in self._header_decls if field_name is not None
+            (wire_name, field_name, is_seq)
+            for wire_name, _, field_name, _, is_seq in self._header_decls
+            if field_name is not None
         )
         cookie_fields = tuple(
             (wire_name, field_name) for wire_name, _, field_name, _ in self._cookie_decls if field_name is not None
@@ -298,16 +329,26 @@ class RequestParams:
             if header_fields:
                 headers = request.headers
                 if use_direct_headers:
-                    for wire_name, field_name in header_fields:
-                        values = headers.get_all(wire_name)
-                        if values:
-                            raw[field_name] = values[-1]
+                    for wire_name, field_name, is_seq in header_fields:
+                        if is_seq:
+                            values = headers.get_all(wire_name)
+                            if values:
+                                raw[field_name] = values
+                        else:
+                            header_val = headers.get_last(wire_name)
+                            if header_val is not None:
+                                raw[field_name] = header_val
                 else:
                     header_dict = headers.as_dict()
-                    for wire_name, field_name in header_fields:
-                        val = header_dict.get(wire_name, _MISSING)
-                        if val is not _MISSING:
-                            raw[field_name] = val
+                    for wire_name, field_name, is_seq in header_fields:
+                        if is_seq:
+                            values = headers.get_all(wire_name)
+                            if values:
+                                raw[field_name] = values
+                        else:
+                            val = header_dict.get(wire_name, _MISSING)
+                            if val is not _MISSING:
+                                raw[field_name] = val
 
             if cookie_fields:
                 cookies = _parse_cookies(request.headers.get_all("cookie"))
@@ -347,80 +388,11 @@ class RequestParams:
         return kwargs
 
     def _decode_body(self, request: "Request") -> Any:
-        """Decode and validate the request body using the precompiled TypeCodecRegistry plan."""
-        decl = self.body_declaration
-        plan = self._body_plan
-        if decl is None:
+        """Decode and validate the request body using the precompiled decoder."""
+        decoder = self._body_decoder
+        if decoder is None:
             return None
-
-        target_type = decl.annotation
-        if target_type is RawBody or target_type in _RAW_BUFFER_TYPES:
-            if target_type is memoryview:
-                return request.body_view
-            raw_bytes = bytes(request.body_view)
-            if target_type is bytearray:
-                return bytearray(raw_bytes)
-            return raw_bytes
-
-        if plan is None:
-            return None
-
-        effective_media = decl.media_type or _lookup_request_content_type(request)
-        request_ct = _lookup_request_content_type(request)
-        is_multipart = (
-            "multipart/form-data" in effective_media.lower()
-            or is_multipart_upload_annotation(target_type)
-            or (decl.multipart_form_part_limit is not None and "multipart/form-data" in request_ct.lower())
-        )
-
-        if len(request.body_view) == 0:
-            has_missing_boundary_ct = (
-                is_multipart and "multipart/form-data" in request_ct.lower() and "boundary=" not in request_ct.lower()
-            )
-            if not has_missing_boundary_ct:
-                if decl.has_default:
-                    return decl.default if decl.default_factory is None else decl.default_factory()
-                if _allows_none(target_type):
-                    return None
-
-        try:
-            if is_multipart:
-                return decode_multipart_body(
-                    request,
-                    target_type,
-                    part_limit=decl.multipart_form_part_limit,
-                    optional=_allows_none(target_type) or (decl.has_default and decl.default is None),
-                )
-            if "x-www-form-urlencoded" in effective_media:
-                raw_bytes = bytes(request.body_view)
-                form_dict = dict(parse_qsl(raw_bytes.decode("utf-8"), keep_blank_values=True))
-                if decl.skip_validation or target_type is Any:
-                    return form_dict
-                return msgspec.convert(form_dict, type=target_type, strict=False)
-            return plan.decode_request(request, format=effective_media)
-        except (ParamValidationError, PayloadTooLargeException):
-            raise
-        except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError, UnicodeDecodeError) as exc:
-            pydantic_entries = _extract_pydantic_validation_entries(exc, source="body")
-            if pydantic_entries:
-                raise ParamValidationError(
-                    pydantic_entries[0]["message"],
-                    errors=pydantic_entries,
-                    status_code=400,
-                ) from exc
-            raw_message = str(exc)
-            if isinstance(exc, msgspec.ValidationError):
-                clean_message, key = _parse_msgspec_error(raw_message)
-            else:
-                clean_message, key = raw_message, None
-            entry: dict[str, Any] = {"message": clean_message, "source": "body"}
-            if key is not None:
-                entry["key"] = key
-            raise ParamValidationError(
-                clean_message,
-                errors=(entry,),
-                status_code=400,
-            ) from exc
+        return decoder(request)
 
 
 def compile_request_params(
@@ -500,11 +472,276 @@ def compile_request_params(
 
 
 type _CompiledParamDecl = tuple[str, ParamKey, str | None, ParamDeclaration]
-type _CompiledQueryMultiDecl = tuple[str, ParamKey, str | None, ParamDeclaration, bool]
+type _CompiledMultiDecl = tuple[str, ParamKey, str | None, ParamDeclaration, bool]
+type _ScalarCoercer = Callable[[Any, str, str], Any]
 
 _MISSING: Final[object] = object()
 _RAW_BUFFER_TYPES: Final[frozenset[type[Any]]] = frozenset({bytes, bytearray, memoryview})
+_PLAIN_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset({str, int, float, bool})
 _SYNTHETIC_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"^([A-Za-z0-9_]+)(.*)$")
+
+
+def _compile_body_decoder(
+    decl: "ParamDeclaration",
+    plan: "TypeCodecPlan | None",
+    *,
+    is_multipart_target: bool,
+    is_static_multipart_media: bool,
+    allows_none_body: bool,
+) -> "Callable[[Request], Any]":
+    """Build a direct request body decoder precomputing media type, nullability, and multipart plans."""
+    target_type = decl.annotation
+    if target_type is RawBody or target_type in _RAW_BUFFER_TYPES:
+        if target_type is memoryview:
+            return operator.attrgetter("body_view")
+        if target_type is bytearray:
+            return lambda request: bytearray(request.body_view)
+        return lambda request: bytes(request.body_view)
+
+    if plan is None:
+        return lambda _request: None
+
+    has_default = decl.has_default
+    default_val = decl.default
+    default_factory = decl.default_factory
+    skip_validation = decl.skip_validation
+    part_limit = decl.multipart_form_part_limit
+    static_media = decl.media_type
+    mp_optional = allows_none_body or (has_default and default_val is None)
+
+    def _empty_fallback() -> Any:
+        if has_default:
+            return default_val if default_factory is None else default_factory()
+        if allows_none_body:
+            return None
+        return _MISSING
+
+    def _decode_urlencoded(request: "Request") -> Any:
+        raw_bytes = bytes(request.body_view)
+        form_dict = dict(parse_qsl(raw_bytes.decode("utf-8"), keep_blank_values=True))
+        if skip_validation or target_type is Any:
+            return form_dict
+        return msgspec.convert(form_dict, type=target_type, strict=False)
+
+    if is_multipart_target or is_static_multipart_media:
+        mp_plan = compile_multipart_plan(target_type, part_limit=part_limit, optional=mp_optional)
+
+        def _decode_multipart(request: "Request") -> Any:
+            request_ct = request.headers.get("content-type") or ""
+            if len(request.body_view) == 0:
+                ct_lower = request_ct.lower()
+                if not ("multipart/form-data" in ct_lower and "boundary=" not in ct_lower):
+                    fallback = _empty_fallback()
+                    if fallback is not _MISSING:
+                        return fallback
+            return mp_plan.decode(request, content_type=request_ct)
+
+        return _decode_multipart
+
+    if static_media and part_limit is None:
+        is_form = "x-www-form-urlencoded" in static_media.lower()
+
+        def _decode_static(request: "Request") -> Any:
+            if len(request.body_view) == 0:
+                fallback = _empty_fallback()
+                if fallback is not _MISSING:
+                    return fallback
+            try:
+                if is_form:
+                    return _decode_urlencoded(request)
+                return plan.decode_request(request, format=static_media)
+            except (ParamValidationError, PayloadTooLargeException):
+                raise
+            except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError, UnicodeDecodeError) as exc:
+                raise _build_body_validation_error(exc) from exc
+
+        return _decode_static
+
+    dynamic_mp_plan = compile_multipart_plan(target_type, part_limit=part_limit, optional=mp_optional)
+
+    def _decode_dynamic(request: "Request") -> Any:
+        raw_ct = request.headers.get("content-type")
+        request_ct = raw_ct or _DEFAULT_BODY_MEDIA_TYPE
+        effective_media = static_media or request_ct
+        ct_lower = raw_ct.lower() if raw_ct else ""
+        is_multipart = "multipart/form-data" in ct_lower
+
+        if len(request.body_view) == 0:
+            has_missing_boundary_ct = is_multipart and "boundary=" not in ct_lower
+            if not has_missing_boundary_ct:
+                fallback = _empty_fallback()
+                if fallback is not _MISSING:
+                    return fallback
+
+        try:
+            if is_multipart:
+                return dynamic_mp_plan.decode(request, content_type=raw_ct or "")
+            if "x-www-form-urlencoded" in effective_media.lower():
+                return _decode_urlencoded(request)
+            return plan.decode_request(request, format=effective_media)
+        except (ParamValidationError, PayloadTooLargeException):
+            raise
+        except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError, UnicodeDecodeError) as exc:
+            raise _build_body_validation_error(exc) from exc
+
+    return _decode_dynamic
+
+
+def _scalar_type_error(expected: str, val: Any, location: str, wire_name: str) -> ParamValidationError:
+    """Build a msgspec-compatible ``ParamValidationError`` for an invalid scalar value."""
+    got = "null" if val is None else type(val).__name__
+    message = f"Expected `{expected}`, got `{got}`"
+    return ParamValidationError(
+        message,
+        errors=({"key": wire_name, "message": message, "source": location},),
+        status_code=400,
+    )
+
+
+def _scalar_missing_error(location: str, wire_name: str) -> ParamValidationError:
+    """Build a msgspec-compatible ``ParamValidationError`` for a missing required scalar parameter."""
+    message = f"Object missing required field `{wire_name}`"
+    return ParamValidationError(
+        message,
+        errors=({"key": wire_name, "message": message, "source": location},),
+        status_code=400,
+    )
+
+
+def _coerce_scalar_str(val: Any, location: str, wire_name: str) -> str:
+    """Validate and return a string parameter value."""
+    if isinstance(val, str):
+        return val
+    raise _scalar_type_error("str", val, location, wire_name)
+
+
+def _coerce_scalar_int(val: Any, location: str, wire_name: str) -> int:
+    """Validate and coerce an integer parameter value matching msgspec lax semantics."""
+    if type(val) is int:
+        return val
+    if type(val) is str and 0 < len(val) <= 18 and val.isascii() and val.isdigit() and (len(val) == 1 or val[0] != "0"):
+        return int(val)
+    return _convert_numeric(val, int, location, wire_name)
+
+
+def _coerce_scalar_float(val: Any, location: str, wire_name: str) -> float:
+    """Use the same numeric grammar and range checks as structured extraction."""
+    if type(val) is float:
+        return val
+    return _convert_numeric(val, float, location, wire_name)
+
+
+def _convert_numeric[T: (int, float)](val: Any, target: type[T], location: str, wire_name: str) -> T:
+    """Preserve msgspec diagnostics for uncommon numbers and invalid inputs."""
+    try:
+        return msgspec.convert(val, type=target, strict=False)
+    except (ValueError, OverflowError) as exc:
+        message = str(exc)
+        raise ParamValidationError(
+            message, errors=({"key": wire_name, "message": message, "source": location},), status_code=400
+        ) from exc
+
+
+def _coerce_scalar_bool(val: Any, location: str, wire_name: str) -> bool:
+    """Validate and coerce a boolean parameter value matching msgspec lax semantics."""
+    if type(val) is bool:
+        return val
+    if isinstance(val, str):
+        if val in ("true", "1"):
+            return True
+        if val in ("false", "0"):
+            return False
+        low = val.lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    elif type(val) is int:
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+    raise _scalar_type_error("bool", val, location, wire_name)
+
+
+_SCALAR_COERCERS: Final[dict[type[Any], _ScalarCoercer]] = {
+    str: _coerce_scalar_str,
+    int: _coerce_scalar_int,
+    float: _coerce_scalar_float,
+    bool: _coerce_scalar_bool,
+}
+
+
+def _is_unconstrained_scalar_decl(decl: "ParamDeclaration") -> bool:
+    """Return True when ``decl`` is an unconstrained scalar path, query, or header parameter."""
+    return (
+        decl.location in ("path", "query", "header")
+        and type(decl.annotation) is type
+        and decl.annotation in _PLAIN_SCALAR_TYPES
+        and (decl.constraints is None or decl.constraints._msgspec_meta() is None)
+    )
+
+
+def _make_scalar_resolver(decl: "ParamDeclaration") -> Callable[[Any], Any]:
+    """Build a single-argument scalar coercion and default resolver for ``decl``."""
+    loc = decl.location
+    wire_name = decl.wire_name
+    coercer = _SCALAR_COERCERS[decl.annotation]
+    has_default = decl.has_default
+    default_val = decl.default
+    default_factory = decl.default_factory
+    allow_none = has_default and default_val is None and default_factory is None
+
+    def _resolve(val: Any) -> Any:
+        if val is _MISSING:
+            if has_default:
+                return default_val if default_factory is None else default_factory()
+            raise _scalar_missing_error(loc, wire_name)
+        if val is None and allow_none:
+            return None
+        return coercer(val, loc, wire_name)
+
+    return _resolve
+
+
+def _compile_scalar_positional_extractor(
+    decl: "ParamDeclaration",
+) -> "Callable[[Request, Mapping[str, Any]], tuple[Any, ...]]":
+    """Extract one scalar directly, leaving multi-field conversion to msgspec."""
+    loc = decl.location
+    wire_name = decl.wire_name
+    resolve = _make_scalar_resolver(decl)
+
+    if loc == "path":
+
+        def _extract_single_path(
+            request: "Request",
+            path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
+        ) -> tuple[Any, ...]:
+            resolved_path: Mapping[str, Any] = path_map or request.path_params
+            return (resolve(resolved_path.get(wire_name, _MISSING)),)
+
+        return _extract_single_path
+
+    if loc == "query":
+
+        def _extract_single_query(
+            request: "Request",
+            _path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
+        ) -> tuple[Any, ...]:
+            raw_query = request.query
+            return (resolve(_parse_query_dict(raw_query).get(wire_name, _MISSING) if raw_query else _MISSING),)
+
+        return _extract_single_query
+
+    def _extract_single_header(
+        request: "Request",
+        _path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
+    ) -> tuple[Any, ...]:
+        raw_val = request.headers.get_last(wire_name)
+        return (resolve(_MISSING if raw_val is None else raw_val),)
+
+    return _extract_single_header
 
 
 def _merge_compatible_declarations(
@@ -728,6 +965,9 @@ def _parse_query_dict(raw_query: str | None) -> dict[str, str]:
         return {}
     if "%" in qs or "+" in qs:
         return dict(parse_qsl(qs, keep_blank_values=True))
+    if "&" not in qs:
+        key, _, value = qs.partition("=")
+        return {key: value}
     result: dict[str, str] = {}
     for part in qs.split("&"):
         if part:

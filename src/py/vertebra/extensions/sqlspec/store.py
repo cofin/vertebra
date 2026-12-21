@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Self
 
+import msgspec
+
 from vertebra.framework.store_utils import (
     calculate_expires_at,
     coerce_bytes,
@@ -22,12 +24,21 @@ from vertebra.utils.text import validate_identifier
 __all__ = ("SQLSpecStore",)
 
 type SQLSpecStoreDialect = Literal["sqlite", "postgres", "oracle", "spanner", "spangres", "mysql", "standard"]
+type _TimestampMode = Literal["timestamp", "naive_utc", "iso", "utc"]
 
 
 class SQLSpecStore:
     """Standalone key-value store executing over any sync or async SQLSpec config without Litestar."""
 
-    __slots__ = ("_config", "_dialect", "_is_async", "_supports_spanner_session_kwargs", "_table_name")
+    __slots__ = (
+        "_config",
+        "_dialect",
+        "_is_async",
+        "_spec",
+        "_sql",
+        "_supports_spanner_session_kwargs",
+        "_table_name",
+    )
 
     def __init__(self, config: Any, *, table_name: str = "vertebra_kv_store") -> None:
         """Initialize the SQLSpec key-value store for a sync or async SQLSpec configuration."""
@@ -37,6 +48,8 @@ class SQLSpecStore:
         self._config = config
         self._is_async = bool(getattr(config, "is_async", False))
         self._dialect: SQLSpecStoreDialect = _resolve_dialect(config)
+        self._spec = _DIALECT_SPECS[self._dialect]
+        self._sql = _compile_store_sql(self._spec, self._table_name)
         self._supports_spanner_session_kwargs = self._dialect in {"spanner", "spangres"} and _accepts_session_kwargs(
             config
         )
@@ -60,142 +73,26 @@ class SQLSpecStore:
         """Enter the async context manager and return the store instance."""
         return self
 
-    async def __aexit__(
-        self,
-        exc_type: object,
-        exc_val: object,
-        exc_tb: object,
-    ) -> None:
+    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         """Exit the async context manager and release store hooks."""
         _ = (exc_type, exc_val, exc_tb)
         await self.aclose()
 
     def ddl(self) -> tuple[str, ...]:
         """Return idempotent CREATE TABLE and index DDL statements for the resolved dialect."""
-        table = self._table_name
-        idx = self._index_name()
-        if self._dialect == "sqlite":
-            qualified_idx = self._qualified_index_name()
-            bare_table = table.rpartition(".")[2] if "." in table else table
-            return (
-                f'CREATE TABLE IF NOT EXISTS {table} ("key" TEXT PRIMARY KEY, value BLOB NOT NULL, expires_at REAL)',
-                f"CREATE INDEX IF NOT EXISTS {qualified_idx} ON {bare_table} (expires_at) WHERE expires_at IS NOT NULL",
-            )
-        if self._dialect == "postgres":
-            return (
-                f"CREATE TABLE IF NOT EXISTS {table} (key VARCHAR(255) PRIMARY KEY, value BYTEA NOT NULL, expires_at TIMESTAMPTZ)",
-                f"CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at) WHERE expires_at IS NOT NULL",
-            )
-        if self._dialect == "oracle":
-            table_sql = _escape_oracle_literal(
-                f"CREATE TABLE {table} (key VARCHAR2(255) PRIMARY KEY, value BLOB NOT NULL, expires_at TIMESTAMP WITH TIME ZONE)"
-            )
-            index_sql = _escape_oracle_literal(f"CREATE INDEX {idx} ON {table} (expires_at)")
-            return (
-                (
-                    "BEGIN\n"
-                    f"    EXECUTE IMMEDIATE '{table_sql}';\n"
-                    "EXCEPTION\n"
-                    "    WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF;\n"
-                    "END;"
-                ),
-                (
-                    "BEGIN\n"
-                    f"    EXECUTE IMMEDIATE '{index_sql}';\n"
-                    "EXCEPTION\n"
-                    "    WHEN OTHERS THEN IF SQLCODE NOT IN (-955, -1408) THEN RAISE; END IF;\n"
-                    "END;"
-                ),
-            )
-        if self._dialect == "spanner":
-            return (
-                (
-                    f"CREATE TABLE IF NOT EXISTS {table} ("
-                    "key STRING(255) NOT NULL, "
-                    "value BYTES(MAX) NOT NULL, "
-                    "expires_at TIMESTAMP"
-                    ") PRIMARY KEY (key), "
-                    "ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))"
-                ),
-                f"CREATE NULL_FILTERED INDEX IF NOT EXISTS {idx} ON {table} (expires_at)",
-            )
-        if self._dialect == "spangres":
-            return (
-                (
-                    f"CREATE TABLE IF NOT EXISTS {table} ("
-                    "key VARCHAR(255) NOT NULL, "
-                    "value BYTEA NOT NULL, "
-                    "expires_at TIMESTAMPTZ, "
-                    "PRIMARY KEY (key)"
-                    ") TTL INTERVAL '0 days' ON expires_at"
-                ),
-                f"CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at) WHERE expires_at IS NOT NULL",
-            )
-        if self._dialect == "mysql":
-            return (
-                (
-                    f"CREATE TABLE IF NOT EXISTS {table} ("
-                    "`key` VARCHAR(255) PRIMARY KEY, "
-                    "value LONGBLOB NOT NULL, "
-                    "expires_at DATETIME(6), "
-                    f"INDEX {idx} (expires_at)"
-                    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
-                ),
-            )
-        return (
-            f'CREATE TABLE IF NOT EXISTS {table} ("key" VARCHAR(255) PRIMARY KEY, value BLOB NOT NULL, expires_at TIMESTAMP)',
-            f"CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at)",
-        )
+        return self._sql.ddl
 
     def drop_ddl(self) -> tuple[str, ...]:
         """Return idempotent DROP INDEX and DROP TABLE statements for the resolved dialect."""
-        table = self._table_name
-        idx = self._qualified_index_name()
-        if self._dialect == "oracle":
-            idx_sql = _escape_oracle_literal(f"DROP INDEX {idx}")
-            table_sql = _escape_oracle_literal(f"DROP TABLE {table}")
-            return (
-                (
-                    "BEGIN\n"
-                    f"    EXECUTE IMMEDIATE '{idx_sql}';\n"
-                    "EXCEPTION\n"
-                    "    WHEN OTHERS THEN IF SQLCODE != -1418 THEN RAISE; END IF;\n"
-                    "END;"
-                ),
-                (
-                    "BEGIN\n"
-                    f"    EXECUTE IMMEDIATE '{table_sql}';\n"
-                    "EXCEPTION\n"
-                    "    WHEN OTHERS THEN IF SQLCODE != -942 THEN RAISE; END IF;\n"
-                    "END;"
-                ),
-            )
-        if self._dialect == "mysql":
-            return (f"DROP TABLE IF EXISTS {table}",)
-        return (
-            f"DROP INDEX IF EXISTS {idx}",
-            f"DROP TABLE IF EXISTS {table}",
-        )
+        return self._sql.drop_ddl
 
     async def create_table(self) -> None:
         """Execute dialect DDL statements to create the key-value table and expiration index."""
-        if not self._is_async:
-            await run_sync(self._create_table_sync)
-            return
-        async with self._config.provide_session(**self._ddl_session_kwargs()) as driver:
-            for statement in self.ddl():
-                await driver.execute(statement)
-            await self._commit_async(driver)
+        await self._run_statements(tuple((stmt, ()) for stmt in self._sql.ddl), self._ddl_session_kwargs())
 
     async def drop_table(self) -> None:
         """Execute dialect DDL statements to drop the expiration index and key-value table."""
-        if not self._is_async:
-            await run_sync(self._drop_table_sync)
-            return
-        async with self._config.provide_session(**self._ddl_session_kwargs()) as driver:
-            for statement in self.drop_ddl():
-                await driver.execute(statement)
-            await self._commit_async(driver)
+        await self._run_statements(tuple((stmt, ()) for stmt in self._sql.drop_ddl), self._ddl_session_kwargs())
 
     async def get(self, key: str, renew_for: int | float | timedelta | None = None) -> bytes | None:
         """Retrieve value bytes for an unexpired key, optionally sliding its expiration timestamp."""
@@ -224,13 +121,7 @@ class SQLSpecStore:
         """Insert or update a key-value entry with optional TTL expiration."""
         payload = value_to_bytes(value)
         expires_at = self._encode_expires_at(calculate_expires_at(expires_in))
-        if not self._is_async:
-            await run_sync(self._set_sync, key, payload, expires_at)
-            return
-        sql, params = self._set_query(key, payload, expires_at)
-        async with self._config.provide_session(**self._write_session_kwargs()) as driver:
-            await driver.execute(sql, *params)
-            await self._commit_async(driver)
+        await self._run_statements((self._set_query(key, payload, expires_at),), self._write_session_kwargs())
 
     async def set_if_absent(
         self,
@@ -238,57 +129,25 @@ class SQLSpecStore:
         value: str | bytes,
         expires_in: int | float | timedelta | None = None,
     ) -> bool:
-        """Atomically insert or replace an expired key-value entry, returning True when claimed.
-
-        Args:
-            key: Logical key within the table.
-            value: String or byte payload to store.
-            expires_in: Optional positive TTL duration in seconds or as a ``timedelta``.
-
-        Returns:
-            True if the key was absent or expired and the value was stored, False otherwise.
-        """
+        """Atomically insert or replace an expired key-value entry, returning True when claimed."""
         payload = value_to_bytes(value)
         now = datetime.now(UTC)
         expires_at = self._encode_expires_at(calculate_expires_at(expires_in, now))
-        if not self._is_async:
-            return await run_sync(self._set_if_absent_sync, key, payload, expires_at, now)
         statements = self._set_if_absent_queries(key, payload, expires_at, now)
-        async with self._config.provide_session(**self._write_session_kwargs()) as driver:
-            result: Any = None
-            for sql, params in statements:
-                result = await driver.execute(sql, *params)
-            await self._commit_async(driver)
-        return _extract_row_count(result) > 0
+        return _extract_row_count(await self._run_statements(statements, self._write_session_kwargs())) > 0
 
     async def delete(self, key: str) -> None:
         """Delete the entry associated with ``key`` if present."""
-        if not self._is_async:
-            await run_sync(self._delete_sync, key)
-            return
-        sql, params = self._delete_query(key)
-        async with self._config.provide_session(**self._write_session_kwargs()) as driver:
-            await driver.execute(sql, *params)
-            await self._commit_async(driver)
+        await self._run_statements((self._delete_query(key),), self._write_session_kwargs())
 
     async def delete_all(self) -> None:
         """Delete all entries stored in this table."""
-        if not self._is_async:
-            await run_sync(self._delete_all_sync)
-            return
-        sql, params = self._delete_all_query()
-        async with self._config.provide_session(**self._write_session_kwargs()) as driver:
-            await driver.execute(sql, *params)
-            await self._commit_async(driver)
+        await self._run_statements((self._delete_all_query(),), self._write_session_kwargs())
 
     async def exists(self, key: str) -> bool:
         """Return True when ``key`` exists and has not expired."""
-        if not self._is_async:
-            return await run_sync(self._exists_sync, key)
         now = datetime.now(UTC)
-        sql, params = self._exists_query(key, now)
-        async with self._config.provide_session(**self._read_session_kwargs()) as driver:
-            row = await driver.select_one_or_none(sql, *params)
+        row = await self._select_one_or_none(*self._exists_query(key, now))
         if row is None:
             return False
         expires_dt = ensure_utc(_row_value(row, "expires_at", 0))
@@ -296,30 +155,14 @@ class SQLSpecStore:
 
     async def expires_in(self, key: str) -> int | None:
         """Return remaining lifetime in whole seconds (>= 0), or None when absent, expired, or permanent."""
-        if not self._is_async:
-            return await run_sync(self._expires_in_sync, key)
-        now = datetime.now(UTC)
-        sql, params = self._expires_in_query(key, now)
-        async with self._config.provide_session(**self._read_session_kwargs()) as driver:
-            row = await driver.select_one_or_none(sql, *params)
-        if row is None:
-            return None
-        expires_dt = ensure_utc(_row_value(row, "expires_at", 0))
-        if expires_dt is None:
-            return None
-        remaining = (expires_dt - datetime.now(UTC)).total_seconds()
-        if remaining <= 0:
-            return None
-        return int(remaining)
+        row = await self._select_one_or_none(*self._expires_in_query(key, datetime.now(UTC)))
+        return _remaining_seconds(row)
 
     async def delete_expired(self) -> int:
         """Delete all expired rows and return the number of rows removed."""
-        if not self._is_async:
-            return await run_sync(self._delete_expired_sync)
-        sql, params = self._delete_expired_query(datetime.now(UTC))
-        async with self._config.provide_session(**self._write_session_kwargs()) as driver:
-            result = await driver.execute(sql, *params)
-            await self._commit_async(driver)
+        result = await self._run_statements(
+            (self._delete_expired_query(datetime.now(UTC)),), self._write_session_kwargs()
+        )
         return _extract_row_count(result)
 
     async def aclose(self) -> None:
@@ -329,174 +172,49 @@ class SQLSpecStore:
         """Alias for ``aclose()``."""
         await self.aclose()
 
-    def _index_name(self) -> str:
-        """Build an unqualified index identifier for ``expires_at``."""
-        bare = self._table_name.replace(".", "_")
-        return f"idx_{bare}_expires_at"
-
-    def _qualified_index_name(self) -> str:
-        """Build a schema-qualified index identifier when ``table_name`` includes a schema."""
-        idx = self._index_name()
-        if "." in self._table_name:
-            schema, _dot, _bare = self._table_name.rpartition(".")
-            return f"{schema}.{idx}"
-        return idx
-
     def _ddl_session_kwargs(self) -> dict[str, Any]:
-        if self._supports_spanner_session_kwargs:
-            return {"transaction": False}
-        return {}
+        return {"transaction": False} if self._supports_spanner_session_kwargs else {}
 
     def _read_session_kwargs(self) -> dict[str, Any]:
-        if self._supports_spanner_session_kwargs:
-            return {"transaction": False, "read_only": True}
-        return {}
+        return {"transaction": False, "read_only": True} if self._supports_spanner_session_kwargs else {}
 
     def _write_session_kwargs(self) -> dict[str, Any]:
-        if self._supports_spanner_session_kwargs:
-            return {"transaction": True}
-        return {}
+        return {"transaction": True} if self._supports_spanner_session_kwargs else {}
 
     def _encode_expires_at(self, expires_at: datetime | None) -> Any:
         if expires_at is None:
             return None
         utc_dt = expires_at.astimezone(UTC) if expires_at.tzinfo is not None else expires_at.replace(tzinfo=UTC)
-        if self._dialect == "sqlite":
+        mode = self._spec.timestamp_mode
+        if mode == "timestamp":
             return utc_dt.timestamp()
-        if self._dialect == "mysql":
+        if mode == "naive_utc":
             return utc_dt.replace(tzinfo=None)
-        if self._dialect in {"spanner", "spangres"}:
+        if mode == "iso":
             return utc_dt.isoformat()
         return utc_dt
 
     def _get_query(self, key: str, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        table = self._table_name
-        if self._dialect == "sqlite":
-            return (
-                f'SELECT value, expires_at FROM {table} WHERE "key" = ? AND (expires_at IS NULL OR expires_at > ?)',
-                (key, now.timestamp()),
-            )
-        if self._dialect == "postgres":
-            return (
-                f"SELECT value, expires_at FROM {table} WHERE key = $1 AND (expires_at IS NULL OR expires_at > $2)",
-                (key, now),
-            )
-        if self._dialect == "oracle":
-            return (
-                f"SELECT value, expires_at FROM {table} WHERE key = :key AND (expires_at IS NULL OR expires_at > :now)",
-                ({"key": key, "now": now},),
-            )
-        if self._dialect in {"spanner", "spangres"}:
-            return (
-                f"SELECT value, expires_at FROM {table} WHERE key = @key AND (expires_at IS NULL OR expires_at > @now)",
-                ({"key": key, "now": now.isoformat()},),
-            )
-        if self._dialect == "mysql":
-            return (
-                f"SELECT value, expires_at FROM {table} WHERE `key` = ? AND (expires_at IS NULL OR expires_at > ?)",
-                (key, now.replace(tzinfo=None)),
-            )
-        return (
-            f'SELECT value, expires_at FROM {table} WHERE "key" = ? AND (expires_at IS NULL OR expires_at > ?)',
-            (key, now),
-        )
+        encoded_now = self._encode_expires_at(now)
+        params: tuple[Any, ...] = ({"key": key, "now": encoded_now},) if self._spec.named_params else (key, encoded_now)
+        return self._sql.get, params
 
     def _renew_query(self, key: str, encoded_expires_at: Any, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        table = self._table_name
-        if self._dialect == "sqlite":
-            return (
-                f'UPDATE {table} SET expires_at = ? WHERE "key" = ? AND (expires_at IS NULL OR expires_at > ?)',
-                (encoded_expires_at, key, now.timestamp()),
-            )
-        if self._dialect == "postgres":
-            return (
-                f"UPDATE {table} SET expires_at = $1 WHERE key = $2 AND (expires_at IS NULL OR expires_at > $3)",
-                (encoded_expires_at, key, now),
-            )
-        if self._dialect == "oracle":
-            return (
-                f"UPDATE {table} SET expires_at = :expires_at WHERE key = :key AND (expires_at IS NULL OR expires_at > :now)",
-                ({"expires_at": encoded_expires_at, "key": key, "now": now},),
-            )
-        if self._dialect in {"spanner", "spangres"}:
-            return (
-                f"UPDATE {table} SET expires_at = @expires_at WHERE key = @key AND (expires_at IS NULL OR expires_at > @now)",
-                ({"expires_at": encoded_expires_at, "key": key, "now": now.isoformat()},),
-            )
-        if self._dialect == "mysql":
-            return (
-                f"UPDATE {table} SET expires_at = ? WHERE `key` = ? AND (expires_at IS NULL OR expires_at > ?)",
-                (encoded_expires_at, key, now.replace(tzinfo=None)),
-            )
-        return (
-            f'UPDATE {table} SET expires_at = ? WHERE "key" = ? AND (expires_at IS NULL OR expires_at > ?)',
-            (encoded_expires_at, key, now),
+        encoded_now = self._encode_expires_at(now)
+        params: tuple[Any, ...] = (
+            ({"expires_at": encoded_expires_at, "key": key, "now": encoded_now},)
+            if self._spec.named_params
+            else (encoded_expires_at, key, encoded_now)
         )
+        return self._sql.renew, params
 
     def _set_query(self, key: str, value: bytes, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        table = self._table_name
-        if self._dialect == "sqlite":
-            return (
-                (
-                    f'INSERT INTO {table} ("key", value, expires_at) VALUES (?, ?, ?) '
-                    'ON CONFLICT("key") DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at'
-                ),
-                (key, value, encoded_expires_at),
-            )
-        if self._dialect == "postgres":
-            return (
-                (
-                    f"INSERT INTO {table} (key, value, expires_at) VALUES ($1, $2, $3) "
-                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at"
-                ),
-                (key, value, encoded_expires_at),
-            )
-        if self._dialect == "oracle":
-            return (
-                (
-                    f"MERGE INTO {table} target "
-                    "USING (SELECT :key AS key, :value AS value, :expires_at AS expires_at FROM DUAL) src "
-                    "ON (target.key = src.key) "
-                    "WHEN MATCHED THEN UPDATE SET target.value = src.value, target.expires_at = src.expires_at "
-                    "WHEN NOT MATCHED THEN INSERT (key, value, expires_at) VALUES (src.key, src.value, src.expires_at)"
-                ),
-                ({"key": key, "value": value, "expires_at": encoded_expires_at},),
-            )
-        if self._dialect == "spanner":
-            return (
-                (
-                    f"MERGE INTO {table} AS target "
-                    "USING (SELECT @key AS key, @value AS value, @expires_at AS expires_at) AS source "
-                    "ON target.key = source.key "
-                    "WHEN MATCHED THEN UPDATE SET value = source.value, expires_at = source.expires_at "
-                    "WHEN NOT MATCHED THEN INSERT (key, value, expires_at) "
-                    "VALUES (source.key, source.value, source.expires_at)"
-                ),
-                ({"key": key, "value": value, "expires_at": encoded_expires_at},),
-            )
-        if self._dialect == "spangres":
-            return (
-                (
-                    f"INSERT INTO {table} (key, value, expires_at) VALUES (@key, @value, @expires_at) "
-                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at"
-                ),
-                ({"key": key, "value": value, "expires_at": encoded_expires_at},),
-            )
-        if self._dialect == "mysql":
-            return (
-                (
-                    f"INSERT INTO {table} (`key`, value, expires_at) VALUES (?, ?, ?) "
-                    "ON DUPLICATE KEY UPDATE value = VALUES(value), expires_at = VALUES(expires_at)"
-                ),
-                (key, value, encoded_expires_at),
-            )
-        return (
-            (
-                f'INSERT INTO {table} ("key", value, expires_at) VALUES (?, ?, ?) '
-                'ON CONFLICT ("key") DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at'
-            ),
-            (key, value, encoded_expires_at),
+        params: tuple[Any, ...] = (
+            ({"key": key, "value": value, "expires_at": encoded_expires_at},)
+            if self._spec.named_params
+            else (key, value, encoded_expires_at)
         )
+        return self._sql.set, params
 
     def _set_if_absent_queries(
         self,
@@ -506,166 +224,44 @@ class SQLSpecStore:
         now: datetime,
     ) -> tuple[tuple[str, tuple[Any, ...]], ...]:
         """Build dialect-specific atomic insert-if-absent-or-expired SQL statement sequences."""
-        table = self._table_name
-        if self._dialect == "sqlite":
+        encoded_now = self._encode_expires_at(now)
+        statements = self._sql.set_if_absent
+        if len(statements) == 2:
+            if self._spec.named_params:
+                return (
+                    (statements[0], ({"key": key, "now": encoded_now},)),
+                    (statements[1], ({"key": key, "value": value, "expires_at": encoded_expires_at},)),
+                )
             return (
-                (
-                    (
-                        f'INSERT INTO {table} AS target ("key", value, expires_at) VALUES (?, ?, ?) '
-                        'ON CONFLICT("key") DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at '
-                        "WHERE target.expires_at IS NOT NULL AND target.expires_at <= ?"
-                    ),
-                    (key, value, encoded_expires_at, now.timestamp()),
-                ),
+                (statements[0], (key, encoded_now)),
+                (statements[1], (key, value, encoded_expires_at)),
             )
-        if self._dialect == "postgres":
-            return (
-                (
-                    (
-                        f"INSERT INTO {table} AS target (key, value, expires_at) VALUES ($1, $2, $3) "
-                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at "
-                        "WHERE target.expires_at IS NOT NULL AND target.expires_at <= $4"
-                    ),
-                    (key, value, encoded_expires_at, now),
-                ),
-            )
-        if self._dialect == "oracle":
-            return (
-                (
-                    (
-                        f"MERGE INTO {table} target "
-                        "USING (SELECT :key AS key, :value AS value, :expires_at AS expires_at, :now AS now_ts FROM DUAL) src "
-                        "ON (target.key = src.key) "
-                        "WHEN MATCHED THEN UPDATE SET target.value = src.value, target.expires_at = src.expires_at "
-                        "WHERE target.expires_at IS NOT NULL AND target.expires_at <= src.now_ts "
-                        "WHEN NOT MATCHED THEN INSERT (key, value, expires_at) VALUES (src.key, src.value, src.expires_at)"
-                    ),
-                    ({"key": key, "value": value, "expires_at": encoded_expires_at, "now": now},),
-                ),
-            )
-        if self._dialect == "spanner":
-            return (
-                (
-                    (
-                        f"MERGE INTO {table} AS target "
-                        "USING (SELECT @key AS key, @value AS value, @expires_at AS expires_at, @now AS now_ts) AS source "
-                        "ON target.key = source.key "
-                        "WHEN MATCHED AND target.expires_at IS NOT NULL AND target.expires_at <= source.now_ts THEN "
-                        "UPDATE SET value = source.value, expires_at = source.expires_at "
-                        "WHEN NOT MATCHED THEN INSERT (key, value, expires_at) "
-                        "VALUES (source.key, source.value, source.expires_at)"
-                    ),
-                    ({"key": key, "value": value, "expires_at": encoded_expires_at, "now": now.isoformat()},),
-                ),
-            )
-        if self._dialect == "spangres":
-            return (
-                (
-                    f"DELETE FROM {table} WHERE key = @key AND expires_at IS NOT NULL AND expires_at <= @now",
-                    ({"key": key, "now": now.isoformat()},),
-                ),
-                (
-                    (
-                        f"INSERT INTO {table} (key, value, expires_at) VALUES (@key, @value, @expires_at) "
-                        "ON CONFLICT (key) DO NOTHING"
-                    ),
-                    ({"key": key, "value": value, "expires_at": encoded_expires_at},),
-                ),
-            )
-        if self._dialect == "mysql":
-            return (
-                (
-                    f"DELETE FROM {table} WHERE `key` = ? AND expires_at IS NOT NULL AND expires_at <= ?",
-                    (key, now.replace(tzinfo=None)),
-                ),
-                (
-                    f"INSERT IGNORE INTO {table} (`key`, value, expires_at) VALUES (?, ?, ?)",
-                    (key, value, encoded_expires_at),
-                ),
-            )
-        return (
-            (
-                (
-                    f'INSERT INTO {table} AS target ("key", value, expires_at) VALUES (?, ?, ?) '
-                    'ON CONFLICT ("key") DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at '
-                    "WHERE target.expires_at IS NOT NULL AND target.expires_at <= ?"
-                ),
-                (key, value, encoded_expires_at, now),
-            ),
+        params: tuple[Any, ...] = (
+            ({"key": key, "value": value, "expires_at": encoded_expires_at, "now": encoded_now},)
+            if self._spec.named_params
+            else (key, value, encoded_expires_at, encoded_now)
         )
+        return ((statements[0], params),)
 
     def _delete_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        table = self._table_name
-        if self._dialect == "postgres":
-            return f"DELETE FROM {table} WHERE key = $1", (key,)
-        if self._dialect == "oracle":
-            return f"DELETE FROM {table} WHERE key = :key", ({"key": key},)
-        if self._dialect in {"spanner", "spangres"}:
-            return f"DELETE FROM {table} WHERE key = @key", ({"key": key},)
-        if self._dialect == "mysql":
-            return f"DELETE FROM {table} WHERE `key` = ?", (key,)
-        return f'DELETE FROM {table} WHERE "key" = ?', (key,)
+        params: tuple[Any, ...] = ({"key": key},) if self._spec.named_params else (key,)
+        return self._sql.delete, params
 
     def _delete_all_query(self) -> tuple[str, tuple[Any, ...]]:
-        table = self._table_name
-        if self._dialect in {"spanner", "spangres"}:
-            return f"DELETE FROM {table} WHERE TRUE", ()
-        return f"DELETE FROM {table}", ()
+        return self._sql.delete_all, ()
 
     def _exists_query(self, key: str, now: datetime) -> tuple[str, tuple[Any, ...]]:
         return self._expires_in_query(key, now)
 
     def _expires_in_query(self, key: str, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        table = self._table_name
-        if self._dialect == "sqlite":
-            return (
-                f'SELECT expires_at FROM {table} WHERE "key" = ? AND (expires_at IS NULL OR expires_at > ?)',
-                (key, now.timestamp()),
-            )
-        if self._dialect == "postgres":
-            return (
-                f"SELECT expires_at FROM {table} WHERE key = $1 AND (expires_at IS NULL OR expires_at > $2)",
-                (key, now),
-            )
-        if self._dialect == "oracle":
-            return (
-                f"SELECT expires_at FROM {table} WHERE key = :key AND (expires_at IS NULL OR expires_at > :now)",
-                ({"key": key, "now": now},),
-            )
-        if self._dialect in {"spanner", "spangres"}:
-            return (
-                f"SELECT expires_at FROM {table} WHERE key = @key AND (expires_at IS NULL OR expires_at > @now)",
-                ({"key": key, "now": now.isoformat()},),
-            )
-        if self._dialect == "mysql":
-            return (
-                f"SELECT expires_at FROM {table} WHERE `key` = ? AND (expires_at IS NULL OR expires_at > ?)",
-                (key, now.replace(tzinfo=None)),
-            )
-        return (
-            f'SELECT expires_at FROM {table} WHERE "key" = ? AND (expires_at IS NULL OR expires_at > ?)',
-            (key, now),
-        )
+        encoded_now = self._encode_expires_at(now)
+        params: tuple[Any, ...] = ({"key": key, "now": encoded_now},) if self._spec.named_params else (key, encoded_now)
+        return self._sql.expires_in, params
 
     def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        table = self._table_name
-        if self._dialect == "sqlite":
-            return f"DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= ?", (now.timestamp(),)
-        if self._dialect == "postgres":
-            return f"DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= $1", (now,)
-        if self._dialect == "oracle":
-            return f"DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= :now", ({"now": now},)
-        if self._dialect in {"spanner", "spangres"}:
-            return (
-                f"DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= @now",
-                ({"now": now.isoformat()},),
-            )
-        if self._dialect == "mysql":
-            return (
-                f"DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= ?",
-                (now.replace(tzinfo=None),),
-            )
-        return f"DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= ?", (now,)
+        encoded_now = self._encode_expires_at(now)
+        params: tuple[Any, ...] = ({"now": encoded_now},) if self._spec.named_params else (encoded_now,)
+        return self._sql.delete_expired, params
 
     async def _commit_async(self, driver: Any) -> None:
         if self._dialect in {"spanner", "spangres"}:
@@ -683,17 +279,41 @@ class SQLSpecStore:
         if callable(commit_fn):
             commit_fn()
 
-    def _create_table_sync(self) -> None:
-        with self._config.provide_session(**self._ddl_session_kwargs()) as driver:
-            for statement in self.ddl():
-                driver.execute(statement)
-            self._commit_sync(driver)
+    async def _run_statements(
+        self,
+        statements: tuple[tuple[str, tuple[Any, ...]], ...],
+        session_kwargs: dict[str, Any],
+    ) -> Any:
+        if not self._is_async:
+            return await run_sync(self._run_statements_sync, statements, session_kwargs)
+        result: Any = None
+        async with self._config.provide_session(**session_kwargs) as driver:
+            for sql, params in statements:
+                result = await driver.execute(sql, *params)
+            await self._commit_async(driver)
+        return result
 
-    def _drop_table_sync(self) -> None:
-        with self._config.provide_session(**self._ddl_session_kwargs()) as driver:
-            for statement in self.drop_ddl():
-                driver.execute(statement)
+    def _run_statements_sync(
+        self,
+        statements: tuple[tuple[str, tuple[Any, ...]], ...],
+        session_kwargs: dict[str, Any],
+    ) -> Any:
+        result: Any = None
+        with self._config.provide_session(**session_kwargs) as driver:
+            for sql, params in statements:
+                result = driver.execute(sql, *params)
             self._commit_sync(driver)
+        return result
+
+    async def _select_one_or_none(self, sql: str, params: tuple[Any, ...]) -> Any:
+        if not self._is_async:
+            return await run_sync(self._select_one_or_none_sync, sql, params)
+        async with self._config.provide_session(**self._read_session_kwargs()) as driver:
+            return await driver.select_one_or_none(sql, *params)
+
+    def _select_one_or_none_sync(self, sql: str, params: tuple[Any, ...]) -> Any:
+        with self._config.provide_session(**self._read_session_kwargs()) as driver:
+            return driver.select_one_or_none(sql, *params)
 
     def _get_sync(self, key: str, renew_for: int | float | timedelta | None = None) -> bytes | None:
         if renew_for is not None:
@@ -715,65 +335,298 @@ class SQLSpecStore:
                 self._commit_sync(driver)
             return coerce_bytes(_row_value(row, "value", 0))
 
-    def _set_sync(self, key: str, payload: bytes, expires_at: Any) -> None:
-        sql, params = self._set_query(key, payload, expires_at)
-        with self._config.provide_session(**self._write_session_kwargs()) as driver:
-            driver.execute(sql, *params)
-            self._commit_sync(driver)
 
-    def _set_if_absent_sync(self, key: str, payload: bytes, expires_at: Any, now: datetime) -> bool:
-        statements = self._set_if_absent_queries(key, payload, expires_at, now)
-        with self._config.provide_session(**self._write_session_kwargs()) as driver:
-            result: Any = None
-            for sql, params in statements:
-                result = driver.execute(sql, *params)
-            self._commit_sync(driver)
-        return _extract_row_count(result) > 0
+class _DialectSpec(msgspec.Struct, frozen=True):
+    """Declarative SQL templates and parameter conventions for one SQLSpecStore dialect."""
 
-    def _delete_sync(self, key: str) -> None:
-        sql, params = self._delete_query(key)
-        with self._config.provide_session(**self._write_session_kwargs()) as driver:
-            driver.execute(sql, *params)
-            self._commit_sync(driver)
+    named_params: bool
+    timestamp_mode: _TimestampMode
+    key_col: str
+    ddl_templates: tuple[str, ...]
+    drop_templates: tuple[str, ...]
+    set_sql: str
+    set_if_absent_sql: tuple[str, ...]
+    p_key: str = "?"
+    p_now_2: str = "?"
+    p_now_1: str = "?"
+    p_renew_exp: str = "?"
+    p_renew_key: str = "?"
+    p_renew_now: str = "?"
+    delete_all_where_true: bool = False
 
-    def _delete_all_sync(self) -> None:
-        sql, params = self._delete_all_query()
-        with self._config.provide_session(**self._write_session_kwargs()) as driver:
-            driver.execute(sql, *params)
-            self._commit_sync(driver)
 
-    def _exists_sync(self, key: str) -> bool:
-        now = datetime.now(UTC)
-        sql, params = self._exists_query(key, now)
-        with self._config.provide_session(**self._read_session_kwargs()) as driver:
-            row = driver.select_one_or_none(sql, *params)
-        if row is None:
-            return False
-        expires_dt = ensure_utc(_row_value(row, "expires_at", 0))
-        return expires_dt is None or expires_dt > now
+class _PreparedStoreSQL(msgspec.Struct, frozen=True):
+    """Table-bound SQL strings pre-formatted once during ``SQLSpecStore.__init__``."""
 
-    def _expires_in_sync(self, key: str) -> int | None:
-        now = datetime.now(UTC)
-        sql, params = self._expires_in_query(key, now)
-        with self._config.provide_session(**self._read_session_kwargs()) as driver:
-            row = driver.select_one_or_none(sql, *params)
-        if row is None:
-            return None
-        expires_dt = ensure_utc(_row_value(row, "expires_at", 0))
-        if expires_dt is None:
-            return None
-        remaining = (expires_dt - datetime.now(UTC)).total_seconds()
-        if remaining <= 0:
-            return None
-        return int(remaining)
+    ddl: tuple[str, ...]
+    drop_ddl: tuple[str, ...]
+    get: str
+    renew: str
+    set: str
+    set_if_absent: tuple[str, ...]
+    delete: str
+    delete_all: str
+    expires_in: str
+    delete_expired: str
 
-    def _delete_expired_sync(self) -> int:
-        sql, params = self._delete_expired_query(datetime.now(UTC))
-        with self._config.provide_session(**self._write_session_kwargs()) as driver:
-            result = driver.execute(sql, *params)
-            self._commit_sync(driver)
-        return _extract_row_count(result)
 
+def _compile_store_sql(spec: _DialectSpec, table_name: str) -> _PreparedStoreSQL:
+    bare_table = table_name.rpartition(".")[2] if "." in table_name else table_name
+    idx = f"idx_{table_name.replace('.', '_')}_expires_at"
+    qualified_idx = f"{table_name.rpartition('.')[0]}.{idx}" if "." in table_name else idx
+    fmt = {
+        "table": table_name,
+        "bare_table": bare_table,
+        "idx": idx,
+        "qualified_idx": qualified_idx,
+        "esc_table": table_name.replace("'", "''"),
+        "esc_idx": idx.replace("'", "''"),
+        "esc_qualified_idx": qualified_idx.replace("'", "''"),
+    }
+    key_col = spec.key_col
+    where_live = f"WHERE {key_col} = {spec.p_key} AND (expires_at IS NULL OR expires_at > {spec.p_now_2})"
+    return _PreparedStoreSQL(
+        ddl=tuple(stmt.format(**fmt) for stmt in spec.ddl_templates),
+        drop_ddl=tuple(stmt.format(**fmt) for stmt in spec.drop_templates),
+        get=f"SELECT value, expires_at FROM {table_name} {where_live}",
+        renew=(
+            f"UPDATE {table_name} SET expires_at = {spec.p_renew_exp} "
+            f"WHERE {key_col} = {spec.p_renew_key} AND (expires_at IS NULL OR expires_at > {spec.p_renew_now})"
+        ),
+        set=spec.set_sql.format(**fmt),
+        set_if_absent=tuple(stmt.format(**fmt) for stmt in spec.set_if_absent_sql),
+        delete=f"DELETE FROM {table_name} WHERE {key_col} = {spec.p_key}",
+        delete_all=f"DELETE FROM {table_name} WHERE TRUE"
+        if spec.delete_all_where_true
+        else f"DELETE FROM {table_name}",
+        expires_in=f"SELECT expires_at FROM {table_name} {where_live}",
+        delete_expired=f"DELETE FROM {table_name} WHERE expires_at IS NOT NULL AND expires_at <= {spec.p_now_1}",
+    )
+
+
+_STANDARD_DROP_DDL: tuple[str, ...] = ("DROP INDEX IF EXISTS {qualified_idx}", "DROP TABLE IF EXISTS {table}")
+
+_DIALECT_SPECS: dict[SQLSpecStoreDialect, _DialectSpec] = {
+    "sqlite": _DialectSpec(
+        named_params=False,
+        timestamp_mode="timestamp",
+        key_col='"key"',
+        ddl_templates=(
+            'CREATE TABLE IF NOT EXISTS {table} ("key" TEXT PRIMARY KEY, value BLOB NOT NULL, expires_at REAL)',
+            "CREATE INDEX IF NOT EXISTS {qualified_idx} ON {bare_table} (expires_at) WHERE expires_at IS NOT NULL",
+        ),
+        drop_templates=_STANDARD_DROP_DDL,
+        set_sql=(
+            'INSERT INTO {table} ("key", value, expires_at) VALUES (?, ?, ?) '
+            'ON CONFLICT("key") DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at'
+        ),
+        set_if_absent_sql=(
+            (
+                'INSERT INTO {table} AS target ("key", value, expires_at) VALUES (?, ?, ?) '
+                'ON CONFLICT("key") DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at '
+                "WHERE target.expires_at IS NOT NULL AND target.expires_at <= ?"
+            ),
+        ),
+    ),
+    "postgres": _DialectSpec(
+        named_params=False,
+        timestamp_mode="utc",
+        key_col="key",
+        ddl_templates=(
+            "CREATE TABLE IF NOT EXISTS {table} (key VARCHAR(255) PRIMARY KEY, value BYTEA NOT NULL, expires_at TIMESTAMPTZ)",
+            "CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at) WHERE expires_at IS NOT NULL",
+        ),
+        drop_templates=_STANDARD_DROP_DDL,
+        set_sql=(
+            "INSERT INTO {table} (key, value, expires_at) VALUES ($1, $2, $3) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at"
+        ),
+        set_if_absent_sql=(
+            (
+                "INSERT INTO {table} AS target (key, value, expires_at) VALUES ($1, $2, $3) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at "
+                "WHERE target.expires_at IS NOT NULL AND target.expires_at <= $4"
+            ),
+        ),
+        p_key="$1",
+        p_now_2="$2",
+        p_now_1="$1",
+        p_renew_exp="$1",
+        p_renew_key="$2",
+        p_renew_now="$3",
+    ),
+    "oracle": _DialectSpec(
+        named_params=True,
+        timestamp_mode="utc",
+        key_col="key",
+        ddl_templates=(
+            (
+                "BEGIN\n"
+                "    EXECUTE IMMEDIATE 'CREATE TABLE {esc_table} (key VARCHAR2(255) PRIMARY KEY, "
+                "value BLOB NOT NULL, expires_at TIMESTAMP WITH TIME ZONE)';\n"
+                "EXCEPTION\n"
+                "    WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF;\n"
+                "END;"
+            ),
+            (
+                "BEGIN\n"
+                "    EXECUTE IMMEDIATE 'CREATE INDEX {esc_idx} ON {esc_table} (expires_at)';\n"
+                "EXCEPTION\n"
+                "    WHEN OTHERS THEN IF SQLCODE NOT IN (-955, -1408) THEN RAISE; END IF;\n"
+                "END;"
+            ),
+        ),
+        drop_templates=(
+            (
+                "BEGIN\n"
+                "    EXECUTE IMMEDIATE 'DROP INDEX {esc_qualified_idx}';\n"
+                "EXCEPTION\n"
+                "    WHEN OTHERS THEN IF SQLCODE != -1418 THEN RAISE; END IF;\n"
+                "END;"
+            ),
+            (
+                "BEGIN\n"
+                "    EXECUTE IMMEDIATE 'DROP TABLE {esc_table}';\n"
+                "EXCEPTION\n"
+                "    WHEN OTHERS THEN IF SQLCODE != -942 THEN RAISE; END IF;\n"
+                "END;"
+            ),
+        ),
+        set_sql=(
+            "MERGE INTO {table} target "
+            "USING (SELECT :key AS key, :value AS value, :expires_at AS expires_at FROM DUAL) src "
+            "ON (target.key = src.key) "
+            "WHEN MATCHED THEN UPDATE SET target.value = src.value, target.expires_at = src.expires_at "
+            "WHEN NOT MATCHED THEN INSERT (key, value, expires_at) VALUES (src.key, src.value, src.expires_at)"
+        ),
+        set_if_absent_sql=(
+            (
+                "MERGE INTO {table} target "
+                "USING (SELECT :key AS key, :value AS value, :expires_at AS expires_at, :now AS now_ts FROM DUAL) src "
+                "ON (target.key = src.key) "
+                "WHEN MATCHED THEN UPDATE SET target.value = src.value, target.expires_at = src.expires_at "
+                "WHERE target.expires_at IS NOT NULL AND target.expires_at <= src.now_ts "
+                "WHEN NOT MATCHED THEN INSERT (key, value, expires_at) VALUES (src.key, src.value, src.expires_at)"
+            ),
+        ),
+        p_key=":key",
+        p_now_2=":now",
+        p_now_1=":now",
+        p_renew_exp=":expires_at",
+        p_renew_key=":key",
+        p_renew_now=":now",
+    ),
+    "spanner": _DialectSpec(
+        named_params=True,
+        timestamp_mode="iso",
+        key_col="key",
+        ddl_templates=(
+            (
+                "CREATE TABLE IF NOT EXISTS {table} ("
+                "key STRING(255) NOT NULL, value BYTES(MAX) NOT NULL, expires_at TIMESTAMP"
+                ") PRIMARY KEY (key), ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))"
+            ),
+            "CREATE NULL_FILTERED INDEX IF NOT EXISTS {idx} ON {table} (expires_at)",
+        ),
+        drop_templates=_STANDARD_DROP_DDL,
+        set_sql=(
+            "MERGE INTO {table} AS target "
+            "USING (SELECT @key AS key, @value AS value, @expires_at AS expires_at) AS source "
+            "ON target.key = source.key "
+            "WHEN MATCHED THEN UPDATE SET value = source.value, expires_at = source.expires_at "
+            "WHEN NOT MATCHED THEN INSERT (key, value, expires_at) VALUES (source.key, source.value, source.expires_at)"
+        ),
+        set_if_absent_sql=(
+            (
+                "MERGE INTO {table} AS target "
+                "USING (SELECT @key AS key, @value AS value, @expires_at AS expires_at, @now AS now_ts) AS source "
+                "ON target.key = source.key "
+                "WHEN MATCHED AND target.expires_at IS NOT NULL AND target.expires_at <= source.now_ts THEN "
+                "UPDATE SET value = source.value, expires_at = source.expires_at "
+                "WHEN NOT MATCHED THEN INSERT (key, value, expires_at) VALUES (source.key, source.value, source.expires_at)"
+            ),
+        ),
+        p_key="@key",
+        p_now_2="@now",
+        p_now_1="@now",
+        p_renew_exp="@expires_at",
+        p_renew_key="@key",
+        p_renew_now="@now",
+        delete_all_where_true=True,
+    ),
+    "spangres": _DialectSpec(
+        named_params=True,
+        timestamp_mode="iso",
+        key_col="key",
+        ddl_templates=(
+            (
+                "CREATE TABLE IF NOT EXISTS {table} ("
+                "key VARCHAR(255) NOT NULL, value BYTEA NOT NULL, expires_at TIMESTAMPTZ, PRIMARY KEY (key)"
+                ") TTL INTERVAL '0 days' ON expires_at"
+            ),
+            "CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at) WHERE expires_at IS NOT NULL",
+        ),
+        drop_templates=_STANDARD_DROP_DDL,
+        set_sql=(
+            "INSERT INTO {table} (key, value, expires_at) VALUES (@key, @value, @expires_at) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at"
+        ),
+        set_if_absent_sql=(
+            "DELETE FROM {table} WHERE key = @key AND expires_at IS NOT NULL AND expires_at <= @now",
+            "INSERT INTO {table} (key, value, expires_at) VALUES (@key, @value, @expires_at) ON CONFLICT (key) DO NOTHING",
+        ),
+        p_key="@key",
+        p_now_2="@now",
+        p_now_1="@now",
+        p_renew_exp="@expires_at",
+        p_renew_key="@key",
+        p_renew_now="@now",
+        delete_all_where_true=True,
+    ),
+    "mysql": _DialectSpec(
+        named_params=False,
+        timestamp_mode="naive_utc",
+        key_col="`key`",
+        ddl_templates=(
+            (
+                "CREATE TABLE IF NOT EXISTS {table} ("
+                "`key` VARCHAR(255) PRIMARY KEY, value LONGBLOB NOT NULL, expires_at DATETIME(6), "
+                "INDEX {idx} (expires_at)"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+            ),
+        ),
+        drop_templates=("DROP TABLE IF EXISTS {table}",),
+        set_sql=(
+            "INSERT INTO {table} (`key`, value, expires_at) VALUES (?, ?, ?) "
+            "ON DUPLICATE KEY UPDATE value = VALUES(value), expires_at = VALUES(expires_at)"
+        ),
+        set_if_absent_sql=(
+            "DELETE FROM {table} WHERE `key` = ? AND expires_at IS NOT NULL AND expires_at <= ?",
+            "INSERT IGNORE INTO {table} (`key`, value, expires_at) VALUES (?, ?, ?)",
+        ),
+    ),
+    "standard": _DialectSpec(
+        named_params=False,
+        timestamp_mode="utc",
+        key_col='"key"',
+        ddl_templates=(
+            'CREATE TABLE IF NOT EXISTS {table} ("key" VARCHAR(255) PRIMARY KEY, value BLOB NOT NULL, expires_at TIMESTAMP)',
+            "CREATE INDEX IF NOT EXISTS {idx} ON {table} (expires_at)",
+        ),
+        drop_templates=_STANDARD_DROP_DDL,
+        set_sql=(
+            'INSERT INTO {table} ("key", value, expires_at) VALUES (?, ?, ?) '
+            'ON CONFLICT ("key") DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at'
+        ),
+        set_if_absent_sql=(
+            (
+                'INSERT INTO {table} AS target ("key", value, expires_at) VALUES (?, ?, ?) '
+                'ON CONFLICT ("key") DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at '
+                "WHERE target.expires_at IS NOT NULL AND target.expires_at <= ?"
+            ),
+        ),
+    ),
+}
 
 _DIALECT_ALIASES: dict[str, SQLSpecStoreDialect] = {
     "sqlite": "sqlite",
@@ -850,26 +703,21 @@ def _accepts_session_kwargs(config: Any) -> bool:
     try:
         return _fn_accepts_session_kwargs(key)
     except TypeError:
-        try:
-            params = inspect.signature(provide_session).parameters
-        except (TypeError, ValueError):
-            return False
-        return "transaction" in params and "read_only" in params
+        return _inspect_session_kwargs(provide_session)
 
 
-@functools.lru_cache(maxsize=128)
-def _fn_accepts_session_kwargs(func: Any) -> bool:
-    """Cached signature probe for Spanner ``transaction`` and ``read_only`` session kwargs."""
+def _inspect_session_kwargs(fn: Any) -> bool:
     try:
-        params = inspect.signature(func).parameters
+        params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
     return "transaction" in params and "read_only" in params
 
 
-def _escape_oracle_literal(statement: str) -> str:
-    """Escape single quotes for embedding a DDL statement inside Oracle ``EXECUTE IMMEDIATE``."""
-    return statement.replace("'", "''")
+@functools.lru_cache(maxsize=128)
+def _fn_accepts_session_kwargs(func: Any) -> bool:
+    """Cached signature probe for Spanner ``transaction`` and ``read_only`` session kwargs."""
+    return _inspect_session_kwargs(func)
 
 
 def _row_value(row: Any, column: str, index: int) -> Any:
@@ -882,6 +730,16 @@ def _row_value(row: Any, column: str, index: int) -> Any:
             return row[upper]
         return None
     return row[index]
+
+
+def _remaining_seconds(row: Any) -> int | None:
+    if row is None:
+        return None
+    expires_dt = ensure_utc(_row_value(row, "expires_at", 0))
+    if expires_dt is None:
+        return None
+    remaining = (expires_dt - datetime.now(UTC)).total_seconds()
+    return int(remaining) if remaining > 0 else None
 
 
 def _extract_row_count(result: Any) -> int:

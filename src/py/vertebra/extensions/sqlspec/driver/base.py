@@ -1,8 +1,6 @@
 """Template-method SQLSpec sync and async driver dispatch bases over Vertebra drivers."""
 
 import contextlib
-import functools
-import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from types import GenericAlias
@@ -11,31 +9,18 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 import msgspec
 
 from vertebra._vertebra import (
-    BigQueryError,
-    BigQueryRowError,
-    ConnectionFailure,
-    DatabaseError,
-    GoogleCloudAuthError,
-    GoogleCloudError,
-    InterfaceError,
-    InternalError,
     NotSupportedError,
-    PoolExhaustedError,
-    ProgrammingError,
-    QueryCancelledError,
     RawJsonResponse,
     RawMsgPackResponse,
-    SerializationFailure,
-    SpannerAbortedError,
-    SpannerError,
 )
-from vertebra._vertebra import DataError as NativeDataError
-from vertebra._vertebra import IntegrityError as NativeIntegrityError
-from vertebra._vertebra import NotFoundError as NativeNotFoundError
-from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver.capabilities import AsyncPipelineCapable, SyncPipelineCapable
 from vertebra.db.rls import TenantPredicate
+from vertebra.extensions.sqlspec.driver._helpers import (
+    callable_accepts_param,
+    is_google_api_exception,
+    map_native_database_exception,
+)
 from vertebra.extensions.sqlspec.driver.config import AsyncAdapterConfig, SyncAdapterConfig
 from vertebra.extensions.sqlspec.driver.contexts import _DriverAsyncCursorContext, _DriverSyncCursorContext
 from vertebra.extensions.sqlspec.statement import native_statement_config
@@ -58,26 +43,12 @@ try:
         SyncRowStream,
         validate_savepoint_name,
     )
+    from sqlspec.driver._common import _CLOSED_CONNECTION
+    from sqlspec.driver._stream import _CLOSED_CONNECTION_MESSAGE
     from sqlspec.exceptions import (
-        CheckViolationError,
-        ConnectionTimeoutError,
-        DatabaseConnectionError,
-        DataError,
-        DeadlockError,
-        DialectNotSupportedError,
-        ForeignKeyViolationError,
         ImproperConfigurationError,
-        IntegrityError,
         NotFoundError,
-        NotNullViolationError,
-        OperationalError,
-        OperationCancelledError,
-        PermissionDeniedError,
-        QueryTimeoutError,
-        SerializationConflictError,
-        SQLParsingError,
         SQLSpecError,
-        UniqueViolationError,
     )
 except ImportError as exc:
     raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
@@ -98,6 +69,7 @@ from vertebra.extensions.sqlspec.driver.projection import (
     WireFormat,
     checked_status,
     hydrate_result,
+    lookup_projection_cache_hit,
     projection_config,
     raw_json_response,
     raw_result,
@@ -201,14 +173,16 @@ def _projection_query(
     prepared = driver.prepare_statement(
         statement, parameters, statement_config=config or driver.statement_config, kwargs=kwargs
     )
+    if not prepared.is_processed:
+        prepared.compile()
     sql, binds = driver._compiled_sql(prepared, prepared.statement_config)
+    if driver._stmt_cache_enabled and type(statement) is str and not kwargs:
+        driver._cache_statement(prepared)
     return prepared, sql, binds
 
 
-def _uses_standard_dispatch(driver: "BaseSyncDriver | BaseAsyncDriver") -> bool:
-    """SQLSpec's cache hook guard omits custom dispatch and result builders."""
-    owner = driver._cache_hit_owner()
-    cls = type(driver)
+def _class_uses_standard_dispatch(cls: type[Any], owner: type[Any]) -> bool:
+    """Return whether ``cls`` preserves every cache-hit hook identity of ``owner``."""
     return (
         cls.build_statement_result is owner.build_statement_result
         and cls.create_execution_result is owner.create_execution_result
@@ -219,19 +193,50 @@ def _uses_standard_dispatch(driver: "BaseSyncDriver | BaseAsyncDriver") -> bool:
     )
 
 
-def _native_projection(driver: "BaseSyncDriver | BaseAsyncDriver", name: str) -> Callable[..., Any] | None:
+def _uses_standard_dispatch(driver: "BaseSyncDriver | BaseAsyncDriver") -> bool:
+    """SQLSpec's cache hook guard omits custom dispatch and result builders."""
+    cls = type(driver)
+    cached = cls._standard_dispatch
+    if cached is not None:
+        return cached
+    result = _class_uses_standard_dispatch(cls, driver._cache_hit_owner())
+    cls._standard_dispatch = result
+    return result
+
+
+def _native_projection(
+    driver: "BaseSyncDriver | BaseAsyncDriver",
+    name: str,
+    bound: Callable[..., Any] | None = None,
+) -> Callable[..., Any] | None:
+    if driver.connection is _CLOSED_CONNECTION:
+        raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
     if not driver._native_projections_enabled or driver._auto_begin_on_write or not driver.observability.is_idle:
         return None
+    if driver.connection is driver._bound_connection:
+        return bound if bound is not None else getattr(driver.connection, name, None)
     return getattr(driver.connection, name, None)
 
 
 def _wire_projection(
-    driver: "BaseSyncDriver | BaseAsyncDriver", format: WireFormat | None, status: int
+    driver: "BaseSyncDriver | BaseAsyncDriver",
+    format: WireFormat | None,
+    status: int,
 ) -> Callable[..., Any] | _WireProjection | None:
     """Use native encoding directly or within SQLSpec dispatch when its lifecycle is active."""
+    if driver.connection is _CLOSED_CONNECTION:
+        raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
     if not driver._native_projections_enabled:
         return None
-    fetch: Callable[..., Any] | None = getattr(driver.connection, _WIRE_METHODS[format], None)
+    if driver.connection is driver._bound_connection:
+        if format is None:
+            fetch: Callable[..., Any] | None = driver._fetch_raw_json_value_fn
+        elif format == "json_bytes":
+            fetch = driver._fetch_json_bytes_fn
+        else:
+            fetch = driver._fetch_msgpack_bytes_fn
+    else:
+        fetch = getattr(driver.connection, _WIRE_METHODS[format], None)
     if fetch is not None and (driver._auto_begin_on_write or not driver.observability.is_idle):
         return _WireProjection(format, checked_status(status))
     return fetch
@@ -241,29 +246,49 @@ def _map_cached_error(exc: Exception, custom_mapper: ExceptionMapper) -> Excepti
     """Map native exceptions from cached executors while preserving existing SQLSpecError values."""
     if isinstance(exc, SQLSpecError):
         return None
-    return custom_mapper(exc) or BaseSyncDriver._map_native_database_exception(exc)
+    return custom_mapper(exc) or map_native_database_exception(exc)
 
 
 class BaseSyncDriver(SyncProjection):
     """Base synchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
 
     __slots__ = (
+        "_bound_connection",
+        "_data_dictionary",
         "_driver_closed",
         "_exception_handler",
+        "_fetch_json_bytes_fn",
+        "_fetch_msgpack_bytes_fn",
+        "_fetch_raw_json_value_fn",
+        "_fetch_structs_fn",
         "_native_projections_enabled",
-        "_raw_select_state",
         "_shared_pool",
     )
 
     dialect: Any = "generic"
+    _cache_hit_supports_list_names: ClassVar[bool] = False
+    _data_dictionary_cls: ClassVar[type[Any] | None] = None
     _enable_raw_select_executor: ClassVar[bool] = False
     _execution_parameter_style: ClassVar[ParameterStyle | None] = None
+    _standard_dispatch: ClassVar[bool | None] = True
+    _SAVEPOINT_SQL: ClassVar[tuple[str, str, str]] = (
+        "SAVEPOINT {name}",
+        "RELEASE SAVEPOINT {name}",
+        "ROLLBACK TO SAVEPOINT {name}",
+    )
     _arrow_execution_options: ClassVar[tuple[str, ...]] = (
         "return_format",
         "native_only",
         "batch_size",
         "arrow_schema",
     )
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if cls._cache_hit_owner is BaseSyncDriver._cache_hit_owner:
+            cls._standard_dispatch = _class_uses_standard_dispatch(cls, BaseSyncDriver)
+        else:
+            cls._standard_dispatch = None
 
     def __init__(
         self,
@@ -279,40 +304,72 @@ class BaseSyncDriver(SyncProjection):
         super().__init__(connection, resolved_cfg, driver_features, observability)
         self._shared_pool: bool = shared_pool
         self._driver_closed: bool = False
-        self._exception_handler: _DeferredSyncExceptionHandler = _DeferredSyncExceptionHandler(self._map_exception)
+        self._data_dictionary: Any = None
+        self._exception_handler: _DeferredSyncExceptionHandler | None = None
+        self._bound_connection: Any = connection
+        self._fetch_structs_fn: Callable[..., Any] | None = None
+        self._fetch_json_bytes_fn: Callable[..., Any] | None = None
+        self._fetch_msgpack_bytes_fn: Callable[..., Any] | None = None
+        self._fetch_raw_json_value_fn: Callable[..., Any] | None = None
         callables = self._cache_hit_callables()
-        self._native_projections_enabled = (
-            callables is not None
-            and _uses_standard_dispatch(self)
-            and self.set_cached_statement_executor(
+        standard_dispatch = _uses_standard_dispatch(self)
+        execute_many_fn: Callable[..., Any] | None = None
+        if callables is not None and standard_dispatch:
+            if type(self).dispatch_execute_many is BaseSyncDriver.dispatch_execute_many:
+                candidate_many = getattr(connection, "execute_many", None)
+                if callable(candidate_many):
+                    execute_many_fn = candidate_many
+            cache_state: _CacheHitState = (
+                callables[0],
+                callables[1],
+                self._map_exception,
+                self._cache_hit_supports_list_names,
+                execute_many_fn,
+                connection,
+            )
+            self._native_projections_enabled = self.set_cached_statement_executor(
                 BaseSyncDriver._run_cached_statement,
-                state=(callables[0], callables[1], self._map_exception),
+                state=cache_state,
                 owner=self._cache_hit_owner(),
             )
-        )
-        self._raw_select_state: Any = None
-        if self._native_projections_enabled and self._enable_raw_select_executor and callables is not None:
-            self._raw_select_executor = BaseSyncDriver._run_raw_select
-            self._raw_select_state = (callables[0], callables[1], self._map_exception)
+        else:
+            self._native_projections_enabled = False
+        if self._native_projections_enabled:
+            self._fetch_structs_fn = getattr(connection, "fetch_structs", None)
+            self._fetch_json_bytes_fn = getattr(connection, "fetch_json_bytes", None)
+            self._fetch_msgpack_bytes_fn = getattr(connection, "fetch_msgpack_bytes", None)
+            self._fetch_raw_json_value_fn = getattr(connection, "fetch_raw_json_value", None)
+            if self._enable_raw_select_executor:
+                self._raw_select_executor = BaseSyncDriver._run_raw_select
+            if execute_many_fn is not None:
+                self._execute_many_hit_executor = BaseSyncDriver._run_cached_execute_many
 
     @property
     def native_driver(self) -> Any:
         """Follow SQLSpec's connection lease, including its closed-session sentinel."""
         return self.connection
 
-    def _statement_cache_size(self) -> int:
-        """Preserve custom execution and result hooks on repeated statements."""
-        return super()._statement_cache_size() if _uses_standard_dispatch(self) else 0
-
     @property
     def data_dictionary(self) -> Any:
         """Return adapter metadata dictionary or `None` when generic."""
-        return None
+        cls = self._data_dictionary_cls
+        if cls is None:
+            return None
+        cached = self._data_dictionary
+        if cached is None:
+            cached = cls()
+            self._data_dictionary = cached
+        return cached
 
     def handle_database_exceptions(self) -> "_DeferredSyncExceptionHandler":
         """Return synchronous deferred exception handler compatible with SQLSpec's dispatcher."""
-        self._exception_handler.pending_exception = None
-        return self._exception_handler
+        handler = self._exception_handler
+        if handler is None:
+            handler = _DeferredSyncExceptionHandler(self._map_exception)
+            self._exception_handler = handler
+        else:
+            handler.pending_exception = None
+        return handler
 
     def with_cursor(self, connection: Any) -> AbstractContextManager[Any]:
         """Return a native cursor context opening one cursor on `connection`."""
@@ -366,54 +423,6 @@ class BaseSyncDriver(SyncProjection):
         sql, params = self._compiled_sql(statement, statement.statement_config)
         return SyncRowStream(_DriverSyncRowSource(self.connection, sql, params or None, chunk_size))
 
-    def _execute_projection(
-        self,
-        statement: "Statement | QueryBuilder",
-        parameters: tuple[Any, ...],
-        statement_config: StatementConfig | None,
-        kwargs: dict[str, Any],
-        return_format: WireFormat | None,
-        json_decode_mode: JsonMode,
-    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
-        if return_format is not None:
-            status = response_status(kwargs)
-            fetch = _wire_projection(self, return_format, status)
-            if fetch is None:
-                config = _json_column_config(self, statement_config, raw=False)
-                result = SyncDriverAdapterBase.execute(
-                    self, statement, *parameters, statement_config=config or statement_config, **kwargs
-                )
-            elif isinstance(fetch, _WireProjection):
-                prepared = fetch.prepare(self, statement, parameters, statement_config, kwargs)
-                result = self.dispatch_statement_execution(prepared, self.connection)
-                encoded: RawJsonResponse | RawMsgPackResponse | None = result.metadata.get("vertebra_wire")
-                if encoded is not None:
-                    return encoded
-            else:
-                _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
-                response: RawJsonResponse | RawMsgPackResponse = self._project(fetch, sql, params, status=status)
-                return response
-            return wire_response(result.get_data() if result.data else [], return_format, status)
-
-        if _native_projection(self, "fetch_raw_json_value") is None:
-            config = _json_column_config(self, statement_config, raw=True)
-            result = SyncDriverAdapterBase.execute(
-                self, statement, *parameters, statement_config=config or statement_config, **kwargs
-            )
-            return result if config is not None else raw_result(result)
-        prepared, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
-        if not prepared.returns_rows():
-            return self.dispatch_statement_execution(prepared, self.connection)
-        rows, names = self._project(self.connection.execute_with_description, sql, params, json_decode_mode="raw")
-        return SQLResult(
-            statement=prepared,
-            data=rows,
-            column_names=list(names),
-            rows_affected=len(rows),
-            row_format="tuple",
-            operation_type=prepared.operation_type,
-        )
-
     def select_raw_json_value(
         self,
         statement: "Statement | QueryBuilder",
@@ -434,40 +443,25 @@ class BaseSyncDriver(SyncProjection):
             return super().select_raw_json_value(
                 statement, *parameters, statement_config=statement_config, response_status=response_status, **kwargs
             )
-        _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
-        response: RawJsonResponse | None = self._project(fetch, sql, params, status=response_status)
+        hit = lookup_projection_cache_hit(
+            self, statement, parameters, statement_config, kwargs, require_returns_rows=True
+        )
+        if hit is not None:
+            sql, seq_params, _ = hit
+            params: Any = seq_params or None
+        else:
+            _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+        try:
+            response: RawJsonResponse | None = fetch(sql, params, status=response_status)
+        except Exception as exc:
+            mapped = _map_cached_error(exc, self._map_exception)
+            if mapped is None:
+                raise
+            raise mapped from exc
         if response is None:
             msg = "No rows found"
             raise NotFoundError(msg)
         return response
-
-    def _select_structs(
-        self,
-        statement: "Statement | QueryBuilder",
-        parameters: tuple[Any, ...],
-        config: StatementConfig | None,
-        kwargs: dict[str, Any],
-        schema_type: type[Any],
-        mode: JsonMode,
-        *,
-        one: bool,
-        optional: bool,
-    ) -> Any:
-        validate_projection(None, mode)
-        fetch = _native_projection(self, "fetch_structs")
-        if fetch is None:
-            result = self.execute(statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs)
-            return hydrate_result(result, schema_type, one=one, optional=optional)
-        _, sql, params = _projection_query(self, statement, parameters, config, kwargs)
-        rows = self._project(fetch, sql, params, schema_type, json_decode_mode=mode)
-        return single_row(rows, optional=optional) if one else rows
-
-    def _project(self, fetch: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        handler = self.handle_database_exceptions()
-        with handler:
-            return fetch(*args, **kwargs)
-        self._check_pending_exception(handler)
-        return None
 
     def execute_many(
         self,
@@ -513,18 +507,37 @@ class BaseSyncDriver(SyncProjection):
         **kwargs: Any,
     ) -> ArrowResult:
         """Execute a query returning zero-copy `ArrowCursor` / PyArrow structures wrapped in `ArrowResult`."""
+        if self.connection is _CLOSED_CONNECTION:
+            raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
         arrow_fn = getattr(self.connection, "select_to_arrow", None)
         if callable(arrow_fn):
-            sql_statement = self.prepare_statement(
-                statement,
-                parameters,
-                statement_config=statement_config or self.statement_config,
-                kwargs=kwargs,
+            hit = lookup_projection_cache_hit(
+                self, statement, parameters, statement_config, kwargs, require_returns_rows=True
             )
-            if not sql_statement.is_processed:
-                sql_statement.compile()
-            sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
-            params = compiled_params or None
+            if hit is not None:
+                sql, seq_params, cached = hit
+                params: Any = seq_params or None
+                sql_statement = self._cached_statement(
+                    cast("str", statement),
+                    seq_params,
+                    cached,
+                    seq_params,
+                    params_are_simple=True,
+                    compiled_sql=sql,
+                )
+            else:
+                sql_statement = self.prepare_statement(
+                    statement,
+                    parameters,
+                    statement_config=statement_config or self.statement_config,
+                    kwargs=kwargs,
+                )
+                if not sql_statement.is_processed:
+                    sql_statement.compile()
+                sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
+                if self._stmt_cache_enabled and type(statement) is str and not kwargs:
+                    self._cache_statement(sql_statement)
+                params = compiled_params or None
             arrow_options = self._arrow_call_options(arrow_fn, batch_size)
             raw = arrow_fn(sql, params, **arrow_options) if params is not None else arrow_fn(sql, **arrow_options)
             arrow_data: Any = None
@@ -595,18 +608,34 @@ class BaseSyncDriver(SyncProjection):
         **kwargs: Any,
     ) -> Iterator[Any]:
         """Yield Arrow record batches or dict chunks from the wrapped synchronous Vertebra driver."""
+        if self.connection is _CLOSED_CONNECTION:
+            raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
+        stream_fn = getattr(self.connection, "stream_arrow_batches", None)
+        if callable(stream_fn):
+            hit = lookup_projection_cache_hit(
+                self, statement, parameters, statement_config, kwargs, require_returns_rows=True
+            )
+            if hit is not None:
+                sql, seq_params, _ = hit
+                yield from cast("Iterator[Any]", stream_fn(sql, seq_params or None, batch_size=batch_size))
+                return
+            sql_statement = self.prepare_statement(
+                statement,
+                parameters,
+                statement_config=statement_config or self.statement_config,
+                kwargs=kwargs,
+            )
+            sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
+            if self._stmt_cache_enabled and type(statement) is str and not kwargs:
+                self._cache_statement(sql_statement)
+            yield from cast("Iterator[Any]", stream_fn(sql, compiled_params or None, batch_size=batch_size))
+            return
         sql_statement = self.prepare_statement(
             statement,
             parameters,
             statement_config=statement_config or self.statement_config,
             kwargs=kwargs,
         )
-        sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
-        params = compiled_params or None
-        stream_fn = getattr(self.connection, "stream_arrow_batches", None)
-        if callable(stream_fn):
-            yield from cast("Iterator[Any]", stream_fn(sql, params, batch_size=batch_size))
-            return
         arrow_res = self.select_to_arrow(sql_statement, statement_config=sql_statement.statement_config)
         data = arrow_res.data
         if hasattr(data, "to_batches"):
@@ -693,31 +722,31 @@ class BaseSyncDriver(SyncProjection):
             rollback_fn()
 
     def create_savepoint(self, name: str) -> None:
-        """Create a named savepoint via the native driver or ANSI `SAVEPOINT` SQL."""
+        """Create a named savepoint via the native driver or configured savepoint SQL."""
         valid = validate_savepoint_name(name)
         fn = getattr(self.connection, "create_savepoint", None)
         if callable(fn):
             fn(valid)
             return
-        self.connection.execute(f"SAVEPOINT {valid}")
+        self.connection.execute(self._SAVEPOINT_SQL[0].format(name=valid))
 
     def release_savepoint(self, name: str) -> None:
-        """Release a named savepoint via the native driver or ANSI `RELEASE SAVEPOINT` SQL."""
+        """Release a named savepoint via the native driver or configured savepoint SQL."""
         valid = validate_savepoint_name(name)
         fn = getattr(self.connection, "release_savepoint", None)
         if callable(fn):
             fn(valid)
             return
-        self.connection.execute(f"RELEASE SAVEPOINT {valid}")
+        self.connection.execute(self._SAVEPOINT_SQL[1].format(name=valid))
 
     def rollback_to_savepoint(self, name: str) -> None:
-        """Roll back to a named savepoint via the native driver or ANSI `ROLLBACK TO SAVEPOINT` SQL."""
+        """Roll back to a named savepoint via the native driver or configured savepoint SQL."""
         valid = validate_savepoint_name(name)
         fn = getattr(self.connection, "rollback_to_savepoint", None)
         if callable(fn):
             fn(valid)
             return
-        self.connection.execute(f"ROLLBACK TO SAVEPOINT {valid}")
+        self.connection.execute(self._SAVEPOINT_SQL[2].format(name=valid))
 
     def close(self) -> None:
         """Release the underlying native driver, respecting shared-pool reference counts."""
@@ -741,6 +770,144 @@ class BaseSyncDriver(SyncProjection):
     def resolve_rowcount(self, cursor: Any) -> int:
         """Resolve affected row count from native driver cursor attributes."""
         return BaseSyncDriver._normalize_rowcount(cursor.rowcount)
+
+    def _mark_closed(self) -> None:
+        """Clear bound native projection callables and replace ``connection`` with ``_CLOSED_CONNECTION``."""
+        self._bound_connection = None
+        self._fetch_structs_fn = None
+        self._fetch_json_bytes_fn = None
+        self._fetch_msgpack_bytes_fn = None
+        self._fetch_raw_json_value_fn = None
+        self._execute_many_hit_executor = None
+        super()._mark_closed()
+
+    def _statement_cache_size(self) -> int:
+        """Preserve custom execution and result hooks on repeated statements."""
+        return super()._statement_cache_size() if _uses_standard_dispatch(self) else 0
+
+    def _execute_projection(
+        self,
+        statement: "Statement | QueryBuilder",
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        return_format: WireFormat | None,
+        json_decode_mode: JsonMode,
+    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
+        if return_format is not None:
+            status = response_status(kwargs)
+            fetch = _wire_projection(self, return_format, status)
+            if fetch is None:
+                config = _json_column_config(self, statement_config, raw=False)
+                result = SyncDriverAdapterBase.execute(
+                    self, statement, *parameters, statement_config=config or statement_config, **kwargs
+                )
+            elif isinstance(fetch, _WireProjection):
+                prepared = fetch.prepare(self, statement, parameters, statement_config, kwargs)
+                result = self.dispatch_statement_execution(prepared, self.connection)
+                encoded: RawJsonResponse | RawMsgPackResponse | None = result.metadata.get("vertebra_wire")
+                if encoded is not None:
+                    return encoded
+            else:
+                hit = lookup_projection_cache_hit(
+                    self, statement, parameters, statement_config, kwargs, require_returns_rows=False
+                )
+                if hit is not None:
+                    sql, seq_params, _ = hit
+                    params: Any = seq_params or None
+                else:
+                    _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+                try:
+                    response: RawJsonResponse | RawMsgPackResponse = fetch(sql, params, status=status)
+                except Exception as exc:
+                    mapped = _map_cached_error(exc, self._map_exception)
+                    if mapped is None:
+                        raise
+                    raise mapped from exc
+                return response
+            return wire_response(result.get_data() if result.data else [], return_format, status)
+
+        if _native_projection(self, "fetch_raw_json_value", self._fetch_raw_json_value_fn) is None:
+            config = _json_column_config(self, statement_config, raw=True)
+            result = SyncDriverAdapterBase.execute(
+                self, statement, *parameters, statement_config=config or statement_config, **kwargs
+            )
+            return result if config is not None else raw_result(result)
+        hit = lookup_projection_cache_hit(
+            self, statement, parameters, statement_config, kwargs, require_returns_rows=True
+        )
+        if hit is not None:
+            sql, seq_params, cached = hit
+            try:
+                rows, names = self.connection.execute_with_description(sql, seq_params or None, json_decode_mode="raw")
+            except Exception as exc:
+                mapped = _map_cached_error(exc, self._map_exception)
+                if mapped is None:
+                    raise
+                raise mapped from exc
+            return SQLResult.create_cached_select(
+                cast("str", statement),
+                self.statement_config,
+                cached.processed_state,
+                sql,
+                seq_params,
+                rows,
+                names if type(names) is list else list(names),
+                len(rows),
+                "tuple",
+                None,
+            )
+        prepared, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+        if not prepared.returns_rows():
+            return self.dispatch_statement_execution(prepared, self.connection)
+        try:
+            rows, names = self.connection.execute_with_description(sql, params, json_decode_mode="raw")
+        except Exception as exc:
+            mapped = _map_cached_error(exc, self._map_exception)
+            if mapped is None:
+                raise
+            raise mapped from exc
+        return SQLResult(
+            statement=prepared,
+            data=rows,
+            column_names=names if type(names) is list else list(names),
+            rows_affected=len(rows),
+            row_format="tuple",
+            operation_type=prepared.operation_type,
+        )
+
+    def _select_structs(
+        self,
+        statement: "Statement | QueryBuilder",
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        schema_type: type[Any],
+        mode: JsonMode,
+        *,
+        one: bool,
+        optional: bool,
+    ) -> Any:
+        if mode != "decode":
+            validate_projection(None, mode)
+        fetch = _native_projection(self, "fetch_structs", self._fetch_structs_fn)
+        if fetch is None:
+            result = self.execute(statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs)
+            return hydrate_result(result, schema_type, one=one, optional=optional)
+        hit = lookup_projection_cache_hit(self, statement, parameters, config, kwargs, require_returns_rows=True)
+        if hit is not None:
+            sql, seq_params, _ = hit
+            params: Any = seq_params or None
+        else:
+            _, sql, params = _projection_query(self, statement, parameters, config, kwargs)
+        try:
+            rows = fetch(sql, params, schema_type, json_decode_mode=mode)
+        except Exception as exc:
+            mapped = _map_cached_error(exc, self._map_exception)
+            if mapped is None:
+                raise
+            raise mapped from exc
+        return single_row(rows, optional=optional) if one else rows
 
     @staticmethod
     def _merge_statement_config(
@@ -781,114 +948,12 @@ class BaseSyncDriver(SyncProjection):
     @staticmethod
     def _is_google_api_exception(exc: BaseException) -> bool:
         """Check whether `exc` originates from `google.api_core` or `google.cloud` without importing them."""
-        return any(cls.__module__.startswith(("google.api_core", "google.cloud")) for cls in type(exc).__mro__)
+        return is_google_api_exception(exc)
 
     @staticmethod
     def _map_native_database_exception(exc: BaseException) -> Exception | None:
         """Map Vertebra native `DatabaseError` / `GoogleCloudError` hierarchy exceptions to `sqlspec.exceptions.*`."""
-        if isinstance(exc, SQLSpecError):
-            return None
-        if not isinstance(exc, (DatabaseError, GoogleCloudError)) and not BaseSyncDriver._is_google_api_exception(exc):
-            return None
-
-        message = str(exc)
-        lower = message.lower()
-        sqlstate = str(getattr(exc, "sqlstate", "") or "").upper()
-        code_attr = getattr(exc, "code", None)
-        code_str = str(code_attr if code_attr is not None else "").upper()
-
-        if (
-            isinstance(exc, GoogleCloudAuthError)
-            or sqlstate in {"42501", "28000", "28P01"}
-            or any(
-                token in lower
-                for token in ("permission denied", "unauthenticated", "forbidden", "access denied", "ora-01031")
-            )
-        ):
-            return PermissionDeniedError(message)
-
-        if isinstance(exc, QueryCancelledError) or any(
-            token in lower for token in ("cancelled", "canceled", "query was interrupted", "57014")
-        ):
-            return OperationCancelledError(message)
-
-        if (
-            isinstance(exc, (SpannerAbortedError, SerializationFailure))
-            or sqlstate in {"40001", "40P01"}
-            or any(token in lower for token in ("deadlock", "serialization", "ora-00060", "ora-08177", "aborted"))
-        ):
-            if "deadlock" in lower or sqlstate == "40P01" or "ora-00060" in lower or "1213" in lower:
-                return DeadlockError(message)
-            return SerializationConflictError(message)
-
-        if isinstance(exc, NativeIntegrityError) or sqlstate.startswith("23"):
-            if (
-                "unique" in lower
-                or "duplicate" in lower
-                or sqlstate == "23505"
-                or "ora-00001" in lower
-                or "1062" in lower
-            ):
-                return UniqueViolationError(message)
-            if (
-                "foreign key" in lower
-                or sqlstate == "23503"
-                or "ora-02291" in lower
-                or "ora-02292" in lower
-                or "1451" in lower
-                or "1452" in lower
-            ):
-                return ForeignKeyViolationError(message)
-            if "check constraint" in lower or sqlstate == "23514":
-                return CheckViolationError(message)
-            if "not null" in lower or "not-null" in lower or sqlstate == "23502":
-                return NotNullViolationError(message)
-            return IntegrityError(message)
-
-        if isinstance(exc, (ConnectionFailure, PoolExhaustedError)) or sqlstate.startswith("08"):
-            if "timeout" in lower or "timed out" in lower or "ora-12170" in lower:
-                return ConnectionTimeoutError(message)
-            return DatabaseConnectionError(message)
-
-        if isinstance(exc, (NativeDataError, NativeNotFoundError, BigQueryRowError)) or sqlstate.startswith("22"):
-            return DataError(message)
-
-        if isinstance(exc, NotSupportedError):
-            return DialectNotSupportedError(message)
-
-        if isinstance(exc, NativeOperationalError) or "timeout" in lower or "deadline" in lower:
-            if any(token in lower for token in ("timeout", "timed out", "deadline", "1205", "57014")):
-                return QueryTimeoutError(message)
-            if "deadlock" in lower:
-                return DeadlockError(message)
-            if any(token in lower for token in ("connection", "refused", "unreachable", "reset by peer")):
-                return DatabaseConnectionError(message)
-            return OperationalError(message)
-
-        if isinstance(exc, ProgrammingError) or any(
-            token in lower for token in ("syntax", "parse error", "no such table", "does not exist", "undefined")
-        ):
-            return SQLParsingError(message)
-
-        if isinstance(exc, (BigQueryError, SpannerError, GoogleCloudError)) or BaseSyncDriver._is_google_api_exception(
-            exc
-        ):
-            if "ALREADY_EXISTS" in code_str or "already exists" in lower:
-                return UniqueViolationError(message)
-            if "DEADLINE_EXCEEDED" in code_str or "timeout" in lower:
-                return QueryTimeoutError(message)
-            if "PERMISSION_DENIED" in code_str or "UNAUTHENTICATED" in code_str:
-                return PermissionDeniedError(message)
-            if "ABORTED" in code_str:
-                return SerializationConflictError(message)
-            if "CANCELLED" in code_str:
-                return OperationCancelledError(message)
-            return OperationalError(message)
-
-        if isinstance(exc, (InterfaceError, InternalError, DatabaseError)):
-            return OperationalError(message)
-
-        return OperationalError(message)
+        return map_native_database_exception(exc)
 
     @staticmethod
     def _coerce_arrow_payload(
@@ -897,6 +962,7 @@ class BaseSyncDriver(SyncProjection):
         return_format: str,
         batch_size: int | None,
         arrow_schema: Any,
+        require_pyarrow: bool = False,
     ) -> tuple[Any, int]:
         """Format an Arrow table into the caller's requested `return_format`.
 
@@ -904,12 +970,20 @@ class BaseSyncDriver(SyncProjection):
             The formatted payload and the row count of the materialized table, taken before the
             table is wrapped into batches or a reader so the count stays accurate for every format.
         """
-        pa = import_optional("pyarrow")
+        pa = ensure_pyarrow() if require_pyarrow else import_optional("pyarrow")
         table = arrow_table
         if hasattr(table, "to_arrow_table"):
             table = table.to_arrow_table()
         elif hasattr(table, "read_all"):
             table = table.read_all()
+
+        if require_pyarrow and pa is not None and not isinstance(table, pa.Table):
+            if hasattr(arrow_table, "to_arrow_ipc"):
+                ipc_bytes = arrow_table.to_arrow_ipc()
+                with pa.ipc.open_stream(ipc_bytes) as reader:
+                    table = reader.read_all()
+            else:
+                table = pa.Table.from_pylist(list(arrow_table or ()))
 
         if arrow_schema is not None and pa is not None and hasattr(table, "cast"):
             table = table.cast(arrow_schema)
@@ -922,12 +996,11 @@ class BaseSyncDriver(SyncProjection):
 
         batches = table.to_batches(max_chunksize=batch_size) if batch_size is not None else table.to_batches()
         if return_format == "batch":
-            first_batch = (
-                batches[0]
-                if batches
-                else pa.RecordBatch.from_pydict({name: [] for name in table.column_names}, schema=table.schema)
-            )
-            return first_batch, row_count
+            if batches:
+                return batches[0], row_count
+            if require_pyarrow:
+                return table.slice(0, 0), row_count
+            return pa.RecordBatch.from_pydict({name: [] for name in table.column_names}, schema=table.schema), row_count
         if return_format == "batches":
             return list(batches), row_count
         if return_format == "reader":
@@ -946,25 +1019,15 @@ class BaseSyncDriver(SyncProjection):
         return {"batch_size": batch_size} if BaseSyncDriver._callable_accepts_param(arrow_fn, "batch_size") else {}
 
     @staticmethod
-    def _callable_accepts_param(fn: Callable[..., Any], param_name: str) -> bool:
+    def _callable_accepts_param(
+        fn: Callable[..., Any],
+        param_name: str,
+        *,
+        allow_var_keyword: bool = False,
+        on_error: bool = False,
+    ) -> bool:
         """Return True when ``fn`` declares ``param_name`` in its signature using a cached lookup."""
-        key = getattr(fn, "__func__", fn)
-        try:
-            return BaseSyncDriver._fn_accepts_param(key, param_name)
-        except TypeError:
-            try:
-                return param_name in inspect.signature(fn).parameters
-            except (TypeError, ValueError):
-                return False
-
-    @staticmethod
-    @functools.lru_cache(maxsize=128)
-    def _fn_accepts_param(func: Any, param_name: str) -> bool:
-        """Cached signature parameter check for hashable functions and unbound methods."""
-        try:
-            return param_name in inspect.signature(func).parameters
-        except (TypeError, ValueError):
-            return False
+        return callable_accepts_param(fn, param_name, allow_var_keyword=allow_var_keyword, on_error=on_error)
 
     @staticmethod
     def _table_row_count(table: Any) -> int:
@@ -1048,7 +1111,11 @@ class BaseSyncDriver(SyncProjection):
         compiled_sql = cached.compiled_sql
         try:
             if cached.operation_profile.returns_rows:
-                rows, names = state[0](compiled_sql, params or ())
+                rows, names = (
+                    state[0](compiled_sql, params or (), list_names=True)
+                    if state[3]
+                    else state[0](compiled_sql, params or ())
+                )
                 return SQLResult.create_cached_select(
                     sql,
                     statement_config,
@@ -1056,7 +1123,7 @@ class BaseSyncDriver(SyncProjection):
                     compiled_sql,
                     params,
                     rows,
-                    list(names),
+                    names if type(names) is list else list(names),
                     len(rows),
                     "tuple",
                     None,
@@ -1087,13 +1154,44 @@ class BaseSyncDriver(SyncProjection):
         if not cached.operation_profile.returns_rows:
             return None
         try:
-            rows, names = state[0](cached.compiled_sql, params or ())
+            rows, names = (
+                state[0](cached.compiled_sql, params or (), list_names=True)
+                if state[3]
+                else state[0](cached.compiled_sql, params or ())
+            )
         except Exception as exc:
             mapped = _map_cached_error(exc, state[2])
             if mapped is None:
                 raise
             raise mapped from exc
-        return (rows, list(names), "tuple")
+        return (rows, names if type(names) is list else list(names), "tuple")
+
+    @staticmethod
+    def _run_cached_execute_many(
+        connection: Any,
+        sql: str,
+        parameter_sets: Any,
+        cached: "CachedQuery",
+        statement_config: StatementConfig,
+        state: "_CacheHitState",
+    ) -> SQLResult | None:
+        """Run a warm cached ``execute_many`` batch directly on the native driver."""
+        _ = (sql, statement_config)
+        if connection is _CLOSED_CONNECTION:
+            raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
+        execute_many_fn = state[4] if connection is state[5] else getattr(connection, "execute_many", None)
+        if not callable(execute_many_fn):
+            return None
+        if not parameter_sets:
+            return DMLResult(cached.operation_type, 0, None)
+        try:
+            rowcount = execute_many_fn(cached.compiled_sql, parameter_sets)
+        except Exception as exc:
+            mapped = _map_cached_error(exc, state[2])
+            if mapped is None:
+                raise
+            raise mapped from exc
+        return DMLResult(cached.operation_type, BaseSyncDriver._normalize_rowcount(rowcount), None)
 
     def _connection_in_transaction(self) -> bool:
         """Report whether the wrapped native driver currently has an active transaction."""
@@ -1134,22 +1232,42 @@ class BaseAsyncDriver(AsyncProjection):
     """Base asynchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
 
     __slots__ = (
+        "_bound_connection",
+        "_data_dictionary",
         "_driver_closed",
         "_exception_handler",
+        "_fetch_json_bytes_fn",
+        "_fetch_msgpack_bytes_fn",
+        "_fetch_raw_json_value_fn",
+        "_fetch_structs_fn",
         "_native_projections_enabled",
-        "_raw_select_state",
         "_shared_pool",
     )
 
     dialect: Any = "generic"
+    _cache_hit_supports_list_names: ClassVar[bool] = False
+    _data_dictionary_cls: ClassVar[type[Any] | None] = None
     _enable_raw_select_executor: ClassVar[bool] = False
     _execution_parameter_style: ClassVar[ParameterStyle | None] = None
+    _standard_dispatch: ClassVar[bool | None] = True
+    _SAVEPOINT_SQL: ClassVar[tuple[str, str, str]] = (
+        "SAVEPOINT {name}",
+        "RELEASE SAVEPOINT {name}",
+        "ROLLBACK TO SAVEPOINT {name}",
+    )
     _arrow_execution_options: ClassVar[tuple[str, ...]] = (
         "return_format",
         "native_only",
         "batch_size",
         "arrow_schema",
     )
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if cls._cache_hit_owner is BaseAsyncDriver._cache_hit_owner:
+            cls._standard_dispatch = _class_uses_standard_dispatch(cls, BaseAsyncDriver)
+        else:
+            cls._standard_dispatch = None
 
     def __init__(
         self,
@@ -1165,40 +1283,72 @@ class BaseAsyncDriver(AsyncProjection):
         super().__init__(connection, resolved_cfg, driver_features, observability)
         self._shared_pool: bool = shared_pool
         self._driver_closed: bool = False
-        self._exception_handler: _DeferredAsyncExceptionHandler = _DeferredAsyncExceptionHandler(self._map_exception)
+        self._data_dictionary: Any = None
+        self._exception_handler: _DeferredAsyncExceptionHandler | None = None
+        self._bound_connection: Any = connection
+        self._fetch_structs_fn: Callable[..., Any] | None = None
+        self._fetch_json_bytes_fn: Callable[..., Any] | None = None
+        self._fetch_msgpack_bytes_fn: Callable[..., Any] | None = None
+        self._fetch_raw_json_value_fn: Callable[..., Any] | None = None
         callables = self._cache_hit_callables()
-        self._native_projections_enabled = (
-            callables is not None
-            and _uses_standard_dispatch(self)
-            and self.set_cached_statement_executor(
+        standard_dispatch = _uses_standard_dispatch(self)
+        execute_many_fn: Callable[..., Any] | None = None
+        if callables is not None and standard_dispatch:
+            if type(self).dispatch_execute_many is BaseAsyncDriver.dispatch_execute_many:
+                candidate_many = getattr(connection, "execute_many", None)
+                if callable(candidate_many):
+                    execute_many_fn = candidate_many
+            cache_state: _CacheHitState = (
+                callables[0],
+                callables[1],
+                self._map_exception,
+                self._cache_hit_supports_list_names,
+                execute_many_fn,
+                connection,
+            )
+            self._native_projections_enabled = self.set_cached_statement_executor(
                 BaseAsyncDriver._run_cached_statement,
-                state=(callables[0], callables[1], self._map_exception),
+                state=cache_state,
                 owner=self._cache_hit_owner(),
             )
-        )
-        self._raw_select_state: Any = None
-        if self._native_projections_enabled and self._enable_raw_select_executor and callables is not None:
-            self._raw_select_executor = BaseAsyncDriver._run_raw_select
-            self._raw_select_state = (callables[0], callables[1], self._map_exception)
+        else:
+            self._native_projections_enabled = False
+        if self._native_projections_enabled:
+            self._fetch_structs_fn = getattr(connection, "fetch_structs", None)
+            self._fetch_json_bytes_fn = getattr(connection, "fetch_json_bytes", None)
+            self._fetch_msgpack_bytes_fn = getattr(connection, "fetch_msgpack_bytes", None)
+            self._fetch_raw_json_value_fn = getattr(connection, "fetch_raw_json_value", None)
+            if self._enable_raw_select_executor:
+                self._raw_select_executor = BaseAsyncDriver._run_raw_select
+            if execute_many_fn is not None:
+                self._execute_many_hit_executor = BaseAsyncDriver._run_cached_execute_many
 
     @property
     def native_driver(self) -> Any:
         """Follow SQLSpec's connection lease, including its closed-session sentinel."""
         return self.connection
 
-    def _statement_cache_size(self) -> int:
-        """Preserve custom execution and result hooks on repeated statements."""
-        return super()._statement_cache_size() if _uses_standard_dispatch(self) else 0
-
     @property
     def data_dictionary(self) -> Any:
         """Return async adapter metadata dictionary or `None` when generic."""
-        return None
+        cls = self._data_dictionary_cls
+        if cls is None:
+            return None
+        cached = self._data_dictionary
+        if cached is None:
+            cached = cls()
+            self._data_dictionary = cached
+        return cached
 
     def handle_database_exceptions(self) -> "_DeferredAsyncExceptionHandler":
         """Return asynchronous deferred exception handler compatible with SQLSpec's dispatcher."""
-        self._exception_handler.pending_exception = None
-        return self._exception_handler
+        handler = self._exception_handler
+        if handler is None:
+            handler = _DeferredAsyncExceptionHandler(self._map_exception)
+            self._exception_handler = handler
+        else:
+            handler.pending_exception = None
+        return handler
 
     def with_cursor(self, connection: Any) -> AbstractAsyncContextManager[Any]:
         """Return a native async cursor context opening one cursor on `connection`."""
@@ -1252,54 +1402,6 @@ class BaseAsyncDriver(AsyncProjection):
         sql, params = self._compiled_sql(statement, statement.statement_config)
         return AsyncRowStream(_DriverAsyncRowSource(self.connection, sql, params or None, chunk_size))
 
-    async def _execute_projection(
-        self,
-        statement: "Statement | QueryBuilder",
-        parameters: tuple[Any, ...],
-        statement_config: StatementConfig | None,
-        kwargs: dict[str, Any],
-        return_format: WireFormat | None,
-        json_decode_mode: JsonMode,
-    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
-        if return_format is not None:
-            status = response_status(kwargs)
-            fetch = _wire_projection(self, return_format, status)
-            if fetch is None:
-                config = _json_column_config(self, statement_config, raw=False)
-                result = await AsyncDriverAdapterBase.execute(
-                    self, statement, *parameters, statement_config=config or statement_config, **kwargs
-                )
-            elif isinstance(fetch, _WireProjection):
-                prepared = fetch.prepare(self, statement, parameters, statement_config, kwargs)
-                result = await self.dispatch_statement_execution(prepared, self.connection)
-                encoded: RawJsonResponse | RawMsgPackResponse | None = result.metadata.get("vertebra_wire")
-                if encoded is not None:
-                    return encoded
-            else:
-                _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
-                response: RawJsonResponse | RawMsgPackResponse = await self._project(fetch, sql, params, status=status)
-                return response
-            return wire_response(result.get_data() if result.data else [], return_format, status)
-
-        if _native_projection(self, "fetch_raw_json_value") is None:
-            config = _json_column_config(self, statement_config, raw=True)
-            result = await AsyncDriverAdapterBase.execute(
-                self, statement, *parameters, statement_config=config or statement_config, **kwargs
-            )
-            return result if config is not None else raw_result(result)
-        prepared, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
-        if not prepared.returns_rows():
-            return await self.dispatch_statement_execution(prepared, self.connection)
-        rows, names = await self._project(self.connection.execute_with_description, sql, params, json_decode_mode="raw")
-        return SQLResult(
-            statement=prepared,
-            data=rows,
-            column_names=list(names),
-            rows_affected=len(rows),
-            row_format="tuple",
-            operation_type=prepared.operation_type,
-        )
-
     async def select_raw_json_value(
         self,
         statement: "Statement | QueryBuilder",
@@ -1320,42 +1422,25 @@ class BaseAsyncDriver(AsyncProjection):
             return await super().select_raw_json_value(
                 statement, *parameters, statement_config=statement_config, response_status=response_status, **kwargs
             )
-        _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
-        response: RawJsonResponse | None = await self._project(fetch, sql, params, status=response_status)
+        hit = lookup_projection_cache_hit(
+            self, statement, parameters, statement_config, kwargs, require_returns_rows=True
+        )
+        if hit is not None:
+            sql, seq_params, _ = hit
+            params: Any = seq_params or None
+        else:
+            _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+        try:
+            response: RawJsonResponse | None = await fetch(sql, params, status=response_status)
+        except Exception as exc:
+            mapped = _map_cached_error(exc, self._map_exception)
+            if mapped is None:
+                raise
+            raise mapped from exc
         if response is None:
             msg = "No rows found"
             raise NotFoundError(msg)
         return response
-
-    async def _select_structs(
-        self,
-        statement: "Statement | QueryBuilder",
-        parameters: tuple[Any, ...],
-        config: StatementConfig | None,
-        kwargs: dict[str, Any],
-        schema_type: type[Any],
-        mode: JsonMode,
-        *,
-        one: bool,
-        optional: bool,
-    ) -> Any:
-        validate_projection(None, mode)
-        fetch = _native_projection(self, "fetch_structs")
-        if fetch is None:
-            result = await self.execute(
-                statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs
-            )
-            return hydrate_result(result, schema_type, one=one, optional=optional)
-        _, sql, params = _projection_query(self, statement, parameters, config, kwargs)
-        rows = await self._project(fetch, sql, params, schema_type, json_decode_mode=mode)
-        return single_row(rows, optional=optional) if one else rows
-
-    async def _project(self, fetch: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        handler = self.handle_database_exceptions()
-        async with handler:
-            return await fetch(*args, **kwargs)
-        self._check_pending_exception(handler)
-        return None
 
     async def execute_many(
         self,
@@ -1401,18 +1486,37 @@ class BaseAsyncDriver(AsyncProjection):
         **kwargs: Any,
     ) -> ArrowResult:
         """Execute an async query returning zero-copy `ArrowCursor` / PyArrow structures wrapped in `ArrowResult`."""
+        if self.connection is _CLOSED_CONNECTION:
+            raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
         arrow_fn = getattr(self.connection, "select_to_arrow", None)
         if callable(arrow_fn):
-            sql_statement = self.prepare_statement(
-                statement,
-                parameters,
-                statement_config=statement_config or self.statement_config,
-                kwargs=kwargs,
+            hit = lookup_projection_cache_hit(
+                self, statement, parameters, statement_config, kwargs, require_returns_rows=True
             )
-            if not sql_statement.is_processed:
-                sql_statement.compile()
-            sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
-            params = compiled_params or None
+            if hit is not None:
+                sql, seq_params, cached = hit
+                params: Any = seq_params or None
+                sql_statement = self._cached_statement(
+                    cast("str", statement),
+                    seq_params,
+                    cached,
+                    seq_params,
+                    params_are_simple=True,
+                    compiled_sql=sql,
+                )
+            else:
+                sql_statement = self.prepare_statement(
+                    statement,
+                    parameters,
+                    statement_config=statement_config or self.statement_config,
+                    kwargs=kwargs,
+                )
+                if not sql_statement.is_processed:
+                    sql_statement.compile()
+                sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
+                if self._stmt_cache_enabled and type(statement) is str and not kwargs:
+                    self._cache_statement(sql_statement)
+                params = compiled_params or None
             arrow_options = BaseSyncDriver._arrow_call_options(arrow_fn, batch_size)
             raw = await cast(
                 "Awaitable[Any]",
@@ -1488,19 +1592,40 @@ class BaseAsyncDriver(AsyncProjection):
         **kwargs: Any,
     ) -> AsyncIterator[Any]:
         """Yield Arrow record batches or dict chunks from the wrapped async Vertebra driver."""
+        if self.connection is _CLOSED_CONNECTION:
+            raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
+        stream_fn = getattr(self.connection, "stream_arrow_batches", None)
+        if callable(stream_fn):
+            hit = lookup_projection_cache_hit(
+                self, statement, parameters, statement_config, kwargs, require_returns_rows=True
+            )
+            if hit is not None:
+                sql, seq_params, _ = hit
+                async for batch in cast(
+                    "AsyncIterator[Any]", stream_fn(sql, seq_params or None, batch_size=batch_size)
+                ):
+                    yield batch
+                return
+            sql_statement = self.prepare_statement(
+                statement,
+                parameters,
+                statement_config=statement_config or self.statement_config,
+                kwargs=kwargs,
+            )
+            sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
+            if self._stmt_cache_enabled and type(statement) is str and not kwargs:
+                self._cache_statement(sql_statement)
+            async for batch in cast(
+                "AsyncIterator[Any]", stream_fn(sql, compiled_params or None, batch_size=batch_size)
+            ):
+                yield batch
+            return
         sql_statement = self.prepare_statement(
             statement,
             parameters,
             statement_config=statement_config or self.statement_config,
             kwargs=kwargs,
         )
-        sql, compiled_params = self._compiled_sql(sql_statement, sql_statement.statement_config)
-        params = compiled_params or None
-        stream_fn = getattr(self.connection, "stream_arrow_batches", None)
-        if callable(stream_fn):
-            async for batch in cast("AsyncIterator[Any]", stream_fn(sql, params, batch_size=batch_size)):
-                yield batch
-            return
         arrow_res = await self.select_to_arrow(sql_statement, statement_config=sql_statement.statement_config)
         data = arrow_res.data
         if hasattr(data, "to_batches"):
@@ -1588,31 +1713,31 @@ class BaseAsyncDriver(AsyncProjection):
             await cast("Awaitable[Any]", rollback_fn())
 
     async def create_savepoint(self, name: str) -> None:
-        """Create a named savepoint via the async native driver or ANSI `SAVEPOINT` SQL."""
+        """Create a named savepoint via the async native driver or configured savepoint SQL."""
         valid = validate_savepoint_name(name)
         fn = getattr(self.connection, "create_savepoint", None)
         if callable(fn):
             await cast("Awaitable[Any]", fn(valid))
             return
-        await self.connection.execute(f"SAVEPOINT {valid}")
+        await self.connection.execute(self._SAVEPOINT_SQL[0].format(name=valid))
 
     async def release_savepoint(self, name: str) -> None:
-        """Release a named savepoint via the async native driver or ANSI `RELEASE SAVEPOINT` SQL."""
+        """Release a named savepoint via the async native driver or configured savepoint SQL."""
         valid = validate_savepoint_name(name)
         fn = getattr(self.connection, "release_savepoint", None)
         if callable(fn):
             await cast("Awaitable[Any]", fn(valid))
             return
-        await self.connection.execute(f"RELEASE SAVEPOINT {valid}")
+        await self.connection.execute(self._SAVEPOINT_SQL[1].format(name=valid))
 
     async def rollback_to_savepoint(self, name: str) -> None:
-        """Roll back to a named savepoint via the async native driver or ANSI `ROLLBACK TO SAVEPOINT` SQL."""
+        """Roll back to a named savepoint via the async native driver or configured savepoint SQL."""
         valid = validate_savepoint_name(name)
         fn = getattr(self.connection, "rollback_to_savepoint", None)
         if callable(fn):
             await cast("Awaitable[Any]", fn(valid))
             return
-        await self.connection.execute(f"ROLLBACK TO SAVEPOINT {valid}")
+        await self.connection.execute(self._SAVEPOINT_SQL[2].format(name=valid))
 
     async def close(self) -> None:
         """Release the underlying async native driver, respecting shared-pool reference counts."""
@@ -1638,6 +1763,148 @@ class BaseAsyncDriver(AsyncProjection):
     def resolve_rowcount(self, cursor: Any) -> int:
         """Resolve affected row count from native driver cursor attributes."""
         return BaseSyncDriver._normalize_rowcount(cursor.rowcount)
+
+    def _mark_closed(self) -> None:
+        """Clear bound native projection callables and replace ``connection`` with ``_CLOSED_CONNECTION``."""
+        self._bound_connection = None
+        self._fetch_structs_fn = None
+        self._fetch_json_bytes_fn = None
+        self._fetch_msgpack_bytes_fn = None
+        self._fetch_raw_json_value_fn = None
+        self._execute_many_hit_executor = None
+        super()._mark_closed()
+
+    def _statement_cache_size(self) -> int:
+        """Preserve custom execution and result hooks on repeated statements."""
+        return super()._statement_cache_size() if _uses_standard_dispatch(self) else 0
+
+    async def _execute_projection(
+        self,
+        statement: "Statement | QueryBuilder",
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        return_format: WireFormat | None,
+        json_decode_mode: JsonMode,
+    ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
+        if return_format is not None:
+            status = response_status(kwargs)
+            fetch = _wire_projection(self, return_format, status)
+            if fetch is None:
+                config = _json_column_config(self, statement_config, raw=False)
+                result = await AsyncDriverAdapterBase.execute(
+                    self, statement, *parameters, statement_config=config or statement_config, **kwargs
+                )
+            elif isinstance(fetch, _WireProjection):
+                prepared = fetch.prepare(self, statement, parameters, statement_config, kwargs)
+                result = await self.dispatch_statement_execution(prepared, self.connection)
+                encoded: RawJsonResponse | RawMsgPackResponse | None = result.metadata.get("vertebra_wire")
+                if encoded is not None:
+                    return encoded
+            else:
+                hit = lookup_projection_cache_hit(
+                    self, statement, parameters, statement_config, kwargs, require_returns_rows=False
+                )
+                if hit is not None:
+                    sql, seq_params, _ = hit
+                    params: Any = seq_params or None
+                else:
+                    _, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+                try:
+                    response: RawJsonResponse | RawMsgPackResponse = await fetch(sql, params, status=status)
+                except Exception as exc:
+                    mapped = _map_cached_error(exc, self._map_exception)
+                    if mapped is None:
+                        raise
+                    raise mapped from exc
+                return response
+            return wire_response(result.get_data() if result.data else [], return_format, status)
+
+        if _native_projection(self, "fetch_raw_json_value", self._fetch_raw_json_value_fn) is None:
+            config = _json_column_config(self, statement_config, raw=True)
+            result = await AsyncDriverAdapterBase.execute(
+                self, statement, *parameters, statement_config=config or statement_config, **kwargs
+            )
+            return result if config is not None else raw_result(result)
+        hit = lookup_projection_cache_hit(
+            self, statement, parameters, statement_config, kwargs, require_returns_rows=True
+        )
+        if hit is not None:
+            sql, seq_params, cached = hit
+            try:
+                rows, names = await self.connection.execute_with_description(
+                    sql, seq_params or None, json_decode_mode="raw"
+                )
+            except Exception as exc:
+                mapped = _map_cached_error(exc, self._map_exception)
+                if mapped is None:
+                    raise
+                raise mapped from exc
+            return SQLResult.create_cached_select(
+                cast("str", statement),
+                self.statement_config,
+                cached.processed_state,
+                sql,
+                seq_params,
+                rows,
+                names if type(names) is list else list(names),
+                len(rows),
+                "tuple",
+                None,
+            )
+        prepared, sql, params = _projection_query(self, statement, parameters, statement_config, kwargs)
+        if not prepared.returns_rows():
+            return await self.dispatch_statement_execution(prepared, self.connection)
+        try:
+            rows, names = await self.connection.execute_with_description(sql, params, json_decode_mode="raw")
+        except Exception as exc:
+            mapped = _map_cached_error(exc, self._map_exception)
+            if mapped is None:
+                raise
+            raise mapped from exc
+        return SQLResult(
+            statement=prepared,
+            data=rows,
+            column_names=names if type(names) is list else list(names),
+            rows_affected=len(rows),
+            row_format="tuple",
+            operation_type=prepared.operation_type,
+        )
+
+    async def _select_structs(
+        self,
+        statement: "Statement | QueryBuilder",
+        parameters: tuple[Any, ...],
+        config: StatementConfig | None,
+        kwargs: dict[str, Any],
+        schema_type: type[Any],
+        mode: JsonMode,
+        *,
+        one: bool,
+        optional: bool,
+    ) -> Any:
+        if mode != "decode":
+            validate_projection(None, mode)
+        fetch = _native_projection(self, "fetch_structs", self._fetch_structs_fn)
+        if fetch is None:
+            result = await self.execute(
+                statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs
+            )
+            return hydrate_result(result, schema_type, one=one, optional=optional)
+        hit = lookup_projection_cache_hit(self, statement, parameters, config, kwargs, require_returns_rows=True)
+        if hit is not None:
+            sql, seq_params, _ = hit
+            params: Any = seq_params or None
+        else:
+            _, sql, params = _projection_query(self, statement, parameters, config, kwargs)
+        try:
+            rows = await fetch(sql, params, schema_type, json_decode_mode=mode)
+        except Exception as exc:
+            mapped = _map_cached_error(exc, self._map_exception)
+            if mapped is None:
+                raise
+            raise mapped from exc
+        return single_row(rows, optional=optional) if one else rows
 
     def _map_exception(self, exc: BaseException) -> Exception | None:
         """Override in engine drivers to apply engine-specific error code mappings before fallback."""
@@ -1683,7 +1950,11 @@ class BaseAsyncDriver(AsyncProjection):
         compiled_sql = cached.compiled_sql
         try:
             if cached.operation_profile.returns_rows:
-                rows, names = await state[0](compiled_sql, params or ())
+                rows, names = (
+                    await state[0](compiled_sql, params or (), list_names=True)
+                    if state[3]
+                    else await state[0](compiled_sql, params or ())
+                )
                 return SQLResult.create_cached_select(
                     sql,
                     statement_config,
@@ -1691,7 +1962,7 @@ class BaseAsyncDriver(AsyncProjection):
                     compiled_sql,
                     params,
                     rows,
-                    list(names),
+                    names if type(names) is list else list(names),
                     len(rows),
                     "tuple",
                     None,
@@ -1722,13 +1993,44 @@ class BaseAsyncDriver(AsyncProjection):
         if not cached.operation_profile.returns_rows:
             return None
         try:
-            rows, names = await state[0](cached.compiled_sql, params or ())
+            rows, names = (
+                await state[0](cached.compiled_sql, params or (), list_names=True)
+                if state[3]
+                else await state[0](cached.compiled_sql, params or ())
+            )
         except Exception as exc:
             mapped = _map_cached_error(exc, state[2])
             if mapped is None:
                 raise
             raise mapped from exc
-        return (rows, list(names), "tuple")
+        return (rows, names if type(names) is list else list(names), "tuple")
+
+    @staticmethod
+    async def _run_cached_execute_many(
+        connection: Any,
+        sql: str,
+        parameter_sets: Any,
+        cached: "CachedQuery",
+        statement_config: StatementConfig,
+        state: "_CacheHitState",
+    ) -> SQLResult | None:
+        """Run a warm cached async ``execute_many`` batch directly on the native driver."""
+        _ = (sql, statement_config)
+        if connection is _CLOSED_CONNECTION:
+            raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
+        execute_many_fn = state[4] if connection is state[5] else getattr(connection, "execute_many", None)
+        if not callable(execute_many_fn):
+            return None
+        if not parameter_sets:
+            return DMLResult(cached.operation_type, 0, None)
+        try:
+            rowcount = await cast("Awaitable[Any]", execute_many_fn(cached.compiled_sql, parameter_sets))
+        except Exception as exc:
+            mapped = _map_cached_error(exc, state[2])
+            if mapped is None:
+                raise
+            raise mapped from exc
+        return DMLResult(cached.operation_type, BaseSyncDriver._normalize_rowcount(rowcount), None)
 
     def _connection_in_transaction(self) -> bool:
         """Report whether the wrapped async native driver currently has an active transaction."""
@@ -1753,7 +2055,14 @@ class BaseAsyncDriver(AsyncProjection):
         return BaseSyncDriver._hydrate_rows_schema(rows, schema_type)
 
 
-type _CacheHitState = tuple[Callable[..., Any], Callable[..., Any], ExceptionMapper]
+type _CacheHitState = tuple[
+    Callable[..., Any],
+    Callable[..., Any],
+    ExceptionMapper,
+    bool,
+    Callable[..., Any] | None,
+    Any,
+]
 
 
 class _DeferredSyncExceptionHandler(BaseSyncExceptionHandler):
@@ -1874,21 +2183,10 @@ class _DriverAsyncRowSource:
 
 def _arrow_cursor_to_pyarrow(arrow_cursor: Any, return_format: str) -> tuple[Any, int]:
     """Convert a native ``ArrowCursor`` or PyArrow table into the requested SQLSpec Arrow payload."""
-    pa = ensure_pyarrow()
-    table = arrow_cursor.to_arrow_table() if hasattr(arrow_cursor, "to_arrow_table") else arrow_cursor
-    if not isinstance(table, pa.Table):
-        if hasattr(arrow_cursor, "to_arrow_ipc"):
-            ipc_bytes = arrow_cursor.to_arrow_ipc()
-            with pa.ipc.open_stream(ipc_bytes) as reader:
-                table = reader.read_all()
-        else:
-            table = pa.Table.from_pylist(list(arrow_cursor or ()))
-    num_rows = int(table.num_rows)
-    if return_format == "reader":
-        return pa.RecordBatchReader.from_batches(table.schema, table.to_batches()), num_rows
-    if return_format == "batches":
-        return table.to_batches(), num_rows
-    if return_format == "batch":
-        batches = table.to_batches()
-        return batches[0] if batches else table.slice(0, 0), num_rows
-    return table, num_rows
+    return BaseSyncDriver._coerce_arrow_payload(
+        arrow_cursor,
+        return_format=return_format,
+        batch_size=None,
+        arrow_schema=None,
+        require_pyarrow=True,
+    )

@@ -120,6 +120,44 @@ pub enum ShmError {
     MapFailed,
 }
 
+impl ShmError {
+    /// Return `true` when shared-memory creation or mapping failed due to OS
+    /// permission or sandbox restrictions (`EPERM`, `EACCES`, `EROFS`, or
+    /// `ENOSYS` on Unix; `ERROR_ACCESS_DENIED` on Windows).
+    #[must_use]
+    pub fn is_permission_error(&self) -> bool {
+        let Self::Sys(io_err) = self else {
+            return false;
+        };
+        if matches!(
+            io_err.kind(),
+            io::ErrorKind::PermissionDenied
+                | io::ErrorKind::ReadOnlyFilesystem
+                | io::ErrorKind::Unsupported
+        ) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            matches!(
+                io_err.raw_os_error(),
+                Some(libc::EPERM | libc::EACCES | libc::EROFS | libc::ENOSYS)
+            )
+        }
+        #[cfg(windows)]
+        {
+            matches!(
+                io_err.raw_os_error(),
+                Some(code) if code == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32
+            )
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+}
+
 /// Represents a mapped shared memory region.
 #[derive(Debug)]
 pub struct ShmRegion {
@@ -236,6 +274,59 @@ impl ShmRegion {
         #[cfg(unix)]
         {
             return unix::create_shm_open_region(size);
+        }
+        #[cfg(windows)]
+        {
+            return windows::create_windows_region(size);
+        }
+        #[allow(
+            unreachable_code,
+            reason = "fallback return for targets that are neither unix nor windows"
+        )]
+        Err(ShmError::InvalidSize)
+    }
+
+    /// Create an anonymous memory region mapped into the current process without
+    /// touching `/dev/shm` or POSIX `shm_open`.
+    ///
+    /// On Unix this allocates page-aligned anonymous memory via `MAP_SHARED | MAP_ANONYMOUS`
+    /// so writes and atomics remain shared across `fork()`, without allocating a file descriptor
+    /// or named-segment ownership trailer.
+    /// On Windows it delegates to `create_windows_region` (anonymous pagefile-backed section).
+    pub fn create_in_process(size: usize) -> Result<Self, ShmError> {
+        if size == 0 {
+            return Err(ShmError::InvalidSize);
+        }
+        let size = align_to_page(size)?;
+        #[cfg(unix)]
+        {
+            // SAFETY: Anonymous shared mapping takes `fd = -1` and `offset = 0`; the result is
+            // checked against `MAP_FAILED` and `NonNull::new` before constructing `ShmRegion`.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error().into());
+            }
+            let nn_ptr = NonNull::new(ptr.cast::<u8>()).ok_or(ShmError::MapFailed)?;
+            return Ok(Self {
+                ptr: nn_ptr,
+                len: size,
+                map_ptr: nn_ptr,
+                map_len: size,
+                owner_header_offset: None,
+                handle: INVALID_HANDLE,
+                owns_handle: false,
+                owns_mapping: true,
+                unlink_name: Mutex::new(None),
+            });
         }
         #[cfg(windows)]
         {
@@ -612,4 +703,119 @@ fn notify_magic_wait_hook() {
             cvar.notify_all();
         }
     });
+}
+
+#[cfg(test)]
+mod in_process_tests {
+    use super::*;
+
+    #[test]
+    fn create_in_process_allocates_page_aligned_zeroed_region_and_supports_capsule() {
+        assert!(matches!(
+            ShmRegion::create_in_process(0),
+            Err(ShmError::InvalidSize)
+        ));
+
+        let page = os_page_size().expect("page size");
+        let mut region = ShmRegion::create_in_process(128).expect("create in-process region");
+        assert_eq!(region.len(), page);
+        assert_eq!((region.as_ptr() as usize) % page, 0);
+        #[cfg(unix)]
+        assert!(region.handle().is_none());
+
+        // SAFETY: `region` is exclusively owned in this unit test.
+        let slice = unsafe { region.as_mut_slice() };
+        assert!(slice.iter().all(|&b| b == 0));
+        slice[..8].copy_from_slice(b"VTBARROW");
+
+        #[cfg(any(unix, windows))]
+        assert!(!region.unlink_now());
+
+        let arc = Arc::new(region);
+        let weak = Arc::downgrade(&arc);
+        let capsule = ShmCapsule::from_arc(arc);
+        assert_eq!(capsule.len, page);
+        let ctx = capsule.ctx.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        assert!(!ctx.is_null());
+        if let Some(unlink_fn) = capsule.unlink_fn {
+            // SAFETY: `ctx` points to a live `Arc<ShmRegion>` owned by this test until `drop_fn`.
+            assert!(!unsafe { unlink_fn(ctx) });
+        }
+        // SAFETY: `ctx` was claimed once above and is dropped once here.
+        unsafe {
+            (capsule.drop_fn)(ctx);
+        }
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn shm_error_is_permission_error_classifies_os_codes() {
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ReadOnlyFilesystem,
+            io::ErrorKind::Unsupported,
+        ] {
+            assert!(ShmError::Sys(io::Error::new(kind, "denied")).is_permission_error());
+        }
+        #[cfg(unix)]
+        {
+            for code in [libc::EPERM, libc::EACCES, libc::EROFS, libc::ENOSYS] {
+                assert!(ShmError::Sys(io::Error::from_raw_os_error(code)).is_permission_error());
+            }
+            for code in [libc::EIO, libc::ENOENT, libc::ENOMEM] {
+                assert!(
+                    !ShmError::Sys(io::Error::from_raw_os_error(code)).is_permission_error(),
+                    "unexpected permission match for errno {code}"
+                );
+            }
+        }
+        #[cfg(windows)]
+        {
+            let access_denied = windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32;
+            assert!(
+                ShmError::Sys(io::Error::from_raw_os_error(access_denied)).is_permission_error()
+            );
+        }
+        assert!(!ShmError::InvalidSize.is_permission_error());
+        assert!(!ShmError::MapFailed.is_permission_error());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_in_process_is_shared_across_fork() {
+        let region = ShmRegion::create_in_process(64).expect("create in-process region");
+        assert!(region.owner_pid().is_none());
+        let word_ptr = region.as_ptr().cast::<AtomicU64>();
+        // SAFETY: `region` is page-aligned and at least 64 bytes, so `word_ptr` is aligned and valid.
+        let word = unsafe { &*word_ptr };
+        word.store(1, Ordering::SeqCst);
+
+        // SAFETY: The child performs only an atomic store and async-signal-safe `_exit(0)`
+        // without allocating, unwinding, or acquiring any mutex inherited from other threads.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", io::Error::last_os_error());
+        if pid == 0 {
+            word.store(0xCAFE_BABE_DEAD_BEEF, Ordering::Release);
+            // SAFETY: Terminate the forked child immediately without running destructors.
+            unsafe { libc::_exit(0) };
+        }
+
+        let mut status = 0;
+        loop {
+            // SAFETY: `pid` is the live child returned by `fork` and `status` is valid writable storage.
+            let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if rc == pid {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::EINTR),
+                "waitpid failed: {err}"
+            );
+        }
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+        assert_eq!(word.load(Ordering::Acquire), 0xCAFE_BABE_DEAD_BEEF);
+    }
 }

@@ -5,34 +5,30 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from vertebra.db.adapters.duckdb.config import DuckDBConfig
-from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
+from vertebra.db.dbapi import SyncDBAPIModule
 from vertebra.extensions.django.db.backends import (
     DatabaseWrapperMixin,
-    _FormatCursorWrapper,
+    _QmarkFormatCursorWrapper,
     translate_format_placeholders,
+)
+from vertebra.extensions.django.db.backends._common import (
+    LIKE_ESCAPE_OPERATORS,
+    BaseDatabaseClient,
+    BaseDatabaseCreation,
+    BaseDatabaseFeatures,
+    BaseDatabaseValidation,
+    BaseDatabaseWrapper,
+    extract_typed_options,
 )
 from vertebra.extensions.django.db.backends.duckdb.introspection import DuckDBIntrospection
 from vertebra.extensions.django.db.backends.duckdb.operations import DuckDBOperations
 from vertebra.extensions.django.db.backends.duckdb.schema import DuckDBSchemaEditor
-from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from django.db.backends.base.base import BaseDatabaseWrapper
-    from django.db.backends.base.client import BaseDatabaseClient
-    from django.db.backends.base.creation import BaseDatabaseCreation
-    from django.db.backends.base.features import BaseDatabaseFeatures
-    from django.db.backends.base.validation import BaseDatabaseValidation
-else:
-    BaseDatabaseWrapper = ensure_module("django.db.backends.base.base", package="django").BaseDatabaseWrapper
-    BaseDatabaseClient = ensure_module("django.db.backends.base.client", package="django").BaseDatabaseClient
-    BaseDatabaseCreation = ensure_module("django.db.backends.base.creation", package="django").BaseDatabaseCreation
-    BaseDatabaseFeatures = ensure_module("django.db.backends.base.features", package="django").BaseDatabaseFeatures
-    BaseDatabaseValidation = ensure_module(
-        "django.db.backends.base.validation", package="django"
-    ).BaseDatabaseValidation
+    from collections.abc import Callable
 
 __all__ = (
     "DatabaseWrapper",
@@ -43,25 +39,29 @@ __all__ = (
     "DuckDBValidation",
 )
 
-_DUCKDB_VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+_DUCKDB_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+_DUCKDB_OPTION_CONVERTERS: Final[dict[str, "Callable[[Any], Any] | None"]] = {
+    "memory_limit_mb": int,
+    "threads": int,
+    "temp_directory": str,
+    "read_only": bool,
+    "parquet_metadata_cache": bool,
+    "httpfs_connection_caching": bool,
+    "enable_http_metadata_cache": bool,
+    "secrets": lambda raw: tuple(raw) if isinstance(raw, Sequence) else (raw,),
+    "extensions": lambda raw: (raw,) if isinstance(raw, str) else tuple(raw),
+    "init_statements": lambda raw: (raw,) if isinstance(raw, str) else tuple(raw),
+    "config": lambda raw: {str(k): str(v) for k, v in dict(raw).items()},
+}
 
 
-class DuckDBCursorWrapper(_FormatCursorWrapper):
+class DuckDBCursorWrapper(_QmarkFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to ``?`` outside quotes and comments."""
 
     __slots__ = ()
 
-    def execute(self, query: str, args: Any = None) -> Any:
-        """Execute query with translated ``?`` placeholders when parameters are supplied."""
-        if args is None:
-            return self.cursor.execute(query)
-        translated = _format_to_qmark(query)
-        return self.cursor.execute(translated, args)
-
-    def executemany(self, query: str, args: Any) -> Any:
-        """Execute multiple parameter sets with translated ``?`` placeholders."""
-        translated = _format_to_qmark(query)
-        return self.cursor.executemany(translated, args)
+    def _translate_sql(self, query: str) -> str:
+        return _format_to_qmark(query)
 
 
 class DuckDBClient(BaseDatabaseClient):
@@ -112,8 +112,7 @@ class DuckDBCreation(BaseDatabaseCreation):
         if db_path.exists() and not keepdb and autoclobber:
             db_path.unlink(missing_ok=True)
             Path(f"{test_database_name}.wal").unlink(missing_ok=True)
-        if not db_path.parent.exists():
-            db_path.parent.mkdir(parents=True, exist_ok=True)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         return test_database_name
 
     def _destroy_test_db(self, test_database_name: str, verbosity: int) -> None:
@@ -195,20 +194,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         "PositiveIntegerField": '"%(column)s" >= 0',
         "PositiveSmallIntegerField": '"%(column)s" >= 0',
     }
-    operators: dict[str, str] = {
-        "exact": "= %s",
-        "iexact": "= UPPER(%s)",
-        "contains": r"LIKE %s ESCAPE '\'",
-        "icontains": r"LIKE UPPER(%s) ESCAPE '\'",
-        "gt": "> %s",
-        "gte": ">= %s",
-        "lt": "< %s",
-        "lte": "<= %s",
-        "startswith": r"LIKE %s ESCAPE '\'",
-        "endswith": r"LIKE %s ESCAPE '\'",
-        "istartswith": r"LIKE UPPER(%s) ESCAPE '\'",
-        "iendswith": r"LIKE UPPER(%s) ESCAPE '\'",
-    }
+    operators: dict[str, str] = dict(LIKE_ESCAPE_OPERATORS)
     pattern_esc: str = r"REPLACE(REPLACE(REPLACE({}, '\', '\\'), '%%', '\%%'), '_', '\_')"
     pattern_ops: dict[str, str] = {
         "contains": r"LIKE '%%' || {} || '%%' ESCAPE '\'",
@@ -231,42 +217,15 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
             row = cursor.fetchone()
         version_str = str(row[0]) if row and row[0] is not None else "1.0.0"
         match = _DUCKDB_VERSION_RE.search(version_str)
-        if match is None:
-            return (1, 0, 0)
-        return tuple(int(group) for group in match.groups() if group is not None)
+        return (1, 0, 0) if match is None else tuple(int(group) for group in match.groups() if group is not None)
 
     def get_connection_params(self) -> dict[str, Any]:
         """Build ``DuckDBConfig`` from Django ``NAME`` and ``OPTIONS``."""
         options = dict(self.settings_dict.get("OPTIONS") or {})
         cfg_kwargs: dict[str, Any] = {
             "broker": options.get("broker") if "broker" in options else (self._broker if self._share_pool else None),
+            **extract_typed_options(options, _DUCKDB_OPTION_CONVERTERS),
         }
-        if options.get("memory_limit_mb") is not None:
-            cfg_kwargs["memory_limit_mb"] = int(options["memory_limit_mb"])
-        if options.get("threads") is not None:
-            cfg_kwargs["threads"] = int(options["threads"])
-        if options.get("temp_directory") is not None:
-            cfg_kwargs["temp_directory"] = str(options["temp_directory"])
-        if options.get("read_only") is not None:
-            cfg_kwargs["read_only"] = bool(options["read_only"])
-        if options.get("parquet_metadata_cache") is not None:
-            cfg_kwargs["parquet_metadata_cache"] = bool(options["parquet_metadata_cache"])
-        if options.get("httpfs_connection_caching") is not None:
-            cfg_kwargs["httpfs_connection_caching"] = bool(options["httpfs_connection_caching"])
-        if options.get("enable_http_metadata_cache") is not None:
-            cfg_kwargs["enable_http_metadata_cache"] = bool(options["enable_http_metadata_cache"])
-        if options.get("secrets") is not None:
-            raw_secrets = options["secrets"]
-            cfg_kwargs["secrets"] = tuple(raw_secrets) if isinstance(raw_secrets, Sequence) else (raw_secrets,)
-        if options.get("extensions") is not None:
-            raw_extensions = options["extensions"]
-            cfg_kwargs["extensions"] = (raw_extensions,) if isinstance(raw_extensions, str) else tuple(raw_extensions)
-        if options.get("init_statements") is not None:
-            raw_init = options["init_statements"]
-            cfg_kwargs["init_statements"] = (raw_init,) if isinstance(raw_init, str) else tuple(raw_init)
-        if options.get("config") is not None:
-            cfg_kwargs["config"] = {str(k): str(v) for k, v in dict(options["config"]).items()}
-
         explicit_dsn = options.get("dsn")
         if isinstance(explicit_dsn, str) and explicit_dsn.strip():
             cfg = DuckDBConfig.from_url(explicit_dsn.strip(), **cfg_kwargs)
@@ -275,20 +234,10 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
             cfg = DuckDBConfig(path=db_path, database=db_path, **cfg_kwargs)
         return {"config": cfg}
 
-    def get_new_connection(self, conn_params: Mapping[str, Any]) -> SyncDBAPIConnection:
-        """Open a native ``SyncDBAPIConnection`` using ``DuckDBConfig``."""
-        cfg = conn_params["config"]
-        conn = SyncDBAPIConnection(cfg)
-        conn.autocommit = True
-        return conn
-
     def create_cursor(self, name: str | None = None) -> DuckDBCursorWrapper:
         """Create and return a ``DuckDBCursorWrapper`` around the active DBAPI cursor."""
         _ = name
-        if self.connection is None:
-            msg = "Database connection is not open"
-            raise self.Database.InterfaceError(msg)
-        return DuckDBCursorWrapper(self.connection.cursor())
+        return DuckDBCursorWrapper(self._open_cursor())
 
 
 @functools.lru_cache(maxsize=2048)

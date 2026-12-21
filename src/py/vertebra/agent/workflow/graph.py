@@ -1,7 +1,7 @@
 """Clean-break graph workflow definitions, typed edges, interrupts, and shared context types."""
 
 import math
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Self, cast, runtime_checkable
 
@@ -9,7 +9,7 @@ import msgspec
 
 from vertebra.agent.core.validation import require_positive_int
 from vertebra.framework.realtime.live import LiveState
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.agent.core.context import AgentContext
@@ -291,6 +291,233 @@ class WorkflowCheckpoint(msgspec.Struct, frozen=True, kw_only=True):
         return checkpoint
 
 
+type ParsedFrameKey = tuple[tuple[str, ...], str, int, int | None]
+
+
+def _parse_frame_key(key: str) -> ParsedFrameKey | None:
+    try:
+        decoded = decode_json(key)
+    except (msgspec.DecodeError, TypeError, ValueError):
+        return None
+    if (
+        isinstance(decoded, list)
+        and len(decoded) == 4
+        and isinstance(decoded[0], list)
+        and all(isinstance(seg, str) for seg in decoded[0])
+        and isinstance(decoded[1], str)
+        and isinstance(decoded[2], int)
+        and not isinstance(decoded[2], bool)
+        and (decoded[3] is None or (isinstance(decoded[3], int) and not isinstance(decoded[3], bool)))
+    ):
+        return (tuple(decoded[0]), decoded[1], decoded[2], decoded[3])
+    return None
+
+
+_MISSING_FRAME: Final[object] = object()
+
+
+class _FrameStore(dict[str, dict[str, Any]]):
+    """Indexed frame mapping keeping O(1) latest-by-node and path lookups synchronized."""
+
+    def __init__(self, frames: Mapping[str, Mapping[str, Any]] | None = None) -> None:
+        super().__init__()
+        self.latest_by_node: dict[tuple[tuple[str, ...], str], tuple[int, str, dict[str, Any]]] = {}
+        self.parsed_keys: dict[str, ParsedFrameKey] = {}
+        self.keys_by_path: dict[tuple[str, ...], dict[str, None]] = {}
+        if frames:
+            if isinstance(frames, _FrameStore):
+                for key, frame_val in frames.items():
+                    copied = dict(frame_val)
+                    parsed = frames.parsed_keys.get(key)
+                    if parsed is not None:
+                        self.set_indexed(key, copied, parsed)
+                    else:
+                        self[key] = copied
+            else:
+                for key, raw_val in frames.items():
+                    self[key] = dict(raw_val)
+
+    def __setitem__(self, key: str, value: dict[str, Any]) -> None:
+        super().__setitem__(key, value)
+        parsed = self.parsed_keys.get(key)
+        if parsed is None:
+            parsed = _parse_frame_key(key)
+        if parsed is not None:
+            self._index_entry(key, value, parsed)
+
+    def __delitem__(self, key: str) -> None:
+        super().__delitem__(key)
+        self._unindex_key(key)
+
+    if not TYPE_CHECKING:
+
+        def __ior__(self, value: Any, /) -> Self:
+            self.update(value)
+            return self
+
+    def set_indexed(self, key: str, value: dict[str, Any], parsed: ParsedFrameKey) -> None:
+        """Insert or update ``key`` using pre-parsed frame metadata without JSON decoding."""
+        super().__setitem__(key, value)
+        self._index_entry(key, value, parsed)
+
+    def get_or_create_indexed(
+        self,
+        key: str,
+        parsed: ParsedFrameKey,
+        factory: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Return existing frame for ``key`` or insert ``factory()`` using pre-parsed metadata."""
+        existing = super().get(key)
+        if existing is not None:
+            return existing
+        created = factory()
+        self.set_indexed(key, created, parsed)
+        return created
+
+    def latest_for_node(self, path: tuple[str, ...], node_name: str) -> tuple[int, str, dict[str, Any]] | None:
+        """Return ``(visit, key, frame)`` for the highest visit of ``(path, node_name)`` in O(1)."""
+        return self.latest_by_node.get((path, node_name))
+
+    def has_path(self, path: tuple[str, ...]) -> bool:
+        """Return whether at least one frame exists at ``path``."""
+        return bool(self.keys_by_path.get(path))
+
+    def iter_path(self, path: tuple[str, ...]) -> Iterator[tuple[str, ParsedFrameKey, dict[str, Any]]]:
+        """Yield ``(key, parsed, frame)`` for every frame at exact ``path``."""
+        for key in tuple(self.keys_by_path.get(path, ())):
+            parsed = self.parsed_keys.get(key)
+            if parsed is not None:
+                yield (key, parsed, self[key])
+
+    def iter_prefix(self, path_prefix: tuple[str, ...]) -> Iterator[tuple[str, ParsedFrameKey, dict[str, Any]]]:
+        """Yield ``(key, parsed, frame)`` for every frame whose path starts with ``path_prefix``."""
+        prefix_len = len(path_prefix)
+        for path in tuple(self.keys_by_path):
+            if path[:prefix_len] == path_prefix:
+                for key in tuple(self.keys_by_path.get(path, ())):
+                    parsed = self.parsed_keys.get(key)
+                    if parsed is not None:
+                        yield (key, parsed, self[key])
+
+    def clear_prefix(self, path_prefix: tuple[str, ...]) -> None:
+        """Remove all frames whose path begins with ``path_prefix``."""
+        prefix_len = len(path_prefix)
+        matching_paths = [path for path in self.keys_by_path if path[:prefix_len] == path_prefix]
+        for path in matching_paths:
+            keys = self.keys_by_path.pop(path, None)
+            if not keys:
+                continue
+            for key in keys:
+                super().pop(key, None)
+                parsed = self.parsed_keys.pop(key, None)
+                if parsed is not None and parsed[3] is None:
+                    self.latest_by_node.pop((path, parsed[1]), None)
+
+    def parsed_key(self, key: str) -> ParsedFrameKey | None:
+        """Return cached parsed tuple for ``key``, parsing once on cache miss."""
+        parsed = self.parsed_keys.get(key)
+        if parsed is None and key in self:
+            parsed = _parse_frame_key(key)
+            if parsed is not None:
+                self._index_entry(key, self[key], parsed)
+        return parsed
+
+    def pop(self, key: str, *args: Any) -> Any:
+        if len(args) > 1:
+            msg = f"pop expected at most 2 arguments, got {len(args) + 1}"
+            raise TypeError(msg)
+        result = super().pop(key, _MISSING_FRAME)
+        if result is _MISSING_FRAME:
+            if args:
+                return args[0]
+            raise KeyError(key)
+        self._unindex_key(key)
+        return result
+
+    def popitem(self) -> tuple[str, dict[str, Any]]:
+        key, value = super().popitem()
+        self._unindex_key(key)
+        return (key, value)
+
+    def setdefault(self, key: str, default: dict[str, Any]) -> dict[str, Any]:
+        existing = super().get(key)
+        if existing is not None:
+            return existing
+        self[key] = default
+        return default
+
+    def update(self, *args: Any, **kwargs: dict[str, Any]) -> None:
+        if len(args) > 1:
+            msg = f"update expected at most 1 argument, got {len(args)}"
+            raise TypeError(msg)
+        if args:
+            other = args[0]
+            if isinstance(other, _FrameStore):
+                for key, value in other.items():
+                    parsed = other.parsed_keys.get(key)
+                    if parsed is not None:
+                        self.set_indexed(key, value, parsed)
+                    else:
+                        self[key] = value
+            elif isinstance(other, Mapping):
+                for key, value in other.items():
+                    self[key] = value
+            else:
+                for key, value in other:
+                    self[key] = value
+        for key, value in kwargs.items():
+            self[key] = value
+
+    def clear(self) -> None:
+        super().clear()
+        self.latest_by_node.clear()
+        self.parsed_keys.clear()
+        self.keys_by_path.clear()
+
+    def _index_entry(self, key: str, value: dict[str, Any], parsed: ParsedFrameKey) -> None:
+        path, node_name, visit, item_index = parsed
+        self.parsed_keys[key] = parsed
+        path_keys = self.keys_by_path.get(path)
+        if path_keys is None:
+            self.keys_by_path[path] = {key: None}
+        else:
+            path_keys[key] = None
+        if item_index is None:
+            node_key = (path, node_name)
+            current = self.latest_by_node.get(node_key)
+            if current is None or visit >= current[0]:
+                self.latest_by_node[node_key] = (visit, key, value)
+
+    def _unindex_key(self, key: str) -> None:
+        parsed = self.parsed_keys.pop(key, None)
+        if parsed is None:
+            return
+        path, node_name, _visit, item_index = parsed
+        path_keys = self.keys_by_path.get(path)
+        if path_keys is not None:
+            path_keys.pop(key, None)
+            if not path_keys:
+                self.keys_by_path.pop(path, None)
+        if item_index is None:
+            node_key = (path, node_name)
+            current = self.latest_by_node.get(node_key)
+            if current is not None and current[1] == key:
+                best: tuple[int, str, dict[str, Any]] | None = None
+                for other_key in self.keys_by_path.get(path, ()):
+                    other_parsed = self.parsed_keys.get(other_key)
+                    if (
+                        other_parsed is not None
+                        and other_parsed[1] == node_name
+                        and other_parsed[3] is None
+                        and (best is None or other_parsed[2] > best[0])
+                    ):
+                        best = (other_parsed[2], other_key, self[other_key])
+                if best is None:
+                    self.latest_by_node.pop(node_key, None)
+                else:
+                    self.latest_by_node[node_key] = best
+
+
 class WorkflowContext:
     """Execution context passed through nodes in a workflow graph."""
 
@@ -337,10 +564,54 @@ class WorkflowContext:
         self.input: Any = input
         self.last_output: Any = last_output
         self.ready: tuple[str, ...] = tuple(ready)
-        self.frames: dict[str, dict[str, Any]] = {key: dict(value) for key, value in (frames or {}).items()}
+        self._frames: _FrameStore = _FrameStore(frames)
         self._node_runner: Callable[..., Awaitable[Any]] | None = None
         self._workflow_runner: Callable[..., Awaitable[Any]] | None = None
         self._last_exception: Exception | None = None
+
+    @property
+    def frames(self) -> _FrameStore:
+        """Return the indexed execution frame mapping for this context."""
+        return self._frames
+
+    @frames.setter
+    def frames(self, value: Mapping[str, Mapping[str, Any]]) -> None:
+        self._frames = value if isinstance(value, _FrameStore) else _FrameStore(value)
+
+    @property
+    def latest_by_node(self) -> dict[tuple[tuple[str, ...], str], tuple[int, str, dict[str, Any]]]:
+        """Return the ``(path, node_name) -> (visit, key, frame)`` index for ``frames``."""
+        return self._frames.latest_by_node
+
+    def set_frame(
+        self,
+        path: Sequence[str],
+        node_name: str,
+        visit: int,
+        frame: dict[str, Any],
+        *,
+        item_index: int | None = None,
+    ) -> str:
+        """Store ``frame`` at its canonical JSON key while updating frame indexes in O(1)."""
+        path_tuple = path if isinstance(path, tuple) else tuple(path)
+        f_key = encode_json([list(path_tuple), node_name, visit, item_index])
+        self._frames.set_indexed(f_key, frame, (path_tuple, node_name, visit, item_index))
+        return f_key
+
+    def get_or_create_frame(
+        self,
+        path: Sequence[str],
+        node_name: str,
+        visit: int,
+        factory: Callable[[], dict[str, Any]],
+        *,
+        item_index: int | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Fetch or create a frame at its canonical JSON key without decoding frame keys."""
+        path_tuple = path if isinstance(path, tuple) else tuple(path)
+        f_key = encode_json([list(path_tuple), node_name, visit, item_index])
+        frame = self._frames.get_or_create_indexed(f_key, (path_tuple, node_name, visit, item_index), factory)
+        return (f_key, frame)
 
     def get_output(self, step_name: str) -> Any:
         """Return the output produced by a prior completed node."""

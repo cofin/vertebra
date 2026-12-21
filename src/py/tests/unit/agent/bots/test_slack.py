@@ -4,7 +4,9 @@ import asyncio
 import gc
 import hashlib
 import hmac
+import threading
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlencode
 
@@ -14,6 +16,7 @@ import pytest
 from tests._support.http import DummyMockModel
 from tests.unit._wire import WireRequest, WireResponse, WireServer
 from vertebra.agent.agents import Agent
+from vertebra.agent.bots._http import check_replay_timestamp
 from vertebra.agent.bots.router import BotRouter, build_request_input_response
 from vertebra.agent.bots.slack import SlackBotAdapter, SlackBotConfig, build_slack_blocks
 from vertebra.agent.bots.types import (
@@ -951,3 +954,29 @@ async def test_slack_event_id_dedup_retry_header_and_async_dispatch() -> None:
             await adapter.aclose()
     finally:
         client.close()
+
+
+async def test_slack_seen_events_and_lazy_client_thread_safe() -> None:
+    """Concurrent threads deduplicating event IDs and lazily creating the HTTP client remain race-free."""
+    adapter = SlackBotAdapter(_make_config(), clock=lambda: 1700000000.0)
+    barrier = threading.Barrier(4)
+
+    def _worker(worker_idx: int) -> Any:
+        barrier.wait()
+        client = adapter._ensure_client()
+        for idx in range(50):
+            adapter._record_event_id(f"ev-{worker_idx}-{idx}")
+        return client
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            clients = [fut.result() for fut in [pool.submit(_worker, idx) for idx in range(4)]]
+        assert len({id(c) for c in clients}) == 1
+    finally:
+        await adapter.aclose()
+
+
+def test_check_replay_timestamp_rejects_oversized_digit_string() -> None:
+    """check_replay_timestamp rejects a 400-digit timestamp without overflowing float conversion."""
+    assert check_replay_timestamp("9" * 400, now=1_700_000_000.0, tolerance_s=300.0) is False
+    assert check_replay_timestamp("1700000000", now=1_700_000_000.0, tolerance_s=300.0) is True

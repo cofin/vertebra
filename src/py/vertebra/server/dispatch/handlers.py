@@ -51,15 +51,17 @@ from vertebra.server.dispatch.arguments import (
     _assemble_sync_args,
     _assemble_sync_fast_args,
     _bind_param_extractor,
+    _bind_request_seed_builder,
     _build_default_route_registry,
     _build_no_di_flat_invoker,
-    _build_request_seeds,
     _build_sync_arg_resolver,
     _can_solve_subgraph_sync_fast,
     _compile_handler_param_plans,
     _name_invoker,
     _ParamExtractor,
     _ParamPlan,
+    _resolve_sync_fast_di_arg,
+    _SeedBuilder,
 )
 from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
@@ -364,6 +366,37 @@ def _resolve_handler_context(
     )
 
 
+def _iter_session_teardown_checkers(app_state: Mapping[str, Any]) -> list[Callable[..., Any]]:
+    """Collect callable ``route_requires_session_teardown`` hooks registered in ``app_state``.
+
+    Uses ``inspect.getattr_static`` when scanning arbitrary ``app_state`` values so lazy
+    proxies and mock objects with dynamic ``__getattr__`` are not triggered.
+    """
+    checkers: list[Callable[..., Any]] = []
+    seen: set[int] = set()
+    for value in app_state.values():
+        if value is None or inspect.getattr_static(value, "route_requires_session_teardown", None) is None:
+            continue
+        requires = getattr(value, "route_requires_session_teardown", None)
+        if callable(requires):
+            obj_id = id(value)
+            if obj_id not in seen:
+                seen.add(obj_id)
+                checkers.append(requires)
+    registered = app_state.get("session_teardown_plugins")
+    if isinstance(registered, Sequence) and not isinstance(registered, (str, bytes, bytearray)):
+        for plugin in registered:
+            if plugin is None or inspect.getattr_static(plugin, "route_requires_session_teardown", None) is None:
+                continue
+            requires = getattr(plugin, "route_requires_session_teardown", None)
+            if callable(requires):
+                obj_id = id(plugin)
+                if obj_id not in seen:
+                    seen.add(obj_id)
+                    checkers.append(requires)
+    return checkers
+
+
 def _route_captures_response_status(
     app_ctx: DIContext | None,
     registry: DIRegistry | None,
@@ -371,21 +404,24 @@ def _route_captures_response_status(
     *,
     has_di_context: bool,
 ) -> bool:
-    """Ask the SQLSpec plugin at startup whether this route needs a response status.
+    """Ask registered session-teardown plugins at startup whether this route needs a response status.
 
-    A provider accepting DIContext can resolve a session dynamically even when
-    its dependency graph contains no explicit session key.
+    Queries every plugin in ``app_state`` exposing ``route_requires_session_teardown`` (including
+    ``sqlspec_plugin``, ``alchemy_plugin``, and any plugin registered in ``session_teardown_plugins``).
+    A provider accepting ``DIContext`` can resolve a session dynamically even when its dependency
+    graph contains no explicit session key.
     """
     if app_ctx is None:
         return False
     app_state = app_ctx.seeds.get(State)
-    plugin = app_state.get("sqlspec_plugin") if isinstance(app_state, Mapping) else None
-    requires = getattr(plugin, "route_requires_session_teardown", None)
-    if not callable(requires):
+    if not isinstance(app_state, Mapping):
+        return False
+    checkers = _iter_session_teardown_checkers(app_state)
+    if not checkers:
         return False
     if registry is not None and not has_di_context:
         has_di_context = any(registry.get_plan(key).is_subgraph_context_aware for key in direct_keys)
-    return bool(requires(registry, direct_keys, has_di_context=has_di_context))
+    return any(bool(requires(registry, direct_keys, has_di_context=has_di_context)) for requires in checkers)
 
 
 def _plan_handler_compilation(
@@ -639,9 +675,55 @@ def _build_sync_fast_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], An
     extract_validated = _bind_param_extractor(plan.compiled_params, plan.path_extractor)
     req_idx = plan.req_scope_index
     handler_idx = plan.handler_scope_index
-    seed_req = plan.seed_request
-    bound_route = plan.bound_route
-    seed_route = plan.seed_route
+    build_seeds = _bind_request_seed_builder(plan.seed_request, plan.bound_route, plan.seed_route)
+
+    if len(compiled_plans) == 1:
+        single_plan = compiled_plans[0]
+        if single_plan.kind == "di" and single_plan.di_key is not None:
+            di_key = single_plan.di_key
+            app_scope_index = app_ctx.scope_index if app_ctx is not None else None
+            if not single_plan.is_seed and app_ctx is not None and single_plan.scope_index == app_scope_index:
+
+                def _invoke_fast_single_app_di(
+                    _request: Request,
+                    _h: Any = handler,
+                    _app_ctx: DIContext = app_ctx,
+                    _key: DependencyKey = di_key,
+                ) -> Any:
+                    return _h(_app_ctx.solve_sync(_key))
+
+                return _name_invoker(_invoke_fast_single_app_di, "_invoke_sync_fast")
+
+            def _invoke_fast_single_di(
+                request: Request,
+                _h: Any = handler,
+                _plan: _ParamPlan = single_plan,
+                _key: DependencyKey = di_key,
+                _extract: _ParamExtractor = extract_validated,
+                _reg: DIRegistry = registry,
+                _app_ctx: DIContext | None = app_ctx,
+                _app_idx: int | None = app_scope_index,
+                _req_idx: int | None = req_idx,
+                _h_idx: int | None = handler_idx,
+                _build_seeds: _SeedBuilder = build_seeds,
+            ) -> Any:
+                return _h(
+                    _resolve_sync_fast_di_arg(
+                        _plan,
+                        _key,
+                        _extract(request),
+                        _reg,
+                        _app_ctx,
+                        _app_idx,
+                        _build_seeds(request),
+                        _req_idx,
+                        _h_idx,
+                        None,
+                        None,
+                    )
+                )
+
+            return _name_invoker(_invoke_fast_single_di, "_invoke_sync_fast")
 
     def _invoke_fast_di(
         request: Request,
@@ -652,18 +734,10 @@ def _build_sync_fast_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], An
         _app_ctx: DIContext | None = app_ctx,
         _req_idx: int | None = req_idx,
         _h_idx: int | None = handler_idx,
-        _seed_req: bool = seed_req,
-        _bound_route: Route | None = bound_route,
-        _seed_route: bool = seed_route,
+        _build_seeds: _SeedBuilder = build_seeds,
     ) -> Any:
-        seeds = _build_request_seeds(
-            request,
-            seed_request=_seed_req,
-            bound_route=_bound_route,
-            seed_route=_seed_route,
-        )
         call_args = _assemble_sync_fast_args(
-            _plans, request, _extract(request), _reg, _app_ctx, seeds, _req_idx, _h_idx
+            _plans, request, _extract(request), _reg, _app_ctx, _build_seeds(request), _req_idx, _h_idx
         )
         return _h(*call_args)
 
@@ -687,9 +761,7 @@ def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], 
     registry = plan.route_registry
     req_idx = plan.req_scope_index
     handler_idx = plan.handler_scope_index
-    seed_req = plan.seed_request
-    bound_route = plan.bound_route
-    seed_route = plan.seed_route
+    build_seeds = _bind_request_seed_builder(plan.seed_request, plan.bound_route, plan.seed_route)
     extract = _bind_param_extractor(plan.compiled_params, plan.path_extractor)
 
     if plan.has_req_scope and registry is not None and req_idx is not None:
@@ -706,24 +778,16 @@ def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], 
                 _app_ctx: DIContext | None = app_ctx,
                 _req_idx: int = req_idx,
                 _h_idx: int = handler_idx,
-                _seed_req: bool = seed_req,
-                _bound_route: Route | None = bound_route,
-                _seed_route: bool = seed_route,
+                _build_seeds: _SeedBuilder = build_seeds,
             ) -> Any:
                 validated = _extract(request)
-                seeds = _build_request_seeds(
-                    request,
-                    seed_request=_seed_req,
-                    bound_route=_bound_route,
-                    seed_route=_seed_route,
-                )
                 with (
                     DIContext._create_fast(
                         _reg,
                         "request",
                         _req_idx,
                         parent=_app_ctx,
-                        seeds=seeds,
+                        seeds=_build_seeds(request),
                         request_params=validated,
                     ) as req_ctx,
                     DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx,
@@ -745,23 +809,15 @@ def _build_sync_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any], 
             _reg: DIRegistry = registry,
             _app_ctx: DIContext | None = app_ctx,
             _req_idx: int = req_idx,
-            _seed_req: bool = seed_req,
-            _bound_route: Route | None = bound_route,
-            _seed_route: bool = seed_route,
+            _build_seeds: _SeedBuilder = build_seeds,
         ) -> Any:
             validated = _extract(request)
-            seeds = _build_request_seeds(
-                request,
-                seed_request=_seed_req,
-                bound_route=_bound_route,
-                seed_route=_seed_route,
-            )
             with DIContext._create_fast(
                 _reg,
                 "request",
                 _req_idx,
                 parent=_app_ctx,
-                seeds=seeds,
+                seeds=_build_seeds(request),
                 request_params=validated,
             ) as req_ctx:
                 result = _h(*_assemble_sync_args(_plans, request, validated, req_ctx))
@@ -820,9 +876,7 @@ def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any],
     registry = plan.route_registry
     req_idx = plan.req_scope_index
     handler_idx = plan.handler_scope_index
-    seed_req = plan.seed_request
-    bound_route = plan.bound_route
-    seed_route = plan.seed_route
+    build_seeds = _bind_request_seed_builder(plan.seed_request, plan.bound_route, plan.seed_route)
     extract = _bind_param_extractor(plan.compiled_params, plan.path_extractor)
 
     if plan.has_req_scope and registry is not None and req_idx is not None:
@@ -840,24 +894,16 @@ def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any],
                 _app_ctx: DIContext | None = app_ctx,
                 _req_idx: int = req_idx,
                 _h_idx: int = handler_idx,
-                _seed_req: bool = seed_req,
-                _bound_route: Route | None = bound_route,
-                _seed_route: bool = seed_route,
+                _build_seeds: _SeedBuilder = build_seeds,
             ) -> Any:
                 validated = _extract(request)
-                seeds = _build_request_seeds(
-                    request,
-                    seed_request=_seed_req,
-                    bound_route=_bound_route,
-                    seed_route=_seed_route,
-                )
                 async with (
                     DIContext._create_fast(
                         _reg,
                         "request",
                         _req_idx,
                         parent=_app_ctx,
-                        seeds=seeds,
+                        seeds=_build_seeds(request),
                         request_params=validated,
                     ) as req_ctx,
                     DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx,
@@ -882,23 +928,15 @@ def _build_async_scoped_unguarded(plan: _CompiledHandlerPlan) -> Callable[[Any],
             _reg: DIRegistry = registry,
             _app_ctx: DIContext | None = app_ctx,
             _req_idx: int = req_idx,
-            _seed_req: bool = seed_req,
-            _bound_route: Route | None = bound_route,
-            _seed_route: bool = seed_route,
+            _build_seeds: _SeedBuilder = build_seeds,
         ) -> Any:
             validated = _extract(request)
-            seeds = _build_request_seeds(
-                request,
-                seed_request=_seed_req,
-                bound_route=_bound_route,
-                seed_route=_seed_route,
-            )
             async with DIContext._create_fast(
                 _reg,
                 "request",
                 _req_idx,
                 parent=_app_ctx,
-                seeds=seeds,
+                seeds=_build_seeds(request),
                 request_params=validated,
             ) as req_ctx:
                 result = _h(*(await _assemble_async_args(_plans, request, validated, req_ctx)))

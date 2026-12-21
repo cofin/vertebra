@@ -11,11 +11,13 @@ from datetime import UTC, datetime
 from typing import Any
 
 from vertebra.telemetry.logger import (
-    _STANDARD_LOG_RECORD_ATTRS,
     VALID_LOG_FORMATS,
-    _format_extra_value,
+    _append_record_diagnostics,
+    _extract_extra_fields,
+    _format_extra_pairs,
+    _format_plain_record,
     _has_user_handlers,
-    _json_safe_value,
+    _json_safe_mapping,
     _parse_strict_bool,
     _resolve_log_level,
 )
@@ -30,7 +32,6 @@ __all__ = (
     "extract_extra_fields",
 )
 
-_CONTEXT_FIELDS = ("request_id", "method", "path", "trace_id", "span_id")
 _DEV_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _JSON_RESERVED_FIELDS: frozenset[str] = frozenset({"ts", "level", "logger", "msg", "exception", "stack_info"})
 _TEXT_RESERVED_FIELDS: frozenset[str] = frozenset(
@@ -107,16 +108,11 @@ class DevFormatter(logging.Formatter):
             logger_part = record.name
 
         line = f"{ts_part} {level_part} {logger_part} {record.getMessage()}"
-        extra_suffix = _format_extra_suffix(record)
+        extra_suffix = _format_extra_pairs(extract_extra_fields(record, reserved=_TEXT_RESERVED_FIELDS))
         if extra_suffix:
             suffix_part = f"{_ANSI_DIM}| {extra_suffix}{_ANSI_RESET}" if use_color else f"| {extra_suffix}"
             line = f"{line} {suffix_part}"
-        if record.exc_info and record.exc_info[1] is not None:
-            record.exc_text = record.exc_text or self.formatException(record.exc_info)
-            line = f"{line}\n{record.exc_text}"
-        if record.stack_info:
-            line = f"{line}\n{self.formatStack(record.stack_info)}"
-        return line
+        return _append_record_diagnostics(line, record, formatter=self, cache_exc_text=True)
 
 
 class StructuredFormatter(logging.Formatter):
@@ -133,18 +129,13 @@ class StructuredFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         """Format a log record into structured plain text."""
-        ts = datetime.fromtimestamp(record.created, tz=UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        level = record.levelname.ljust(self._LEVEL_WIDTH)
-        line = f"{ts} | {level} | {record.name} | {record.getMessage()}"
-        extra_suffix = _format_extra_suffix(record)
-        if extra_suffix:
-            line = f"{line} | {extra_suffix}"
-        if record.exc_info and record.exc_info[1] is not None:
-            record.exc_text = record.exc_text or self.formatException(record.exc_info)
-            line = f"{line}\n{record.exc_text}"
-        if record.stack_info:
-            line = f"{line}\n{self.formatStack(record.stack_info)}"
-        return line
+        return _format_plain_record(
+            record,
+            extras=extract_extra_fields(record, reserved=_TEXT_RESERVED_FIELDS),
+            formatter=self,
+            cache_exc_text=True,
+            level_width=self._LEVEL_WIDTH,
+        )
 
 
 class JsonFormatter(logging.Formatter):
@@ -167,7 +158,7 @@ class JsonFormatter(logging.Formatter):
         try:
             return encode_json(entry)
         except (TypeError, RecursionError):
-            return encode_json({key: _json_safe_value(value) for key, value in entry.items()})
+            return encode_json(_json_safe_mapping(entry))
 
 
 def extract_extra_fields(record: logging.LogRecord, *, reserved: frozenset[str]) -> dict[str, Any]:
@@ -180,20 +171,7 @@ def extract_extra_fields(record: logging.LogRecord, *, reserved: frozenset[str])
     Returns:
         A mapping of user-supplied extra attribute names to non-``None`` values.
     """
-    extras: dict[str, Any] = {
-        key: value
-        for key, value in record.__dict__.items()
-        if key not in _STANDARD_LOG_RECORD_ATTRS
-        and key not in reserved
-        and not key.startswith("_")
-        and value is not None
-    }
-    for field in _CONTEXT_FIELDS:
-        if field not in reserved and field not in extras:
-            value = getattr(record, field, None)
-            if value is not None:
-                extras[field] = value
-    return extras
+    return _extract_extra_fields(record, reserved=reserved, include_context_fields=True)
 
 
 def configure_logging(
@@ -280,11 +258,3 @@ def _env_or_default(name: str, default: str) -> str:
         return default
     stripped = raw.strip()
     return stripped or default
-
-
-def _format_extra_suffix(record: logging.LogRecord) -> str:
-    """Render non-reserved extra record attributes as space-separated ``key=value`` pairs."""
-    extras = extract_extra_fields(record, reserved=_TEXT_RESERVED_FIELDS)
-    if not extras:
-        return ""
-    return " ".join(f"{key}={_format_extra_value(value)}" for key, value in extras.items())

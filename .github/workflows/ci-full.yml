@@ -189,7 +189,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .venv
-          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}${{ endsWith(matrix.python-version, 't') && '-nodev' || '' }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - uses: actions/download-artifact@v8
         with:
           name: full-ts-bundle
@@ -202,8 +202,10 @@ jobs:
           if [[ "$PYTHON_VERSION" == *t ]]; then
             CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
             export CXXFLAGS
+            uv sync --frozen --no-install-local --no-dev --group test --group build --group lint
+          else
+            uv sync --frozen --no-install-local --group dev
           fi
-          uv sync --frozen --no-install-local --group dev
       - name: Build native wheels and server binary for Python ${{ matrix.python-version }}
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -245,10 +247,10 @@ jobs:
           save-cache: false
       - name: Restore Python ${{ matrix.python-version }} environment
         id: py-venv
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .venv
-          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}${{ endsWith(matrix.python-version, 't') && '-nodev' || '' }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -269,8 +271,10 @@ jobs:
           if [[ "$PYTHON_VERSION" == *t ]]; then
             CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
             export CXXFLAGS
+            uv sync --frozen --no-install-local --no-dev --extra server --group test
+          else
+            uv sync --frozen --no-install-local --extra server --group test
           fi
-          uv sync --frozen --no-install-local --extra server --group test
       - name: Install wheels and run full Python suite
         run: |
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
@@ -484,10 +488,10 @@ jobs:
           save-cache: false
       - name: Restore Python ${{ matrix.python-version }} environment
         id: py-venv
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .venv
-          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}${{ endsWith(matrix.python-version, 't') && '-nodev' || '' }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - uses: actions/download-artifact@v8
         with:
           name: full-wheels-${{ matrix.python-version }}
@@ -502,8 +506,10 @@ jobs:
             if [[ "$PYTHON_VERSION" == *t ]]; then
               CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
               export CXXFLAGS
+              uv sync --frozen --no-install-local --no-dev --extra server --group test
+            else
+              uv sync --frozen --no-install-local --extra server --group test
             fi
-            uv sync --frozen --no-install-local --extra server --group test
           fi
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages "core,server,${WHEEL_PACKAGE}"
       - name: Run zero-skip ${{ matrix.engine }} ${{ matrix.version }} conformance

@@ -6,7 +6,7 @@ import inspect as _inspect
 import logging
 import os
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, runtime_checkable
 from uuid import UUID, uuid4
 
@@ -19,7 +19,19 @@ from vertebra.db.driver.capabilities import (
     QueueEntry,
     QueueReservation,
 )
-from vertebra.extensions.litestar.queues._time import _ensure_utc, _parse_dt
+from vertebra.extensions.litestar.queues._time import (
+    _build_task_record,
+    _dt_to_ms,
+    _ensure_utc,
+    _filter_completed_by_task,
+    _filter_due_pending_records,
+    _ms_to_dt,
+    _now_ms,
+    _paginate_task_records,
+    _parse_dt,
+    _record_to_dict,
+    _utc_now,
+)
 from vertebra.framework.di import (
     DIContext,
     DIRegistrationError,
@@ -35,7 +47,6 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 try:
     from litestar_queues.backends.base import (
         BaseQueueBackend,
-        is_external_dispatch_reservation,
         normalize_task_list_query,
         record_matches_filters,
     )
@@ -53,10 +64,7 @@ try:
         TaskStatus,
     )
 except ImportError as exc:
-    raise MissingDependencyError(
-        "litestar-queues",
-        install_package="litestar-queues",
-    ) from exc
+    raise MissingDependencyError("litestar-queues", install_package="litestar-queues") from exc
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping, Sequence
@@ -95,6 +103,16 @@ _TASK_STATUS_TO_STORE_STATUS: Final[dict[TaskStatus, str]] = {
     "running": "claimed",
     "completed": "completed",
     "failed": "dead_letter",
+    "cancelled": "cancelled",
+    "expired": "expired",
+}
+_STORE_STATUS_MAP: Final[dict[str, TaskStatus]] = {
+    "claimed": "running",
+    "running": "running",
+    "completed": "completed",
+    "acked": "completed",
+    "dead_letter": "failed",
+    "failed": "failed",
     "cancelled": "cancelled",
     "expired": "expired",
 }
@@ -145,18 +163,14 @@ class StoreQueueBackend(BaseQueueBackend):
         backend_config: StoreQueueBackendConfig | None = None,
     ) -> None:
         """Initialize the store queue backend."""
-        ensure_module(
-            "litestar_queues",
-            package="litestar-queues",
-        )
+        ensure_module("litestar_queues", package="litestar-queues")
         super().__init__(config=config)
         if backend_config is not None:
             store = backend_config.store
             notification_source = backend_config.notification_source
             terminal_ttl = backend_config.terminal_ttl
         if store is None:
-            msg = "StoreQueueBackend requires an AsyncQueueStore instance"
-            raise ImproperConfigurationError(msg)
+            raise ImproperConfigurationError("StoreQueueBackend requires an AsyncQueueStore instance")
         self._store = store
         self._notification_source = notification_source
         self._terminal_ttl = terminal_ttl
@@ -230,30 +244,27 @@ class StoreQueueBackend(BaseQueueBackend):
             await self._notification_source.publish("vertebra_queue_wakeup", queue)
         return record
 
-    async def enqueue_many(
-        self,
-        requests: "Sequence[TaskRequest]",
-    ) -> list[QueuedTaskRecord]:
+    async def enqueue_many(self, requests: "Sequence[TaskRequest]") -> list[QueuedTaskRecord]:
         """Bulk-enqueue task requests into the backing store."""
         if not requests:
             return []
-        now = datetime.now(UTC)
+        now = _utc_now()
         records: list[QueuedTaskRecord] = []
         entries: list[QueueEntry] = []
-        for request in requests:
+        for req in requests:
             record, entry = _build_record_and_entry(
-                request.task_name,
-                args=request.args,
-                kwargs=request.kwargs,
-                queue=request.queue,
-                priority=request.priority,
-                max_retries=request.max_retries,
-                scheduled_at=request.scheduled_at,
-                expires_at=request.expires_at,
-                key=request.key,
-                execution_backend=request.execution_backend,
-                execution_profile=request.execution_profile,
-                metadata=request.metadata,
+                req.task_name,
+                args=req.args,
+                kwargs=req.kwargs,
+                queue=req.queue,
+                priority=req.priority,
+                max_retries=req.max_retries,
+                scheduled_at=req.scheduled_at,
+                expires_at=req.expires_at,
+                key=req.key,
+                execution_backend=req.execution_backend,
+                execution_profile=req.execution_profile,
+                metadata=req.metadata,
                 now=now,
             )
             records.append(record)
@@ -274,12 +285,7 @@ class StoreQueueBackend(BaseQueueBackend):
     ) -> QueuedTaskRecord | None:
         """Persist the active worker owner on a fenced running task attempt."""
         target_id = str(task_id)
-        assigned = await self._store.assign_worker(
-            target_id,
-            worker_id=worker_id,
-            attempt=expected_retry_count + 1,
-        )
-        if not assigned:
+        if not await self._store.assign_worker(target_id, worker_id=worker_id, attempt=expected_retry_count + 1):
             return None
         entry = await self._store.get_entry(target_id)
         if entry is None:
@@ -311,10 +317,7 @@ class StoreQueueBackend(BaseQueueBackend):
         if not target_queues:
             return []
         entries = await self._store.claim(
-            queues=target_queues,
-            limit=limit,
-            worker_id=self._claim_id,
-            lease_seconds=30.0,
+            queues=target_queues, limit=limit, worker_id=self._claim_id, lease_seconds=30.0
         )
         return [_entry_to_record(e, store_status="claimed") for e in entries]
 
@@ -331,10 +334,7 @@ class StoreQueueBackend(BaseQueueBackend):
         expected_attempt = expected_retry_count + 1 if expected_retry_count is not None else None
         if isinstance(self._store, _ClaimJobStore):
             claimed_entry = await self._store.claim_job(
-                target_id,
-                worker_id=self._claim_id,
-                lease_seconds=30.0,
-                expected_attempt=expected_attempt,
+                target_id, worker_id=self._claim_id, lease_seconds=30.0, expected_attempt=expected_attempt
             )
             return _entry_to_record(claimed_entry, store_status="claimed") if claimed_entry is not None else None
 
@@ -343,33 +343,23 @@ class StoreQueueBackend(BaseQueueBackend):
             raise ImproperConfigurationError(msg)
 
         existing = await self._store.get_entry(target_id)
-        if existing is None:
+        if existing is None or (expected_attempt is not None and existing.attempt != expected_attempt):
             return None
-        if expected_attempt is not None and existing.attempt != expected_attempt:
-            return None
-        now_ms = int(datetime.now(UTC).timestamp() * 1000)
-        if existing.scheduled_at_ms is not None and existing.scheduled_at_ms > now_ms:
+        if existing.scheduled_at_ms is not None and existing.scheduled_at_ms > _now_ms():
             return None
         ready = await self._store.list_entries(existing.queue, status="ready", limit=100)
         target_idx = next((idx for idx, item in enumerate(ready) if item.job_id == target_id), None)
         if target_idx is None:
             return None
         claimed_batch = await self._store.claim(
-            queues=(existing.queue,),
-            limit=target_idx + 1,
-            worker_id=self._claim_id,
-            lease_seconds=30.0,
+            queues=(existing.queue,), limit=target_idx + 1, worker_id=self._claim_id, lease_seconds=30.0
         )
         matched: QueueEntry | None = None
         for entry in claimed_batch:
             if entry.job_id == target_id and (expected_attempt is None or entry.attempt == expected_attempt):
                 matched = entry
             else:
-                await self._store.release(
-                    entry.job_id,
-                    attempt=entry.attempt,
-                    worker_id=self._claim_id,
-                )
+                await self._store.release(entry.job_id, attempt=entry.attempt, worker_id=self._claim_id)
         return _entry_to_record(matched, store_status="claimed") if matched is not None else None
 
     async def claim_next(
@@ -392,10 +382,7 @@ class StoreQueueBackend(BaseQueueBackend):
         """Acknowledge a completed task with attempt fencing."""
         target_id = str(task_id)
         attempt = await self._resolve_attempt(target_id, expected_retry_count)
-        if attempt is None:
-            return None
-        acked = await self._store.ack(target_id, attempt=attempt)
-        if not acked:
+        if attempt is None or not await self._store.ack(target_id, attempt=attempt):
             return None
         entry = await self._store.get_entry(target_id)
         if entry is None:
@@ -421,23 +408,16 @@ class StoreQueueBackend(BaseQueueBackend):
         attempt = await self._resolve_attempt(target_id, expected_retry_count)
         if attempt is None:
             return None
-
         if not retry:
             delay_s: float | None = None
         elif retry_at is not None:
-            delay_s = max(0.0, (_ensure_utc(retry_at) - datetime.now(UTC)).total_seconds())
+            delay_s = max(0.0, (_ensure_utc(retry_at) - _utc_now()).total_seconds())
         else:
             delay_s = 0.0
-
         nacked = await self._store.nack(
-            target_id,
-            attempt=attempt,
-            error=str(error or "Task execution failed"),
-            retry_delay_s=delay_s,
+            target_id, attempt=attempt, error=str(error or "Task execution failed"), retry_delay_s=delay_s
         )
-        if not nacked:
-            return None
-        return await self.get_task(task_id)
+        return await self.get_task(task_id) if nacked else None
 
     async def touch_heartbeats(
         self,
@@ -448,7 +428,7 @@ class StoreQueueBackend(BaseQueueBackend):
         """Extend visibility leases and heartbeat timestamps for in-flight tasks."""
         if not touches:
             return HeartbeatTouchResult()
-        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        now_ms = _now_ms()
         touched_ids: set[UUID] = set()
         missed_ids: set[UUID] = set()
         by_worker: dict[str, list[str]] = {}
@@ -456,20 +436,18 @@ class StoreQueueBackend(BaseQueueBackend):
         for touch in touches:
             target_id = str(touch.task_id)
             entry = await self._store.get_entry(target_id)
-            if entry is None:
-                missed_ids.add(touch.task_id)
-                continue
-            if touch.expected_retry_count is not None and entry.attempt != touch.expected_retry_count + 1:
+            if entry is None or (
+                touch.expected_retry_count is not None and entry.attempt != touch.expected_retry_count + 1
+            ):
                 missed_ids.add(touch.task_id)
                 continue
             store_status = await self._get_entry_status(target_id)
-            if store_status is not None and store_status.strip().lower() not in {"claimed", "running"}:
+            if store_status is not None and not _is_running_status(store_status):
                 missed_ids.add(touch.task_id)
                 continue
             touched_ids.add(touch.task_id)
             touched_job_ids.append(target_id)
-            owner = entry.worker_id or worker_id or self._claim_id
-            by_worker.setdefault(owner, []).append(target_id)
+            by_worker.setdefault(entry.worker_id or worker_id or self._claim_id, []).append(target_id)
         if touched_job_ids:
             await self._store.touch_heartbeats(touched_job_ids, heartbeat_at_ms=now_ms)
             for owner, job_ids in by_worker.items():
@@ -505,23 +483,20 @@ class StoreQueueBackend(BaseQueueBackend):
     ) -> StaleTaskRecoveryResult:
         """Reap abandoned in-flight claims back into ready status."""
         _ = limit
-        reaped = await self._store.reap_stale(lease_seconds=stale_after.total_seconds())
-        return StaleTaskRecoveryResult(requeued=reaped)
+        return StaleTaskRecoveryResult(requeued=await self._store.reap_stale(lease_seconds=stale_after.total_seconds()))
 
     async def expire_overdue(self, *, limit: int | None = None) -> list[QueuedTaskRecord]:
         """Transition overdue pending or scheduled records to expired."""
-        now_ms = int(datetime.now(UTC).timestamp() * 1000)
-        fetch_limit = max(limit or 1000, 1000)
-        ready_entries = await self._store.list_entries(queue=None, status="ready", limit=fetch_limit)
-        overdue_candidates = [
-            entry for entry in ready_entries if entry.expires_at_ms is not None and entry.expires_at_ms <= now_ms
-        ]
-        overdue_candidates.sort(key=lambda entry: (entry.expires_at_ms or 0, entry.job_id))
-        expired_count = await self._store.expire_overdue(now_ms=now_ms, limit=limit)
-        if expired_count <= 0:
+        now_ms = _now_ms()
+        ready_entries = await self._store.list_entries(queue=None, status="ready", limit=max(limit or 1000, 1000))
+        overdue = sorted(
+            (e for e in ready_entries if e.expires_at_ms is not None and e.expires_at_ms <= now_ms),
+            key=lambda e: (e.expires_at_ms or 0, e.job_id),
+        )
+        if await self._store.expire_overdue(now_ms=now_ms, limit=limit) <= 0:
             return []
         expired_records: list[QueuedTaskRecord] = []
-        for candidate in overdue_candidates:
+        for candidate in overdue:
             if limit is not None and len(expired_records) >= limit:
                 break
             updated = await self._store.get_entry(candidate.job_id)
@@ -532,15 +507,9 @@ class StoreQueueBackend(BaseQueueBackend):
                 expired_records.append(_entry_to_record(updated, store_status="expired"))
         return expired_records
 
-    async def cleanup_terminal(
-        self,
-        before: datetime,
-        *,
-        limit: int | None = None,
-    ) -> int:
+    async def cleanup_terminal(self, before: datetime, *, limit: int | None = None) -> int:
         """Clean up terminal queue records older than before."""
-        before_ms = int(_ensure_utc(before).timestamp() * 1000)
-        return await self._store.cleanup_terminal(before_ms=before_ms, limit=limit)
+        return await self._store.cleanup_terminal(before_ms=_dt_to_ms(before) or 0, limit=limit)
 
     async def get_task(self, task_id: UUID) -> QueuedTaskRecord | None:
         """Retrieve a task record by UUID."""
@@ -570,17 +539,12 @@ class StoreQueueBackend(BaseQueueBackend):
         if entry is None:
             entries = await self._store.list_entries(queue=None, status="ready", limit=1000)
             entry = next(
-                (
-                    item
-                    for item in entries
-                    if item.headers.get("key") == key or item.headers.get("idempotency_key") == key
-                ),
+                (i for i in entries if i.headers.get("key") == key or i.headers.get("idempotency_key") == key),
                 None,
             )
         if entry is None:
             return None
-        store_status = await self._get_entry_status(entry.job_id)
-        return _entry_to_record(entry, store_status=store_status)
+        return _entry_to_record(entry, store_status=await self._get_entry_status(entry.job_id))
 
     async def list_tasks(
         self,
@@ -593,11 +557,7 @@ class StoreQueueBackend(BaseQueueBackend):
         offset: int = 0,
     ) -> TaskListPage:
         """Return a paginated slice of task records ordered newest first."""
-        statuses, resolved_limit, resolved_offset = normalize_task_list_query(
-            status=status,
-            limit=limit,
-            offset=offset,
-        )
+        statuses, resolved_limit, resolved_offset = normalize_task_list_query(status=status, limit=limit, offset=offset)
         if statuses == ():
             return TaskListPage(items=[], limit=resolved_limit, offset=resolved_offset, total=0)
         status_set = set(statuses) if statuses is not None else None
@@ -610,32 +570,15 @@ class StoreQueueBackend(BaseQueueBackend):
         matched: list[QueuedTaskRecord] = []
         seen_ids: set[UUID] = set()
         for store_status in store_statuses:
-            entries = await self._list_all_store_entries(
-                queue,
-                store_status=store_status,
-                initial_limit=initial_limit,
-            )
+            entries = await self._list_all_store_entries(queue, store_status=store_status, initial_limit=initial_limit)
             for entry in entries:
                 record = _entry_to_record(entry, store_status=store_status)
-                if record.id in seen_ids:
-                    continue
-                if record_matches_filters(
-                    record,
-                    statuses=status_set,
-                    queue=queue,
-                    task_name=task_name,
-                    key=key,
+                if record.id not in seen_ids and record_matches_filters(
+                    record, statuses=status_set, queue=queue, task_name=task_name, key=key
                 ):
                     seen_ids.add(record.id)
                     matched.append(record)
-        matched.sort(key=lambda record: (record.created_at, str(record.id)), reverse=True)
-        page_items = matched[resolved_offset : resolved_offset + resolved_limit]
-        return TaskListPage(
-            items=page_items,
-            limit=resolved_limit,
-            offset=resolved_offset,
-            total=len(matched),
-        )
+        return _paginate_task_records(matched, limit=resolved_limit, offset=resolved_offset)
 
     async def cancel_task(
         self,
@@ -648,16 +591,13 @@ class StoreQueueBackend(BaseQueueBackend):
         target_id = str(task_id)
         if not include_running or expected_retry_count is not None:
             entry = await self._store.get_entry(target_id)
-            if entry is None:
-                return False
-            if expected_retry_count is not None and entry.attempt != expected_retry_count + 1:
+            if entry is None or (expected_retry_count is not None and entry.attempt != expected_retry_count + 1):
                 return False
             if not include_running:
                 store_status = await self._get_entry_status(target_id)
-                if store_status is not None:
-                    if store_status.strip().lower() in {"claimed", "running"}:
-                        return False
-                elif entry.lease_until_ms > int(datetime.now(UTC).timestamp() * 1000):
+                if (store_status is not None and _is_running_status(store_status)) or (
+                    store_status is None and entry.lease_until_ms > _now_ms()
+                ):
                     return False
         return await self._store.cancel(target_id)
 
@@ -672,24 +612,19 @@ class StoreQueueBackend(BaseQueueBackend):
         """Interrupt a fenced running task attempt and return the updated record."""
         target_id = str(task_id)
         entry = await self._store.get_entry(target_id)
-        if entry is None:
-            return None
-        if entry.attempt != expected_retry_count + 1 or entry.worker_id != worker_id:
+        if entry is None or entry.attempt != expected_retry_count + 1 or entry.worker_id != worker_id:
             return None
         store_status = await self._get_entry_status(target_id)
-        if store_status is not None:
-            if store_status.strip().lower() not in {"claimed", "running"}:
-                return None
-        elif entry.lease_until_ms <= int(datetime.now(UTC).timestamp() * 1000):
+        if (store_status is not None and not _is_running_status(store_status)) or (
+            store_status is None and entry.lease_until_ms <= _now_ms()
+        ):
             return None
-        interrupted = await self._store.interrupt_task(target_id)
-        if not interrupted:
+        if not await self._store.interrupt_task(target_id):
             return None
         updated = await self._store.get_entry(target_id)
         if updated is None:
             return None
-        updated_status = await self._get_entry_status(target_id)
-        record = _entry_to_record(updated, store_status=updated_status)
+        record = _entry_to_record(updated, store_status=await self._get_entry_status(target_id))
         record.queued_at = _ensure_utc(queued_at)
         return record
 
@@ -710,11 +645,7 @@ class StoreQueueBackend(BaseQueueBackend):
         for entry in entries:
             record = _entry_to_record(entry)
             if record_matches_filters(
-                record,
-                task_name=task_name,
-                queue=queue,
-                kwargs=kwargs,
-                metadata=metadata,
+                record, task_name=task_name, queue=queue, kwargs=kwargs, metadata=metadata
             ) and await self._store.cancel(entry.job_id):
                 cancelled += 1
         return cancelled
@@ -730,18 +661,12 @@ class StoreQueueBackend(BaseQueueBackend):
         if limit <= 0:
             return []
         entries = await self._store.list_entries(queue, status="ready", limit=max(limit * 10, 100))
-        records: list[QueuedTaskRecord] = []
-        for entry in entries:
-            record = _entry_to_record(entry, store_status="ready")
-            if not record.is_due or record.is_expired:
-                continue
-            if is_external_dispatch_reservation(record.execution_ref):
-                continue
-            if execution_backend is not None and record.execution_backend != execution_backend:
-                continue
-            records.append(record)
-        records.sort(key=lambda record: (-record.priority, record.queued_at, record.created_at, record.id.int))
-        return records[:limit]
+        return _filter_due_pending_records(
+            (_entry_to_record(entry, store_status="ready") for entry in entries),
+            queue=queue,
+            execution_backend=execution_backend,
+            limit=limit,
+        )
 
     async def list_completed_by_task(
         self,
@@ -753,63 +678,39 @@ class StoreQueueBackend(BaseQueueBackend):
         """List completed tasks matching task_name across all queues."""
         if limit <= 0:
             return []
-        since_utc = _ensure_utc(since) if since is not None else None
         entries = await self._store.list_entries(queue=None, status="completed", limit=max(limit * 10, 1000))
-        records: list[QueuedTaskRecord] = []
-        for entry in entries:
-            record = _entry_to_record(entry, store_status="completed")
-            if record.task_name != task_name:
-                continue
-            if since_utc is not None and (record.completed_at is None or record.completed_at < since_utc):
-                continue
-            records.append(record)
-        records.sort(key=lambda record: record.completed_at or record.created_at, reverse=True)
-        return records[:limit]
+        return _filter_completed_by_task(
+            (_entry_to_record(entry, store_status="completed") for entry in entries),
+            task_name,
+            since=since,
+            limit=limit,
+        )
 
-    async def list_running_external(
-        self,
-        *,
-        limit: int | None = None,
-    ) -> list[QueuedTaskRecord]:
+    async def list_running_external(self, *, limit: int | None = None) -> list[QueuedTaskRecord]:
         """List running tasks across all queues."""
-        fetch_limit = limit if limit is not None else 1000
-        entries = await self._store.list_entries(queue=None, status="claimed", limit=fetch_limit)
+        entries = await self._store.list_entries(
+            queue=None, status="claimed", limit=limit if limit is not None else 1000
+        )
         records = [_entry_to_record(entry, store_status="claimed") for entry in entries]
         return records[:limit] if limit is not None else records
 
     async def get_statistics(self, *, queue: str | None = None) -> QueueStatistics:
         """Return operational statistics for the specified queue or across all queues."""
         ready_entries = await self._store.list_entries(queue, status="ready", limit=1000)
-        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        now_ms = _now_ms()
         scheduled = sum(1 for e in ready_entries if e.scheduled_at_ms is not None and e.scheduled_at_ms > now_ms)
-        pending = len(ready_entries) - scheduled
-        claimed_entries = await self._store.list_entries(queue, status="claimed", limit=1000)
-        completed_entries = await self._store.list_entries(queue, status="completed", limit=1000)
-        dead_entries = await self._store.list_entries(queue, status="dead_letter", limit=1000)
-        cancelled_entries = await self._store.list_entries(queue, status="cancelled", limit=1000)
         return QueueStatistics(
-            pending=pending,
+            pending=len(ready_entries) - scheduled,
             scheduled=scheduled,
-            running=len(claimed_entries),
-            completed=len(completed_entries),
-            failed=len(dead_entries),
-            cancelled=len(cancelled_entries),
+            running=len(await self._store.list_entries(queue, status="claimed", limit=1000)),
+            completed=len(await self._store.list_entries(queue, status="completed", limit=1000)),
+            failed=len(await self._store.list_entries(queue, status="dead_letter", limit=1000)),
+            cancelled=len(await self._store.list_entries(queue, status="cancelled", limit=1000)),
         )
 
-    async def reserve_identity(
-        self,
-        key: str,
-        *,
-        task_id: UUID,
-        task_name: str,
-    ) -> TaskReservation | None:
+    async def reserve_identity(self, key: str, *, task_id: UUID, task_name: str) -> TaskReservation | None:
         """Atomically reserve a forever idempotency key."""
-        existing = await self._store.reserve_identity(
-            key,
-            job_id=str(task_id),
-            task_name=task_name,
-            ttl_seconds=None,
-        )
+        existing = await self._store.reserve_identity(key, job_id=str(task_id), task_name=task_name, ttl_seconds=None)
         return _reservation_to_task_reservation(existing) if existing is not None else None
 
     async def has_identity(self, key: str) -> TaskReservation | None:
@@ -817,23 +718,13 @@ class StoreQueueBackend(BaseQueueBackend):
         reservation = await self._store.get_reservation(key)
         return _reservation_to_task_reservation(reservation) if reservation is not None else None
 
-    async def reset_identity(
-        self,
-        key: str,
-        *,
-        expected_task_id: UUID | None = None,
-    ) -> bool:
+    async def reset_identity(self, key: str, *, expected_task_id: UUID | None = None) -> bool:
         """Release a forever idempotency key reservation."""
-        expected_job_id = str(expected_task_id) if expected_task_id is not None else None
-        return await self._store.reset_identity(key, expected_job_id=expected_job_id)
+        return await self._store.reset_identity(
+            key, expected_job_id=str(expected_task_id) if expected_task_id is not None else None
+        )
 
-    async def acquire_maintenance(
-        self,
-        name: str,
-        token: str,
-        *,
-        ttl: timedelta,
-    ) -> bool:
+    async def acquire_maintenance(self, name: str, token: str, *, ttl: timedelta) -> bool:
         """Acquire a distributed maintenance lease."""
         return await self._store.acquire_lease(f"maint:{name}", owner_id=token, ttl_seconds=ttl.total_seconds())
 
@@ -872,8 +763,7 @@ class StoreQueueBackend(BaseQueueBackend):
         ready = await self._store.list_entries(queue=None, status="ready", limit=100)
         if not ready:
             return None
-        target_queues = tuple(dict.fromkeys(entry.queue for entry in ready))
-        return await self._store.next_due_delay(target_queues)
+        return await self._store.next_due_delay(tuple(dict.fromkeys(entry.queue for entry in ready)))
 
     async def on_drain(self) -> None:
         """Optional drain lifecycle hook invoked when a worker enters lame-duck shutdown."""
@@ -930,12 +820,7 @@ class DITaskDependencyProvider:
         "_task_registry_state",
     )
 
-    def __init__(
-        self,
-        di_registry: DIRegistry,
-        *,
-        app_di_context: DIContext | None = None,
-    ) -> None:
+    def __init__(self, di_registry: DIRegistry, *, app_di_context: DIContext | None = None) -> None:
         """Initialize with a DIRegistry and optional parent app-scoped DIContext."""
         self._di_registry: DIRegistry = di_registry
         self._app_di_context: DIContext | None = app_di_context
@@ -956,8 +841,9 @@ class DITaskDependencyProvider:
 
     def dependency_parameter_names(self, task: Any) -> frozenset[str]:
         """Return parameter names resolved by this DI provider for a queue task."""
-        bindings = _inspect_task_dependency_bindings(task, di_plugins=self._di_registry.di_plugins)
-        return frozenset(binding.name for binding in bindings)
+        return frozenset(
+            binding.name for binding in _inspect_task_dependency_bindings(task, di_plugins=self._di_registry.di_plugins)
+        )
 
     async def open(self) -> None:
         """Prepare the frozen task registry and lazily initialize an owned app DIContext if needed."""
@@ -970,7 +856,6 @@ class DITaskDependencyProvider:
         with self._di_lock:
             owned_contexts = list(self._owned_app_di_contexts.values())
             self._owned_app_di_contexts.clear()
-
         first_exc: BaseException | None = None
         for ctx in reversed(owned_contexts):
             try:
@@ -992,78 +877,58 @@ class DITaskDependencyProvider:
         await self.close()
 
     @contextlib.asynccontextmanager
-    async def __call__(
-        self,
-        task: Any,
-        record: Any,
-        context: Any,
-    ) -> "AsyncGenerator[Mapping[str, Any]]":
+    async def __call__(self, task: Any, record: Any, context: Any) -> "AsyncGenerator[Mapping[str, Any]]":
         """Enter per-task request and handler DIContext scopes and resolve dependencies."""
         task_registry = self._get_task_registry()
         parent_app_ctx = self._app_di_context
         if parent_app_ctx is None and "app" in task_registry.scopes:
             parent_app_ctx = self._get_or_create_owned_app_context(task_registry)
 
-        seed_values: dict[str, Any] = {
-            "task": task,
-            "record": record,
-            "context": context,
-        }
+        seed_values: dict[str, Any] = {"task": task, "record": record, "context": context}
         if hasattr(record, "id"):
             seed_values["task_id"] = str(record.id)
+        request_seeds: dict[DependencyKey, Any] = {
+            seed_key: seed_value
+            for seed_key, seed_value in seed_values.items()
+            if (provider := task_registry.providers.get(seed_key)) is not None
+            and provider.is_seed
+            and provider.scope == "request"
+        }
 
-        request_seeds: dict[DependencyKey, Any] = {}
-        for seed_key, seed_value in seed_values.items():
-            provider = task_registry.providers.get(seed_key)
-            if provider is not None and provider.is_seed and provider.scope == "request":
-                request_seeds[seed_key] = seed_value
-
-        if "request" in task_registry.scopes and "handler" in task_registry.scopes:
-            async with (
-                DIContext(
-                    task_registry,
-                    "request",
-                    parent=parent_app_ctx,
-                    seeds=request_seeds,
-                    allow_lazy_seeds=True,
-                ) as request_ctx,
-                DIContext(task_registry, "handler", parent=request_ctx, allow_lazy_seeds=True) as handler_ctx,
-            ):
-                yield await _resolve_task_dependencies(task, task_registry, handler_ctx)
-        elif "request" in task_registry.scopes:
-            async with DIContext(
-                task_registry,
-                "request",
-                parent=parent_app_ctx,
-                seeds=request_seeds,
-                allow_lazy_seeds=True,
-            ) as request_ctx:
-                yield await _resolve_task_dependencies(task, task_registry, request_ctx)
-        else:
-            innermost_scope = task_registry.scopes[-1]
-            if parent_app_ctx is not None and parent_app_ctx.scope == innermost_scope:
-                yield await _resolve_task_dependencies(task, task_registry, parent_app_ctx)
+        async with contextlib.AsyncExitStack() as stack:
+            if "request" in task_registry.scopes:
+                active_ctx = await stack.enter_async_context(
+                    DIContext(
+                        task_registry,
+                        "request",
+                        parent=parent_app_ctx,
+                        seeds=request_seeds,
+                        allow_lazy_seeds=True,
+                    )
+                )
+                if "handler" in task_registry.scopes:
+                    active_ctx = await stack.enter_async_context(
+                        DIContext(task_registry, "handler", parent=active_ctx, allow_lazy_seeds=True)
+                    )
             else:
-                async with DIContext(
-                    task_registry,
-                    innermost_scope,
-                    parent=parent_app_ctx,
-                    allow_lazy_seeds=True,
-                ) as active_ctx:
-                    yield await _resolve_task_dependencies(task, task_registry, active_ctx)
+                innermost_scope = task_registry.scopes[-1]
+                if parent_app_ctx is not None and parent_app_ctx.scope == innermost_scope:
+                    active_ctx = parent_app_ctx
+                else:
+                    active_ctx = await stack.enter_async_context(
+                        DIContext(task_registry, innermost_scope, parent=parent_app_ctx, allow_lazy_seeds=True)
+                    )
+            yield await _resolve_task_dependencies(task, task_registry, active_ctx)
 
     def _get_task_registry(self) -> DIRegistry:
         """Return a cached frozen registry containing request-scope task seeds."""
         registry = self._di_registry
         if registry.is_frozen and all(seed_key in registry.providers for seed_key in _TASK_REQUEST_SEEDS):
             return registry
-
-        provider_count = len(registry.providers)
-        is_frozen = registry.is_frozen
+        state = (len(registry.providers), registry.is_frozen)
         with self._di_lock:
-            if self._task_registry is not None and self._task_registry_state == (provider_count, is_frozen):
+            if self._task_registry is not None and self._task_registry_state == state:
                 return self._task_registry
-
             derived = registry.merge()
             if "request" in derived.scopes:
                 for seed_key in _TASK_REQUEST_SEEDS:
@@ -1071,7 +936,7 @@ class DITaskDependencyProvider:
                         derived.register_seed(seed_key, scope="request")
             derived.freeze()
             self._task_registry = derived
-            self._task_registry_state = (provider_count, is_frozen)
+            self._task_registry_state = state
             return derived
 
     def _get_or_create_owned_app_context(self, task_registry: DIRegistry) -> DIContext:
@@ -1107,82 +972,63 @@ class _SyncClosableStore(Protocol):
     def close(self) -> Any: ...
 
 
+def _is_running_status(store_status: str) -> bool:
+    return store_status.strip().lower() in {"claimed", "running"}
+
+
 def _resolve_record_status(entry: QueueEntry, store_status: str | None = None) -> TaskStatus:
     """Derive litestar-queues TaskStatus from QueueEntry lease/schedule fields and optional store status."""
-    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    now_ms = _now_ms()
     if store_status is not None:
-        normalized = store_status.strip().lower()
-        if normalized in {"claimed", "running"}:
-            return "running"
-        if normalized in {"completed", "acked"}:
-            return "completed"
-        if normalized in {"dead_letter", "failed"}:
-            return "failed"
-        if normalized == "cancelled":
-            return "cancelled"
-        if normalized == "expired":
-            return "expired"
-        if entry.scheduled_at_ms is not None and entry.scheduled_at_ms > now_ms:
-            return "scheduled"
-        return "pending"
+        mapped = _STORE_STATUS_MAP.get(store_status.strip().lower())
+        if mapped is not None:
+            return mapped
+        return "scheduled" if entry.scheduled_at_ms is not None and entry.scheduled_at_ms > now_ms else "pending"
     if entry.completed_at_ms is not None:
         return "failed" if entry.error is not None else "completed"
     if entry.lease_until_ms > now_ms:
         return "running"
-    if entry.scheduled_at_ms is not None and entry.scheduled_at_ms > now_ms:
-        return "scheduled"
-    return "pending"
+    return "scheduled" if entry.scheduled_at_ms is not None and entry.scheduled_at_ms > now_ms else "pending"
 
 
 def _entry_to_record(entry: QueueEntry, *, store_status: str | None = None) -> QueuedTaskRecord:
     """Decode a QueueEntry into a QueuedTaskRecord using authoritative QueueEntry attempt and schedule state."""
-    sched = (
-        datetime.fromtimestamp(entry.scheduled_at_ms / 1000.0, tz=UTC) if entry.scheduled_at_ms is not None else None
-    )
-    expires_at = (
-        datetime.fromtimestamp(entry.expires_at_ms / 1000.0, tz=UTC) if entry.expires_at_ms is not None else None
-    )
-    completed_at = (
-        datetime.fromtimestamp(entry.completed_at_ms / 1000.0, tz=UTC) if entry.completed_at_ms is not None else None
-    )
-    heartbeat_at = (
-        datetime.fromtimestamp(entry.heartbeat_at_ms / 1000.0, tz=UTC) if entry.heartbeat_at_ms is not None else None
-    )
+    sched = _ms_to_dt(entry.scheduled_at_ms)
+    expires_at = _ms_to_dt(entry.expires_at_ms)
+    completed_at = _ms_to_dt(entry.completed_at_ms)
+    heartbeat_at = _ms_to_dt(entry.heartbeat_at_ms)
     retry_count = max(0, entry.attempt - 1)
     max_retries = max(0, entry.max_attempts - 1)
     status = _resolve_record_status(entry, store_status)
     decoded_result = decode_queue_result(entry.result)
-    if entry.payload:
-        data = decode_json(entry.payload)
-        if isinstance(data, dict):
-            task_id = UUID(data["id"]) if "id" in data else UUID(entry.job_id)
-            created_at = _parse_dt(data.get("created_at")) or datetime.now(UTC)
-            queued_at = _parse_dt(data.get("queued_at")) or created_at
-            return QueuedTaskRecord(
-                task_name=data.get("task_name", entry.task_name),
-                id=task_id,
-                args=tuple(data.get("args", ())),
-                kwargs=dict(data.get("kwargs", {})),
-                queue=data.get("queue", entry.queue),
-                execution_backend=data.get("execution_backend", "local"),
-                execution_profile=data.get("execution_profile"),
-                execution_ref=data.get("execution_ref"),
-                worker_id=entry.worker_id or data.get("worker_id"),
-                status=status,
-                priority=entry.priority if entry.priority != 0 else int(data.get("priority", 0)),
-                max_retries=max_retries,
-                retry_count=retry_count,
-                scheduled_at=sched if sched is not None else _parse_dt(data.get("scheduled_at")),
-                expires_at=_parse_dt(data.get("expires_at")) or expires_at,
-                created_at=created_at,
-                queued_at=queued_at,
-                completed_at=completed_at if completed_at is not None else _parse_dt(data.get("completed_at")),
-                heartbeat_at=heartbeat_at,
-                result=decoded_result if entry.result is not None else data.get("result"),
-                error=entry.error if entry.error is not None else data.get("error"),
-                key=data.get("key") or entry.headers.get("key"),
-                metadata={**data.get("metadata", {}), **entry.metadata},
-            )
+    data = decode_json(entry.payload) if entry.payload else None
+    if isinstance(data, dict):
+        created_at = _parse_dt(data.get("created_at")) or _utc_now()
+        return QueuedTaskRecord(
+            task_name=data.get("task_name", entry.task_name),
+            id=UUID(data["id"]) if "id" in data else UUID(entry.job_id),
+            args=tuple(data.get("args", ())),
+            kwargs=dict(data.get("kwargs", {})),
+            queue=data.get("queue", entry.queue),
+            execution_backend=data.get("execution_backend", "local"),
+            execution_profile=data.get("execution_profile"),
+            execution_ref=data.get("execution_ref"),
+            worker_id=entry.worker_id or data.get("worker_id"),
+            status=status,
+            priority=entry.priority if entry.priority != 0 else int(data.get("priority", 0)),
+            max_retries=max_retries,
+            retry_count=retry_count,
+            scheduled_at=sched if sched is not None else _parse_dt(data.get("scheduled_at")),
+            expires_at=_parse_dt(data.get("expires_at")) or expires_at,
+            created_at=created_at,
+            queued_at=_parse_dt(data.get("queued_at")) or created_at,
+            completed_at=completed_at if completed_at is not None else _parse_dt(data.get("completed_at")),
+            heartbeat_at=heartbeat_at,
+            result=decoded_result if entry.result is not None else data.get("result"),
+            error=entry.error if entry.error is not None else data.get("error"),
+            key=data.get("key") or entry.headers.get("key"),
+            metadata={**data.get("metadata", {}), **entry.metadata},
+        )
     return QueuedTaskRecord(
         task_name=entry.task_name,
         id=UUID(entry.job_id),
@@ -1221,65 +1067,35 @@ def _build_record_and_entry(
     now: datetime | None = None,
 ) -> tuple[QueuedTaskRecord, QueueEntry]:
     """Construct a QueuedTaskRecord and matching QueueEntry from enqueue arguments."""
-    current_time = now or datetime.now(UTC)
-    norm_sched = _ensure_utc(scheduled_at) if scheduled_at is not None else None
-    norm_expires = _ensure_utc(expires_at) if expires_at is not None else None
-    status: TaskStatus = "scheduled" if norm_sched is not None and norm_sched > current_time else "pending"
-    resolved_id = record_id or uuid4()
-    resolved_kwargs = dict(kwargs or {})
-    resolved_metadata = dict(metadata or {})
-    record = QueuedTaskRecord(
-        task_name=task_name,
-        id=resolved_id,
+    record = _build_task_record(
+        task_name,
         args=args,
-        kwargs=resolved_kwargs,
+        kwargs=kwargs,
         queue=queue,
-        execution_backend=execution_backend,
-        execution_profile=execution_profile,
-        status=status,
         priority=priority,
         max_retries=max_retries,
-        scheduled_at=norm_sched,
-        expires_at=norm_expires,
-        created_at=current_time,
-        queued_at=current_time,
+        scheduled_at=scheduled_at,
+        expires_at=expires_at,
         key=key,
-        metadata=resolved_metadata,
+        execution_backend=execution_backend,
+        execution_profile=execution_profile,
+        metadata=metadata,
+        record_id=record_id,
+        now=now,
+        normalize_timestamps=True,
     )
-    record_dict = {
-        "id": str(record.id),
-        "task_name": record.task_name,
-        "args": list(record.args),
-        "kwargs": record.kwargs,
-        "queue": record.queue,
-        "execution_backend": record.execution_backend,
-        "execution_profile": record.execution_profile,
-        "status": record.status,
-        "priority": record.priority,
-        "max_retries": record.max_retries,
-        "retry_count": record.retry_count,
-        "scheduled_at": record.scheduled_at.isoformat() if record.scheduled_at is not None else None,
-        "expires_at": record.expires_at.isoformat() if record.expires_at is not None else None,
-        "created_at": record.created_at.isoformat(),
-        "queued_at": record.queued_at.isoformat(),
-        "key": record.key,
-        "metadata": record.metadata,
-    }
-    sched_ms = int(record.scheduled_at.timestamp() * 1000) if record.scheduled_at is not None else None
-    expires_ms = int(record.expires_at.timestamp() * 1000) if record.expires_at is not None else None
-    headers = {"key": key} if key is not None else {}
     entry = QueueEntry(
         job_id=str(record.id),
         queue=queue,
         task_name=task_name,
-        payload=encode_json_bytes(record_dict),
+        payload=encode_json_bytes(_record_to_dict(record, full=False)),
         attempt=1,
         max_attempts=max_retries + 1,
-        scheduled_at_ms=sched_ms,
-        headers=headers,
+        scheduled_at_ms=_dt_to_ms(record.scheduled_at),
+        headers={"key": key} if key is not None else {},
         priority=priority,
-        expires_at_ms=expires_ms,
-        metadata=dict(resolved_metadata),
+        expires_at_ms=_dt_to_ms(record.expires_at),
+        metadata=dict(record.metadata),
     )
     return record, entry
 
@@ -1290,7 +1106,7 @@ def _reservation_to_task_reservation(reservation: QueueReservation) -> TaskReser
         key=reservation.key,
         task_id=UUID(reservation.job_id),
         task_name=reservation.task_name,
-        created_at=datetime.fromtimestamp(reservation.created_at_ms / 1000.0, tz=UTC),
+        created_at=_ms_to_dt(reservation.created_at_ms) or _utc_now(),
     )
 
 
@@ -1312,17 +1128,17 @@ def _inspect_task_dependency_bindings(
     fn = _extract_task_callable(task)
     if fn is None:
         return ()
-
-    bindings = inspect_callable_bindings(fn, di_plugins=di_plugins)
-    marked = tuple(binding for binding in bindings if not binding.is_variadic and binding.marker is not None)
+    marked = tuple(
+        binding
+        for binding in inspect_callable_bindings(fn, di_plugins=di_plugins)
+        if not binding.is_variadic and binding.marker is not None
+    )
     if not marked:
         return ()
-
     try:
         signature = _inspect.signature(fn)
     except (TypeError, ValueError):
         signature = None
-
     if signature is not None:
         task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
         for binding in marked:
@@ -1333,7 +1149,6 @@ def _inspect_task_dependency_bindings(
                     "cannot use a Dependency marker on a positional-only parameter"
                 )
                 raise DIRegistrationError(msg)
-
     return marked
 
 
@@ -1346,7 +1161,6 @@ async def _resolve_task_dependencies(
     bindings = _inspect_task_dependency_bindings(task, di_plugins=task_registry.di_plugins)
     if not bindings:
         return {}
-
     fn = _extract_task_callable(task)
     deps: dict[str, Any] = {}
     for binding in bindings:
@@ -1360,16 +1174,11 @@ async def _resolve_task_dependencies(
                 "declares a TypeDependency marker without a concrete type annotation"
             )
             raise DIRegistrationError(msg)
-
         if dep_key not in task_registry.providers:
             if binding.has_default:
                 continue
             task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
-            raise MissingProviderError(
-                dep_key,
-                consumer=f"task {task_name!r} parameter {binding.name!r}",
-            )
-
+            raise MissingProviderError(dep_key, consumer=f"task {task_name!r} parameter {binding.name!r}")
         deps[binding.name] = await active_ctx.solve(dep_key)
     return deps
 

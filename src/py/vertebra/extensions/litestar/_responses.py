@@ -18,6 +18,7 @@ __all__ = (
     "can_pathsend_file_response",
     "close_scope_upload_files",
     "ensure_content_length_header",
+    "has_scope_upload_files",
     "offload_sse_response",
     "serialize_litestar_response",
 )
@@ -104,6 +105,20 @@ def serialize_litestar_response(
             media_str = f"{media_str}; charset={encoding}"
         headers.append((b"content-type", media_str.encode("latin-1")))
     return (status_code, headers, body)
+
+
+def has_scope_upload_files(scope: Any) -> bool:
+    """Synchronously check whether the Litestar connection state holds parsed form or upload data."""
+    state_obj = scope.get("state")
+    if state_obj is None or not hasattr(state_obj, "get"):
+        return False
+    conn_state = state_obj.get("_ls_connection_state")
+    if conn_state is None:
+        return False
+    return not (
+        _is_empty_sentinel(getattr(conn_state, "_form", Empty))
+        and _is_empty_sentinel(getattr(conn_state, "form", Empty))
+    )
 
 
 async def close_scope_upload_files(scope: Any) -> None:

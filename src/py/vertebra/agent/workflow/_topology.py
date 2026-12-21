@@ -13,9 +13,10 @@ from vertebra.agent.workflow.graph import (
     PendingInterrupt,
     Workflow,
     WorkflowContext,
+    _FrameStore,
 )
 from vertebra.agent.workflow.nodes import JoinNode
-from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.utils.serializers import encode_json
 
 __all__ = (
     "GraphTopology",
@@ -235,30 +236,34 @@ def merge_state_delta(
 def build_local_context(
     source_ctx: WorkflowContext,
     *,
-    state: dict[str, Any] | None = None,
-    node_outputs: dict[str, Any] | None = None,
+    state: Mapping[str, Any] | None = None,
+    node_outputs: Mapping[str, Any] | None = None,
+    replay_log: Mapping[str, DynamicRunRecord] | None = None,
 ) -> WorkflowContext:
-    return WorkflowContext(
-        run_id=source_ctx.run_id,
-        workflow_name=source_ctx.workflow_name,
-        status=source_ctx.status,
-        state=dict(source_ctx.state) if state is None else state,
-        node_outputs=dict(source_ctx.node_outputs) if node_outputs is None else node_outputs,
-        completed_nodes=set(source_ctx.completed_nodes),
-        failed_nodes=set(source_ctx.failed_nodes),
-        skipped_nodes=set(source_ctx.skipped_nodes),
-        resume_inputs=dict(source_ctx.resume_inputs),
-        pending_interrupts=dict(source_ctx.pending_interrupts),
-        node_errors=dict(source_ctx.node_errors),
-        node_visits=dict(source_ctx.node_visits),
-        active_routes={k: list(v) for k, v in source_ctx.active_routes.items()},
-        replay_log=dict(source_ctx.replay_log),
-        agent_context=source_ctx.agent_context,
-        input=source_ctx.input,
-        last_output=source_ctx.last_output,
-        ready=source_ctx.ready,
-        frames=source_ctx.frames,
-    )
+    local = object.__new__(WorkflowContext)
+    local.run_id = source_ctx.run_id
+    local.workflow_name = source_ctx.workflow_name
+    local.status = source_ctx.status
+    local.state = dict(source_ctx.state if state is None else state)
+    local.node_outputs = dict(source_ctx.node_outputs if node_outputs is None else node_outputs)
+    local.completed_nodes = set(source_ctx.completed_nodes)
+    local.failed_nodes = set(source_ctx.failed_nodes)
+    local.skipped_nodes = set(source_ctx.skipped_nodes)
+    local.resume_inputs = dict(source_ctx.resume_inputs)
+    local.pending_interrupts = dict(source_ctx.pending_interrupts)
+    local.node_errors = dict(source_ctx.node_errors)
+    local.node_visits = dict(source_ctx.node_visits)
+    local.active_routes = {key: list(targets) for key, targets in source_ctx.active_routes.items()}
+    local.replay_log = dict(source_ctx.replay_log if replay_log is None else replay_log)
+    local.agent_context = source_ctx.agent_context
+    local.input = source_ctx.input
+    local.last_output = source_ctx.last_output
+    local.ready = source_ctx.ready
+    local.frames = source_ctx.frames
+    local._node_runner = None
+    local._workflow_runner = None
+    local._last_exception = None
+    return local
 
 
 def empty_frame(node_input: Any = None, *, status: str = "collecting") -> dict[str, Any]:
@@ -275,26 +280,12 @@ def empty_frame(node_input: Any = None, *, status: str = "collecting") -> dict[s
 
 
 def find_latest_node_frame(
-    frames: Mapping[str, dict[str, Any]],
+    frames: _FrameStore,
     path: Sequence[str],
     node_name: str,
 ) -> tuple[int, str, dict[str, Any]] | None:
-    target_path = list(path)
-    best: tuple[int, str, dict[str, Any]] | None = None
-    for key, value in frames.items():
-        decoded = decode_json(key)
-        if (
-            isinstance(decoded, list)
-            and len(decoded) == 4
-            and decoded[0] == target_path
-            and decoded[1] == node_name
-            and isinstance(decoded[2], int)
-            and decoded[3] is None
-        ):
-            visit = decoded[2]
-            if best is None or visit > best[0]:
-                best = (visit, key, value)
-    return best
+    path_tuple = path if isinstance(path, tuple) else tuple(path)
+    return frames.latest_for_node(path_tuple, node_name)
 
 
 def find_dynamic_interrupt_frame(
@@ -307,19 +298,9 @@ def find_dynamic_interrupt_frame(
     return None
 
 
-def clear_frames_for_prefix(frames: dict[str, dict[str, Any]], path_prefix: Sequence[str]) -> None:
-    prefix_list = list(path_prefix)
-    prefix_len = len(prefix_list)
-    to_remove = [
-        key
-        for key in frames
-        if isinstance((decoded := decode_json(key)), list)
-        and len(decoded) == 4
-        and isinstance(decoded[0], list)
-        and decoded[0][:prefix_len] == prefix_list
-    ]
-    for key in to_remove:
-        frames.pop(key, None)
+def clear_frames_for_prefix(frames: _FrameStore, path_prefix: Sequence[str]) -> None:
+    prefix_tuple = path_prefix if isinstance(path_prefix, tuple) else tuple(path_prefix)
+    frames.clear_prefix(prefix_tuple)
 
 
 def node_input_from_arrivals(

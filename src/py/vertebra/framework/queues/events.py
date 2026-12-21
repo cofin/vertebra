@@ -4,8 +4,8 @@ import asyncio
 import collections
 import contextlib
 import contextvars
-import inspect
 import logging
+import threading
 import time
 import uuid
 from collections.abc import Mapping
@@ -17,7 +17,7 @@ from vertebra.framework.queues.base import JobCancelledError, TaskLane
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncIterator, Callable, Generator
 
 __all__ = (
     "QueueEvent",
@@ -256,15 +256,30 @@ class QueueEventLog:
     __slots__ = (
         "_backend",
         "_events",
+        "_lock",
         "_max_events",
+        "_pending_persist",
+        "_persist_batch_size",
+        "_persist_events",
         "_sequence",
         "_subscribers",
     )
 
-    def __init__(self, *, backend: Any = None, max_events: int = 2048) -> None:
+    def __init__(
+        self,
+        *,
+        backend: Any = None,
+        max_events: int = 2048,
+        persist_events: bool = True,
+        persist_batch_size: int = 1,
+    ) -> None:
         self._backend = backend
         self._max_events = max(1, max_events)
+        self._persist_events = persist_events
+        self._persist_batch_size = max(1, persist_batch_size)
+        self._lock = threading.Lock()
         self._events: collections.deque[QueueEvent] = collections.deque(maxlen=self._max_events)
+        self._pending_persist: collections.deque[tuple[str, str, dict[str, Any], str, int]] = collections.deque()
         self._sequence = 0
         self._subscribers: set[tuple[asyncio.Queue[QueueEvent | None], str | None, str | None]] = set()
 
@@ -272,6 +287,60 @@ class QueueEventLog:
     def max_events(self) -> int:
         """Maximum number of events retained in the in-memory ring buffer."""
         return self._max_events
+
+    @property
+    def persist_events(self) -> bool:
+        """Whether emitted events are persisted to capable backends."""
+        return self._persist_events
+
+    @property
+    def persist_batch_size(self) -> int:
+        """Number of events buffered before flushing to backend persistence."""
+        return self._persist_batch_size
+
+    async def flush(self) -> int:
+        """Flush buffered events to backend persistence and return the flushed count."""
+        append_fn: Callable[..., Any] | None = getattr(self._backend, "append_event", None)
+        if not self._persist_events or not callable(append_fn):
+            with self._lock:
+                self._pending_persist.clear()
+            return 0
+        with self._lock:
+            if not self._pending_persist:
+                return 0
+            batch = list(self._pending_persist)
+            self._pending_persist.clear()
+        flushed = 0
+        max_seq = 0
+        for idx, (task_id, event_type, persisted_payload, event_id, created_at_ms) in enumerate(batch):
+            try:
+                persisted = await append_fn(
+                    task_id,
+                    event_type,
+                    persisted_payload,
+                    event_id=event_id,
+                    sequence=None,
+                    created_at_ms=created_at_ms,
+                )
+                flushed += 1
+                if isinstance(persisted, Mapping) and persisted.get("sequence") is not None:
+                    max_seq = max(max_seq, int(persisted["sequence"]))
+            except Exception:
+                logger.exception(
+                    "Failed to persist queue event %r for task %r",
+                    event_type,
+                    task_id,
+                )
+            except BaseException:
+                with self._lock:
+                    self._pending_persist.extendleft(reversed(batch[idx:]))
+                    if max_seq > 0:
+                        self._sequence = max(self._sequence, max_seq)
+                raise
+        if max_seq > 0:
+            with self._lock:
+                self._sequence = max(self._sequence, max_seq)
+        return flushed
 
     async def emit(
         self,
@@ -286,40 +355,56 @@ class QueueEventLog:
         attempt: int = 1,
     ) -> QueueEvent:
         """Append an event to the ring, persist to capable backends, and fan out to subscribers."""
-        self._sequence += 1
-        seq = self._sequence
+        with self._lock:
+            self._sequence += 1
+            seq = self._sequence
         event_id = uuid.uuid4().hex
         now = time.time()
         payload_dict = dict(payload or {})
 
-        append_fn: Callable[..., Any] | None = getattr(self._backend, "append_event", None)
-        if callable(append_fn):
-            persisted_payload = {
-                "task_name": task_name,
-                "queue": queue,
-                "lane": lane,
-                "worker_id": worker_id,
-                "attempt": attempt,
-                "data": payload_dict,
-            }
-            try:
-                persisted = await append_fn(
-                    task_id,
-                    event_type,
-                    persisted_payload,
-                    event_id=event_id,
-                    sequence=None,
-                    created_at_ms=int(now * 1000),
-                )
-                if isinstance(persisted, Mapping) and persisted.get("sequence") is not None:
-                    seq = int(persisted["sequence"])
-                    self._sequence = max(self._sequence, seq)
-            except Exception:
-                logger.exception(
-                    "Failed to persist queue event %r for task %r",
-                    event_type,
-                    task_id,
-                )
+        if self._persist_events:
+            append_fn: Callable[..., Any] | None = getattr(self._backend, "append_event", None)
+            if callable(append_fn):
+                persisted_payload = {
+                    "task_name": task_name,
+                    "queue": queue,
+                    "lane": lane,
+                    "worker_id": worker_id,
+                    "attempt": attempt,
+                    "data": payload_dict,
+                }
+                if self._persist_batch_size > 1:
+                    should_flush = False
+                    with self._lock:
+                        self._pending_persist.append(
+                            (task_id, event_type, persisted_payload, event_id, int(now * 1000))
+                        )
+                        should_flush = (
+                            len(self._pending_persist) >= self._persist_batch_size
+                            or event_type in _TERMINAL_EVENT_TYPES
+                        )
+                    if should_flush:
+                        await self.flush()
+                else:
+                    try:
+                        persisted = await append_fn(
+                            task_id,
+                            event_type,
+                            persisted_payload,
+                            event_id=event_id,
+                            sequence=None,
+                            created_at_ms=int(now * 1000),
+                        )
+                        if isinstance(persisted, Mapping) and persisted.get("sequence") is not None:
+                            seq = int(persisted["sequence"])
+                            with self._lock:
+                                self._sequence = max(self._sequence, seq)
+                    except Exception:
+                        logger.exception(
+                            "Failed to persist queue event %r for task %r",
+                            event_type,
+                            task_id,
+                        )
 
         event = QueueEvent(
             event_id=event_id,
@@ -334,8 +419,11 @@ class QueueEventLog:
             payload=payload_dict,
             created_at=now,
         )
-        self._events.append(event)
-        self._fanout(event)
+        with self._lock:
+            self._events.append(event)
+            subscribers = tuple(self._subscribers) if self._subscribers else ()
+        if subscribers:
+            self._fanout(event, subscribers)
         return event
 
     def emit_sync(
@@ -351,45 +439,43 @@ class QueueEventLog:
         attempt: int = 1,
     ) -> QueueEvent:
         """Synchronously append an event to the ring, persist to sync-capable backends, and fan out."""
-        self._sequence += 1
-        seq = self._sequence
+        with self._lock:
+            self._sequence += 1
+            seq = self._sequence
         event_id = uuid.uuid4().hex
         now = time.time()
         payload_dict = dict(payload or {})
 
-        append_sync_fn: Callable[..., Any] | None = getattr(self._backend, "append_event_sync", None)
-        if not callable(append_sync_fn):
-            sync_store = getattr(self._backend, "sync_store", None)
-            candidate = getattr(sync_store, "append_event", None) if sync_store is not None else None
-            if callable(candidate) and not inspect.iscoroutinefunction(candidate):
-                append_sync_fn = candidate
-        if callable(append_sync_fn):
-            persisted_payload = {
-                "task_name": task_name,
-                "queue": queue,
-                "lane": lane,
-                "worker_id": worker_id,
-                "attempt": attempt,
-                "data": payload_dict,
-            }
-            try:
-                persisted = append_sync_fn(
-                    task_id,
-                    event_type,
-                    persisted_payload,
-                    event_id=event_id,
-                    sequence=None,
-                    created_at_ms=int(now * 1000),
-                )
-                if isinstance(persisted, Mapping) and persisted.get("sequence") is not None:
-                    seq = int(persisted["sequence"])
-                    self._sequence = max(self._sequence, seq)
-            except Exception:
-                logger.exception(
-                    "Failed to synchronously persist queue event %r for task %r",
-                    event_type,
-                    task_id,
-                )
+        if self._persist_events:
+            append_sync_fn: Callable[..., Any] | None = getattr(self._backend, "append_event_sync", None)
+            if callable(append_sync_fn):
+                persisted_payload = {
+                    "task_name": task_name,
+                    "queue": queue,
+                    "lane": lane,
+                    "worker_id": worker_id,
+                    "attempt": attempt,
+                    "data": payload_dict,
+                }
+                try:
+                    persisted = append_sync_fn(
+                        task_id,
+                        event_type,
+                        persisted_payload,
+                        event_id=event_id,
+                        sequence=None,
+                        created_at_ms=int(now * 1000),
+                    )
+                    if isinstance(persisted, Mapping) and persisted.get("sequence") is not None:
+                        seq = int(persisted["sequence"])
+                        with self._lock:
+                            self._sequence = max(self._sequence, seq)
+                except Exception:
+                    logger.exception(
+                        "Failed to synchronously persist queue event %r for task %r",
+                        event_type,
+                        task_id,
+                    )
 
         event = QueueEvent(
             event_id=event_id,
@@ -404,8 +490,11 @@ class QueueEventLog:
             payload=payload_dict,
             created_at=now,
         )
-        self._events.append(event)
-        self._fanout(event)
+        with self._lock:
+            self._events.append(event)
+            subscribers = tuple(self._subscribers) if self._subscribers else ()
+        if subscribers:
+            self._fanout(event, subscribers)
         return event
 
     async def list_events(
@@ -417,6 +506,8 @@ class QueueEventLog:
         limit: int = 100,
     ) -> list[QueueEvent]:
         """List matching events ordered by ascending sequence."""
+        if self._pending_persist:
+            await self.flush()
         backend_list_fn: Callable[..., Any] | None = getattr(self._backend, "list_events", None)
         if callable(backend_list_fn):
             raw_rows = await backend_list_fn(
@@ -428,8 +519,10 @@ class QueueEventLog:
             if raw_rows:
                 return [_coerce_queue_event(row) for row in raw_rows][:limit]
 
+        with self._lock:
+            events_snapshot = tuple(self._events)
         matched: list[QueueEvent] = []
-        for evt in self._events:
+        for evt in events_snapshot:
             if task_id is not None and evt.task_id != task_id:
                 continue
             if event_type is not None and evt.event_type != event_type:
@@ -454,7 +547,8 @@ class QueueEventLog:
         """Yield matching historical and live ``QueueEvent`` objects as an async stream."""
         subscriber_queue: asyncio.Queue[QueueEvent | None] = asyncio.Queue(maxsize=256)
         entry = (subscriber_queue, task_id, event_type)
-        self._subscribers.add(entry)
+        with self._lock:
+            self._subscribers.add(entry)
         emitted = 0
         last_seq = after_sequence if after_sequence is not None else -1
 
@@ -489,16 +583,33 @@ class QueueEventLog:
                 if stop_on_terminal and live_evt.event_type in _TERMINAL_EVENT_TYPES:
                     return
         finally:
-            self._subscribers.discard(entry)
+            with self._lock:
+                self._subscribers.discard(entry)
+
+    async def aclose(self) -> None:
+        """Flush buffered persisted events and signal all active subscribers to terminate."""
+        try:
+            await self.flush()
+        finally:
+            self.close()
 
     def close(self) -> None:
-        """Signal all active event stream subscribers to terminate cleanly."""
-        for sub_queue, _, _ in tuple(self._subscribers):
-            _enqueue_subscriber_item(sub_queue, None)
-        self._subscribers.clear()
+        """Signal all active event stream subscribers to terminate cleanly.
 
-    def _fanout(self, event: QueueEvent) -> None:
-        for sub_queue, filter_task_id, filter_event_type in tuple(self._subscribers):
+        Call ``aclose()`` during async shutdown to flush buffered persisted events first.
+        """
+        with self._lock:
+            subscribers = tuple(self._subscribers)
+            self._subscribers.clear()
+        for sub_queue, _, _ in subscribers:
+            _enqueue_subscriber_item(sub_queue, None)
+
+    def _fanout(
+        self,
+        event: QueueEvent,
+        subscribers: tuple[tuple[asyncio.Queue[QueueEvent | None], str | None, str | None], ...],
+    ) -> None:
+        for sub_queue, filter_task_id, filter_event_type in subscribers:
             if filter_task_id is not None and event.task_id != filter_task_id:
                 continue
             if filter_event_type is not None and event.event_type != filter_event_type:
@@ -521,7 +632,7 @@ def require_current_task_context() -> TaskExecutionContext:
 
 
 @contextlib.contextmanager
-def bind_task_context(context: TaskExecutionContext) -> "Iterator[TaskExecutionContext]":
+def bind_task_context(context: TaskExecutionContext) -> "Generator[TaskExecutionContext]":
     """Bind ``context`` as the active ``TaskExecutionContext`` for the duration of the block."""
     token = _CURRENT_TASK_CONTEXT.set(context)
     try:

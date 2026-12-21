@@ -1774,3 +1774,54 @@ def test_store_qualification_reuses_parsed_root(tmp_path: Path, monkeypatch: pyt
         local.resolve_uri("../other")
     with pytest.raises(ValueError, match="traversal"):
         local.resolve_uri(f"{tmp_path.as_uri()}/%2e%2e/other")
+
+
+async def test_storage_is_path_and_non_recursive_delete_use_o1_list_page() -> None:
+    """Verify is_path_sync, delete_sync, and delete_async use list_page(..., limit=1) instead of full list()."""
+    backend = SQLSpecObjectStoreBackend("memory://")
+    backend.write_bytes_sync("folder/a.txt", b"a")
+    backend.write_bytes_sync("folder/b.txt", b"b")
+    backend.write_bytes_sync("folder_sibling.txt", b"c")
+
+    sync_calls: list[tuple[str, int]] = []
+    async_calls: list[tuple[str, int]] = []
+    orig_sync = backend.sync_store
+    orig_async = backend.async_store
+
+    class _SpySyncStore:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(orig_sync, name)
+
+        def list(self, prefix: str = "") -> Any:
+            raise AssertionError(f"full sync list({prefix!r}) should not be called")
+
+        def list_page(self, prefix: str = "", *, cursor: str | None = None, limit: int = 1000) -> Any:
+            sync_calls.append((prefix, limit))
+            return orig_sync.list_page(prefix, cursor=cursor, limit=limit)
+
+    class _SpyAsyncStore:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(orig_async, name)
+
+        async def list(self, prefix: str = "") -> Any:
+            raise AssertionError(f"full async list({prefix!r}) should not be called")
+
+        async def list_page(self, prefix: str = "", *, cursor: str | None = None, limit: int = 1000) -> Any:
+            async_calls.append((prefix, limit))
+            return await orig_async.list_page(prefix, cursor=cursor, limit=limit)
+
+    backend._sync_store = cast("Any", _SpySyncStore())
+    backend._async_store = cast("Any", _SpyAsyncStore())
+
+    assert backend.is_path_sync("folder") is True
+    assert backend.is_path_sync("folder_sibling.txt") is False
+    assert backend.is_path_sync("") is True
+    assert sync_calls == [("folder/", 1), ("folder_sibling.txt/", 1), ("", 1)]
+
+    with pytest.raises(IsADirectoryError, match="recursive=True"):
+        backend.delete_sync("folder", recursive=False)
+    assert sync_calls[-1] == ("folder", 1)
+
+    with pytest.raises(IsADirectoryError, match="recursive=True"):
+        await backend.delete_async("folder", recursive=False)
+    assert async_calls == [("folder", 1)]

@@ -83,22 +83,15 @@ class _MemoryState:
     def get_with_expiry(self, key: str, *, record_stats: bool = True) -> tuple[bytes, float | None] | None:
         """Fetch live bytes and optional expiration timestamp under lock."""
         with self.lock:
-            entry = self.entries.get(key)
+            entry, _ = self._live_entry_locked(key)
             if entry is None:
-                if record_stats:
-                    self.misses += 1
-                return None
-            expires_at = entry.expires_at
-            if expires_at is not None and self.clock() >= expires_at:
-                del self.entries[key]
-                self.expirations += 1
                 if record_stats:
                     self.misses += 1
                 return None
             if record_stats:
                 self.entries.move_to_end(key)
                 self.hits += 1
-            return entry.value, expires_at
+            return entry.value, entry.expires_at
 
     def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
         """Store ``key`` and ``value`` with optional TTL, evicting LRU entries if full."""
@@ -106,48 +99,29 @@ class _MemoryState:
             if not self.capacity or (effective_ttl is not None and effective_ttl <= 0):
                 self.entries.pop(key, None)
                 return
-            now: float | None = None
-            if effective_ttl is not None:
-                now = self.clock()
-                expires_at: float | None = now + effective_ttl
+            if effective_ttl is None:
+                now = expires_at = None
             else:
-                expires_at = None
+                now = self.clock()
+                expires_at = now + effective_ttl
             existing = self.entries.get(key)
             if existing is not None:
                 existing.value = value
                 existing.expires_at = expires_at
                 self.entries.move_to_end(key)
                 return
-            self.entries[key] = _MemoryEntry(value=value, expires_at=expires_at)
-            if len(self.entries) > self.capacity:
-                self._evict_locked(self.clock() if now is None else now)
+            self._insert_locked(key, value, expires_at, now)
 
     def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool:
         """Insert ``key`` only when missing or expired."""
         with self.lock:
-            now: float | None = None
-            entry = self.entries.get(key)
+            entry, now = self._live_entry_locked(key)
             if entry is not None:
-                if entry.expires_at is not None:
-                    now = self.clock()
-                    if now >= entry.expires_at:
-                        del self.entries[key]
-                        self.expirations += 1
-                    else:
-                        return False
-                else:
-                    return False
+                return False
             if not self.capacity or (effective_ttl is not None and effective_ttl <= 0):
                 return True
-            if effective_ttl is not None:
-                if now is None:
-                    now = self.clock()
-                expires_at: float | None = now + effective_ttl
-            else:
-                expires_at = None
-            self.entries[key] = _MemoryEntry(value=value, expires_at=expires_at)
-            if len(self.entries) > self.capacity:
-                self._evict_locked(self.clock() if now is None else now)
+            expires_at, now = self._compute_expiry(effective_ttl, now)
+            self._insert_locked(key, value, expires_at, now)
             return True
 
     def delete(self, key: str) -> bool:
@@ -168,57 +142,36 @@ class _MemoryState:
     def touch(self, key: str, effective_ttl: float | None) -> bool:
         """Update TTL on an existing live entry."""
         with self.lock:
-            entry = self.entries.get(key)
+            entry, now = self._live_entry_locked(key)
             if entry is None:
                 return False
-            now: float | None = None
-            if entry.expires_at is not None:
-                now = self.clock()
-                if now >= entry.expires_at:
-                    del self.entries[key]
-                    self.expirations += 1
-                    return False
             if effective_ttl is not None and effective_ttl <= 0:
                 del self.entries[key]
                 return True
-            if effective_ttl is not None:
-                if now is None:
-                    now = self.clock()
-                entry.expires_at = now + effective_ttl
-            else:
-                entry.expires_at = None
+            entry.expires_at, _ = self._compute_expiry(effective_ttl, now)
             self.entries.move_to_end(key)
             return True
 
     def incr(self, key: str, delta: int, default_ttl: float | None) -> tuple[int, float | None]:
         """Atomically increment integer UTF-8 bytes or initialize with ``delta``."""
         with self.lock:
-            now: float | None = None
-            entry = self.entries.get(key)
-            if entry is not None and entry.expires_at is not None:
-                now = self.clock()
-                if now >= entry.expires_at:
-                    del self.entries[key]
-                    self.expirations += 1
-                    entry = None
+            entry, now = self._live_entry_locked(key)
             if entry is not None:
-                cur = _parse_int_bytes(entry.value, key)
-                new_val = cur + delta
+                new_val = _parse_int_bytes(entry.value, key) + delta
                 entry.value = str(new_val).encode("utf-8")
                 self.entries.move_to_end(key)
                 return new_val, entry.expires_at
             if default_ttl is not None and default_ttl <= 0:
                 return delta, None
-            if default_ttl is not None:
-                if now is None:
-                    now = self.clock()
-                expires_at: float | None = now + default_ttl
-            else:
-                expires_at = None
-            self.entries[key] = _MemoryEntry(value=str(delta).encode("utf-8"), expires_at=expires_at)
-            if len(self.entries) > self.capacity:
-                self._evict_locked(self.clock() if now is None else now)
+            expires_at, now = self._compute_expiry(default_ttl, now)
+            self._insert_locked(key, str(delta).encode("utf-8"), expires_at, now)
             return delta, expires_at
+
+    def incr_existing(self, key: str, delta: int = 1) -> tuple[int, float | None] | None:
+        """Atomically increment an existing live integer entry without creating missing keys."""
+        with self.lock:
+            hit = self._incr_existing_locked(key, delta)
+            return None if hit is None else (hit[0], hit[1])
 
     def delete_prefix(self, prefix: str) -> int:
         """Remove all live entries whose logical keys start with ``prefix``."""
@@ -277,6 +230,39 @@ class _MemoryState:
             live = self._live_capped_locked(key, self.clock()) is not None
             self.capped.pop(key, None)
             return live
+
+    def _live_entry_locked(self, key: str) -> tuple[_MemoryEntry | None, float | None]:
+        entry = self.entries.get(key)
+        if entry is None or entry.expires_at is None:
+            return entry, None
+        now = self.clock()
+        if now >= entry.expires_at:
+            del self.entries[key]
+            self.expirations += 1
+            return None, now
+        return entry, now
+
+    def _incr_existing_locked(self, key: str, delta: int) -> tuple[int, float | None, float | None] | None:
+        entry, now = self._live_entry_locked(key)
+        if entry is None:
+            return None
+        new_val = _parse_int_bytes(entry.value, key) + delta
+        if delta != 0:
+            entry.value = str(new_val).encode("utf-8")
+        self.entries.move_to_end(key)
+        return new_val, entry.expires_at, now
+
+    def _compute_expiry(self, ttl: float | None, now: float | None) -> tuple[float | None, float | None]:
+        if ttl is None:
+            return None, now
+        if now is None:
+            now = self.clock()
+        return now + ttl, now
+
+    def _insert_locked(self, key: str, value: bytes, expires_at: float | None, now: float | None) -> None:
+        self.entries[key] = _MemoryEntry(value=value, expires_at=expires_at)
+        if len(self.entries) > self.capacity:
+            self._evict_locked(self.clock() if now is None else now)
 
     def _live_capped_locked(self, key: str, now: float) -> _CappedLog | None:
         log = self.capped.get(key)

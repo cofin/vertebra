@@ -106,10 +106,6 @@ class _PostgreSQLDialectMixin:
         finally:
             cursor.close()
 
-    def detect_autocommit_setting(self, dbapi_conn: Any) -> bool:
-        """Return the current DBAPI connection autocommit setting."""
-        return bool(getattr(dbapi_conn, "autocommit", False))
-
     _non_disconnect_sqlstates = _PG_NON_DISCONNECT_SQLSTATES
     _disconnect_sqlstates = _PG_DISCONNECT_SQLSTATES
 

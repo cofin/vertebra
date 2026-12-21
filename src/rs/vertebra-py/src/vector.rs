@@ -7,6 +7,7 @@ use std::os::raw::{c_int, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -435,6 +436,126 @@ impl VectorBatchView {
     }
 }
 
+fn build_f32_slab_from_slice(
+    values: &[f32],
+    count: usize,
+    dimensions: usize,
+    normalize: bool,
+    shm: bool,
+) -> Result<VectorSlab, String> {
+    let expected = count
+        .checked_mul(dimensions)
+        .ok_or_else(|| "vector dimensions overflow".to_string())?;
+    if values.len() != expected {
+        return Err(format!(
+            "expected {expected} f32 values for ({count}, {dimensions}), got {}",
+            values.len()
+        ));
+    }
+    let mut s = if shm {
+        let mut created =
+            VectorSlab::create_shm(None, count, dimensions, VectorDtype::Float32, false)?;
+        for i in 0..count {
+            created
+                .row_f32_mut(i)?
+                .copy_from_slice(&values[i * dimensions..(i + 1) * dimensions]);
+        }
+        created
+    } else {
+        VectorSlab::from_f32_slice(values, count, dimensions, false)?
+    };
+    if normalize {
+        for i in 0..count {
+            l2_normalize_in_place(s.row_f32_mut(i)?);
+        }
+    }
+    Ok(s)
+}
+
+fn alloc_f32_slab(count: usize, dimensions: usize, shm: bool) -> Result<VectorSlab, String> {
+    if shm {
+        VectorSlab::create_shm(None, count, dimensions, VectorDtype::Float32, false)
+    } else {
+        VectorSlab::new_in_memory(count, dimensions, VectorDtype::Float32, false)
+    }
+}
+
+fn build_f32_slab_from_bytes(
+    data: &[u8],
+    count: usize,
+    dimensions: usize,
+    normalize: bool,
+    shm: bool,
+    little_endian: bool,
+) -> Result<VectorSlab, String> {
+    let expected_elems = count
+        .checked_mul(dimensions)
+        .ok_or_else(|| "vector dimensions overflow".to_string())?;
+    let expected_bytes = expected_elems
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| "vector byte length overflow".to_string())?;
+    if data.len() != expected_bytes {
+        return Err(format!(
+            "expected {expected_bytes} bytes for ({count}, {dimensions}, float32), got {}",
+            data.len()
+        ));
+    }
+    let mut s = alloc_f32_slab(count, dimensions, shm)?;
+    let row_bytes = dimensions * std::mem::size_of::<f32>();
+    #[cfg(target_endian = "little")]
+    let _ = little_endian;
+    for i in 0..count {
+        let src = &data[i * row_bytes..(i + 1) * row_bytes];
+        #[cfg(target_endian = "big")]
+        if little_endian {
+            let dst = s.row_f32_mut(i)?;
+            for (d, chunk) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                *d = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            if normalize {
+                l2_normalize_in_place(dst);
+            }
+            continue;
+        }
+        s.row_bytes_mut(i)?.copy_from_slice(src);
+        if normalize {
+            l2_normalize_in_place(s.row_f32_mut(i)?);
+        }
+    }
+    Ok(s)
+}
+
+fn build_f32_slab_from_f32_buffer(
+    data: &Bound<'_, PyAny>,
+    buf: PyBuffer<f32>,
+    count: usize,
+    dimensions: usize,
+    expected: usize,
+    normalize: bool,
+    shm: bool,
+) -> PyResult<VectorSlab> {
+    let py = data.py();
+    let mut slab = py
+        .detach(|| alloc_f32_slab(count, dimensions, shm))
+        .map_err(PyValueError::new_err)?;
+    // Snapshot directly into the final allocation. Even read-only views
+    // can alias a writable exporter, so never borrow its data as &[f32].
+    // SAFETY: This exclusive, zeroed Float32 slab has unpadded rows of native-endian `f32`.
+    // `compute_layout` checked the byte length and aligned the data pointer.
+    let target =
+        unsafe { std::slice::from_raw_parts_mut(slab.data_mut_ptr().cast::<f32>(), expected) };
+    crate::response::copy_pybuffer_to_slice(py, data, &buf, target)?;
+    drop(buf);
+    if normalize && dimensions > 0 {
+        py.detach(|| {
+            for row in target.chunks_exact_mut(dimensions) {
+                l2_normalize_in_place(row);
+            }
+        });
+    }
+    Ok(slab)
+}
+
 #[pymethods]
 impl VectorBatchView {
     #[staticmethod]
@@ -483,40 +604,100 @@ impl VectorBatchView {
     #[pyo3(signature = (values, count, dimensions, normalize=false, shm=false))]
     pub fn from_flat_f32(
         py: Python<'_>,
-        values: Vec<f32>,
+        values: &Bound<'_, PyAny>,
         count: usize,
         dimensions: usize,
         normalize: bool,
         shm: bool,
     ) -> PyResult<Self> {
+        if let Ok(buf) = PyBuffer::<f32>::get(values) {
+            let expected = count
+                .checked_mul(dimensions)
+                .ok_or_else(|| PyValueError::new_err("vector dimensions overflow"))?;
+            if buf.item_count() != expected {
+                return Err(PyValueError::new_err(format!(
+                    "expected {expected} f32 values for ({count}, {dimensions}), got {}",
+                    buf.item_count()
+                )));
+            }
+            let slab = build_f32_slab_from_f32_buffer(
+                values, buf, count, dimensions, expected, normalize, shm,
+            )?;
+            return Ok(Self::from_slab(Arc::new(slab)));
+        }
+        let vec: Vec<f32> = values.extract()?;
         let slab = py
-            .detach(|| -> Result<VectorSlab, String> {
-                let mut s = if shm {
-                    let mut created = VectorSlab::create_shm(
-                        None,
-                        count,
-                        dimensions,
-                        VectorDtype::Float32,
-                        false,
-                    )?;
-                    for i in 0..count {
-                        created
-                            .row_f32_mut(i)?
-                            .copy_from_slice(&values[i * dimensions..(i + 1) * dimensions]);
-                    }
-                    created
-                } else {
-                    VectorSlab::from_f32_slice(&values, count, dimensions, false)?
-                };
-                if normalize {
-                    for i in 0..count {
-                        l2_normalize_in_place(s.row_f32_mut(i)?);
-                    }
-                }
-                Ok(s)
-            })
+            .detach(|| build_f32_slab_from_slice(&vec, count, dimensions, normalize, shm))
             .map_err(PyValueError::new_err)?;
         Ok(Self::from_slab(Arc::new(slab)))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (data, count, dimensions, normalize=false, shm=false))]
+    pub fn from_f32_bytes(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        count: usize,
+        dimensions: usize,
+        normalize: bool,
+        shm: bool,
+    ) -> PyResult<Self> {
+        if let Ok(py_bytes) = data.cast_exact::<PyBytes>() {
+            let slice = py_bytes.as_bytes();
+            let slab = py
+                .detach(|| {
+                    build_f32_slab_from_bytes(slice, count, dimensions, normalize, shm, true)
+                })
+                .map_err(PyValueError::new_err)?;
+            return Ok(Self::from_slab(Arc::new(slab)));
+        }
+        let byte_err = match crate::response::extract_byte_buffer(py, data) {
+            Ok(bytes) => {
+                let slab = py
+                    .detach(|| {
+                        build_f32_slab_from_bytes(&bytes, count, dimensions, normalize, shm, true)
+                    })
+                    .map_err(PyValueError::new_err)?;
+                return Ok(Self::from_slab(Arc::new(slab)));
+            }
+            Err(err) => err,
+        };
+        if let Ok(untyped) = pyo3::buffer::PyUntypedBuffer::get(data)
+            && untyped.item_size() == std::mem::size_of::<f32>()
+            && <f32 as pyo3::buffer::Element>::is_compatible_format(untyped.format())
+        {
+            let expected = count
+                .checked_mul(dimensions)
+                .ok_or_else(|| PyValueError::new_err("vector dimensions overflow"))?;
+            let expected_bytes = expected
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| PyValueError::new_err("vector byte length overflow"))?;
+            if untyped.item_count() != expected {
+                return Err(PyValueError::new_err(format!(
+                    "expected {expected_bytes} bytes for ({count}, {dimensions}, float32), got {}",
+                    untyped.len_bytes()
+                )));
+            }
+            if let Ok(buf) = untyped.into_typed::<f32>() {
+                let slab = build_f32_slab_from_f32_buffer(
+                    data, buf, count, dimensions, expected, normalize, shm,
+                )?;
+                return Ok(Self::from_slab(Arc::new(slab)));
+            }
+            // PyO3 rejects unaligned `PyBuffer<f32>`; snapshot native-endian bytes via a `B` view.
+            let byte_mv = pyo3::types::PyMemoryView::from(data)?
+                .call_method1(pyo3::intern!(py, "cast"), ("B",))?;
+            let byte_buf = PyBuffer::<u8>::get(&byte_mv)?;
+            let raw = crate::response::copy_pybuffer_to_vec(py, &byte_mv, &byte_buf)?;
+            drop((byte_buf, byte_mv));
+            let slab = py
+                .detach(|| {
+                    build_f32_slab_from_bytes(&raw, count, dimensions, normalize, shm, false)
+                })
+                .map_err(PyValueError::new_err)?;
+            return Ok(Self::from_slab(Arc::new(slab)));
+        }
+        Err(byte_err)
     }
 
     #[staticmethod]
@@ -1244,4 +1425,73 @@ pub fn register_vector_bindings(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::types::PyDict;
+
+    #[test]
+    fn vector_batch_view_from_flat_f32_and_from_f32_bytes_handle_buffers_and_errors() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("VectorBatchView", py.get_type::<VectorBatchView>())
+                .unwrap();
+            py.run(
+                c"
+import array, math, struct
+
+vals = [3.0, 4.0, 0.0, 5.0]
+arr = array.array('f', vals)
+raw = struct.pack('<4f', *vals)
+native_raw = struct.pack('=4f', *vals)
+ro_mv = memoryview(native_raw).cast('f')
+
+for src in (arr, ro_mv, memoryview(arr).toreadonly(), vals):
+    b = VectorBatchView.from_flat_f32(src, 2, 2)
+    assert b.count == 2 and b.dimensions == 2
+    assert b.to_list() == [[3.0, 4.0], [0.0, 5.0]]
+
+strided = memoryview(array.array('f', [v for x in vals for v in (x, -1.0)]))[::2]
+assert VectorBatchView.from_flat_f32(strided, 2, 2).to_list() == b.to_list()
+b_norm = VectorBatchView.from_flat_f32(arr, 2, 2, normalize=True)
+assert math.isclose(b_norm[0].norm(), 1.0, rel_tol=1e-5)
+
+b_bytes = VectorBatchView.from_f32_bytes(raw, 2, 2)
+assert b_bytes.to_list() == [[3.0, 4.0], [0.0, 5.0]]
+
+b_bytes_ba = VectorBatchView.from_f32_bytes(bytearray(raw), 2, 2, normalize=True)
+assert math.isclose(b_bytes_ba[1].norm(), 1.0, rel_tol=1e-5)
+
+b_shm = VectorBatchView.from_f32_bytes(raw, 2, 2, shm=True)
+assert b_shm.to_list() == [[3.0, 4.0], [0.0, 5.0]]
+
+unaligned_f = memoryview(bytearray(b'x' + native_raw))[1:].cast('f')
+for src in (memoryview(raw), arr, memoryview(arr), ro_mv, unaligned_f):
+    assert VectorBatchView.from_f32_bytes(src, 2, 2).to_list() == [[3.0, 4.0], [0.0, 5.0]]
+
+b_arr_norm = VectorBatchView.from_f32_bytes(arr, 2, 2, normalize=True)
+assert math.isclose(b_arr_norm[0].norm(), 1.0, rel_tol=1e-5)
+
+for bad in (raw[:-4], array.array('f', vals[:-1])):
+    try:
+        VectorBatchView.from_f32_bytes(bad, 2, 2)
+        raise AssertionError('expected ValueError')
+    except ValueError as exc:
+        assert 'expected 16 bytes' in str(exc)
+
+try:
+    VectorBatchView.from_f32_bytes(array.array('d', [1.0, 2.0]), 2, 2)
+    raise AssertionError('expected BufferError')
+except BufferError:
+    pass
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .unwrap();
+        });
+    }
 }

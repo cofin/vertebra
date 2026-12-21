@@ -28,6 +28,7 @@ __all__ = (
     "ListQueryParamSpec",
     "RequestParamValidationError",
     "compile_dependant_plan",
+    "compile_request_param",
     "execute_dependant_plan",
     "extract_annotated_param_descriptor",
     "extract_oauth_scopes",
@@ -35,6 +36,7 @@ __all__ = (
     "parse_cookie_header",
     "resolve_cookie_wire_name",
     "resolve_header_wire_name",
+    "resolve_param_default",
     "resolve_request_param_values",
     "resolve_type_hints",
     "unwrap_list_query_converter",
@@ -175,6 +177,15 @@ class CompiledDependantNode(msgspec.Struct, frozen=True, kw_only=True):
     security_scopes_param_name: str | None = None
     """Optional parameter name expecting a ``SecurityScopes`` instance."""
 
+    has_request_params: bool = False
+    """Whether this dependency node extracts query, header, or cookie parameters."""
+
+    def __post_init__(self) -> None:
+        """Derive ``has_request_params`` from compiled parameter specs."""
+        expected = bool(self.query_param_names or self.list_query_params or self.header_params or self.cookie_params)
+        if self.has_request_params != expected:
+            msgspec.structs.force_setattr(self, "has_request_params", expected)
+
 
 class CompiledDependantPlan(msgspec.Struct, frozen=True, kw_only=True):
     """Topological execution plan for a FastAPI route's Depends() graph."""
@@ -199,6 +210,21 @@ class CompiledDependantPlan(msgspec.Struct, frozen=True, kw_only=True):
 
     needs_multi_query: bool = False
     """Whether any compiled node declares a multi-value list/sequence query parameter."""
+
+    needs_query: bool = False
+    """Whether any compiled node declares scalar or list query parameters."""
+
+    has_request_params: bool = False
+    """Whether any compiled node extracts query, header, or cookie parameters."""
+
+    def __post_init__(self) -> None:
+        """Derive ``needs_query`` and ``has_request_params`` from ``nodes``."""
+        needs_query = any(bool(n.query_param_names or n.list_query_params) for n in self.nodes)
+        if self.needs_query != needs_query:
+            msgspec.structs.force_setattr(self, "needs_query", needs_query)
+        has_request_params = any(n.has_request_params for n in self.nodes)
+        if self.has_request_params != has_request_params:
+            msgspec.structs.force_setattr(self, "has_request_params", has_request_params)
 
 
 def is_field_info_descriptor(obj: Any) -> bool:
@@ -345,30 +371,108 @@ def extract_oauth_scopes(dep: Any) -> tuple[str, ...]:
 
 
 def parse_cookie_header(raw_headers: Any) -> dict[str, str]:
-    """Parse ``Cookie`` header entries from ASGI headers using ``http.cookies.SimpleCookie``."""
-    cookie_parts: list[str] = []
-    for key, value in raw_headers or ():
-        key_bytes = key if isinstance(key, bytes) else str(key).encode("latin-1")
-        if key_bytes.lower() == b"cookie":
-            cookie_parts.append(value.decode("latin-1") if isinstance(value, bytes) else str(value))
-    if not cookie_parts:
-        return {}
+    """Parse ``Cookie`` header entries from ASGI headers, using ``SimpleCookie`` for quoted or escaped values."""
     cookies: dict[str, str] = {}
-    for part in cookie_parts:
-        jar: SimpleCookie = SimpleCookie()
-        try:
-            jar.load(part)
-        except CookieError:
-            for chunk in part.split(";"):
-                if "=" in chunk:
-                    c_key, c_val = chunk.split("=", 1)
-                    stripped_key = c_key.strip()
-                    if stripped_key:
-                        cookies[stripped_key] = c_val.strip()
-        else:
-            for k, morsel in jar.items():
-                cookies[k] = morsel.value
+    for key, value in raw_headers or ():
+        if isinstance(key, bytes):
+            if key != b"cookie" and key.lower() != b"cookie":
+                continue
+        elif str(key).lower() != "cookie":
+            continue
+        part = value.decode("latin-1") if isinstance(value, bytes) else str(value)
+        if '"' in part or "\\" in part:
+            _parse_quoted_cookie_header(part, cookies)
+            continue
+        for chunk in part.split(";"):
+            eq_idx = chunk.find("=")
+            if eq_idx <= 0:
+                continue
+            c_key = chunk[:eq_idx].strip()
+            if not c_key:
+                continue
+            cookies[c_key] = chunk[eq_idx + 1 :].strip()
     return cookies
+
+
+def resolve_param_default(
+    default_obj: Any,
+    annotated_fi: Any,
+    param_name: str,
+    *,
+    is_body: bool = False,
+) -> tuple[bool, Any, Any]:
+    """Unwrap FieldInfo defaults from parameter default or ``Annotated`` metadata."""
+    descriptor = default_obj if is_field_info_descriptor(default_obj) else annotated_fi
+    if is_field_info_descriptor(default_obj):
+        fi_ok, default_val = inspect_field_info_constraints(default_obj, param_name, is_body=is_body)
+        return fi_ok, default_val, descriptor
+    if annotated_fi is not None:
+        fi_ok, fi_default = inspect_field_info_constraints(annotated_fi, param_name, is_body=is_body)
+        if not fi_ok:
+            return False, UNSET_DEFAULT, descriptor
+        return True, fi_default if is_undefined_default(default_obj) else default_obj, descriptor
+    if is_undefined_default(default_obj):
+        return True, UNSET_DEFAULT, descriptor
+    return True, default_obj, descriptor
+
+
+def compile_request_param(
+    *,
+    param_name: str,
+    base_ann: Any,
+    descriptor: Any,
+    default_val: Any,
+    query_names: set[Any],
+    header_params: list[HeaderParamSpec],
+    cookie_params: list[CookieParamSpec],
+    query_params: list[tuple[str, Callable[[str], Any], Any]],
+    list_query_params: list[ListQueryParamSpec],
+) -> bool:
+    """Classify a single non-path, non-body parameter into header/cookie/query specs, returning True if supported."""
+    descriptor_kind = type(descriptor).__name__ if descriptor is not None else None
+    if descriptor_kind == "Header":
+        scalar_conv = unwrap_optional_scalar_converter(base_ann)
+        if scalar_conv is not None:
+            hdr_conv, hdr_is_list = scalar_conv, False
+        else:
+            list_conv = unwrap_list_query_converter(base_ann)
+            if list_conv is None:
+                return False
+            hdr_conv, hdr_is_list = list_conv, True
+        wire_name = resolve_header_wire_name(descriptor, param_name)
+        header_params.append(
+            HeaderParamSpec(
+                name=param_name,
+                wire_name=wire_name,
+                lookup_name=wire_name.lower().encode("latin-1"),
+                converter=hdr_conv,
+                default=default_val,
+                is_list=hdr_is_list,
+            )
+        )
+        return True
+    if descriptor_kind == "Cookie":
+        cookie_conv = unwrap_optional_scalar_converter(base_ann)
+        if cookie_conv is None:
+            return False
+        cookie_params.append(
+            CookieParamSpec(
+                name=param_name,
+                wire_name=resolve_cookie_wire_name(descriptor, param_name),
+                converter=cookie_conv,
+                default=default_val,
+            )
+        )
+        return True
+    converter = unwrap_optional_scalar_converter(base_ann)
+    if converter is not None:
+        query_params.append((param_name, converter, default_val))
+        return True
+    list_conv = unwrap_list_query_converter(base_ann)
+    if list_conv is not None and (descriptor_kind == "Query" or param_name in query_names):
+        list_query_params.append(ListQueryParamSpec(name=param_name, converter=list_conv, default=default_val))
+        return True
+    return False
 
 
 def resolve_request_param_values(
@@ -387,28 +491,15 @@ def resolve_request_param_values(
     """Resolve scalar query, list query, header, and cookie parameters into ``kwargs``, recording 422 errors."""
     for q_name, converter, default_val in query_params:
         if q_name in query_map:
+            raw_q = query_map[q_name]
             try:
-                kwargs[q_name] = converter(query_map[q_name])
+                kwargs[q_name] = converter(raw_q)
             except ValueError as exc:
-                errors.append(
-                    {
-                        "type": "value_error",
-                        "loc": ["query", q_name],
-                        "msg": str(exc),
-                        "input": query_map[q_name],
-                    }
-                )
+                errors.append(_value_error("query", q_name, exc, raw_q))
         elif default_val is not UNSET_DEFAULT:
             kwargs[q_name] = default_val
         else:
-            errors.append(
-                {
-                    "type": "missing",
-                    "loc": ["query", q_name],
-                    "msg": "Field required",
-                    "input": None,
-                }
-            )
+            errors.append(_missing_error("query", q_name))
 
     for lq_spec in list_query_params:
         raw_values = query_multi_map.get(lq_spec.name)
@@ -420,27 +511,13 @@ def resolve_request_param_values(
                     converted_list.append(lq_spec.converter(raw_item))
                 except ValueError as exc:
                     had_error = True
-                    errors.append(
-                        {
-                            "type": "value_error",
-                            "loc": ["query", lq_spec.name, idx],
-                            "msg": str(exc),
-                            "input": raw_item,
-                        }
-                    )
+                    errors.append(_value_error("query", lq_spec.name, exc, raw_item, idx))
             if not had_error:
                 kwargs[lq_spec.name] = converted_list
         elif lq_spec.default is not UNSET_DEFAULT:
             kwargs[lq_spec.name] = list(lq_spec.default) if isinstance(lq_spec.default, list) else lq_spec.default
         else:
-            errors.append(
-                {
-                    "type": "missing",
-                    "loc": ["query", lq_spec.name],
-                    "msg": "Field required",
-                    "input": None,
-                }
-            )
+            errors.append(_missing_error("query", lq_spec.name))
 
     for h_spec in header_params:
         if h_spec.is_list:
@@ -457,27 +534,13 @@ def resolve_request_param_values(
                         converted_hdrs.append(h_spec.converter(raw_item))
                     except ValueError as exc:
                         had_hdr_error = True
-                        errors.append(
-                            {
-                                "type": "value_error",
-                                "loc": ["header", h_spec.wire_name, idx],
-                                "msg": str(exc),
-                                "input": raw_item,
-                            }
-                        )
+                        errors.append(_value_error("header", h_spec.wire_name, exc, raw_item, idx))
                 if not had_hdr_error:
                     kwargs[h_spec.name] = converted_hdrs
             elif h_spec.default is not UNSET_DEFAULT:
                 kwargs[h_spec.name] = list(h_spec.default) if isinstance(h_spec.default, list) else h_spec.default
             else:
-                errors.append(
-                    {
-                        "type": "missing",
-                        "loc": ["header", h_spec.wire_name],
-                        "msg": "Field required",
-                        "input": None,
-                    }
-                )
+                errors.append(_missing_error("header", h_spec.wire_name))
         else:
             found_header: str | None = None
             for h_key, h_val in raw_headers or ():
@@ -489,25 +552,11 @@ def resolve_request_param_values(
                 try:
                     kwargs[h_spec.name] = h_spec.converter(found_header)
                 except ValueError as exc:
-                    errors.append(
-                        {
-                            "type": "value_error",
-                            "loc": ["header", h_spec.wire_name],
-                            "msg": str(exc),
-                            "input": found_header,
-                        }
-                    )
+                    errors.append(_value_error("header", h_spec.wire_name, exc, found_header))
             elif h_spec.default is not UNSET_DEFAULT:
                 kwargs[h_spec.name] = h_spec.default
             else:
-                errors.append(
-                    {
-                        "type": "missing",
-                        "loc": ["header", h_spec.wire_name],
-                        "msg": "Field required",
-                        "input": None,
-                    }
-                )
+                errors.append(_missing_error("header", h_spec.wire_name))
 
     resolved_cookies = cookie_map
     if cookie_params:
@@ -519,25 +568,11 @@ def resolve_request_param_values(
                 try:
                     kwargs[c_spec.name] = c_spec.converter(raw_cookie)
                 except ValueError as exc:
-                    errors.append(
-                        {
-                            "type": "value_error",
-                            "loc": ["cookie", c_spec.wire_name],
-                            "msg": str(exc),
-                            "input": raw_cookie,
-                        }
-                    )
+                    errors.append(_value_error("cookie", c_spec.wire_name, exc, raw_cookie))
             elif c_spec.default is not UNSET_DEFAULT:
                 kwargs[c_spec.name] = c_spec.default
             else:
-                errors.append(
-                    {
-                        "type": "missing",
-                        "loc": ["cookie", c_spec.wire_name],
-                        "msg": "Field required",
-                        "input": None,
-                    }
-                )
+                errors.append(_missing_error("cookie", c_spec.wire_name))
 
     return resolved_cookies
 
@@ -724,77 +759,30 @@ def compile_dependant_plan(dependant: Any, *, path_param_names: set[str] | None 
                 if not meta_ok:
                     has_unsupported = True
                     continue
-                default_obj = param.default
-                descriptor = default_obj if is_field_info_descriptor(default_obj) else annotated_fi
-                if is_field_info_descriptor(default_obj):
-                    fi_ok, default_val = inspect_field_info_constraints(default_obj, p_name)
-                    if not fi_ok:
-                        has_unsupported = True
-                        continue
-                elif annotated_fi is not None:
-                    fi_ok, fi_default = inspect_field_info_constraints(annotated_fi, p_name)
-                    if not fi_ok:
-                        has_unsupported = True
-                        continue
-                    default_val = fi_default if is_undefined_default(default_obj) else default_obj
-                elif is_undefined_default(default_obj):
-                    default_val = UNSET_DEFAULT
-                else:
-                    default_val = default_obj
+                fi_ok, default_val, descriptor = resolve_param_default(param.default, annotated_fi, p_name)
+                if not fi_ok:
+                    has_unsupported = True
+                    continue
 
                 descriptor_kind = type(descriptor).__name__ if descriptor is not None else None
-                if descriptor_kind == "Header":
-                    scalar_conv = unwrap_optional_scalar_converter(base_ann)
-                    if scalar_conv is not None:
-                        hdr_conv = scalar_conv
-                        hdr_is_list = False
-                    else:
-                        list_conv = unwrap_list_query_converter(base_ann)
-                        if list_conv is None:
-                            has_unsupported = True
-                            continue
-                        hdr_conv = list_conv
-                        hdr_is_list = True
-                    wire_name = resolve_header_wire_name(descriptor, p_name)
-                    dep_header_params.append(
-                        HeaderParamSpec(
-                            name=p_name,
-                            wire_name=wire_name,
-                            lookup_name=wire_name.lower().encode("latin-1"),
-                            converter=hdr_conv,
-                            default=default_val,
-                            is_list=hdr_is_list,
-                        )
-                    )
-                elif descriptor_kind == "Cookie":
-                    cookie_conv = unwrap_optional_scalar_converter(base_ann)
-                    if cookie_conv is None:
-                        has_unsupported = True
-                        continue
-                    wire_name = resolve_cookie_wire_name(descriptor, p_name)
-                    dep_cookie_params.append(
-                        CookieParamSpec(
-                            name=p_name,
-                            wire_name=wire_name,
-                            converter=cookie_conv,
-                            default=default_val,
-                        )
-                    )
-                elif p_name in known_path_params:
+                if descriptor_kind not in {"Header", "Cookie"} and p_name in known_path_params:
                     dep_path_params.append(p_name)
-                elif param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
-                    converter = unwrap_optional_scalar_converter(base_ann)
-                    if converter is not None:
-                        dep_query_params.append((p_name, converter, default_val))
-                    else:
-                        list_conv = unwrap_list_query_converter(base_ann)
-                        if list_conv is not None and (descriptor_kind == "Query" or p_name in dep_query_names):
-                            dep_list_query_params.append(
-                                ListQueryParamSpec(name=p_name, converter=list_conv, default=default_val)
-                            )
-                        else:
-                            has_unsupported = True
-                            continue
+                elif (
+                    descriptor_kind in {"Header", "Cookie"}
+                    or param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                ) and not compile_request_param(
+                    param_name=p_name,
+                    base_ann=base_ann,
+                    descriptor=descriptor,
+                    default_val=default_val,
+                    query_names=dep_query_names,
+                    header_params=dep_header_params,
+                    cookie_params=dep_cookie_params,
+                    query_params=dep_query_params,
+                    list_query_params=dep_list_query_params,
+                ):
+                    has_unsupported = True
+                    continue
         except (TypeError, ValueError):
             has_unsupported = True
 
@@ -815,6 +803,9 @@ def compile_dependant_plan(dependant: Any, *, path_param_names: set[str] | None 
             list_query_params=tuple(dep_list_query_params),
             security_scopes=security_scopes,
             security_scopes_param_name=sec_scopes_param,
+            has_request_params=bool(
+                dep_query_params or dep_list_query_params or dep_header_params or dep_cookie_params
+            ),
         )
         ordered_nodes.append(node)
         if use_cache:
@@ -836,6 +827,8 @@ def compile_dependant_plan(dependant: Any, *, path_param_names: set[str] | None 
         needs_request=any(n.request_param_name is not None for n in ordered_nodes),
         has_unsupported_params=has_unsupported,
         needs_multi_query=any(bool(n.list_query_params) for n in ordered_nodes),
+        needs_query=any(bool(n.query_param_names or n.list_query_params) for n in ordered_nodes),
+        has_request_params=any(n.has_request_params for n in ordered_nodes),
     )
 
 
@@ -858,7 +851,7 @@ async def execute_dependant_plan(
     cache: dict[tuple[Any, tuple[str, ...]], Any] = {}
     overrides = dependency_overrides or {}
     resolved_headers = raw_headers
-    if resolved_headers is None and request is not None:
+    if resolved_headers is None and request is not None and plan.has_request_params:
         req_headers = getattr(request, "headers", None)
         resolved_headers = getattr(req_headers, "raw", None)
         if resolved_headers is None:
@@ -866,7 +859,9 @@ async def execute_dependant_plan(
             if req_scope is not None and (isinstance(req_scope, dict) or hasattr(req_scope, "get")):
                 resolved_headers = req_scope.get("headers", ())
     resolved_multi_query = (
-        query_multi_params if query_multi_params is not None else {k: [v] for k, v in query_params.items()}
+        query_multi_params
+        if query_multi_params is not None
+        else ({k: [v] for k, v in query_params.items()} if plan.needs_multi_query else {})
     )
     cookie_map: dict[str, str] | None = None
 
@@ -883,21 +878,22 @@ async def execute_dependant_plan(
         for p_name in node.path_param_names:
             if p_name in path_params:
                 kwargs[p_name] = path_params[p_name]
-        node_errors: list[dict[str, Any]] = []
-        cookie_map = resolve_request_param_values(
-            query_params=node.query_param_names,
-            list_query_params=node.list_query_params,
-            header_params=node.header_params,
-            cookie_params=node.cookie_params,
-            query_map=query_params,
-            query_multi_map=resolved_multi_query,
-            raw_headers=resolved_headers,
-            cookie_map=cookie_map,
-            kwargs=kwargs,
-            errors=node_errors,
-        )
-        if node_errors:
-            raise RequestParamValidationError(node_errors)
+        if node.has_request_params:
+            node_errors: list[dict[str, Any]] = []
+            cookie_map = resolve_request_param_values(
+                query_params=node.query_param_names,
+                list_query_params=node.list_query_params,
+                header_params=node.header_params,
+                cookie_params=node.cookie_params,
+                query_map=query_params,
+                query_multi_map=resolved_multi_query,
+                raw_headers=resolved_headers,
+                cookie_map=cookie_map,
+                kwargs=kwargs,
+                errors=node_errors,
+            )
+            if node_errors:
+                raise RequestParamValidationError(node_errors)
         for sub_name, sub_key in node.sub_param_names:
             kwargs[sub_name] = cache[sub_key]
 
@@ -951,6 +947,61 @@ def get_security_scopes_cls() -> Any:
         resolved = security_mod.SecurityScopes
         _CACHED_SECURITY_SCOPES_CLS = resolved
         return resolved
+
+
+def _parse_quoted_cookie_header(part: str, cookies: dict[str, str]) -> None:
+    """Split a ``Cookie`` header on unquoted semicolons and decode quoted/escaped pairs via ``SimpleCookie``.
+
+    Splitting per pair prevents ``SimpleCookie.load`` from silently discarding an entire
+    header when an adjacent pair is malformed (such as a bare token or missing key),
+    while preserving quoted semicolons and octal escape decoding.
+    """
+    start = 0
+    in_quotes = False
+    escaped = False
+    length = len(part)
+    for idx in range(length + 1):
+        if idx < length:
+            ch = part[idx]
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_quotes:
+                escaped = True
+                continue
+            if ch == '"':
+                in_quotes = not in_quotes
+                continue
+            if ch != ";" or in_quotes:
+                continue
+        chunk = part[start:idx].strip()
+        start = idx + 1
+        eq_idx = chunk.find("=")
+        if eq_idx <= 0:
+            continue
+        c_key = chunk[:eq_idx].strip()
+        if not c_key:
+            continue
+        if '"' in chunk or "\\" in chunk:
+            jar: SimpleCookie = SimpleCookie()
+            try:
+                jar.load(chunk)
+            except CookieError:
+                jar.clear()
+            if jar:
+                for k, morsel in jar.items():
+                    cookies[k] = morsel.value
+                continue
+        cookies[c_key] = chunk[eq_idx + 1 :].strip()
+
+
+def _missing_error(loc_kind: str, name: str) -> dict[str, Any]:
+    return {"type": "missing", "loc": [loc_kind, name], "msg": "Field required", "input": None}
+
+
+def _value_error(loc_kind: str, name: str, exc: ValueError, raw: str, idx: int | None = None) -> dict[str, Any]:
+    loc: list[Any] = [loc_kind, name] if idx is None else [loc_kind, name, idx]
+    return {"type": "value_error", "loc": loc, "msg": str(exc), "input": raw}
 
 
 def _field_param_is_unsupported(

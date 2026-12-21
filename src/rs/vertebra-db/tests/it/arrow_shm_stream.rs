@@ -2,8 +2,8 @@
 
 use vertebra_db::arrow_shm::{
     ACTIVE_ARROW_SHM_REGIONS, ARROW_IPC_EOS_MARKER, ShmArrowFrameHeader, ShmArrowStreamWriter,
-    open_shm_arrow_region, read_shm_arrow_frame, read_shm_arrow_frame_with,
-    release_shm_arrow_frame,
+    is_shm_permission_error, open_shm_arrow_region, read_shm_arrow_frame,
+    read_shm_arrow_frame_with, release_shm_arrow_frame, write_shm_arrow_region_unregistered,
 };
 
 #[test]
@@ -102,4 +102,180 @@ fn shm_arrow_stream_writer_strips_intermediate_eos_markers_on_raw_chunks() {
     .expect("read_shm_arrow_frame_with");
 
     assert!(release_shm_arrow_frame(&norm_name));
+}
+
+#[test]
+fn shm_arrow_writer_and_unregistered_region_fall_back_to_in_process_on_simulated_eperm() {
+    if std::env::var_os("VERTEBRA_SHM_FORCE_EPERM").is_some() {
+        let shm_name = format!("test-vtb-arrow-eperm-{}", std::process::id());
+        let schema_frame = vec![0xA5u8; 40];
+        let named = ShmArrowStreamWriter::create(&shm_name, 4096, &schema_frame).unwrap();
+        assert!(is_shm_permission_error(&named.finish().unwrap_err()));
+        let named_only_err = ShmArrowStreamWriter::create_named(&shm_name, 4096, &schema_frame)
+            .err()
+            .expect("create_named must fail before allocating anonymous fallback");
+        assert!(is_shm_permission_error(&named_only_err));
+        assert!(
+            named_only_err.contains("simulated EPERM"),
+            "expected original OS error, got: {named_only_err}"
+        );
+        let mut writer = ShmArrowStreamWriter::create(&shm_name, 4096, &schema_frame)
+            .expect("create writer under simulated EPERM");
+        let batch_frame = vec![0x5Au8; 6000];
+        writer
+            .append_ipc_frame(&batch_frame, 2500)
+            .expect("append batch 1");
+        writer
+            .append_ipc_frame(&batch_frame, 2500)
+            .expect("append batch 2 with resize");
+        assert_eq!(writer.row_count(), 5000);
+        let (norm_name, byte_len, region) = writer
+            .finish_unregistered()
+            .expect("finish unregistered under EPERM");
+        assert!(!ACTIVE_ARROW_SHM_REGIONS.contains_key(&norm_name));
+        #[cfg(unix)]
+        assert!(region.handle().is_none());
+        // SAFETY: `region` is exclusively owned by this test after `finish_unregistered`.
+        let raw = unsafe { region.as_slice() };
+        let hdr = ShmArrowFrameHeader::from_slice(&raw[..16]).expect("header");
+        assert_eq!(hdr.byte_len as usize, byte_len);
+        assert_eq!(
+            &raw[16 + byte_len - ARROW_IPC_EOS_MARKER.len()..16 + byte_len],
+            &ARROW_IPC_EOS_MARKER
+        );
+        #[cfg(any(unix, windows))]
+        assert!(!region.unlink_now());
+
+        let (unreg_name, unreg_len, unreg_region) =
+            write_shm_arrow_region_unregistered(&shm_name, b"arrow-ipc-payload")
+                .expect("write_shm_arrow_region_unregistered under EPERM");
+        assert_eq!(unreg_name, norm_name);
+        assert_eq!(unreg_len, b"arrow-ipc-payload".len());
+        #[cfg(unix)]
+        assert!(unreg_region.handle().is_none());
+        // SAFETY: `unreg_region` is exclusively owned by this test.
+        let unreg_raw = unsafe { unreg_region.as_slice() };
+        assert_eq!(&unreg_raw[16..16 + unreg_len], b"arrow-ipc-payload");
+        return;
+    }
+
+    assert!(is_shm_permission_error(
+        "Operation not permitted (os error 1)"
+    ));
+    let exe = std::env::current_exe().expect("current test executable");
+    let status = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("arrow_shm_stream::shm_arrow_writer_and_unregistered_region_fall_back_to_in_process_on_simulated_eperm")
+        .arg("--nocapture")
+        .env("VERTEBRA_SHM_FORCE_EPERM", "1")
+        .status()
+        .expect("spawn child test process");
+    assert!(
+        status.success(),
+        "simulated EPERM child test failed: {status}"
+    );
+}
+
+#[cfg(feature = "arrow-ffi")]
+#[test]
+fn write_batches_to_shm_ipc_handles_inline_threshold_and_eperm_in_process_fallback() {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use vertebra_db::arrow_shm::{ArrowIpcDelivery, write_batches_to_shm_ipc};
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![10, 20, 30]))],
+    )
+    .expect("record batch");
+
+    if std::env::var_os("VERTEBRA_SHM_FORCE_EPERM").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let shm_name = format!("test-vtb-batches-eperm-{}", std::process::id());
+        let err = vertebra_db::arrow_shm::write_shm_arrow_frame(&shm_name, b"ipc")
+            .expect_err("a name-only consumer cannot attach an anonymous mapping");
+        assert!(is_shm_permission_error(&err));
+        assert!(
+            err.contains("simulated EPERM"),
+            "expected original OS error, got: {err}"
+        );
+        assert!(!ACTIVE_ARROW_SHM_REGIONS.contains_key(&format!("/{shm_name}")));
+        let batch_writer_err = match vertebra_db::arrow_shm::ShmArrowBatchWriter::create_named(
+            &shm_name,
+            64 * 1024,
+            schema.as_ref(),
+        ) {
+            Ok(_) => panic!("ShmArrowBatchWriter::create_named must fail under simulated EPERM"),
+            Err(err) => err,
+        };
+        assert!(is_shm_permission_error(&batch_writer_err));
+        assert!(
+            batch_writer_err.contains("simulated EPERM"),
+            "expected original OS error, got: {batch_writer_err}"
+        );
+        let delivery = write_batches_to_shm_ipc(&shm_name, &schema, &[batch], 0)
+            .expect("write_batches_to_shm_ipc under EPERM must use in-process ShmRegion");
+        match delivery {
+            ArrowIpcDelivery::Shm {
+                shm_name: norm_name,
+                byte_len,
+                row_count,
+                region,
+            } => {
+                assert!(norm_name.starts_with('/'));
+                assert_eq!(row_count, 3);
+                assert!(byte_len > 0);
+                #[cfg(unix)]
+                assert!(region.handle().is_none());
+                // SAFETY: `region` is exclusively owned by this test.
+                let raw = unsafe { region.as_slice() };
+                let hdr = ShmArrowFrameHeader::from_slice(&raw[..16]).expect("VTBARROW header");
+                assert_eq!(hdr.byte_len as usize, byte_len);
+                let payload = &raw[16..16 + byte_len];
+                let reader =
+                    arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(payload), None)
+                        .expect("decode Arrow IPC from in-process SHM");
+                let decoded: Vec<RecordBatch> = reader.map(|r| r.expect("batch")).collect();
+                assert_eq!(decoded.len(), 1);
+                assert_eq!(decoded[0].num_rows(), 3);
+            }
+            ArrowIpcDelivery::Inline { .. } => {
+                panic!("EPERM must fall back to in-process Shm, not Inline");
+            }
+        }
+        return;
+    }
+
+    // Below threshold -> Inline delivery.
+    let inline =
+        write_batches_to_shm_ipc("test-vtb-inline", &schema, std::slice::from_ref(&batch), 10)
+            .expect("inline delivery");
+    match inline {
+        ArrowIpcDelivery::Inline {
+            ipc_bytes,
+            row_count,
+            columns,
+        } => {
+            assert_eq!(row_count, 3);
+            assert_eq!(columns, vec!["id".to_string()]);
+            assert!(!ipc_bytes.is_empty());
+        }
+        ArrowIpcDelivery::Shm { .. } => panic!("expected Inline when row_count < inline_threshold"),
+    }
+
+    // Spawn subprocess with VERTEBRA_SHM_FORCE_EPERM=1 to verify EPERM -> in-process ShmRegion.
+    let exe = std::env::current_exe().expect("current test executable");
+    let status = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("arrow_shm_stream::write_batches_to_shm_ipc_handles_inline_threshold_and_eperm_in_process_fallback")
+        .arg("--nocapture")
+        .env("VERTEBRA_SHM_FORCE_EPERM", "1")
+        .status()
+        .expect("spawn child test process");
+    assert!(
+        status.success(),
+        "simulated EPERM write_batches_to_shm_ipc child test failed: {status}"
+    );
 }

@@ -1,9 +1,11 @@
 """SQLAlchemy session connection leasing broker and transport integration."""
 
 import contextlib
+import inspect
 import threading
-from collections.abc import AsyncGenerator, Awaitable, Generator
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, runtime_checkable
+import types
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Generator
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from vertebra.db.driver import InterfaceError, cached_pid
 from vertebra.extensions.broker import (
@@ -16,10 +18,8 @@ from vertebra.extensions.broker import (
     SyncBrokerTransport,
     SyncConnectionLease,
 )
-from vertebra.extensions.broker.transport import (
-    AsyncBrokerLeaseSource,
-    SyncBrokerLeaseSource,
-)
+from vertebra.extensions.broker.transport import AsyncBrokerLeaseSource, SyncBrokerLeaseSource
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import import_optional, lazy_exports
 from vertebra.utils.type_guards import is_coroutine_callable
 
@@ -71,15 +71,9 @@ class _BaseSessionBroker:
         capacity: int = 10,
         bind_key: str = "sqlalchemy",
     ) -> None:
-        if transport is None:
-            resolved_capacity = max(1, capacity)
+        if transport is None or (isinstance(transport, int) and not isinstance(transport, bool)):
+            resolved_capacity = max(1, capacity if transport is None else transport)
             resolved_transport: SessionBrokerTransport = self._DEFAULT_TRANSPORT_CLS(
-                config or BrokerConfig(pool_size=resolved_capacity, max_overflow=0)
-            )
-            transport_is_async = isinstance(resolved_transport, AsyncBrokerTransport)
-        elif isinstance(transport, int) and not isinstance(transport, bool):
-            resolved_capacity = max(1, transport)
-            resolved_transport = self._DEFAULT_TRANSPORT_CLS(
                 config or BrokerConfig(pool_size=resolved_capacity, max_overflow=0)
             )
             transport_is_async = isinstance(resolved_transport, AsyncBrokerTransport)
@@ -104,20 +98,19 @@ class _BaseSessionBroker:
     def in_use(self) -> int:
         """Return number of currently active session leases."""
         if isinstance(self.transport, (SyncBrokerTransport, AsyncBrokerTransport)):
-            return self.transport.metrics().active_leases
+            return self.transport.active_lease_count
         with self._lock:
             return len(self._active_leases)
 
     def attach_to_engine(self, engine: object) -> None:
         """Attach checkout and checkin listeners to a SQLAlchemy engine."""
-        sa_event = import_optional("sqlalchemy.event")
-        if sa_event is None:
+        if (sa_event := import_optional("sqlalchemy.event")) is None:
             return
-        target_engine = engine.sync_engine if isinstance(engine, _HasSyncEngine) else engine
-        if isinstance(target_engine, _HasPool) and target_engine.pool is not None:
+        target_engine = getattr(engine, "sync_engine", engine)
+        if (pool := getattr(target_engine, "pool", None)) is not None:
             with contextlib.suppress(AttributeError, TypeError, ValueError):
-                sa_event.listen(target_engine.pool, "checkout", self.on_checkout)
-                sa_event.listen(target_engine.pool, "checkin", self.on_checkin)
+                sa_event.listen(pool, "checkout", self.on_checkout)
+                sa_event.listen(pool, "checkin", self.on_checkin)
 
     def on_checkout(
         self,
@@ -134,11 +127,7 @@ class _BaseSessionBroker:
             self._active_leases[key] = lease
             self._conn_leases[conn_id] = key
 
-    def on_checkin(
-        self,
-        dbapi_connection: object,
-        connection_record: object = None,
-    ) -> None:
+    def on_checkin(self, dbapi_connection: object, connection_record: object = None) -> None:
         """SQLAlchemy PoolEvents.checkin hook releasing the lease."""
         _ = connection_record
         conn_id = id(dbapi_connection)
@@ -153,11 +142,47 @@ class _BaseSessionBroker:
         """Return a stable dictionary key for a lease object."""
         if isinstance(lease, (SyncConnectionLease, AsyncConnectionLease)):
             return lease.lease_id
-        if isinstance(lease, _HasLeaseId):
-            return lease.lease_id
-        if isinstance(lease, _HasSlotGeneration):
-            return f"{lease.slot_index}:{lease.generation}"
+        if isinstance(lease_id := getattr(lease, "lease_id", None), str):
+            return lease_id
+        slot = getattr(lease, "slot_index", None)
+        gen = getattr(lease, "generation", None)
+        if isinstance(slot, int) and isinstance(gen, int):
+            return f"{slot}:{gen}"
         return id(lease)
+
+    @staticmethod
+    def _resolve_session(session_factory: Any) -> Any:
+        """Invoke a session provider, factory callable, or return an existing session."""
+        if callable(provide_fn := getattr(session_factory, "provide_session", None)):
+            return provide_fn()
+        return session_factory() if callable(session_factory) else session_factory
+
+    def _track_lease(self, lease: object, *, push_stack: bool = False) -> None:
+        """Record an acquired lease under lock and optionally push it onto the LIFO stack."""
+        key = self._lease_key(lease)
+        with self._lock:
+            self._active_leases[key] = lease
+            if push_stack:
+                self._lease_stack.append(key)
+
+    def _pop_stack_lease(self) -> object:
+        """Pop the most recent tracked lease from the LIFO stack."""
+        with self._lock:
+            while self._lease_stack:
+                if (lease := self._active_leases.pop(self._lease_stack.pop(), None)) is not None:
+                    return lease
+        return None
+
+    def _pop_tracked_lease(self, lease_or_slot: object, generation: int | None) -> object:
+        """Remove and return a tracked lease by object or ``slot:generation`` key."""
+        key = (
+            f"{lease_or_slot}:{generation}"
+            if generation is not None and isinstance(lease_or_slot, int)
+            else self._lease_key(lease_or_slot)
+        )
+        with self._lock:
+            tracked = self._active_leases.pop(key, None)
+        return tracked if tracked is not None else lease_or_slot
 
     def _acquire_transport_sync(
         self,
@@ -188,56 +213,12 @@ class _BaseSessionBroker:
             target_lease.release_sync()
             return True
         release_fn = getattr(target_lease, "release", None)
-        if (
-            callable(release_fn)
-            and not is_coroutine_callable(release_fn)
-            and isinstance(target_lease, _ReleasableLease)
-        ):
-            target_lease.release()
+        if callable(release_fn) and not is_coroutine_callable(release_fn):
+            release_fn()
             return True
         if isinstance(target_lease, str) and isinstance(self.transport, SyncBrokerTransport):
             return self.transport.release(target_lease)
         return False
-
-    def _acquire_lease_impl(
-        self,
-        pool_name: str | None = None,
-        worker_pid: int | None = None,
-        timeout_ms: int | None = None,
-    ) -> Any:
-        """Acquire a connection lease from the underlying transport synchronously."""
-        eff_pool = pool_name or self.bind_key
-        pid = worker_pid if worker_pid is not None else cached_pid()
-        lease = self._acquire_transport_sync(
-            pool_name=eff_pool,
-            worker_pid=pid,
-            timeout_ms=timeout_ms,
-        )
-        key = self._lease_key(lease)
-        with self._lock:
-            self._active_leases[key] = lease
-        return lease
-
-    def _release_lease_impl(
-        self,
-        lease_or_slot: object = None,
-        generation: int | None = None,
-        *,
-        in_tx: bool = False,
-        pool_name: str | None = None,
-    ) -> bool:
-        """Release an acquired connection lease back to the underlying transport."""
-        _ = (in_tx, pool_name)
-        key = (
-            f"{lease_or_slot}:{generation}"
-            if generation is not None and isinstance(lease_or_slot, int)
-            else self._lease_key(lease_or_slot)
-        )
-        with self._lock:
-            tracked = self._active_leases.pop(key, None)
-
-        target_lease = tracked if tracked is not None else lease_or_slot
-        return self._release_sync_target(target_lease)
 
 
 class SyncSessionBroker(_BaseSessionBroker):
@@ -255,41 +236,22 @@ class SyncSessionBroker(_BaseSessionBroker):
         capacity: int = 10,
         bind_key: str = "sqlalchemy",
     ) -> None:
-        super().__init__(
-            transport=transport,
-            config=config,
-            capacity=capacity,
-            bind_key=bind_key,
-        )
+        super().__init__(transport=transport, config=config, capacity=capacity, bind_key=bind_key)
 
     def acquire(self, timeout: float | None = None) -> bool:
         """Acquire a session lease synchronously from the underlying transport."""
         try:
-            lease = self._acquire_transport_sync(
-                pool_name=self.bind_key,
-                worker_pid=cached_pid(),
-                timeout=timeout,
-            )
+            lease = self._acquire_transport_sync(pool_name=self.bind_key, worker_pid=cached_pid(), timeout=timeout)
         except TimeoutError:
             return False
         if lease is None:
             return False
-        key = self._lease_key(lease)
-        with self._lock:
-            self._active_leases[key] = lease
-            self._lease_stack.append(key)
+        self._track_lease(lease, push_stack=True)
         return True
 
     def release(self) -> None:
         """Release one held session lease back to the underlying transport."""
-        lease: object = None
-        with self._lock:
-            while self._lease_stack:
-                key = self._lease_stack.pop()
-                lease = self._active_leases.pop(key, None)
-                if lease is not None:
-                    break
-        if lease is not None:
+        if (lease := self._pop_stack_lease()) is not None:
             self._release_sync_target(lease)
 
     def acquire_lease(
@@ -299,7 +261,13 @@ class SyncSessionBroker(_BaseSessionBroker):
         timeout_ms: int | None = None,
     ) -> Any:
         """Acquire a connection lease from the underlying transport synchronously."""
-        return self._acquire_lease_impl(pool_name=pool_name, worker_pid=worker_pid, timeout_ms=timeout_ms)
+        lease = self._acquire_transport_sync(
+            pool_name=pool_name or self.bind_key,
+            worker_pid=cached_pid() if worker_pid is None else worker_pid,
+            timeout_ms=timeout_ms,
+        )
+        self._track_lease(lease)
+        return lease
 
     def release_lease(
         self,
@@ -310,7 +278,8 @@ class SyncSessionBroker(_BaseSessionBroker):
         pool_name: str | None = None,
     ) -> bool:
         """Release an acquired connection lease back to the underlying transport."""
-        return self._release_lease_impl(lease_or_slot, generation, in_tx=in_tx, pool_name=pool_name)
+        _ = (in_tx, pool_name)
+        return self._release_sync_target(self._pop_tracked_lease(lease_or_slot, generation))
 
     @contextlib.contextmanager
     def provide_session(
@@ -322,24 +291,20 @@ class SyncSessionBroker(_BaseSessionBroker):
     ) -> Generator[Any]:
         """Acquire a lease, yield a synchronous session, roll back on error, and release in finally."""
         lease = self.acquire_lease(pool_name=pool_name, worker_pid=worker_pid)
-        session = (
-            session_factory.provide_session()
-            if isinstance(session_factory, _HasProvideSession)
-            else (session_factory() if callable(session_factory) else session_factory)
-        )
+        session = self._resolve_session(session_factory)
         released = False
         try:
             yield session
         except BaseException:
-            if isinstance(session, _HasRollback):
-                session.rollback()
+            if callable(rollback_fn := getattr(session, "rollback", None)):
+                rollback_fn()
             self.release_lease(lease, in_tx=False, pool_name=pool_name)
             released = True
             raise
         finally:
-            if isinstance(session, _HasClose):
+            if callable(close_fn := getattr(session, "close", None)):
                 with contextlib.suppress(Exception):
-                    session.close()
+                    close_fn()
             if not released:
                 self.release_lease(lease, in_tx=False, pool_name=pool_name)
 
@@ -350,21 +315,6 @@ class AsyncSessionBroker(_BaseSessionBroker):
     _DEFAULT_TRANSPORT_CLS = AsyncBrokerTransport
 
     __slots__ = ()
-
-    def __init__(
-        self,
-        transport: SessionBrokerTransport | int | None = None,
-        config: BrokerConfig | None = None,
-        *,
-        capacity: int = 10,
-        bind_key: str = "sqlalchemy",
-    ) -> None:
-        super().__init__(
-            transport=transport,
-            config=config,
-            capacity=capacity,
-            bind_key=bind_key,
-        )
 
     def on_checkout(
         self,
@@ -377,11 +327,7 @@ class AsyncSessionBroker(_BaseSessionBroker):
         msg = "AsyncSessionBroker does not support synchronous pool checkout hooks; use SyncSessionBroker"
         raise InterfaceError(msg)
 
-    def on_checkin(
-        self,
-        dbapi_connection: object,
-        connection_record: object = None,
-    ) -> None:
+    def on_checkin(self, dbapi_connection: object, connection_record: object = None) -> None:
         """Reject synchronous SQLAlchemy checkin hooks on an asynchronous session broker."""
         _ = (dbapi_connection, connection_record)
         msg = "AsyncSessionBroker does not support synchronous pool checkin hooks; use SyncSessionBroker"
@@ -399,22 +345,12 @@ class AsyncSessionBroker(_BaseSessionBroker):
             return False
         if lease is None:
             return False
-        key = self._lease_key(lease)
-        with self._lock:
-            self._active_leases[key] = lease
-            self._lease_stack.append(key)
+        self._track_lease(lease, push_stack=True)
         return True
 
     async def release(self) -> None:
         """Release one held session lease back to the underlying transport asynchronously."""
-        lease: object = None
-        with self._lock:
-            while self._lease_stack:
-                key = self._lease_stack.pop()
-                lease = self._active_leases.pop(key, None)
-                if lease is not None:
-                    break
-        if lease is not None:
+        if (lease := self._pop_stack_lease()) is not None:
             await self._release_async_target(lease)
 
     async def acquire_lease(
@@ -424,16 +360,12 @@ class AsyncSessionBroker(_BaseSessionBroker):
         timeout_ms: int | None = None,
     ) -> Any:
         """Acquire a connection lease from the underlying transport asynchronously."""
-        eff_pool = pool_name or self.bind_key
-        pid = worker_pid if worker_pid is not None else cached_pid()
         lease = await self._acquire_transport_async(
-            pool_name=eff_pool,
-            worker_pid=pid,
+            pool_name=pool_name or self.bind_key,
+            worker_pid=cached_pid() if worker_pid is None else worker_pid,
             timeout_ms=timeout_ms,
         )
-        key = self._lease_key(lease)
-        with self._lock:
-            self._active_leases[key] = lease
+        self._track_lease(lease)
         return lease
 
     async def release_lease(
@@ -446,16 +378,7 @@ class AsyncSessionBroker(_BaseSessionBroker):
     ) -> bool:
         """Release an acquired connection lease back to the underlying transport asynchronously."""
         _ = (in_tx, pool_name)
-        key = (
-            f"{lease_or_slot}:{generation}"
-            if generation is not None and isinstance(lease_or_slot, int)
-            else self._lease_key(lease_or_slot)
-        )
-        with self._lock:
-            tracked = self._active_leases.pop(key, None)
-
-        target_lease = tracked if tracked is not None else lease_or_slot
-        return await self._release_async_target(target_lease)
+        return await self._release_async_target(self._pop_tracked_lease(lease_or_slot, generation))
 
     @contextlib.asynccontextmanager
     async def provide_session(
@@ -467,29 +390,21 @@ class AsyncSessionBroker(_BaseSessionBroker):
     ) -> AsyncGenerator[Any]:
         """Acquire a lease asynchronously, yield an async session, roll back on error, and release in finally."""
         lease = await self.acquire_lease(pool_name=pool_name, worker_pid=worker_pid)
-        raw_session = (
-            session_factory.provide_session()
-            if isinstance(session_factory, _HasProvideSession)
-            else (session_factory() if callable(session_factory) else session_factory)
-        )
+        raw_session = self._resolve_session(session_factory)
         session = await raw_session if isinstance(raw_session, Awaitable) else raw_session
         released = False
         try:
             yield session
         except BaseException:
-            if isinstance(session, _HasRollback):
-                res = session.rollback()
-                if isinstance(res, Awaitable):
-                    await res
+            if callable(rollback_fn := getattr(session, "rollback", None)):
+                await _call_session_method_async(rollback_fn)
             await self.release_lease(lease, in_tx=False, pool_name=pool_name)
             released = True
             raise
         finally:
-            if isinstance(session, _HasClose):
+            if callable(close_fn := getattr(session, "close", None)):
                 with contextlib.suppress(Exception):
-                    res = session.close()
-                    if isinstance(res, Awaitable):
-                        await res
+                    await _call_session_method_async(close_fn)
             if not released:
                 await self.release_lease(lease, in_tx=False, pool_name=pool_name)
 
@@ -500,7 +415,7 @@ class AsyncSessionBroker(_BaseSessionBroker):
         timeout_ms: int | None = None,
         timeout: float | None = None,
     ) -> Any:
-        """Acquire a lease from the asynchronous or compatible transport without signature inspection."""
+        """Acquire a lease asynchronously, offloading blocking sync transports via ``run_sync``."""
         if isinstance(self.transport, AsyncBrokerTransport):
             return await self.transport.acquire(
                 worker_id=worker_pid,
@@ -509,18 +424,22 @@ class AsyncSessionBroker(_BaseSessionBroker):
                 timeout=timeout,
             )
         if isinstance(self.transport, SyncBrokerTransport):
-            return self.transport.acquire(
-                worker_id=worker_pid,
-                timeout_ms=timeout_ms,
-                bind_key=pool_name,
-                timeout=timeout,
+            sync_transport = self.transport
+            return await run_sync(
+                lambda: sync_transport.acquire(
+                    worker_id=worker_pid,
+                    timeout_ms=timeout_ms,
+                    bind_key=pool_name,
+                    timeout=timeout,
+                )
             )
         if self._transport_is_async:
             return await cast("AsyncBrokerLeaseSource", self.transport).acquire(
                 bind_key=pool_name,
                 worker_id=worker_pid,
             )
-        return cast("SyncBrokerLeaseSource", self.transport).acquire(bind_key=pool_name, worker_id=worker_pid)
+        sync_source = cast("SyncBrokerLeaseSource", self.transport)
+        return await run_sync(lambda: sync_source.acquire(bind_key=pool_name, worker_id=worker_pid))
 
     async def _release_async_target(self, target_lease: object) -> bool:
         """Release a tracked lease via ``lease.release()`` or transport fallback."""
@@ -530,58 +449,51 @@ class AsyncSessionBroker(_BaseSessionBroker):
         if isinstance(target_lease, SyncConnectionLease):
             target_lease.release()
             return True
-        if isinstance(target_lease, _ReleasableLease) and callable(target_lease.release):
-            res = target_lease.release()
-            if isinstance(res, Awaitable):
-                await res
+        if callable(release_fn := getattr(target_lease, "release", None)):
+            await _call_session_method_async(release_fn, on_loop=self._transport_is_async)
             return True
         if isinstance(target_lease, str):
             if isinstance(self.transport, AsyncBrokerTransport):
                 return await self.transport.release(target_lease)
             if isinstance(self.transport, SyncBrokerTransport):
-                return self.transport.release(target_lease)
+                return await run_sync(self.transport.release, target_lease)
         return False
 
 
-@runtime_checkable
-class _HasSyncEngine(Protocol):
-    sync_engine: object
+def _is_loop_bound_callable(fn: Callable[[], Any]) -> bool:
+    """Return whether ``fn`` is an async callable, PyO3/native method, or bound to an async handle."""
+    if is_coroutine_callable(fn) or isinstance(fn, types.BuiltinMethodType):
+        return True
+    owner = getattr(fn, "__self__", None)
+    if owner is None:
+        return False
+    return (
+        isinstance(owner, (contextlib.AbstractAsyncContextManager, AsyncIterable))
+        or getattr(owner, "is_async", False) is True
+    )
 
 
-@runtime_checkable
-class _HasPool(Protocol):
-    pool: object
+async def _call_session_method_async(fn: Callable[[], Any], *, on_loop: bool = False) -> None:
+    """Invoke async callables and native/async handles on the loop, offloading blocking sync methods.
 
-
-@runtime_checkable
-class _HasLeaseId(Protocol):
-    lease_id: str
-
-
-@runtime_checkable
-class _HasSlotGeneration(Protocol):
-    slot_index: int
-    generation: int
-
-
-@runtime_checkable
-class _ReleasableLease(Protocol):
-    def release(self) -> Any: ...
-
-
-@runtime_checkable
-class _HasProvideSession(Protocol):
-    def provide_session(self) -> Any: ...
-
-
-@runtime_checkable
-class _HasRollback(Protocol):
-    def rollback(self) -> Any: ...
-
-
-@runtime_checkable
-class _HasClose(Protocol):
-    def close(self) -> Any: ...
+    Plain Python callables not bound to an async context manager, async iterable, or ``is_async=True``
+    handle must be either ``async def`` or strictly synchronous; returning an ``Awaitable`` from an
+    offloaded sync callable raises ``TypeError``.
+    """
+    if on_loop or _is_loop_bound_callable(fn):
+        res = fn()
+        if isinstance(res, Awaitable):
+            await res
+        return
+    res = await run_sync(fn)
+    if isinstance(res, Awaitable):
+        if inspect.iscoroutine(res):
+            res.close()
+        msg = (
+            f"Synchronous session callable {fn!r} returned an awaitable after worker-thread offload; "
+            "define it with 'async def' or expose an async handle (__aenter__, __aiter__, or is_async=True)"
+        )
+        raise TypeError(msg)
 
 
 def _validate_session_transport(transport: object) -> tuple[SessionBrokerTransport, bool]:

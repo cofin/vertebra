@@ -5,9 +5,12 @@ import hashlib
 import hmac
 import logging
 import math
+import threading
 import uuid
-from collections.abc import Callable, Mapping
-from datetime import UTC, datetime, timedelta
+import weakref
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import msgspec
@@ -18,6 +21,7 @@ from vertebra.framework.security.events import (
     SecurityEventSink,
     emit_security_event,
 )
+from vertebra.framework.security.revocation import _aware_utc, _is_strict_text, _utc_now
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.validation import FrozenDict
@@ -224,7 +228,7 @@ class UnlimitedRateLimiter:
 class FixedWindowOperationRateLimiter:
     """Fixed-window dual-bucket operation rate limiter backed by any ``KeyValueStoreProtocol``."""
 
-    __slots__ = ("_clock", "_key_prefix", "_lock", "_policies", "_store")
+    __slots__ = ("_clock", "_key_prefix", "_locks", "_policies", "_store")
 
     def __init__(
         self,
@@ -260,7 +264,7 @@ class FixedWindowOperationRateLimiter:
         self._policies: FrozenDict[str, RateLimitPolicy] = FrozenDict(validated_policies)
         self._key_prefix = key_prefix.strip(":")
         self._clock: Callable[[], datetime] = clock or _utc_now
-        self._lock = asyncio.Lock()
+        self._locks = _KeyedAsyncLocks()
 
     @property
     def policies(self) -> Mapping[str, RateLimitPolicy]:
@@ -282,12 +286,16 @@ class FixedWindowOperationRateLimiter:
         policy = self._policies.get(request.operation)
         if policy is None:
             return RateLimitDecision(allowed=True)
-        async with self._lock:
+        buckets = [
+            (kind, val) for kind, val in (("c", request.client_key), ("s", request.subject_digest)) if val is not None
+        ]
+        if not buckets:
+            return RateLimitDecision(allowed=True)
+        lock_keys = [f"{request.operation}\x00{kind}\x00{val}" for kind, val in buckets]
+        async with self._locks.lock_many(lock_keys):
             now = _aware_utc(self._clock())
             retry_after = 0
-            for kind, bucket_value in (("c", request.client_key), ("s", request.subject_digest)):
-                if bucket_value is None:
-                    continue
+            for kind, bucket_value in buckets:
                 exhausted = await self._consume_bucket(request, policy, kind=kind, value=bucket_value, now=now)
                 if exhausted is not None:
                     retry_after = max(retry_after, exhausted)
@@ -444,24 +452,72 @@ _SUBJECT_DIGEST_LABEL = b"vertebra:rate-limit:subject\x00"
 _logger = logging.getLogger(__name__)
 
 
-def _is_strict_text(value: str) -> bool:
-    """Return True when ``value`` is non-empty trimmed text without ASCII control characters."""
-    return bool(value) and value == value.strip() and all(ord(ch) >= 32 and ord(ch) != 127 for ch in value)
-
-
-def _utc_now() -> datetime:
-    """Return the current timezone-aware UTC timestamp."""
-    return datetime.now(UTC)
-
-
-def _aware_utc(value: datetime) -> datetime:
-    """Validate that ``value`` is timezone-aware and normalize it to UTC."""
-    if value.tzinfo is None or value.utcoffset() is None:
-        msg = "Timestamp must be timezone-aware"
-        raise ValueError(msg)
-    return value.astimezone(UTC)
-
-
 def _new_event_id() -> str:
     """Return a fresh opaque hex event identifier."""
     return uuid.uuid4().hex
+
+
+class _AsyncLockEntry:
+    """Reference-counted ``asyncio.Lock`` entry scoped to one event loop and key."""
+
+    __slots__ = ("lock", "waiters")
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.waiters = 0
+
+
+class _KeyedAsyncLocks:
+    """Loop-safe reference-counted per-key async lock pool with canonical multi-key ordering."""
+
+    __slots__ = ("_guard", "_loops")
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._loops: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _AsyncLockEntry]] = (
+            weakref.WeakKeyDictionary()
+        )
+
+    @asynccontextmanager
+    async def lock(self, key: str) -> AsyncGenerator[None]:
+        """Acquire the per-loop async lock for ``key`` and release it on exit."""
+        loop = asyncio.get_running_loop()
+        with self._guard:
+            table = self._loops.get(loop)
+            if table is None:
+                table = {}
+                self._loops[loop] = table
+            entry = table.get(key)
+            if entry is None:
+                entry = _AsyncLockEntry()
+                table[key] = entry
+            entry.waiters += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            with self._guard:
+                entry.waiters -= 1
+                if entry.waiters == 0 and table.get(key) is entry:
+                    table.pop(key, None)
+
+    @asynccontextmanager
+    async def lock_many(self, keys: Iterable[str]) -> AsyncGenerator[None]:
+        """Acquire per-loop async locks for all ``keys`` in sorted canonical order."""
+        ordered = sorted(set(keys))
+        if not ordered:
+            yield
+            return
+        if len(ordered) == 1:
+            async with self.lock(ordered[0]):
+                yield
+            return
+        async with AsyncExitStack() as stack:
+            for key in ordered:
+                await stack.enter_async_context(self.lock(key))
+            yield
+
+    def active_entries(self) -> dict[tuple[int, str], _AsyncLockEntry]:
+        """Return a snapshot of active per-loop lock entries across live event loops."""
+        with self._guard:
+            return {(id(loop), key): entry for loop, table in self._loops.items() for key, entry in table.items()}

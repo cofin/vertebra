@@ -42,10 +42,15 @@ use crate::webtransport::{
     CloseCommand, WebTransportError, WebTransportRecvStream, WebTransportRegistry,
     WebTransportSendStream, WebTransportSession, WebTransportStream,
 };
+#[cfg(feature = "http3")]
+use vertebra_core::bridge::{
+    WebTransportBridgeError, WebTransportFuture, WebTransportRecvStreamHandle,
+    WebTransportRecvStreamOps, WebTransportSendStreamHandle, WebTransportSendStreamOps,
+    WebTransportSessionOps, WebTransportStreamHandle, WebTransportStreamOps,
+};
 
 #[cfg(feature = "http3")]
-fn map_wt_error(err: WebTransportError) -> vertebra_core::bridge::WebTransportBridgeError {
-    use vertebra_core::bridge::WebTransportBridgeError;
+fn map_wt_error(err: WebTransportError) -> WebTransportBridgeError {
     match err {
         WebTransportError::SessionClosed(id) => WebTransportBridgeError::SessionClosed(id),
         WebTransportError::Stream(msg) => WebTransportBridgeError::Stream(msg),
@@ -55,7 +60,7 @@ fn map_wt_error(err: WebTransportError) -> vertebra_core::bridge::WebTransportBr
 }
 
 #[cfg(feature = "http3")]
-impl vertebra_core::bridge::WebTransportStreamOps for WebTransportStream {
+impl WebTransportStreamOps for WebTransportStream {
     fn stream_id(&self) -> u64 {
         WebTransportStream::stream_id(self)
     }
@@ -63,9 +68,7 @@ impl vertebra_core::bridge::WebTransportStreamOps for WebTransportStream {
     fn recv(
         self: Arc<Self>,
         max_bytes: usize,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<Bytes, vertebra_core::bridge::WebTransportBridgeError>,
-    > {
+    ) -> WebTransportFuture<Result<Bytes, WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportStream::recv(&self, max_bytes)
                 .await
@@ -76,9 +79,7 @@ impl vertebra_core::bridge::WebTransportStreamOps for WebTransportStream {
     fn send(
         self: Arc<Self>,
         data: Bytes,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<(), vertebra_core::bridge::WebTransportBridgeError>,
-    > {
+    ) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportStream::send(&self, &data)
                 .await
@@ -86,11 +87,7 @@ impl vertebra_core::bridge::WebTransportStreamOps for WebTransportStream {
         })
     }
 
-    fn finish(
-        self: Arc<Self>,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<(), vertebra_core::bridge::WebTransportBridgeError>,
-    > {
+    fn finish(self: Arc<Self>) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportStream::finish(&self)
                 .await
@@ -100,7 +97,7 @@ impl vertebra_core::bridge::WebTransportStreamOps for WebTransportStream {
 }
 
 #[cfg(feature = "http3")]
-impl vertebra_core::bridge::WebTransportRecvStreamOps for WebTransportRecvStream {
+impl WebTransportRecvStreamOps for WebTransportRecvStream {
     fn stream_id(&self) -> u64 {
         WebTransportRecvStream::stream_id(self)
     }
@@ -108,9 +105,7 @@ impl vertebra_core::bridge::WebTransportRecvStreamOps for WebTransportRecvStream
     fn recv(
         self: Arc<Self>,
         max_bytes: usize,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<Bytes, vertebra_core::bridge::WebTransportBridgeError>,
-    > {
+    ) -> WebTransportFuture<Result<Bytes, WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportRecvStream::recv(&self, max_bytes)
                 .await
@@ -121,9 +116,7 @@ impl vertebra_core::bridge::WebTransportRecvStreamOps for WebTransportRecvStream
     fn stop_sending(
         self: Arc<Self>,
         error_code: u64,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<(), vertebra_core::bridge::WebTransportBridgeError>,
-    > {
+    ) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportRecvStream::stop_sending(&self, error_code).await;
             Ok(())
@@ -132,7 +125,7 @@ impl vertebra_core::bridge::WebTransportRecvStreamOps for WebTransportRecvStream
 }
 
 #[cfg(feature = "http3")]
-impl vertebra_core::bridge::WebTransportSendStreamOps for WebTransportSendStream {
+impl WebTransportSendStreamOps for WebTransportSendStream {
     fn stream_id(&self) -> u64 {
         WebTransportSendStream::stream_id(self)
     }
@@ -140,9 +133,7 @@ impl vertebra_core::bridge::WebTransportSendStreamOps for WebTransportSendStream
     fn send(
         self: Arc<Self>,
         data: Bytes,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<(), vertebra_core::bridge::WebTransportBridgeError>,
-    > {
+    ) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportSendStream::send(&self, &data)
                 .await
@@ -150,11 +141,7 @@ impl vertebra_core::bridge::WebTransportSendStreamOps for WebTransportSendStream
         })
     }
 
-    fn finish(
-        self: Arc<Self>,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<(), vertebra_core::bridge::WebTransportBridgeError>,
-    > {
+    fn finish(self: Arc<Self>) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportSendStream::finish(&self)
                 .await
@@ -165,9 +152,7 @@ impl vertebra_core::bridge::WebTransportSendStreamOps for WebTransportSendStream
     fn reset(
         self: Arc<Self>,
         error_code: u64,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<(), vertebra_core::bridge::WebTransportBridgeError>,
-    > {
+    ) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportSendStream::reset(&self, error_code).await;
             Ok(())
@@ -176,7 +161,7 @@ impl vertebra_core::bridge::WebTransportSendStreamOps for WebTransportSendStream
 }
 
 #[cfg(feature = "http3")]
-impl vertebra_core::bridge::WebTransportSessionOps for WebTransportSession {
+impl WebTransportSessionOps for WebTransportSession {
     fn session_id(&self) -> u64 {
         WebTransportSession::session_id(self)
     }
@@ -191,77 +176,51 @@ impl vertebra_core::bridge::WebTransportSessionOps for WebTransportSession {
 
     fn accept_bi(
         self: Arc<Self>,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<
-            vertebra_core::bridge::WebTransportStreamHandle,
-            vertebra_core::bridge::WebTransportBridgeError,
-        >,
-    > {
+    ) -> WebTransportFuture<Result<WebTransportStreamHandle, WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportSession::accept_bi(&self)
                 .await
-                .map(|stream| Arc::new(stream) as vertebra_core::bridge::WebTransportStreamHandle)
+                .map(|s| Arc::new(s) as WebTransportStreamHandle)
                 .map_err(map_wt_error)
         })
     }
 
     fn open_bi(
         self: Arc<Self>,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<
-            vertebra_core::bridge::WebTransportStreamHandle,
-            vertebra_core::bridge::WebTransportBridgeError,
-        >,
-    > {
+    ) -> WebTransportFuture<Result<WebTransportStreamHandle, WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportSession::open_bi(&self)
                 .await
-                .map(|stream| Arc::new(stream) as vertebra_core::bridge::WebTransportStreamHandle)
+                .map(|s| Arc::new(s) as WebTransportStreamHandle)
                 .map_err(map_wt_error)
         })
     }
 
     fn accept_uni(
         self: Arc<Self>,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<
-            vertebra_core::bridge::WebTransportRecvStreamHandle,
-            vertebra_core::bridge::WebTransportBridgeError,
-        >,
-    > {
+    ) -> WebTransportFuture<Result<WebTransportRecvStreamHandle, WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportSession::accept_uni(&self)
                 .await
-                .map(|stream| {
-                    Arc::new(stream) as vertebra_core::bridge::WebTransportRecvStreamHandle
-                })
+                .map(|s| Arc::new(s) as WebTransportRecvStreamHandle)
                 .map_err(map_wt_error)
         })
     }
 
     fn open_uni(
         self: Arc<Self>,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<
-            vertebra_core::bridge::WebTransportSendStreamHandle,
-            vertebra_core::bridge::WebTransportBridgeError,
-        >,
-    > {
+    ) -> WebTransportFuture<Result<WebTransportSendStreamHandle, WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportSession::open_uni(&self)
                 .await
-                .map(|stream| {
-                    Arc::new(stream) as vertebra_core::bridge::WebTransportSendStreamHandle
-                })
+                .map(|s| Arc::new(s) as WebTransportSendStreamHandle)
                 .map_err(map_wt_error)
         })
     }
 
     fn recv_datagram(
         self: Arc<Self>,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<Bytes, vertebra_core::bridge::WebTransportBridgeError>,
-    > {
+    ) -> WebTransportFuture<Result<Bytes, WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportSession::recv_datagram(&self)
                 .await
@@ -269,10 +228,7 @@ impl vertebra_core::bridge::WebTransportSessionOps for WebTransportSession {
         })
     }
 
-    fn send_datagram(
-        &self,
-        data: &[u8],
-    ) -> Result<(), vertebra_core::bridge::WebTransportBridgeError> {
+    fn send_datagram(&self, data: &[u8]) -> Result<(), WebTransportBridgeError> {
         WebTransportSession::send_datagram(self, data).map_err(map_wt_error)
     }
 
@@ -280,9 +236,7 @@ impl vertebra_core::bridge::WebTransportSessionOps for WebTransportSession {
         self: Arc<Self>,
         error_code: u32,
         reason: String,
-    ) -> vertebra_core::bridge::WebTransportFuture<
-        Result<(), vertebra_core::bridge::WebTransportBridgeError>,
-    > {
+    ) -> WebTransportFuture<Result<(), WebTransportBridgeError>> {
         Box::pin(async move {
             WebTransportSession::close(&self, error_code, &reason)
                 .await
@@ -360,7 +314,22 @@ pub fn inject_alt_svc_header(headers: &mut HeaderMap, port: u16, max_age: u64) {
     if headers.contains_key(http::header::ALT_SVC) {
         return;
     }
-    if let Ok(val) = HeaderValue::from_str(&format_alt_svc_header(port, max_age)) {
+    thread_local! {
+        static ALT_SVC_CACHE: std::cell::RefCell<Option<(u16, u64, HeaderValue)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let val = ALT_SVC_CACHE.with_borrow_mut(|slot| {
+        if let Some((cached_port, cached_max_age, cached_val)) = slot.as_ref()
+            && *cached_port == port
+            && *cached_max_age == max_age
+        {
+            return Some(cached_val.clone());
+        }
+        let val = HeaderValue::from_str(&format_alt_svc_header(port, max_age)).ok()?;
+        *slot = Some((port, max_age, val.clone()));
+        Some(val)
+    });
+    if let Some(val) = val {
         headers.insert(http::header::ALT_SVC, val);
     }
 }
@@ -666,24 +635,23 @@ fn drain_and_dispatch_wt_uni_streams(
 }
 
 #[cfg(feature = "http3")]
-async fn accept_next_h3_event(
-    h3_conn: &mut h3::server::Connection<h3_quinn::Connection, Bytes>,
-) -> Result<H3AcceptEvent, h3::error::ConnectionError> {
-    if !h3_conn
+fn has_wt_uni_streams(h3_conn: &mut h3::server::Connection<h3_quinn::Connection, Bytes>) -> bool {
+    !h3_conn
         .inner
         .accepted_streams_mut()
         .wt_uni_streams
         .is_empty()
-    {
+}
+
+#[cfg(feature = "http3")]
+async fn accept_next_h3_event(
+    h3_conn: &mut h3::server::Connection<h3_quinn::Connection, Bytes>,
+) -> Result<H3AcceptEvent, h3::error::ConnectionError> {
+    if has_wt_uni_streams(h3_conn) {
         return Ok(H3AcceptEvent::UniOnly);
     }
     let polled = std::future::poll_fn(|cx| {
-        if !h3_conn
-            .inner
-            .accepted_streams_mut()
-            .wt_uni_streams
-            .is_empty()
-        {
+        if has_wt_uni_streams(h3_conn) {
             return std::task::Poll::Ready(Ok(H3AcceptPoll::UniOnly));
         }
         match h3_conn.poll_accept_request_stream(cx) {
@@ -693,12 +661,7 @@ async fn accept_next_h3_event(
             std::task::Poll::Ready(Ok(None)) => std::task::Poll::Ready(Ok(H3AcceptPoll::Closed)),
             std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
             std::task::Poll::Pending => {
-                if !h3_conn
-                    .inner
-                    .accepted_streams_mut()
-                    .wt_uni_streams
-                    .is_empty()
-                {
+                if has_wt_uni_streams(h3_conn) {
                     std::task::Poll::Ready(Ok(H3AcceptPoll::UniOnly))
                 } else {
                     std::task::Poll::Pending
@@ -1037,69 +1000,45 @@ where
             (on_session)(session);
         }
         WebTransportDispatch::Shm { shm } => {
-            let Some(home_worker) = crate::wt_shm::select_wt_home_worker(&shm) else {
-                registry.deregister(session_id);
-                return send_wt_error_response(
-                    &mut stream,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    alt_svc_port,
-                    alt_svc_max_age,
-                )
+            let open_outcome: Result<(usize, u64, crate::body::FrameReceiver), StatusCode> =
+                async {
+                    let home_worker = crate::wt_shm::select_wt_home_worker(&shm)
+                        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                    let (wt_conn_id, open_resp) = crate::wt_shm::dispatch_wt_open(
+                        &shm,
+                        home_worker,
+                        &path_and_query,
+                        &headers,
+                        session_id,
+                        peer_addr,
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        crate::wt_shm::WtDispatchErr::Unavailable => {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        }
+                        crate::wt_shm::WtDispatchErr::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                    })?;
+                    if open_resp.status != StatusCode::OK.as_u16() {
+                        return Err(StatusCode::from_u16(open_resp.status)
+                            .unwrap_or(StatusCode::NOT_IMPLEMENTED));
+                    }
+                    let frame_receiver = open_resp.stream_rx.ok_or(StatusCode::BAD_GATEWAY)?;
+                    Ok((home_worker, wt_conn_id, frame_receiver))
+                }
                 .await;
-            };
-            let open_res = crate::wt_shm::dispatch_wt_open(
-                &shm,
-                home_worker,
-                &path_and_query,
-                &headers,
-                session_id,
-                peer_addr,
-            )
-            .await;
-            let (wt_conn_id, open_resp) = match open_res {
-                Ok(pair) => pair,
-                Err(crate::wt_shm::WtDispatchErr::Unavailable) => {
+            let (home_worker, wt_conn_id, frame_receiver) = match open_outcome {
+                Ok(opened) => opened,
+                Err(status) => {
                     registry.deregister(session_id);
                     return send_wt_error_response(
                         &mut stream,
-                        StatusCode::SERVICE_UNAVAILABLE,
+                        status,
                         alt_svc_port,
                         alt_svc_max_age,
                     )
                     .await;
                 }
-                Err(crate::wt_shm::WtDispatchErr::Timeout) => {
-                    registry.deregister(session_id);
-                    return send_wt_error_response(
-                        &mut stream,
-                        StatusCode::GATEWAY_TIMEOUT,
-                        alt_svc_port,
-                        alt_svc_max_age,
-                    )
-                    .await;
-                }
-            };
-            if open_resp.status != StatusCode::OK.as_u16() {
-                registry.deregister(session_id);
-                let reject_status =
-                    StatusCode::from_u16(open_resp.status).unwrap_or(StatusCode::NOT_IMPLEMENTED);
-                return send_wt_error_response(
-                    &mut stream,
-                    reject_status,
-                    alt_svc_port,
-                    alt_svc_max_age,
-                )
-                .await;
-            }
-            let Some(frame_receiver) = open_resp.stream_rx else {
-                registry.deregister(session_id);
-                return send_wt_error_response(
-                    &mut stream,
-                    StatusCode::BAD_GATEWAY,
-                    alt_svc_port,
-                    alt_svc_max_age,
-                )
-                .await;
             };
 
             let resp = Response::builder()
@@ -1315,4 +1254,43 @@ where
         .await
         .map_err(|e| Http3Error::H3(e.to_string()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inject_alt_svc_header_caches_and_updates_on_change() {
+        let mut h1 = HeaderMap::new();
+        inject_alt_svc_header(&mut h1, 443, 86_400);
+        assert_eq!(
+            h1.get(http::header::ALT_SVC).and_then(|v| v.to_str().ok()),
+            Some("h3=\":443\"; ma=86400")
+        );
+
+        let mut h2 = HeaderMap::new();
+        inject_alt_svc_header(&mut h2, 443, 86_400);
+        assert_eq!(
+            h2.get(http::header::ALT_SVC).and_then(|v| v.to_str().ok()),
+            Some("h3=\":443\"; ma=86400")
+        );
+
+        let mut h3 = HeaderMap::new();
+        inject_alt_svc_header(&mut h3, 8443, 3600);
+        assert_eq!(
+            h3.get(http::header::ALT_SVC).and_then(|v| v.to_str().ok()),
+            Some("h3=\":8443\"; ma=3600")
+        );
+
+        let mut existing = HeaderMap::new();
+        existing.insert(http::header::ALT_SVC, HeaderValue::from_static("clear"));
+        inject_alt_svc_header(&mut existing, 443, 86_400);
+        assert_eq!(
+            existing
+                .get(http::header::ALT_SVC)
+                .and_then(|v| v.to_str().ok()),
+            Some("clear")
+        );
+    }
 }

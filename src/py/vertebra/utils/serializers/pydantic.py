@@ -4,7 +4,10 @@ import threading
 from types import GenericAlias
 from typing import Annotated, Any, ClassVar, Final, NewType, TypeAliasType, get_args, get_origin
 
+import msgspec
+
 from vertebra.typing import PYDANTIC_INSTALLED, MissingDependencyError
+from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.module_loader import import_optional_attr
 from vertebra.utils.type_guards import unwrap_type_alias
 
@@ -25,9 +28,15 @@ _PYDANTIC_CLASS_ATTRS: Final[tuple[str, ...]] = (
     "__pydantic_complete__",
 )
 
+_NON_PYDANTIC_FAST_TYPES: Final[frozenset[type[Any]]] = frozenset(
+    (dict, list, str, int, float, bool, bytes, tuple, type(None)),
+)
+
 _TYPE_ADAPTER_CACHE_MAX_SIZE: Final[int] = 1024
 _TYPE_ADAPTER_LOCK: Final[threading.Lock] = threading.Lock()
-_TYPE_ADAPTER_CACHE: dict[Any, Any] = {}
+_TYPE_ADAPTER_CACHE: Final[CopyOnWriteBoundedCache[Any, Any]] = CopyOnWriteBoundedCache(
+    _TYPE_ADAPTER_CACHE_MAX_SIZE,
+)
 _UNLOADED_TYPE_ADAPTER: Final[object] = object()
 
 
@@ -62,29 +71,14 @@ def _resolve_type_adapter_cls() -> Any:
 def get_pydantic_type_adapter(target_type: Any) -> Any:
     """Return a cached ``pydantic.TypeAdapter`` for ``target_type``, bypassing cache when unhashable.
 
-    Constructs ``TypeAdapter(target_type)`` outside ``_TYPE_ADAPTER_LOCK`` so re-entrant
+    Constructs ``TypeAdapter(target_type)`` outside the cache lock so re-entrant
     Pydantic schema builds cannot deadlock, and applies bounded FIFO copy-on-write eviction.
     """
-    global _TYPE_ADAPTER_CACHE
     adapter_cls = _resolve_type_adapter_cls()
-    try:
-        cached = _TYPE_ADAPTER_CACHE.get(target_type)
-    except TypeError:
-        return adapter_cls(target_type)
+    cached = _TYPE_ADAPTER_CACHE.get(target_type)
     if cached is not None:
         return cached
-
-    adapter = adapter_cls(target_type)
-    with _TYPE_ADAPTER_LOCK:
-        existing = _TYPE_ADAPTER_CACHE.get(target_type)
-        if existing is not None:
-            return existing
-        updated = dict(_TYPE_ADAPTER_CACHE)
-        while len(updated) >= _TYPE_ADAPTER_CACHE_MAX_SIZE:
-            updated.pop(next(iter(updated)), None)
-        updated[target_type] = adapter
-        _TYPE_ADAPTER_CACHE = updated
-    return adapter
+    return _TYPE_ADAPTER_CACHE.get_or_compute(target_type, lambda: adapter_cls(target_type))
 
 
 def get_pydantic_list_adapter(item_type: Any) -> Any:
@@ -102,6 +96,8 @@ def get_pydantic_validator(target_type: Any) -> Any | None:
 def get_pydantic_serializer(obj_or_type: Any) -> Any | None:
     """Return ``__pydantic_serializer__`` for a Pydantic class or instance when present."""
     target = obj_or_type if isinstance(obj_or_type, type) else type(obj_or_type)
+    if target in _NON_PYDANTIC_FAST_TYPES or isinstance(obj_or_type, msgspec.Struct):
+        return None
     return getattr(target, "__pydantic_serializer__", None)
 
 

@@ -1,5 +1,6 @@
 """Unit tests for BigQuery sync and async drivers, Arrow loads, fallbacks, and row hydration."""
 
+import inspect
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -1420,3 +1421,41 @@ def test_bigquery_object_table_limit_zero_and_empty_bucket_scheme(tmp_path: Path
         assert row["size"] == 4
     finally:
         store.close()
+
+
+def test_bigquery_prepare_sql_skips_identity_cache_and_caches_create_session_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_prepare_sql_and_params` skips identity cache round-trips and caches `create_session` probing."""
+
+    class _CachedCursorClient:
+        def cursor(self, *, create_session: bool = False, **kwargs: Any) -> Any:
+            return {"create_session": create_session, **kwargs}
+
+    cfg = BigQueryConfig(project_id="proj-cache", dataset_id="ds")
+    drv = SyncBigQueryDriver(
+        cfg,
+        client=cast("Any", _CachedCursorClient()),
+    )
+
+    sql = "SELECT @val AS v"
+    rewritten, params_json = drv._prepare_sql_and_params(sql, {"val": 7})
+    assert rewritten is sql
+    assert params_json is not None and "7" in params_json
+
+    sig_calls = 0
+    real_signature = inspect.signature
+
+    def _counting_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal sig_calls
+        sig_calls += 1
+        return real_signature(obj, *args, **kwargs)
+
+    monkeypatch.setattr(inspect, "signature", _counting_signature)
+    first_cur = drv.cursor(create_session=True)
+    second_cur = drv.cursor(create_session=True)
+    third_cur = drv.cursor(create_session=True)
+    assert cast("Any", first_cur)["create_session"] is True
+    assert cast("Any", second_cur)["create_session"] is True
+    assert cast("Any", third_cur)["create_session"] is True
+    assert sig_calls == 1

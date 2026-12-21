@@ -224,7 +224,7 @@ class SecretProtectorKey(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 class AESGCMSecretProtector:
     """Rotatable AES-256-GCM secret protector binding envelopes to exact associated data."""
 
-    __slots__ = ("_active_key", "_aesgcm_cls", "_entropy", "_keys")
+    __slots__ = ("_active_cipher", "_active_key_version", "_ciphers", "_entropy")
 
     def __init__(
         self,
@@ -241,30 +241,32 @@ class AESGCMSecretProtector:
             entropy: Cryptographic random byte generator producing 12-byte GCM nonces.
 
         Raises:
-            ImproperConfigurationError: On duplicate ``key_version`` values or invalid entropy callable.
+            ImproperConfigurationError: On duplicate ``key_version`` values.
             MissingDependencyError: When ``cryptography`` is not installed.
         """
-        keys = (active_key, *retained_keys)
-        seen: dict[str, SecretProtectorKey] = {}
-        for entry in keys:
-            if entry.key_version in seen:
+        entries = (active_key, *retained_keys)
+        seen_versions: set[str] = set()
+        for entry in entries:
+            if entry.key_version in seen_versions:
                 msg = f"Duplicate SecretProtectorKey version: {entry.key_version!r}"
                 raise ImproperConfigurationError(msg)
-            seen[entry.key_version] = entry
-        self._aesgcm_cls = _load_aesgcm_class()
-        self._active_key = active_key
-        self._keys = seen
+            seen_versions.add(entry.key_version)
+        aesgcm_cls = _load_aesgcm_class()
+        ciphers: dict[str, Any] = {entry.key_version: aesgcm_cls(entry.key) for entry in entries}
+        self._active_key_version = active_key.key_version
+        self._active_cipher: Any = ciphers[active_key.key_version]
+        self._ciphers = ciphers
         self._entropy = entropy
 
     @property
     def active_key_version(self) -> str:
         """Key version used by subsequent ``protect`` calls."""
-        return self._active_key.key_version
+        return self._active_key_version
 
     @property
     def key_versions(self) -> tuple[str, ...]:
         """Tuple of all active and retained key version identifiers."""
-        return tuple(self._keys.keys())
+        return tuple(self._ciphers)
 
     def protect(self, secret: bytes, *, associated_data: bytes) -> ProtectedSecret:
         """Encrypt ``secret`` with AES-256-GCM using a fresh 12-byte nonce and ``associated_data``.
@@ -283,9 +285,9 @@ class AESGCMSecretProtector:
         if type(nonce) is not bytes or len(nonce) != _AES_GCM_NONCE_BYTES:
             msg = f"AESGCMSecretProtector entropy must return {_AES_GCM_NONCE_BYTES} bytes"
             raise ValueError(msg)
-        ciphertext = bytes(self._aesgcm_cls(self._active_key.key).encrypt(nonce, secret, associated_data))
+        ciphertext = bytes(self._active_cipher.encrypt(nonce, secret, associated_data))
         return ProtectedSecret(
-            key_version=self._active_key.key_version,
+            key_version=self._active_key_version,
             ciphertext=ciphertext,
             nonce=nonce,
         )
@@ -304,24 +306,24 @@ class AESGCMSecretProtector:
             ValueError: When ``protected.key_version`` is unknown or the nonce length is invalid.
             cryptography.exceptions.InvalidTag: When authentication fails due to tampering or wrong AAD.
         """
-        key_entry = self._keys.get(protected.key_version)
-        if key_entry is None:
+        cipher = self._ciphers.get(protected.key_version)
+        if cipher is None:
             msg = f"Unknown secret protector key version: {protected.key_version!r}"
             raise ValueError(msg)
         if len(protected.nonce) != _AES_GCM_NONCE_BYTES:
             msg = f"ProtectedSecret nonce must be {_AES_GCM_NONCE_BYTES} bytes"
             raise ValueError(msg)
-        return bytes(self._aesgcm_cls(key_entry.key).decrypt(protected.nonce, protected.ciphertext, associated_data))
+        return bytes(cipher.decrypt(protected.nonce, protected.ciphertext, associated_data))
 
     def needs_rotation(self, protected: ProtectedSecret) -> bool:
         """Return True when ``protected`` was encrypted under a non-active key version."""
-        return protected.key_version != self._active_key.key_version
+        return protected.key_version != self._active_key_version
 
     def __repr__(self) -> str:
         """Return a redacted representation listing active version and retained key count."""
         return (
-            f"AESGCMSecretProtector(active_key_version={self._active_key.key_version!r}, "
-            f"retained_keys={len(self._keys) - 1})"
+            f"AESGCMSecretProtector(active_key_version={self._active_key_version!r}, "
+            f"retained_keys={len(self._ciphers) - 1})"
         )
 
 

@@ -748,7 +748,7 @@ def test_sync_single_call_parameters_match_cursor(
     dml_sql: str,
     params: Any,
 ) -> None:
-    """Bind tuple, list, dict, empty tuple, and None parameters identically to the cursor across all four methods."""
+    """Bind tuple, list, dict, empty tuple, and None parameters identically to the cursor across single-call methods."""
     client = _seeded_single_call_client()
     peer = _seeded_single_call_client()
     try:
@@ -770,7 +770,7 @@ def test_sync_single_call_parameters_match_cursor(
         client.close()
 
 
-@pytest.mark.parametrize("method_name", ["fetch_rows", "fetch_dicts", "fetch_value", "execute_dml"])
+@pytest.mark.parametrize("method_name", ["fetch_rows", "fetch_dict", "fetch_dicts", "fetch_value", "execute_dml"])
 @pytest.mark.parametrize(
     ("sql", "params", "expected_error", "expect_sqlstate"),
     [
@@ -786,7 +786,7 @@ def test_sync_single_call_error_classes_match_cursor(
     expected_error: type[DatabaseError],
     expect_sqlstate: bool,
 ) -> None:
-    """Raise the same exception class and SQLSTATE metadata as the cursor across all four methods."""
+    """Raise the same exception class and SQLSTATE metadata as the cursor across single-call methods."""
     client = _seeded_single_call_client()
     peer = _seeded_single_call_client()
     try:
@@ -804,7 +804,7 @@ def test_sync_single_call_error_classes_match_cursor(
         client.close()
 
 
-@pytest.mark.parametrize("method_name", ["fetch_rows", "fetch_dicts", "fetch_value", "execute_dml"])
+@pytest.mark.parametrize("method_name", ["fetch_rows", "fetch_dict", "fetch_dicts", "fetch_value", "execute_dml"])
 def test_sync_single_call_closed_client_matches_cursor(method_name: str) -> None:
     """Raise the same closed-client exception class as `cursor().execute` on every single-call method."""
     client = _seeded_cursor_client()
@@ -906,7 +906,7 @@ async def test_async_single_call_one_awaitable() -> None:
         await client.close()
 
 
-@pytest.mark.parametrize("method_name", ["fetch_rows", "fetch_dicts", "fetch_value", "execute_dml"])
+@pytest.mark.parametrize("method_name", ["fetch_rows", "fetch_dict", "fetch_dicts", "fetch_value", "execute_dml"])
 async def test_async_single_call_error_timing(method_name: str) -> None:
     """Raise bind errors at the call and engine or NotFound errors on await."""
     client = await _seeded_async_single_call_client()

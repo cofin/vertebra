@@ -2,43 +2,100 @@
 
 use pyo3::prelude::*;
 
+fn ends_with_css_math_fn(out: &str) -> bool {
+    const MATH_FNS: &[&str] = &["calc", "min", "max", "clamp"];
+    let bytes = out.as_bytes();
+    for &name in MATH_FNS {
+        if bytes.len() >= name.len() {
+            let start = bytes.len() - name.len();
+            if bytes[start..].eq_ignore_ascii_case(name.as_bytes()) {
+                let preceded_by_ident = start > 0
+                    && (bytes[start - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[start - 1], b'_' | b'-'));
+                if !preceded_by_ident {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Minify CSS source by stripping comments and collapsing redundant whitespace outside strings.
 #[pyfunction]
 #[must_use]
 pub fn minify_css(css_source: &str) -> String {
-    let bytes = css_source.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0;
+    let mut out = String::with_capacity(css_source.len());
+    let mut chars = css_source.chars().peekable();
     let mut in_space = false;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+    let mut last_char: Option<char> = None;
+    let mut paren_depth: usize = 0;
+    let mut math_fn_start_depth: Option<usize> = None;
+
+    while let Some(ch) = chars.next() {
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
             }
-            i = (i + 2).min(bytes.len());
             continue;
         }
-        let ch = bytes[i] as char;
+
         if ch.is_ascii_whitespace() {
             in_space = true;
-            i += 1;
             continue;
         }
+
+        let in_math_fn = math_fn_start_depth.is_some();
+
         if in_space {
-            let prev = out.as_bytes().last().copied().unwrap_or(b' ');
-            if !matches!(
-                prev,
-                b'{' | b'}' | b':' | b';' | b',' | b'>' | b'+' | b'~' | b' '
-            ) && !matches!(ch, '{' | '}' | ':' | ';' | ',' | '>' | '+' | '~')
-            {
+            let prev = last_char.unwrap_or(' ');
+            let prev_strips = matches!(prev, '{' | '}' | ':' | ';' | ',' | '>' | '~' | ' ')
+                || (!in_math_fn && prev == '+');
+            let next_strips =
+                matches!(ch, '{' | '}' | ':' | ';' | ',' | '>' | '~') || (!in_math_fn && ch == '+');
+            if !prev_strips && !next_strips {
                 out.push(' ');
             }
             in_space = false;
         }
+
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            out.push(quote);
+            while let Some(sc) = chars.next() {
+                out.push(sc);
+                if sc == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        out.push(escaped);
+                    }
+                } else if sc == quote {
+                    break;
+                }
+            }
+            last_char = Some(quote);
+            continue;
+        }
+
+        if ch == '(' {
+            if math_fn_start_depth.is_none() && ends_with_css_math_fn(&out) {
+                math_fn_start_depth = Some(paren_depth);
+            }
+            paren_depth += 1;
+        } else if ch == ')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            if math_fn_start_depth == Some(paren_depth) {
+                math_fn_start_depth = None;
+            }
+        }
+
         out.push(ch);
-        i += 1;
+        last_char = Some(ch);
     }
+
     out.trim().to_string()
 }
 
@@ -57,5 +114,38 @@ mod tests {
         "#;
         let min = minify_css(css);
         assert_eq!(min, ".header{color:red;margin:0px 10px;}");
+    }
+
+    #[test]
+    fn test_minify_css_preserves_utf8_and_strings() {
+        let css = r#"
+            /* comment */
+            .café::before {
+                content: "✓ café /* keep */  spaced";
+                font-family: 'Noto Sans', sans-serif;
+            }
+        "#;
+        let min = minify_css(css);
+        assert_eq!(
+            min,
+            r#".café::before{content:"✓ café /* keep */  spaced";font-family:'Noto Sans',sans-serif;}"#
+        );
+    }
+
+    #[test]
+    fn test_minify_css_preserves_math_function_operator_spaces() {
+        let css = r#"
+            .a + .b {
+                width: calc(100% - 16px);
+                padding: calc(1rem + 2px);
+                font-size: clamp(1rem, 2vw + 1rem, 3rem);
+                height: min(100vh - 2rem, max(10rem + 1px, 50%));
+            }
+        "#;
+        let min = minify_css(css);
+        assert_eq!(
+            min,
+            ".a+.b{width:calc(100% - 16px);padding:calc(1rem + 2px);font-size:clamp(1rem,2vw + 1rem,3rem);height:min(100vh - 2rem,max(10rem + 1px,50%));}"
+        );
     }
 }

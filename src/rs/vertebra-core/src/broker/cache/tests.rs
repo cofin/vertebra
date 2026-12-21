@@ -1259,3 +1259,382 @@ fn test_shm_cache_arena_concurrent_add_duplicate_no_spurious_eviction() {
     assert_eq!(cache.stats().evictions, 1);
     assert!(cache.get(b"race:dup").is_some());
 }
+
+#[test]
+fn test_shm_cache_try_get_inline_with_inline_arena_miss_expired() {
+    let cap = 32u32;
+    let max_val = 4096usize;
+    let arena_bytes = 16_384usize;
+    let region = ShmRegion::create(SharedCache::required_size(cap, arena_bytes)).unwrap();
+    let cache =
+        SharedCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
+            .unwrap();
+
+    let empty_val = b"";
+    let inline_val: Vec<u8> = (0..SHM_CACHE_MAX_VALUE_BYTES)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let arena_val: Vec<u8> = (0..2048usize).map(|i| ((i * 5 + 3) % 251) as u8).collect();
+
+    assert!(cache.set(b"k:empty", empty_val, None));
+    assert!(cache.set(b"k:inline", &inline_val, None));
+    assert!(cache.set(b"k:arena", &arena_val, None));
+
+    // Inline hits (0 bytes and max 856 bytes) return Some(Some(r)) from try_get_inline_with.
+    assert_eq!(
+        cache.try_get_inline_with(b"k:empty", |b| b.len()),
+        Some(Some(0))
+    );
+    assert_eq!(
+        cache.try_get_inline_with(b"k:inline", |b| b.to_vec()),
+        Some(Some(inline_val.clone()))
+    );
+    assert_eq!(cache.get(b"k:inline"), Some(inline_val));
+
+    // Miss and invalid keys return Some(None) from try_get_inline_with and None from get.
+    assert_eq!(
+        cache.try_get_inline_with(b"k:missing", |b| b.len()),
+        Some(None)
+    );
+    assert_eq!(cache.get(b"k:missing"), None);
+    assert_eq!(cache.try_get_inline_with(b"", |b| b.len()), Some(None));
+    assert_eq!(cache.get(b""), None);
+
+    // Live arena entry returns None from try_get_inline_with (without touching hits/misses)
+    // and Some(val) from get.
+    let stats_before = cache.stats();
+    assert_eq!(cache.try_get_inline_with(b"k:arena", |b| b.len()), None);
+    let stats_after = cache.stats();
+    assert_eq!(stats_after.hits, stats_before.hits);
+    assert_eq!(stats_after.misses, stats_before.misses);
+    assert_eq!(cache.get(b"k:arena"), Some(arena_val));
+    assert_eq!(cache.try_has_key(b"k:arena"), Some(true));
+    assert_eq!(cache.try_has_key(b"k:missing"), Some(false));
+
+    // Odd-length arena value exercises `get()` moving the 8-byte-padded buffer directly
+    // (no second allocation/copy sized to `vlen`).
+    let odd_arena_val = vec![0x5Au8; 2051];
+    assert!(cache.set(b"k:arena_odd", &odd_arena_val, None));
+    let fetched = cache.get(b"k:arena_odd").expect("odd arena hit");
+    assert_eq!(fetched, odd_arena_val);
+    assert_eq!(fetched.capacity(), 2051usize.div_ceil(8) * 8);
+
+    // Non-yielding fast paths return None without modifying hits/misses on odd-sequence slots.
+    let inline_hash = SharedCache::compute_key_hash(b"k:inline");
+    let inline_idx = (0..cache.capacity() as usize)
+        .find(|&i| cache.slot(i).key_hash.load(Ordering::Acquire) == inline_hash)
+        .unwrap();
+    let prev_seq = cache.slot(inline_idx).seq.load(Ordering::Acquire);
+    cache
+        .slot(inline_idx)
+        .seq
+        .store(prev_seq + 1, Ordering::Release);
+    let contended_before = cache.stats();
+    assert_eq!(cache.try_get_inline_with(b"k:inline", |b| b.len()), None);
+    assert_eq!(cache.try_has_key(b"k:inline"), None);
+    let contended_after = cache.stats();
+    assert_eq!(contended_after.hits, contended_before.hits);
+    assert_eq!(contended_after.misses, contended_before.misses);
+    cache
+        .slot(inline_idx)
+        .seq
+        .store(prev_seq + 2, Ordering::Release);
+    assert_eq!(cache.try_has_key(b"k:inline"), Some(true));
+
+    // Expired inline and expired arena entries both return Some(None) from try_get_inline_with.
+    for key in [b"k:inline".as_slice(), b"k:arena".as_slice()] {
+        let hash = SharedCache::compute_key_hash(key);
+        let idx = (0..cache.capacity() as usize)
+            .find(|&i| cache.slot(i).key_hash.load(Ordering::Acquire) == hash)
+            .unwrap();
+        cache.set_slot_expiry_for_test(idx, 1);
+    }
+    assert_eq!(
+        cache.try_get_inline_with(b"k:inline", |b| b.len()),
+        Some(None)
+    );
+    assert_eq!(cache.get(b"k:inline"), None);
+    assert_eq!(
+        cache.try_get_inline_with(b"k:arena", |b| b.len()),
+        Some(None)
+    );
+    assert_eq!(cache.get(b"k:arena"), None);
+}
+
+#[test]
+fn test_shm_cache_clock_ref_bit_resets_after_sweep_on_get_and_has_key() {
+    let cap = 32u32;
+    let max_val = 4096usize;
+    let arena_bytes = 16_384usize;
+    let region = ShmRegion::create(SharedCache::required_size(cap, arena_bytes)).unwrap();
+    let cache =
+        SharedCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
+            .unwrap();
+
+    assert!(cache.set(b"clock:inline", b"val-inline", None));
+    let arena_val = vec![0x42u8; 2048];
+    assert!(cache.set(b"clock:arena", &arena_val, None));
+
+    let find_slot = |key: &[u8]| {
+        let hash = SharedCache::compute_key_hash(key);
+        (0..cache.capacity() as usize)
+            .find(|&i| cache.slot(i).key_hash.load(Ordering::Acquire) == hash)
+            .unwrap()
+    };
+
+    let inline_idx = find_slot(b"clock:inline");
+    let arena_idx = find_slot(b"clock:arena");
+
+    // Bit starts set on insert.
+    assert_ne!(
+        cache
+            .slot(inline_idx)
+            .clock_and_flags
+            .load(Ordering::Acquire)
+            & CLOCK_REF_BIT,
+        0
+    );
+    assert_ne!(
+        cache
+            .slot(arena_idx)
+            .clock_and_flags
+            .load(Ordering::Acquire)
+            & CLOCK_REF_BIT,
+        0
+    );
+
+    // Clear bit (simulating CLOCK hand sweep), then verify `get` re-sets it for inline & arena.
+    cache
+        .slot(inline_idx)
+        .clock_and_flags
+        .fetch_and(!CLOCK_REF_BIT, Ordering::AcqRel);
+    cache
+        .slot(arena_idx)
+        .clock_and_flags
+        .fetch_and(!CLOCK_REF_BIT, Ordering::AcqRel);
+
+    assert_eq!(
+        cache.get(b"clock:inline").as_deref(),
+        Some(&b"val-inline"[..])
+    );
+    assert_eq!(cache.get(b"clock:arena").as_deref(), Some(&arena_val[..]));
+    assert_ne!(
+        cache
+            .slot(inline_idx)
+            .clock_and_flags
+            .load(Ordering::Acquire)
+            & CLOCK_REF_BIT,
+        0
+    );
+    assert_ne!(
+        cache
+            .slot(arena_idx)
+            .clock_and_flags
+            .load(Ordering::Acquire)
+            & CLOCK_REF_BIT,
+        0
+    );
+
+    // Clear bit again and verify `has_key` re-sets it.
+    cache
+        .slot(inline_idx)
+        .clock_and_flags
+        .fetch_and(!CLOCK_REF_BIT, Ordering::AcqRel);
+    assert!(cache.has_key(b"clock:inline"));
+    assert_ne!(
+        cache
+            .slot(inline_idx)
+            .clock_and_flags
+            .load(Ordering::Acquire)
+            & CLOCK_REF_BIT,
+        0
+    );
+}
+
+#[test]
+fn test_shm_cache_incr_existing_semantics_and_concurrency() {
+    use std::sync::Barrier;
+
+    let cap = 64u32;
+    let max_val = 4096usize;
+    let arena_bytes = 16_384usize;
+    let region = ShmRegion::create(SharedCache::required_size(cap, arena_bytes)).unwrap();
+    let cache = Arc::new(
+        SharedCache::from_region_at_offset(Arc::new(region), 0, cap, max_val, arena_bytes, true)
+            .unwrap(),
+    );
+
+    let find_slot = |key: &[u8]| -> usize {
+        let hash = SharedCache::compute_key_hash(key);
+        (0..cache.capacity() as usize)
+            .find(|&i| {
+                matches!(
+                    cache.read_slot_snapshot(cache.slot(i)),
+                    CacheSlotSnapshot::Occupied {
+                        key_hash,
+                        key_len,
+                        key_words,
+                        ..
+                    } if key_hash == hash && SharedCache::key_words_eq(&key_words, key_len, key)
+                )
+            })
+            .expect("slot present")
+    };
+
+    // Missing, empty, and overlong keys return Ok(None) without inserting.
+    assert_eq!(cache.incr_existing(b"missing", 1), Ok(None));
+    assert_eq!(cache.incr_existing(b"missing", 0), Ok(None));
+    assert_eq!(cache.get(b"missing"), None);
+    assert_eq!(cache.incr_existing(b"", 1), Ok(None));
+    let overlong = vec![b'k'; SHM_CACHE_MAX_KEY_BYTES + 1];
+    assert_eq!(cache.incr_existing(&overlong, 1), Ok(None));
+    assert_eq!(cache.stats().sets, 0);
+
+    // Live entry preserves expiry_ns across delta == 0, positive, and negative deltas.
+    let ttl_ns = 60_000_000_000u64;
+    assert!(cache.set(b"cnt", b" 010 ", Some(ttl_ns)));
+    let cnt_idx = find_slot(b"cnt");
+    let orig_expiry = cache.slot(cnt_idx).expiry_ns.load(Ordering::Acquire);
+    assert!(orig_expiry > 0);
+    let sets_before = cache.stats().sets;
+    assert_eq!(cache.incr_existing(b"cnt", 0), Ok(Some(10)));
+    assert_eq!(cache.get(b"cnt").as_deref(), Some(&b" 010 "[..]));
+    assert_eq!(cache.stats().sets, sets_before);
+    assert_eq!(
+        cache.slot(cnt_idx).expiry_ns.load(Ordering::Acquire),
+        orig_expiry
+    );
+
+    assert_eq!(cache.incr_existing(b"cnt", 4), Ok(Some(14)));
+    assert_eq!(cache.get(b"cnt").as_deref(), Some(&b"14"[..]));
+    assert_eq!(cache.incr_existing(b"cnt", -20), Ok(Some(-6)));
+    assert_eq!(cache.get(b"cnt").as_deref(), Some(&b"-6"[..]));
+    assert_eq!(
+        cache.slot(cnt_idx).expiry_ns.load(Ordering::Acquire),
+        orig_expiry
+    );
+    assert_eq!(cache.slot(cnt_idx).seq.load(Ordering::Acquire) & 1, 0);
+
+    // Expired entry returns Ok(None) without reviving or resetting expiry_ns.
+    cache.slot(cnt_idx).expiry_ns.store(1, Ordering::Release);
+    assert_eq!(cache.incr_existing(b"cnt", 1), Ok(None));
+    assert_eq!(cache.incr_existing(b"cnt", 0), Ok(None));
+    assert_eq!(cache.slot(cnt_idx).expiry_ns.load(Ordering::Acquire), 1);
+    assert_eq!(cache.slot(cnt_idx).seq.load(Ordering::Acquire) & 1, 0);
+    assert_eq!(cache.get(b"cnt"), None);
+
+    // Non-integer inline values (including 8-byte non-UTF-8, underscores, and non-ASCII digits)
+    // are rejected without altering the stored value or expiry_ns.
+    let bad_values: [&[u8]; 6] = [
+        b"xyz",
+        b"",
+        b"1_0",
+        &[0xFF, 0, 0, 0, 0, 0, 0, 0],
+        "\u{0661}\u{0662}".as_bytes(),
+        b"99999999999999999999999",
+    ];
+    for (i, bad) in bad_values.iter().enumerate() {
+        let key = format!("bad:{i}");
+        assert!(cache.set(key.as_bytes(), bad, Some(ttl_ns)));
+        let idx = find_slot(key.as_bytes());
+        let exp = cache.slot(idx).expiry_ns.load(Ordering::Acquire);
+        assert!(
+            matches!(
+                cache.incr_existing(key.as_bytes(), 0),
+                Err(BrokerError::InvalidValue(_))
+            ),
+            "expected InvalidValue for {bad:?} with delta=0"
+        );
+        assert!(
+            matches!(
+                cache.incr_existing(key.as_bytes(), 1),
+                Err(BrokerError::InvalidValue(_))
+            ),
+            "expected InvalidValue for {bad:?} with delta=1"
+        );
+        assert_eq!(cache.get(key.as_bytes()).as_deref(), Some(*bad));
+        assert_eq!(cache.slot(idx).expiry_ns.load(Ordering::Acquire), exp);
+        assert_eq!(cache.slot(idx).seq.load(Ordering::Acquire) & 1, 0);
+    }
+
+    // Overflow and underflow return InvalidValue and leave the entry untouched.
+    let max_bytes = i64::MAX.to_string().into_bytes();
+    assert!(cache.set(b"max", &max_bytes, Some(ttl_ns)));
+    let max_idx = find_slot(b"max");
+    let max_exp = cache.slot(max_idx).expiry_ns.load(Ordering::Acquire);
+    assert!(matches!(
+        cache.incr_existing(b"max", 1),
+        Err(BrokerError::InvalidValue(_))
+    ));
+    assert_eq!(cache.get(b"max").as_deref(), Some(max_bytes.as_slice()));
+    assert_eq!(
+        cache.slot(max_idx).expiry_ns.load(Ordering::Acquire),
+        max_exp
+    );
+
+    let min_bytes = i64::MIN.to_string().into_bytes();
+    assert!(cache.set(b"min", &min_bytes, None));
+    assert!(matches!(
+        cache.incr_existing(b"min", -1),
+        Err(BrokerError::InvalidValue(_))
+    ));
+    assert_eq!(cache.get(b"min").as_deref(), Some(min_bytes.as_slice()));
+
+    // Arena non-integer entry is rejected and left untouched; padded arena integer works.
+    let arena_bad = vec![b'x'; 2048];
+    assert!(cache.set(b"arena:bad", &arena_bad, Some(ttl_ns)));
+    let arena_bad_idx = find_slot(b"arena:bad");
+    let arena_bad_exp = cache.slot(arena_bad_idx).expiry_ns.load(Ordering::Acquire);
+    assert!(matches!(
+        cache.incr_existing(b"arena:bad", 1),
+        Err(BrokerError::InvalidValue(_))
+    ));
+    assert_eq!(
+        cache.get(b"arena:bad").as_deref(),
+        Some(arena_bad.as_slice())
+    );
+    assert_eq!(
+        cache.slot(arena_bad_idx).expiry_ns.load(Ordering::Acquire),
+        arena_bad_exp
+    );
+    assert_eq!(cache.slot(arena_bad_idx).seq.load(Ordering::Acquire) & 1, 0);
+
+    let mut arena_int = vec![b' '; 900];
+    arena_int.extend_from_slice(b"+42");
+    assert!(cache.set(b"arena:int", &arena_int, Some(ttl_ns)));
+    let arena_int_idx = find_slot(b"arena:int");
+    let arena_int_exp = cache.slot(arena_int_idx).expiry_ns.load(Ordering::Acquire);
+    assert_eq!(cache.incr_existing(b"arena:int", 1), Ok(Some(43)));
+    assert_eq!(cache.get(b"arena:int").as_deref(), Some(&b"43"[..]));
+    assert_eq!(
+        cache.slot(arena_int_idx).expiry_ns.load(Ordering::Acquire),
+        arena_int_exp
+    );
+
+    // Concurrent increments stay atomic and preserve TTL.
+    assert!(cache.set(b"race", b"0", Some(ttl_ns)));
+    let race_idx = find_slot(b"race");
+    let race_exp = cache.slot(race_idx).expiry_ns.load(Ordering::Acquire);
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let c = Arc::clone(&cache);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for _ in 0..200 {
+                assert!(c.incr_existing(b"race", 1).unwrap().is_some());
+                assert_eq!(c.incr_existing(b"race:absent", 1).unwrap(), None);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(cache.get(b"race").as_deref(), Some(&b"800"[..]));
+    assert_eq!(
+        cache.slot(race_idx).expiry_ns.load(Ordering::Acquire),
+        race_exp
+    );
+    assert_eq!(cache.get(b"race:absent"), None);
+}

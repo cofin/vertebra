@@ -3,6 +3,7 @@
 from datetime import datetime
 from typing import Any, ClassVar, Literal
 
+import msgspec
 from sqlspec.config import LitestarConfig
 from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.schema import SchemaTarget
@@ -14,11 +15,42 @@ from vertebra.extensions.sqlspec.adapters.spanner.core import (
     parse_utc_timestamp,
     validate_spanner_identifier,
 )
-from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
+from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore, LitestarSQLTemplates
 
 __all__ = (
     "SpannerLitestarConfig",
     "SpannerLitestarStore",
+)
+
+_GOOGLESQL_TEMPLATES = LitestarSQLTemplates(
+    get_sql="SELECT data, expires_at FROM {table} WHERE shard_id = @shard_id AND session_id = @session_id LIMIT 1",
+    renew_sql="UPDATE {table} SET expires_at = @expires_at WHERE shard_id = @shard_id AND session_id = @session_id",
+    set_sql=(
+        "MERGE INTO {table} AS target "
+        "USING (SELECT @shard_id AS shard_id, @session_id AS session_id, "
+        "@data AS data, @expires_at AS expires_at) AS source "
+        "ON target.shard_id = source.shard_id AND target.session_id = source.session_id "
+        "WHEN MATCHED THEN UPDATE SET data = source.data, expires_at = source.expires_at "
+        "WHEN NOT MATCHED THEN INSERT (shard_id, session_id, data, expires_at) "
+        "VALUES (source.shard_id, source.session_id, source.data, source.expires_at)"
+    ),
+    delete_sql="DELETE FROM {table} WHERE shard_id = @shard_id AND session_id = @session_id",
+    delete_all_sql="DELETE FROM {table} WHERE TRUE",
+    exists_sql="SELECT expires_at FROM {table} WHERE shard_id = @shard_id AND session_id = @session_id LIMIT 1",
+    expires_in_sql="SELECT expires_at FROM {table} WHERE shard_id = @shard_id AND session_id = @session_id LIMIT 1",
+    delete_expired_sql="DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= @now",
+    param_style="sharded",
+    delete_expired_param="iso_now",
+)
+
+_SPANGRES_TEMPLATES = msgspec.structs.replace(
+    _GOOGLESQL_TEMPLATES,
+    set_sql=(
+        "INSERT INTO {table} (shard_id, session_id, data, expires_at) "
+        "VALUES (@shard_id, @session_id, @data, @expires_at) "
+        "ON CONFLICT (shard_id, session_id) DO UPDATE "
+        "SET data = EXCLUDED.data, expires_at = EXCLUDED.expires_at"
+    ),
 )
 
 
@@ -29,7 +61,7 @@ class SpannerLitestarConfig(LitestarConfig):
 class SpannerLitestarStore(AdapterLitestarStore):
     """Cloud Spanner Litestar session store with ``FARM_FINGERPRINT`` sharding and ``expires_at`` TTL."""
 
-    __slots__ = ("_shard_count",)
+    __slots__ = ("_shard_count", "_spanner_dialect_cached")
 
     adapter_name = "vertebra_spanner"
     _commit_after_write: ClassVar[bool] = False
@@ -40,8 +72,11 @@ class SpannerLitestarStore(AdapterLitestarStore):
     _log_writes: ClassVar[bool] = False
 
     def __init__(self, config: Any) -> None:
-        super().__init__(config)
         self._shard_count = 16
+        self._spanner_dialect_cached: Literal["googlesql", "spangres"] = normalize_spanner_dialect(
+            getattr(config, "spanner_dialect", None) or getattr(config, "dialect", "googlesql")
+        )
+        super().__init__(config)
 
     def compute_shard_id(self, key: str) -> int:
         """Compute the deterministic hash shard prefix for session ``key``."""
@@ -50,20 +85,12 @@ class SpannerLitestarStore(AdapterLitestarStore):
     def get_schema_targets(self) -> list[SchemaTarget]:
         """Return ordered ``SchemaTarget`` definitions for the Cloud Spanner session store."""
         schema_name, bare_table = self._split_table_name()
-        parse_dialect = "postgres" if self._spanner_dialect() == "spangres" else "spanner"
+        parse_dialect = "postgres" if self._spanner_dialect_cached == "spangres" else "spanner"
         return [SchemaTarget.from_ddl(bare_table, self._table_ddl(), schema=schema_name, dialect=parse_dialect)]
 
     def get_companion_indexes(self) -> list[CompanionIndex]:
         """Return the Spanner session expiration companion index definition."""
         return [self._companion_index()]
-
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """Create missing companion indexes on a synchronous driver without committing."""
-        self._run_companion_reconcile_sync(driver)
-
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """Create missing companion indexes on an asynchronous driver without committing."""
-        await self._run_companion_reconcile_async(driver)
 
     def create_statements(self) -> list[str]:
         """Return idempotent ``CREATE TABLE IF NOT EXISTS`` and companion index DDL statements."""
@@ -73,24 +100,21 @@ class SpannerLitestarStore(AdapterLitestarStore):
         """Return idempotent ``DROP INDEX IF EXISTS`` and ``DROP TABLE IF EXISTS`` DDL statements."""
         return self._drop_table_sql()
 
-    def _spanner_dialect(self) -> Literal["googlesql", "spangres"]:
-        return normalize_spanner_dialect(
-            getattr(self._config, "spanner_dialect", None) or getattr(self._config, "dialect", "googlesql")
-        )
-
-    def _validated_table(self) -> str:
+    def _resolve_table_ref(self) -> str:
         return validate_spanner_identifier(self.table_name, "session_table")
 
+    def _sql_templates(self) -> LitestarSQLTemplates:
+        return _SPANGRES_TEMPLATES if self._spanner_dialect_cached == "spangres" else _GOOGLESQL_TEMPLATES
+
     def _split_table_name(self) -> tuple[str | None, str]:
-        table = self._validated_table()
-        schema_name, dot, bare_table = table.partition(".")
-        return (schema_name, bare_table) if dot else (None, table)
+        schema_name, dot, bare_table = self._table_ref_cached.partition(".")
+        return (schema_name, bare_table) if dot else (None, self._table_ref_cached)
 
     def _companion_index(self) -> CompanionIndex:
         schema_name, bare_table = self._split_table_name()
-        table = self._validated_table()
+        table = self._table_ref_cached
         idx_name = validate_spanner_identifier(f"idx_{table.replace('.', '_')}_expires_at", "session_index")
-        if self._spanner_dialect() == "spangres":
+        if self._spanner_dialect_cached == "spangres":
             ddl = f"CREATE INDEX IF NOT EXISTS {idx_name} ON {table}(expires_at) WHERE expires_at IS NOT NULL"
         else:
             ddl = f"CREATE NULL_FILTERED INDEX IF NOT EXISTS {idx_name} ON {table}(expires_at)"
@@ -109,8 +133,8 @@ class SpannerLitestarStore(AdapterLitestarStore):
         return {"transaction": True}
 
     def _table_ddl(self) -> str:
-        table = self._validated_table()
-        if self._spanner_dialect() == "spangres":
+        table = self._table_ref_cached
+        if self._spanner_dialect_cached == "spangres":
             return (
                 f"CREATE TABLE IF NOT EXISTS {table} ("
                 "shard_id BIGINT NOT NULL, "
@@ -131,10 +155,9 @@ class SpannerLitestarStore(AdapterLitestarStore):
         )
 
     def _drop_table_sql(self) -> list[str]:
-        table = self._validated_table()
         idx = self._companion_index()
         qualified_index = f"{idx.schema}.{idx.name}" if idx.schema else idx.name
-        return [f"DROP INDEX IF EXISTS {qualified_index}", f"DROP TABLE IF EXISTS {table}"]
+        return [f"DROP INDEX IF EXISTS {qualified_index}", f"DROP TABLE IF EXISTS {self._table_ref_cached}"]
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_spanner_table_missing(exc)
@@ -147,71 +170,3 @@ class SpannerLitestarStore(AdapterLitestarStore):
 
     def _point_params(self, key: str) -> dict[str, Any]:
         return {"shard_id": self.compute_shard_id(key), "session_id": key}
-
-    def _get_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        table = self._validated_table()
-        return (
-            f"SELECT data, expires_at FROM {table} WHERE shard_id = @shard_id AND session_id = @session_id LIMIT 1",
-            (self._point_params(key),),
-        )
-
-    def _renew_query(self, key: str, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        table = self._validated_table()
-        params = {**self._point_params(key), "expires_at": encoded_expires_at}
-        return (
-            f"UPDATE {table} SET expires_at = @expires_at WHERE shard_id = @shard_id AND session_id = @session_id",
-            (params,),
-        )
-
-    def _set_query(self, key: str, data: bytes, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        table = self._validated_table()
-        if self._spanner_dialect() == "spangres":
-            sql = (
-                f"INSERT INTO {table} (shard_id, session_id, data, expires_at) "
-                "VALUES (@shard_id, @session_id, @data, @expires_at) "
-                "ON CONFLICT (shard_id, session_id) DO UPDATE "
-                "SET data = EXCLUDED.data, expires_at = EXCLUDED.expires_at"
-            )
-        else:
-            sql = (
-                f"MERGE INTO {table} AS target "
-                "USING (SELECT @shard_id AS shard_id, @session_id AS session_id, "
-                "@data AS data, @expires_at AS expires_at) AS source "
-                "ON target.shard_id = source.shard_id AND target.session_id = source.session_id "
-                "WHEN MATCHED THEN UPDATE SET data = source.data, expires_at = source.expires_at "
-                "WHEN NOT MATCHED THEN INSERT (shard_id, session_id, data, expires_at) "
-                "VALUES (source.shard_id, source.session_id, source.data, source.expires_at)"
-            )
-        params = {**self._point_params(key), "data": data, "expires_at": encoded_expires_at}
-        return sql, (params,)
-
-    def _delete_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        table = self._validated_table()
-        return (
-            f"DELETE FROM {table} WHERE shard_id = @shard_id AND session_id = @session_id",
-            (self._point_params(key),),
-        )
-
-    def _delete_all_query(self) -> tuple[str, tuple[Any, ...]]:
-        return f"DELETE FROM {self._validated_table()} WHERE TRUE", ()
-
-    def _exists_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        table = self._validated_table()
-        return (
-            f"SELECT expires_at FROM {table} WHERE shard_id = @shard_id AND session_id = @session_id LIMIT 1",
-            (self._point_params(key),),
-        )
-
-    def _expires_in_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        table = self._validated_table()
-        return (
-            f"SELECT expires_at FROM {table} WHERE shard_id = @shard_id AND session_id = @session_id LIMIT 1",
-            (self._point_params(key),),
-        )
-
-    def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        table = self._validated_table()
-        return (
-            f"DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= @now",
-            ({"now": now.isoformat()},),
-        )

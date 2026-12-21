@@ -621,3 +621,272 @@ fn vre2_parse_frame_rejects_legacy_magics_truncation_and_overflow() {
         (42, 200, &b"hdr"[..], &b"body"[..])
     );
 }
+
+#[test]
+fn concurrent_control_ring_drains_deliver_every_event_once() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+
+    const TOTAL_EVENTS: u64 = 2000;
+    const DRAINERS: usize = 4;
+
+    let pair = Arc::new(RingPair::create(RingPairConfig::compact()).expect("create ring pair"));
+    let barrier = Arc::new(Barrier::new(DRAINERS + 1));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closed_seen = Arc::new(Mutex::new(Vec::<u64>::with_capacity(TOTAL_EVENTS as usize)));
+    let credit_seen = Arc::new(Mutex::new(Vec::<(u64, u64)>::with_capacity(
+        TOTAL_EVENTS as usize,
+    )));
+
+    let mut handles = Vec::with_capacity(DRAINERS);
+    for _ in 0..DRAINERS {
+        let pair_c = Arc::clone(&pair);
+        let barrier_c = Arc::clone(&barrier);
+        let done_c = Arc::clone(&done);
+        let closed_c = Arc::clone(&closed_seen);
+        let credit_c = Arc::clone(&credit_seen);
+        handles.push(thread::spawn(move || {
+            barrier_c.wait();
+            let mut local_closed = Vec::new();
+            let mut local_credits = Vec::new();
+            loop {
+                pair_c.drain_closed_streams(&mut local_closed);
+                pair_c.drain_stream_credits(&mut local_credits);
+                if done_c.load(std::sync::atomic::Ordering::Acquire) {
+                    pair_c.drain_closed_streams(&mut local_closed);
+                    pair_c.drain_stream_credits(&mut local_credits);
+                    break;
+                }
+                thread::yield_now();
+            }
+            closed_c.lock().unwrap().extend(local_closed);
+            credit_c.lock().unwrap().extend(local_credits);
+        }));
+    }
+
+    barrier.wait();
+    for id in 1..=TOTAL_EVENTS {
+        while !pair.push_closed_stream(id) {
+            thread::yield_now();
+        }
+        while !pair.push_stream_credit(id, id * 3) {
+            thread::yield_now();
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    for h in handles {
+        h.join().expect("drainer thread panicked");
+    }
+
+    let mut tail_closed = Vec::new();
+    let mut tail_credits = Vec::new();
+    pair.drain_closed_streams(&mut tail_closed);
+    pair.drain_stream_credits(&mut tail_credits);
+    closed_seen.lock().unwrap().extend(tail_closed);
+    credit_seen.lock().unwrap().extend(tail_credits);
+
+    let closed = closed_seen.lock().unwrap();
+    let credits = credit_seen.lock().unwrap();
+    assert_eq!(closed.len(), TOTAL_EVENTS as usize);
+    assert_eq!(credits.len(), TOTAL_EVENTS as usize);
+
+    let closed_set: HashSet<u64> = closed.iter().copied().collect();
+    assert_eq!(closed_set.len(), TOTAL_EVENTS as usize);
+    for id in 1..=TOTAL_EVENTS {
+        assert!(closed_set.contains(&id), "missing closed id {id}");
+    }
+
+    let credit_set: HashSet<(u64, u64)> = credits.iter().copied().collect();
+    assert_eq!(credit_set.len(), TOTAL_EVENTS as usize);
+    for id in 1..=TOTAL_EVENTS {
+        assert!(
+            credit_set.contains(&(id, id * 3)),
+            "missing credit grant ({id}, {})",
+            id * 3
+        );
+    }
+}
+
+#[test]
+fn tiered_ring_set_small_only_burst_keeps_mask_zero() {
+    let config = TieredRingConfig::compact();
+    let set = TieredRingSet::create(&config).expect("create");
+    assert_eq!(set.active_tier_mask(), 0);
+
+    // try_recv_view small-only burst
+    for id in 1..=8u64 {
+        set.send_response(id, 200, b"", b"ok").expect("send");
+    }
+    assert_eq!(set.active_tier_mask(), 0);
+    for expected in 1..=8u64 {
+        let view = set
+            .try_recv_view()
+            .expect("try_recv_view")
+            .expect("expected view");
+        let frame = ResponseData::parse_frame(view.as_slice()).expect("parse");
+        assert_eq!(frame.correlation_id, expected);
+        assert_eq!(frame.body, b"ok");
+    }
+    assert!(set.try_recv_view().expect("empty").is_none());
+    assert_eq!(set.active_tier_mask(), 0);
+
+    // drain_frames_with small-only burst
+    for id in 10..=17u64 {
+        set.send_response(id, 201, b"", b"drained").expect("send");
+    }
+    assert_eq!(set.active_tier_mask(), 0);
+    let mut drained_ids = Vec::new();
+    let count = set
+        .drain_frames_with(16, |frame| drained_ids.push(frame.correlation_id))
+        .expect("drain");
+    assert_eq!(count, 8);
+    assert_eq!(drained_ids, (10..=17u64).collect::<Vec<_>>());
+    assert_eq!(set.active_tier_mask(), 0);
+
+    // try_recv_response small-only burst
+    for id in 20..=27u64 {
+        set.send_response(id, 202, b"", b"resp").expect("send");
+    }
+    assert_eq!(set.active_tier_mask(), 0);
+    for expected in 20..=27u64 {
+        let resp = set
+            .try_recv_response()
+            .expect("recv")
+            .expect("expected response");
+        assert_eq!(resp.correlation_id, expected);
+        assert_eq!(resp.status, 202);
+        assert_eq!(resp.body.as_ref(), b"resp");
+    }
+    assert!(set.try_recv_response().expect("empty").is_none());
+    assert_eq!(set.active_tier_mask(), 0);
+}
+
+#[test]
+fn tiered_ring_set_concurrent_non_small_send_and_clear_never_strands() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let config = TieredRingConfig::compact();
+    let set = Arc::new(TieredRingSet::create(&config).expect("create"));
+    let small_cap = set.small.payload_capacity();
+    let medium_cap = set.medium.payload_capacity();
+    let large_cap = set.large.payload_capacity();
+
+    let medium_body = vec![b'm'; small_cap + 64];
+    let large_body = vec![b'l'; medium_cap + 64];
+    let xlarge_body = vec![b'x'; large_cap + 64];
+
+    const TOTAL_PER_TIER: u64 = 150;
+    const TOTAL: u64 = TOTAL_PER_TIER * 3;
+    let barrier = Arc::new(Barrier::new(2));
+
+    let tx_set = Arc::clone(&set);
+    let tx_barrier = Arc::clone(&barrier);
+    let producer = thread::spawn(move || {
+        tx_barrier.wait();
+        for i in 0..TOTAL_PER_TIER {
+            let base = i * 3;
+            tx_set
+                .send_response_blocking(base + 1, 200, b"", &medium_body)
+                .expect("send medium");
+            tx_set
+                .send_response_blocking(base + 2, 200, b"", &large_body)
+                .expect("send large");
+            tx_set
+                .send_response_blocking(base + 3, 200, b"", &xlarge_body)
+                .expect("send xlarge");
+        }
+    });
+
+    barrier.wait();
+    let mut seen = Vec::with_capacity(TOTAL as usize);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while seen.len() < TOTAL as usize {
+        let count = set
+            .drain_frames_with(32, |frame| seen.push(frame.correlation_id))
+            .expect("drain");
+        if count == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stranded non-small frame: received {}/{}, mask={:#x}, has_any_data={}",
+                seen.len(),
+                TOTAL,
+                set.active_tier_mask(),
+                set.has_any_data()
+            );
+            thread::yield_now();
+        }
+    }
+
+    producer.join().expect("producer panicked");
+    assert_eq!(seen.len(), TOTAL as usize);
+    // Clear any tier bit set by the producer resuming `mark_tier_active` after the
+    // consumer already drained the final frame.
+    assert_eq!(
+        set.drain_frames_with(32, |_| {}).expect("trailing drain"),
+        0
+    );
+    assert_eq!(set.active_tier_mask(), 0);
+    assert!(!set.has_any_data());
+}
+
+#[test]
+fn tiered_ring_set_prepare_sleep_repairs_missing_active_tier_bits_and_sync_error_marks_bit() {
+    use crate::channel::ChannelError;
+    use crate::sync::SyncError;
+    use std::sync::atomic::Ordering;
+
+    let config = TieredRingConfig::compact();
+    let set = TieredRingSet::create(&config).expect("create");
+
+    for (ring, cid) in [(&set.medium, 101u64), (&set.large, 102), (&set.xlarge, 103)] {
+        let body = b"unmarked";
+        let total = RESPONSE_HEADER_SIZE + body.len();
+        ring.try_send_with(total, 0, |slot| {
+            write_response_frame(slot, cid, 200, crate::ipc::FLAG_FINAL, b"", body);
+        })
+        .expect("direct ring send");
+    }
+
+    assert_eq!(set.active_tier_mask(), 0);
+    assert!(set.has_any_data());
+    assert_eq!(set.drain_frames_with(8, |_| {}).expect("drain"), 0);
+
+    assert!(!set.prepare_sleep());
+    assert_eq!(set.small.consumer_sleeping().load(Ordering::SeqCst), 0);
+    assert_eq!(
+        set.active_tier_mask(),
+        TIER_BIT_MEDIUM | TIER_BIT_LARGE | TIER_BIT_XLARGE
+    );
+
+    let mut seen = Vec::new();
+    assert_eq!(
+        set.drain_frames_with(8, |frame| seen.push(frame.correlation_id))
+            .expect("drain repaired"),
+        3
+    );
+    assert_eq!(seen, vec![101, 102, 103]);
+    assert_eq!(set.active_tier_mask(), 0);
+    assert!(set.prepare_sleep());
+    set.cancel_sleep();
+
+    assert!(matches!(
+        set.finish_tier_send(TIER_BIT_MEDIUM, Err(ChannelError::Full)),
+        Err(RingPairError::Channel(ChannelError::Full))
+    ));
+    assert_eq!(set.active_tier_mask(), 0);
+
+    assert!(matches!(
+        set.finish_tier_send(
+            TIER_BIT_LARGE,
+            Err(ChannelError::Sync(SyncError::Unsupported))
+        ),
+        Err(RingPairError::Channel(ChannelError::Sync(
+            SyncError::Unsupported
+        )))
+    ));
+    assert_eq!(set.active_tier_mask(), TIER_BIT_LARGE);
+    assert_eq!(set.drain_frames_with(8, |_| {}).expect("clear empty"), 0);
+    assert_eq!(set.active_tier_mask(), 0);
+}

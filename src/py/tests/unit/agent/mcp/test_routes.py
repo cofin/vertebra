@@ -19,6 +19,8 @@ from starlette.requests import Request as StarletteRequest
 from starlette.responses import StreamingResponse
 from starlette.testclient import TestClient as StarletteTestClient
 
+import vertebra.agent.mcp._core.http as mcp_http_mod
+import vertebra.agent.mcp.routes as mcp_routes_mod
 import vertebra.agent.mcp.service as mcp_service_mod
 from tests._support.http import init_mcp_session, stateless_mcp_request
 from tests.unit.agent._sse import generator_stream
@@ -38,6 +40,7 @@ from vertebra.agent.core.sse_hub import HubStreamBroker
 from vertebra.agent.mcp import (
     MCPConfig,
     MCPCore,
+    MCPHttpHandler,
     MCPHttpRequest,
     MCPHttpResponse,
     ToolRegistry,
@@ -898,3 +901,63 @@ async def test_http_post_notifications_cancelled_cancels_owned_inflight_request_
     assert len(call_response) == 1
     assert call_response[0].status == 202
     assert call_response[0].body == b""
+
+
+@pytest.mark.parametrize("with_scopes", [False, True])
+async def test_mcp_http_handler_decodes_post_body_at_most_once(
+    monkeypatch: pytest.MonkeyPatch,
+    with_scopes: bool,
+) -> None:
+    """MCPHttpHandler short-circuits unscoped calls and passes parsed_body so JSON is decoded once."""
+    core = MCPCore()
+
+    @tool(name="echo")
+    def echo(msg: str) -> str:
+        return msg
+
+    core.registry.register_tool(echo)
+    bindings = MCPBindingsConfig(tool_scopes={"echo": ("tools:echo",)}) if with_scopes else None
+    handler = MCPHttpHandler(core, bindings=bindings)
+
+    decode_calls = 0
+    original_decode = decode_json
+
+    def _counting_decode(data: bytes) -> Any:
+        nonlocal decode_calls
+        decode_calls += 1
+        return original_decode(data)
+
+    monkeypatch.setattr(mcp_routes_mod, "decode_json", _counting_decode)
+    monkeypatch.setattr(mcp_http_mod, "decode_json", _counting_decode)
+
+    ctx = AgentContext(identity=CallerIdentity(user_id="alice", scopes=("tools:echo",)))
+    headers, body = stateless_mcp_request(
+        "tools/call", params={"name": "echo", "arguments": {"msg": "hi"}}, request_id=1
+    )
+    resp = await handler.dispatch("POST", "/mcp", headers, body, ctx)
+    assert resp.status == 200
+    assert decode_calls == 1
+    assert decode_json(resp.body)["result"]["content"][0]["text"] == "hi"
+    await core.aclose()
+
+
+async def test_mcp_http_handler_enforces_tool_scopes_on_json_escaped_tools_call() -> None:
+    r"""JSON-escaped tools\/call method names cannot bypass MCPHttpHandler tool scope checks."""
+    core = MCPCore()
+
+    @tool(name="secret")
+    def secret() -> str:
+        return "sensitive"
+
+    core.registry.register_tool(secret)
+    handler = MCPHttpHandler(core, bindings=MCPBindingsConfig(tool_scopes={"secret": ("tools:secret",)}))
+    try:
+        headers, body = stateless_mcp_request("tools/call", params={"name": "secret", "arguments": {}}, request_id=1)
+        escaped_body = body.replace(b'"tools/call"', rb'"tools\/call"', 1)
+        assert b"tools/call" not in escaped_body
+        ctx = AgentContext(identity=CallerIdentity(user_id="alice", scopes=()))
+        resp = await handler.dispatch("POST", "/mcp", headers, escaped_body, ctx)
+        assert resp.status == 403
+        assert b"sensitive" not in resp.body
+    finally:
+        await core.aclose()

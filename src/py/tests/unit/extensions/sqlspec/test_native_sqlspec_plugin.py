@@ -7,6 +7,7 @@ import subprocess
 import sys
 import types
 from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import click
@@ -20,6 +21,7 @@ from sqlspec.utils.routing import DEFAULT_BIND_KEY, RoutingContext, verify_prima
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.cli import cli as root_cli
+from vertebra.cli import sqlspec as cli_sqlspec
 from vertebra.cli.alchemy import db_group
 from vertebra.cli.plugin_registry import VertebraExtensionGroup
 from vertebra.cli.sqlspec import get_sqlspec_plugin, register_sqlspec_cli, sqlspec_group
@@ -41,10 +43,10 @@ from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import import_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator
-    from pathlib import Path
 
 
 class RecordingSession:
@@ -1806,7 +1808,8 @@ def test_vtb_sqlspec_cli_root_invocation_for_sqlspec_only_app(
     """Verify ``vtb sqlspec`` and ``vtb db`` both serve SQLSpec commands on a SQLSpec-only app."""
     monkeypatch.delitem(root_cli.commands, "db", raising=False)
     monkeypatch.delitem(root_cli.commands, "sqlspec", raising=False)
-    monkeypatch.setattr(root_cli, "_registered_plugin_ids", set())
+    monkeypatch.setattr(root_cli, "_registered_plugins", {})
+    monkeypatch.setattr(root_cli, "_registered_unweakrefable_plugins", [])
 
     cfg = SQLiteSyncConfig(
         path=":memory:",
@@ -1835,7 +1838,8 @@ def test_vtb_cli_coexistence_between_alchemy_and_sqlspec_plugins(
     """Verify ``vtb db`` stays Alchemy's group and ``vtb sqlspec`` stays SQLSpec's group regardless of order."""
     monkeypatch.delitem(root_cli.commands, "db", raising=False)
     monkeypatch.delitem(root_cli.commands, "sqlspec", raising=False)
-    monkeypatch.setattr(root_cli, "_registered_plugin_ids", set())
+    monkeypatch.setattr(root_cli, "_registered_plugins", {})
+    monkeypatch.setattr(root_cli, "_registered_unweakrefable_plugins", [])
 
     alchemy_cfg = AsyncAlchemyConfig(connection_string="sqlite:///:memory:", bind_key="alchemy_primary")
     sqlspec_cfg = SQLiteSyncConfig(
@@ -1858,16 +1862,43 @@ def test_vtb_cli_coexistence_between_alchemy_and_sqlspec_plugins(
     db_res = runner.invoke(root_cli, ["--app", f"{mod_name}:app", "db", "show-config"])
     assert db_res.exit_code == 0, db_res.output
     assert "alchemy_primary" in db_res.output
-    assert root_cli.commands["db"] is db_group
+    assert "db" not in root_cli.commands
 
     sqlspec_res = runner.invoke(root_cli, ["--app", f"{mod_name}:app", "sqlspec", "show-config"])
     assert sqlspec_res.exit_code == 0, sqlspec_res.output
     assert "sqlspec_primary" in sqlspec_res.output
-    assert root_cli.commands["sqlspec"] is sqlspec_group
+    assert "sqlspec" not in root_cli.commands
 
-    register_sqlspec_cli(root_cli)
-    assert root_cli.commands["db"] is db_group
-    assert root_cli.commands["sqlspec"] is sqlspec_group
+    standalone = VertebraExtensionGroup(name="vtb")
+    standalone.add_command(db_group, name="db")
+    register_sqlspec_cli(standalone)
+    assert standalone.commands["db"] is db_group
+    assert standalone.commands["sqlspec"] is sqlspec_group
+
+
+def test_cli_resolve_config_paths_restores_sys_path_when_user_config_prepends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _resolve_config_paths removes inserted cwd even when user config prepends to sys.path."""
+    monkeypatch.chdir(tmp_path)
+    cwd = str(Path.cwd())
+    prepended = str(tmp_path / "custom_plugins")
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path if entry != cwd])
+
+    def _fake_resolve(path: str) -> dict[str, str]:
+        sys.path.insert(0, prepended)
+        return {"resolved": path}
+
+    monkeypatch.setattr(cli_sqlspec, "resolve_config_sync", _fake_resolve)
+    try:
+        resolved = cli_sqlspec._resolve_config_paths("app.config:db")
+        assert resolved == [{"resolved": "app.config:db"}]
+        assert cwd not in sys.path
+        assert sys.path[0] == prepended
+    finally:
+        if prepended in sys.path:
+            sys.path.remove(prepended)
 
 
 def test_standalone_sqlspec_cli_config_flag_and_pyproject_discovery(
@@ -2110,6 +2141,164 @@ def test_routing_off_registers_no_middleware_hooks_or_routing_provider(
     assert not app_config.before_send
     assert not app_config.after_exception
     assert "db_routing" not in app_config.dependencies
+    if not disable_with_replicas:
+        assert cfg.supports_read_routing is False
+
+
+@pytest.mark.parametrize(
+    "config_factory",
+    [
+        pytest.param(
+            lambda: _import_adapter_config("sqlite", "SQLiteSyncConfig")(path=":memory:", share_pool=False),
+            id="sqlite-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("sqlite", "SQLiteAsyncConfig")(path=":memory:", share_pool=False),
+            id="sqlite-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("duckdb", "DuckDBSyncConfig")(path=":memory:", share_pool=False),
+            id="duckdb-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("duckdb", "DuckDBAsyncConfig")(path=":memory:", share_pool=False),
+            id="duckdb-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("postgres", "PostgresSyncConfig")(
+                dsn="postgresql://user@localhost:5432/app", share_pool=False
+            ),
+            id="postgres-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("postgres", "PostgresAsyncConfig")(
+                dsn="postgresql://user@localhost:5432/app", share_pool=False
+            ),
+            id="postgres-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("mysql", "MySQLSyncConfig")(
+                dsn="mysql://user@localhost:3306/app", share_pool=False
+            ),
+            id="mysql-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("mysql", "MySQLAsyncConfig")(
+                dsn="mysql://user@localhost:3306/app", share_pool=False
+            ),
+            id="mysql-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("mssql", "MSSQLSyncConfig")(
+                dsn="mssql://user@localhost:1433/app", share_pool=False
+            ),
+            id="mssql-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("mssql", "MSSQLAsyncConfig")(
+                dsn="mssql://user@localhost:1433/app", share_pool=False
+            ),
+            id="mssql-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("oracle", "OracleSyncConfig")(
+                dsn="oracle://user@localhost:1521/orclpdb1", share_pool=False
+            ),
+            id="oracle-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("oracle", "OracleAsyncConfig")(
+                dsn="oracle://user@localhost:1521/orclpdb1", share_pool=False
+            ),
+            id="oracle-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("db2", "DB2SyncConfig")(
+                dsn="db2://user:pass@localhost:50000/app", share_pool=False
+            ),
+            id="db2-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("db2", "DB2AsyncConfig")(
+                dsn="db2://user:pass@localhost:50000/app", share_pool=False
+            ),
+            id="db2-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("sybase", "SybaseSyncConfig")(
+                dsn="sybase://user:pass@localhost:5000/app", share_pool=False
+            ),
+            id="sybase-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("sybase", "SybaseAsyncConfig")(
+                dsn="sybase://user:pass@localhost:5000/app", share_pool=False
+            ),
+            id="sybase-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("databricks", "DatabricksSyncConfig")(
+                server_hostname="example.cloud.databricks.com",
+                http_path="/sql/1.0/warehouses/test",
+                access_token="dapi-placeholder",
+                share_pool=False,
+            ),
+            id="databricks-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("databricks", "DatabricksAsyncConfig")(
+                server_hostname="example.cloud.databricks.com",
+                http_path="/sql/1.0/warehouses/test",
+                access_token="dapi-placeholder",
+                share_pool=False,
+            ),
+            id="databricks-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("bigquery", "BigQuerySyncConfig")(project_id="proj", share_pool=False),
+            id="bigquery-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("bigquery", "BigQueryAsyncConfig")(project_id="proj", share_pool=False),
+            id="bigquery-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("spanner", "SpannerSyncConfig")(
+                project_id="proj", instance_id="inst", database_id="db", share_pool=False
+            ),
+            id="spanner-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("spanner", "SpannerAsyncConfig")(
+                project_id="proj", instance_id="inst", database_id="db", share_pool=False
+            ),
+            id="spanner-async",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("datafusion", "DataFusionSyncConfig")(share_pool=False),
+            id="datafusion-sync",
+        ),
+        pytest.param(
+            lambda: _import_adapter_config("datafusion", "DataFusionAsyncConfig")(share_pool=False),
+            id="datafusion-async",
+        ),
+    ],
+)
+def test_all_vertebra_adapters_zero_replicas_register_no_routing_middleware(
+    config_factory: Any,
+) -> None:
+    """All 12 Vertebra sync/async adapters yield supports_read_routing=False and zero middleware without replicas."""
+    cfg = config_factory()
+    assert cfg.supports_read_routing is False
+    plugin = SQLSpecPlugin(cfg)
+    app_config = plugin.on_app_init(AppConfig())
+    assert not app_config.middleware
+    assert "db_routing" not in app_config.dependencies
+
+
+def _import_adapter_config(adapter: str, attr: str) -> Any:
+    module = import_module(f"vertebra.extensions.sqlspec.adapters.{adapter}.config")
+    return getattr(module, attr)
 
 
 @pytest.mark.parametrize("is_async", [False, True])

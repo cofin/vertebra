@@ -20,6 +20,7 @@ from vertebra.build.npm import install_js_dependencies
 from vertebra.build.testrunner import JsTestRunnerKind, JsTestSuiteOutcome, run_js_test_suite
 from vertebra.build.typecheck import DEFAULT_TSGO_VERSION, TypecheckConfig, run_typecheck
 from vertebra.cli.errors import CLIError
+from vertebra.cli.launch import write_text_atomic
 from vertebra.cli.theme import console
 from vertebra.utils.serializers import encode_json
 
@@ -381,38 +382,37 @@ def _read_pyproject(project_dir: Path) -> tuple[str, dict[str, Any]]:
     return content, data
 
 
-def _resolve_js_header(data: dict[str, Any]) -> str:
-    """Choose ``[tool.vertebra.js]`` or ``[tool.vtb.js]`` preserving any existing table namespace."""
+def _resolve_js_namespace(data: dict[str, Any]) -> str:
+    """Return ``"vertebra"`` or ``"vtb"`` preserving an existing ``[tool.<ns>.js]`` or ``[tool.<ns>]`` table."""
     tool = data.get("tool")
     if isinstance(tool, dict):
-        vertebra = tool.get("vertebra")
-        vtb = tool.get("vtb")
-        if isinstance(vertebra, dict) and "js" in vertebra:
-            return "[tool.vertebra.js]"
-        if isinstance(vtb, dict) and "js" in vtb:
-            return "[tool.vtb.js]"
-        if isinstance(vertebra, dict):
-            return "[tool.vertebra.js]"
-        if isinstance(vtb, dict):
-            return "[tool.vtb.js]"
-    return "[tool.vertebra.js]"
+        for ns in ("vertebra", "vtb"):
+            sec = tool.get(ns)
+            if isinstance(sec, dict) and "js" in sec:
+                return ns
+        for ns in ("vertebra", "vtb"):
+            if isinstance(tool.get(ns), dict):
+                return ns
+    return "vertebra"
+
+
+def _resolve_js_header(data: dict[str, Any]) -> str:
+    """Choose ``[tool.vertebra.js]`` or ``[tool.vtb.js]`` preserving any existing table namespace."""
+    return f"[tool.{_resolve_js_namespace(data)}.js]"
 
 
 def _get_js_section(data: dict[str, Any]) -> dict[str, Any]:
     """Get ``[tool.vertebra.js]`` or ``[tool.vtb.js]``, defaulting to ``[tool.vertebra.js]``."""
     tool: dict[str, Any] = data.setdefault("tool", {})
-    vertebra = tool.get("vertebra")
-    vtb = tool.get("vtb")
-    if isinstance(vertebra, dict) and isinstance(vertebra.get("js"), dict):
-        return cast("dict[str, Any]", vertebra["js"])
-    if isinstance(vtb, dict) and isinstance(vtb.get("js"), dict):
-        return cast("dict[str, Any]", vtb["js"])
-    if isinstance(vertebra, dict):
-        return cast("dict[str, Any]", vertebra.setdefault("js", {}))
-    if isinstance(vtb, dict):
-        return cast("dict[str, Any]", vtb.setdefault("js", {}))
-    vertebra_sec: dict[str, Any] = tool.setdefault("vertebra", {})
-    return cast("dict[str, Any]", vertebra_sec.setdefault("js", {}))
+    ns = _resolve_js_namespace(data)
+    ns_table = tool.get(ns)
+    if not isinstance(ns_table, dict):
+        ns_table = tool.setdefault(ns, {})
+    js_table = ns_table.get("js")
+    if not isinstance(js_table, dict):
+        js_table = {}
+        ns_table["js"] = js_table
+    return cast("dict[str, Any]", js_table)
 
 
 def _get_deps_list(js_section: dict[str, Any], *, dev: bool) -> list[str]:
@@ -507,7 +507,7 @@ def _write_pyproject_js(
             lines.append(f"{key} = [{items}]")
     lines.extend(preserved_extra)
 
-    pyproject.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_text_atomic(pyproject, "\n".join(lines) + "\n")
 
 
 def _render_js_test_outcome(outcome: JsTestSuiteOutcome, *, verbose: bool) -> None:

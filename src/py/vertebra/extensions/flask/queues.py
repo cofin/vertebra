@@ -1,11 +1,10 @@
 """Background task queue bridge for Flask applications backed by QueueService and DI v3."""
 
-import asyncio
-import concurrent.futures
 from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from vertebra.extensions.web.sync_bridge import run_coro_sync
 from vertebra.framework.queues import (
     QueueBackendSettings,
     QueueConfig,
@@ -13,11 +12,10 @@ from vertebra.framework.queues import (
     TaskDef,
 )
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY
-from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from collections.abc import Callable
 
     from flask import Flask
 
@@ -118,7 +116,7 @@ class QueueBackend:
 
     def dequeue(self) -> TaskEnvelope | None:
         """Synchronously pop and acknowledge the next task envelope from QueueService."""
-        return self._run_coro_sync(self.adequeue())
+        return run_coro_sync(self.adequeue())
 
     async def adequeue(self) -> TaskEnvelope | None:
         """Asynchronously pop and acknowledge the next task envelope from QueueService."""
@@ -138,7 +136,7 @@ class QueueBackend:
 
     def run_next(self) -> Any:
         """Pop and synchronously execute the next queued task via QueueService."""
-        return self._run_coro_sync(self.arun_next())
+        return run_coro_sync(self.arun_next())
 
     async def arun_next(self) -> Any:
         """Pop and asynchronously execute the next queued task via QueueService."""
@@ -162,13 +160,3 @@ class QueueBackend:
             di_registry=self._di_registry,
             app_di_context=self._app_di_context,
         )
-
-    @staticmethod
-    def _run_coro_sync[T](coro: "Coroutine[Any, Any, T]") -> T:
-        """Execute an async coroutine synchronously whether or not an event loop is running."""
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return run_async(coro)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(run_async, coro).result()

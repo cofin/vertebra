@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
 from vertebra.db.driver.capabilities import AsyncChangeSource, SyncChangeSource
+from vertebra.db.driver.change_stream import _BaseChangeStreamSource
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json
 from vertebra.utils.text import validate_identifier
@@ -75,15 +76,13 @@ class SpannerChangeStreamRecord(FrozenBaseStruct, frozen=True, kw_only=True):
     """Child partitions emitted during split or merge topology changes."""
 
 
-class _BaseSpannerChangeStreamSource[DriverT]:
+class _BaseSpannerChangeStreamSource[DriverT](_BaseChangeStreamSource[DriverT]):
     """Cloud Spanner Change Stream reader base with dynamic child-partition scheduling and ``ObjectStore`` spill."""
 
     __slots__ = (
         "_active_partitions",
-        "_change_feed",
         "_completed_partitions",
         "_dialect",
-        "_driver",
         "_end_timestamp",
         "_heartbeat_milliseconds",
         "_partition_start_timestamps",
@@ -129,7 +128,15 @@ class _BaseSpannerChangeStreamSource[DriverT]:
             or getattr(driver, "dialect", None)
             or getattr(getattr(driver, "config", None), "dialect", "googlesql")
         )
-        self._driver = driver
+        resolved_feed = change_feed or ChangeFeed(
+            CDCConfig(
+                channel=channel,
+                spill_threshold_bytes=spill_threshold_bytes,
+                spill_prefix=f"cdc/spanner/{stream_name}",
+            ),
+            store=store,
+        )
+        super().__init__(driver, resolved_feed)
         self._start_timestamp = start_timestamp
         self._end_timestamp = end_timestamp
         self._partition_token = partition_token
@@ -138,14 +145,6 @@ class _BaseSpannerChangeStreamSource[DriverT]:
             "spangres" if str(inferred_dialect).lower() in {"spangres", "postgres", "postgresql"} else "googlesql"
         )
         self._heartbeat_milliseconds = heartbeat_milliseconds
-        self._change_feed = change_feed or ChangeFeed(
-            CDCConfig(
-                channel=channel,
-                spill_threshold_bytes=spill_threshold_bytes,
-                spill_prefix=f"cdc/spanner/{stream_name}",
-            ),
-            store=store,
-        )
         self._active_partitions: list[str] = []
         self._partition_start_timestamps: dict[str, str] = {}
         self._completed_partitions: set[str] = set()
@@ -165,7 +164,7 @@ class _BaseSpannerChangeStreamSource[DriverT]:
     @property
     def change_feed(self) -> ChangeFeed:
         """Return the ``ChangeFeed`` receiving published change events."""
-        return self._change_feed
+        return self._feed
 
     @property
     def active_partitions(self) -> tuple[str, ...]:
@@ -275,7 +274,7 @@ class _BaseSpannerChangeStreamSource[DriverT]:
                     "partition_token": effective_token,
                     "mods": list(rec.mods),
                 }
-                _, evt = self._change_feed.publish_event(rec.mod_type or "CHANGE", payload)
+                _, evt = self._feed.publish_event(rec.mod_type or "CHANGE", payload)
                 emitted.append(evt)
                 if rec.commit_timestamp:
                     self._watermarks[token_key] = rec.commit_timestamp

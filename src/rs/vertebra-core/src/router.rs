@@ -60,6 +60,19 @@ pub const DISCOVERY_HANDLER_ID: HandlerId = 0xFFFE_0000_0000_0004;
 /// Reserved internal handler ID for HTTP/3 WebTransport SHM worker operations.
 pub const WEBTRANSPORT_HANDLER_ID: HandlerId = 0xFFFE_0000_0000_0005;
 
+/// Return `true` if `id` is one of the reserved internal handler IDs.
+#[inline]
+pub const fn is_reserved_handler_id(id: HandlerId) -> bool {
+    matches!(
+        id,
+        ZPAGES_HANDLER_ID
+            | REALTIME_HANDLER_ID
+            | WEBSOCKET_HANDLER_ID
+            | DISCOVERY_HANDLER_ID
+            | WEBTRANSPORT_HANDLER_ID
+    )
+}
+
 /// Encode a 0-based mount index into a reserved `HandlerId`.
 #[inline]
 pub const fn mount_handler_id(mount_index: usize) -> HandlerId {

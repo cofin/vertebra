@@ -9,7 +9,9 @@ import warnings
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any
+from unittest.mock import MagicMock
 
+import msgspec
 import pytest
 
 from vertebra._vertebra import Request, Response, init_transport
@@ -35,6 +37,7 @@ from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDeta
 from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.framework.routing.router import Route, get, post
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext, SecurityPlugin
+from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.server import responses
 from vertebra.server.dispatch import batch as _dispatch
 from vertebra.server.dispatch import guards as _guards
@@ -42,11 +45,16 @@ from vertebra.server.dispatch import handlers as _handler_spec
 from vertebra.server.dispatch.batch import BatchDispatchPlan, dispatch_batch
 from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
+    apply_observation_before_send_async,
+    apply_observation_before_send_sync,
     handle_exception_async,
     handle_exception_sync,
+    is_observation_before_send,
+    mark_observation_before_send,
 )
 from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_spec
 from vertebra.server.loops import EventLoopPool
+from vertebra.server.platform import ZPagesConfig, ZPagesPlugin
 from vertebra.server.responses.background import (
     _run_background_tasks_async,
     _run_background_tasks_sync,
@@ -1518,3 +1526,166 @@ def test_background_schedulers_capture_and_isolate_contextvars(dispatch_mode: st
         ["captured-value", "captured-value"] if dispatch_mode in ("sync-helper", "async-helper") else ["captured-value"]
     )
     assert seen == expected
+
+
+def test_observation_before_send_split_preserves_fast_path_merge_and_mixed_ordering() -> None:
+    """Observation-only before_send hooks keep has_custom_pipeline False, survive merge_route, and preserve order."""
+    zpages_plugin = ZPagesPlugin(ZPagesConfig(discover_platform_adapters=False))
+    zpages_hook = zpages_plugin._make_rpc_tracker()
+    assert is_observation_before_send(zpages_hook) is True
+
+    zpages_ctx = ExceptionDispatchContext(before_send=(zpages_hook,))
+    assert zpages_ctx.has_custom_pipeline is False
+    assert zpages_ctx.has_mutating_before_send is False
+    assert zpages_ctx.has_observation_before_send is True
+    assert zpages_ctx.has_header_emitting_observation_before_send is False
+    assert zpages_ctx.has_async_observation_before_send is False
+    assert zpages_ctx.mutating_before_send == ()
+    assert zpages_ctx.observation_before_send == (zpages_hook,)
+
+    default_telemetry = TelemetryPlugin()
+    default_telemetry_hook = default_telemetry._make_before_send_hook()
+    assert mark_observation_before_send(default_telemetry_hook, emits_headers=True) is default_telemetry_hook
+    assert is_observation_before_send(default_telemetry_hook) is True
+
+    default_telemetry_ctx = ExceptionDispatchContext(before_send=(default_telemetry_hook,))
+    assert default_telemetry_ctx.has_custom_pipeline is False
+    assert default_telemetry_ctx.has_mutating_before_send is False
+    assert default_telemetry_ctx.has_observation_before_send is True
+    assert default_telemetry_ctx.has_header_emitting_observation_before_send is True
+    assert default_telemetry_ctx.has_async_observation_before_send is False
+
+    no_prop_telemetry = TelemetryPlugin(TelemetryConfig(propagate_trace_headers=False))
+    no_prop_hook = no_prop_telemetry._make_before_send_hook()
+    no_prop_ctx = ExceptionDispatchContext(before_send=(no_prop_hook,))
+    assert no_prop_ctx.has_custom_pipeline is False
+    assert no_prop_ctx.has_mutating_before_send is False
+    assert no_prop_ctx.has_observation_before_send is True
+    assert no_prop_ctx.has_header_emitting_observation_before_send is False
+
+    route_ctx = ExceptionDispatchContext(
+        exception_handlers={ValueError: lambda _req, _exc: Response(status=400, body=b"bad")},
+        type_encoders={int: str},
+    )
+    merged = default_telemetry_ctx.merge_route(route_ctx)
+    assert merged.before_send == (default_telemetry_hook,)
+    assert merged.observation_before_send == (default_telemetry_hook,)
+    assert merged.has_observation_before_send is True
+    assert merged.has_header_emitting_observation_before_send is True
+    assert merged.has_custom_pipeline is True
+    assert ValueError in merged.exception_handlers
+    assert merged.type_encoders == {int: str}
+
+    def user_mutating(response: Any, _request: Any) -> Any:
+        return response
+
+    mixed_ctx = ExceptionDispatchContext(before_send=(zpages_hook, user_mutating, default_telemetry_hook))
+    assert mixed_ctx.has_mutating_before_send is True
+    assert mixed_ctx.has_observation_before_send is True
+    assert mixed_ctx.has_custom_pipeline is True
+    assert mixed_ctx.before_send == (zpages_hook, user_mutating, default_telemetry_hook)
+    assert mixed_ctx.mutating_before_send == (user_mutating,)
+    assert mixed_ctx.observation_before_send == (zpages_hook, default_telemetry_hook)
+
+
+async def test_apply_observation_before_send_concatenates_compact_headers_and_supports_async() -> None:
+    """Observation-only direct-submit helpers invoke on_direct_submit and concatenate returned compact header bytes."""
+    calls: list[tuple[str, int]] = []
+
+    class _SyncObsHook:
+        __slots__ = ("__vertebra_observation_only__", "_header")
+
+        def __init__(self, header: bytes | None) -> None:
+            self._header = header
+            self.__vertebra_observation_only__ = True
+
+        def __call__(self, response: Any, _request: Any) -> Any:
+            return response
+
+        def on_direct_submit(self, _request: Any, status: int) -> bytes | None:
+            calls.append(("sync", status))
+            return self._header
+
+    class _AsyncObsHook:
+        __slots__ = ("__vertebra_observation_only__", "_header")
+
+        def __init__(self, header: bytes | None) -> None:
+            self._header = header
+            self.__vertebra_observation_only__ = True
+
+        async def __call__(self, response: Any, _request: Any) -> Any:
+            return response
+
+        async def on_direct_submit(self, _request: Any, status: int) -> bytes | None:
+            calls.append(("async", status))
+            return self._header
+
+    req = _req(request_id=42, path="/obs")
+    h1 = b"\x05x-one\x01\x001"
+    h2 = b"\x05x-two\x01\x002"
+    sync_one = _SyncObsHook(h1)
+    sync_none = _SyncObsHook(None)
+    sync_two = _SyncObsHook(h2)
+    async_two = _AsyncObsHook(h2)
+
+    assert apply_observation_before_send_sync(req, 201, (sync_none,)) is None
+    assert apply_observation_before_send_sync(req, 201, (sync_one, sync_none)) == h1
+    assert apply_observation_before_send_sync(req, 201, (sync_one, sync_none, sync_two)) == h1 + h2
+
+    async_ctx = ExceptionDispatchContext(before_send=(async_two,))
+    assert async_ctx.has_async_observation_before_send is True
+    assert async_ctx.has_custom_pipeline is True
+    assert await apply_observation_before_send_async(req, 202, (sync_one, async_two)) == h1 + h2
+    assert calls == [
+        ("sync", 201),
+        ("sync", 201),
+        ("sync", 201),
+        ("sync", 201),
+        ("sync", 201),
+        ("sync", 201),
+        ("sync", 202),
+        ("async", 202),
+    ]
+
+
+def test_mark_observation_before_send_requires_on_direct_submit_and_teardown_ignores_magic_mock() -> None:
+    """mark_observation_before_send rejects hooks lacking on_direct_submit and teardown scan skips MagicMock."""
+
+    def _plain_hook(resp: Response, _req: Request) -> Response:
+        return resp
+
+    with pytest.raises(TypeError, match="on_direct_submit"):
+        mark_observation_before_send(_plain_hook)
+
+    class _RealPlugin:
+        def route_requires_session_teardown(self, _route: Any) -> bool:
+            return True
+
+    mock_obj = MagicMock()
+    real_plugin = _RealPlugin()
+    checkers = _handler_spec._iter_session_teardown_checkers(
+        {"mock": mock_obj, "real": real_plugin, "session_teardown_plugins": [MagicMock(), real_plugin]}
+    )
+    assert checkers == [real_plugin.route_requires_session_teardown]
+    assert mock_obj.mock_calls == []
+
+
+async def test_observe_native_coro_reports_400_on_msgspec_validation_error() -> None:
+    """_observe_native_coro records status 400 on msgspec.ValidationError and preserves the original exception."""
+    observed: list[int] = []
+
+    class _Recorder:
+        def __call__(self, resp: Response, _req: Request) -> Response:
+            return resp
+
+        def on_direct_submit(self, _req: Request, status: int) -> None:
+            observed.append(status)
+
+    async def _invalid() -> dict[str, Any]:
+        raise msgspec.ValidationError("bad payload")
+
+    hook = mark_observation_before_send(_Recorder())
+    req = Request.from_parts("POST", "/items", request_id=404)
+    with pytest.raises(msgspec.ValidationError, match="bad payload"):
+        await responses.coercion._observe_native_coro(_invalid(), req, 200, (hook,))
+    assert observed == [400]

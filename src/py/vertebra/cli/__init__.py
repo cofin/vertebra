@@ -36,22 +36,33 @@ _PLUGIN_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
+_LAZY_SUBCOMMANDS: dict[str, tuple[str, str]] = {
+    "ai": ("vertebra.cli.ai", "ai"),
+    "build": ("vertebra.cli.build", "build"),
+    "convert": ("vertebra.cli.convert", "convert"),
+    "dev": ("vertebra.cli.dev", "dev"),
+    "doctor": ("vertebra.cli.doctor", "doctor"),
+    "info": ("vertebra.cli.inspect_cmd", "info"),
+    "init": ("vertebra.cli.init", "init"),
+    "js": ("vertebra.cli.js", "js"),
+    "queues": ("vertebra.cli.queues", "queues"),
+    "routes": ("vertebra.cli.inspect_cmd", "routes"),
+    "run": ("vertebra.cli.run", "run"),
+    "schema": ("vertebra.cli.inspect_cmd", "schema"),
+    "shell": ("vertebra.cli.inspect_cmd", "shell"),
+}
+
+
 def _build_cli() -> Any:
-    """Build and populate the root Click extension group on demand."""
+    """Build the root Click extension group with lazy subcommand loading."""
     vertebra_mod = ensure_module("vertebra")
     plugin_registry = ensure_module("vertebra.cli.plugin_registry")
-    ai_mod = ensure_module("vertebra.cli.ai")
-    build_mod = ensure_module("vertebra.cli.build")
-    convert_mod = ensure_module("vertebra.cli.convert")
-    dev_mod = ensure_module("vertebra.cli.dev")
-    doctor_mod = ensure_module("vertebra.cli.doctor")
-    init_mod = ensure_module("vertebra.cli.init")
-    inspect_mod = ensure_module("vertebra.cli.inspect_cmd")
-    js_mod = ensure_module("vertebra.cli.js")
-    queues_mod = ensure_module("vertebra.cli.queues")
-    run_mod = ensure_module("vertebra.cli.run")
 
-    @click.group(cls=plugin_registry.VertebraExtensionGroup, name="cli")
+    @click.group(
+        cls=plugin_registry.VertebraExtensionGroup,
+        name="cli",
+        lazy_subcommands=_LAZY_SUBCOMMANDS,
+    )
     @click.option(
         "--app",
         "app_path",
@@ -77,19 +88,6 @@ def _build_cli() -> Any:
         """
         _ = (app_path, app_dir)
 
-    root_cli.add_command(run_mod.run)
-    root_cli.add_command(dev_mod.dev)
-    root_cli.add_command(js_mod.js)
-    root_cli.add_command(init_mod.init)
-    root_cli.add_command(inspect_mod.info)
-    root_cli.add_command(inspect_mod.routes)
-    root_cli.add_command(inspect_mod.schema)
-    root_cli.add_command(inspect_mod.shell)
-    root_cli.add_command(ai_mod.ai)
-    root_cli.add_command(queues_mod.queues)
-    root_cli.add_command(build_mod.build, name="build")
-    root_cli.add_command(convert_mod.convert)
-    root_cli.add_command(doctor_mod.doctor)
     return root_cli
 
 

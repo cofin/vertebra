@@ -3,23 +3,30 @@
 import functools
 import re
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote
 
 from vertebra.db.adapters.mysql import MySQLConfig
-from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
+from vertebra.db.dbapi import SyncDBAPIModule
 from vertebra.extensions.django.db.backends import (
     DatabaseWrapperMixin,
-    _FormatCursorWrapper,
+    _QmarkFormatCursorWrapper,
     translate_format_placeholders,
+)
+from vertebra.extensions.django.db.backends._common import (
+    BaseDatabaseIntrospection,
+    BaseDatabaseWrapper,
+    FieldInfo,
+    TableInfo,
+    build_field_info,
+    extract_typed_options,
+    make_constraint_entry,
 )
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable
 
-    from django.db.backends.base.base import BaseDatabaseWrapper
-    from django.db.backends.base.introspection import BaseDatabaseIntrospection, FieldInfo, TableInfo
     from django.db.backends.mysql.client import DatabaseClient as MySQLDatabaseClient
     from django.db.backends.mysql.creation import DatabaseCreation as MySQLDatabaseCreation
     from django.db.backends.mysql.features import DatabaseFeatures as MySQLDatabaseFeatures
@@ -27,11 +34,6 @@ if TYPE_CHECKING:
     from django.db.backends.mysql.schema import DatabaseSchemaEditor as MySQLDatabaseSchemaEditor
     from django.db.backends.mysql.validation import DatabaseValidation as MySQLDatabaseValidation
 else:
-    BaseDatabaseWrapper = ensure_module("django.db.backends.base.base", package="django").BaseDatabaseWrapper
-    _introspection_mod = ensure_module("django.db.backends.base.introspection", package="django")
-    BaseDatabaseIntrospection = _introspection_mod.BaseDatabaseIntrospection
-    FieldInfo = _introspection_mod.FieldInfo
-    TableInfo = _introspection_mod.TableInfo
     MySQLDatabaseClient = ensure_module("django.db.backends.mysql.client", package="django").DatabaseClient
     MySQLDatabaseCreation = ensure_module("django.db.backends.mysql.creation", package="django").DatabaseCreation
     MySQLDatabaseFeatures = ensure_module("django.db.backends.mysql.features", package="django").DatabaseFeatures
@@ -41,21 +43,27 @@ else:
 
 __all__ = ("DatabaseWrapper", "MySQLCursorWrapper")
 
+_SERVER_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+_MYSQL_OPTION_CONVERTERS: Final[dict[str, "Callable[[Any], Any] | None"]] = {
+    "ssl_cert": str,
+    "ssl_key": str,
+    "connect_timeout": float,
+    "read_timeout": float,
+    "write_timeout": float,
+    "charset": str,
+    "init_command": str,
+}
 
-class MySQLCursorWrapper(_FormatCursorWrapper):
+
+class MySQLCursorWrapper(_QmarkFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to ``?`` outside string literals and comments."""
 
     __slots__ = ()
 
-    def execute(self, query: str, args: Any = None) -> Any:
-        """Execute query with translated placeholders."""
-        translated = _format_to_qmark(query) if args is not None else query
-        return self.cursor.execute(translated, args or ())
+    _pass_empty_args = True
 
-    def executemany(self, query: str, args: Any) -> Any:
-        """Execute multiple parameter sets with translated placeholders."""
-        translated = _format_to_qmark(query)
-        return self.cursor.executemany(translated, args)
+    def _translate_sql(self, query: str) -> str:
+        return _format_to_qmark(query)
 
 
 class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
@@ -208,9 +216,8 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         else:
             quoted_user = quote(user, safe="")
             quoted_password = quote(password, safe="")
-            quoted_name = quote(name, safe="")
             auth = f"{quoted_user}:{quoted_password}@" if (user and password) else (f"{quoted_user}@" if user else "")
-            dsn = f"mysql://{auth}{host}:{port}/{quoted_name}"
+            dsn = f"mysql://{auth}{host}:{port}/{quote(name, safe='')}"
 
         cfg_kwargs: dict[str, Any] = {
             "dsn": dsn,
@@ -222,45 +229,20 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
             "unix_socket": str(unix_socket) if unix_socket else None,
             "cloud_sql_instance": self.pooler_config.cloud_sql_instance,
             "broker": self._broker if self._share_pool else None,
+            **extract_typed_options(
+                options, _MYSQL_OPTION_CONVERTERS, truthy_only=frozenset({"charset", "init_command"})
+            ),
         }
-        ssl_mode = options.get("ssl_mode") or options.get("sslmode")
-        if ssl_mode is not None:
+        if (ssl_mode := options.get("ssl_mode") or options.get("sslmode")) is not None:
             cfg_kwargs["ssl_mode"] = str(ssl_mode)
-        ssl_ca = options.get("ssl_ca") or options.get("sslrootcert")
-        if ssl_ca is not None:
+        if (ssl_ca := options.get("ssl_ca") or options.get("sslrootcert")) is not None:
             cfg_kwargs["ssl_ca"] = str(ssl_ca)
-        if options.get("ssl_cert") is not None:
-            cfg_kwargs["ssl_cert"] = str(options["ssl_cert"])
-        if options.get("ssl_key") is not None:
-            cfg_kwargs["ssl_key"] = str(options["ssl_key"])
-        if options.get("connect_timeout") is not None:
-            cfg_kwargs["connect_timeout"] = float(options["connect_timeout"])
-        if options.get("read_timeout") is not None:
-            cfg_kwargs["read_timeout"] = float(options["read_timeout"])
-        if options.get("write_timeout") is not None:
-            cfg_kwargs["write_timeout"] = float(options["write_timeout"])
-        if options.get("charset"):
-            cfg_kwargs["charset"] = str(options["charset"])
-        if options.get("init_command"):
-            cfg_kwargs["init_command"] = str(options["init_command"])
-
-        cfg = MySQLConfig(**cfg_kwargs)
-        return {"config": cfg}
-
-    def get_new_connection(self, conn_params: "Mapping[str, Any]") -> SyncDBAPIConnection:
-        """Open a native SyncDBAPIConnection using MySQLConfig."""
-        cfg = conn_params["config"]
-        conn = SyncDBAPIConnection(cfg)
-        conn.autocommit = True
-        return conn
+        return {"config": MySQLConfig(**cfg_kwargs)}
 
     def create_cursor(self, name: str | None = None) -> Any:
         """Create and return a DBAPI cursor translating %s to ? placeholders."""
         _ = name
-        if self.connection is None:
-            msg = "Database connection is not open"
-            raise self.Database.InterfaceError(msg)
-        return MySQLCursorWrapper(self.connection.cursor())
+        return MySQLCursorWrapper(self._open_cursor())
 
     def get_database_version(self) -> tuple[int, ...]:
         """Query the connected MySQL/MariaDB server version and parse ``(major, minor, patch)``."""
@@ -273,9 +255,6 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
             msg = f"Unable to determine MySQL version from version string {version_str!r}"
             raise ValueError(msg)
         return tuple(int(part) for part in match.groups())
-
-
-_SERVER_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
 class _MySQLIntrospection(BaseDatabaseIntrospection):
@@ -321,15 +300,13 @@ class _MySQLIntrospection(BaseDatabaseIntrospection):
             "SELECT column_name, data_type, character_maximum_length, "
             "numeric_precision, numeric_scale, is_nullable, column_default, collation_name "
             "FROM information_schema.columns "
-            "WHERE table_schema = DATABASE() AND table_name = %s "
-            "ORDER BY ordinal_position",
+            "WHERE table_schema = DATABASE() AND table_name = %s ORDER BY ordinal_position",
             [table_name],
         )
         return [
-            FieldInfo(
+            build_field_info(
                 name=row[0],
-                type_code=cast("Any", str(row[1]).lower() if row[1] is not None else "varchar"),
-                display_size=cast("Any", None),
+                type_code=str(row[1]).lower() if row[1] is not None else "varchar",
                 internal_size=row[2],
                 precision=row[3],
                 scale=row[4],
@@ -369,8 +346,7 @@ class _MySQLIntrospection(BaseDatabaseIntrospection):
             "FROM information_schema.table_constraints tc "
             "LEFT JOIN information_schema.key_column_usage kcu "
             "ON tc.constraint_schema = kcu.constraint_schema "
-            "AND tc.table_name = kcu.table_name "
-            "AND tc.constraint_name = kcu.constraint_name "
+            "AND tc.table_name = kcu.table_name AND tc.constraint_name = kcu.constraint_name "
             "WHERE tc.table_schema = DATABASE() AND tc.table_name = %s "
             "ORDER BY tc.constraint_name, kcu.ordinal_position",
             [table_name],
@@ -378,16 +354,13 @@ class _MySQLIntrospection(BaseDatabaseIntrospection):
         for name, ctype, col, ref_table, ref_col in cursor.fetchall():
             entry = constraints.setdefault(
                 name,
-                {
-                    "columns": [],
-                    "primary_key": ctype == "PRIMARY KEY",
-                    "unique": ctype in {"PRIMARY KEY", "UNIQUE"},
-                    "foreign_key": (ref_table, ref_col) if ctype == "FOREIGN KEY" and ref_table else None,
-                    "check": ctype == "CHECK",
-                    "index": ctype in {"PRIMARY KEY", "UNIQUE"},
-                    "definition": None,
-                    "options": None,
-                },
+                make_constraint_entry(
+                    primary_key=ctype == "PRIMARY KEY",
+                    unique=ctype in {"PRIMARY KEY", "UNIQUE"},
+                    foreign_key=(ref_table, ref_col) if ctype == "FOREIGN KEY" and ref_table else None,
+                    check=ctype == "CHECK",
+                    index=ctype in {"PRIMARY KEY", "UNIQUE"},
+                ),
             )
             if col is not None and col not in entry["columns"]:
                 entry["columns"].append(col)

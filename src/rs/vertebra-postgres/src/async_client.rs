@@ -1821,8 +1821,8 @@ impl AsyncPostgresClient {
 
     /// Run one statement asynchronously and return its rows and column names.
     #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, json_decode_mode='decode', timeout=None)"
+        signature = (sql, params = None, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, list_names = false),
+        text_signature = "($self, sql, params=(), *, parameter_oids=None, json_decode_mode='decode', timeout=None, list_names=False)"
     )]
     pub fn fetch_rows<'py>(
         &self,
@@ -1832,7 +1832,9 @@ impl AsyncPostgresClient {
         parameter_oids: Option<&Bound<'py, PyAny>>,
         json_decode_mode: Option<&str>,
         timeout: Option<&Bound<'py, PyAny>>,
+        list_names: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
+        let builder = crate::cursor::rows_builder_with_options(json_decode_mode, list_names)?;
         crate::cursor::spawn_single_call(
             py,
             crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
@@ -1841,7 +1843,7 @@ impl AsyncPostgresClient {
             params,
             parameter_oids,
             timeout,
-            crate::cursor::rows_builder(json_decode_mode)?,
+            builder,
         )
     }
 
@@ -1925,8 +1927,8 @@ impl AsyncPostgresClient {
 
     /// Hydrate the result into instances of the requested msgspec struct.
     #[pyo3(
-        signature = (sql, params, schema_type, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None),
-        text_signature = "($self, sql, params, schema_type, *, parameter_oids=None, json_decode_mode='decode', timeout=None)"
+        signature = (sql, params, schema_type, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, return_raw_on_mismatch = false),
+        text_signature = "($self, sql, params, schema_type, *, parameter_oids=None, json_decode_mode='decode', timeout=None, return_raw_on_mismatch=False)"
     )]
     pub fn fetch_structs<'py>(
         &self,
@@ -1937,6 +1939,7 @@ impl AsyncPostgresClient {
         parameter_oids: Option<&Bound<'py, PyAny>>,
         json_decode_mode: Option<&str>,
         timeout: Option<&Bound<'py, PyAny>>,
+        return_raw_on_mismatch: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         crate::cursor::spawn_single_call(
             py,
@@ -1946,7 +1949,7 @@ impl AsyncPostgresClient {
             params,
             parameter_oids,
             timeout,
-            crate::cursor::struct_builder(schema_type, json_decode_mode)?,
+            crate::cursor::struct_builder(schema_type, json_decode_mode, return_raw_on_mismatch)?,
         )
     }
 

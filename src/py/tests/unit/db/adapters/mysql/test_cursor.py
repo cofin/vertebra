@@ -439,8 +439,8 @@ def test_async_cursor_ready_methods_complete_without_loop(
         asyncio.run(_close_client())
 
 
-async def test_async_cursor_state_errors_raise_at_call(mysql_server: MySQLWireTestServer) -> None:
-    """Verify AsyncMySQLCursor state errors raise immediately at the call site without awaiting."""
+async def test_async_cursor_state_errors_raise_on_await(mysql_server: MySQLWireTestServer) -> None:
+    """Verify AsyncMySQLCursor state errors raise when awaited."""
     client = AsyncMySQLClient(mysql_server.dsn)
     try:
         cur = client.cursor()
@@ -448,11 +448,11 @@ async def test_async_cursor_state_errors_raise_at_call(mysql_server: MySQLWireTe
 
         await cur.execute("SELECT 1 AS a")
         with pytest.raises(ProgrammingError):
-            cur.fetchmany(-1)
+            await cur.fetchmany(-1)
 
         await cur.close()
         with pytest.raises(InterfaceError):
-            cur.fetchone()
+            await cur.fetchone()
     finally:
         await client.close()
 

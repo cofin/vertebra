@@ -11,7 +11,8 @@ use vertebra_db::py_async::{
 
 use crate::client::SybaseClient;
 use crate::cursor_common::{
-    BufferedExecutingGuard, SybaseCursorCore, run_cursor_executemany, run_cursor_statement,
+    BufferedExecutingGuard, SybaseCursorCore, lock_state, run_cursor_executemany,
+    run_cursor_statement,
 };
 use crate::errors::sybase_error_to_py;
 use crate::runtime::SYBASE_COMPLETION_DRAINER_ATTR;
@@ -40,27 +41,27 @@ impl AsyncSybaseCursor {
 impl AsyncSybaseCursor {
     #[getter]
     fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
+        lock_state(&self.core.state).description(py)
     }
 
     #[getter]
     fn rowcount(&self) -> i64 {
-        self.core.rowcount()
+        lock_state(&self.core.state).rowcount()
     }
 
     #[getter]
     fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
+        lock_state(&self.core.state).lastrowid(py)
     }
 
     #[getter]
     fn arraysize(&self) -> usize {
-        self.core.arraysize()
+        lock_state(&self.core.state).arraysize()
     }
 
     #[setter]
     fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
+        lock_state(&self.core.state).set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params = None))]
@@ -146,7 +147,7 @@ impl AsyncSybaseCursor {
     }
 
     fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        match self.core.fetchone(py) {
+        match lock_state(&self.core.state).fetchone(py) {
             Ok(Some(row)) => ready_ok(py, row.into_any()),
             Ok(None) => ready_ok(py, py.None()),
             Err(err) => ready_err(py, err),
@@ -155,21 +156,21 @@ impl AsyncSybaseCursor {
 
     #[pyo3(signature = (size = None))]
     fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        match self.core.fetchmany(py, size) {
+        match lock_state(&self.core.state).fetchmany(py, size) {
             Ok(rows) => ready_ok(py, rows.into_any()),
             Err(err) => ready_err(py, err),
         }
     }
 
     fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        match self.core.fetchall(py) {
+        match lock_state(&self.core.state).fetchall(py) {
             Ok(rows) => ready_ok(py, rows.into_any()),
             Err(err) => ready_err(py, err),
         }
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        self.core.close();
+        lock_state(&self.core.state).close();
         ready_ok(py, py.None())
     }
 
@@ -185,7 +186,7 @@ impl AsyncSybaseCursor {
         exc_tb: &Bound<'_, PyAny>,
     ) -> PyResult<Py<ReadyAwaitable>> {
         let _ = (exc_type, exc_val, exc_tb);
-        self.core.close();
+        lock_state(&self.core.state).close();
         ready_ok(py, py.None())
     }
 
@@ -194,7 +195,7 @@ impl AsyncSybaseCursor {
     }
 
     fn __anext__(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        match self.core.fetchone(py) {
+        match lock_state(&self.core.state).fetchone(py) {
             Ok(Some(row)) => ready_ok(py, row.into_any()),
             Ok(None) => ready_err(py, PyStopAsyncIteration::new_err(())),
             Err(err) => ready_err(py, err),
@@ -276,7 +277,7 @@ mod tests {
         Python::attach(|py| {
             let types = resolve_db_exceptions(py).unwrap();
             let cur = make_async_cursor();
-            cur.core.close();
+            lock_state(&cur.core.state).close();
 
             let aw = cur.fetchall(py).expect("ready err awaitable");
             let globals = PyDict::new(py);

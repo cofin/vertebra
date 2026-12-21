@@ -1,5 +1,6 @@
 """OAuth client metadata, PKCE, token records, and shared protocol helpers."""
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -8,6 +9,7 @@ import logging
 import math
 import re
 import secrets
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import parse_qs, quote_plus, unquote_plus, urlencode, urlsplit, urlunsplit
@@ -38,6 +40,7 @@ __all__ = (
     "RegisteredOAuthClient",
     "_AccessTokenRecord",
     "_AuthTransaction",
+    "_AuthorizeHandler",
     "_ProxyAuthCode",
     "_RefreshTokenRecord",
     "_append_query_params",
@@ -46,6 +49,7 @@ __all__ = (
     "_decode_asgi_headers",
     "_extract_upstream_subject",
     "_format_basic_auth",
+    "_get_loop_lock",
     "_handle_asgi_lifespan",
     "_json_error",
     "_load_pyjwt",
@@ -95,7 +99,7 @@ type _DnsResolver = Callable[[str], Sequence[str] | Awaitable[Sequence[str]]]
 type _SecretValue = str | Callable[[], str | Awaitable[str]]
 type _UpstreamAuthMethod = Literal["client_secret_basic", "client_secret_post"]
 type _ClientAuthMethod = Literal["none", "client_secret_basic", "client_secret_post"]
-type _AuthorizeHandler = Callable[[PKCEAuthorizationRequest], Awaitable[str | tuple[str, str | None]]]  # noqa: PYI047
+type _AuthorizeHandler = Callable[[PKCEAuthorizationRequest], Awaitable[str | tuple[str, str | None]]]
 
 
 def generate_pkce_verifier(length: int = 64) -> str:
@@ -507,6 +511,7 @@ async def _assert_safe_remote_url(
     allow_insecure_localhost: bool,
     dns_resolver: _DnsResolver | None,
     enforce_os_dns: bool,
+    native_public_client: bool = False,
     label: str,
 ) -> str:
     validated = _validate_endpoint_url(url, allow_insecure_localhost=allow_insecure_localhost, label=label)
@@ -530,6 +535,8 @@ async def _assert_safe_remote_url(
             _logger.debug("DNS resolution failed for OAuth remote URL", exc_info=True)
             raise MCPAuthError(f"{label} DNS resolution failed") from None
         resolved_ips = tuple(raw_ips)
+    elif native_public_client:
+        return validated
     elif enforce_os_dns:
         try:
             resolved_ips = await run_sync(resolve_os_host_ips, host)
@@ -794,6 +801,21 @@ async def _send_asgi_response(send: Callable[..., Any], response: MCPHttpRespons
     raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.items()]
     await send({"type": "http.response.start", "status": response.status, "headers": raw_headers})
     await send({"type": "http.response.body", "body": response.body, "more_body": False})
+
+
+_LOOP_LOCKS_GUARD = threading.Lock()
+
+
+def _get_loop_lock(locks: dict[asyncio.AbstractEventLoop, asyncio.Lock]) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _LOOP_LOCKS_GUARD:
+        lock = locks.get(loop)
+        if lock is None:
+            for stale in [known for known in locks if known.is_closed()]:
+                locks.pop(stale, None)
+            lock = asyncio.Lock()
+            locks[loop] = lock
+        return lock
 
 
 async def _handle_asgi_lifespan(receive: Callable[..., Any], send: Callable[..., Any]) -> None:

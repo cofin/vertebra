@@ -1,6 +1,5 @@
 """Remote token introspection and client-side PKCE token acquisition."""
 
-import asyncio
 import hmac
 import logging
 import math
@@ -27,6 +26,7 @@ from vertebra.agent.mcp.oauth_proxy.models import (
     _ClientAuthMethod,
     _DnsResolver,
     _format_basic_auth,
+    _get_loop_lock,
     _matches_audiences,
     _normalize_scopes,
     _parse_expires_at,
@@ -46,6 +46,8 @@ from vertebra.utils.serializers import decode_json
 from vertebra.utils.validation import contains_control_or_whitespace, validate_strict_audiences
 
 if TYPE_CHECKING:
+    import asyncio
+
     from vertebra.utils.http_client import AsyncHttpRequester
 
 __all__ = ("IntrospectionTokenVerifier", "OAuthPKCETokenProvider")
@@ -75,6 +77,7 @@ class IntrospectionTokenVerifier:
         "_issuer",
         "_lock",
         "_max_cache_entries",
+        "_native_public_client",
         "_required_scopes",
         "_token_type_hint",
         "_ttl_seconds",
@@ -138,6 +141,7 @@ class IntrospectionTokenVerifier:
             client,
             allow_insecure_localhost=allow_insecure_localhost,
         )
+        self._native_public_client = client is None and self._uses_native_client and not allow_insecure_localhost
         self._dns_resolver = dns_resolver
         self._clock = clock
         self._lock = threading.Lock()
@@ -187,6 +191,7 @@ class IntrospectionTokenVerifier:
             allow_insecure_localhost=self._allow_insecure_localhost,
             dns_resolver=self._dns_resolver,
             enforce_os_dns=self._uses_native_client,
+            native_public_client=self._native_public_client,
             label="introspection_endpoint",
         )
         secret = await _resolve_secret(self._client_secret)
@@ -296,6 +301,7 @@ class OAuthPKCETokenProvider:
         "_clock",
         "_dns_resolver",
         "_locks",
+        "_native_public_client",
         "_pending",
         "_redirect_uri",
         "_refresh_leeway",
@@ -364,6 +370,7 @@ class OAuthPKCETokenProvider:
             client,
             allow_insecure_localhost=allow_insecure_localhost,
         )
+        self._native_public_client = client is None and self._uses_native_client and not allow_insecure_localhost
         self._dns_resolver = dns_resolver
         self._refresh_leeway = float(refresh_leeway_seconds)
         self._clock = clock
@@ -516,7 +523,7 @@ class OAuthPKCETokenProvider:
         cached = self._token_set
         if cached is not None and (cached.expires_at - self._refresh_leeway) > self._clock():
             return cached.access_token
-        async with self._loop_lock():
+        async with _get_loop_lock(self._locks):
             cached = self._token_set
             if cached is not None and (cached.expires_at - self._refresh_leeway) > self._clock():
                 return cached.access_token
@@ -559,6 +566,7 @@ class OAuthPKCETokenProvider:
             allow_insecure_localhost=self._allow_insecure_localhost,
             dns_resolver=self._dns_resolver,
             enforce_os_dns=self._uses_native_client,
+            native_public_client=self._native_public_client,
             label="token_endpoint",
         )
         headers: dict[str, str] = {
@@ -621,12 +629,3 @@ class OAuthPKCETokenProvider:
             refresh_token=refresh_token,
             scopes=scopes,
         )
-
-    def _loop_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        lock = self._locks.get(loop)
-        if lock is None:
-            for stale in [known for known in list(self._locks) if known.is_closed()]:
-                self._locks.pop(stale, None)
-            lock = self._locks.setdefault(loop, asyncio.Lock())
-        return lock

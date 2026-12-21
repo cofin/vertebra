@@ -6,8 +6,9 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, is_object, is_set, is_true,
-    push_json_array, push_json_str, random_hex16, raw_str, token_count,
+    Delta, DialectState, Flow, ProviderError, Summary, ToolCall, Usage, ensure_unique_call_ids,
+    is_object, is_set, is_true, non_empty_str, push_json_array, push_json_str, random_hex16,
+    raw_str, token_count,
 };
 
 #[derive(Deserialize)]
@@ -93,9 +94,7 @@ fn build_call(raw: &RawValue) -> Result<ToolCall, ProviderError> {
             arguments: None,
         },
     };
-    let name = raw_str(function.name)
-        .filter(|n| !n.is_empty())
-        .ok_or(invalid.clone())?;
+    let name = non_empty_str(function.name).ok_or(invalid.clone())?;
     let arguments = function
         .arguments
         .filter(|a| is_object(a.get().as_bytes()))
@@ -129,7 +128,7 @@ impl DialectState for OllamaState {
         if is_set(frame.error) {
             return Err(ProviderError::Stream(STREAM_ERROR));
         }
-        if let Some(model) = raw_str(frame.model).filter(|m| !m.is_empty()) {
+        if let Some(model) = non_empty_str(frame.model) {
             self.response_model = Some(model.into_owned());
         }
         if let Some(message) = frame.message.filter(|m| is_object(m.get().as_bytes())) {
@@ -143,7 +142,7 @@ impl DialectState for OllamaState {
                     .map_err(|_| ProviderError::Stream(INVALID_CALL))?;
                 self.raw_tool_calls.extend(calls);
             }
-            if let Some(text) = raw_str(message.content).filter(|t| !t.is_empty()) {
+            if let Some(text) = non_empty_str(message.content) {
                 out.push(Delta::text(text));
             }
         }
@@ -188,12 +187,7 @@ impl DialectState for OllamaState {
             for raw in &self.raw_tool_calls {
                 tool_calls.push(build_call(raw)?);
             }
-            let mut seen = std::collections::HashSet::new();
-            if !tool_calls.iter().all(|c| seen.insert(c.call_id.as_str())) {
-                return Err(ProviderError::Stream(
-                    "Ollama returned duplicate tool call IDs",
-                ));
-            }
+            ensure_unique_call_ids(&tool_calls, "Ollama returned duplicate tool call IDs")?;
         }
         let mut replay = None;
         if complete && (!self.thinking.is_empty() || !self.raw_tool_calls.is_empty()) {

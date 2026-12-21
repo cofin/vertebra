@@ -3,7 +3,7 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Self, TypedDict, final, type_check_only
 
-from vertebra._vertebra import ArrowCursor
+from vertebra._vertebra import ArrowCursor, RawJsonResponse, RawMsgPackResponse
 
 @type_check_only
 class DatabricksColumnSchema(TypedDict):
@@ -127,8 +127,8 @@ class SyncDatabricksCursor:
     def __exit__(
         self,
         exc_type: object = None,
-        exc_value: object = None,
-        traceback: object = None,
+        exc_val: object = None,
+        exc_tb: object = None,
     ) -> bool:
         """Close the cursor on context manager exit."""
     def __iter__(self) -> Self:
@@ -191,8 +191,8 @@ class AsyncDatabricksCursor:
     def __aexit__(
         self,
         exc_type: object = None,
-        exc_value: object = None,
-        traceback: object = None,
+        exc_val: object = None,
+        exc_tb: object = None,
     ) -> Awaitable[bool]:
         """Close the cursor on async context manager exit."""
     def __aiter__(self) -> Self:
@@ -278,6 +278,36 @@ class SyncDatabricksClient:
         query_timeout_ms: int | None = None,
     ) -> list[tuple[Any, ...]]:
         """Execute a query synchronously and return decoded row tuples."""
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        *,
+        parameters_json: str | None = None,
+        catalog: str | None = None,
+        schema: str | None = None,
+        query_timeout_ms: int | None = None,
+        status: int = 200,
+    ) -> RawJsonResponse: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        *,
+        parameters_json: str | None = None,
+        catalog: str | None = None,
+        schema: str | None = None,
+        query_timeout_ms: int | None = None,
+        status: int = 200,
+    ) -> RawMsgPackResponse: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        *,
+        parameters_json: str | None = None,
+        catalog: str | None = None,
+        schema: str | None = None,
+        query_timeout_ms: int | None = None,
+        status: int = 200,
+    ) -> RawJsonResponse | None: ...
     def fetch_dicts(
         self,
         sql: str,
@@ -405,6 +435,36 @@ class AsyncDatabricksClient:
         query_timeout_ms: int | None = None,
     ) -> Awaitable[list[tuple[Any, ...]]]:
         """Execute a query asynchronously and return decoded row tuples."""
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        *,
+        parameters_json: str | None = None,
+        catalog: str | None = None,
+        schema: str | None = None,
+        query_timeout_ms: int | None = None,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse]: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        *,
+        parameters_json: str | None = None,
+        catalog: str | None = None,
+        schema: str | None = None,
+        query_timeout_ms: int | None = None,
+        status: int = 200,
+    ) -> Awaitable[RawMsgPackResponse]: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        *,
+        parameters_json: str | None = None,
+        catalog: str | None = None,
+        schema: str | None = None,
+        query_timeout_ms: int | None = None,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse | None]: ...
     def fetch_dicts(
         self,
         sql: str,

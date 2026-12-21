@@ -20,40 +20,21 @@ from sqlspec.data_dictionary.dialects.oracle import (
 )
 from sqlspec.exceptions import (
     CheckViolationError,
-    ConnectionTimeoutError,
-    DatabaseConnectionError,
-    DataError,
     DeadlockError,
     DialectNotSupportedError,
     ForeignKeyViolationError,
-    IntegrityError,
     NotNullViolationError,
-    OperationalError,
-    OperationCancelledError,
-    PermissionDeniedError,
-    QueryTimeoutError,
     SerializationConflictError,
     SQLParsingError,
-    SQLSpecError,
     UniqueViolationError,
 )
 
-from vertebra._vertebra import (
-    ConnectionFailure,
-    DatabaseError,
-    GoogleCloudAuthError,
-    GoogleCloudError,
-    NotSupportedError,
-    PoolExhaustedError,
-    ProgrammingError,
-    QueryCancelledError,
-    SerializationFailure,
-)
-from vertebra._vertebra import DataError as NativeDataError
-from vertebra._vertebra import IntegrityError as NativeIntegrityError
-from vertebra._vertebra import NotFoundError as NativeNotFoundError
-from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.db.adapters.oracle.core import OracleCore
+from vertebra.extensions.sqlspec.driver._helpers import (
+    ensure_utc,
+    escape_sql_literal,
+    map_native_database_exception,
+)
 from vertebra.extensions.sqlspec.statement import native_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
@@ -181,83 +162,7 @@ def oracle_index_name(prefix: str, table_name: str, suffix: str) -> str:
     return clean[:30]
 
 
-def escape_oracle_literal(value: str) -> str:
-    """Escape single quotes for PL/SQL string embedding."""
-    return value.replace("'", "''")
-
-
-def map_native_database_exception(exc: BaseException) -> Exception | None:
-    """Map Vertebra native `DatabaseError` hierarchy exceptions to `sqlspec.exceptions.*`."""
-    if isinstance(exc, SQLSpecError):
-        return None
-    if not isinstance(exc, (DatabaseError, GoogleCloudError)):
-        return None
-
-    message = str(exc)
-    lower = message.lower()
-    sqlstate = str(getattr(exc, "sqlstate", "") or "").upper()
-
-    if (
-        isinstance(exc, GoogleCloudAuthError)
-        or sqlstate in {"42501", "28000", "28P01"}
-        or any(
-            token in lower
-            for token in ("permission denied", "unauthenticated", "forbidden", "access denied", "ora-01031")
-        )
-    ):
-        return PermissionDeniedError(message)
-
-    if isinstance(exc, QueryCancelledError) or any(
-        token in lower for token in ("cancelled", "canceled", "query was interrupted", "57014")
-    ):
-        return OperationCancelledError(message)
-
-    if (
-        isinstance(exc, SerializationFailure)
-        or sqlstate in {"40001", "40P01"}
-        or any(token in lower for token in ("deadlock", "serialization", "ora-00060", "ora-08177", "aborted"))
-    ):
-        if "deadlock" in lower or sqlstate == "40P01" or "ora-00060" in lower:
-            return DeadlockError(message)
-        return SerializationConflictError(message)
-
-    if isinstance(exc, NativeIntegrityError) or sqlstate.startswith("23"):
-        if "unique" in lower or "duplicate" in lower or sqlstate == "23505" or "ora-00001" in lower:
-            return UniqueViolationError(message)
-        if "foreign key" in lower or sqlstate == "23503" or "ora-02291" in lower or "ora-02292" in lower:
-            return ForeignKeyViolationError(message)
-        if "check constraint" in lower or sqlstate == "23514":
-            return CheckViolationError(message)
-        if "not null" in lower or "not-null" in lower or sqlstate == "23502":
-            return NotNullViolationError(message)
-        return IntegrityError(message)
-
-    if isinstance(exc, (ConnectionFailure, PoolExhaustedError)) or sqlstate.startswith("08"):
-        if "timeout" in lower or "timed out" in lower or "ora-12170" in lower:
-            return ConnectionTimeoutError(message)
-        return DatabaseConnectionError(message)
-
-    if isinstance(exc, (NativeDataError, NativeNotFoundError)) or sqlstate.startswith("22"):
-        return DataError(message)
-
-    if isinstance(exc, NotSupportedError):
-        return DialectNotSupportedError(message)
-
-    if isinstance(exc, NativeOperationalError) or "timeout" in lower or "deadline" in lower:
-        if any(token in lower for token in ("timeout", "timed out", "deadline", "57014")):
-            return QueryTimeoutError(message)
-        if "deadlock" in lower:
-            return DeadlockError(message)
-        if any(token in lower for token in ("connection", "refused", "unreachable", "reset by peer")):
-            return DatabaseConnectionError(message)
-        return OperationalError(message)
-
-    if isinstance(exc, ProgrammingError) or any(
-        token in lower for token in ("syntax", "parse error", "no such table", "does not exist", "undefined")
-    ):
-        return SQLParsingError(message)
-
-    return OperationalError(message)
+escape_oracle_literal = escape_sql_literal
 
 
 def build_oracle_statement_config(statement_config: StatementConfig | None = None) -> StatementConfig:
@@ -336,15 +241,8 @@ def oracle_row_value(row: Any, key: str, index: int = 0) -> Any:
 
 def oracle_ensure_utc(value: Any) -> datetime:
     """Normalize Oracle timestamp values or ISO strings into timezone-aware UTC `datetime`."""
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            return value.replace(tzinfo=UTC)
-        return value.astimezone(UTC)
-    if isinstance(value, str):
-        parsed = datetime.fromisoformat(value)
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=UTC)
-        return parsed.astimezone(UTC)
+    if isinstance(value, (datetime, str)):
+        return ensure_utc(value)
     return datetime.now(UTC)
 
 
@@ -507,10 +405,7 @@ class OracleSessionContextConfig:
             f"reset_package={self.reset_package!r}, reset_on_release={self.reset_on_release!r})"
         )
 
-    def __eq__(self, other: object) -> bool:
-        """Compare two `OracleSessionContextConfig` instances by value."""
-        if not isinstance(other, OracleSessionContextConfig):
-            return NotImplemented
+    def _scalar_fields(self) -> tuple[Any, ...]:
         return (
             self.client_identifier,
             self.module,
@@ -520,47 +415,25 @@ class OracleSessionContextConfig:
             self.time_zone,
             self.current_schema,
             self.transaction_priority,
-            self.nls_parameters,
-            self.contexts,
             self.reset_package,
             self.clear_identifier,
             self.clear_context_namespaces,
             self.reset_on_release,
-        ) == (
-            other.client_identifier,
-            other.module,
-            other.action,
-            other.ecid,
-            other.edition,
-            other.time_zone,
-            other.current_schema,
-            other.transaction_priority,
-            other.nls_parameters,
-            other.contexts,
-            other.reset_package,
-            other.clear_identifier,
-            other.clear_context_namespaces,
-            other.reset_on_release,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `OracleSessionContextConfig` instances by value."""
+        if not isinstance(other, OracleSessionContextConfig):
+            return NotImplemented
+        return (
+            self._scalar_fields() == other._scalar_fields()
+            and self.nls_parameters == other.nls_parameters
+            and self.contexts == other.contexts
         )
 
     def __hash__(self) -> int:
         """Compute hash over immutable scalar session context attributes."""
-        return hash(
-            (
-                self.client_identifier,
-                self.module,
-                self.action,
-                self.ecid,
-                self.edition,
-                self.time_zone,
-                self.current_schema,
-                self.transaction_priority,
-                self.reset_package,
-                self.clear_identifier,
-                self.clear_context_namespaces,
-                self.reset_on_release,
-            )
-        )
+        return hash(self._scalar_fields())
 
 
 def validate_sessionless_transaction_args(

@@ -421,3 +421,39 @@ def test_reflection_descriptors_handle_self_referential_and_mutually_recursive_s
     b_desc = pool.FindMessageTypeByName("vertebra.tree._MutualB")
     assert a_desc.fields_by_name["other"].message_type.full_name == "vertebra.tree._MutualB"
     assert b_desc.fields_by_name["back"].message_type.full_name == "vertebra.tree._MutualA"
+
+
+async def test_health_watch_queue_bounds_rapid_updates_and_delivers_latest_plus_shutdown() -> None:
+    """500 rapid set_status calls stay bounded at <= 64 entries and deliver latest status plus clean shutdown."""
+
+    @grpc_method(service="CatalogService", package="vertebra.catalog")
+    async def search(req: _CatalogReq) -> _CatalogResp:
+        _ = req
+        return _CatalogResp(items=[])
+
+    plugin = GrpcPlugin(handlers=[search], health=True)
+    health = plugin.health_service
+    assert health is not None
+
+    service_name = "vertebra.catalog.CatalogService"
+    req = health_pb2.HealthCheckRequest(service=service_name)
+    stream = health.watch_stream(req)
+    first = await anext(stream)
+    assert first.status == health_pb2.HealthCheckResponse.SERVING
+    assert health.active_watchers == 1
+
+    serving = int(health_pb2.HealthCheckResponse.SERVING)
+    not_serving = int(health_pb2.HealthCheckResponse.NOT_SERVING)
+    for idx in range(500):
+        health.set_status(service_name, not_serving if idx % 2 == 0 else serving)
+
+    watcher_queues = [q for svc, q in health._watchers if svc == service_name]
+    assert len(watcher_queues) == 1
+    assert watcher_queues[0].qsize() <= 64
+
+    health.shutdown()
+    assert health.active_watchers == 0
+
+    drained = [item.status async for item in stream]
+    assert len(drained) <= 64
+    assert drained[-1] == not_serving

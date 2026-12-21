@@ -201,6 +201,14 @@ class _DataFusionConfigMixin(_AdapterLifecycleMixin):
         namespace = cast("dict[str, Any]", cast("Any", super()).get_signature_namespace())
         return self._update_signature_namespace(namespace, self._SIGNATURE_NAMESPACE_TYPES)
 
+    def _detach_pool_finalizer(self) -> None:
+        adapter: Any = self
+        stale_fin = adapter._pool_finalizer
+        adapter._pool_finalizer = None
+        if stale_fin is not None:
+            stale_fin.detach()
+        adapter._pool_is_shared = False
+
     def _build_datafusion_engine(self) -> DataFusionEngine:
         """Construct a configured `DataFusionEngine`, enable `information_schema`, and register sources."""
         engine = DataFusionEngine(self.driver_config)
@@ -259,33 +267,15 @@ class _DataFusionConfigMixin(_AdapterLifecycleMixin):
                 filtered_kwargs[key] = value
                 raw_conn[key] = value
 
-        raw_tables = filtered_kwargs.pop("tables", None)
-        if raw_tables is None:
-            raw_tables = raw_conn.pop("tables", None)
-        else:
-            raw_conn.pop("tables", None)
-        if raw_tables is None:
-            raw_tables = features.get("tables")
-        tables = coerce_table_registrations(raw_tables)
-
-        raw_arrow_tables = filtered_kwargs.pop("arrow_tables", None)
-        if raw_arrow_tables is None:
-            raw_arrow_tables = raw_conn.pop("arrow_tables", None)
-        else:
-            raw_conn.pop("arrow_tables", None)
-        if raw_arrow_tables is None:
-            raw_arrow_tables = features.get("arrow_tables")
-        arrow_tables = _normalize_mapping_option("arrow_tables", raw_arrow_tables)
-
-        raw_object_stores = filtered_kwargs.pop("object_stores", None)
-        if raw_object_stores is None:
-            raw_object_stores = raw_conn.pop("object_stores", None)
-        else:
-            raw_conn.pop("object_stores", None)
-        if raw_object_stores is None:
-            raw_object_stores = features.get("object_stores")
+        tables = coerce_table_registrations(_pop_registration_option(filtered_kwargs, raw_conn, features, "tables"))
+        arrow_tables = _normalize_mapping_option(
+            "arrow_tables", _pop_registration_option(filtered_kwargs, raw_conn, features, "arrow_tables")
+        )
         object_stores = cast(
-            "dict[str, SyncObjectStore]", _normalize_mapping_option("object_stores", raw_object_stores)
+            "dict[str, SyncObjectStore]",
+            _normalize_mapping_option(
+                "object_stores", _pop_registration_option(filtered_kwargs, raw_conn, features, "object_stores")
+            ),
         )
 
         build_conn = {
@@ -338,11 +328,7 @@ class DataFusionSyncConfig(
 
     def _create_pool(self) -> DataFusionEngine:
         """Instantiate an unpooled `DataFusionEngine` configured with information schema and sources."""
-        stale_fin = self._pool_finalizer
-        self._pool_finalizer = None
-        if stale_fin is not None:
-            stale_fin.detach()
-        self._pool_is_shared = False
+        self._detach_pool_finalizer()
         return self._build_datafusion_engine()
 
 
@@ -368,23 +354,28 @@ class DataFusionAsyncConfig(
         """Acquire and cache the configured `DataFusionEngine` synchronously."""
         if self.connection_instance is not None:
             return self.connection_instance
-        stale_fin = self._pool_finalizer
-        self._pool_finalizer = None
-        if stale_fin is not None:
-            stale_fin.detach()
+        self._detach_pool_finalizer()
         engine = self._build_datafusion_engine()
-        self._pool_is_shared = False
         self.connection_instance = engine
         return engine
 
     async def _create_pool(self) -> DataFusionEngine:
         """Instantiate an unpooled `DataFusionEngine` configured with information schema and sources."""
-        stale_fin = self._pool_finalizer
-        self._pool_finalizer = None
-        if stale_fin is not None:
-            stale_fin.detach()
-        self._pool_is_shared = False
+        self._detach_pool_finalizer()
         return await run_sync(self._build_datafusion_engine)
+
+
+def _pop_registration_option(
+    filtered_kwargs: dict[str, Any],
+    raw_conn: dict[str, Any],
+    features: Mapping[str, Any],
+    key: str,
+) -> Any:
+    raw = filtered_kwargs.pop(key, None)
+    conn_val = raw_conn.pop(key, None)
+    if raw is not None:
+        return raw
+    return conn_val if conn_val is not None else features.get(key)
 
 
 def _normalize_mapping_option(name: str, value: Any) -> dict[str, Any]:

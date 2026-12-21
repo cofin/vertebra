@@ -3,11 +3,12 @@
 import asyncio
 import inspect
 import logging
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import msgspec
 
+from vertebra.framework.di.core import inspect_callable_bindings, unwrap_optional_type
 from vertebra.framework.queues.backends.sql import _SqlQueueBackendBase
 from vertebra.framework.queues.base import (
     QueueReserveIdentityCapable,
@@ -16,14 +17,17 @@ from vertebra.framework.queues.base import (
     UniqueBy,
     UniqueUntil,
 )
+from vertebra.framework.queues.events import TaskExecutionContext
 
 if TYPE_CHECKING:
     from vertebra.framework.queues.service.core import QueueService
 
 __all__ = (
     "_ClaimIdCapable",
+    "_TaskInspectionMeta",
     "build_payload_signature",
     "check_local_identity_sync",
+    "get_task_inspection_meta",
     "record_identity_sync",
     "release_terminal_identity",
     "reserve_identity_async",
@@ -49,10 +53,11 @@ def check_local_identity_sync(
     key = envelope.idempotency_key
     if key is None:
         return None
-    owner = service._forever_identities.get(key)
-    if owner is not None or (unique_by is None and unique_until != "forever"):
-        return owner
-    return service._active_identities.get(key)
+    with service._identity_lock:
+        owner = service._forever_identities.get(key)
+        if owner is not None or (unique_by is None and unique_until != "forever"):
+            return owner
+        return service._active_identities.get(key)
 
 
 def reserve_identity_sync(
@@ -130,7 +135,8 @@ async def reserve_identity_async(
 
 def resolve_existing_owner_sync(service: "QueueService", key: str, envelope: TaskEnvelope) -> TaskEnvelope:
     """Use the stored owner ID when another producer holds the reservation."""
-    cached = service._forever_identities.get(key) or service._active_identities.get(key)
+    with service._identity_lock:
+        cached = service._forever_identities.get(key) or service._active_identities.get(key)
     if cached is not None:
         return cached
     store = getattr(service._backend, "sync_store", None) or getattr(service._backend, "store", None)
@@ -144,7 +150,8 @@ def resolve_existing_owner_sync(service: "QueueService", key: str, envelope: Tas
 
 async def resolve_existing_owner_async(service: "QueueService", key: str, envelope: TaskEnvelope) -> TaskEnvelope:
     """Use the stored owner ID when another producer holds the reservation."""
-    cached = service._forever_identities.get(key) or service._active_identities.get(key)
+    with service._identity_lock:
+        cached = service._forever_identities.get(key) or service._active_identities.get(key)
     if cached is not None:
         return cached
     store = getattr(service._backend, "store", None)
@@ -255,6 +262,62 @@ async def reset_backend_identity_async(service: "QueueService", key: str, task_i
                 key,
                 task_id,
             )
+
+
+class _TaskInspectionMeta(msgspec.Struct, frozen=True, kw_only=True):
+    """Cached DI parameter, payload signature, and callable binding metadata for a task callable."""
+
+    di_params: frozenset[str]
+    payload_sig: inspect.Signature
+    has_positional_special: bool
+    bindings: tuple[Any, ...]
+    runtime_context_params: tuple[tuple[str, Literal["envelope", "context"]], ...]
+    has_di_or_context: bool
+
+
+def get_task_inspection_meta(
+    service: "QueueService",
+    fn: Callable[..., Any],
+    di_plugins: Sequence[Any] = (),
+) -> _TaskInspectionMeta:
+    """Return cached DI parameter, payload signature, and callable binding metadata for ``fn``."""
+    cache_key = (fn, tuple(id(plugin) for plugin in di_plugins))
+    with service._di_lock:
+        cached = service._task_inspection_cache.get(cache_key)
+        if isinstance(cached, _TaskInspectionMeta):
+            return cached
+    bindings = tuple(inspect_callable_bindings(fn, di_plugins=di_plugins))
+    di_params_set: set[str] = set()
+    runtime_ctx_params: list[tuple[str, Literal["envelope", "context"]]] = []
+    for binding in bindings:
+        if binding.is_variadic:
+            continue
+        candidate = unwrap_optional_type(binding.annotation)
+        if candidate is TaskEnvelope:
+            di_params_set.add(binding.name)
+            runtime_ctx_params.append((binding.name, "envelope"))
+        elif candidate is TaskExecutionContext or binding.name == "_task_context":
+            di_params_set.add(binding.name)
+            runtime_ctx_params.append((binding.name, "context"))
+        elif binding.marker is not None:
+            di_params_set.add(binding.name)
+    di_params = frozenset(di_params_set)
+    payload_sig = build_payload_signature(fn, di_params)
+    has_positional_special = any(
+        p.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.POSITIONAL_ONLY}
+        for p in payload_sig.parameters.values()
+    )
+    meta = _TaskInspectionMeta(
+        di_params=di_params,
+        payload_sig=payload_sig,
+        has_positional_special=has_positional_special,
+        bindings=bindings,
+        runtime_context_params=tuple(runtime_ctx_params),
+        has_di_or_context=bool(di_params),
+    )
+    with service._di_lock:
+        service._task_inspection_cache[cache_key] = meta
+    return meta
 
 
 def build_payload_signature(fn: Callable[..., Any], di_params: frozenset[str]) -> inspect.Signature:

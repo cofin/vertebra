@@ -3,7 +3,9 @@
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use thiserror::Error;
-use vertebra_db::py_errors::{instantiate_db_exc, resolve_db_exceptions};
+use vertebra_db::py_errors::{
+    SqlStateCategory, classify_sqlstate, instantiate_db_exc, resolve_db_exceptions,
+};
 
 /// Canonical Vertebra database exception category for a MySQL or MariaDB failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,23 +64,25 @@ pub fn classify_mysql_error(errno: u16, sqlstate: Option<&str>) -> MySQLErrorKin
     }
 
     if let Some(state) = sqlstate {
-        if state == "40001" {
-            return MySQLErrorKind::SerializationFailure;
-        }
         if state == "70100" || state == "HY008" {
             return MySQLErrorKind::QueryCancelled;
-        }
-        if state.starts_with("23") {
-            return MySQLErrorKind::IntegrityError;
         }
         if state.starts_with("08") {
             return MySQLErrorKind::ConnectionFailure;
         }
-        if state.starts_with("22") {
-            return MySQLErrorKind::DataError;
-        }
-        if state.starts_with("42") || state.starts_with("28") {
+        if state.starts_with("28") {
             return MySQLErrorKind::ProgrammingError;
+        }
+        match classify_sqlstate(state) {
+            SqlStateCategory::SerializationFailure if state == "40001" => {
+                return MySQLErrorKind::SerializationFailure;
+            }
+            SqlStateCategory::Integrity => return MySQLErrorKind::IntegrityError,
+            SqlStateCategory::Data => return MySQLErrorKind::DataError,
+            SqlStateCategory::Programming if state.starts_with("42") => {
+                return MySQLErrorKind::ProgrammingError;
+            }
+            _ => {}
         }
     }
 

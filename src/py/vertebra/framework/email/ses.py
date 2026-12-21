@@ -19,8 +19,6 @@ from vertebra.utils.module_loader import import_optional_attr
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from vertebra.framework.email.base import EmailConfig, EmailMessage
 
 __all__ = ("SESEmailTransport",)
@@ -39,11 +37,8 @@ class SESEmailTransport(_RetryableRestTransport):
     ) -> None:
         """Initialize SES v2 transport."""
         super().__init__(config, "ses", client=client)
-        if config.api_base_url:
-            base = config.api_base_url.rstrip("/")
-            self._endpoint_url = f"{base}/v2/email/outbound-emails"
-        else:
-            self._endpoint_url = f"https://email.{config.aws_region}.amazonaws.com/v2/email/outbound-emails"
+        base = (config.api_base_url or f"https://email.{config.aws_region}.amazonaws.com").rstrip("/")
+        self._endpoint_url = f"{base}/v2/email/outbound-emails"
         self._smtp_helper = SMTPEmailTransport(config)
 
     async def send(
@@ -65,21 +60,7 @@ class SESEmailTransport(_RetryableRestTransport):
 
         data = decode_json(resp.body)
         raw_dict = data if isinstance(data, dict) else {}
-        msg_id = str(raw_dict.get("MessageId") or uuid.uuid4().hex)
-        return EmailReceipt(
-            message_id=msg_id,
-            provider="ses",
-            accepted_recipients=tuple(message.to),
-            raw_response=raw_dict,
-        )
-
-    async def send_batch(self, messages: "Sequence[EmailMessage]") -> list[EmailReceipt]:
-        """Dispatch multiple messages sequentially."""
-        receipts: list[EmailReceipt] = []
-        for msg in messages:
-            receipt = await self.send(msg)
-            receipts.append(receipt)
-        return receipts
+        return self._build_receipt(message, raw_dict, str(raw_dict.get("MessageId") or uuid.uuid4().hex))
 
     def _build_payload(self, message: "EmailMessage") -> dict[str, Any]:
         """Convert EmailMessage into SES v2 outbound email request payload."""
@@ -201,23 +182,14 @@ class SESEmailTransport(_RetryableRestTransport):
             f"{hashlib.sha256(canonical_request.encode()).hexdigest()}"
         )
 
-        k_date = hmac.new(
-            f"AWS4{secret_key}".encode(),
-            datestamp.encode(),
-            hashlib.sha256,
-        ).digest()
-        k_region = hmac.new(
-            k_date,
-            self._config.aws_region.encode(),
-            hashlib.sha256,
-        ).digest()
-        k_service = hmac.new(k_region, b"ses", hashlib.sha256).digest()
-        k_signing = hmac.new(k_service, b"aws4_request", hashlib.sha256).digest()
-        signature = hmac.new(
-            k_signing,
-            string_to_sign.encode(),
-            hashlib.sha256,
-        ).hexdigest()
+        def _sign(key: bytes, msg: str) -> bytes:
+            return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+        k_date = _sign(f"AWS4{secret_key}".encode(), datestamp)
+        k_region = _sign(k_date, self._config.aws_region)
+        k_service = _sign(k_region, "ses")
+        k_signing = _sign(k_service, "aws4_request")
+        signature = hmac.new(k_signing, string_to_sign.encode(), hashlib.sha256).hexdigest()
 
         auth_header = (
             f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, "

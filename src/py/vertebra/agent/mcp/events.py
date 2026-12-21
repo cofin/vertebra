@@ -7,7 +7,6 @@ import contextlib
 import hmac
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
-from copy import deepcopy
 from datetime import UTC, datetime
 from secrets import token_bytes, token_urlsafe
 from threading import Lock
@@ -21,6 +20,7 @@ from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, INVALID_REQUEST, JSONRPCError, JSONRPCException
 from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionMethod
+from vertebra.agent.mcp.middleware import _clone_json
 from vertebra.agent.mcp.models import SUPPORTED_PROTOCOL_VERSIONS
 from vertebra.agent.mcp.protocol import MCPParameterHeaders, compile_mcp_parameter_headers
 from vertebra.utils.serializers import encode_json_sorted
@@ -277,7 +277,7 @@ class _MemoryEventSubscription:
             sequence, event = item
             pos = self._source._position(sequence)
             if self._source._matches is not None and not self._source._matches(
-                deepcopy(event), self._arguments, self._context
+                _clone_event(event), self._arguments, self._context
             ):
                 self._position = pos
                 continue
@@ -338,7 +338,7 @@ class MemoryEventSource:
         if not event.event_id or event.timestamp.utcoffset() is None or not isinstance(raw_data, dict):
             msg = "Events require an ID, a timezone-aware timestamp, and an object payload"
             raise ValueError(msg)
-        stored = deepcopy(event)
+        stored = _clone_event(event)
         with self._lock:
             if stored.event_id in self._ids:
                 return False
@@ -350,7 +350,7 @@ class MemoryEventSource:
             self._ids.add(stored.event_id)
             subscribers = tuple(self._subscribers)
         for subscriber in subscribers:
-            subscriber._push(seq, deepcopy(stored))
+            subscriber._push(seq, _clone_event(stored))
         return True
 
     async def poll(
@@ -392,7 +392,7 @@ class MemoryEventSource:
         for sequence, event in snapshot:
             if sequence <= prior:
                 continue
-            if self._matches is not None and not self._matches(deepcopy(event), arguments, context):
+            if self._matches is not None and not self._matches(_clone_event(event), arguments, context):
                 end = sequence
                 continue
             if (
@@ -406,7 +406,7 @@ class MemoryEventSource:
             if len(events) == max_events:
                 has_more = True
                 break
-            events.append(deepcopy(event))
+            events.append(_clone_event(event))
             end = sequence
         return EventPoll(
             events=tuple(events),
@@ -457,7 +457,7 @@ class MemoryEventSource:
                 for sequence, event in snapshot:
                     if sequence <= prior:
                         continue
-                    if self._matches is not None and not self._matches(deepcopy(event), arguments, context):
+                    if self._matches is not None and not self._matches(_clone_event(event), arguments, context):
                         end = sequence
                         continue
                     if (
@@ -468,7 +468,7 @@ class MemoryEventSource:
                         end = sequence
                         truncated = True
                         continue
-                    backlog.append((sequence, deepcopy(event)))
+                    backlog.append((sequence, _clone_event(event)))
                     end = sequence
                 start_seq = max(prior, retention_floor) if backlog else end
                 subscriber._set_initial_state(self._position(start_seq), truncated=truncated, backlog=backlog)
@@ -572,7 +572,7 @@ class EventsBinding:
             if not name.strip() or name != event.name or not callable(getattr(source, "poll", None)):
                 msg = "Each registered event requires a name and an implemented poll source"
                 raise ValueError(msg)
-            self._sources[name] = (deepcopy(event), source)
+            self._sources[name] = (_clone_event_type(event), source)
             self._arguments_headers[name] = compile_mcp_parameter_headers(event.input_schema)
         self._has_push_sources = any(_supports_push(source) for _, source in self._sources.values())
         self._authorize = authorize
@@ -617,8 +617,8 @@ class EventsBinding:
         events = [
             {
                 "name": event.name,
-                "inputSchema": deepcopy(event.input_schema),
-                "payloadSchema": deepcopy(event.payload_schema),
+                "inputSchema": _clone_json(event.input_schema),
+                "payloadSchema": _clone_json(event.payload_schema),
                 "delivery": ["poll", "push"] if _supports_push(source) else ["poll"],
                 **({"description": event.description} if event.description is not None else {}),
             }
@@ -817,6 +817,18 @@ _INVALID_CURSOR = "Invalid event cursor for this subscription"
 _NOT_FOUND = -32023
 _FORBIDDEN = -32024
 _MAX_CURSOR_SIZE = 8192
+
+
+def _clone_event(event: EventOccurrence) -> EventOccurrence:
+    return msgspec.structs.replace(event, data=_clone_json(event.data))
+
+
+def _clone_event_type(event: EventType) -> EventType:
+    return msgspec.structs.replace(
+        event,
+        input_schema=_clone_json(event.input_schema),
+        payload_schema=_clone_json(event.payload_schema),
+    )
 
 
 def _supports_push(source: EventSource) -> bool:

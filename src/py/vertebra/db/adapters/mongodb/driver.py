@@ -97,15 +97,29 @@ class _MongoDBDriverBase(CommonDriverMixin[MongoDBConfig]):
         if not isinstance(command, (bytes, bytearray, memoryview)):
             msg = f"Raw MongoDB command must be bytes, got {type(command).__name__!r}"
             raise DataError(msg)
-        buf = bytes(command)
-        length = len(buf)
-        if length < _MIN_BSON_DOC_SIZE or length > _MAX_BSON_DOC_SIZE:
-            msg = f"Malformed raw BSON command length: {length} bytes"
-            raise DataError(msg)
-        declared = int.from_bytes(buf[:4], "little", signed=True)
-        if declared != length or buf[-1] != 0:
-            msg = f"Malformed raw BSON command frame (declared={declared}, actual={length})"
-            raise DataError(msg)
+        with memoryview(command) as raw_view:
+            cast_view: memoryview | None = None
+            try:
+                if raw_view.format == "B" and raw_view.ndim == 1:
+                    view = raw_view
+                else:
+                    try:
+                        cast_view = raw_view.cast("B")
+                    except TypeError as exc:
+                        msg = f"Malformed raw BSON command buffer: {exc}"
+                        raise DataError(msg) from exc
+                    view = cast_view
+                length = view.nbytes
+                if length < _MIN_BSON_DOC_SIZE or length > _MAX_BSON_DOC_SIZE:
+                    msg = f"Malformed raw BSON command length: {length} bytes"
+                    raise DataError(msg)
+                declared = int.from_bytes(view[:4], "little", signed=True)
+                if declared != length or view[-1] != 0:
+                    msg = f"Malformed raw BSON command frame (declared={declared}, actual={length})"
+                    raise DataError(msg)
+            finally:
+                if cast_view is not None:
+                    cast_view.release()
 
 
 _MIN_BSON_DOC_SIZE: Final[int] = 5

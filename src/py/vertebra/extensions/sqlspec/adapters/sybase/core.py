@@ -2,7 +2,6 @@
 
 import re
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
 from typing import Any, Final
 
 from sqlspec.core import DriverParameterProfile, ParameterStyle, StatementConfig
@@ -34,6 +33,12 @@ from vertebra._vertebra import QueryCancelledError as NativeQueryCancelledError
 from vertebra._vertebra import SerializationFailure as NativeSerializationFailure
 from vertebra.db.adapters.sybase.config import SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
+from vertebra.extensions.sqlspec.driver._helpers import (
+    URL_ALIAS_KEYS,
+    ensure_utc,
+    escape_sql_literal,
+    extract_url_alias,
+)
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
@@ -156,11 +161,6 @@ def quote_bracket_identifier(identifier: str) -> str:
     return f"[{cleaned.replace(']', ']]')}]"
 
 
-def escape_sql_literal(value: str) -> str:
-    """Escape single quotes inside a Sybase ASE string literal."""
-    return value.replace("'", "''")
-
-
 def split_schema_and_table(identifier: str, *, default_schema: str = "dbo") -> tuple[str, str]:
     """Split a Sybase ASE table name into unquoted ``(schema, table)`` components."""
     cleaned = identifier.strip()
@@ -202,12 +202,7 @@ def sybase_row_value(row: Any, column: str, index: int = 0) -> Any:
     return getattr(row, column, None)
 
 
-def sybase_ensure_utc(value: datetime | str) -> datetime:
-    """Normalize a ``datetime`` or ISO-8601 string from Sybase ASE into a UTC-aware ``datetime``."""
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    parsed = datetime.fromisoformat(value)
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+sybase_ensure_utc = ensure_utc
 
 
 def extract_sybase_error_number(exc: BaseException | None) -> int | None:
@@ -293,11 +288,9 @@ def build_connection_config(
             for extra_key, extra_val in raw_extra.items():
                 merged.setdefault(str(extra_key), extra_val)
 
-    raw_url = merged.pop("url", None)
-    raw_dsn = merged.pop("dsn", None)
-    raw_conninfo = merged.pop("conninfo", None)
-    raw_conn_str = merged.pop("connection_string", None)
-    url = raw_url or raw_dsn or raw_conninfo or raw_conn_str
+    url = extract_url_alias(merged)
+    for alias in URL_ALIAS_KEYS:
+        merged.pop(alias, None)
 
     _normalize_sybase_aliases(merged)
     merged.pop("share_pool", None)

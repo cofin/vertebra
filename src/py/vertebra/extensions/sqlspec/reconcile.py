@@ -211,6 +211,12 @@ def _resolve_extension_targets(
         merged = dict(cfg_ext.get(runner_ext, {}))
         if not any(name in ctx_ext for name in _KNOWN_EXTENSIONS):
             merged.update({key: val for key, val in ctx_ext.items() if key != "extension"})
+        elif runner_ext in ctx_ext:
+            nested = ctx_ext[runner_ext]
+            if not isinstance(nested, Mapping):
+                msg = f"Extension '{runner_ext}' configuration must be a mapping."
+                raise MigrationError(msg)
+            merged.update(nested)
         if merged:
             mode = resolve_extension_migration_mode(None, merged, extension_name=runner_ext)
             if mode != "reconcile":

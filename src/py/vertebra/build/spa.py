@@ -61,7 +61,37 @@ _SCRIPT_SRC_RE = re.compile(
 _CROSS_DEVICE_ERRNOS = frozenset({errno.EXDEV, errno.EBUSY})
 _BUN_DRIVER = r"""
 import { dirname, relative, resolve } from "node:path";
-const { entry, outdir, assetBase, sdk, minify, workers = {} } = await Bun.stdin.json();
+const { entry, outdir, assetBase, sdk, minify, workers = [], serviceWorkers = [] } = await Bun.stdin.json();
+const sdkPlugin = { name: "vertebra-client", setup(build) {
+  build.onResolve({ filter: /^@vertebra\/client(?:\/|$)/ }, ({ path }) =>
+    Object.hasOwn(sdk, path) ? { path: sdk[path] } : undefined);
+}};
+const workerUrls = {};
+const workerResults = [];
+for (const item of workers) {
+  const res = await Bun.build({
+    entrypoints: [item.entry], outdir: item.outdir, target: "browser", format: "esm",
+    splitting: false, minify, env: "disable", metafile: true,
+    publicPath: item.publicPath,
+    naming: { entry: "[name].[ext]", chunk: "[name]-[hash].[ext]", asset: "[name]-[hash].[ext]" },
+    loader: { ".wasm": "file" },
+    plugins: [sdkPlugin],
+  });
+  if (!res.success) {
+    throw new Error(res.logs.map((log) => log.message).join("\n") || "Worker bundle failed");
+  }
+  const entryPaths = res.outputs.filter(({ kind }) => kind === "entry-point").map(({ path }) => relative(item.outdir, path));
+  const allPaths = res.outputs.map(({ path }) => relative(item.outdir, path));
+  let relPath = item.baseRel;
+  if (item.useHash && entryPaths.length === 1) {
+    const data = await Bun.file(resolve(item.outdir, entryPaths[0])).arrayBuffer();
+    const digest = new Bun.CryptoHasher("sha256").update(data).digest("hex").slice(0, 8);
+    const hashedName = `${item.baseStem}-${digest}${item.baseSuffix}`;
+    relPath = item.baseDir ? `${item.baseDir}/${hashedName}` : hashedName;
+  }
+  workerUrls[item.resolvedKey] = `${assetBase}${relPath}`;
+  workerResults.push({ entry: entryPaths, paths: allPaths, relPath });
+}
 const workerExts = ["", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs"];
 const tsSwaps = { ".js": [".ts", ".tsx"], ".mjs": [".mts"], ".jsx": [".tsx"] };
 const candidatesFor = (spec) => {
@@ -82,11 +112,8 @@ const loaderFor = (filePath) => {
   if (filePath.endsWith(".jsx")) return "jsx";
   return "js";
 };
-const plugins = [{ name: "vertebra-client", setup(build) {
-  build.onResolve({ filter: /^@vertebra\/client(?:\/|$)/ }, ({ path }) =>
-    Object.hasOwn(sdk, path) ? { path: sdk[path] } : undefined);
-}}];
-if (Object.keys(workers).length > 0) {
+const plugins = [sdkPlugin];
+if (Object.keys(workerUrls).length > 0) {
   plugins.push({ name: "vertebra-worker-urls", setup(build) {
     build.onLoad({ filter: /\.(?:[cm]?[jt]sx?)$/ }, async ({ path }) => {
       const source = await Bun.file(path).text();
@@ -96,10 +123,10 @@ if (Object.keys(workers).length > 0) {
       const rewritten = source.replace(workerUrlRe, (match, _quote, spec) => {
         for (const relativeCandidate of candidatesFor(spec)) {
           const candidate = resolve(baseDir, relativeCandidate);
-          if (Object.hasOwn(workers, candidate)) {
+          if (Object.hasOwn(workerUrls, candidate)) {
             changed = true;
             rewrittenWorkers.add(candidate);
-            return `new URL(${JSON.stringify(workers[candidate])}, import.meta.url)`;
+            return `new URL(${JSON.stringify(workerUrls[candidate])}, import.meta.url)`;
           }
         }
         return match;
@@ -120,51 +147,27 @@ if (!result.success) {
   throw new Error(result.logs.map((item) => item.message).join("\n") || "Static SPA bundle failed");
 }
 if (!result.metafile) throw new Error("Static SPA builds require Bun's bundler metafile support");
+const serviceWorkerResults = [];
+for (const item of serviceWorkers) {
+  const res = await Bun.build({
+    entrypoints: [item.entry], outdir: item.outdir, target: "browser", format: "esm",
+    splitting: false, minify, env: "disable",
+    naming: { entry: "[name].[ext]", chunk: "[name]-[hash].[ext]", asset: "[name]-[hash].[ext]" },
+    plugins: [sdkPlugin],
+  });
+  if (!res.success) {
+    throw new Error(res.logs.map((log) => log.message).join("\n") || "Service worker bundle failed");
+  }
+  const entries = res.outputs.filter(({ kind }) => kind === "entry-point").map(({ path }) => relative(item.outdir, path));
+  serviceWorkerResults.push({ entry: entries });
+}
 console.log(JSON.stringify({
   entry: result.outputs.filter(({ kind }) => kind === "entry-point").map(({ path }) => relative(outdir, path)),
   paths: result.outputs.map(({ path }) => relative(outdir, path)),
   graph: result.metafile.outputs,
   rewrittenWorkers: Array.from(rewrittenWorkers),
-}));
-"""
-_SW_BUN_DRIVER = """
-import { relative } from "node:path";
-const { entry, outdir, sdk, minify } = await Bun.stdin.json();
-const result = await Bun.build({
-  entrypoints: [entry], outdir, target: "browser", format: "esm",
-  splitting: false, minify, env: "disable",
-  naming: { entry: "[name].[ext]", chunk: "[name]-[hash].[ext]", asset: "[name]-[hash].[ext]" },
-  plugins: [{ name: "vertebra-client", setup(build) {
-    build.onResolve({ filter: /^@vertebra\\/client(?:\\/|$)/ }, ({ path }) =>
-      Object.hasOwn(sdk, path) ? { path: sdk[path] } : undefined);
-  }}],
-});
-if (!result.success) {
-  throw new Error(result.logs.map((item) => item.message).join("\\n") || "Service worker bundle failed");
-}
-const entries = result.outputs.filter(({ kind }) => kind === "entry-point").map(({ path }) => relative(outdir, path));
-console.log(JSON.stringify({ entry: entries }));
-"""
-_WORKER_BUN_DRIVER = r"""
-import { relative } from "node:path";
-const { entry, outdir, publicPath, sdk, minify } = await Bun.stdin.json();
-const result = await Bun.build({
-  entrypoints: [entry], outdir, target: "browser", format: "esm",
-  splitting: false, minify, env: "disable", metafile: true,
-  publicPath,
-  naming: { entry: "[name].[ext]", chunk: "[name]-[hash].[ext]", asset: "[name]-[hash].[ext]" },
-  loader: { ".wasm": "file" },
-  plugins: [{ name: "vertebra-client", setup(build) {
-    build.onResolve({ filter: /^@vertebra\/client(?:\/|$)/ }, ({ path }) =>
-      Object.hasOwn(sdk, path) ? { path: sdk[path] } : undefined);
-  }}],
-});
-if (!result.success) {
-  throw new Error(result.logs.map((item) => item.message).join("\n") || "Worker bundle failed");
-}
-console.log(JSON.stringify({
-  entry: result.outputs.filter(({ kind }) => kind === "entry-point").map(({ path }) => relative(outdir, path)),
-  paths: result.outputs.map(({ path }) => relative(outdir, path)),
+  workers: workerResults,
+  serviceWorkers: serviceWorkerResults,
 }));
 """
 
@@ -249,41 +252,17 @@ def export_static_spa(
         stage.mkdir()
         client = sdk_client if sdk_client is not None else ImportMapGenerator.sync_wheel_client(scratch)
         aliases = _sdk_aliases(client)
-        compiled_workers: list[_CompiledWorker] = []
-        worker_urls: dict[str, str] = {}
-        hashed_worker_sources: dict[str, tuple[BuildEntryConfig, str]] = {}
-        seen_worker_outputs: set[str] = set()
-        for idx, (worker_cfg, worker_source) in enumerate(worker_entries):
-            compiled = _compile_worker(
-                bun,
-                bundle_cwd,
-                worker_cfg,
-                worker_source,
-                scratch,
-                asset_base,
-                aliases,
-                minify=not development,
-                index=idx,
-                env=bun_env,
-            )
-            if compiled.rel_path in seen_worker_outputs:
-                raise ValueError(f"Worker output collides with another worker output: {compiled.rel_path}")
-            seen_worker_outputs.add(compiled.rel_path)
-            compiled_workers.append(compiled)
-            resolved_worker_key = str(worker_source.resolve())
-            worker_urls[resolved_worker_key] = f"{asset_base}{compiled.rel_path}"
-            use_hash = worker_cfg.hash if worker_cfg.hash is not None else (worker_cfg.output is None)
-            if use_hash:
-                hashed_worker_sources[resolved_worker_key] = (worker_cfg, compiled.rel_path)
-        manifest, rewritten_workers = _bundle(
+        manifest, compiled_workers, sw_outputs, rewritten_workers, hashed_worker_sources = _bundle_batch(
             bun,
             bundle_cwd,
             source,
             stage,
+            scratch,
             asset_base,
             aliases,
+            worker_entries=worker_entries,
+            sw_entries=sw_entries,
             minify=not development,
-            workers=worker_urls,
             env=bun_env,
         )
         for worker_key, (worker_cfg, rel_path) in hashed_worker_sources.items():
@@ -294,24 +273,13 @@ def export_static_spa(
                     worker_cfg.src,
                     rel_path,
                 )
-        if compiled_workers or sw_entries:
+        if compiled_workers or sw_outputs:
             merged_entries = dict(manifest.entries)
             for compiled in compiled_workers:
                 worker_key, worker_entry = _stage_worker(compiled, stage)
                 merged_entries[worker_key] = worker_entry
-            for idx, (sw_cfg, sw_source) in enumerate(sw_entries):
-                sw_key, sw_entry = _bundle_service_worker(
-                    bun,
-                    bundle_cwd,
-                    sw_cfg,
-                    sw_source,
-                    stage,
-                    scratch,
-                    aliases,
-                    minify=not development,
-                    index=idx,
-                    env=bun_env,
-                )
+            for sw_cfg, rel_path, sw_stage, emitted_file in sw_outputs:
+                sw_key, sw_entry = _stage_service_worker(sw_cfg, rel_path, sw_stage, emitted_file, stage)
                 merged_entries[sw_key] = sw_entry
             manifest = AssetManifest(entries=merged_entries)
         _write_document(
@@ -374,6 +342,12 @@ def _has_control(value: str) -> bool:
     return any(ord(char) < 32 or ord(char) == 127 for char in value)
 
 
+def _validate_js_entry(path: Path, project: Path, label: str) -> Path:
+    if not path.is_relative_to(project) or not path.is_file() or path.suffix not in _JAVASCRIPT:
+        raise ValueError(f"The {label} entry must be an existing JS or TS module within the project")
+    return path
+
+
 def _select_entries(
     project: Path,
     config: BuildConfig,
@@ -400,26 +374,26 @@ def _select_entries(
         source = config.resolve_frontend_path(project, selected, field_name="entry src")
     if browser_paths and source not in set(browser_paths):
         raise ValueError("The selected frontend entry is not configured in [tool.vertebra]")
-    if not source.is_relative_to(project) or not source.is_file() or source.suffix not in _JAVASCRIPT:
-        raise ValueError("The static frontend entry must be an existing JS or TS module within the project")
+    _validate_js_entry(source, project, "static frontend")
 
-    validated_sw: list[tuple[BuildEntryConfig, Path]] = []
-    for sw_cfg in sw_entries:
-        sw_source = config.resolve_frontend_path(project, sw_cfg.src, field_name="entry src")
-        if not sw_source.is_relative_to(project) or not sw_source.is_file() or sw_source.suffix not in _JAVASCRIPT:
-            raise ValueError("The service-worker entry must be an existing JS or TS module within the project")
-        validated_sw.append((sw_cfg, sw_source))
-
-    validated_workers: list[tuple[BuildEntryConfig, Path]] = []
-    for worker_cfg in worker_entries:
-        worker_source = config.resolve_frontend_path(project, worker_cfg.src, field_name="entry src")
-        if (
-            not worker_source.is_relative_to(project)
-            or not worker_source.is_file()
-            or worker_source.suffix not in _JAVASCRIPT
-        ):
-            raise ValueError("The worker entry must be an existing JS or TS module within the project")
-        validated_workers.append((worker_cfg, worker_source))
+    validated_sw = [
+        (
+            sw_cfg,
+            _validate_js_entry(
+                config.resolve_frontend_path(project, sw_cfg.src, field_name="entry src"), project, "service-worker"
+            ),
+        )
+        for sw_cfg in sw_entries
+    ]
+    validated_workers = [
+        (
+            worker_cfg,
+            _validate_js_entry(
+                config.resolve_frontend_path(project, worker_cfg.src, field_name="entry src"), project, "worker"
+            ),
+        )
+        for worker_cfg in worker_entries
+    ]
     return source, validated_sw, validated_workers
 
 
@@ -475,25 +449,72 @@ def _sdk_aliases(client: Path | None) -> dict[str, str]:
     }
 
 
-def _bundle(
+def _bundle_batch(
     bun: str,
     frontend_root: Path,
     source: Path,
     stage: Path,
+    scratch: Path,
     asset_base: str,
     sdk: dict[str, str],
     *,
+    worker_entries: Sequence[tuple[BuildEntryConfig, Path]],
+    sw_entries: Sequence[tuple[BuildEntryConfig, Path]],
     minify: bool,
-    workers: Mapping[str, str] | None = None,
     env: Mapping[str, str] | None,
-) -> tuple[AssetManifest, frozenset[str]]:
+) -> tuple[
+    AssetManifest,
+    list[_CompiledWorker],
+    list[tuple[BuildEntryConfig, str, Path, str]],
+    frozenset[str],
+    dict[str, tuple[BuildEntryConfig, str]],
+]:
+    worker_specs: list[dict[str, Any]] = []
+    worker_stages: list[tuple[BuildEntryConfig, Path, Path, PurePosixPath, bool]] = []
+    for idx, (worker_cfg, worker_source) in enumerate(worker_entries):
+        use_hash = worker_cfg.hash if worker_cfg.hash is not None else (worker_cfg.output is None)
+        base_rel = PurePosixPath(_relative_artifact(worker_cfg.resolved_output))
+        if not use_hash and (base_rel.as_posix() in _RESERVED or base_rel.as_posix() == _HMR_FILE):
+            raise ValueError(f"Worker output collides with a reserved build file: {base_rel.as_posix()}")
+        depth = len(base_rel.parent.parts)
+        worker_public_path = ("../" * depth) if asset_base == "./" and depth > 0 else asset_base
+        worker_stage = scratch / f"worker-{idx}"
+        worker_stage.mkdir(parents=True, exist_ok=True)
+        base_dir = "" if base_rel.parent == PurePosixPath(".") else base_rel.parent.as_posix()
+        worker_specs.append(
+            {
+                "entry": str(worker_source),
+                "resolvedKey": str(worker_source.resolve()),
+                "outdir": str(worker_stage),
+                "publicPath": worker_public_path,
+                "baseDir": base_dir,
+                "baseStem": base_rel.stem,
+                "baseSuffix": base_rel.suffix,
+                "baseRel": base_rel.as_posix(),
+                "useHash": use_hash,
+            }
+        )
+        worker_stages.append((worker_cfg, worker_source, worker_stage, base_rel, use_hash))
+
+    sw_specs: list[dict[str, str]] = []
+    sw_stages: list[tuple[BuildEntryConfig, str, Path]] = []
+    for idx, (sw_cfg, sw_source) in enumerate(sw_entries):
+        rel_path = _relative_artifact(sw_cfg.resolved_output)
+        if rel_path in _RESERVED or rel_path == _HMR_FILE:
+            raise ValueError(f"Service worker output collides with a reserved build file: {rel_path}")
+        sw_stage = scratch / f"sw-{idx}"
+        sw_stage.mkdir(parents=True, exist_ok=True)
+        sw_specs.append({"entry": str(sw_source), "outdir": str(sw_stage)})
+        sw_stages.append((sw_cfg, rel_path, sw_stage))
+
     request = {
         "entry": str(source),
         "outdir": str(stage),
         "assetBase": asset_base,
         "sdk": sdk,
         "minify": minify,
-        "workers": dict(workers) if workers else {},
+        "workers": worker_specs,
+        "serviceWorkers": sw_specs,
     }
     result = subprocess.run(
         [bun, "--eval", _BUN_DRIVER],
@@ -507,74 +528,62 @@ def _bundle(
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "Bun did not finish the static frontend build")
     metadata = decode_json(result.stdout)
+
+    compiled_workers: list[_CompiledWorker] = []
+    hashed_worker_sources: dict[str, tuple[BuildEntryConfig, str]] = {}
+    seen_worker_outputs: set[str] = set()
+    raw_workers = metadata.get("workers", ())
+    if len(raw_workers) != len(worker_stages):
+        raise RuntimeError("Bun did not return metadata for every configured worker")
+    for (worker_cfg, worker_source, worker_stage, base_rel, use_hash), worker_meta in zip(
+        worker_stages, raw_workers, strict=True
+    ):
+        emitted = [_relative_artifact(item) for item in worker_meta.get("entry", ())]
+        if len(emitted) != 1 or not (worker_stage / emitted[0]).is_file():
+            raise RuntimeError(f"Bun must emit one entry bundle for worker {worker_cfg.src}")
+        entry_file = emitted[0]
+        all_paths = [_relative_artifact(item) for item in worker_meta.get("paths", ())]
+        asset_files = tuple(sorted({path for path in all_paths if path != entry_file}))
+        if any(not (worker_stage / path).is_file() for path in asset_files):
+            raise RuntimeError(f"Bun did not emit all declared assets for worker {worker_cfg.src}")
+        if use_hash:
+            raw_rel = worker_meta.get("relPath")
+            if not isinstance(raw_rel, str) or not raw_rel:
+                raise RuntimeError(f"Bun did not return a hashed output path for worker {worker_cfg.src}")
+            rel_path = _relative_artifact(raw_rel)
+            if PurePosixPath(rel_path).parent != base_rel.parent:
+                raise ValueError(f"Worker output path escaped its configured directory: {rel_path}")
+        else:
+            rel_path = base_rel.as_posix()
+        if rel_path in _RESERVED or rel_path == _HMR_FILE:
+            raise ValueError(f"Worker output collides with a reserved build file: {rel_path}")
+        if rel_path in seen_worker_outputs:
+            raise ValueError(f"Worker output collides with another worker output: {rel_path}")
+        seen_worker_outputs.add(rel_path)
+        compiled_workers.append(
+            _CompiledWorker(
+                cfg=worker_cfg,
+                rel_path=rel_path,
+                worker_stage=worker_stage,
+                entry_file=entry_file,
+                asset_files=asset_files,
+            )
+        )
+        if use_hash:
+            hashed_worker_sources[str(worker_source.resolve())] = (worker_cfg, rel_path)
+
+    sw_outputs: list[tuple[BuildEntryConfig, str, Path, str]] = []
+    raw_sws = metadata.get("serviceWorkers", ())
+    if len(raw_sws) != len(sw_stages):
+        raise RuntimeError("Bun did not return metadata for every configured service worker")
+    for (sw_cfg, rel_path, sw_stage), sw_meta in zip(sw_stages, raw_sws, strict=True):
+        emitted = [_relative_artifact(item) for item in sw_meta.get("entry", ())]
+        if len(emitted) != 1 or not (sw_stage / emitted[0]).is_file():
+            raise RuntimeError(f"Bun must emit one entry bundle for service worker {sw_cfg.src}")
+        sw_outputs.append((sw_cfg, rel_path, sw_stage, emitted[0]))
+
     rewritten_workers = frozenset(str(item) for item in metadata.get("rewrittenWorkers", ()))
-    return _manifest(stage, metadata), rewritten_workers
-
-
-def _compile_worker(
-    bun: str,
-    frontend_root: Path,
-    worker_cfg: BuildEntryConfig,
-    worker_source: Path,
-    scratch: Path,
-    asset_base: str,
-    sdk: dict[str, str],
-    *,
-    minify: bool,
-    index: int,
-    env: Mapping[str, str] | None,
-) -> _CompiledWorker:
-    use_hash = worker_cfg.hash if worker_cfg.hash is not None else (worker_cfg.output is None)
-    base_rel = PurePosixPath(_relative_artifact(worker_cfg.resolved_output))
-    depth = len(base_rel.parent.parts)
-    worker_public_path = ("../" * depth) if asset_base == "./" and depth > 0 else asset_base
-
-    worker_stage = scratch / f"worker-{index}"
-    worker_stage.mkdir(parents=True, exist_ok=True)
-    request = {
-        "entry": str(worker_source),
-        "outdir": str(worker_stage),
-        "publicPath": worker_public_path,
-        "sdk": sdk,
-        "minify": minify,
-    }
-    result = subprocess.run(
-        [bun, "--eval", _WORKER_BUN_DRIVER],
-        cwd=frontend_root,
-        input=encode_json(request),
-        capture_output=True,
-        check=False,
-        text=True,
-        env=env,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or f"Bun did not finish building worker {worker_cfg.src}")
-    metadata = decode_json(result.stdout)
-    emitted = [_relative_artifact(item) for item in metadata.get("entry", ())]
-    if len(emitted) != 1 or not (worker_stage / emitted[0]).is_file():
-        raise RuntimeError(f"Bun must emit one entry bundle for worker {worker_cfg.src}")
-    entry_file = emitted[0]
-    all_paths = [_relative_artifact(item) for item in metadata.get("paths", ())]
-    asset_files = tuple(sorted({path for path in all_paths if path != entry_file}))
-    if any(not (worker_stage / path).is_file() for path in asset_files):
-        raise RuntimeError(f"Bun did not emit all declared assets for worker {worker_cfg.src}")
-
-    if use_hash:
-        digest = hashlib.sha256((worker_stage / entry_file).read_bytes()).hexdigest()[:8]
-        hashed_name = f"{base_rel.stem}-{digest}{base_rel.suffix}"
-        rel_path = (base_rel.parent / hashed_name).as_posix()
-    else:
-        rel_path = base_rel.as_posix()
-
-    if rel_path in _RESERVED or rel_path == _HMR_FILE:
-        raise ValueError(f"Worker output collides with a reserved build file: {rel_path}")
-    return _CompiledWorker(
-        cfg=worker_cfg,
-        rel_path=rel_path,
-        worker_stage=worker_stage,
-        entry_file=entry_file,
-        asset_files=asset_files,
-    )
+    return _manifest(stage, metadata), compiled_workers, sw_outputs, rewritten_workers, hashed_worker_sources
 
 
 def _stage_worker(compiled: _CompiledWorker, stage: Path) -> tuple[str, ManifestEntry]:
@@ -611,51 +620,18 @@ def _stage_worker(compiled: _CompiledWorker, stage: Path) -> tuple[str, Manifest
     )
 
 
-def _bundle_service_worker(
-    bun: str,
-    frontend_root: Path,
+def _stage_service_worker(
     sw_cfg: BuildEntryConfig,
-    sw_source: Path,
+    rel_path: str,
+    sw_stage: Path,
+    emitted_file: str,
     stage: Path,
-    scratch: Path,
-    sdk: dict[str, str],
-    *,
-    minify: bool,
-    index: int,
-    env: Mapping[str, str] | None,
 ) -> tuple[str, ManifestEntry]:
-    rel_path = _relative_artifact(sw_cfg.resolved_output)
-    if rel_path in _RESERVED or rel_path == _HMR_FILE:
-        raise ValueError(f"Service worker output collides with a reserved build file: {rel_path}")
     destination = stage / rel_path
     if destination.exists():
         raise ValueError(f"Service worker output collides with another generated output: {rel_path}")
-
-    sw_stage = scratch / f"sw-{index}"
-    sw_stage.mkdir(parents=True, exist_ok=True)
-    request = {
-        "entry": str(sw_source),
-        "outdir": str(sw_stage),
-        "sdk": sdk,
-        "minify": minify,
-    }
-    result = subprocess.run(
-        [bun, "--eval", _SW_BUN_DRIVER],
-        cwd=frontend_root,
-        input=encode_json(request),
-        capture_output=True,
-        check=False,
-        text=True,
-        env=env,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or f"Bun did not finish building service worker {sw_cfg.src}")
-    metadata = decode_json(result.stdout)
-    emitted = [_relative_artifact(item) for item in metadata.get("entry", ())]
-    if len(emitted) != 1 or not (sw_stage / emitted[0]).is_file():
-        raise RuntimeError(f"Bun must emit one entry bundle for service worker {sw_cfg.src}")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(sw_stage / emitted[0], destination)
+    shutil.copyfile(sw_stage / emitted_file, destination)
     return (
         rel_path,
         ManifestEntry(
@@ -877,33 +853,28 @@ def _write_document(
     template_html: str | None = None,
 ) -> None:
     runtime = stage / _RUNTIME_FILE
+    defaults_payload: dict[str, object] = {"apiBaseURL": api_base}
+    config_fields = [
+        '    apiBaseURL: typeof bootstrap?.apiBaseURL === "string" ? bootstrap.apiBaseURL : defaults.apiBaseURL,'
+    ]
     if disable_service_worker:
-        defaults = escape_html_json(encode_json({"apiBaseURL": api_base, "disableServiceWorker": True}))
-        runtime.write_text(
-            f"""(() => {{
+        defaults_payload["disableServiceWorker"] = True
+        config_fields.append(
+            '    disableServiceWorker: typeof bootstrap?.disableServiceWorker === "boolean" ? bootstrap.disableServiceWorker : defaults.disableServiceWorker,'
+        )
+    defaults = escape_html_json(encode_json(defaults_payload))
+    fields_body = "\n".join(config_fields)
+    runtime.write_text(
+        f"""(() => {{
   const defaults = {defaults};
   const bootstrap = globalThis.__VERTEBRA_CONFIG__;
   globalThis.__VERTEBRA_CONFIG__ = Object.freeze({{
-    apiBaseURL: typeof bootstrap?.apiBaseURL === "string" ? bootstrap.apiBaseURL : defaults.apiBaseURL,
-    disableServiceWorker: typeof bootstrap?.disableServiceWorker === "boolean" ? bootstrap.disableServiceWorker : defaults.disableServiceWorker,
+{fields_body}
   }});
 }})();
 """,
-            encoding="utf-8",
-        )
-    else:
-        defaults = escape_html_json(encode_json({"apiBaseURL": api_base}))
-        runtime.write_text(
-            f"""(() => {{
-  const defaults = {defaults};
-  const bootstrap = globalThis.__VERTEBRA_CONFIG__;
-  globalThis.__VERTEBRA_CONFIG__ = Object.freeze({{
-    apiBaseURL: typeof bootstrap?.apiBaseURL === "string" ? bootstrap.apiBaseURL : defaults.apiBaseURL,
-  }});
-}})();
-""",
-            encoding="utf-8",
-        )
+        encoding="utf-8",
+    )
     main = next(name for name, entry in manifest.entries.items() if entry.is_entry)
     tags = manifest.resolve_entry(main, asset_url=asset_base).to_html()
     runtime_href = f"{asset_base}{_RUNTIME_FILE}"

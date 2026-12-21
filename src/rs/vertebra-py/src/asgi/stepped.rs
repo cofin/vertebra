@@ -1,5 +1,7 @@
 //! Stepped coroutine continuation driver (`SteppedCoroutine`, `spawn_stepped_coroutine`).
 
+use std::sync::{Mutex, MutexGuard};
+
 use pyo3::exceptions::PyStopIteration;
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -7,25 +9,45 @@ use pyo3::pyclass::{PyTraverseError, PyVisit};
 
 use super::finalize::{AppExceptionContext, ProtocolFinalizer, log_app_exception};
 
-/// Rust coroutine continuation resuming a coroutine that yielded on its initial `PyIter_Send`.
-#[pyclass(name = "_SteppedCoroutine", immutable_type)]
-pub struct SteppedCoroutine {
+struct SteppedCoroutineState {
     coro: Option<Py<PyAny>>,
     first_yielded: Option<Py<PyAny>>,
     finalizer: Option<ProtocolFinalizer>,
     self_task: Option<Py<PyAny>>,
+}
+
+/// Rust coroutine continuation resuming a coroutine that yielded on its initial `PyIter_Send`.
+#[pyclass(name = "_SteppedCoroutine", frozen, immutable_type)]
+pub struct SteppedCoroutine {
+    state: Mutex<SteppedCoroutineState>,
     protocol_label: &'static str,
 }
 
 impl SteppedCoroutine {
-    fn step_ptr(&mut self, py: Python<'_>, mut arg_ptr: *mut ffi::PyObject) -> PyResult<Py<PyAny>> {
-        if let Some(first) = self.first_yielded.take() {
-            return Ok(first);
-        }
+    #[inline]
+    fn lock_state(&self) -> MutexGuard<'_, SteppedCoroutineState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_self_task(&self, task: Py<PyAny>) {
+        let prev = self.lock_state().self_task.replace(task);
+        drop(prev);
+    }
+
+    fn step_ptr(&self, py: Python<'_>, mut arg_ptr: *mut ffi::PyObject) -> PyResult<Py<PyAny>> {
+        let mut coro = {
+            let mut st = self.lock_state();
+            if let Some(first) = st.first_yielded.take() {
+                return Ok(first);
+            }
+            match st.coro {
+                Some(ref c) => c.clone_ref(py),
+                None => return Err(PyStopIteration::new_err(py.None())),
+            }
+        };
         loop {
-            let Some(ref coro) = self.coro else {
-                return Err(PyStopIteration::new_err(py.None()));
-            };
             let mut yielded: *mut ffi::PyObject = std::ptr::null_mut();
             // SAFETY: GIL is attached (`py`); `coro.as_ptr()` and `arg_ptr` stay borrowed for
             // `PyIter_Send`, which writes a fresh owned `PyObject*` to `yielded` on `PYGEN_NEXT`/`PYGEN_RETURN`.
@@ -44,25 +66,42 @@ impl SteppedCoroutine {
                         // `PyObject*` return value from `PyIter_Send` with the GIL attached.
                         unsafe { Bound::from_owned_ptr(py, yielded) }.unbind()
                     };
-                    self.coro = None;
-                    if let Some(fin) = self.finalizer.take()
+                    let (old_coro, fin, mut old_task) = {
+                        let mut st = self.lock_state();
+                        (st.coro.take(), st.finalizer.take(), st.self_task.take())
+                    };
+                    drop(old_coro);
+                    if let Some(fin) = fin
                         && let Some(followup_coro) = fin.on_return(py, ret_val.bind(py))?
                     {
-                        self.coro = Some(followup_coro);
-                        self.finalizer = Some(fin.into_stream_done(py));
+                        let next_fin = fin.into_stream_done(py);
+                        let next_coro = followup_coro.clone_ref(py);
+                        {
+                            let mut st = self.lock_state();
+                            st.coro = Some(followup_coro);
+                            st.finalizer = Some(next_fin);
+                            if st.self_task.is_none() {
+                                st.self_task = old_task.take();
+                            }
+                        }
+                        drop(old_task);
+                        coro = next_coro;
                         // SAFETY: GIL is attached (`py`); `Py_None()` returns a borrowed pointer to immortal `None`.
                         arg_ptr = unsafe { ffi::Py_None() };
                         continue;
                     }
-                    self.self_task = None;
+                    drop(old_task);
                     return Err(PyStopIteration::new_err(ret_val));
                 }
                 ffi::PySendResult::PYGEN_ERROR => {
                     let err = PyErr::fetch(py);
-                    self.coro = None;
-                    self.self_task = None;
-                    match self.finalizer.as_ref() {
-                        Some(fin) => fin.log_error(py, self.protocol_label, &err),
+                    let (old_coro, old_task, fin) = {
+                        let mut st = self.lock_state();
+                        (st.coro.take(), st.self_task.take(), st.finalizer.take())
+                    };
+                    drop((old_coro, old_task));
+                    match fin.as_ref() {
+                        Some(f) => f.log_error(py, self.protocol_label, &err),
                         None => log_app_exception(
                             py,
                             self.protocol_label,
@@ -70,8 +109,8 @@ impl SteppedCoroutine {
                             AppExceptionContext::default(),
                         ),
                     }
-                    if let Some(fin) = self.finalizer.take() {
-                        let _ = fin.on_error(py, &err);
+                    if let Some(f) = fin {
+                        let _ = f.on_error(py, &err);
                     }
                     return Err(PyStopIteration::new_err(py.None()));
                 }
@@ -90,26 +129,32 @@ impl SteppedCoroutine {
         slf
     }
 
-    fn __next__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    fn __next__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         // SAFETY: GIL is attached (`py`); `Py_None()` returns a borrowed pointer to immortal `None`
         // kept valid for the synchronous `step_ptr` call.
         self.step_ptr(py, unsafe { ffi::Py_None() })
     }
 
-    fn send(&mut self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    fn send(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         self.step_ptr(py, value.as_ptr())
     }
 
     #[pyo3(signature = (typ, val=None, tb=None))]
     fn throw(
-        &mut self,
+        &self,
         py: Python<'_>,
         typ: &Bound<'_, PyAny>,
         val: Option<&Bound<'_, PyAny>>,
         tb: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        self.first_yielded = None;
-        let Some(ref coro) = self.coro else {
+        let (old_first, coro) = {
+            let mut st = self.lock_state();
+            let first = st.first_yielded.take();
+            let coro = st.coro.as_ref().map(|c| c.clone_ref(py));
+            (first, coro)
+        };
+        drop(old_first);
+        let Some(coro) = coro else {
             return Err(PyStopIteration::new_err(py.None()));
         };
         let res = match (val, tb) {
@@ -131,30 +176,42 @@ impl SteppedCoroutine {
         match res {
             Ok(yielded) => Ok(yielded.unbind()),
             Err(err) => {
-                self.coro = None;
+                let (old_coro, fin, mut old_task) = {
+                    let mut st = self.lock_state();
+                    (st.coro.take(), st.finalizer.take(), st.self_task.take())
+                };
+                drop(old_coro);
                 if err.is_instance_of::<PyStopIteration>(py) {
-                    if let Some(fin) = self.finalizer.take() {
+                    if let Some(fin) = fin {
                         let val_bound = err
                             .value(py)
                             .getattr(pyo3::intern!(py, "value"))
                             .unwrap_or_else(|_| py.None().into_bound(py));
                         if let Some(followup_coro) = fin.on_return(py, &val_bound)? {
-                            self.coro = Some(followup_coro);
-                            self.finalizer = Some(fin.into_stream_done(py));
+                            let next_fin = fin.into_stream_done(py);
+                            {
+                                let mut st = self.lock_state();
+                                st.coro = Some(followup_coro);
+                                st.finalizer = Some(next_fin);
+                                if st.self_task.is_none() {
+                                    st.self_task = old_task.take();
+                                }
+                            }
+                            drop(old_task);
                             // SAFETY: GIL is attached (`py`); `Py_None()` returns a borrowed pointer to
                             // immortal `None` kept valid for the `step_ptr` call.
                             return self.step_ptr(py, unsafe { ffi::Py_None() });
                         }
                     }
-                    self.self_task = None;
+                    drop(old_task);
                     return Err(err);
                 }
-                self.self_task = None;
+                drop(old_task);
                 if let Ok(asyncio) = py.import(pyo3::intern!(py, "asyncio"))
                     && let Ok(cancelled_cls) = asyncio.getattr(pyo3::intern!(py, "CancelledError"))
                     && err.value(py).is_instance(&cancelled_cls).unwrap_or(false)
                 {
-                    if let Some(ProtocolFinalizer::Asgi(proto)) = self.finalizer.take() {
+                    if let Some(ProtocolFinalizer::Asgi(proto)) = fin {
                         let proto_ref = proto.bind(py).get();
                         if proto_ref.is_streaming_open() {
                             let _ = proto_ref.finalize_async_error(py);
@@ -162,8 +219,8 @@ impl SteppedCoroutine {
                     }
                     return Err(err);
                 }
-                match self.finalizer.as_ref() {
-                    Some(fin) => fin.log_error(py, self.protocol_label, &err),
+                match fin.as_ref() {
+                    Some(f) => f.log_error(py, self.protocol_label, &err),
                     None => log_app_exception(
                         py,
                         self.protocol_label,
@@ -171,42 +228,57 @@ impl SteppedCoroutine {
                         AppExceptionContext::default(),
                     ),
                 }
-                if let Some(fin) = self.finalizer.take() {
-                    let _ = fin.on_error(py, &err);
+                if let Some(f) = fin {
+                    let _ = f.on_error(py, &err);
                 }
                 Err(PyStopIteration::new_err(py.None()))
             }
         }
     }
 
-    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.first_yielded = None;
-        self.self_task = None;
-        self.finalizer = None;
-        if let Some(coro) = self.coro.take() {
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let (first_yielded, self_task, finalizer, coro) = {
+            let mut st = self.lock_state();
+            (
+                st.first_yielded.take(),
+                st.self_task.take(),
+                st.finalizer.take(),
+                st.coro.take(),
+            )
+        };
+        drop((first_yielded, self_task, finalizer));
+        if let Some(coro) = coro {
             let _ = coro.bind(py).call_method0(pyo3::intern!(py, "close"));
         }
         Ok(())
     }
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.coro)?;
-        visit.call(&self.first_yielded)?;
-        visit.call(&self.self_task)?;
-        match self.finalizer {
-            Some(ProtocolFinalizer::Asgi(ref proto)) => visit.call(proto)?,
-            Some(ProtocolFinalizer::Rsgi(ref proto)) => visit.call(proto)?,
-            Some(ProtocolFinalizer::Native { .. } | ProtocolFinalizer::StreamDone { .. })
-            | None => {}
+        if let Ok(st) = self.state.try_lock() {
+            visit.call(&st.coro)?;
+            visit.call(&st.first_yielded)?;
+            visit.call(&st.self_task)?;
+            match st.finalizer {
+                Some(ProtocolFinalizer::Asgi(ref proto)) => visit.call(proto)?,
+                Some(ProtocolFinalizer::Rsgi(ref proto)) => visit.call(proto)?,
+                Some(ProtocolFinalizer::Native { .. } | ProtocolFinalizer::StreamDone { .. })
+                | None => {}
+            }
         }
         Ok(())
     }
 
-    fn __clear__(&mut self) {
-        self.coro = None;
-        self.first_yielded = None;
-        self.finalizer = None;
-        self.self_task = None;
+    fn __clear__(&self) {
+        let (coro, first_yielded, finalizer, self_task) = {
+            let mut st = self.lock_state();
+            (
+                st.coro.take(),
+                st.first_yielded.take(),
+                st.finalizer.take(),
+                st.self_task.take(),
+            )
+        };
+        drop((coro, first_yielded, finalizer, self_task));
     }
 }
 
@@ -221,14 +293,16 @@ pub(crate) fn spawn_stepped_coroutine<'py>(
     let stepped = Py::new(
         py,
         SteppedCoroutine {
-            coro: Some(coro),
-            first_yielded: Some(first_yielded),
-            finalizer: Some(finalizer),
-            self_task: None,
+            state: Mutex::new(SteppedCoroutineState {
+                coro: Some(coro),
+                first_yielded: Some(first_yielded),
+                finalizer: Some(finalizer),
+                self_task: None,
+            }),
             protocol_label,
         },
     )?;
     let task = loop_bound.call_method1(pyo3::intern!(py, "create_task"), (stepped.bind(py),))?;
-    stepped.borrow_mut(py).self_task = Some(task.clone().unbind());
+    stepped.get().set_self_task(task.clone().unbind());
     Ok(task)
 }

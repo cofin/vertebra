@@ -1,20 +1,15 @@
 """Asynchronous SQLSpec broker driver and session context."""
 
-import os
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
-import msgspec
 from sqlspec.core import SQL, ArrowResult, SQLResult, StackResult
 from sqlspec.core.stack import StatementStack
 from sqlspec.core.statement import StatementConfig
 from sqlspec.driver import AsyncDriverAdapterBase, AsyncRowStream, BaseAsyncExceptionHandler
-from sqlspec.exceptions import DataError, StackExecutionError
-from sqlspec.exceptions import ImproperConfigurationError as SQLSpecImproperConfigurationError
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
-from vertebra.extensions.broker.errors import LeaseQuarantinedError
 from vertebra.extensions.sqlspec.driver.base import BaseAsyncDriver
 from vertebra.extensions.sqlspec.driver.projection import (
     AsyncProjection,
@@ -42,15 +37,13 @@ from vertebra.extensions.sqlspec.proxy._common import (
     _RAW_ROWS,
     _TUPLE_ROWS,
     _BaseProxyDriverMixin,
+    _BaseProxySessionContext,
     _Projection,
     _unwrap_typed_value,
-    _validate_rpc_response,
 )
 from vertebra.extensions.sqlspec.proxy.streaming import _BrokerChunkAsyncRowSource
-from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import SyncPool
-from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
+from vertebra.utils.serializers import encode_msgpack_bytes
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -72,6 +65,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
     """
 
     __slots__ = (
+        "_bound_connection",
         "_broker_lease",
         "_context_entered",
         "_in_tx",
@@ -103,64 +97,33 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
         driver_features: dict[str, Any] | None = None,
     ) -> None:
         """Initialize ProxyAsyncDriver with a SQLSpecAsyncProvider or async RPC transport callable."""
-        if isinstance(provider, SQLSpecAsyncProvider):
-            self.provider: SQLSpecAsyncProvider | None = provider
-            self._transport_fn: Callable[[Any], Any] = provider.handle_request
-            self._transport_mode: str | None = "rpc"
-            resolved_broker = broker if broker is not None else provider.broker
-            upstream_cfg = provider.resolve_upstream_optional(pool_name)
-        elif callable(provider):
-            self.provider = None
-            self._transport_fn = provider
-            self._transport_mode = None
-            resolved_broker = broker
-            upstream_cfg = None
-        else:
-            raise ImproperConfigurationError(
-                "ProxyAsyncDriver requires a SQLSpecAsyncProvider or callable RPC transport"
-            )
-
-        resolved_stmt_cfg = statement_config or getattr(upstream_cfg, "statement_config", None) or StatementConfig()
-        resolved_feats = (
-            driver_features if driver_features is not None else dict(getattr(upstream_cfg, "driver_features", {}) or {})
+        resolved_stmt_cfg, resolved_feats, resolved_broker, upstream_cfg = self._prepare_proxy_init(
+            provider,
+            broker,
+            provider_cls=SQLSpecAsyncProvider,
+            driver_name="ProxyAsyncDriver",
+            pool_name=pool_name,
+            statement_config=statement_config,
+            driver_features=driver_features,
         )
-        super().__init__(
-            connection=self,
-            statement_config=resolved_stmt_cfg,
-            driver_features=resolved_feats,
+        super().__init__(connection=self, statement_config=resolved_stmt_cfg, driver_features=resolved_feats)
+        self._finalize_proxy_init(
+            resolved_stmt_cfg=resolved_stmt_cfg,
+            resolved_broker=resolved_broker,
+            upstream_cfg=upstream_cfg,
+            dialect=dialect,
+            pool_name=pool_name,
+            worker_pid=worker_pid,
+            slot_idx=slot_idx,
+            generation=generation,
+            owner_cls=ProxyAsyncDriver,
+            cached_stmt_runner=BaseAsyncDriver._run_cached_statement,
+            raw_select_runner=BaseAsyncDriver._run_raw_select,
         )
-        resolved_dialect = (
-            dialect
-            or getattr(upstream_cfg, "dialect", None)
-            or getattr(resolved_stmt_cfg, "dialect", None)
-            or "sqlspec"
-        )
-        self.dialect = str(resolved_dialect)
-        self.broker = resolved_broker
-        self.pool_name = pool_name
-        self.worker_pid = worker_pid if worker_pid is not None else os.getpid()
-        self.slot_idx = slot_idx
-        self.generation = generation
-        self.last_response: BrokerRPCResponse | None = None
-        self._broker_lease: Any = None
-        self._leased: bool = generation > 0
-        self._context_entered: bool = False
-        self._in_tx: bool = False
-        self._transaction_depth: int = 0
-        self._request_seq: int = 0
-        cls = type(self)
-        if (
-            cls.build_statement_result is ProxyAsyncDriver.build_statement_result
-            and cls.dispatch_execute is ProxyAsyncDriver.dispatch_execute
-        ):
-            self.set_cached_statement_executor(
-                BaseAsyncDriver._run_cached_statement,
-                state=(self._rpc_cached_fetch_rows, self._rpc_cached_run_dml, self._map_proxy_exception),
-                owner=ProxyAsyncDriver,
-            )
 
     async def acquire_lease(self) -> tuple[int, int]:
         """Acquire a connection lease asynchronously and pin an upstream session."""
+        self._check_open()
         if self._leased:
             return self.slot_idx, self.generation
 
@@ -189,22 +152,13 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
                     generation=failed_gen,
                 )
             raise
-        self.slot_idx = resp.slot_idx
-        self.generation = resp.generation
-        self._leased = True
-        self._in_tx = resp.in_tx
-        return self.slot_idx, self.generation
+        return self._apply_acquired_lease(resp)
 
     async def release_lease(self) -> None:
         """Release the active connection lease asynchronously and unpin the upstream session."""
         if not self._leased:
             return
-        was_in_tx = self._in_tx
-        self._in_tx = False
-        self._transaction_depth = 0
-        self._leased = False
-        lease = self._broker_lease
-        self._broker_lease = None
+        was_in_tx, lease = self._begin_release_state()
         try:
             rel_resp = await self._send_rpc(
                 self._build_rpc_request("release", in_tx=was_in_tx),
@@ -213,8 +167,9 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
             self._raise_for_error(rel_resp)
         except BaseException as exc:
             await quarantine_lease_async(self.broker, lease, ignore_invalid_state=True)
-            if isinstance(exc, Exception) and not isinstance(exc, LeaseQuarantinedError):
-                raise LeaseQuarantinedError(self.slot_idx, self.generation, str(exc)) from exc
+            wrapped = self._wrap_release_error(exc)
+            if wrapped is not None:
+                raise wrapped from exc
             raise
         await release_lease_async(
             self.broker,
@@ -224,15 +179,19 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
         )
 
     async def close(self) -> None:
-        """Close open streams and release the held async proxy lease."""
+        """Close open streams, release the held async proxy lease, and mark the driver closed."""
         self._context_entered = False
         try:
             await self._close_open_streams(error=False)
         finally:
-            await self.release_lease()
+            try:
+                await self.release_lease()
+            finally:
+                self._mark_closed()
 
     async def begin(self) -> None:
         """Begin a transaction pinned to the current connection lease."""
+        self._check_open()
         await self.acquire_lease()
         resp = await self._send_rpc(self._build_rpc_request("begin"))
         self._raise_for_error(resp)
@@ -243,10 +202,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
     async def commit(self) -> None:
         """Commit the active pinned transaction."""
         try:
-            resp = await self._send_rpc(self._build_rpc_request("commit"))
-            self._raise_for_error(resp)
-            self._in_tx = False
-            self._transaction_depth = 0
+            await self._send_tx_rpc_async("commit", next_in_tx=False)
         finally:
             if not self._context_entered:
                 await self.release_lease()
@@ -257,69 +213,35 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
             self._transaction_depth = 0
             return
         try:
-            resp = await self._send_rpc(self._build_rpc_request("rollback"))
-            self._raise_for_error(resp)
-            self._in_tx = False
-            self._transaction_depth = 0
+            await self._send_tx_rpc_async("rollback", next_in_tx=False)
         finally:
             if not self._context_entered:
                 await self.release_lease()
 
     async def dispatch_execute(self, cursor: Any, statement: SQL) -> "ExecutionResult":
         """Execute a single SQL statement asynchronously on the proxy driver."""
+        self._check_open()
         async with self._operation_lease():
-            compiled_sql, compiled_params, prepared = self._compile_statement(statement)
-            options = statement.statement_config.execution_args
-            mode = options.get("vertebra_json") if options else None
-            returns_rows = prepared.returns_rows()
-            resp = await self._send_rpc(
-                self._build_rpc_request(
-                    "select" if returns_rows else "execute",
-                    sql=compiled_sql,
-                    params=compiled_params,
-                    json_projection=mode if returns_rows else None,
-                )
-            )
+            request, returns_rows, mode = self._prepare_dispatch_execute(statement)
+            resp = await self._send_rpc(request)
             self._raise_for_error(resp)
             if returns_rows or resp.rows or resp.columns or resp.is_arrow_shm:
                 rows, columns = await self._read_projection(resp, _RAW_ROWS if mode == "raw" else _TUPLE_ROWS)
-                return self.create_execution_result(
-                    cursor,
-                    selected_data=rows,
-                    row_format="tuple",
-                    column_names=columns,
-                    data_row_count=len(rows),
-                    is_select_result=True,
-                )
+                return self._build_select_execution_result(cursor, rows, columns)
             return self.create_execution_result(cursor, rowcount_override=int(resp.rowcount))
 
     async def dispatch_execute_many(self, cursor: Any, statement: SQL) -> "ExecutionResult":
         """Execute a SQL statement with multiple parameter sets asynchronously on the proxy driver."""
+        self._check_open()
         async with self._operation_lease():
-            compiled_sql, parameter_sets = statement.compile()
-            bound_sets = self.prepare_driver_parameters(
-                parameter_sets,
-                statement.statement_config,
-                is_many=True,
-                prepared_statement=statement,
-            )
-            unwrapped_sets = _unwrap_typed_value(bound_sets)
-            normalized_many: list[list[Any] | dict[str, Any]] = [
-                dict(item)
-                if isinstance(item, Mapping)
-                else list(item)
-                if isinstance(item, Sequence) and not isinstance(item, str | bytes | bytearray)
-                else [item]
-                for item in (unwrapped_sets or ())
-            ]
-            resp = await self._send_rpc(
-                self._build_rpc_request("execute_many", sql=compiled_sql, many_params=normalized_many)
-            )
+            request = self._prepare_execute_many_request(statement)
+            resp = await self._send_rpc(request)
             self._raise_for_error(resp)
             return self.create_execution_result(cursor, rowcount_override=int(resp.rowcount), is_many_result=True)
 
     async def dispatch_execute_script(self, cursor: Any, statement: SQL) -> "ExecutionResult":
         """Execute a multi-statement SQL script asynchronously on a single leased proxy session."""
+        self._check_open()
         async with self._operation_lease():
             return await super().dispatch_execute_script(cursor, statement)
 
@@ -336,35 +258,6 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
         """Yield the active async proxy connection as a cursor handle."""
         yield connection
 
-    def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
-        """Collect normalized dictionary rows and column names from fetched async proxy results."""
-        columns = (
-            list(cursor.columns)
-            if isinstance(cursor, BrokerRPCResponse)
-            else (list(fetched[0].keys()) if fetched and isinstance(fetched[0], dict) else [])
-        )
-        rows = self._rows_to_dicts(fetched, columns)
-        if not columns and rows:
-            columns = list(rows[0].keys())
-        return rows, columns, len(rows)
-
-    def resolve_rowcount(self, cursor: Any) -> int:
-        """Resolve affected row count from an async proxy cursor or last RPC response."""
-        raw: Any
-        if isinstance(cursor, BrokerRPCResponse):
-            raw = cursor.rowcount
-        elif self.last_response is not None:
-            raw = self.last_response.rowcount
-        else:
-            return 0
-        if isinstance(raw, bool) or not isinstance(raw, int):
-            return 0
-        return max(0, raw)
-
-    def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
-        """Return `None` so cached `INSERT` paths stay aligned with async broker `dispatch_execute`."""
-        return None
-
     async def execute_stack(
         self,
         stack: StatementStack,
@@ -372,14 +265,8 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
         continue_on_error: bool = False,
     ) -> tuple[StackResult, ...]:
         """Execute a StatementStack asynchronously over the active proxy session lease."""
-        raw_stack: Any = stack
-        if not isinstance(raw_stack, StatementStack):
-            msg = "execute_stack expects a StatementStack instance"
-            raise TypeError(msg)
-        if not stack:
-            msg = "Cannot execute an empty StatementStack"
-            raise ValueError(msg)
-
+        self._check_open()
+        self._validate_stack(stack)
         results: list[StackResult] = []
         single_transaction = not continue_on_error
         async with self._operation_lease():
@@ -402,13 +289,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
                         if started_op_tx:
                             started_op_tx = False
                             await self._send_tx_rpc_async("rollback", next_in_tx=False)
-                        stack_error = StackExecutionError(
-                            index,
-                            str(operation.statement),
-                            exc,
-                            adapter=type(self).__name__,
-                            mode="continue-on-error" if continue_on_error else "fail-fast",
-                        )
+                        stack_error = self._make_stack_error(index, operation, exc, continue_on_error=continue_on_error)
                         if started_tx and not continue_on_error:
                             started_tx = False
                             await self._send_tx_rpc_async("rollback", next_in_tx=False)
@@ -445,24 +326,13 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
         **kwargs: Any,
     ) -> ArrowResult:
         """Execute a SELECT statement asynchronously and return a zero-copy ArrowResult."""
-        if native_only and import_optional("pyarrow") is None:
-            msg = f"Adapter '{type(self).__name__}' requires pyarrow for native Arrow results when native_only=True."
-            raise SQLSpecImproperConfigurationError(msg)
-        effective_cfg = statement_config or self.statement_config
+        self._check_select_to_arrow_preconditions(native_only=native_only)
         async with self._operation_lease():
-            compiled_sql, compiled_params, prepared = self._compile_statement(
-                statement,
-                parameters,
-                statement_config=effective_cfg,
-                kwargs=kwargs,
+            request, prepared, compiled_sql, effective_cfg = self._prepare_select_to_arrow(
+                statement, parameters, statement_config, kwargs
             )
-            resp = await self._send_rpc(
-                self._build_rpc_request("select_to_arrow", sql=compiled_sql, params=compiled_params)
-            )
-            self._raise_for_error(resp)
-            if native_only and not resp.is_arrow_shm:
-                msg = f"Adapter '{type(self).__name__}' did not return native SHM Arrow results when native_only=True."
-                raise SQLSpecImproperConfigurationError(msg)
+            resp = await self._send_rpc(request)
+            self._validate_arrow_response(resp, native_only=native_only)
             if resp.is_arrow_shm:
                 try:
                     table = await SyncPool.default().submit_async(
@@ -474,6 +344,10 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
                     )
                 finally:
                     await self._release_arrow_shm(resp.arrow_shm_name)
+            elif resp.arrow_ipc is not None:
+                table = await SyncPool.default().submit_async(
+                    self._read_arrow_ipc_table, resp.arrow_ipc, resp.rowcount, resp.columns
+                )
             else:
                 dict_rows = self._rows_to_dicts(resp.rows, resp.columns)
                 table = await SyncPool.default().submit_async(
@@ -491,8 +365,8 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
 
     async def __aenter__(self) -> "ProxyAsyncDriver":
         """Enter async context manager and acquire a pinned broker lease."""
-        self._context_entered = True
         await self.acquire_lease()
+        self._context_entered = True
         return self
 
     async def __aexit__(
@@ -508,14 +382,15 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
         finally:
             await self.release_lease()
 
-    def _connection_in_transaction(self) -> bool:
-        """Return True when the pinned proxy lease holds an active transaction."""
-        return self._in_tx
+    def _cache_hit_owner(self) -> type[AsyncDriverAdapterBase]:
+        """Return the driver class whose ``execute`` identity guards raw-select fast paths."""
+        return ProxyAsyncDriver
 
-    def _next_request_id(self) -> int:
-        """Increment and return the next monotonically increasing request ID."""
-        self._request_seq += 1
-        return self._request_seq
+    def _mark_closed(self) -> None:
+        """Invalidate bound proxy state and replace ``connection`` with ``_CLOSED_CONNECTION``."""
+        self._bound_connection = None
+        self._raw_select_executor = None
+        super()._mark_closed()
 
     @asynccontextmanager
     async def _operation_lease(self) -> AsyncGenerator[None]:
@@ -529,25 +404,6 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
             if auto_acquired and not self._context_entered and not self._in_tx:
                 await self.release_lease()
 
-    def _compile_statement(
-        self,
-        statement: Any,
-        parameters: tuple[Any, ...] = (),
-        *,
-        statement_config: StatementConfig | None = None,
-        kwargs: dict[str, Any] | None = None,
-    ) -> tuple[str, list[Any] | dict[str, Any], SQL]:
-        """Delegate statement compilation to compile_with_broker."""
-        return self.compile_with_broker(
-            self,
-            self.broker,
-            str(self.dialect),
-            statement,
-            parameters,
-            statement_config=statement_config,
-            kwargs=kwargs,
-        )
-
     async def _read_projection(self, resp: BrokerRPCResponse, projection: _Projection) -> Any:
         if not resp.is_arrow_shm:
             return projection.inline(resp)
@@ -556,15 +412,17 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
         finally:
             await self._release_arrow_shm(resp.arrow_shm_name)
 
-    async def _rpc_cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    async def _rpc_cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], list[str]]:
+        self._check_open()
         async with self._operation_lease():
             binds = self._coerce_rpc_params(_unwrap_typed_value(params))
             resp = await self._send_rpc(self._build_rpc_request("execute", sql=sql, params=binds))
             self._raise_for_error(resp)
             rows, columns = await self._read_projection(resp, _TUPLE_ROWS)
-            return rows, tuple(columns)
+            return rows, columns
 
     async def _rpc_cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, None]:
+        self._check_open()
         async with self._operation_lease():
             binds = self._coerce_rpc_params(_unwrap_typed_value(params))
             resp = await self._send_rpc(self._build_rpc_request("execute", sql=sql, params=binds))
@@ -582,6 +440,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
     ) -> SQLResult | RawJsonResponse | RawMsgPackResponse:
         status = response_status(kwargs) if return_format is not None else 200
         if return_format is None or not self._can_project(ProxyAsyncDriver):
+            self._check_open()
             config = projection_config(statement_config or self.statement_config, raw=return_format is None)
             result = await AsyncDriverAdapterBase.execute(
                 self, statement, *parameters, statement_config=config, **kwargs
@@ -624,13 +483,10 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
         kwargs: dict[str, Any],
         projection: _Projection,
     ) -> Any:
+        self._check_open()
         async with self._operation_lease():
-            sql, params, prepared = self._compile_statement(
-                statement, parameters, statement_config=config, kwargs=kwargs
-            )
-            op = "select" if prepared.returns_rows() else "execute"
-            mode = "decode" if projection.format is not None else None
-            resp = await self._send_rpc(self._build_rpc_request(op, sql=sql, params=params, json_projection=mode))
+            request = self._prepare_project_request(statement, parameters, config, kwargs, projection)
+            resp = await self._send_rpc(request)
             self._raise_for_error(resp)
             return await self._read_projection(resp, projection)
 
@@ -649,24 +505,17 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
             self._raise_for_error(resp)
             if is_query or resp.rows or resp.columns or resp.is_arrow_shm:
                 rows, columns = await self._read_projection(resp, _TUPLE_ROWS)
-                exec_result = self.create_execution_result(
-                    self,
-                    selected_data=rows,
-                    row_format="tuple",
-                    column_names=columns,
-                    data_row_count=len(rows),
-                    is_select_result=True,
-                )
-                return self.build_statement_result(prepared, exec_result)
-            exec_result = self.create_execution_result(self, rowcount_override=int(resp.rowcount))
+                exec_result = self._build_select_execution_result(self, rows, columns)
+            else:
+                exec_result = self.create_execution_result(self, rowcount_override=int(resp.rowcount))
             return self.build_statement_result(prepared, exec_result)
         if operation.method == "execute_many":
             if not operation.arguments:
                 msg = "execute_many stack operation requires parameter sets"
                 raise ValueError(msg)
-            parameter_sets = operation.arguments[0]
-            filters = operation.arguments[1:]
-            return await self.execute_many(operation.statement, parameter_sets, *filters, **kwargs)
+            return await self.execute_many(
+                operation.statement, operation.arguments[0], *operation.arguments[1:], **kwargs
+            )
         if operation.method == "execute_script":
             return await self.execute_script(operation.statement, *operation.arguments, **kwargs)
         if operation.method == "execute_arrow":
@@ -697,29 +546,12 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
                     res = await res
                 if isinstance(res, (BrokerRPCResponse, bytes, bytearray, memoryview)):
                     self._transport_mode = "raw"
-
-        if isinstance(res, (bytes, bytearray, memoryview)):
-            try:
-                resp = decode_msgpack(res, type=BrokerRPCResponse)
-            except (msgspec.DecodeError, msgspec.ValidationError, TypeError, ValueError) as exc:
-                msg = f"Malformed broker RPC response frame: {exc}"
-                raise DataError(msg) from exc
-        elif isinstance(res, BrokerRPCResponse):
-            resp = res
-        else:
-            msg = f"Unexpected RPC transport response type: {type(res).__name__}"
-            raise TypeError(msg)
-        if self.provider is None:
-            _validate_rpc_response(resp)
-        if record_last:
-            self.last_response = resp
-        return resp
+        return self._decode_rpc_frame(res, record_last=record_last)
 
     async def _send_tx_rpc_async(self, op: str, *, next_in_tx: bool) -> None:
         resp = await self._send_rpc(self._build_rpc_request(op))
         self._raise_for_error(resp)
-        self._in_tx = next_in_tx
-        self._transaction_depth = 1 if next_in_tx else 0
+        self._apply_tx_state(next_in_tx=next_in_tx)
 
     async def _release_arrow_shm(self, shm_name: str) -> None:
         """Send arrow_release RPC asynchronously and unlink the shared-memory Arrow segment."""
@@ -735,15 +567,15 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
 
     async def _acquire_broker_lease(self) -> Any:
         """Acquire a lease asynchronously via shared lease helpers unless shared with provider."""
-        if self.broker is None or (self.provider is not None and self.broker is self.provider.broker):
+        if not self._should_use_broker_lease():
             return None
         return await acquire_lease_async(self.broker, self.pool_name, self.worker_pid)
 
 
-class ProxyAsyncSessionContext:
+class ProxyAsyncSessionContext(_BaseProxySessionContext[ProxyAsyncDriver]):
     """Asynchronous session context manager yielding a lease-pinned ProxyAsyncDriver."""
 
-    __slots__ = ("_driver",)
+    __slots__ = ()
 
     def __init__(
         self,
@@ -756,19 +588,16 @@ class ProxyAsyncSessionContext:
         dialect: str | None = None,
     ) -> None:
         """Initialize ProxyAsyncSessionContext wrapping a ProxyAsyncDriver."""
-        self._driver = ProxyAsyncDriver(
-            provider=provider,
-            broker=broker,
-            pool_name=pool_name,
-            worker_pid=worker_pid,
-            statement_config=statement_config,
-            dialect=dialect,
+        super().__init__(
+            ProxyAsyncDriver(
+                provider=provider,
+                broker=broker,
+                pool_name=pool_name,
+                worker_pid=worker_pid,
+                statement_config=statement_config,
+                dialect=dialect,
+            )
         )
-
-    @property
-    def driver(self) -> ProxyAsyncDriver:
-        """Return the underlying ProxyAsyncDriver instance."""
-        return self._driver
 
     async def __aenter__(self) -> ProxyAsyncDriver:
         """Acquire lease asynchronously and return the active ProxyAsyncDriver."""
@@ -782,7 +611,3 @@ class ProxyAsyncSessionContext:
     ) -> None:
         """Release the lease on async context exit."""
         await self._driver.__aexit__(exc_type, exc_val, exc_tb)
-
-    def __getattr__(self, name: str) -> Any:
-        """Forward direct driver method calls to the underlying ProxyAsyncDriver."""
-        return getattr(self._driver, name)

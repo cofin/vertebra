@@ -1,6 +1,7 @@
 """HMAC JWT authentication guard, asymmetric JWKS verifier, and Bearer token parser."""
 
 import asyncio
+import base64
 import math
 import threading
 import time
@@ -18,6 +19,7 @@ from vertebra.framework.security.revocation import (
     RevocationUnavailableError,
 )
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import SyncLoopShardedResource
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
 from vertebra.utils.validation import validate_https_url, validate_strict_audiences
@@ -205,11 +207,10 @@ class JWKSVerifier:
     __slots__ = (
         "_algorithms",
         "_async_client",
-        "_async_lock",
+        "_async_locks",
         "_clock",
         "_config",
-        "_fetched_at",
-        "_jwk_set",
+        "_jwks_snapshot",
         "_jwt_mod",
         "_last_refresh_attempt",
         "_owns_async_client",
@@ -261,10 +262,9 @@ class JWKSVerifier:
         self._clock: Callable[[], float] = clock or time.monotonic
         self._revocation = revocation
         self._require_jti = bool(require_jti) or revocation is not None
-        self._jwk_set: Any = None
-        self._fetched_at: float | None = None
+        self._jwks_snapshot: tuple[dict[str, Any], Any, float] | None = None
         self._last_refresh_attempt: float | None = None
-        self._async_lock = asyncio.Lock()
+        self._async_locks: SyncLoopShardedResource[asyncio.Lock] = SyncLoopShardedResource(asyncio.Lock)
         self._sync_lock = threading.Lock()
 
     @property
@@ -298,7 +298,7 @@ class JWKSVerifier:
         """
         alg, kid, signing_key = self._prepare_token_lookup(token)
         if signing_key is None:
-            async with self._async_lock:
+            async with self._async_locks.get():
                 now = self._clock()
                 if not self._is_cache_valid(now):
                     await self._fetch_jwks_async(now)
@@ -366,7 +366,7 @@ class JWKSVerifier:
 
     async def refresh(self, force: bool = False) -> None:
         """Refresh the cached JWKS document when expired or when ``force=True``."""
-        async with self._async_lock:
+        async with self._async_locks.get():
             now = self._clock()
             if not force and self._is_cache_valid(now):
                 return
@@ -380,16 +380,25 @@ class JWKSVerifier:
                 client.close()
 
     def close(self) -> None:
-        """Close the internally managed sync HTTP client if present."""
+        """Close internally managed sync and async HTTP clients if present."""
+        sync_client: Any = None
+        async_client: Any = None
         if self._owns_sync_client and self._sync_client is not None:
-            client, self._sync_client = self._sync_client, None
-            if isinstance(client, SyncHttpClient):
-                client.close()
+            sync_client, self._sync_client = self._sync_client, None
+        if self._owns_async_client and self._async_client is not None:
+            async_client, self._async_client = self._async_client, None
+        try:
+            if isinstance(sync_client, SyncHttpClient):
+                sync_client.close()
+        finally:
+            if isinstance(async_client, AsyncHttpClient):
+                async_client.close()
 
     def _is_cache_valid(self, now: float) -> bool:
-        if self._jwk_set is None or self._fetched_at is None:
+        snapshot = self._jwks_snapshot
+        if snapshot is None:
             return False
-        return (now - self._fetched_at) < self._config.cache_ttl_seconds
+        return (now - snapshot[2]) < self._config.cache_ttl_seconds
 
     def _can_refresh(self, now: float) -> bool:
         if self._last_refresh_attempt is None:
@@ -403,53 +412,68 @@ class JWKSVerifier:
             raise ValueError(msg)
         alg, kid = self._parse_unverified_header(raw_token)
         now = self._clock()
-        signing_key = self._lookup_key(kid) if self._is_cache_valid(now) else None
+        snapshot = self._jwks_snapshot
+        if snapshot is not None and (now - snapshot[2]) < self._config.cache_ttl_seconds:
+            signing_key = snapshot[0].get(kid) if kid is not None else snapshot[1]
+        else:
+            signing_key = None
         return alg, kid, signing_key
 
     def _parse_unverified_header(self, token: str) -> tuple[str, str | None]:
-        if len(token.encode("utf-8")) > self._config.max_token_bytes:
+        raw_bytes = token.encode("utf-8")
+        if len(raw_bytes) > self._config.max_token_bytes:
             msg = f"JWT token exceeds maximum size of {self._config.max_token_bytes} bytes"
             raise ValueError(msg)
+        dot_idx = raw_bytes.find(b".")
+        if dot_idx <= 0 or raw_bytes.count(b".") != 2:
+            msg = "Invalid JWT header: Not enough segments"
+            raise ValueError(msg)
+        header_seg = raw_bytes[:dot_idx]
+        if b"+" in header_seg or b"/" in header_seg:
+            msg = "Invalid JWT header: Invalid base64url encoding"
+            raise ValueError(msg)
+        rem = len(header_seg) % 4
+        if rem:
+            header_seg += b"=" * (4 - rem)
         try:
-            header = self._jwt_mod.get_unverified_header(token)
+            header = decode_json(base64.b64decode(header_seg, altchars=b"-_", validate=True))
         except Exception as exc:
             msg = f"Invalid JWT header: {exc}"
             raise ValueError(msg) from exc
+        if not isinstance(header, dict):
+            msg = "Invalid JWT header: header must be a JSON object"
+            raise ValueError(msg)
         alg = header.get("alg")
         if not isinstance(alg, str) or alg.strip().lower() == "none" or alg not in self._algorithms:
             msg = f"Disallowed JWT algorithm: {alg!r}"
             raise ValueError(msg)
         raw_kid = header.get("kid")
-        kid = str(raw_kid) if raw_kid is not None else None
-        return alg, kid
+        if raw_kid is not None and not isinstance(raw_kid, str):
+            msg = "Invalid JWT header: Key ID header parameter must be a string"
+            raise ValueError(msg)
+        return alg, raw_kid
 
     def _lookup_key(self, kid: str | None) -> Any:
-        jwk_set = self._jwk_set
-        if jwk_set is None:
+        snapshot = self._jwks_snapshot
+        if snapshot is None:
             return None
-        keys = jwk_set.keys
         if kid is not None:
-            for key in keys:
-                if key.key_id == kid:
-                    return key
-            return None
-        if len(keys) == 1:
-            return keys[0]
-        return None
+            return snapshot[0].get(kid)
+        return snapshot[1]
 
     async def _fetch_jwks_async(self, now: float) -> None:
         self._last_refresh_attempt = now
-        if self._async_client is None:
-            self._async_client = AsyncHttpClient(
+        client = self._async_client
+        if client is None:
+            client = AsyncHttpClient(
                 timeout_s=self._config.request_timeout_seconds,
                 follow_redirects=False,
                 trust_env=False,
                 max_response_bytes=self._config.max_jwks_bytes,
             )
+            self._async_client = client
         try:
-            response = await self._async_client.request(
-                "GET", self._config.jwks_url, headers={"Accept": "application/json"}
-            )
+            response = await client.request("GET", self._config.jwks_url, headers={"Accept": "application/json"})
             response.raise_for_status()
         except HttpClientError as exc:
             msg = f"Failed to fetch JWKS from {self._config.jwks_url}: {exc}"
@@ -458,15 +482,17 @@ class JWKSVerifier:
 
     def _fetch_jwks_sync(self, now: float) -> None:
         self._last_refresh_attempt = now
-        if self._sync_client is None:
-            self._sync_client = SyncHttpClient(
+        client = self._sync_client
+        if client is None:
+            client = SyncHttpClient(
                 timeout_s=self._config.request_timeout_seconds,
                 follow_redirects=False,
                 trust_env=False,
                 max_response_bytes=self._config.max_jwks_bytes,
             )
+            self._sync_client = client
         try:
-            response = self._sync_client.request("GET", self._config.jwks_url, headers={"Accept": "application/json"})
+            response = client.request("GET", self._config.jwks_url, headers={"Accept": "application/json"})
             response.raise_for_status()
         except HttpClientError as exc:
             msg = f"Failed to fetch JWKS from {self._config.jwks_url}: {exc}"
@@ -490,8 +516,13 @@ class JWKSVerifier:
         except Exception as exc:
             msg = f"Failed to parse JWKS keys from {self._config.jwks_url}: {exc}"
             raise ValueError(msg) from exc
-        self._jwk_set = jwk_set
-        self._fetched_at = now
+        keys = jwk_set.keys
+        keys_by_kid: dict[str, Any] = {}
+        for key in keys:
+            key_id = key.key_id
+            if key_id is not None and key_id not in keys_by_kid:
+                keys_by_kid[key_id] = key
+        self._jwks_snapshot = (keys_by_kid, keys[0] if len(keys) == 1 else None, now)
 
     def _decode_with_key(
         self,

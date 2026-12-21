@@ -30,6 +30,7 @@ import vertebra.db.adapters.valkey.driver as valkey_async_mod
 import vertebra.db.adapters.valkey.driver as valkey_driver_mod
 import vertebra.db.adapters.valkey.driver as valkey_sync_mod
 from tests._support import settle
+from tests._support.broker import AsyncRecordingBroker, RecordingBroker
 from tests._support.resp_server import Resp3FakeServer
 from tests._support.resp_server import resp3_server as resp3_server
 from vertebra.db import DatabaseError, DatabaseRegistry, ProgrammingError
@@ -50,6 +51,7 @@ from vertebra.db.adapters.valkey import (
     ValkeyConfig,
 )
 from vertebra.db.cloud import AZURE_REDIS_SCOPE, AzureEntraTokenProvider
+from vertebra.db.driver import CommonDriverMixin
 from vertebra.db.driver import RESP3Error as DriverRESP3Error
 from vertebra.db.driver.resp import BaseRESPConfig
 from vertebra.db.driver.resp import ClusterRedirect as SharedClusterRedirect
@@ -61,6 +63,7 @@ from vertebra.typing import (
     ImproperConfigurationError,
     VertebraError,
 )
+from vertebra.utils.concurrency import checkpoint
 
 
 class _FakeValkeyClientConfig:
@@ -2525,3 +2528,276 @@ def test_redis_routing_flags_native_construction_pool_key_and_valkey_isolation()
         ValkeyConfig(url="valkey://127.0.0.1:6379/0", **cast("Any", {"read_from_replicas": True}))
     with pytest.raises(TypeError):
         ValkeyConfig(url="valkey://127.0.0.1:6379/0", **cast("Any", {"enable_capa_redirect": True}))
+
+
+@pytest.mark.parametrize("engine", ["redis", "valkey"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_resp_hot_commands_bypass_run_with_client_when_no_token_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    resp3_server: "Resp3FakeServer",
+    engine: Literal["redis", "valkey"],
+    mode: Literal["sync", "async"],
+) -> None:
+    """Hot RESP commands dispatch directly to self._client without _run_with_client or _call_with_retry."""
+    cfg: Any = (
+        RedisConfig(url=resp3_server.redis_url)
+        if engine == "redis"
+        else ValkeyConfig(url=resp3_server.valkey_url, enable_client_side_caching=False, enable_client_tracking=False)
+    )
+    driver_cls = _ENGINE_DRIVER_CLASSES[engine, mode]
+    driver: Any = driver_cls(cfg)
+    assert driver._token_provider is None
+
+    def _forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        msg = "Hot RESP command must bypass _run_with_client and _call_with_retry when _token_provider is None"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(driver_cls, "_run_with_client", _forbidden)
+    monkeypatch.setattr(driver_cls, "_call_with_retry", _forbidden)
+    try:
+        await settle(mode, driver.set("direct:k", "direct:v", ex=30))
+        assert await settle(mode, driver.get("direct:k")) == b"direct:v"
+        assert 0 < await settle(mode, driver.pttl("direct:k")) <= 30000
+        assert await settle(mode, driver.publish("direct:ch", b"msg")) == 0
+        assert (
+            await settle(mode, driver.eval_script("return redis.call('get', KEYS[1])", keys=["direct:k"]))
+            == b"direct:v"
+        )
+        cursor, keys = await settle(mode, driver.scan(0, match="direct:*"))
+        assert cursor == 0
+        assert "direct:k" in keys
+        assert await settle(mode, driver.delete("direct:k")) is True
+        assert await settle(mode, driver.get("direct:k")) is None
+        await settle(mode, driver.set("direct:u", "1"))
+        assert await settle(mode, driver.unlink("direct:u")) == 1
+        pipe_res = await settle(mode, driver.execute_pipeline([("SET", "direct:p", "2"), ("GET", "direct:p")]))
+        assert pipe_res == ["OK", b"2"]
+        await settle(mode, driver.flushdb())
+        assert await settle(mode, driver.get("direct:p")) is None
+    finally:
+        await settle(mode, driver.close())
+
+
+def test_resp_effective_database_token_provider_uses_attribute_checks() -> None:
+    """BaseRESPConfig.effective_database_token_provider checks resolve_sync/resolve_async without Protocol reflection."""
+
+    class _DuckTokenProvider:
+        def resolve_sync(self, *, force_refresh: bool = False) -> str:
+            _ = force_refresh
+            return "tok"
+
+        async def resolve_async(self, *, force_refresh: bool = False) -> str:
+            _ = force_refresh
+            return "tok"
+
+    duck = _DuckTokenProvider()
+    cfg = RedisConfig(url="redis://127.0.0.1:6379/0", token_provider=duck)
+    resolved_provider: object = cfg.effective_database_token_provider
+    assert resolved_provider is duck
+
+    plain_callable_cfg = RedisConfig(url="redis://127.0.0.1:6379/0", token_provider=lambda: "tok")
+    assert plain_callable_cfg.effective_database_token_provider is None
+
+    empty_cfg = RedisConfig(url="redis://127.0.0.1:6379/0")
+    assert empty_cfg.effective_database_token_provider is None
+
+
+def test_sync_resp_concurrent_auth_retry_serializes_apply_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent sync threads hitting auth rejection serialize _apply_token and reconnect once."""
+
+    class _ConcurrentTokenProvider:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._token = "tok-1"
+            self.force_refresh_calls = 0
+            self.invalidate_calls = 0
+
+        def invalidate(self) -> None:
+            with self._lock:
+                self.invalidate_calls += 1
+
+        def resolve_sync(self, *, force_refresh: bool = False) -> str:
+            with self._lock:
+                if force_refresh:
+                    self.force_refresh_calls += 1
+                    self._token = f"tok-{self.force_refresh_calls + 1}"
+                return self._token
+
+        async def resolve_async(self, *, force_refresh: bool = False) -> str:
+            return self.resolve_sync(force_refresh=force_refresh)
+
+    worker_count = 4
+    wrongpass_barrier = threading.Barrier(worker_count, timeout=5.0)
+    reconnect_lock = threading.Lock()
+    active_reconnects = 0
+    max_active_reconnects = 0
+
+    class _ConcurrentFakeSyncClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.password: str | None = kwargs.get("password")
+            self.reconnect_calls: list[str | None] = []
+            self.closed = False
+
+        def get(self, key: str) -> bytes | None:
+            if self.password == "tok-1":
+                wrongpass_barrier.wait()
+                msg = "WRONGPASS invalid username-password pair"
+                raise DatabaseError(msg)
+            return f"{key}:{self.password}".encode()
+
+        def reconnect(self, password: str | None = None) -> None:
+            nonlocal active_reconnects, max_active_reconnects
+            with reconnect_lock:
+                active_reconnects += 1
+                max_active_reconnects = max(max_active_reconnects, active_reconnects)
+            try:
+                self.reconnect_calls.append(password)
+                self.password = password
+            finally:
+                with reconnect_lock:
+                    active_reconnects -= 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeMod:
+        SyncRedisClient = _ConcurrentFakeSyncClient
+
+    monkeypatch.setattr(redis_sync_mod, "ensure_module", lambda *_a, **_kw: _FakeMod)
+    provider = _ConcurrentTokenProvider()
+    driver = SyncRedisDriver(RedisConfig(url="redis://127.0.0.1:6379/0", username="u", token_provider=provider))
+    assert driver._client_token == "tok-1"
+
+    barrier = threading.Barrier(worker_count)
+    results: list[bytes | None] = [None] * worker_count
+    errors: list[BaseException] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=2.0)
+            results[idx] = driver.get("k")
+        except (DatabaseError, RuntimeError, AssertionError, threading.BrokenBarrierError) as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(worker_count)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=5.0)
+
+    assert not errors
+    assert results == [b"k:tok-2"] * worker_count
+    assert provider.force_refresh_calls == 1
+    assert provider.invalidate_calls == 1
+    assert cast("Any", driver._client).reconnect_calls == ["tok-2"]
+    assert max_active_reconnects == 1
+    assert driver._client_token == "tok-2"
+    driver.close()
+
+
+async def test_async_resp_concurrent_auth_retry_serializes_apply_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent async tasks hitting auth rejection serialize _apply_token and swap clients once."""
+
+    class _ConcurrentAsyncTokenProvider:
+        def __init__(self) -> None:
+            self._token = "tok-1"
+            self.force_refresh_calls = 0
+            self.invalidate_calls = 0
+
+        def invalidate(self) -> None:
+            self.invalidate_calls += 1
+
+        def resolve_sync(self, *, force_refresh: bool = False) -> str:
+            if force_refresh:
+                self.force_refresh_calls += 1
+                self._token = f"tok-{self.force_refresh_calls + 1}"
+            return self._token
+
+        async def resolve_async(self, *, force_refresh: bool = False) -> str:
+            await checkpoint()
+            return self.resolve_sync(force_refresh=force_refresh)
+
+    created_clients: list[Any] = []
+    wrongpass_barrier = asyncio.Barrier(4)
+
+    class _ConcurrentFakeAsyncValkeyClient:
+        def __init__(self, cfg: Any) -> None:
+            self.password: str | None = cfg.kwargs.get("password")
+            self.close_calls = 0
+            created_clients.append(self)
+
+        async def get(self, key: str) -> bytes | None:
+            if self.password != "tok-2":
+                await asyncio.wait_for(wrongpass_barrier.wait(), timeout=5.0)
+                msg = "WRONGPASS invalid username-password pair"
+                raise DatabaseError(msg)
+            return f"{key}:{self.password}".encode()
+
+        async def close(self) -> None:
+            await checkpoint()
+            self.close_calls += 1
+
+    class _FakeMod:
+        ValkeyClientConfig = _FakeValkeyClientConfig
+        AsyncValkeyClient = _ConcurrentFakeAsyncValkeyClient
+
+    monkeypatch.setattr(valkey_async_mod, "ensure_module", lambda *_a, **_kw: _FakeMod)
+    provider = _ConcurrentAsyncTokenProvider()
+    driver = AsyncValkeyDriver(ValkeyConfig(url="valkey://127.0.0.1:6379/0", username="u", token_provider=provider))
+    await driver._apply_token("tok-1")
+    assert driver._client_token == "tok-1"
+    initial_count = len(created_clients)
+
+    results = await asyncio.gather(*(driver.get("k") for _ in range(4)))
+    assert results == [b"k:tok-2"] * 4
+    assert provider.force_refresh_calls == 1
+    assert provider.invalidate_calls == 1
+    assert len(created_clients) == initial_count + 1
+    assert created_clients[initial_count - 1].close_calls == 1
+    assert driver._client_token == "tok-2"
+    await driver.close()
+
+
+@pytest.mark.parametrize("engine", ["redis", "valkey"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_resp_attach_broker_updates_broker_kind_and_rejects_invalid(
+    resp3_server: "Resp3FakeServer",
+    engine: Literal["redis", "valkey"],
+    mode: Literal["sync", "async"],
+) -> None:
+    """attach_broker classifies the broker into _broker_kind and rejects unsupported broker types."""
+    cfg: Any = (
+        RedisConfig(url=resp3_server.redis_url)
+        if engine == "redis"
+        else ValkeyConfig(url=resp3_server.valkey_url, enable_client_side_caching=False, enable_client_tracking=False)
+    )
+    driver: Any = _ENGINE_DRIVER_CLASSES[engine, mode](cfg)
+    try:
+        broker: object = driver._broker
+        assert broker is None
+        assert driver._broker_kind == CommonDriverMixin._classify_driver_broker(None)
+
+        sync_broker = RecordingBroker()
+        driver.attach_broker(sync_broker)
+        broker = driver._broker
+        assert broker is sync_broker
+        assert driver._broker_kind == CommonDriverMixin._classify_driver_broker(sync_broker)
+        assert driver._broker_kind != CommonDriverMixin._classify_driver_broker(None)
+
+        async_broker = AsyncRecordingBroker()
+        driver.attach_broker(async_broker)
+        broker = driver._broker
+        assert broker is async_broker
+        assert driver._broker_kind == CommonDriverMixin._classify_driver_broker(async_broker)
+
+        with pytest.raises(TypeError, match="Unsupported broker type"):
+            driver.attach_broker(object())
+        broker = driver._broker
+        assert broker is async_broker
+        assert driver._broker_kind == CommonDriverMixin._classify_driver_broker(async_broker)
+    finally:
+        await settle(mode, driver.close())

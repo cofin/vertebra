@@ -309,29 +309,114 @@ class _BaseSQLSpecProvider[UpstreamT]:
                 return True
         return False
 
+    @staticmethod
+    def _cursor_positional_rows(
+        cursor: ArrowCursor, columns: Sequence[str] | None = None
+    ) -> tuple[list[list[Any]], list[str]]:
+        """Materialize an inline ArrowCursor into positional rows and column names."""
+        with cursor:
+            rows, names = ArrowCursor._table_to_rows_and_cols(cursor, list(columns) if columns else None)
+            resolved_cols = list(columns) if columns else list(names)
+            return [list(row) for row in rows], resolved_cols
+
     def _build_spilled_select_response(
         self,
         request: BrokerRPCRequest,
         in_tx: bool,
-        columns: list[str],
-        row_count: int,
+        columns: Sequence[str],
+        row_count: int | None,
         cursor: ArrowCursor,
         key: tuple[int, int] | None = None,
         json_positions: list[int] | None = None,
+        rows: list[list[Any]] | None = None,
     ) -> BrokerRPCResponse:
-        """Record an active VTBARROW SHM cursor and return its Arrow SHM BrokerRPCResponse."""
-        shm_name, byte_len, tracked_cols, _ = self._track_arrow_cursor(cursor, key=key)
+        """Record an active VTBARROW SHM cursor or emit an inline response on SHM fallback."""
+        if not cursor.used_shm:
+            if rows is not None:
+                resolved_cols = list(columns) if columns else list(cursor.columns)
+                return self._ok_response(
+                    request,
+                    in_tx=in_tx,
+                    rows=rows,
+                    columns=resolved_cols,
+                    rowcount=len(rows) if row_count is None else row_count,
+                    is_arrow_shm=False,
+                    json_positions=json_positions,
+                )
+            with cursor.buffer_view() as view:
+                ipc_bytes = bytes(view) if view else b""
+            if ipc_bytes:
+                resolved_cols = list(columns) if columns else list(cursor.columns)
+                cursor_rows = int(cursor.row_count)
+                cursor.release()
+                return self._ok_response(
+                    request,
+                    in_tx=in_tx,
+                    columns=resolved_cols,
+                    rowcount=cursor_rows if row_count is None else row_count,
+                    is_arrow_shm=False,
+                    arrow_byte_len=len(ipc_bytes),
+                    arrow_ipc=ipc_bytes,
+                    json_positions=json_positions,
+                )
+            inline_rows, resolved_cols = self._cursor_positional_rows(cursor, columns)
+            return self._ok_response(
+                request,
+                in_tx=in_tx,
+                rows=inline_rows,
+                columns=resolved_cols,
+                rowcount=len(inline_rows) if row_count is None else row_count,
+                is_arrow_shm=False,
+                json_positions=json_positions,
+            )
+        shm_name, byte_len, tracked_cols, cursor_rows = self._track_arrow_cursor(cursor, key=key)
         resolved_cols = list(columns) if columns else tracked_cols
         return self._ok_response(
             request,
             in_tx=in_tx,
             columns=resolved_cols,
-            rowcount=row_count,
+            rowcount=cursor_rows if row_count is None else row_count,
             is_arrow_shm=True,
             arrow_shm_name=shm_name,
             arrow_byte_len=byte_len,
             json_positions=json_positions,
         )
+
+    def _ok_stream_response(
+        self,
+        request: BrokerRPCRequest,
+        key: tuple[int, int],
+        *,
+        stream_id: str,
+        has_more: bool,
+        rows: list[list[Any] | dict[str, Any]] | None = None,
+        columns: list[str] | None = None,
+    ) -> BrokerRPCResponse:
+        """Build a successful BrokerRPCResponse for stream operations."""
+        if rows is None:
+            return self._ok_response(
+                request, in_tx=self._tx_state_for(key, request.in_tx), stream_id=stream_id, has_more=has_more
+            )
+        return self._ok_response(
+            request,
+            in_tx=self._tx_state_for(key, request.in_tx),
+            rows=rows,
+            columns=columns or [],
+            rowcount=len(rows),
+            stream_id=stream_id,
+            has_more=has_more,
+        )
+
+    @staticmethod
+    def _format_quarantine_error(cleanup_exc: BaseException, quarantine_exc: BaseException) -> RuntimeError | None:
+        """Build a contextual RuntimeError when lease quarantine fails after a cleanup error."""
+        if isinstance(cleanup_exc, Exception) and isinstance(quarantine_exc, Exception):
+            msg = (
+                f"quarantine failed ({type(quarantine_exc).__name__}: {quarantine_exc}) "
+                f"after cleanup error: {cleanup_exc}"
+            )
+            return RuntimeError(msg)
+        return None
 
     def _allocate_stream_id(self) -> str:
         """Allocate a unique provider stream identifier."""

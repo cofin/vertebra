@@ -1,5 +1,6 @@
 """Coordinate task registration, queue operations and worker lifetimes."""
 
+import collections
 import logging
 import threading
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -53,11 +54,15 @@ class QueueService:
         "_event_log",
         "_forever_identities",
         "_identity_lock",
+        "_max_results_cache",
+        "_min_task_interval_seconds",
         "_owned_app_di_contexts",
         "_results_cache",
         "_running_contexts",
         "_running_tasks",
         "_scheduler",
+        "_state_lock",
+        "_task_inspection_cache",
         "_task_registry_cache",
         "_tasks",
         "_unique_policies",
@@ -72,20 +77,25 @@ class QueueService:
         app_di_context: DIContext | None = None,
         scheduler: "CronScheduler | None" = None,
         event_log: QueueEventLog | None = None,
+        max_results_cache: int = 10_000,
     ) -> None:
         self._config: QueueConfig | QueueBackendSettings = config or QueueBackendSettings()
         self._tasks: dict[str, TaskDef] = {}
+        self._min_task_interval_seconds: float | None = None
         self._backend: QueueBackend = backend or self._build_backend(self._config)
         self._di_registry: DIRegistry | None = di_registry
         self._app_di_context: DIContext | None = app_di_context
         self._di_lock: threading.Lock = threading.Lock()
         self._task_registry_cache: dict[DIRegistry, tuple[int, bool, DIRegistry]] = {}
+        self._task_inspection_cache: dict[tuple[Any, tuple[int, ...]], Any] = {}
         self._owned_app_di_contexts: dict[DIRegistry, DIContext] = {}
         self._scheduler = scheduler
         self._event_log: QueueEventLog = event_log or QueueEventLog(backend=self._backend)
+        self._state_lock: threading.Lock = threading.Lock()
         self._running_contexts: dict[str, TaskExecutionContext] = {}
         self._running_tasks: dict[str, asyncio.Task[Any]] = {}
-        self._results_cache: dict[str, TaskResultRecord] = {}
+        self._max_results_cache: int = max(1, max_results_cache)
+        self._results_cache: collections.OrderedDict[str, TaskResultRecord] = collections.OrderedDict()
         self._identity_lock = threading.Lock()
         self._active_identities: dict[str, TaskEnvelope] = {}
         self._forever_identities: dict[str, TaskEnvelope] = {}
@@ -104,7 +114,8 @@ class QueueService:
     @property
     def registered_tasks(self) -> dict[str, TaskDef]:
         """Shallow copy of registered task definitions keyed by task name."""
-        return dict(self._tasks)
+        with self._di_lock:
+            return dict(self._tasks)
 
     @property
     def di_registry(self) -> "DIRegistry | None":
@@ -126,10 +137,31 @@ class QueueService:
         """Active structured ``QueueEventLog`` for lifecycle, progress, and log events."""
         return self._event_log
 
+    @property
+    def max_results_cache(self) -> int:
+        """Maximum number of task results retained in the local LRU cache."""
+        return self._max_results_cache
+
     def register(self, task_def: "TaskDef | Task[Any, Any]") -> TaskDef:
         """Register a ``TaskDef`` or callable ``Task`` with the queue service."""
         resolved = task_def if isinstance(task_def, TaskDef) else task_def.__vertebra_task__
-        self._tasks[resolved.name] = resolved
+        with self._di_lock:
+            previous = self._tasks.get(resolved.name)
+            self._tasks[resolved.name] = resolved
+            self._task_inspection_cache.clear()
+            if (
+                previous is not None
+                and previous.interval_seconds is not None
+                and previous.interval_seconds == self._min_task_interval_seconds
+            ):
+                intervals = [
+                    item.interval_seconds for item in self._tasks.values() if item.interval_seconds is not None
+                ]
+                self._min_task_interval_seconds = min(intervals) if intervals else None
+            elif resolved.interval_seconds is not None and (
+                self._min_task_interval_seconds is None or resolved.interval_seconds < self._min_task_interval_seconds
+            ):
+                self._min_task_interval_seconds = resolved.interval_seconds
         return resolved
 
     def bind_di(
@@ -142,6 +174,7 @@ class QueueService:
             self._di_registry = di_registry
             self._app_di_context = app_di_context
             self._task_registry_cache.clear()
+            self._task_inspection_cache.clear()
 
     def defer(
         self,
@@ -319,7 +352,8 @@ class QueueService:
 
     def mark_task_cancelled(self, task_id: str, *, reason: str | None = None) -> bool:
         """Signal cooperative cancellation on a locally executing ``TaskExecutionContext``."""
-        ctx = self._running_contexts.get(task_id)
+        with self._state_lock:
+            ctx = self._running_contexts.get(task_id)
         if ctx is None:
             return False
         ctx.mark_cancelled(reason=reason)
@@ -424,12 +458,16 @@ class QueueService:
         return await self.drain_once(batch_size=count)
 
     async def close(self) -> None:
-        """Close event streams, service-owned DI contexts, and underlying backend resources."""
-        self._event_log.close()
+        """Flush and close event streams, service-owned DI contexts, and underlying backend resources."""
+        first_exc: BaseException | None = None
+        try:
+            await self._event_log.aclose()
+        except BaseException as exc:
+            _logger.debug("QueueService event log close raised exception", exc_info=True)
+            first_exc = exc
         with self._di_lock:
             owned_contexts = list(self._owned_app_di_contexts.values())
             self._owned_app_di_contexts.clear()
-        first_exc: BaseException | None = None
         try:
             for ctx in reversed(owned_contexts):
                 try:
@@ -442,6 +480,22 @@ class QueueService:
             await self._backend.close()
         if first_exc is not None:
             raise first_exc
+
+    def _cache_result(self, record: TaskResultRecord) -> None:
+        """Store ``record`` in the bounded LRU local results cache."""
+        with self._state_lock:
+            self._results_cache[record.task_id] = record
+            self._results_cache.move_to_end(record.task_id)
+            while len(self._results_cache) > self._max_results_cache:
+                self._results_cache.popitem(last=False)
+
+    def _get_cached_result(self, task_id: str) -> TaskResultRecord | None:
+        """Fetch ``task_id`` from the bounded LRU local results cache, refreshing recency."""
+        with self._state_lock:
+            rec = self._results_cache.get(task_id)
+            if rec is not None:
+                self._results_cache.move_to_end(task_id)
+            return rec
 
     def _enqueue_sync_with_options(
         self,

@@ -419,7 +419,7 @@ class SyncValkeyPipeline:
         self,
         script: bytes | str,
         keys: Sequence[bytes | str] | None = None,
-        args: Sequence[bytes | str] | None = None,
+        args: Sequence[bytes | str | int | float] | None = None,
     ) -> Self:
         """Queue `EVAL` Lua execution."""
 
@@ -427,7 +427,7 @@ class SyncValkeyPipeline:
         self,
         sha1: str,
         keys: Sequence[bytes | str] | None = None,
-        args: Sequence[bytes | str] | None = None,
+        args: Sequence[bytes | str | int | float] | None = None,
     ) -> Self:
         """Queue `EVALSHA` Lua execution."""
 
@@ -604,7 +604,7 @@ class AsyncValkeyPipeline:
         self,
         script: bytes | str,
         keys: Sequence[bytes | str] | None = None,
-        args: Sequence[bytes | str] | None = None,
+        args: Sequence[bytes | str | int | float] | None = None,
     ) -> Self:
         """Queue `EVAL` Lua execution."""
 
@@ -612,7 +612,7 @@ class AsyncValkeyPipeline:
         self,
         sha1: str,
         keys: Sequence[bytes | str] | None = None,
-        args: Sequence[bytes | str] | None = None,
+        args: Sequence[bytes | str | int | float] | None = None,
     ) -> Self:
         """Queue `EVALSHA` Lua execution."""
 
@@ -828,7 +828,7 @@ class SyncValkeyClient:
         self,
         script: bytes | str,
         keys: Sequence[bytes | str] | None = None,
-        args: Sequence[bytes | str] | None = None,
+        args: Sequence[bytes | str | int | float] | None = None,
     ) -> Any:
         """Execute Lua script optimistically via `EVALSHA` with `NOSCRIPT -> EVAL` fallback."""
 
@@ -836,7 +836,7 @@ class SyncValkeyClient:
         self,
         sha1: str,
         keys: Sequence[bytes | str] | None = None,
-        args: Sequence[bytes | str] | None = None,
+        args: Sequence[bytes | str | int | float] | None = None,
         *,
         script: bytes | str | None = None,
     ) -> Any:
@@ -1125,7 +1125,7 @@ class AsyncValkeyClient:
         self,
         script: bytes | str,
         keys: Sequence[bytes | str] | None = None,
-        args: Sequence[bytes | str] | None = None,
+        args: Sequence[bytes | str | int | float] | None = None,
     ) -> Awaitable[Any]:
         """Execute Lua script optimistically via `EVALSHA` with `NOSCRIPT -> EVAL` fallback."""
 
@@ -1133,7 +1133,7 @@ class AsyncValkeyClient:
         self,
         sha1: str,
         keys: Sequence[bytes | str] | None = None,
-        args: Sequence[bytes | str] | None = None,
+        args: Sequence[bytes | str | int | float] | None = None,
         *,
         script: bytes | str | None = None,
     ) -> Awaitable[Any]:

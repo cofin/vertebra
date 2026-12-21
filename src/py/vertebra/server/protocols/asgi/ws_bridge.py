@@ -156,7 +156,7 @@ class AsgiWebSocketRequest(msgspec.Struct, frozen=True):
     path: str
     raw_path: bytes
     raw_query: bytes
-    headers: list[tuple[bytes, bytes]]
+    headers: Sequence[tuple[bytes, bytes]]
     http_version: str
     tls: bool
     client: tuple[str, int] | None

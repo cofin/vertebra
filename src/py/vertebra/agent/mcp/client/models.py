@@ -602,12 +602,18 @@ async def _read_all_bytes(response: bytes | HttpResponseStream | AsyncIterable[b
     return await response.read()
 
 
-async def _iter_sse_chunks(stream: AsyncIterable[bytes]) -> AsyncIterator[tuple[str | None, str]]:
+async def _iter_sse_chunks(
+    stream: AsyncIterable[bytes],
+    *,
+    on_event_id: Callable[[str | None], None] | None = None,
+) -> AsyncIterator[tuple[str | None, str]]:
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     buf = ""
     first_chunk = True
     event_name: str | None = None
     data_lines: list[str] = []
+    pending_id: str | None = None
+    has_id = False
     try:
         async for chunk in stream:
             text = decoder.decode(chunk, final=False)
@@ -631,6 +637,10 @@ async def _iter_sse_chunks(stream: AsyncIterable[bytes]) -> AsyncIterator[tuple[
                     line = buf[:idx_lf]
                     buf = buf[idx_lf + 1 :]
                 if not line:
+                    if has_id:
+                        if on_event_id is not None:
+                            on_event_id(pending_id)
+                        has_id = False
                     if data_lines:
                         yield event_name, "\n".join(data_lines)
                     event_name = None
@@ -644,10 +654,17 @@ async def _iter_sse_chunks(stream: AsyncIterable[bytes]) -> AsyncIterator[tuple[
                     event_name = value
                 elif field == "data":
                     data_lines.append(value)
+                elif field == "id" and "\x00" not in value:
+                    pending_id = value or None
+                    has_id = True
         tail = buf + decoder.decode(b"", final=True)
         if tail:
             for line in tail.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
                 if not line:
+                    if has_id:
+                        if on_event_id is not None:
+                            on_event_id(pending_id)
+                        has_id = False
                     if data_lines:
                         yield event_name, "\n".join(data_lines)
                     event_name = None
@@ -661,19 +678,45 @@ async def _iter_sse_chunks(stream: AsyncIterable[bytes]) -> AsyncIterator[tuple[
                     event_name = value
                 elif field == "data":
                     data_lines.append(value)
+                elif field == "id" and "\x00" not in value:
+                    pending_id = value or None
+                    has_id = True
         if data_lines:
             yield event_name, "\n".join(data_lines)
     finally:
         await aclose_quietly(stream)
 
 
-async def _events(response: bytes | HttpResponseStream | AsyncIterable[bytes]) -> AsyncIterator[tuple[str | None, str]]:
+async def _iter_single_bytes(data: bytes) -> AsyncIterator[bytes]:
+    if data:
+        yield data
+
+
+async def _iter_http_stream_chunks(response: HttpResponseStream) -> AsyncIterator[bytes]:
+    while (chunk := await response.next_chunk()) is not None:
+        if chunk:
+            yield chunk
+
+
+async def _events(
+    response: bytes | HttpResponseStream | AsyncIterable[bytes],
+    *,
+    on_event_id: Callable[[str | None], None] | None = None,
+) -> AsyncIterator[tuple[str | None, str]]:
     if isinstance(response, bytes):
+        if on_event_id is not None:
+            async for item in _iter_sse_chunks(_iter_single_bytes(response), on_event_id=on_event_id):
+                yield item
+            return
         for item in sse_events(response):
             yield item
         return
     if isinstance(response, AsyncIterable):
-        async for item in _iter_sse_chunks(response):
+        async for item in _iter_sse_chunks(response, on_event_id=on_event_id):
+            yield item
+        return
+    if on_event_id is not None:
+        async for item in _iter_sse_chunks(_iter_http_stream_chunks(response), on_event_id=on_event_id):
             yield item
         return
     while (batch := await response.next_events()) is not None:

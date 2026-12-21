@@ -507,3 +507,12 @@ target = "worker"
     )
     with pytest.raises(ValueError, match="Duplicate build entry output path"):
         BuildConfig.load(dup_pyproject)
+
+
+@pytest.mark.parametrize("key", ["codegen_targets", "codegen-targets"])
+def test_build_config_load_preserves_explicit_empty_codegen_targets(tmp_path: Path, key: str) -> None:
+    """Explicit empty codegen_targets disables default targets instead of falling back to defaults."""
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(f"[tool.vertebra]\n{key} = []\n", encoding="utf-8")
+    cfg = BuildConfig.load(pyproject)
+    assert cfg.codegen_targets == ()

@@ -347,7 +347,11 @@ class HttpHandlers(CoreBase):
             if type(request.headers) is LoweredHeaders
             else LoweredHeaders.from_pairs(request.headers.items())
         )
-        early = self.reject_early(request.method, lower_headers)
+        early = self.reject_early(
+            request.method,
+            lower_headers,
+            skip_host_origin=request.host_origin_validated,
+        )
         if early is not None:
             return early
         duplicated_headers = lower_headers.duplicates
@@ -366,10 +370,13 @@ class HttpHandlers(CoreBase):
                 body=b"Method Not Allowed",
             )
 
-        try:
-            decoded_body = decode_json(request.body)
-        except (ValueError, msgspec.DecodeError):
-            return self._jsonrpc_http_error(status=400, code=PARSE_ERROR, message="Parse error: invalid JSON")
+        if request.parsed_body is not None:
+            decoded_body = request.parsed_body
+        else:
+            try:
+                decoded_body = decode_json(request.body)
+            except (ValueError, msgspec.DecodeError):
+                return self._jsonrpc_http_error(status=400, code=PARSE_ERROR, message="Parse error: invalid JSON")
 
         if type(decoded_body) is dict and self.is_jsonrpc_response(decoded_body):
             return await self._handle_client_response_post(decoded_body, lower_headers, context)
@@ -567,6 +574,7 @@ class HttpHandlers(CoreBase):
             and frame_method in ("tools/call", "prompts/get", "resources/read")
             and "text/event-stream" in accept_types
             and session is not None
+            and self._session_supports_lazy_sse(session, context)
         ):
             return await self._dispatch_stateful_post_with_lazy_sse(
                 decoded_body=decoded_body,
@@ -586,6 +594,16 @@ class HttpHandlers(CoreBase):
             if_none_match=if_none_match,
             session=session,
         )
+
+    def _session_supports_lazy_sse(self, session: "MCPSession", context: AgentContext) -> bool:
+        caps = self._client_capabilities(context) or session.client_capabilities
+        if (
+            isinstance(caps.get("sampling"), Mapping)
+            or isinstance(caps.get("elicitation"), Mapping)
+            or isinstance(caps.get("roots"), Mapping)
+        ):
+            return True
+        return self.config.logging and not self.stream_broker.has_subscribers(session.session_id)
 
     @staticmethod
     def _header_error(message: str, req_id: str | int | None) -> MCPHttpResponse:

@@ -1,5 +1,6 @@
 """Unit tests for JWTAuthGuard and JWKSVerifier token validation, caching, and error mapping."""
 
+import asyncio
 import time
 from typing import Any
 
@@ -336,3 +337,67 @@ def test_hmac_require_jti_degrades_to_none_on_excluded_routes() -> None:
     assert mechanisms.resolve_hmac_principal(plugin, f"Bearer {token_without_jti}", excluded=True) is None
     with pytest.raises(NotAuthorizedException, match="jti"):
         mechanisms.resolve_hmac_principal(plugin, f"Bearer {token_without_jti}", excluded=False)
+
+
+def test_jwks_verifier_o1_kid_lookup_and_multi_loop_safety() -> None:
+    """JWKSVerifier indexes 20 keys by kid and verifies safely across sequential asyncio.run() loops."""
+    pairs = [rsa_key_pair(f"kid-{idx:02d}") for idx in range(20)]
+    jwks_body = encode_json_bytes({"keys": [jwk for _priv, jwk in pairs]})
+    fetch_count = 0
+
+    async def fake_fetch(*_args: Any, **_kwargs: Any) -> HttpResponse:
+        nonlocal fetch_count
+        fetch_count += 1
+        return HttpResponse(200, content=jwks_body)
+
+    verifier = JWKSVerifier(
+        JWKSConfig(jwks_url="https://idp.example.com/jwks", audience="svc"),
+        async_client=StubRequester(fake_fetch),
+    )
+    now = int(time.time())
+    target_priv, _target_jwk = pairs[17]
+    token_17 = pyjwt.encode(
+        {"sub": "alice-17", "aud": "svc", "iat": now, "exp": now + 120},
+        target_priv,
+        algorithm="RS256",
+        headers={"kid": "kid-17"},
+    )
+    token_no_kid = pyjwt.encode(
+        {"sub": "no-kid", "aud": "svc", "iat": now, "exp": now + 120},
+        target_priv,
+        algorithm="RS256",
+    )
+
+    first = asyncio.run(verifier.verify_token(token_17))
+    second = asyncio.run(verifier.verify_token(token_17))
+    assert first.sub == "alice-17"
+    assert second.sub == "alice-17"
+    assert fetch_count == 1
+    snapshot = verifier._jwks_snapshot
+    assert snapshot is not None
+    keys_by_kid, single_key, _fetched_at = snapshot
+    assert len(keys_by_kid) == 20
+    assert single_key is None
+    assert verifier._lookup_key("kid-17") is keys_by_kid["kid-17"]
+    assert verifier._lookup_key(None) is None
+
+    with pytest.raises(ValueError, match="Unrecognized JWKS key id"):
+        asyncio.run(verifier.verify_token(token_no_kid))
+
+    single_priv, single_jwk = pairs[0]
+    single_body = encode_json_bytes({"keys": [single_jwk]})
+    single_verifier = JWKSVerifier(
+        JWKSConfig(jwks_url="https://idp.example.com/single", audience="svc"),
+        async_client=StubRequester(lambda *_, **__: HttpResponse(200, content=single_body)),
+    )
+    single_no_kid = pyjwt.encode(
+        {"sub": "single-user", "aud": "svc", "iat": now, "exp": now + 120},
+        single_priv,
+        algorithm="RS256",
+    )
+    single_principal = asyncio.run(single_verifier.verify_token(single_no_kid))
+    assert single_principal.sub == "single-user"
+    single_snapshot = single_verifier._jwks_snapshot
+    assert single_snapshot is not None
+    assert single_snapshot[1] is not None
+    assert single_verifier._lookup_key(None) is single_snapshot[1]

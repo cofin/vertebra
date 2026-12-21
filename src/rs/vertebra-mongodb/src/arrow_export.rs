@@ -9,14 +9,13 @@ use arrow_array::builder::{
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema;
-use bson::{Bson, Document, RawBsonRef, RawDocument};
-use serde_json::{Map as JsonMap, Value as JsonValue, json};
+use bson::{Bson, Document, RawBsonRef, RawDocument, RawDocumentBuf};
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::ShmArrowStreamWriter;
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::arrow_schema::{
-    ArrowColumnType, ArrowFieldSpec, arrow_schema_for, lookup_dotted_field, lookup_dotted_raw_field,
+    ArrowColumnType, ArrowFieldSpec, arrow_schema_for, lookup_dotted_raw_field,
 };
 use crate::error::MongoError;
 
@@ -106,9 +105,18 @@ impl ColumnBuilder {
             return Ok(());
         }
 
+        let coerce_err = |target: &str| {
+            MongoError::data(format!(
+                "cannot coerce BSON {:?} to {target} for Arrow column {col_name:?}",
+                val.element_type()
+            ))
+        };
+
         match self {
             Self::Utf8(builder) => match val {
-                RawBsonRef::String(s) => builder.append_value(s),
+                RawBsonRef::String(s) | RawBsonRef::Symbol(s) | RawBsonRef::JavaScriptCode(s) => {
+                    builder.append_value(s);
+                }
                 RawBsonRef::ObjectId(oid) => builder.append_value(oid.to_hex()),
                 RawBsonRef::Decimal128(dec) => builder.append_value(dec.to_string()),
                 RawBsonRef::Int32(n) => builder.append_value(n.to_string()),
@@ -119,7 +127,6 @@ impl ColumnBuilder {
                     dt.try_to_rfc3339_string()
                         .unwrap_or_else(|_| dt.timestamp_millis().to_string()),
                 ),
-                RawBsonRef::Symbol(s) | RawBsonRef::JavaScriptCode(s) => builder.append_value(s),
                 RawBsonRef::RegularExpression(re) => {
                     builder.append_value(format!(
                         "/{}/{}",
@@ -130,10 +137,7 @@ impl ColumnBuilder {
                 RawBsonRef::Timestamp(ts) => {
                     builder.append_value(format!("Timestamp({}, {})", ts.time, ts.increment));
                 }
-                other => {
-                    let text = raw_bson_to_relaxed_extjson_string(other)?;
-                    builder.append_value(text);
-                }
+                other => builder.append_value(raw_bson_to_relaxed_extjson_string(other)?),
             },
             Self::Int32(builder) => match val {
                 RawBsonRef::Int32(n) => builder.append_value(n),
@@ -145,52 +149,27 @@ impl ColumnBuilder {
                     })?;
                     builder.append_value(narrowed);
                 }
-                other => {
-                    return Err(MongoError::data(format!(
-                        "cannot coerce BSON {:?} to Int32 for Arrow column {col_name:?}",
-                        other.element_type()
-                    )));
-                }
+                _ => return Err(coerce_err("Int32")),
             },
             Self::Int64(builder) => match val {
                 RawBsonRef::Int64(n) => builder.append_value(n),
                 RawBsonRef::Int32(n) => builder.append_value(i64::from(n)),
-                other => {
-                    return Err(MongoError::data(format!(
-                        "cannot coerce BSON {:?} to Int64 for Arrow column {col_name:?}",
-                        other.element_type()
-                    )));
-                }
+                _ => return Err(coerce_err("Int64")),
             },
             Self::Float64(builder) => match val {
                 RawBsonRef::Double(f) => builder.append_value(f),
                 RawBsonRef::Int32(n) => builder.append_value(f64::from(n)),
                 RawBsonRef::Int64(n) => builder.append_value(i64_to_exact_f64(n, col_name)?),
-                other => {
-                    return Err(MongoError::data(format!(
-                        "cannot coerce BSON {:?} to Float64 for Arrow column {col_name:?}",
-                        other.element_type()
-                    )));
-                }
+                _ => return Err(coerce_err("Float64")),
             },
             Self::Bool(builder) => match val {
                 RawBsonRef::Boolean(b) => builder.append_value(b),
-                other => {
-                    return Err(MongoError::data(format!(
-                        "cannot coerce BSON {:?} to Bool for Arrow column {col_name:?}",
-                        other.element_type()
-                    )));
-                }
+                _ => return Err(coerce_err("Bool")),
             },
             Self::Binary(builder) => match val {
                 RawBsonRef::Binary(bin) => builder.append_value(bin.bytes),
                 RawBsonRef::ObjectId(oid) => builder.append_value(oid.bytes()),
-                other => {
-                    return Err(MongoError::data(format!(
-                        "cannot coerce BSON {:?} to Binary for Arrow column {col_name:?}",
-                        other.element_type()
-                    )));
-                }
+                _ => return Err(coerce_err("Binary")),
             },
             Self::TimestampUsUtc(builder) => match val {
                 RawBsonRef::DateTime(dt) => {
@@ -202,141 +181,10 @@ impl ColumnBuilder {
                     })?;
                     builder.append_value(micros);
                 }
-                other => {
-                    return Err(MongoError::data(format!(
-                        "cannot coerce BSON {:?} to TimestampUsUtc for Arrow column {col_name:?}",
-                        other.element_type()
-                    )));
-                }
+                _ => return Err(coerce_err("TimestampUsUtc")),
             },
             Self::Json(builder) => {
-                let text = raw_bson_to_relaxed_extjson_string(val)?;
-                builder.append_value(text);
-            }
-        }
-        Ok(())
-    }
-
-    fn append_bson_value(
-        &mut self,
-        col_name: &str,
-        value: Option<&Bson>,
-    ) -> Result<(), MongoError> {
-        let Some(val) = value else {
-            self.append_null();
-            return Ok(());
-        };
-        if matches!(val, Bson::Null | Bson::Undefined) {
-            self.append_null();
-            return Ok(());
-        }
-
-        match self {
-            Self::Utf8(builder) => match val {
-                Bson::String(s) => builder.append_value(s),
-                Bson::ObjectId(oid) => builder.append_value(oid.to_hex()),
-                Bson::Decimal128(dec) => builder.append_value(dec.to_string()),
-                Bson::Int32(n) => builder.append_value(n.to_string()),
-                Bson::Int64(n) => builder.append_value(n.to_string()),
-                Bson::Double(f) => builder.append_value(f.to_string()),
-                Bson::Boolean(b) => builder.append_value(if *b { "true" } else { "false" }),
-                Bson::DateTime(dt) => builder.append_value(
-                    dt.try_to_rfc3339_string()
-                        .unwrap_or_else(|_| dt.timestamp_millis().to_string()),
-                ),
-                Bson::Symbol(s) | Bson::JavaScriptCode(s) => builder.append_value(s),
-                Bson::RegularExpression(re) => {
-                    builder.append_value(format!(
-                        "/{}/{}",
-                        re.pattern.as_str(),
-                        re.options.as_str()
-                    ));
-                }
-                Bson::Timestamp(ts) => {
-                    builder.append_value(format!("Timestamp({}, {})", ts.time, ts.increment));
-                }
-                other => {
-                    let text = bson_ref_to_relaxed_extjson_string(other)?;
-                    builder.append_value(text);
-                }
-            },
-            Self::Int32(builder) => match val {
-                Bson::Int32(n) => builder.append_value(*n),
-                Bson::Int64(n) => {
-                    let narrowed = i32::try_from(*n).map_err(|_| {
-                        MongoError::data(format!(
-                            "Int64 value {n} overflows Int32 for Arrow column {col_name:?}"
-                        ))
-                    })?;
-                    builder.append_value(narrowed);
-                }
-                other => {
-                    return Err(MongoError::data(format!(
-                        "cannot coerce BSON {:?} to Int32 for Arrow column {col_name:?}",
-                        other.element_type()
-                    )));
-                }
-            },
-            Self::Int64(builder) => match val {
-                Bson::Int64(n) => builder.append_value(*n),
-                Bson::Int32(n) => builder.append_value(i64::from(*n)),
-                other => {
-                    return Err(MongoError::data(format!(
-                        "cannot coerce BSON {:?} to Int64 for Arrow column {col_name:?}",
-                        other.element_type()
-                    )));
-                }
-            },
-            Self::Float64(builder) => match val {
-                Bson::Double(f) => builder.append_value(*f),
-                Bson::Int32(n) => builder.append_value(f64::from(*n)),
-                Bson::Int64(n) => builder.append_value(i64_to_exact_f64(*n, col_name)?),
-                other => {
-                    return Err(MongoError::data(format!(
-                        "cannot coerce BSON {:?} to Float64 for Arrow column {col_name:?}",
-                        other.element_type()
-                    )));
-                }
-            },
-            Self::Bool(builder) => match val {
-                Bson::Boolean(b) => builder.append_value(*b),
-                other => {
-                    return Err(MongoError::data(format!(
-                        "cannot coerce BSON {:?} to Bool for Arrow column {col_name:?}",
-                        other.element_type()
-                    )));
-                }
-            },
-            Self::Binary(builder) => match val {
-                Bson::Binary(bin) => builder.append_value(&bin.bytes),
-                Bson::ObjectId(oid) => builder.append_value(oid.bytes()),
-                other => {
-                    return Err(MongoError::data(format!(
-                        "cannot coerce BSON {:?} to Binary for Arrow column {col_name:?}",
-                        other.element_type()
-                    )));
-                }
-            },
-            Self::TimestampUsUtc(builder) => match val {
-                Bson::DateTime(dt) => {
-                    let micros = dt.timestamp_millis().checked_mul(1_000).ok_or_else(|| {
-                        MongoError::data(format!(
-                            "BSON DateTime {} ms overflows microsecond timestamp for Arrow column {col_name:?}",
-                            dt.timestamp_millis()
-                        ))
-                    })?;
-                    builder.append_value(micros);
-                }
-                other => {
-                    return Err(MongoError::data(format!(
-                        "cannot coerce BSON {:?} to TimestampUsUtc for Arrow column {col_name:?}",
-                        other.element_type()
-                    )));
-                }
-            },
-            Self::Json(builder) => {
-                let text = bson_ref_to_relaxed_extjson_string(val)?;
-                builder.append_value(text);
+                builder.append_value(raw_bson_to_relaxed_extjson_string(val)?);
             }
         }
         Ok(())
@@ -358,68 +206,6 @@ impl ColumnBuilder {
 fn raw_bson_to_relaxed_extjson_string(val: RawBsonRef<'_>) -> Result<String, MongoError> {
     let owned = Bson::try_from(val).map_err(MongoError::from)?;
     let ext = owned.into_relaxed_extjson();
-    serde_json::to_string(&ext).map_err(|err| {
-        MongoError::data(format!("failed to serialize Relaxed Extended JSON: {err}"))
-    })
-}
-
-fn bson_ref_to_relaxed_extjson(val: &Bson) -> JsonValue {
-    match val {
-        Bson::Double(v) => Bson::Double(*v).into_relaxed_extjson(),
-        Bson::String(s) => JsonValue::String(s.clone()),
-        Bson::Array(arr) => JsonValue::Array(arr.iter().map(bson_ref_to_relaxed_extjson).collect()),
-        Bson::Document(doc) => {
-            let mut map = JsonMap::with_capacity(doc.len());
-            for (k, v) in doc {
-                map.insert(k.clone(), bson_ref_to_relaxed_extjson(v));
-            }
-            JsonValue::Object(map)
-        }
-        Bson::Boolean(b) => JsonValue::Bool(*b),
-        Bson::Null => JsonValue::Null,
-        Bson::Int32(n) => (*n).into(),
-        Bson::Int64(n) => (*n).into(),
-        Bson::ObjectId(oid) => Bson::ObjectId(*oid).into_relaxed_extjson(),
-        Bson::DateTime(dt) => Bson::DateTime(*dt).into_relaxed_extjson(),
-        Bson::Decimal128(dec) => Bson::Decimal128(*dec).into_relaxed_extjson(),
-        Bson::Timestamp(ts) => Bson::Timestamp(*ts).into_relaxed_extjson(),
-        Bson::Undefined => json!({ "$undefined": true }),
-        Bson::MinKey => json!({ "$minKey": 1 }),
-        Bson::MaxKey => json!({ "$maxKey": 1 }),
-        Bson::Symbol(s) => json!({ "$symbol": s }),
-        Bson::JavaScriptCode(code) => json!({ "$code": code }),
-        Bson::JavaScriptCodeWithScope(js) => {
-            let mut map = JsonMap::with_capacity(js.scope.len());
-            for (k, v) in &js.scope {
-                map.insert(k.clone(), bson_ref_to_relaxed_extjson(v));
-            }
-            json!({
-                "$code": js.code,
-                "$scope": JsonValue::Object(map),
-            })
-        }
-        Bson::RegularExpression(re) => {
-            let mut chars: Vec<char> = re.options.as_str().chars().collect();
-            chars.sort_unstable();
-            let options: String = chars.into_iter().collect();
-            json!({
-                "$regularExpression": {
-                    "pattern": re.pattern.as_str(),
-                    "options": options,
-                }
-            })
-        }
-        Bson::Binary(bin) => Bson::Binary(bson::Binary {
-            subtype: bin.subtype,
-            bytes: bin.bytes.clone(),
-        })
-        .into_relaxed_extjson(),
-        Bson::DbPointer(ptr) => Bson::DbPointer(ptr.clone()).into_relaxed_extjson(),
-    }
-}
-
-fn bson_ref_to_relaxed_extjson_string(val: &Bson) -> Result<String, MongoError> {
-    let ext = bson_ref_to_relaxed_extjson(val);
     serde_json::to_string(&ext).map_err(|err| {
         MongoError::data(format!("failed to serialize Relaxed Extended JSON: {err}"))
     })
@@ -497,15 +283,8 @@ impl StreamingArrowExporter {
 
     /// Append projected fields from an owned [`bson::Document`], flushing every `batch_rows` rows.
     pub fn push_document(&mut self, doc: &Document) -> Result<(), MongoError> {
-        for (spec, builder) in self.specs.iter().zip(self.builders.iter_mut()) {
-            let value = lookup_dotted_field(doc, &spec.path);
-            builder.append_bson_value(&spec.column_name, value)?;
-        }
-        self.pending_rows += 1;
-        if self.pending_rows >= self.batch_rows {
-            self.flush_pending()?;
-        }
-        Ok(())
+        let raw = RawDocumentBuf::try_from(doc).map_err(MongoError::from)?;
+        self.push_raw_document(raw.as_ref())
     }
 
     fn flush_pending(&mut self) -> Result<(), MongoError> {
@@ -567,9 +346,10 @@ pub fn documents_to_record_batch(
         .collect();
 
     for doc in docs {
+        let raw = RawDocumentBuf::try_from(doc).map_err(MongoError::from)?;
         for (spec, builder) in specs.iter().zip(builders.iter_mut()) {
-            let value = lookup_dotted_field(doc, &spec.path);
-            builder.append_bson_value(&spec.column_name, value)?;
+            let value = lookup_dotted_raw_field(raw.as_ref(), &spec.path)?;
+            builder.append_raw_value(&spec.column_name, value)?;
         }
     }
 
@@ -619,6 +399,7 @@ mod tests {
     use bson::{
         Binary, DateTime, Decimal128, RawDocumentBuf, doc, oid::ObjectId, spec::BinarySubtype,
     };
+    use serde_json::{Value as JsonValue, json};
     use vertebra_db::arrow_shm::{SHM_ARROW_MAGIC, ShmArrowFrameHeader};
 
     use crate::arrow_schema::parse_schema_specs;

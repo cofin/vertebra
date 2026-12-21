@@ -72,9 +72,12 @@ fn test_link_multifile_esm_reexports_and_scope_isolation() {
     )
     .unwrap();
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
-    let graph = resolver.build_graph(&root.join("src/entry.ts")).unwrap();
-    let linked = link_module_graph(&graph, false, "es2022", false, root).unwrap();
+    let mut graph = resolver
+        .build_graph(&allocator, &root.join("src/entry.ts"))
+        .unwrap();
+    let linked = link_module_graph(&allocator, &mut graph, false, "es2022", false, root).unwrap();
 
     assert!(!linked.code.contains("from './"));
     assert!(!linked.code.contains("from \"./"));
@@ -126,9 +129,12 @@ fn test_link_mixed_esm_cjs_and_json() {
     )
     .unwrap();
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
-    let graph = resolver.build_graph(&root.join("src/entry.ts")).unwrap();
-    let linked = link_module_graph(&graph, false, "es2022", false, root).unwrap();
+    let mut graph = resolver
+        .build_graph(&allocator, &root.join("src/entry.ts"))
+        .unwrap();
+    let linked = link_module_graph(&allocator, &mut graph, false, "es2022", false, root).unwrap();
 
     let result = eval_bundle_exports(&linked.code).unwrap();
     assert_eq!(result["out"]["sum"], 8);
@@ -158,9 +164,12 @@ fn test_link_external_specifier_passthrough() {
     .unwrap();
 
     let external = vec!["react".to_string()];
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &external);
-    let graph = resolver.build_graph(&root.join("src/entry.ts")).unwrap();
-    let linked = link_module_graph(&graph, false, "es2022", false, root).unwrap();
+    let mut graph = resolver
+        .build_graph(&allocator, &root.join("src/entry.ts"))
+        .unwrap();
+    let linked = link_module_graph(&allocator, &mut graph, false, "es2022", false, root).unwrap();
 
     assert!(
         linked
@@ -194,10 +203,16 @@ fn test_link_combined_sourcemap_unminified_and_minified() {
     .unwrap();
 
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
-    let graph = resolver.build_graph(&root.join("src/entry.ts")).unwrap();
 
     for minify in [false, true] {
-        let linked = link_module_graph(&graph, minify, "es2022", true, root).unwrap();
+        let allocator = Allocator::default();
+        let mut graph = resolver
+            .build_graph(&allocator, &root.join("src/entry.ts"))
+            .unwrap();
+        assert!(graph.modules.iter().all(|m| m.program.is_some()));
+        let linked =
+            link_module_graph(&allocator, &mut graph, minify, "es2022", true, root).unwrap();
+        assert!(graph.modules.iter().all(|m| m.program.is_none()));
         let map_json = linked.sourcemap.as_deref().expect("sourcemap emitted");
         let parsed = ParsedSourceMap::from_json_string(map_json).expect("valid sourcemap JSON");
 
@@ -247,9 +262,13 @@ fn test_tsx_jsx_automatic_runtime_external_and_local_quickjs() {
     )
     .unwrap();
 
+    let ext_allocator = Allocator::default();
     let ext_resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &["react".to_string()]);
-    let ext_graph = ext_resolver.build_graph(&root.join("src/App.tsx")).unwrap();
-    let ext_linked = link_module_graph(&ext_graph, false, "es2022", false, root).unwrap();
+    let mut ext_graph = ext_resolver
+        .build_graph(&ext_allocator, &root.join("src/App.tsx"))
+        .unwrap();
+    let ext_linked =
+        link_module_graph(&ext_allocator, &mut ext_graph, false, "es2022", false, root).unwrap();
     assert!(
         ext_linked
             .code
@@ -283,11 +302,20 @@ fn test_tsx_jsx_automatic_runtime_external_and_local_quickjs() {
     )
     .unwrap();
 
+    let local_allocator = Allocator::default();
     let local_resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
-    let local_graph = local_resolver
-        .build_graph(&root.join("src/entry.tsx"))
+    let mut local_graph = local_resolver
+        .build_graph(&local_allocator, &root.join("src/entry.tsx"))
         .unwrap();
-    let local_linked = link_module_graph(&local_graph, false, "es2022", false, root).unwrap();
+    let local_linked = link_module_graph(
+        &local_allocator,
+        &mut local_graph,
+        false,
+        "es2022",
+        false,
+        root,
+    )
+    .unwrap();
     let result = eval_bundle_exports(&local_linked.code).expect("eval tsx with mock runtime");
     assert_eq!(result["rendered"]["type"], "div");
     assert_eq!(result["rendered"]["props"]["className"], "hi");
@@ -299,18 +327,20 @@ fn test_unresolved_specifier_fails_loudly_in_linker() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let entry_path = root.join("src/entry.ts");
-    let graph = ModuleGraph {
+    let allocator = Allocator::default();
+    let mut graph = ModuleGraph {
         entry_id: 0,
         modules: vec![ModuleNode {
             id: 0,
             path: entry_path,
-            source: "import { x } from './dropped';\nexport const y = x;\n".to_string(),
+            source: "import { x } from './dropped';\nexport const y = x;\n",
             format: ModuleFormat::Esm,
             imports: Vec::new(),
+            program: None,
         }],
     };
 
-    let err = match link_module_graph(&graph, false, "es2022", false, root) {
+    let err = match link_module_graph(&allocator, &mut graph, false, "es2022", false, root) {
         Ok(_) => panic!("missing edge_map specifier must fail loudly"),
         Err(e) => e,
     };
@@ -339,9 +369,12 @@ fn test_dynamic_import_resolves_bundled_module_in_quickjs() {
     )
     .unwrap();
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
-    let graph = resolver.build_graph(&root.join("src/entry.ts")).unwrap();
-    let linked = link_module_graph(&graph, false, "es2022", false, root).unwrap();
+    let mut graph = resolver
+        .build_graph(&allocator, &root.join("src/entry.ts"))
+        .unwrap();
+    let linked = link_module_graph(&allocator, &mut graph, false, "es2022", false, root).unwrap();
 
     assert!(linked.code.contains("Promise.resolve().then"));
     let rt = Runtime::new().unwrap();
@@ -396,9 +429,12 @@ fn test_export_star_before_explicit_override_executes_without_redefine_error() {
     )
     .unwrap();
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
-    let graph = resolver.build_graph(&root.join("src/entry.ts")).unwrap();
-    let linked = link_module_graph(&graph, false, "es2022", false, root).unwrap();
+    let mut graph = resolver
+        .build_graph(&allocator, &root.join("src/entry.ts"))
+        .unwrap();
+    let linked = link_module_graph(&allocator, &mut graph, false, "es2022", false, root).unwrap();
 
     assert!(linked.code.contains("configurable: true"));
     let result = eval_bundle_exports(&linked.code).expect("eval export * override");
@@ -449,9 +485,12 @@ fn test_cyclic_esm_and_mutable_live_bindings_with_shadowing_in_quickjs() {
     )
     .unwrap();
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
-    let graph = resolver.build_graph(&root.join("src/a.ts")).unwrap();
-    let linked = link_module_graph(&graph, false, "es2022", false, root).unwrap();
+    let mut graph = resolver
+        .build_graph(&allocator, &root.join("src/a.ts"))
+        .unwrap();
+    let linked = link_module_graph(&allocator, &mut graph, false, "es2022", false, root).unwrap();
 
     let result = eval_bundle_exports(&linked.code).expect("eval cyclic live bindings");
     assert_eq!(result["fromB"], 14);
@@ -484,11 +523,13 @@ fn test_transitive_export_all_external_eval_export_cjs_define_property_and_json_
     )
     .unwrap();
 
+    let ext_allocator = Allocator::default();
     let ext_resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &["ext-pkg".to_string()]);
-    let ext_graph = ext_resolver
-        .build_graph(&root.join("src/entry_ext.ts"))
+    let mut ext_graph = ext_resolver
+        .build_graph(&ext_allocator, &root.join("src/entry_ext.ts"))
         .unwrap();
-    let ext_linked = link_module_graph(&ext_graph, false, "es2022", false, root).unwrap();
+    let ext_linked =
+        link_module_graph(&ext_allocator, &mut ext_graph, false, "es2022", false, root).unwrap();
     assert!(
         ext_linked.code.contains("export * from \"ext-pkg\";"),
         "missing transitive export * from ext-pkg:\n{}",
@@ -522,9 +563,12 @@ fn test_transitive_export_all_external_eval_export_cjs_define_property_and_json_
     )
     .unwrap();
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
-    let graph = resolver.build_graph(&root.join("src/main.ts")).unwrap();
-    let linked = link_module_graph(&graph, false, "es2022", false, root).unwrap();
+    let mut graph = resolver
+        .build_graph(&allocator, &root.join("src/main.ts"))
+        .unwrap();
+    let linked = link_module_graph(&allocator, &mut graph, false, "es2022", false, root).unwrap();
 
     assert!(!linked.code.contains('\u{2028}'));
     assert!(!linked.code.contains('\u{2029}'));
@@ -557,9 +601,12 @@ fn test_importing_object_does_not_rewrite_synthetic_define_property() {
     )
     .unwrap();
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
-    let graph = resolver.build_graph(&root.join("src/entry.ts")).unwrap();
-    let linked = link_module_graph(&graph, false, "es2022", false, root).unwrap();
+    let mut graph = resolver
+        .build_graph(&allocator, &root.join("src/entry.ts"))
+        .unwrap();
+    let linked = link_module_graph(&allocator, &mut graph, false, "es2022", false, root).unwrap();
 
     assert!(
         !linked.code.contains("__vtb_imp_0.Object.defineProperty"),
@@ -599,9 +646,12 @@ fn test_esm_use_strict_and_indirect_call_this_is_undefined() {
     )
     .unwrap();
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
-    let graph = resolver.build_graph(&root.join("src/entry.js")).unwrap();
-    let linked = link_module_graph(&graph, false, "es2022", false, root).unwrap();
+    let mut graph = resolver
+        .build_graph(&allocator, &root.join("src/entry.js"))
+        .unwrap();
+    let linked = link_module_graph(&allocator, &mut graph, false, "es2022", false, root).unwrap();
 
     assert!(
         linked.code.contains("\"use strict\";"),
@@ -642,9 +692,12 @@ fn test_cjs_require_parameter_is_named_require() {
     )
     .unwrap();
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
-    let graph = resolver.build_graph(&root.join("src/entry.ts")).unwrap();
-    let linked = link_module_graph(&graph, false, "es2022", false, root).unwrap();
+    let mut graph = resolver
+        .build_graph(&allocator, &root.join("src/entry.ts"))
+        .unwrap();
+    let linked = link_module_graph(&allocator, &mut graph, false, "es2022", false, root).unwrap();
 
     assert!(
         linked
@@ -676,9 +729,12 @@ fn test_entry_exporting_vtb_runtime_names_avoids_collision() {
     )
     .unwrap();
 
+    let allocator = Allocator::default();
     let resolver = ModuleResolver::new(Some(root), &BTreeMap::new(), &[]);
-    let graph = resolver.build_graph(&root.join("src/entry.ts")).unwrap();
-    let linked = link_module_graph(&graph, false, "es2022", false, root).unwrap();
+    let mut graph = resolver
+        .build_graph(&allocator, &root.join("src/entry.ts"))
+        .unwrap();
+    let linked = link_module_graph(&allocator, &mut graph, false, "es2022", false, root).unwrap();
 
     assert!(
         !linked.code.contains("export const __vtb_entry ="),

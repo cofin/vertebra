@@ -17,7 +17,6 @@ from vertebra.db.cloud import (
     DEFAULT_CONNECTOR_RETRY_MAX_DELAY,
     validate_connector_retry_config,
 )
-from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.sqlspec.adapters.postgres._typing import (
     PostgresAsyncConnectionContext,
     PostgresAsyncSessionContext,
@@ -40,6 +39,7 @@ from vertebra.extensions.sqlspec.driver import (
     SyncAdapterConfig,
     _AdapterLifecycleMixin,
 )
+from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 
 if TYPE_CHECKING:
     from sqlspec.core import StatementConfig
@@ -175,26 +175,20 @@ class _PostgresConfigMixin(_AdapterLifecycleMixin):
         """Clone this PostgreSQL configuration preserving cloud auth and Root CA settings."""
         adapter: Any = self
         explicit_conn = self._collect_explicit_conn_overrides(overrides)
-        has_url_override = any(
-            isinstance(explicit_conn.get(alias), str) and explicit_conn[alias].strip() for alias in self._URL_ALIAS_KEYS
-        )
-        if not has_url_override:
+        if extract_url_alias(explicit_conn, self._URL_ALIAS_KEYS) is None:
             return cast("Self", self._derive_adapter_pool(self, overrides))
 
         merged_connection = self._merge_url_override_connection(explicit_conn)
-        merged_features = dict(overrides.get("driver_features", self.driver_features))
-        merged_features.pop("_statement_cache_holder", None)
-        feature_overrides = overrides.get("driver_features_overrides")
-        if isinstance(feature_overrides, Mapping):
-            merged_features.update(feature_overrides)
+        merged_features = self._merge_derived_features(self, overrides)
         self._reconcile_derived_retry_keys(
             self,
             merged_connection,
             explicit_conn=explicit_conn,
             merged_features=merged_features,
-            feature_overrides=feature_overrides,
+            feature_overrides=overrides.get("driver_features_overrides"),
         )
         resolved_pool_cfg = self._resolve_derived_pool_config(explicit_conn, overrides)
+        mig_cfg = overrides.get("migration_config", adapter.migration_config)
         return cast(
             "Self",
             cast("Any", type(self))(
@@ -206,13 +200,7 @@ class _PostgresConfigMixin(_AdapterLifecycleMixin):
                 statement_config=overrides.get("statement_config", adapter.statement_config),
                 connection_config={k: v for k, v in merged_connection.items() if k not in self._ADAPTER_META_KEYS},
                 pool_config=resolved_pool_cfg,
-                migration_config=(
-                    dict(overrides["migration_config"])
-                    if isinstance(overrides.get("migration_config"), Mapping)
-                    else dict(adapter.migration_config)
-                    if isinstance(adapter.migration_config, Mapping)
-                    else adapter.migration_config
-                ),
+                migration_config=dict(mig_cfg) if isinstance(mig_cfg, Mapping) else mig_cfg,
                 driver_features=merged_features,
                 extension_config=dict(overrides.get("extension_config", adapter.extension_config)),
                 observability_config=overrides.get("observability_config", adapter.observability_config),
@@ -315,12 +303,9 @@ class _PostgresConfigMixin(_AdapterLifecycleMixin):
     @classmethod
     def _extract_url(cls, connection_config: Mapping[str, Any], kwargs: Mapping[str, Any]) -> str | None:
         """Resolve URL/DSN aliases cleanly from `connection_config` or keyword arguments."""
-        for source in (kwargs, connection_config):
-            for key in cls._URL_ALIAS_KEYS:
-                val = source.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val
-        return None
+        return extract_url_alias(kwargs, cls._URL_ALIAS_KEYS) or extract_url_alias(
+            connection_config, cls._URL_ALIAS_KEYS
+        )
 
     @staticmethod
     def _build_dsn_from_parts(parts: Mapping[str, Any], base_dsn: str | None = None) -> str:
@@ -526,12 +511,7 @@ class _PostgresConfigMixin(_AdapterLifecycleMixin):
             resolved_cfg = cls._build_connection_config(config, None, cfg_updates) if cfg_updates else config
             return resolved_cfg, merged_conn, pool_cfg, features_dict
 
-        if broker is not None:
-            resolved_broker = broker
-        elif share_pool:
-            resolved_broker = DatabaseRegistry.default_broker()
-        else:
-            resolved_broker = None
+        resolved_broker = cls._resolve_adapter_broker(None, broker=broker, share_pool=share_pool)
 
         build_kwargs = dict(merged_conn)
         if resolved_broker is not None and "broker" not in build_kwargs:

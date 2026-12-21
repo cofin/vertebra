@@ -65,14 +65,21 @@ export class WASMClient {
     if (!response.ok) {
       throw new TypeError(`WebAssembly request failed: ${response.status}`);
     }
-    if (
-      typeof WebAssembly.instantiateStreaming !== "function" ||
-      response.headers.get("content-type") !== "application/wasm"
-    ) {
+    const rawContentType = response.headers.get("content-type");
+    const mediaType = rawContentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+    if (typeof WebAssembly.instantiateStreaming !== "function" || mediaType !== "application/wasm") {
       return this.instantiateBytes(new Uint8Array(await response.arrayBuffer()));
     }
     this.validateImportedMemories();
-    const result = await WebAssembly.instantiateStreaming(response, this.baseImports);
+    const streamSource =
+      rawContentType === "application/wasm"
+        ? response
+        : new Response(response.body, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: { "content-type": "application/wasm" },
+          });
+    const result = await WebAssembly.instantiateStreaming(streamSource, this.baseImports);
     this.validateMemories(Object.values(result.instance.exports));
     return result;
   }
@@ -110,6 +117,18 @@ export class WASMClient {
     return buffer;
   }
 
+  private normalizeInputPointer(raw: unknown): number {
+    if (typeof raw !== "number" && typeof raw !== "bigint") {
+      return Number.NaN;
+    }
+    const ptr = Number(raw);
+    if (!Number.isInteger(ptr) || ptr < -0x8000_0000 || ptr > 0xffff_ffff) {
+      return ptr;
+    }
+    // Wasm32 returns i32 pointers as signed values, so offsets >= 2 GiB arrive negative.
+    return ptr >>> 0;
+  }
+
   private unpackResultPointer(rawResult: unknown, exportName: string): { readonly ptr: number; readonly len: number } {
     if (typeof rawResult !== "bigint" && (typeof rawResult !== "number" || !Number.isInteger(rawResult))) {
       throw new TypeError(`Export ${exportName} must return a packed i64 pointer/length`);
@@ -142,7 +161,7 @@ export class WASMClient {
 
     try {
       if (inLen > 0) {
-        inPtr = Number(allocFn(inLen));
+        inPtr = this.normalizeInputPointer(allocFn(inLen));
         const inBuffer = this.assertMemoryRange(memory, inPtr, inLen, "input");
         inputAllocated = true;
         new Uint8Array(inBuffer, inPtr, inLen).set(inputBytes);
@@ -176,11 +195,14 @@ export class WASMClient {
 
       return outLen === 0 ? new Uint8Array(0) : new Uint8Array(outBuffer, outPtr, outLen).slice();
     } finally {
-      if (shouldFreeOut) {
-        freeFn(outPtr, outLen);
-      }
-      if (inputAllocated) {
-        freeFn(inPtr, inLen);
+      try {
+        if (shouldFreeOut) {
+          freeFn(outPtr, outLen);
+        }
+      } finally {
+        if (inputAllocated) {
+          freeFn(inPtr, inLen);
+        }
       }
     }
   }
@@ -195,7 +217,7 @@ export class WASMClient {
     const inLen = inputBytes.byteLength;
     let inPtr = 0;
     if (inLen > 0) {
-      inPtr = Number(allocFn(inLen));
+      inPtr = this.normalizeInputPointer(allocFn(inLen));
       const inBuffer = this.assertMemoryRange(memory, inPtr, inLen, "input");
       new Uint8Array(inBuffer, inPtr, inLen).set(inputBytes);
     }

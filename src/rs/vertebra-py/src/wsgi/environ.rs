@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 
 use vertebra_core::transport::{BatchSnapshot, encode_headers_compact};
@@ -195,7 +196,7 @@ impl WsgiServerConfig {
     }
 }
 
-/// Lazy WSGI environ with freelist pooling and interned PEP 3333 keys.
+/// Lazy WSGI environ with interned PEP 3333 keys.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
     pyclass(mapping, name = "WsgiEnviron", freelist = 128, immutable_type)
@@ -436,50 +437,30 @@ impl WsgiEnviron {
 
     fn scan_header_in_place(&self, cgi_key: &str) -> Option<String> {
         let raw = self.batch.headers_raw(self.index);
-        let mut combined: Option<String> = None;
-        match cgi_key {
-            "CONTENT_TYPE" => {
-                for (name, value) in iter_raw_headers(raw) {
-                    if name.eq_ignore_ascii_case(b"content-type") {
-                        let val_str = decode_latin1(value);
-                        if let Some(ref mut existing) = combined {
-                            existing.push_str(", ");
-                            existing.push_str(&val_str);
-                        } else {
-                            combined = Some(val_str.into_owned());
-                        }
-                    }
-                }
-            }
-            "CONTENT_LENGTH" => {
-                for (name, value) in iter_raw_headers(raw) {
-                    if name.eq_ignore_ascii_case(b"content-length") {
-                        let val_str = decode_latin1(value);
-                        if let Some(ref mut existing) = combined {
-                            existing.push_str(", ");
-                            existing.push_str(&val_str);
-                        } else {
-                            combined = Some(val_str.into_owned());
-                        }
-                    }
-                }
-            }
+        let (sep, rest): (&str, Option<&[u8]>) = match cgi_key {
+            "CONTENT_TYPE" | "CONTENT_LENGTH" => (", ", None),
             _ if cgi_key.starts_with("HTTP_") => {
                 let rest = &cgi_key.as_bytes()[5..];
-                let sep = if rest == b"COOKIE" { "; " } else { ", " };
-                for (name, value) in iter_raw_headers(raw) {
-                    if Self::matches_cgi_header(name, rest) {
-                        let val_str = decode_latin1(value);
-                        if let Some(ref mut existing) = combined {
-                            existing.push_str(sep);
-                            existing.push_str(&val_str);
-                        } else {
-                            combined = Some(val_str.into_owned());
-                        }
-                    }
+                (if rest == b"COOKIE" { "; " } else { ", " }, Some(rest))
+            }
+            _ => return None,
+        };
+        let mut combined: Option<String> = None;
+        for (name, value) in iter_raw_headers(raw) {
+            let matched = match rest {
+                Some(r) => Self::matches_cgi_header(name, r),
+                None if cgi_key == "CONTENT_TYPE" => name.eq_ignore_ascii_case(b"content-type"),
+                None => name.eq_ignore_ascii_case(b"content-length"),
+            };
+            if matched {
+                let val_str = decode_latin1(value);
+                if let Some(ref mut existing) = combined {
+                    existing.push_str(sep);
+                    existing.push_str(&val_str);
+                } else {
+                    combined = Some(val_str.into_owned());
                 }
             }
-            _ => {}
         }
         combined
     }
@@ -760,7 +741,8 @@ impl WsgiEnviron {
 impl WsgiEnviron {
     #[staticmethod]
     #[pyo3(signature = (*, method="GET", path="/", query_string="", headers=None, body=None, server_name="localhost", server_port=8000, url_scheme="http"))]
-    pub fn from_parts(
+    pub fn from_parts<'py>(
+        py: Python<'py>,
         method: &str,
         path: &str,
         query_string: &str,
@@ -769,7 +751,7 @@ impl WsgiEnviron {
         server_name: &str,
         server_port: u16,
         url_scheme: &str,
-    ) -> Self {
+    ) -> PyResult<Bound<'py, Self>> {
         let headers_vec = headers.unwrap_or_default();
         let raw_headers = encode_headers_compact(&headers_vec);
         let snapshot = SyntheticRequest::build(
@@ -786,12 +768,15 @@ impl WsgiEnviron {
             0,
             "1.1",
         );
-        Self::new(
-            snapshot,
-            0,
-            server_name.to_string(),
-            server_port,
-            url_scheme.to_string(),
+        crate::request::new_gc_tracked(
+            py,
+            Self::new(
+                snapshot,
+                0,
+                server_name.to_string(),
+                server_port,
+                url_scheme.to_string(),
+            ),
         )
     }
 
@@ -1009,6 +994,28 @@ impl WsgiEnviron {
             self.batch.method(self.index),
             self.batch.path(self.index)
         )
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.wsgi_input)?;
+        if let Some(ref cached) = self.cached {
+            for val in cached.values() {
+                visit.call(val)?;
+            }
+        }
+        if let Some(ref extras) = self.extras {
+            for val in extras.values() {
+                visit.call(val)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        let wsgi_input = self.wsgi_input.take();
+        let cached = self.cached.take();
+        let extras = self.extras.take();
+        drop((wsgi_input, cached, extras));
     }
 }
 

@@ -20,11 +20,7 @@ from vertebra.extensions.grpc.status import (
     GrpcMethodSpec,
     GrpcStatus,
 )
-from vertebra.extensions.grpc.web_wire import (
-    WebTextDecoder,
-    parse_media_type,
-    web_trailers,
-)
+from vertebra.extensions.grpc.web_wire import WebTextDecoder, parse_media_type, web_trailers
 from vertebra.server.routing.direct import resolve_relative_path
 from vertebra.utils.grpc import (
     DEFAULT_MAX_MESSAGE_BYTES,
@@ -46,7 +42,7 @@ from vertebra.utils.serializers import (
 from vertebra.utils.text import pascalize
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Sequence
+    from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Generator, Sequence
 
     from vertebra.extensions.grpc.status import GrpcDecoratedCallable
     from vertebra.framework.security import AuthenticatedPrincipal, JWKSVerifier
@@ -82,41 +78,26 @@ def grpc_method(
             raise TypeError(
                 f"@grpc_method handler {fn.__name__!r} must accept 1 request parameter (plus optional GrpcContext)"
             )
-
-        raw_input = hints.get(params[0].name)
-        raw_output = hints.get("return")
+        raw_input, raw_output = hints.get(params[0].name), hints.get("return")
         if raw_input is None or raw_output is None:
             raise TypeError(f"@grpc_method handler {fn.__name__!r} requires input and return type annotations")
 
-        accepts_context = len(params) == 2
         client_streaming, input_struct = _unwrap_stream_type(raw_input)
         server_streaming, output_struct = _unwrap_stream_type(raw_output)
-
-        if client_streaming and server_streaming:
-            kind = GrpcMethodKind.BIDI_STREAMING
-        elif client_streaming:
-            kind = GrpcMethodKind.CLIENT_STREAMING
-        elif server_streaming:
-            kind = GrpcMethodKind.SERVER_STREAMING
-        else:
-            kind = GrpcMethodKind.UNARY
-
         rpc_name = name or pascalize(fn.__name__)
         qualified_service = f"{package}.{service}" if package else service
-        full_path = f"/{qualified_service}/{rpc_name}"
 
-        spec = GrpcMethodSpec(
+        fn.__dict__["__grpc_method__"] = GrpcMethodSpec(
             service=service,
             package=package,
             method_name=rpc_name,
-            full_path=full_path,
-            kind=kind,
+            full_path=f"/{qualified_service}/{rpc_name}",
+            kind=_KIND_BY_STREAM_FLAGS[(client_streaming, server_streaming)],
             input_type=input_struct,
             output_type=output_struct,
             handler=fn,
-            accepts_context=accepts_context,
+            accepts_context=len(params) == 2,
         )
-        fn.__dict__["__grpc_method__"] = spec
         return cast("GrpcDecoratedCallable", fn)
 
     return decorator
@@ -147,8 +128,7 @@ class GrpcServiceRegistry:
         mount_prefix: str = "",
     ) -> None:
         if max_message_bytes is not None and (isinstance(max_message_bytes, bool) or max_message_bytes < 1):
-            msg = "max_message_bytes must be a positive integer or None"
-            raise ValueError(msg)
+            raise ValueError("max_message_bytes must be a positive integer or None")
         self._max_message_bytes = None if max_message_bytes is None else int(max_message_bytes)
         self._jwks_verifier = jwks_verifier
         self._auth_required = auth_required
@@ -210,128 +190,92 @@ class GrpcServiceRegistry:
         fallback_prefix = "" if str(scope.get("root_path", "") or "").rstrip("/") else self._mount_prefix
         path = resolve_relative_path(scope, fallback_prefix)
         raw_headers: list[tuple[bytes, bytes]] = list(scope.get("headers", []))
-        inbound_ct = self._extract_content_type(raw_headers)
 
-        envelope = "native"
-        requested_codec = "auto"
+        envelope, requested_codec = "native", "auto"
         media_error: GrpcError | None = None
         try:
-            envelope, requested_codec = parse_media_type(inbound_ct)
+            envelope, requested_codec = parse_media_type(self._extract_content_type(raw_headers))
         except GrpcError as exc:
             media_error = exc
 
         inbound_encoding, accept_encodings = extract_grpc_encodings(raw_headers)
-
         agent_ctx: AgentContext | None = None
         principal: AuthenticatedPrincipal | None = None
-        pre_dispatch_error: GrpcError | None = None
+        pre_error: GrpcError | None = None
 
         if method != "POST":
-            pre_dispatch_error = GrpcError(GrpcStatus.UNIMPLEMENTED, f"unsupported HTTP method {method}")
+            pre_error = GrpcError(GrpcStatus.UNIMPLEMENTED, f"unsupported HTTP method {method}")
         elif self._jwks_verifier is not None or self._auth_required:
             try:
                 agent_ctx, principal = await self._authenticate_request(raw_headers)
             except GrpcError as exc:
-                pre_dispatch_error = exc
+                pre_error = exc
 
-        if pre_dispatch_error is not None:
-            error_ct = self._pre_auth_error_content_type(envelope, requested_codec)
-            responder = _CallResponder(
-                send,
-                envelope=envelope,
-                response_ct=error_ct,
-                compress_response=False,
-                ctx=None,
-            )
-            await responder.finish(
-                pre_dispatch_error.status,
-                pre_dispatch_error.details,
-                status_details=pre_dispatch_error.status_details,
+        if pre_error is not None:
+            await _finish_immediate_error(
+                send, envelope, self._pre_auth_error_content_type(envelope, requested_codec), pre_error
             )
             return
 
         spec = self._methods.get(path)
-        codec: str | None
-        response_ct: bytes
-        codec_error: GrpcError | None
-        if media_error is not None:
-            codec, response_ct, codec_error = None, b"application/grpc", media_error
-        else:
-            codec, response_ct, codec_error = self._resolve_codec(envelope, requested_codec, spec)
-
-        if media_error is not None:
-            pre_dispatch_error = media_error
-        elif spec is None:
-            pre_dispatch_error = GrpcError(GrpcStatus.UNIMPLEMENTED, f"unknown method {path}")
-        elif envelope != "native" and spec.kind in (GrpcMethodKind.CLIENT_STREAMING, GrpcMethodKind.BIDI_STREAMING):
-            pre_dispatch_error = GrpcError(
-                GrpcStatus.UNIMPLEMENTED,
-                f"gRPC-Web does not support {spec.kind.value} RPCs",
-            )
-        elif codec_error is not None:
-            pre_dispatch_error = codec_error
-        elif codec is None:
-            pre_dispatch_error = GrpcError(
-                GrpcStatus.UNIMPLEMENTED,
-                f"unsupported codec for {path}",
-            )
-        elif inbound_encoding not in SUPPORTED_GRPC_ENCODINGS:
-            pre_dispatch_error = GrpcError(
-                GrpcStatus.UNIMPLEMENTED,
-                f"unsupported grpc-encoding: {inbound_encoding}",
-            )
+        codec, response_ct, codec_error = (
+            (None, b"application/grpc", media_error)
+            if media_error is not None
+            else self._resolve_codec(envelope, requested_codec, spec)
+        )
+        pre_error = self._check_dispatch_errors(path, envelope, inbound_encoding, spec, codec, media_error, codec_error)
 
         ctx: GrpcContext | None = None
-        if pre_dispatch_error is None:
+        if pre_error is None:
             try:
                 ctx = self._build_context(scope, raw_headers, agent_context=agent_ctx, principal=principal)
             except GrpcError as exc:
-                pre_dispatch_error = exc
+                pre_error = exc
 
-        if pre_dispatch_error is not None or spec is None or codec is None or ctx is None:
-            err = (
-                pre_dispatch_error
-                if pre_dispatch_error is not None
-                else GrpcError(GrpcStatus.UNIMPLEMENTED, f"unknown method {path}")
-            )
-            responder = _CallResponder(
-                send,
-                envelope=envelope,
-                response_ct=response_ct,
-                compress_response=False,
-                ctx=ctx,
-            )
-            await responder.finish(err.status, err.details, status_details=err.status_details)
+        if pre_error is not None or spec is None or codec is None or ctx is None:
+            err = pre_error or GrpcError(GrpcStatus.UNIMPLEMENTED, f"unknown method {path}")
+            await _finish_immediate_error(send, envelope, response_ct, err, ctx=ctx)
             return
 
         compress_response = self._compression and "gzip" in accept_encodings
         responder = _CallResponder(
-            send,
-            envelope=envelope,
-            response_ct=response_ct,
-            compress_response=compress_response,
-            ctx=ctx,
+            send, envelope=envelope, response_ct=response_ct, compress_response=compress_response, ctx=ctx
         )
-
         ctx_token = bind_agent_context(agent_ctx) if agent_ctx is not None else None
         try:
             await self._execute_with_lifecycle(
-                spec=spec,
-                receive=receive,
-                envelope=envelope,
-                codec=codec,
-                ctx=ctx,
-                responder=responder,
-                inbound_encoding=inbound_encoding,
-                compress_response=compress_response,
+                spec, receive, envelope, codec, ctx, responder, inbound_encoding, compress_response
             )
         finally:
             if ctx_token is not None:
                 reset_agent_context(ctx_token)
 
+    @staticmethod
+    def _check_dispatch_errors(
+        path: str,
+        envelope: str,
+        inbound_encoding: str,
+        spec: GrpcMethodSpec | None,
+        codec: str | None,
+        media_error: GrpcError | None,
+        codec_error: GrpcError | None,
+    ) -> GrpcError | None:
+        if media_error is not None:
+            return media_error
+        if spec is None:
+            return GrpcError(GrpcStatus.UNIMPLEMENTED, f"unknown method {path}")
+        if envelope != "native" and spec.kind in _CLIENT_STREAM_KINDS:
+            return GrpcError(GrpcStatus.UNIMPLEMENTED, f"gRPC-Web does not support {spec.kind.value} RPCs")
+        if codec_error is not None:
+            return codec_error
+        if codec is None:
+            return GrpcError(GrpcStatus.UNIMPLEMENTED, f"unsupported codec for {path}")
+        if inbound_encoding not in SUPPORTED_GRPC_ENCODINGS:
+            return GrpcError(GrpcStatus.UNIMPLEMENTED, f"unsupported grpc-encoding: {inbound_encoding}")
+        return None
+
     async def _execute_with_lifecycle(
         self,
-        *,
         spec: GrpcMethodSpec,
         receive: "Callable[[], Awaitable[dict[str, Any]]]",
         envelope: str,
@@ -342,143 +286,48 @@ class GrpcServiceRegistry:
         compress_response: bool,
     ) -> None:
         """Coordinate disconnect watching, deadlines, interceptors, and single terminal completion."""
-        is_input_stream = spec.kind in (GrpcMethodKind.CLIENT_STREAMING, GrpcMethodKind.BIDI_STREAMING)
-        deadline_at: float | None = (
+        is_input_stream = spec.kind in _CLIENT_STREAM_KINDS
+        deadline_at = (
             asyncio.get_running_loop().time() + ctx.timeout_seconds if ctx.timeout_seconds is not None else None
         )
-        unary_payload: bytes | None = None
-        if not is_input_stream:
-            try:
-                if deadline_at is None:
-                    unary_payload = await self._read_single_request_payload(
-                        receive,
-                        envelope=envelope,
-                        inbound_encoding=inbound_encoding,
-                        rpc_label="unary RPC" if spec.kind is GrpcMethodKind.UNARY else "server-streaming RPC",
-                        responder=responder,
-                    )
-                else:
-                    if asyncio.current_task() is None:
-                        await asyncio.sleep(0)
-                    read_deadline = asyncio.timeout_at(deadline_at)
-                    try:
-                        async with read_deadline:
-                            unary_payload = await self._read_single_request_payload(
-                                receive,
-                                envelope=envelope,
-                                inbound_encoding=inbound_encoding,
-                                rpc_label="unary RPC" if spec.kind is GrpcMethodKind.UNARY else "server-streaming RPC",
-                                responder=responder,
-                            )
-                    except TimeoutError:
-                        if not read_deadline.expired():
-                            raise
-                        if not responder.disconnected:
-                            await responder.finish(GrpcStatus.DEADLINE_EXCEEDED, "deadline exceeded")
-                        return
-            except GrpcError as exc:
-                if not responder.disconnected:
-                    await responder.finish(exc.status, exc.details, status_details=exc.status_details)
-                return
-            if responder.disconnected or unary_payload is None:
-                return
-
-        chunk_queue: asyncio.Queue[tuple[bytes, bool]] | None = asyncio.Queue(maxsize=1) if is_input_stream else None
-
-        async def _dispatch_inner() -> None:
-            async def _terminal() -> None:
-                if is_input_stream:
-                    assert chunk_queue is not None
-                    await self._dispatch_input_stream(
-                        spec=spec,
-                        chunk_queue=chunk_queue,
-                        envelope=envelope,
-                        codec=codec,
-                        ctx=ctx,
-                        responder=responder,
-                        inbound_encoding=inbound_encoding,
-                        compress_response=compress_response,
-                    )
-                else:
-                    assert unary_payload is not None
-                    await self._dispatch_single_input(
-                        spec=spec,
-                        payload=unary_payload,
-                        codec=codec,
-                        ctx=ctx,
-                        responder=responder,
-                        compress_response=compress_response,
-                    )
-
-            await self._run_interceptors(spec, ctx, _terminal)
-
-        async def _work() -> None:
-            if deadline_at is None:
-                await _dispatch_inner()
-                return
-            deadline_scope = asyncio.timeout_at(deadline_at)
-            try:
-                async with deadline_scope:
-                    await _dispatch_inner()
-            except TimeoutError:
-                if not deadline_scope.expired():
-                    raise
-                raise _DeadlineExceededSignal from None
-
-        work_task: asyncio.Task[None] = asyncio.create_task(_work())
-
-        async def _watch_unary_disconnect() -> None:
-            if work_task.done():
-                return
-            try:
-                message = await receive()
-            except Exception:
-                _logger.exception("gRPC ASGI receive failed while watching disconnect")
-                if not work_task.done():
-                    responder.disconnected = True
-                    work_task.cancel()
-                return
-            if message.get("type") == "http.disconnect" and not work_task.done():
-                responder.disconnected = True
-                work_task.cancel()
-
-        async def _own_stream_receive() -> None:
-            assert chunk_queue is not None
-            try:
-                while True:
-                    if work_task.done():
-                        return
-                    message = await receive()
-                    msg_type = message.get("type")
-                    if msg_type == "http.disconnect":
-                        if not work_task.done():
-                            responder.disconnected = True
-                            work_task.cancel()
-                        return
-                    raw_chunk = message.get("body", b"")
-                    chunk_bytes = raw_chunk if isinstance(raw_chunk, bytes) else bytes(raw_chunk)
-                    more_body = bool(message.get("more_body", False))
-                    await chunk_queue.put((chunk_bytes, more_body))
-                    if not more_body:
-                        break
-                if work_task.done():
-                    return
-                message = await receive()
-                if message.get("type") == "http.disconnect" and not work_task.done():
-                    responder.disconnected = True
-                    work_task.cancel()
-            except Exception:
-                _logger.exception("gRPC ASGI receive failed during stream dispatch")
-                if not work_task.done():
-                    responder.disconnected = True
-                    work_task.cancel()
-
-        receive_task: asyncio.Task[None] = asyncio.create_task(
-            _own_stream_receive() if is_input_stream else _watch_unary_disconnect()
-        )
-
+        outer_task = asyncio.current_task()
+        outer_cancelling_before = outer_task.cancelling() if outer_task is not None else 0
         try:
-            await work_task
+            unary_payload: bytes | None = None
+            if not is_input_stream:
+                rpc_label = "unary RPC" if spec.kind is GrpcMethodKind.UNARY else "server-streaming RPC"
+                unary_payload = await _run_with_deadline(
+                    self._read_single_request_payload(receive, envelope, inbound_encoding, rpc_label, responder),
+                    deadline_at,
+                )
+                if responder.disconnected or unary_payload is None:
+                    return
+
+            unary_task: asyncio.Task[Any] | None = None
+            if spec.kind is GrpcMethodKind.UNARY:
+                unary_task = asyncio.current_task()
+                if unary_task is None:
+                    unary_task = await _promote_unary_task(deadline_at)
+
+            if spec.kind is GrpcMethodKind.UNARY and unary_task is not None:
+                assert unary_payload is not None
+                await self._execute_unary_direct(
+                    spec, unary_payload, codec, ctx, responder, compress_response, receive, deadline_at, unary_task
+                )
+            else:
+                await self._execute_streaming_lifecycle(
+                    spec,
+                    is_input_stream,
+                    unary_payload,
+                    receive,
+                    envelope,
+                    codec,
+                    ctx,
+                    responder,
+                    inbound_encoding,
+                    compress_response,
+                    deadline_at,
+                )
         except _DeadlineExceededSignal:
             if not responder.disconnected:
                 await responder.finish(GrpcStatus.DEADLINE_EXCEEDED, "deadline exceeded")
@@ -489,7 +338,8 @@ class GrpcServiceRegistry:
             if not responder.disconnected:
                 await responder.finish(GrpcStatus.INVALID_ARGUMENT, str(exc))
         except asyncio.CancelledError:
-            if responder.disconnected:
+            task = asyncio.current_task()
+            if responder.disconnected and (task is None or task.cancelling() <= outer_cancelling_before):
                 return
             raise
         except Exception:
@@ -499,6 +349,146 @@ class GrpcServiceRegistry:
         else:
             if not responder.disconnected:
                 await responder.finish(GrpcStatus.OK, "")
+
+    async def _execute_unary_direct(
+        self,
+        spec: GrpcMethodSpec,
+        payload: bytes,
+        codec: str,
+        ctx: GrpcContext,
+        responder: "_CallResponder",
+        compress_response: bool,
+        receive: "Callable[[], Awaitable[dict[str, Any]]]",
+        deadline_at: float | None,
+        current_task: asyncio.Task[Any],
+    ) -> None:
+        """Execute a unary RPC in ``current_task``, spawning a disconnect watcher only on suspension."""
+        if deadline_at is not None and asyncio.get_running_loop().time() >= deadline_at:
+            raise _DeadlineExceededSignal
+
+        if not self._interceptors:
+            coro: Coroutine[Any, Any, None] = self._dispatch_single_input(
+                spec, payload, codec, ctx, responder, compress_response
+            )
+        else:
+            coro = self._run_interceptors(
+                spec,
+                ctx,
+                lambda: self._dispatch_single_input(spec, payload, codec, ctx, responder, compress_response),
+            )
+
+        receive_task: asyncio.Task[None] | None = None
+        cancelling_before = current_task.cancelling()
+        disconnect_cancelled = False
+        disconnect_uncancelled = False
+        work_done = False
+
+        try:
+            try:
+                first_yield = coro.send(None)
+            except StopIteration:
+                work_done = True
+                return
+
+            def _is_work_done() -> bool:
+                return work_done
+
+            async def _watch_disconnect() -> None:
+                nonlocal disconnect_cancelled
+                if _is_work_done():
+                    return
+                try:
+                    message = await receive()
+                except Exception:
+                    _logger.exception("gRPC ASGI receive failed while watching disconnect")
+                    disconnected = True
+                else:
+                    disconnected = message.get("type") == "http.disconnect"
+                if disconnected and not _is_work_done() and not current_task.done():
+                    responder.disconnected = True
+                    disconnect_cancelled = True
+                    current_task.cancel()
+
+            receive_task = asyncio.create_task(_watch_disconnect())
+
+            await _run_with_deadline(_ResumedCoroutine(coro, first_yield), deadline_at)
+            work_done = True
+        except asyncio.CancelledError:
+            work_done = True
+            if disconnect_cancelled:
+                if current_task.cancelling() > cancelling_before:
+                    current_task.uncancel()
+                    disconnect_uncancelled = True
+                if current_task.cancelling() > cancelling_before:
+                    raise
+                return
+            raise
+        finally:
+            work_done = True
+            if disconnect_cancelled and not disconnect_uncancelled and current_task.cancelling() > cancelling_before:
+                current_task.uncancel()
+            coro.close()
+            if receive_task is not None:
+                await _cancel_and_await(receive_task)
+
+    async def _execute_streaming_lifecycle(
+        self,
+        spec: GrpcMethodSpec,
+        is_input_stream: bool,
+        unary_payload: bytes | None,
+        receive: "Callable[[], Awaitable[dict[str, Any]]]",
+        envelope: str,
+        codec: str,
+        ctx: GrpcContext,
+        responder: "_CallResponder",
+        inbound_encoding: str,
+        compress_response: bool,
+        deadline_at: float | None,
+    ) -> None:
+        chunk_queue: asyncio.Queue[tuple[bytes, bool]] | None = asyncio.Queue(maxsize=1) if is_input_stream else None
+
+        async def _terminal() -> None:
+            if is_input_stream:
+                assert chunk_queue is not None
+                await self._dispatch_input_stream(
+                    spec, chunk_queue, envelope, codec, ctx, responder, inbound_encoding, compress_response
+                )
+            else:
+                assert unary_payload is not None
+                await self._dispatch_single_input(spec, unary_payload, codec, ctx, responder, compress_response)
+
+        async def _work() -> None:
+            run_coro = self._run_interceptors(spec, ctx, _terminal) if self._interceptors else _terminal()
+            await _run_with_deadline(run_coro, deadline_at)
+
+        work_task: asyncio.Task[None] = asyncio.create_task(_work())
+
+        async def _receive_loop() -> None:
+            try:
+                if is_input_stream:
+                    assert chunk_queue is not None
+                    while not work_task.done():
+                        message = await receive()
+                        if message.get("type") == "http.disconnect":
+                            _cancel_on_disconnect(work_task, responder)
+                            return
+                        raw_chunk = message.get("body", b"")
+                        chunk_bytes = raw_chunk if isinstance(raw_chunk, bytes) else bytes(raw_chunk)
+                        more_body = bool(message.get("more_body", False))
+                        await chunk_queue.put((chunk_bytes, more_body))
+                        if not more_body:
+                            break
+                if not work_task.done():
+                    message = await receive()
+                    if message.get("type") == "http.disconnect":
+                        _cancel_on_disconnect(work_task, responder)
+            except Exception:
+                _logger.exception("gRPC ASGI receive failed during stream dispatch")
+                _cancel_on_disconnect(work_task, responder)
+
+        receive_task: asyncio.Task[None] = asyncio.create_task(_receive_loop())
+        try:
+            await work_task
         finally:
             await _cancel_and_await(receive_task)
             if not work_task.done():
@@ -519,25 +509,18 @@ class GrpcServiceRegistry:
             if index == len(self._interceptors):
                 await terminal()
                 return
-            interceptor = self._interceptors[index]
             called = False
 
             async def _call_next() -> None:
                 nonlocal called
                 if called:
-                    raise GrpcError(
-                        GrpcStatus.INTERNAL,
-                        "gRPC interceptor invoked call_next more than once",
-                    )
+                    raise GrpcError(GrpcStatus.INTERNAL, "gRPC interceptor invoked call_next more than once")
                 called = True
                 await _invoke(index + 1)
 
-            await interceptor(spec, ctx, _call_next)
+            await self._interceptors[index](spec, ctx, _call_next)
             if not called:
-                raise GrpcError(
-                    GrpcStatus.INTERNAL,
-                    "gRPC interceptor returned without invoking call_next",
-                )
+                raise GrpcError(GrpcStatus.INTERNAL, "gRPC interceptor returned without invoking call_next")
 
         await _invoke(0)
 
@@ -554,17 +537,17 @@ class GrpcServiceRegistry:
             principal = await self._jwks_verifier.verify_token(token)
         except (ValueError, RuntimeError) as exc:
             raise GrpcError(GrpcStatus.UNAUTHENTICATED, f"bearer token verification failed: {exc}") from exc
-        identity = caller_identity_from_principal(principal)
-        agent_ctx = AgentContext(
-            identity=identity,
-            metadata={"claims": dict(principal.claims), "principal": principal},
+        return (
+            AgentContext(
+                identity=caller_identity_from_principal(principal),
+                metadata={"claims": dict(principal.claims), "principal": principal},
+            ),
+            principal,
         )
-        return agent_ctx, principal
 
     async def _read_single_request_payload(
         self,
         receive: "Callable[[], Awaitable[dict[str, Any]]]",
-        *,
         envelope: str,
         inbound_encoding: str,
         rpc_label: str,
@@ -596,9 +579,36 @@ class GrpcServiceRegistry:
             raise GrpcError(GrpcStatus.INVALID_ARGUMENT, f"{rpc_label} requires exactly one request frame")
         return frames[0]
 
+    async def _invoke_and_respond(
+        self,
+        spec: GrpcMethodSpec,
+        arg: Any,
+        codec: str,
+        ctx: GrpcContext,
+        responder: "_CallResponder",
+        compress_response: bool,
+    ) -> None:
+        raw_result = spec.handler(arg, ctx) if spec.accepts_context else spec.handler(arg)
+        if spec.kind in _SERVER_STREAM_KINDS:
+            stream_out: AsyncIterable[Any] = await raw_result if inspect.isawaitable(raw_result) else raw_result
+            try:
+                async for item in stream_out:
+                    chunk = self._encode_response_frame(
+                        item, spec.output_type, codec, compress_response=compress_response
+                    )
+                    await responder.send_frame(chunk, final_body=False)
+                    if responder.disconnected:
+                        return
+            finally:
+                await _aclose_once(stream_out)
+            return
+
+        resp_obj = await raw_result
+        encoded = self._encode_response_frame(resp_obj, spec.output_type, codec, compress_response=compress_response)
+        await responder.send_frame(encoded, final_body=True)
+
     async def _dispatch_single_input(
         self,
-        *,
         spec: GrpcMethodSpec,
         payload: bytes,
         codec: str,
@@ -606,32 +616,11 @@ class GrpcServiceRegistry:
         responder: "_CallResponder",
         compress_response: bool,
     ) -> None:
-        """Dispatch a unary or server-streaming method from its decoded single request payload."""
         req_obj = self._decode_message(payload, spec.input_type, codec)
-        if spec.kind is GrpcMethodKind.UNARY:
-            resp_obj = await (spec.handler(req_obj, ctx) if spec.accepts_context else spec.handler(req_obj))
-            encoded = self._encode_response_frame(
-                resp_obj,
-                spec.output_type,
-                codec,
-                compress_response=compress_response,
-            )
-            await responder.send_frame(encoded, final_body=True)
-            return
-
-        raw_stream = spec.handler(req_obj, ctx) if spec.accepts_context else spec.handler(req_obj)
-        stream_out: AsyncIterable[Any] = await self._resolve_async_iterable(raw_stream)
-        await self._pump_output_stream(
-            stream_out=stream_out,
-            output_type=spec.output_type,
-            codec=codec,
-            responder=responder,
-            compress_response=compress_response,
-        )
+        await self._invoke_and_respond(spec, req_obj, codec, ctx, responder, compress_response)
 
     async def _dispatch_input_stream(
         self,
-        *,
         spec: GrpcMethodSpec,
         chunk_queue: asyncio.Queue[tuple[bytes, bool]],
         envelope: str,
@@ -641,22 +630,22 @@ class GrpcServiceRegistry:
         inbound_encoding: str,
         compress_response: bool,
     ) -> None:
-        """Dispatch a client-streaming or bidi-streaming method via the single-owner chunk queue."""
         web_text = WebTextDecoder() if envelope == "web-text" else None
         lpm = LpmDecoder(max_message_bytes=self._max_message_bytes, inbound_encoding=inbound_encoding)
         eof = False
 
-        async def _next_raw_frame() -> bytes | None:
+        async def _iter_requests() -> "AsyncIterator[Any]":
             nonlocal eof
             while True:
                 frame = lpm.pop_frame()
                 if frame is not None:
-                    return frame
+                    yield self._decode_message(frame, spec.input_type, codec)
+                    continue
                 if eof:
                     if web_text is not None:
                         web_text.finish()
                     lpm.finish()
-                    return None
+                    return
                 chunk, more_body = await chunk_queue.get()
                 if chunk:
                     wire_bytes = web_text.feed(chunk) if web_text is not None else chunk
@@ -665,66 +654,11 @@ class GrpcServiceRegistry:
                 if not more_body:
                     eof = True
 
-        async def _iter_requests() -> "AsyncIterator[Any]":
-            while (nxt := await _next_raw_frame()) is not None:
-                yield self._decode_message(nxt, spec.input_type, codec)
-
         req_stream = _iter_requests()
         try:
-            if spec.kind is GrpcMethodKind.CLIENT_STREAMING:
-                resp_obj = await (spec.handler(req_stream, ctx) if spec.accepts_context else spec.handler(req_stream))
-                encoded = self._encode_response_frame(
-                    resp_obj,
-                    spec.output_type,
-                    codec,
-                    compress_response=compress_response,
-                )
-                await responder.send_frame(encoded, final_body=True)
-                return
-
-            raw_bidi = spec.handler(req_stream, ctx) if spec.accepts_context else spec.handler(req_stream)
-            bidi_out: AsyncIterable[Any] = await self._resolve_async_iterable(raw_bidi)
-            await self._pump_output_stream(
-                stream_out=bidi_out,
-                output_type=spec.output_type,
-                codec=codec,
-                responder=responder,
-                compress_response=compress_response,
-            )
+            await self._invoke_and_respond(spec, req_stream, codec, ctx, responder, compress_response)
         finally:
             await _aclose_once(req_stream)
-
-    async def _pump_output_stream(
-        self,
-        *,
-        stream_out: "AsyncIterable[Any]",
-        output_type: type[Any],
-        codec: str,
-        responder: "_CallResponder",
-        compress_response: bool,
-    ) -> None:
-        """Iterate a server or bidi output stream, closing the generator exactly once in ``finally``."""
-        try:
-            async for item in stream_out:
-                chunk = self._encode_response_frame(
-                    item,
-                    output_type,
-                    codec,
-                    compress_response=compress_response,
-                )
-                await responder.send_frame(chunk, final_body=False)
-                if responder.disconnected:
-                    return
-        finally:
-            await _aclose_once(stream_out)
-
-    async def _resolve_async_iterable(self, result: Any) -> "AsyncIterable[Any]":
-        """Await coroutine wrappers when a streaming handler returns an awaitable async iterable."""
-        if inspect.isawaitable(result):
-            resolved: AsyncIterable[Any] = await result
-            return resolved
-        out: AsyncIterable[Any] = result
-        return out
 
     def _encode_response_frame(
         self,
@@ -734,7 +668,6 @@ class GrpcServiceRegistry:
         *,
         compress_response: bool,
     ) -> bytes:
-        """Serialize ``obj``, enforce ``max_message_bytes`` before compression, and wrap in an LPM frame."""
         raw_payload = self._encode_message(obj, msg_cls, codec)
         if self._max_message_bytes is not None and len(raw_payload) > self._max_message_bytes:
             raise GrpcError(
@@ -746,13 +679,9 @@ class GrpcServiceRegistry:
     def _decode_message(self, payload: bytes, msg_cls: type[Any], codec: str) -> Any:
         if codec == "proto":
             registered = self._proto_codecs.get(msg_cls)
-            if registered is not None:
-                try:
-                    return registered[1](payload)
-                except Exception as exc:
-                    raise GrpcError(GrpcStatus.INVALID_ARGUMENT, str(exc)) from exc
+            decoder = registered[1] if registered is not None else msg_cls.FromString
             try:
-                return msg_cls.FromString(payload)
+                return decoder(payload)
             except Exception as exc:
                 raise GrpcError(GrpcStatus.INVALID_ARGUMENT, str(exc)) from exc
         if codec == "json":
@@ -762,17 +691,13 @@ class GrpcServiceRegistry:
                 except (msgspec.DecodeError, msgspec.ValidationError, ValueError) as exc:
                     raise GrpcError(GrpcStatus.INVALID_ARGUMENT, str(exc)) from exc
             if _is_google_protobuf_type(msg_cls):
-                json_format = import_optional("google.protobuf.json_format")
-                if json_format is None:
-                    raise GrpcError(GrpcStatus.UNIMPLEMENTED, "google.protobuf.json_format is not available")
+                json_format = _require_protobuf_json_format()
                 try:
-                    text = payload.decode("utf-8")
                     instance = msg_cls()
-                    json_format.Parse(text, instance)
+                    json_format.Parse(payload.decode("utf-8"), instance)
                 except Exception as exc:
                     raise GrpcError(GrpcStatus.INVALID_ARGUMENT, str(exc)) from exc
-                else:
-                    return instance
+                return instance
             raise GrpcError(GrpcStatus.UNIMPLEMENTED, f"type {msg_cls.__name__} does not support JSON codec")
         try:
             return decode_msgpack(payload, type=msg_cls)
@@ -782,17 +707,12 @@ class GrpcServiceRegistry:
     def _encode_message(self, obj: Any, msg_cls: type[Any], codec: str) -> bytes:
         if codec == "proto":
             registered = self._proto_codecs.get(msg_cls)
-            if registered is not None:
-                return bytes(registered[0](obj))
-            return bytes(obj.SerializeToString())
+            return bytes(registered[0](obj) if registered is not None else obj.SerializeToString())
         if codec == "json":
             if is_struct_type(msg_cls):
                 return encode_json_bytes(obj)
             if _is_google_protobuf_type(msg_cls):
-                json_format = import_optional("google.protobuf.json_format")
-                if json_format is None:
-                    raise GrpcError(GrpcStatus.UNIMPLEMENTED, "google.protobuf.json_format is not available")
-                rendered: str = json_format.MessageToJson(obj, indent=None)
+                rendered: str = _require_protobuf_json_format().MessageToJson(obj, indent=None)
                 return rendered.encode("utf-8")
             raise GrpcError(GrpcStatus.UNIMPLEMENTED, f"type {msg_cls.__name__} does not support JSON codec")
         return encode_msgpack_bytes(obj)
@@ -801,26 +721,14 @@ class GrpcServiceRegistry:
         return msg_cls in self._proto_codecs or _is_protobuf_type(msg_cls)
 
     @staticmethod
-    def _supports_msgpack(msg_cls: object) -> bool:
-        return is_struct_type(msg_cls)
-
-    @staticmethod
-    def _supports_json(msg_cls: object) -> bool:
-        return is_struct_type(msg_cls) or _is_google_protobuf_type(msg_cls)
-
-    @staticmethod
     def _format_response_ct(envelope: str, codec: str | None) -> bytes:
         base = _ENVELOPE_MEDIA_PREFIX.get(envelope, b"application/grpc")
-        if codec is None:
-            return base
-        return base + b"+" + codec.encode("ascii")
+        return base if codec is None else base + b"+" + codec.encode("ascii")
 
     def _pre_auth_error_content_type(self, envelope: str, requested_codec: str) -> bytes:
         if requested_codec in _KNOWN_CODECS:
             return self._format_response_ct(envelope, requested_codec)
-        if envelope == "native":
-            return b"application/grpc"
-        return self._format_response_ct(envelope, "proto")
+        return b"application/grpc" if envelope == "native" else self._format_response_ct(envelope, "proto")
 
     def _resolve_codec(
         self,
@@ -831,51 +739,31 @@ class GrpcServiceRegistry:
         if spec is None:
             if requested_codec in _KNOWN_CODECS:
                 return None, self._format_response_ct(envelope, requested_codec), None
-            if envelope == "native":
-                return None, b"application/grpc+msgpack", None
-            return None, self._format_response_ct(envelope, None), None
-
-        spec_proto = self._supports_protobuf(spec.input_type) and self._supports_protobuf(spec.output_type)
-        spec_msgpack = self._supports_msgpack(spec.input_type) and self._supports_msgpack(spec.output_type)
-        spec_json = self._supports_json(spec.input_type) and self._supports_json(spec.output_type)
-        native_proto = _is_protobuf_type(spec.input_type) and _is_protobuf_type(spec.output_type)
-
-        if requested_codec == "proto":
-            if spec_proto:
-                return "proto", self._format_response_ct(envelope, "proto"), None
             return (
                 None,
-                self._format_response_ct(envelope, "proto"),
-                GrpcError(GrpcStatus.UNIMPLEMENTED, f"method {spec.full_path} does not support protobuf"),
+                b"application/grpc+msgpack" if envelope == "native" else self._format_response_ct(envelope, None),
+                None,
             )
 
-        if requested_codec == "msgpack":
-            if spec_msgpack:
-                return "msgpack", self._format_response_ct(envelope, "msgpack"), None
-            return (
-                None,
-                self._format_response_ct(envelope, "msgpack"),
-                GrpcError(GrpcStatus.UNIMPLEMENTED, f"method {spec.full_path} does not support msgpack"),
-            )
-
-        if requested_codec == "json":
-            if spec_json:
-                return "json", self._format_response_ct(envelope, "json"), None
-            return (
-                None,
-                self._format_response_ct(envelope, "json"),
-                GrpcError(GrpcStatus.UNIMPLEMENTED, f"method {spec.full_path} does not support json"),
-            )
+        supported = {
+            "proto": self._supports_protobuf(spec.input_type) and self._supports_protobuf(spec.output_type),
+            "msgpack": is_struct_type(spec.input_type) and is_struct_type(spec.output_type),
+            "json": (is_struct_type(spec.input_type) or _is_google_protobuf_type(spec.input_type))
+            and (is_struct_type(spec.output_type) or _is_google_protobuf_type(spec.output_type)),
+        }
+        if requested_codec in supported:
+            ct = self._format_response_ct(envelope, requested_codec)
+            if supported[requested_codec]:
+                return requested_codec, ct, None
+            label = "protobuf" if requested_codec == "proto" else requested_codec
+            return None, ct, GrpcError(GrpcStatus.UNIMPLEMENTED, f"method {spec.full_path} does not support {label}")
 
         if requested_codec == "auto":
-            if native_proto:
+            if _is_protobuf_type(spec.input_type) and _is_protobuf_type(spec.output_type):
                 return "proto", self._format_response_ct(envelope, "proto"), None
-            if spec_msgpack:
-                return "msgpack", self._format_response_ct(envelope, "msgpack"), None
-            if spec_proto:
-                return "proto", self._format_response_ct(envelope, "proto"), None
-            if spec_json:
-                return "json", self._format_response_ct(envelope, "json"), None
+            for candidate in ("msgpack", "proto", "json"):
+                if supported[candidate]:
+                    return candidate, self._format_response_ct(envelope, candidate), None
             return (
                 None,
                 self._format_response_ct(envelope, None),
@@ -885,14 +773,11 @@ class GrpcServiceRegistry:
         return (
             None,
             self._format_response_ct(envelope, None),
-            GrpcError(
-                GrpcStatus.UNIMPLEMENTED,
-                f"unsupported gRPC codec: {requested_codec}",
-            ),
+            GrpcError(GrpcStatus.UNIMPLEMENTED, f"unsupported gRPC codec: {requested_codec}"),
         )
 
-    def _extract_content_type(self, headers: list[tuple[bytes, bytes]]) -> str:
-        """Extract the raw inbound ``content-type`` header or default to ``application/grpc``."""
+    @staticmethod
+    def _extract_content_type(headers: list[tuple[bytes, bytes]]) -> str:
         for name, value in headers:
             if name.lower() == b"content-type":
                 text = value.decode("latin-1").strip()
@@ -900,15 +785,14 @@ class GrpcServiceRegistry:
                     return text
         return "application/grpc"
 
+    @staticmethod
     def _build_context(
-        self,
         scope: dict[str, Any],
         raw_headers: list[tuple[bytes, bytes]],
         *,
         agent_context: AgentContext | None = None,
         principal: "AuthenticatedPrincipal | None" = None,
     ) -> GrpcContext:
-        """Build a ``GrpcContext`` with repeated and decoded binary metadata and validated timeout."""
         client = scope.get("client")
         peer = f"{client[0]}:{client[1]}" if isinstance(client, tuple | list) and len(client) >= 2 else ""
         metadata, metadata_items, timeout_seconds = parse_grpc_metadata(raw_headers)
@@ -972,42 +856,23 @@ class _CallResponder:
             headers.append((b"grpc-encoding", b"gzip"))
         if self._ctx is not None:
             self._ctx._mark_initial_metadata_sent()
-            for name, value in self._ctx.initial_metadata:
-                headers.append(encode_grpc_metadata_pair(name, value))
-        event: dict[str, Any] = {
-            "type": "http.response.start",
-            "status": 200,
-            "headers": headers,
-        }
+            headers.extend(encode_grpc_metadata_pair(name, value) for name, value in self._ctx.initial_metadata)
+        event: dict[str, Any] = {"type": "http.response.start", "status": 200, "headers": headers}
         if self._envelope == "native":
             event["trailers"] = True
         return await self._safe_send(event)
 
     async def send_frame(self, lpm_frame: bytes, *, final_body: bool = False) -> None:
         """Emit one encoded data frame using the negotiated native or gRPC-Web wire envelope."""
-        if self.disconnected or self._finished:
-            return
-        if not await self.ensure_started():
+        if self.disconnected or self._finished or not await self.ensure_started():
             return
         if self._envelope == "native":
             self._body_streamed = not final_body
-            await self._safe_send(
-                {
-                    "type": "http.response.body",
-                    "body": lpm_frame,
-                    "more_body": not final_body,
-                }
-            )
+            await self._safe_send({"type": "http.response.body", "body": lpm_frame, "more_body": not final_body})
             return
         wire_chunk = base64.b64encode(lpm_frame) if self._envelope == "web-text" else lpm_frame
         self._body_streamed = True
-        await self._safe_send(
-            {
-                "type": "http.response.body",
-                "body": wire_chunk,
-                "more_body": True,
-            }
-        )
+        await self._safe_send({"type": "http.response.body", "body": wire_chunk, "more_body": True})
 
     async def finish(
         self,
@@ -1028,30 +893,21 @@ class _CallResponder:
         if status_details is not None:
             trailer_headers.append((b"grpc-status-details-bin", base64.b64encode(status_details).rstrip(b"=")))
         if self._ctx is not None:
-            for name, value in self._ctx.trailing_metadata:
-                trailer_headers.append(encode_grpc_metadata_pair(name, value))
+            trailer_headers.extend(
+                encode_grpc_metadata_pair(name, value) for name, value in self._ctx.trailing_metadata
+            )
         if self._envelope == "native":
             if self._body_streamed:
                 self._body_streamed = False
                 if not await self._safe_send({"type": "http.response.body", "body": b"", "more_body": False}):
                     return
             await self._safe_send(
-                {
-                    "type": "http.response.trailers",
-                    "headers": trailer_headers,
-                    "more_trailers": False,
-                }
+                {"type": "http.response.trailers", "headers": trailer_headers, "more_trailers": False}
             )
             return
         trailer_frame = web_trailers(trailer_headers)
         wire_trailer = base64.b64encode(trailer_frame) if self._envelope == "web-text" else trailer_frame
-        await self._safe_send(
-            {
-                "type": "http.response.body",
-                "body": wire_trailer,
-                "more_body": False,
-            }
-        )
+        await self._safe_send({"type": "http.response.body", "body": wire_trailer, "more_body": False})
 
     async def _safe_send(self, event: dict[str, Any]) -> bool:
         try:
@@ -1063,8 +919,117 @@ class _CallResponder:
             return not self.disconnected
 
 
+async def _promote_unary_task(deadline_at: float | None) -> asyncio.Task[Any] | None:
+    """Yield once so a direct-drive runner can promote the caller into an ``asyncio.Task``."""
+    if deadline_at is not None and asyncio.get_running_loop().time() >= deadline_at:
+        raise _DeadlineExceededSignal
+    await asyncio.sleep(0)
+    return asyncio.current_task()
+
+
+async def _run_with_deadline[T](awaitable: "Awaitable[T]", deadline_at: float | None) -> T:
+    if deadline_at is None:
+        return await awaitable
+    delegated_task: asyncio.Task[T] | None = None
+    try:
+        if asyncio.current_task() is None:
+            await asyncio.sleep(0)
+            if asyncio.current_task() is None:
+                delegated_task = asyncio.create_task(_await_with_deadline_scope(awaitable, deadline_at))
+                try:
+                    return await delegated_task
+                except GeneratorExit:
+                    if not delegated_task.done():
+                        delegated_task.cancel()
+                    raise
+                except BaseException:
+                    if not delegated_task.done():
+                        await _cancel_and_await(delegated_task)
+                    raise
+        return await _await_with_deadline_scope(awaitable, deadline_at)
+    finally:
+        if delegated_task is None or delegated_task.done():
+            _close_awaitable(awaitable)
+        else:
+            delegated_task.add_done_callback(lambda _done: _close_awaitable(awaitable))
+
+
+async def _await_with_deadline_scope[T](awaitable: "Awaitable[T]", deadline_at: float) -> T:
+    scope = asyncio.timeout_at(deadline_at)
+    try:
+        async with scope:
+            return await awaitable
+    except TimeoutError:
+        if not scope.expired():
+            raise
+        raise _DeadlineExceededSignal from None
+
+
+def _close_awaitable(awaitable: object) -> None:
+    if inspect.iscoroutine(awaitable) or isinstance(awaitable, _ResumedCoroutine):
+        awaitable.close()
+
+
+async def _finish_immediate_error(
+    send: "Callable[[dict[str, Any]], Awaitable[None]]",
+    envelope: str,
+    response_ct: bytes,
+    err: GrpcError,
+    *,
+    ctx: GrpcContext | None = None,
+) -> None:
+    responder = _CallResponder(send, envelope=envelope, response_ct=response_ct, compress_response=False, ctx=ctx)
+    await responder.finish(err.status, err.details, status_details=err.status_details)
+
+
+def _cancel_on_disconnect(work_task: asyncio.Task[None], responder: _CallResponder) -> None:
+    if not work_task.done():
+        responder.disconnected = True
+        work_task.cancel()
+
+
+class _ResumedCoroutine:
+    """Awaitable iterator resuming a coroutine that already yielded ``first_yield``."""
+
+    __slots__ = ("_coro", "_first", "_primed")
+
+    def __init__(self, coro: "Coroutine[Any, Any, None]", first_yield: Any) -> None:
+        self._coro = coro
+        self._first = first_yield
+        self._primed = False
+
+    def __await__(self) -> "Generator[Any, Any, None]":
+        return cast("Generator[Any, Any, None]", self)
+
+    def __iter__(self) -> "_ResumedCoroutine":
+        return self
+
+    def __next__(self) -> Any:
+        return self.send(None)
+
+    def send(self, value: Any) -> Any:
+        if not self._primed:
+            self._primed = True
+            first = self._first
+            self._first = None
+            return first
+        return self._coro.send(value)
+
+    def throw(self, *args: Any) -> Any:
+        return self._coro.throw(*args)
+
+    def close(self) -> None:
+        self._coro.close()
+
+
+def _require_protobuf_json_format() -> Any:
+    json_format = import_optional("google.protobuf.json_format")
+    if json_format is None:
+        raise GrpcError(GrpcStatus.UNIMPLEMENTED, "google.protobuf.json_format is not available")
+    return json_format
+
+
 async def _cancel_and_await(task: asyncio.Task[Any]) -> None:
-    """Cancel an owned task if incomplete and await its completion cleanly."""
     if not task.done():
         task.cancel()
     current = asyncio.current_task()
@@ -1079,7 +1044,6 @@ async def _cancel_and_await(task: asyncio.Task[Any]) -> None:
 
 
 async def _aclose_once(stream: Any) -> None:
-    """Close an async generator or async iterator if it exposes ``aclose``."""
     aclose = getattr(stream, "aclose", None)
     if callable(aclose):
         result = aclose()
@@ -1092,6 +1056,14 @@ _ASYNC_STREAM_ORIGINS = (
     collections.abc.AsyncIterable,
     collections.abc.AsyncGenerator,
 )
+_KIND_BY_STREAM_FLAGS = {
+    (False, False): GrpcMethodKind.UNARY,
+    (False, True): GrpcMethodKind.SERVER_STREAMING,
+    (True, False): GrpcMethodKind.CLIENT_STREAMING,
+    (True, True): GrpcMethodKind.BIDI_STREAMING,
+}
+_CLIENT_STREAM_KINDS = (GrpcMethodKind.CLIENT_STREAMING, GrpcMethodKind.BIDI_STREAMING)
+_SERVER_STREAM_KINDS = (GrpcMethodKind.SERVER_STREAMING, GrpcMethodKind.BIDI_STREAMING)
 _KNOWN_CODECS = frozenset({"proto", "msgpack", "json"})
 _ENVELOPE_MEDIA_PREFIX: dict[str, bytes] = {
     "native": b"application/grpc",
@@ -1101,7 +1073,6 @@ _ENVELOPE_MEDIA_PREFIX: dict[str, bytes] = {
 
 
 def _is_protobuf_type(candidate: Any) -> bool:
-    """Return True if candidate is a Protobuf message class exposing SerializeToString and FromString."""
     return (
         isinstance(candidate, type)
         and callable(getattr(candidate, "SerializeToString", None))
@@ -1110,30 +1081,22 @@ def _is_protobuf_type(candidate: Any) -> bool:
 
 
 def _is_google_protobuf_type(candidate: Any) -> bool:
-    """Return True if candidate is a ``google.protobuf`` message class with a ``DESCRIPTOR``."""
     return _is_protobuf_type(candidate) and getattr(candidate, "DESCRIPTOR", None) is not None
 
 
-def _is_supported_message_type(candidate: Any) -> bool:
-    """Return True if candidate is a msgspec.Struct subclass or a Protobuf message class."""
-    return is_struct_type(candidate) or _is_protobuf_type(candidate)
-
-
 def _unwrap_stream_type(annotation: Any) -> tuple[bool, type[Any]]:
-    """Unwrap an annotation into (is_streaming, message_cls)."""
-    origin = get_origin(annotation)
-    if origin in _ASYNC_STREAM_ORIGINS:
+    if get_origin(annotation) in _ASYNC_STREAM_ORIGINS:
         args = get_args(annotation)
         if not args:
             raise TypeError(
                 f"Streaming gRPC annotation {annotation!r} must specify a msgspec.Struct or Protobuf item type"
             )
         inner = args[0]
-        if _is_supported_message_type(inner):
+        if is_struct_type(inner) or _is_protobuf_type(inner):
             return True, inner
         raise TypeError(f"Streaming gRPC item type {inner!r} must be a msgspec.Struct or Protobuf message class")
 
-    if _is_supported_message_type(annotation):
+    if is_struct_type(annotation) or _is_protobuf_type(annotation):
         return False, annotation
 
     raise TypeError(

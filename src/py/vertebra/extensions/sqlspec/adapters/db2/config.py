@@ -25,6 +25,7 @@ from vertebra.extensions.sqlspec.driver import (
     SyncAdapterConfig,
     _AdapterLifecycleMixin,
 )
+from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("DB2AsyncConfig", "DB2SyncConfig")
@@ -169,14 +170,7 @@ class _DB2ConfigMixin(_AdapterLifecycleMixin):
             else:
                 extra_conn_updates[key] = value
 
-        url_override_val = next(
-            (
-                extra_conn_updates[alias].strip()
-                for alias in self._URL_ALIAS_KEYS
-                if isinstance(extra_conn_updates.get(alias), str) and extra_conn_updates[alias].strip()
-            ),
-            None,
-        )
+        url_override_val = extract_url_alias(extra_conn_updates, self._URL_ALIAS_KEYS)
         base_cfg = self.driver_config
         if url_override_val is not None:
             for alias in self._URL_ALIAS_KEYS:
@@ -192,15 +186,12 @@ class _DB2ConfigMixin(_AdapterLifecycleMixin):
                         if field_key == "security" and override_is_db2s and str(base_val).strip().lower() == "none":
                             continue
                         merged_conn[field_key] = base_val
-        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
-            for alias in self._URL_ALIAS_KEYS:
-                merged_conn.pop(alias, None)
-            for field_key in ("host", "port", "database", *self._INHERITED_ENDPOINT_FIELDS):
-                if field_key not in merged_conn and field_key not in extra_conn_updates:
-                    base_val = getattr(base_cfg, field_key, None)
-                    if base_val is not None:
-                        merged_conn[field_key] = base_val
-        elif not any(k in merged_conn for k in self._ENDPOINT_KEYS):
+        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates) or not any(
+            k in merged_conn for k in self._ENDPOINT_KEYS
+        ):
+            if any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
+                for alias in self._URL_ALIAS_KEYS:
+                    merged_conn.pop(alias, None)
             for field_key in ("host", "port", "database", *self._INHERITED_ENDPOINT_FIELDS):
                 if field_key not in merged_conn and field_key not in extra_conn_updates:
                     base_val = getattr(base_cfg, field_key, None)
@@ -225,23 +216,22 @@ class _DB2ConfigMixin(_AdapterLifecycleMixin):
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
         """Build IBM Db2 replica overrides from endpoint URLs, ODBC strings, or explicit dictionaries."""
-        return self._build_endpoint_replica_overrides(spec_input, self._parse_replica_endpoint)
+        return self._build_replica_overrides(spec_input)
 
-    @classmethod
-    def _parse_replica_endpoint(cls, spec_input: str) -> dict[str, Any]:
+    def _parse_replica_endpoint(self, endpoint: str) -> dict[str, Any]:
         """Parse a Db2 replica URL, host shorthand, or ODBC string into override parameters."""
-        endpoint = spec_input.strip()
-        if not endpoint:
+        cleaned = endpoint.strip()
+        if not cleaned:
             msg = "DB2 replica endpoint must not be empty"
             raise ImproperConfigurationError(msg)
-        if cls._is_odbc_connection_string(endpoint):
-            return {"connection_config_overrides": {"connection_string": endpoint}}
-        if "://" not in endpoint:
-            endpoint = f"db2://{endpoint}"
-        if not endpoint.lower().startswith(("db2://", "db2s://")):
+        if self._is_odbc_connection_string(cleaned):
+            return {"connection_config_overrides": {"connection_string": cleaned}}
+        if "://" not in cleaned:
+            cleaned = f"db2://{cleaned}"
+        if not cleaned.lower().startswith(("db2://", "db2s://")):
             msg = "DB2 replica endpoint must use db2://, db2s://, or an ODBC connection string"
             raise ImproperConfigurationError(msg)
-        return {"connection_config_overrides": {"url": endpoint}}
+        return {"connection_config_overrides": {"url": cleaned}}
 
     @classmethod
     def _prepare_setup(

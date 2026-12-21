@@ -47,6 +47,6 @@ pub use access_log::RequestLoggingOffloadConfig;
 pub use batcher::{Batch, BatchLimit, PendingRequest, RequestBatcher};
 pub use config::AllowedHostsOffloadConfig;
 pub use dispatcher::correlation::{CorrelationId, InFlightRequests};
-pub use jwks::{JwksConfig, JwksError, JwksVerifier, VerifiedJwtClaims};
+pub use jwks::{JwksConfig, JwksError, JwksVerifier, VerifiedJwtIngress};
 pub use routing::{HandlerId, RouteTable, Router, RouterError};
 pub use tls::ProxyHeadersOffloadConfig;

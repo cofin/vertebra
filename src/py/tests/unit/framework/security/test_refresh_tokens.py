@@ -1755,3 +1755,137 @@ async def test_token_pair_refresh_revokes_family_and_clears_cookies_on_signer_fa
 
     device_b_rotation = await refresh_svc.rotate(device_b.refresh_token)
     assert device_b_rotation.outcome is RefreshRotationOutcome.ROTATED
+
+
+async def test_kv_refresh_token_store_rotates_disjoint_families_concurrently_and_is_multiloop_safe() -> None:
+    """KVRefreshTokenStore overlaps rotations on disjoint families while still detecting same-token replay."""
+    clock = _MutableClock(BASE_NOW)
+    inner = MemoryStore()
+    entered = 0
+    both_in_flight = asyncio.Event()
+    gate_enabled = True
+
+    class _BarrierRefreshKVStore:
+        async def get(self, key: str, renew_for: Any = None) -> bytes | None:
+            nonlocal entered
+            if gate_enabled and ":t:" in key:
+                entered += 1
+                if entered >= 2:
+                    both_in_flight.set()
+                await asyncio.wait_for(both_in_flight.wait(), timeout=2.0)
+            return await inner.get(key, renew_for=renew_for)
+
+        async def set(self, key: str, value: str | bytes, expires_in: Any = None) -> None:
+            await inner.set(key, value, expires_in=expires_in)
+
+        async def set_if_absent(self, key: str, value: str | bytes, expires_in: Any = None) -> bool:
+            return await inner.set_if_absent(key, value, expires_in=expires_in)
+
+        async def delete(self, key: str) -> None:
+            await inner.delete(key)
+
+        async def delete_all(self) -> None:
+            await inner.delete_all()
+
+        async def exists(self, key: str) -> bool:
+            return await inner.exists(key)
+
+        async def expires_in(self, key: str) -> int | None:
+            return await inner.expires_in(key)
+
+    store = KVRefreshTokenStore(_BarrierRefreshKVStore(), clock=clock)
+    rec_a = _make_record(token_id="tok-a1", raw_token="raw-a1", family_id="fam-a", subject="user-a", issued_at=BASE_NOW)
+    rec_b = _make_record(token_id="tok-b1", raw_token="raw-b1", family_id="fam-b", subject="user-b", issued_at=BASE_NOW)
+    repl_a = _make_record(
+        token_id="tok-a2",
+        raw_token="raw-a2",
+        family_id="fam-a",
+        subject="user-a",
+        issued_at=BASE_NOW + timedelta(seconds=1),
+    )
+    repl_b = _make_record(
+        token_id="tok-b2",
+        raw_token="raw-b2",
+        family_id="fam-b",
+        subject="user-b",
+        issued_at=BASE_NOW + timedelta(seconds=1),
+    )
+
+    gate_enabled = False
+    await store.create(rec_a)
+    await store.create(rec_b)
+
+    gate_enabled = True
+    res_a, res_b = await asyncio.gather(
+        store.rotate(rec_a.token_hash, repl_a, now=BASE_NOW + timedelta(seconds=1)),
+        store.rotate(rec_b.token_hash, repl_b, now=BASE_NOW + timedelta(seconds=1)),
+    )
+    assert res_a.outcome is RefreshRotationOutcome.ROTATED
+    assert res_b.outcome is RefreshRotationOutcome.ROTATED
+
+    gate_enabled = False
+    replay_repl = _make_record(
+        token_id="tok-a3",
+        raw_token="raw-a3",
+        family_id="fam-a",
+        subject="user-a",
+        issued_at=BASE_NOW + timedelta(seconds=2),
+    )
+    replay = await store.rotate(rec_a.token_hash, replay_repl, now=BASE_NOW + timedelta(seconds=2))
+    assert replay.outcome is RefreshRotationOutcome.REPLAY_DETECTED
+    assert replay.family_revoked is True
+    assert await store.is_family_revoked("fam-a") is True
+    assert await store.is_family_revoked("fam-b") is False
+
+    multiloop_store = KVRefreshTokenStore(MemoryStore(), clock=clock)
+    rec_ml = _make_record(
+        token_id="tok-ml1",
+        raw_token="raw-ml1",
+        family_id="fam-ml",
+        subject="user-ml",
+        issued_at=BASE_NOW,
+    )
+    repl_ml = _make_record(
+        token_id="tok-ml2",
+        raw_token="raw-ml2",
+        family_id="fam-ml",
+        subject="user-ml",
+        issued_at=BASE_NOW + timedelta(seconds=1),
+    )
+    await asyncio.to_thread(asyncio.run, multiloop_store.create(rec_ml))
+    ml_res = await asyncio.to_thread(
+        asyncio.run,
+        multiloop_store.rotate(rec_ml.token_hash, repl_ml, now=BASE_NOW + timedelta(seconds=1)),
+    )
+    assert ml_res.outcome is RefreshRotationOutcome.ROTATED
+
+
+async def test_memory_refresh_token_store_heap_purge_expired_large_table() -> None:
+    """MemoryRefreshTokenStore.purge_expired removes only expired heap heads across 5,000 stored tokens."""
+    clock = _MutableClock(BASE_NOW)
+    store = MemoryRefreshTokenStore(clock=clock)
+    for idx in range(5000):
+        await store.create(
+            _make_record(
+                token_id=f"live-tok-{idx}",
+                raw_token=f"raw-live-tok-{idx}",
+                family_id=f"fam-live-{idx}",
+                subject="user-bulk",
+                issued_at=BASE_NOW,
+                expires_at=BASE_NOW + timedelta(hours=2),
+            )
+        )
+    for idx in range(8):
+        await store.create(
+            _make_record(
+                token_id=f"exp-tok-{idx}",
+                raw_token=f"raw-exp-tok-{idx}",
+                family_id=f"fam-exp-{idx}",
+                subject="user-exp",
+                issued_at=BASE_NOW,
+                expires_at=BASE_NOW + timedelta(seconds=30),
+            )
+        )
+    clock.advance(timedelta(seconds=45))
+    assert await store.purge_expired() == 8
+    assert len(store._by_hash) == 5000

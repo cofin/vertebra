@@ -1,6 +1,7 @@
 """Unit tests for Vertebra SQLSpec Spanner adapter, driver, cursor, and cache-hit execution."""
 
 import asyncio
+import inspect
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext
@@ -79,6 +80,7 @@ from vertebra.extensions.sqlspec.driver import (
     BaseAsyncDriver,
     BaseSyncDriver,
 )
+from vertebra.extensions.sqlspec.driver import _helpers as helpers_mod
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json
 
@@ -1462,7 +1464,7 @@ def test_spanner_dbapi_cursor_is_native(spanner_url: str) -> None:
 def _instrument_spanner_cache_hit_state(adapter: Any, *, asynchronous: bool) -> dict[str, int]:
     """Wrap adapter._cache_hit_state callables with invocation counters."""
     counts = {"fetch": 0, "dml": 0}
-    orig_fetch, orig_dml, orig_mapper = adapter._cache_hit_state
+    orig_fetch, orig_dml, orig_mapper, *rest = adapter._cache_hit_state
 
     def _wrap(fn: Any, key: str) -> Any:
         if asynchronous:
@@ -1481,7 +1483,7 @@ def _instrument_spanner_cache_hit_state(adapter: Any, *, asynchronous: bool) -> 
 
     runner = BaseAsyncDriver._run_cached_statement if asynchronous else BaseSyncDriver._run_cached_statement
     adapter.set_cached_statement_executor(
-        runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), orig_mapper)
+        runner, state=(_wrap(orig_fetch, "fetch"), _wrap(orig_dml, "dml"), orig_mapper, *rest)
     )
     return counts
 
@@ -1765,3 +1767,85 @@ async def test_spanner_configs_reuse_statement_config_and_cache_holder_across_se
 
     assert first_stmt is cfg.statement_config and second_stmt is cfg.statement_config
     assert first_holder is initial_holder and second_holder is initial_holder
+
+
+async def test_spanner_lazy_begin_signature_probe_is_cached(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated `begin(lazy_begin=True)` calls reuse cached `callable_accepts_param` without re-inspecting."""
+    seen: list[bool] = []
+
+    class _SyncConn:
+        def begin(self, *, lazy_begin: bool = False) -> None:
+            seen.append(lazy_begin)
+
+        def commit(self) -> None:
+            return None
+
+    class _AsyncConn:
+        async def begin(self, *, lazy_begin: bool = False) -> None:
+            seen.append(lazy_begin)
+
+        async def commit(self) -> None:
+            return None
+
+    helpers_mod._fn_accepts_param_cached.cache_clear()
+    calls = 0
+    real_signature = inspect.signature
+
+    def _counting_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_signature(obj, *args, **kwargs)
+
+    monkeypatch.setattr(inspect, "signature", _counting_signature)
+    driver: Any = SpannerAsyncDriver(_AsyncConn()) if mode == "async" else SpannerSyncDriver(_SyncConn())
+    for _ in range(3):
+        await settle(mode, driver.begin(lazy_begin=True))
+        await settle(mode, driver.commit())
+    assert seen == [True, True, True]
+    assert calls == 1
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_spanner_session_context_lazy_begin_without_kwarg_support(mode: Literal["sync", "async"]) -> None:
+    """Spanner session context with `lazy_begin=True` calls bare `begin()` when `lazy_begin` is unsupported."""
+    events: list[str] = []
+
+    class _SyncPlainConn:
+        in_transaction = False
+
+        def begin(self) -> None:
+            self.in_transaction = True
+            events.append("begin")
+
+        def commit(self) -> None:
+            self.in_transaction = False
+            events.append("commit")
+
+        def rollback(self) -> None:
+            self.in_transaction = False
+            events.append("rollback")
+
+    class _AsyncPlainConn:
+        in_transaction = False
+
+        async def begin(self) -> None:
+            self.in_transaction = True
+            events.append("begin")
+
+        async def commit(self) -> None:
+            self.in_transaction = False
+            events.append("commit")
+
+        async def rollback(self) -> None:
+            self.in_transaction = False
+            events.append("rollback")
+
+    cfg_cls: Any = SpannerSyncConfig if mode == "sync" else SpannerAsyncConfig
+    cfg = cfg_cls(project_id="proj", instance_id="inst", database_id="db", share_pool=False)
+    cfg.connection_instance = _SyncPlainConn() if mode == "sync" else _AsyncPlainConn()
+    async with enter_context(mode, cfg.provide_session(transaction=True, lazy_begin=True)):
+        assert events == ["begin"]
+    assert "commit" in events

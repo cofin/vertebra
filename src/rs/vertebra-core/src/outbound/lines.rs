@@ -69,10 +69,7 @@ impl LineSplitter {
                 offset = 1;
             }
         }
-        while let Some(rel) = chunk[offset..]
-            .iter()
-            .position(|b| *b == b'\n' || *b == b'\r')
-        {
+        while let Some(rel) = memchr::memchr2(b'\n', b'\r', &chunk[offset..]) {
             let end = offset + rel;
             let terminator = chunk[end];
             if self.pending.is_empty() {
@@ -169,7 +166,7 @@ impl SseDecoder {
             if line[0] == b':' {
                 return Ok(());
             }
-            let (field, value) = match line.iter().position(|b| *b == b':') {
+            let (field, value) = match memchr::memchr(b':', line) {
                 Some(colon) => {
                     let value = &line[colon + 1..];
                     (&line[..colon], value.strip_prefix(b" ").unwrap_or(value))

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import functools
 import inspect
 import urllib.parse
 from collections.abc import Mapping, Sequence
@@ -54,6 +55,24 @@ class CompiledTestMount(msgspec.Struct, frozen=True):
     protocol: MountProtocol
     lifespan_state: dict[str, Any]
     children: tuple["CompiledTestMount", ...] = ()
+    child_router: Router | None = None
+
+
+def _build_mount_router(mounts: Sequence[CompiledTestMount]) -> Router:
+    """Build a PyO3 ``Router`` registering every mount prefix by sequence index."""
+    router = Router()
+    for mount_idx, mount in enumerate(mounts):
+        router.add_mount(mount.prefix or "/", mount_idx)
+    return router
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_mount_router(prefixes: tuple[str, ...]) -> Router:
+    """Return a cached PyO3 ``Router`` for an immutable tuple of mount prefixes."""
+    router = Router()
+    for mount_idx, prefix in enumerate(prefixes):
+        router.add_mount(prefix, mount_idx)
+    return router
 
 
 def _normalize_mount_prefix(prefix: str) -> str:
@@ -153,6 +172,7 @@ def compile_test_mounts(
             protocol=resolved_protocol,
             lifespan_state=lifespan_state,
             children=children,
+            child_router=_build_mount_router(children) if children else None,
         )
         if _cache_out is not None:
             _cache_out[cache_key] = entry
@@ -168,9 +188,7 @@ def resolve_test_mount(
     """Return the most specific matching ``(mount, stripped_path)`` for ``path``, or ``None``."""
     if not mounts:
         return None
-    router = Router()
-    for mount_idx, mount in enumerate(mounts):
-        router.add_mount(mount.prefix or "/", mount_idx)
+    router = _compile_mount_router(tuple(mount.prefix or "/" for mount in mounts))
     match = router.resolve("GET", path)
     if match.kind != "found" or not match.is_mount or match.mount_index is None:
         return None

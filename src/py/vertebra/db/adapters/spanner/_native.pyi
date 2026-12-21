@@ -3,6 +3,8 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, TypedDict, final, type_check_only
 
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
+
 @type_check_only
 class SpannerFieldSchema(TypedDict):
     """Cloud Spanner query result column schema descriptor."""
@@ -318,6 +320,33 @@ class SyncSpannerClient:
         staleness_ms: int = 0,
     ) -> SpannerQueryResult:
         """Execute a streaming SQL read at the requested staleness bound."""
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        staleness_mode: str = "strong",
+        staleness_ms: int = 0,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        staleness_mode: str = "strong",
+        staleness_ms: int = 0,
+        *,
+        status: int = 200,
+    ) -> RawMsgPackResponse: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        staleness_mode: str = "strong",
+        staleness_ms: int = 0,
+        *,
+        status: int = 200,
+    ) -> RawJsonResponse | None: ...
     def execute_dml(
         self,
         sql: str,
@@ -465,6 +494,33 @@ class AsyncSpannerClient:
         staleness_ms: int = 0,
     ) -> Awaitable[SpannerQueryResult]:
         """Execute a streaming SQL read asynchronously on the shared Tokio runtime."""
+    def fetch_json_bytes(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        staleness_mode: str = "strong",
+        staleness_ms: int = 0,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse]: ...
+    def fetch_msgpack_bytes(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        staleness_mode: str = "strong",
+        staleness_ms: int = 0,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawMsgPackResponse]: ...
+    def fetch_raw_json_value(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        staleness_mode: str = "strong",
+        staleness_ms: int = 0,
+        *,
+        status: int = 200,
+    ) -> Awaitable[RawJsonResponse | None]: ...
     def execute_dml(
         self,
         sql: str,

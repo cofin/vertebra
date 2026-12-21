@@ -2,6 +2,7 @@
 //! and MariaDB built on `mysql_async` (`rustls` + `ring`) and `vertebra_db::py_async`.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -15,7 +16,12 @@ use tokio::sync::Mutex as AsyncMutex;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::lease_guard::LeaseGuard;
 use vertebra_db::py_async::{
-    TaskAwaitable, block_on_db, construct_py_arrow_cursor, spawn_rust_db_task_with_attr,
+    TaskAwaitable, WireResult, block_on_db, construct_py_arrow_cursor, raw_status,
+    spawn_rust_db_task_with_attr,
+};
+use vertebra_db::wire_encode::{
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
+    validate_json, write_json_cell,
 };
 
 use crate::arrow_ipc::{
@@ -131,6 +137,139 @@ impl DecodedResultSet {
             list.append(dict)?;
         }
         Ok(list.into_any().unbind())
+    }
+}
+
+struct MysqlResultWireEncoder<'a> {
+    result: &'a DecodedResultSet,
+}
+
+impl MysqlResultWireEncoder<'_> {
+    fn encode_row_with<S: WireCellSink + ?Sized>(
+        &self,
+        row_idx: usize,
+        sink: &mut S,
+    ) -> Result<(), String> {
+        for (idx, cell) in self.result.rows[row_idx].iter().enumerate() {
+            emit_mysql_cell(cell, |wc| sink.write_cell(idx, wc))?;
+        }
+        Ok(())
+    }
+}
+
+impl RowWireEncoder for MysqlResultWireEncoder<'_> {
+    fn column_names(&self) -> &[String] {
+        &[]
+    }
+
+    fn column_count(&self) -> usize {
+        self.result.columns.len()
+    }
+
+    fn column_name(&self, idx: usize) -> &str {
+        self.result.columns[idx].0.as_str()
+    }
+
+    fn row_count(&self) -> usize {
+        self.result.rows.len()
+    }
+
+    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+}
+
+fn emit_mysql_cell(
+    cell: &DecodedCell,
+    write: impl FnOnce(WireCell<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let text;
+    let wc = match cell {
+        DecodedCell::Null => WireCell::Null,
+        DecodedCell::Bool(b) => WireCell::Bool(*b),
+        DecodedCell::Int(i) => WireCell::I64(*i),
+        DecodedCell::UInt(u) => WireCell::U64(*u),
+        DecodedCell::Float(f) => WireCell::F64(*f),
+        DecodedCell::Text(s) => WireCell::Str(s),
+        DecodedCell::Bytes(b) => WireCell::Bytes(b),
+        DecodedCell::Decimal(s) => WireCell::DecimalStr(s),
+        DecodedCell::Json(s) => WireCell::JsonText(s.as_bytes()),
+        DecodedCell::Date(y, m, d) => {
+            text = format!("{y:04}-{m:02}-{d:02}");
+            WireCell::DateIso(&text)
+        }
+        DecodedCell::DateTime(y, m, d, hh, mm, ss, us) => {
+            let mut buf = format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}");
+            if *us != 0 {
+                let _ = write!(buf, ".{us:06}");
+            }
+            buf.push('Z');
+            text = buf;
+            WireCell::DateIso(&text)
+        }
+        DecodedCell::Time(is_neg, days, hours, minutes, seconds, micros) => {
+            let mut buf = String::new();
+            if *is_neg {
+                buf.push('-');
+            }
+            let total_hours = (*days as u64) * 24 + (*hours as u64);
+            let _ = write!(buf, "{total_hours:02}:{minutes:02}:{seconds:02}");
+            if *micros != 0 {
+                let _ = write!(buf, ".{micros:06}");
+            }
+            text = buf;
+            WireCell::DateIso(&text)
+        }
+    };
+    write(wc)
+}
+
+fn extract_mysql_raw_json_value(result: &DecodedResultSet) -> Result<Option<Vec<u8>>, String> {
+    if result.rows.is_empty() {
+        return Ok(None);
+    }
+    if result.columns.len() != 1 || result.rows.len() > 1 {
+        return Err("Expected one column and at most one row for a JSON value".to_owned());
+    }
+    let Some(cell) = result.rows[0].first() else {
+        return Err("Expected one JSON column".to_owned());
+    };
+    let data = match cell {
+        DecodedCell::Json(s) | DecodedCell::Text(s) => {
+            validate_json(s.as_bytes())?;
+            s.as_bytes().to_vec()
+        }
+        other => {
+            let mut out = Vec::new();
+            emit_mysql_cell(other, |c| write_json_cell(&mut out, c))?;
+            out
+        }
+    };
+    Ok(Some(data))
+}
+
+fn encode_mysql_wire(result: &DecodedResultSet, query: WireQuery) -> WireResult {
+    let row_count = if result.columns.is_empty() {
+        result.affected_rows
+    } else {
+        result.rows.len() as u64
+    };
+    let encoder = MysqlResultWireEncoder { result };
+    let (format, payload) = match query {
+        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
+        WireQuery::JsonValue => (
+            WireOutputFormat::JsonBytes,
+            extract_mysql_raw_json_value(result),
+        ),
+    };
+    WireResult {
+        payload,
+        format,
+        row_count,
     }
 }
 
@@ -1710,6 +1849,28 @@ pub struct SyncMySQLClient {
     lease: StdMutex<Option<LeaseGuard>>,
 }
 
+impl SyncMySQLClient {
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        let (norm_sql, bound) = prepare_sql_and_params(sql, params)?;
+        let core = Arc::clone(&self.core);
+        let encoded = py.detach(|| {
+            block_on_db(async move {
+                let result = core.execute_result_set(norm_sql, bound).await?;
+                Ok::<WireResult, MySQLError>(encode_mysql_wire(&result, query))
+            })
+        })?;
+        encoded.into_response(py, status)
+    }
+}
+
 impl_mysql_client_pymethods!(
     SyncMySQLClient,
     "SyncMySQLClient",
@@ -1778,6 +1939,51 @@ impl_mysql_client_pymethods!(
                 block_on_db(async move { core.execute_all_sets(norm_sql, params).await })
             })?;
             result_sets_to_py_list(py, sets)
+        }
+
+        #[pyo3(signature = (sql, params=None, *, status=200))]
+        pub fn fetch_json_bytes(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params: Option<&Bound<'_, PyAny>>,
+            status: i64,
+        ) -> PyResult<Py<PyAny>> {
+            self.fetch_wire(
+                py,
+                sql,
+                params,
+                status,
+                WireQuery::Rows(WireOutputFormat::JsonBytes),
+            )
+        }
+
+        #[pyo3(signature = (sql, params=None, *, status=200))]
+        pub fn fetch_msgpack_bytes(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params: Option<&Bound<'_, PyAny>>,
+            status: i64,
+        ) -> PyResult<Py<PyAny>> {
+            self.fetch_wire(
+                py,
+                sql,
+                params,
+                status,
+                WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+            )
+        }
+
+        #[pyo3(signature = (sql, params=None, *, status=200))]
+        pub fn fetch_raw_json_value(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params: Option<&Bound<'_, PyAny>>,
+            status: i64,
+        ) -> PyResult<Py<PyAny>> {
+            self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
         }
 
         #[pyo3(signature = (isolation_level=None, readonly=false))]
@@ -1939,6 +2145,29 @@ pub struct AsyncMySQLClient {
     lease: Arc<StdMutex<Option<LeaseGuard>>>,
 }
 
+impl AsyncMySQLClient {
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<TaskAwaitable> {
+        let status = raw_status(status)?;
+        let (norm_sql, bound) = prepare_sql_and_params(sql, params)?;
+        let core = Arc::clone(&self.core);
+        spawn_mysql_task(
+            py,
+            async move {
+                let result = core.execute_result_set(norm_sql, bound).await?;
+                Ok::<WireResult, MySQLError>(encode_mysql_wire(&result, query))
+            },
+            move |py, encoded| encoded.into_response(py, status),
+        )
+    }
+}
+
 impl_mysql_client_pymethods!(
     AsyncMySQLClient,
     "AsyncMySQLClient",
@@ -2017,6 +2246,51 @@ impl_mysql_client_pymethods!(
                 async move { core.execute_all_sets(norm_sql, params).await },
                 result_sets_to_py_list,
             )
+        }
+
+        #[pyo3(signature = (sql, params=None, *, status=200))]
+        pub fn fetch_json_bytes(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params: Option<&Bound<'_, PyAny>>,
+            status: i64,
+        ) -> PyResult<TaskAwaitable> {
+            self.fetch_wire(
+                py,
+                sql,
+                params,
+                status,
+                WireQuery::Rows(WireOutputFormat::JsonBytes),
+            )
+        }
+
+        #[pyo3(signature = (sql, params=None, *, status=200))]
+        pub fn fetch_msgpack_bytes(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params: Option<&Bound<'_, PyAny>>,
+            status: i64,
+        ) -> PyResult<TaskAwaitable> {
+            self.fetch_wire(
+                py,
+                sql,
+                params,
+                status,
+                WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+            )
+        }
+
+        #[pyo3(signature = (sql, params=None, *, status=200))]
+        pub fn fetch_raw_json_value(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params: Option<&Bound<'_, PyAny>>,
+            status: i64,
+        ) -> PyResult<TaskAwaitable> {
+            self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
         }
 
         #[pyo3(signature = (isolation_level=None, readonly=false))]
@@ -2483,5 +2757,72 @@ mod tests {
 
             core.close().await.expect("close");
         });
+    }
+}
+
+#[cfg(test)]
+mod wire_encode_tests {
+    use super::*;
+
+    #[test]
+    fn encodes_mysql_rows_json_msgpack_and_raw_value() {
+        let result = DecodedResultSet {
+            columns: vec![
+                ("id".to_owned(), 3),
+                ("name".to_owned(), 253),
+                ("price".to_owned(), 246),
+                ("meta".to_owned(), 245),
+                ("empty".to_owned(), 6),
+            ],
+            rows: vec![vec![
+                DecodedCell::Int(7),
+                DecodedCell::Text("bob".to_owned()),
+                DecodedCell::Decimal("9.99".to_owned()),
+                DecodedCell::Json(r#"{"ok":true}"#.to_owned()),
+                DecodedCell::Null,
+            ]],
+            affected_rows: 1,
+            last_insert_id: None,
+        };
+        let json = encode_mysql_wire(&result, WireQuery::Rows(WireOutputFormat::JsonBytes));
+        assert_eq!(json.row_count, 1);
+        assert_eq!(
+            String::from_utf8(json.payload.unwrap().unwrap()).unwrap(),
+            r#"[{"id":7,"name":"bob","price":"9.99","meta":{"ok":true},"empty":null}]"#
+        );
+
+        let mp = encode_mysql_wire(&result, WireQuery::Rows(WireOutputFormat::MsgPackBytes));
+        assert_eq!(mp.row_count, 1);
+        assert!(!mp.payload.unwrap().unwrap().is_empty());
+
+        let dml = DecodedResultSet {
+            columns: vec![],
+            rows: vec![],
+            affected_rows: 4,
+            last_insert_id: Some(9),
+        };
+        let dml_res = encode_mysql_wire(&dml, WireQuery::Rows(WireOutputFormat::MsgPackBytes));
+        assert_eq!(dml_res.row_count, 4);
+        assert_eq!(dml_res.payload.unwrap().unwrap(), vec![0x90]);
+
+        let raw_null = DecodedResultSet {
+            columns: vec![("v".to_owned(), 245)],
+            rows: vec![vec![DecodedCell::Null]],
+            affected_rows: 1,
+            last_insert_id: None,
+        };
+        assert_eq!(
+            encode_mysql_wire(&raw_null, WireQuery::JsonValue)
+                .payload
+                .unwrap()
+                .unwrap(),
+            b"null"
+        );
+        assert!(
+            encode_mysql_wire(&dml, WireQuery::JsonValue)
+                .payload
+                .unwrap()
+                .is_none()
+        );
     }
 }

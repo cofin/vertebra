@@ -5,12 +5,12 @@ import logging
 import threading
 import time
 import weakref
-from typing import TYPE_CHECKING, Any, Final, Self
+from typing import TYPE_CHECKING, Any, Final, Self, cast
 
 from vertebra._vertebra import LeaseBroker, SharedCache
 from vertebra.cache import keys as _keys
 from vertebra.cache._memory import _MemoryState
-from vertebra.cache._sql import _open_sync_sql_driver, _SyncSqlBackend, get_sql_dialect
+from vertebra.cache._sql import _open_sql_driver, _SyncSqlBackend, get_sql_dialect
 from vertebra.cache.backends import (
     _BaseSharedBackend,
     _SyncCacheBackend,
@@ -30,6 +30,14 @@ if TYPE_CHECKING:
     from vertebra.storage import SyncObjectStore
 
 __all__ = ("SyncCacheStore",)
+
+
+def _import_required_backend(native_module: str, package: str, extra: str, module_name: str) -> Any:
+    ensure_module(native_module, package=package, extra=extra)
+    mod = import_optional(module_name)
+    if mod is None:
+        raise ImportError(f"Failed to import {module_name}")
+    return mod
 
 
 class _BaseCacheStore:
@@ -106,18 +114,15 @@ class _BaseCacheStore:
                 capacity=l1_params.get("capacity", capacity),
             )
         if scheme != "shm" and (max_value_bytes is not None or arena_bytes is not None):
-            if max_value_bytes is not None and arena_bytes is not None:
+            if max_value_bytes is not None:
                 _keys._validate_shm_config(max_value_bytes=max_value_bytes, arena_bytes=arena_bytes, capacity=capacity)
-            elif max_value_bytes is not None:
-                _keys._validate_shm_config(max_value_bytes=max_value_bytes, arena_bytes=None, capacity=capacity)
             elif (
                 isinstance(arena_bytes, bool)
                 or arena_bytes is None
                 or arena_bytes < 0
                 or arena_bytes > _keys._SHM_MAX_ARENA_BYTES
             ):
-                msg = f"arena_bytes must be between 0 and {_keys._SHM_MAX_ARENA_BYTES}"
-                raise ValueError(msg)
+                raise ValueError(f"arena_bytes must be between 0 and {_keys._SHM_MAX_ARENA_BYTES}")
         validated_prefix = _keys._validate_key_prefix(key_prefix)
         self._url = url
         self._l1_url = l1_url
@@ -152,13 +157,10 @@ class _BaseCacheStore:
             req_max_value = max_value_bytes if max_value_bytes is not None else shm_params.get("max_value_bytes")
             req_arena = arena_bytes if arena_bytes is not None else shm_params.get("arena_bytes")
             resolved_max_value, resolved_arena = _keys._validate_shm_config(
-                max_value_bytes=req_max_value,
-                arena_bytes=req_arena,
-                capacity=effective_capacity,
+                max_value_bytes=req_max_value, arena_bytes=req_arena, capacity=effective_capacity
             )
             if effective_capacity > _keys._SHM_MAX_CAPACITY:
-                msg = f"capacity must be between 1 and {_keys._SHM_MAX_CAPACITY} for shm:// stores"
-                raise ValueError(msg)
+                raise ValueError(f"capacity must be between 1 and {_keys._SHM_MAX_CAPACITY} for shm:// stores")
             self._capacity = effective_capacity
             self._shm_name = segment
             self._shm = SharedCache(
@@ -185,11 +187,61 @@ class _BaseCacheStore:
                 )
         return scheme, validated_prefix
 
+    @classmethod
+    def _from_sql_driver_common(
+        cls,
+        driver: Any,
+        *,
+        l1_url: str | None,
+        table: str,
+        capacity: int,
+        default_ttl: float | None,
+        key_prefix: str,
+        clock: "Callable[[], float] | None",
+        backend_cls: type[Any],
+    ) -> Self:
+        raw_dialect = getattr(driver, "dialect", None)
+        if not isinstance(raw_dialect, str):
+            raise ValueError("SQL driver must expose a string 'dialect' attribute")
+        dialect = get_sql_dialect(raw_dialect)
+        validated_table = _keys._validate_sql_table(table)
+        instance = cls.__new__(cls)
+        _, validated_prefix = instance._init_common(
+            url=f"{dialect.name}://from-driver?table={validated_table}",
+            l1_url=l1_url,
+            capacity=capacity,
+            default_ttl=default_ttl,
+            key_prefix=key_prefix,
+            clock=clock,
+        )
+        instance._bind_backend(
+            backend_cls(
+                driver,
+                dialect=dialect,
+                table=validated_table,
+                key_prefix=validated_prefix,
+                default_ttl=default_ttl,
+                capacity=capacity,
+                clock=instance._clock,
+            )
+        )
+        if l1_url is not None:
+            store_cls: Any = cls
+            instance._l1 = store_cls(
+                l1_url, capacity=capacity, default_ttl=default_ttl, key_prefix=validated_prefix, _clock=clock
+            )
+        return instance
+
     def _effective_ttl(self, ttl: float | None) -> float | None:
         return self._default_ttl if ttl is None else ttl
 
     def _driver_key(self, key: str) -> str:
         return f"{self._key_prefix}{key}"
+
+    def _should_evict_l1(self, value: bytes, effective_ttl: float | None = None) -> bool:
+        return (effective_ttl is not None and effective_ttl <= 0) or (
+            self._l1._scheme == "shm" and len(value) > self._l1._shm_max_value_bytes
+        )
 
     def _register_shm_invalidation_listener(self) -> None:
         if self._shm is None or self._l1 is None or self._shm_name is None:
@@ -256,9 +308,42 @@ class _BaseCacheStore:
             return
         state = self._l1._state
         with state.lock:
-            matches = [k for k in state.entries if _keys._encode_shm_key(self._key_prefix, k) == shm_key]
-            for k in matches:
+            for k in [k for k in state.entries if _keys._encode_shm_key(self._key_prefix, k) == shm_key]:
                 del state.entries[k]
+
+    def _incr_existing_memory_with_local_l1(self, state: _MemoryState, key: str, delta: int) -> tuple[bool, int | None]:
+        """Atomically increment ``state`` and update a memory or SHM L1 tier inside ``state.lock``."""
+        l1 = self._l1
+        raw_l1_state = l1._state
+        mem_l1: _MemoryState | None = raw_l1_state if raw_l1_state is not None and raw_l1_state is not state else None
+        l1_backend = l1._backend
+        shm_l1 = l1_backend if mem_l1 is None and isinstance(l1_backend, _BaseSharedBackend) else None
+        if mem_l1 is None and shm_l1 is None:
+            return False, None
+        with state.lock:
+            hit = state._incr_existing_locked(key, delta)
+            if hit is None:
+                if mem_l1 is not None:
+                    mem_l1.delete(key)
+                elif shm_l1 is not None:
+                    shm_l1._delete_sync(key)
+                return True, None
+            new_val, expires_at, now = hit
+            remaining_ttl = (
+                max(0.0, expires_at - (self._clock() if now is None else now)) if expires_at is not None else None
+            )
+            encoded = str(new_val).encode("utf-8")
+            effective_l1_ttl = l1._effective_ttl(remaining_ttl)
+            if self._should_evict_l1(encoded, effective_l1_ttl):
+                if mem_l1 is not None:
+                    mem_l1.delete(key)
+                elif shm_l1 is not None:
+                    shm_l1._delete_sync(key)
+            elif mem_l1 is not None:
+                mem_l1.set(key, encoded, effective_l1_ttl)
+            elif shm_l1 is not None:
+                shm_l1._set_sync(key, encoded, effective_l1_ttl)
+            return True, new_val
 
     def _sync_shm_invalidations(self) -> None:
         """Drain SHM invalidation frames and evict matching local L1 entries."""
@@ -279,13 +364,14 @@ class _BaseCacheStore:
                 if not batch:
                     break
                 _fanout_shm_frames_locked(self, batch)
-                if overflowed:
-                    continue
-                if any(not frame for frame in batch) or len(frames) + len(batch) > _MAX_PENDING_SHM_INVALIDATIONS:
-                    overflowed = True
-                    frames = [b""]
-                    continue
-                frames.extend(batch)
+                if not overflowed:
+                    if any(not frame for frame in batch) or len(frames) + len(batch) > _MAX_PENDING_SHM_INVALIDATIONS:
+                        overflowed = True
+                        frames = [b""]
+                    else:
+                        frames.extend(batch)
+        if not frames:
+            return
         for frame in frames:
             if not frame:
                 self._evict_l1_clear()
@@ -302,6 +388,132 @@ class _BaseCacheStore:
                 logical_key = frame[len(self._shm_ns_prefix) :].decode("utf-8", errors="ignore")
                 if not self._evict_l1_key(logical_key) and len(frame) == _keys._SHM_MAX_KEY_BYTES:
                     self._evict_l1_hashed_key(frame)
+
+    def _init_store(
+        self,
+        *,
+        url: str,
+        l1_url: str | None,
+        capacity: int,
+        default_ttl: float | None,
+        key_prefix: str,
+        max_value_bytes: int | None,
+        arena_bytes: int | None,
+        broker: LeaseBroker | None,
+        clock: "Callable[[], float] | None",
+        shared_state: _MemoryState | None = None,
+        l1_store: Any = None,
+    ) -> None:
+        scheme, validated_prefix = self._init_common(
+            url=url,
+            l1_url=l1_url,
+            capacity=capacity,
+            default_ttl=default_ttl,
+            key_prefix=key_prefix,
+            clock=clock,
+            max_value_bytes=max_value_bytes,
+            arena_bytes=arena_bytes,
+            broker=broker,
+            shared_state=shared_state,
+            l1_store=l1_store,
+        )
+        backend = self._build_backend(scheme=scheme, url=url)
+        if isinstance(backend, _BaseSharedBackend) and self._broker is not None:
+            backend.attach_lease_table(self._broker)
+        self._bind_backend(backend)
+        if l1_url is not None and self._l1 is None:
+            store_cls: Any = type(self)
+            self._l1 = store_cls(
+                l1_url,
+                capacity=capacity,
+                default_ttl=default_ttl,
+                key_prefix=validated_prefix,
+                max_value_bytes=max_value_bytes,
+                arena_bytes=arena_bytes,
+                broker=broker,
+                _clock=clock,
+            )
+        self._register_shm_invalidation_listener()
+
+    def _build_backend_for(
+        self,
+        *,
+        scheme: str,
+        url: str,
+        memory_cls: type[Any],
+        shared_cls: type[Any],
+        resp_cls: type[Any],
+        object_cls: type[Any],
+        sql_cls: type[Any],
+        is_async: bool,
+    ) -> Any:
+        if scheme == "memory":
+            if self._state is None:
+                raise RuntimeError("Memory cache state is not initialized")
+            return memory_cls(self._state, default_ttl=self._default_ttl, clock=self._clock)
+        if scheme == "shm":
+            if self._shm is None:
+                raise RuntimeError("SHM cache handle is not initialized")
+            return shared_cls(
+                self._shm,
+                key_prefix=self._key_prefix,
+                ns_prefix=self._shm_ns_prefix,
+                max_value_bytes=self._shm_max_value_bytes,
+                default_ttl=self._default_ttl,
+                capacity=self._capacity,
+            )
+        if scheme in _keys._VALKEY_SCHEMES:
+            mod = _import_required_backend(
+                "vertebra.db.adapters.valkey._native", "vertebra-core[valkey]", "valkey", "vertebra.db.adapters.valkey"
+            )
+            driver = (mod.AsyncValkeyDriver if is_async else mod.SyncValkeyDriver)(mod.ValkeyConfig(url=url))
+            kwargs: dict[str, Any] = {
+                "key_prefix": self._key_prefix,
+                "default_ttl": self._default_ttl,
+                "capacity": self._capacity,
+            }
+            if is_async:
+                kwargs["is_valkey"] = True
+            return resp_cls(driver, **kwargs)
+        if scheme in _keys._REDIS_SCHEMES:
+            mod = _import_required_backend(
+                "vertebra.db.adapters.redis._native", "vertebra-core[redis]", "redis", "vertebra.db.adapters.redis"
+            )
+            driver = (mod.AsyncRedisDriver if is_async else mod.SyncRedisDriver)(mod.RedisConfig(url=url))
+            kwargs = {
+                "key_prefix": self._key_prefix,
+                "default_ttl": self._default_ttl,
+                "capacity": self._capacity,
+            }
+            if is_async:
+                kwargs["is_valkey"] = False
+            return resp_cls(driver, **kwargs)
+        if scheme in _keys._OBJECT_SCHEMES:
+            mod = _import_required_backend(
+                "vertebra.storage._native", "vertebra-core[storage]", "storage", "vertebra.storage"
+            )
+            store = (mod.AsyncObjectStore if is_async else mod.SyncObjectStore)(url)
+            return object_cls(
+                store, ns_dir=self._ns_dir, default_ttl=self._default_ttl, capacity=self._capacity, clock=self._clock
+            )
+        if scheme in _keys._SQL_SCHEMES:
+            driver, dialect, table = _open_sql_driver(scheme, url, is_async=is_async)
+            return sql_cls(
+                driver,
+                dialect=dialect,
+                table=table,
+                key_prefix=self._key_prefix,
+                default_ttl=self._default_ttl,
+                capacity=self._capacity,
+                clock=self._clock,
+            )
+        raise ValueError(f"Unsupported cache URL scheme: {scheme!r}")
+
+    def _build_backend(self, *, scheme: str, url: str) -> Any:
+        raise NotImplementedError
+
+    def _bind_backend(self, backend: Any) -> None:
+        raise NotImplementedError
 
 
 class SyncCacheStore(_BaseCacheStore):
@@ -358,34 +570,17 @@ class SyncCacheStore(_BaseCacheStore):
             ValueError: When ``url``, ``l1_url``, ``capacity``, ``key_prefix``, or SHM size bounds are invalid.
             MissingDependencyError: When required optional native modules are unavailable.
         """
-        scheme, validated_prefix = self._init_common(
+        self._init_store(
             url=url,
             l1_url=l1_url,
             capacity=capacity,
             default_ttl=default_ttl,
             key_prefix=key_prefix,
-            clock=_clock,
             max_value_bytes=max_value_bytes,
             arena_bytes=arena_bytes,
             broker=broker,
+            clock=_clock,
         )
-        backend = self._build_backend(scheme=scheme, url=url)
-        if isinstance(backend, _BaseSharedBackend) and self._broker is not None:
-            backend.attach_lease_table(self._broker)
-        self._bind_backend(backend)
-
-        if l1_url is not None:
-            self._l1 = SyncCacheStore(
-                l1_url,
-                capacity=capacity,
-                default_ttl=default_ttl,
-                key_prefix=validated_prefix,
-                max_value_bytes=max_value_bytes,
-                arena_bytes=arena_bytes,
-                broker=broker,
-                _clock=_clock,
-            )
-        self._register_shm_invalidation_listener()
 
     @classmethod
     def from_sql_driver(
@@ -400,42 +595,16 @@ class SyncCacheStore(_BaseCacheStore):
         _clock: "Callable[[], float] | None" = None,
     ) -> Self:
         """Create a ``SyncCacheStore`` backed by an existing synchronous ``vertebra.db`` SQL driver."""
-        raw_dialect = getattr(driver, "dialect", None)
-        if not isinstance(raw_dialect, str):
-            msg = "SQL driver must expose a string 'dialect' attribute"
-            raise ValueError(msg)
-        dialect = get_sql_dialect(raw_dialect)
-        validated_table = _keys._validate_sql_table(table)
-        url = f"{dialect.name}://from-driver?table={validated_table}"
-        instance = cls.__new__(cls)
-        _, validated_prefix = instance._init_common(
-            url=url,
+        return cls._from_sql_driver_common(
+            driver,
             l1_url=l1_url,
+            table=table,
             capacity=capacity,
             default_ttl=default_ttl,
             key_prefix=key_prefix,
             clock=_clock,
+            backend_cls=_SyncSqlBackend,
         )
-        instance._bind_backend(
-            _SyncSqlBackend(
-                driver,
-                dialect=dialect,
-                table=validated_table,
-                key_prefix=validated_prefix,
-                default_ttl=default_ttl,
-                capacity=capacity,
-                clock=instance._clock,
-            )
-        )
-        if l1_url is not None:
-            instance._l1 = cls(
-                l1_url,
-                capacity=capacity,
-                default_ttl=default_ttl,
-                key_prefix=validated_prefix,
-                _clock=_clock,
-            )
-        return instance
 
     def get(self, key: str) -> bytes | None:
         """Retrieve cached bytes for ``key`` or return ``None`` on miss or expiration."""
@@ -450,7 +619,7 @@ class SyncCacheStore(_BaseCacheStore):
         if hit is None:
             return None
         value, remaining_ttl = hit
-        if self._l1._scheme != "shm" or len(value) <= self._l1._shm_max_value_bytes:
+        if not self._should_evict_l1(value, remaining_ttl):
             self._l1.set(key, value, ttl=remaining_ttl)
         return value
 
@@ -460,32 +629,28 @@ class SyncCacheStore(_BaseCacheStore):
         if effective_ttl is not None and effective_ttl <= 0:
             self.delete(key)
             return
-
+        self._set(key, value, effective_ttl)
         if self._l1 is not None:
-            if self._l1._scheme == "shm" and len(value) > self._l1._shm_max_value_bytes:
+            if self._should_evict_l1(value):
                 self._l1.delete(key)
             else:
                 self._l1.set(key, value, ttl=ttl)
-
-        self._set(key, value, effective_ttl)
 
     def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
         """Store ``value`` only if ``key`` is absent or expired, returning True when inserted."""
         effective_ttl = self._effective_ttl(ttl)
         added = self._backend.add(key, value, effective_ttl)
         if added and self._l1 is not None:
-            if (effective_ttl is not None and effective_ttl <= 0) or (
-                self._l1._scheme == "shm" and len(value) > self._l1._shm_max_value_bytes
-            ):
+            if self._should_evict_l1(value, effective_ttl):
                 self._l1.delete(key)
             else:
                 self._l1.set(key, value, ttl=ttl)
         return added
 
     def delete(self, key: str) -> bool:
-        """Delete ``key`` from L1 and L2, returning True if a live entry was removed."""
-        removed_l1 = self._l1.delete(key) if self._l1 is not None else False
+        """Delete ``key`` from L2 and L1, returning True if a live entry was removed."""
         removed_l2 = self._backend.delete(key)
+        removed_l1 = self._l1.delete(key) if self._l1 is not None else False
         return removed_l2 or removed_l1
 
     def has(self, key: str) -> bool:
@@ -499,21 +664,53 @@ class SyncCacheStore(_BaseCacheStore):
     def touch(self, key: str, *, ttl: float | None = None) -> bool:
         """Refresh the expiration timestamp for ``key``, returning True if a live key existed."""
         effective_ttl = self._effective_ttl(ttl)
+        touched = self._backend.touch(key, effective_ttl)
         if self._l1 is not None:
-            self._l1.touch(key, ttl=ttl)
-        return self._backend.touch(key, effective_ttl)
+            if touched:
+                self._l1.touch(key, ttl=ttl)
+            else:
+                self._l1.delete(key)
+        return touched
 
     def incr(self, key: str, delta: int = 1) -> int:
         """Increment an integer value stored at ``key`` or initialize missing keys to ``delta``."""
         new_val, remaining_ttl = self._backend.incr(key, delta)
         if self._l1 is not None:
             encoded = str(new_val).encode("utf-8")
-            if (remaining_ttl is not None and remaining_ttl <= 0) or (
-                self._l1._scheme == "shm" and len(encoded) > self._l1._shm_max_value_bytes
-            ):
+            if self._should_evict_l1(encoded, remaining_ttl):
                 self._l1.delete(key)
             else:
                 self._l1.set(key, encoded, ttl=remaining_ttl)
+        return new_val
+
+    def incr_existing(self, key: str, delta: int = 1) -> int | None:
+        """Atomically increment an existing live integer value at ``key``, returning ``None`` when absent.
+
+        Preserves the entry's existing TTL and never creates missing or expired keys.
+        When ``delta`` is ``0``, checks existence, expiry, and integer validity and returns
+        the current value or ``None``.
+
+        Raises:
+            ValueError: When the stored value is not a valid ASCII integer.
+        """
+        if self._l1 is None:
+            hit = self._backend.incr_existing(key, delta)
+            return None if hit is None else hit[0]
+        backend = self._backend
+        if type(backend) is _SyncMemoryBackend:
+            handled, value = self._incr_existing_memory_with_local_l1(backend._state, key, delta)
+            if handled:
+                return value
+        hit = backend.incr_existing(key, delta)
+        if hit is None:
+            self._l1.delete(key)
+            return None
+        new_val, remaining_ttl = hit
+        encoded = str(new_val).encode("utf-8")
+        if self._should_evict_l1(encoded, remaining_ttl):
+            self._l1.delete(key)
+        else:
+            self._l1.set(key, encoded, ttl=remaining_ttl)
         return new_val
 
     def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
@@ -528,12 +725,7 @@ class SyncCacheStore(_BaseCacheStore):
         if self._l1 is None:
             return self._backend.get_many(keys)
         self._sync_shm_invalidations()
-        result: dict[str, bytes] = {}
-        for key in keys:
-            val = self.get(key)
-            if val is not None:
-                result[key] = val
-        return result
+        return {key: val for key in keys if (val := self.get(key)) is not None}
 
     def set_many(self, entries: "Mapping[str, bytes]", *, ttl: float | None = None) -> None:
         """Store multiple ``key -> value`` pairs with an optional shared TTL."""
@@ -547,23 +739,20 @@ class SyncCacheStore(_BaseCacheStore):
             return 0
         if self._l1 is None:
             return self._backend.delete_many(unique_keys)
-        removed = 0
-        for key in unique_keys:
-            if self.delete(key):
-                removed += 1
-        return removed
+        return sum(1 for key in unique_keys if self.delete(key))
 
     def delete_prefix(self, prefix: str) -> int:
         """Delete all keys matching ``key_prefix + prefix`` and return the count removed."""
+        removed = self._backend.delete_prefix(prefix)
         if self._l1 is not None:
             self._l1.delete_prefix(prefix)
-        return self._backend.delete_prefix(prefix)
+        return removed
 
     def clear(self) -> None:
         """Clear all keys within this store's ``key_prefix`` namespace."""
+        self._backend.clear()
         if self._l1 is not None:
             self._l1.clear()
-        self._backend.clear()
 
     def append_capped(
         self, key: str, value: bytes, *, maxlen: int, ttl: float | None = None, channel: str | None = None
@@ -591,8 +780,9 @@ class SyncCacheStore(_BaseCacheStore):
         """
         if maxlen < 1:
             raise ValueError("maxlen must be at least 1")
-        effective_ttl = self._effective_ttl(ttl)
-        return self._backend.append_capped(key, value, maxlen=maxlen, effective_ttl=effective_ttl, channel=channel)
+        return self._backend.append_capped(
+            key, value, maxlen=maxlen, effective_ttl=self._effective_ttl(ttl), channel=channel
+        )
 
     def read_capped(self, key: str) -> tuple[int, list[bytes]]:
         """Return the last sequence of the log at ``key`` and its retained entries, oldest first.
@@ -638,10 +828,7 @@ class SyncCacheStore(_BaseCacheStore):
         if value is not None:
             self._bind_backend(
                 _SyncRespBackend(
-                    value,
-                    key_prefix=self._key_prefix,
-                    default_ttl=self._default_ttl,
-                    capacity=self._capacity,
+                    value, key_prefix=self._key_prefix, default_ttl=self._default_ttl, capacity=self._capacity
                 )
             )
 
@@ -658,92 +845,29 @@ class SyncCacheStore(_BaseCacheStore):
             return
         self._bind_backend(
             _SyncObjectBackend(
-                value,
-                ns_dir=self._ns_dir,
-                default_ttl=self._default_ttl,
-                capacity=self._capacity,
-                clock=self._clock,
+                value, ns_dir=self._ns_dir, default_ttl=self._default_ttl, capacity=self._capacity, clock=self._clock
             )
         )
 
     def _build_backend(self, *, scheme: str, url: str) -> _SyncCacheBackend:
-        if scheme == "memory":
-            state = self._state
-            if state is None:
-                msg = "Memory cache state is not initialized"
-                raise RuntimeError(msg)
-            return _SyncMemoryBackend(state, default_ttl=self._default_ttl, clock=self._clock)
-        if scheme == "shm":
-            shm = self._shm
-            if shm is None:
-                msg = "SHM cache handle is not initialized"
-                raise RuntimeError(msg)
-            return _SyncSharedBackend(
-                shm,
-                key_prefix=self._key_prefix,
-                ns_prefix=self._shm_ns_prefix,
-                max_value_bytes=self._shm_max_value_bytes,
-                default_ttl=self._default_ttl,
-                capacity=self._capacity,
-            )
-        if scheme in _keys._VALKEY_SCHEMES:
-            ensure_module("vertebra.db.adapters.valkey._native", package="vertebra-core[valkey]", extra="valkey")
-            valkey_mod = import_optional("vertebra.db.adapters.valkey")
-            if valkey_mod is None:
-                msg = "Failed to import vertebra.db.adapters.valkey"
-                raise ImportError(msg)
-
-            return _SyncRespBackend(
-                valkey_mod.SyncValkeyDriver(valkey_mod.ValkeyConfig(url=url)),
-                key_prefix=self._key_prefix,
-                default_ttl=self._default_ttl,
-                capacity=self._capacity,
-            )
-        if scheme in _keys._REDIS_SCHEMES:
-            ensure_module("vertebra.db.adapters.redis._native", package="vertebra-core[redis]", extra="redis")
-            redis_mod = import_optional("vertebra.db.adapters.redis")
-            if redis_mod is None:
-                msg = "Failed to import vertebra.db.adapters.redis"
-                raise ImportError(msg)
-
-            return _SyncRespBackend(
-                redis_mod.SyncRedisDriver(redis_mod.RedisConfig(url=url)),
-                key_prefix=self._key_prefix,
-                default_ttl=self._default_ttl,
-                capacity=self._capacity,
-            )
-        if scheme in _keys._OBJECT_SCHEMES:
-            ensure_module("vertebra.storage._native", package="vertebra-core[storage]", extra="storage")
-            storage_mod = import_optional("vertebra.storage")
-            if storage_mod is None:
-                msg = "Failed to import vertebra.storage"
-                raise ImportError(msg)
-
-            return _SyncObjectBackend(
-                storage_mod.SyncObjectStore(url),
-                ns_dir=self._ns_dir,
-                default_ttl=self._default_ttl,
-                capacity=self._capacity,
-                clock=self._clock,
-            )
-        if scheme in _keys._SQL_SCHEMES:
-            driver, dialect, table = _open_sync_sql_driver(scheme, url)
-            return _SyncSqlBackend(
-                driver,
-                dialect=dialect,
-                table=table,
-                key_prefix=self._key_prefix,
-                default_ttl=self._default_ttl,
-                capacity=self._capacity,
-                clock=self._clock,
-            )
-        msg = f"Unsupported cache URL scheme: {scheme!r}"
-        raise ValueError(msg)
+        return cast(
+            "_SyncCacheBackend",
+            self._build_backend_for(
+                scheme=scheme,
+                url=url,
+                memory_cls=_SyncMemoryBackend,
+                shared_cls=_SyncSharedBackend,
+                resp_cls=_SyncRespBackend,
+                object_cls=_SyncObjectBackend,
+                sql_cls=_SyncSqlBackend,
+                is_async=False,
+            ),
+        )
 
     def _bind_backend(self, backend: _SyncCacheBackend) -> None:
         self._backend = backend
         self._get = backend.get
-        self._set = backend.set
+        self._set = backend._state.set if type(backend) is _SyncMemoryBackend else backend.set
 
 
 _logger = logging.getLogger(__name__)
@@ -753,9 +877,7 @@ _MAX_PENDING_SHM_INVALIDATIONS: Final[int] = 4096
 
 
 def _enqueue_pending_shm_frames(queue: collections.deque[bytes], frames: "Sequence[bytes]") -> None:
-    if not frames:
-        return
-    if len(queue) == 1 and not queue[0]:
+    if not frames or (len(queue) == 1 and not queue[0]):
         return
     if len(queue) + len(frames) > _MAX_PENDING_SHM_INVALIDATIONS or any(not frame for frame in frames):
         queue.clear()

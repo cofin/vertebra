@@ -2,18 +2,22 @@
 
 import datetime
 import re
-from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, cast
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from sqlalchemy import exc
 from sqlalchemy.schema import Column, PrimaryKeyConstraint, Table
-from sqlalchemy.sql import compiler, elements, sqltypes
-from sqlalchemy.sql.elements import BindParameter, Label
+from sqlalchemy.sql import compiler, sqltypes
+from sqlalchemy.sql.elements import Label
 
+from vertebra.extensions.sqlalchemy.dialects._base import (
+    _BacktickIdentifierPreparer,
+    _DeclarativeTypeCompiler,
+    _GoogleSQLCompiler,
+)
 from vertebra.extensions.sqlalchemy.dialects.bigquery.types import quote_bq_string_literal
 
 if TYPE_CHECKING:
-    from sqlalchemy.engine.interfaces import Dialect
     from sqlalchemy.sql.schema import CheckConstraint, ForeignKeyConstraint, UniqueConstraint
 
 __all__ = (
@@ -23,12 +27,7 @@ __all__ = (
     "BigQueryTypeCompiler",
 )
 
-_CONTROL_CHARACTERS_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
-_UNESCAPE_IDENTIFIER_RE: Final[re.Pattern[str]] = re.compile(r"\\([\\`])")
 _ILLEGAL_LABEL_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_]")
-_VALID_BQ_BIND_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_ILLEGAL_BQ_BIND_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_]")
-_MAX_BIGQUERY_LIMIT: Final[int] = 9223372036854775807
 _MS_PER_DAY: Final[int] = 86_400_000
 
 _TIME_PARTITIONING_SPECS: Final[dict[str, tuple[str, frozenset[str]]]] = {
@@ -38,29 +37,15 @@ _TIME_PARTITIONING_SPECS: Final[dict[str, tuple[str, frozenset[str]]]] = {
 }
 
 
-class BigQueryIdentifierPreparer(compiler.IdentifierPreparer):
+class BigQueryIdentifierPreparer(_BacktickIdentifierPreparer):
     """Identifier preparer quoting BigQuery identifiers with backticks."""
 
-    def __init__(self, dialect: "Dialect") -> None:
-        """Initialize the preparer with backtick delimiters."""
-        super().__init__(
-            dialect,
-            initial_quote="`",
-            final_quote="`",
-            escape_quote="`",
-        )
+    _escape_with_backslash = True
+    _dialect_label = "BigQuery"
 
     def quote_schema(self, schema: str) -> str:
         """Quote a BigQuery dataset or project.dataset schema identifier."""
-        if getattr(schema, "quote", None) is False:
-            return schema
-        if "." in schema and getattr(schema, "quote", None) is not True:
-            parts = schema.split(".")
-            if any(not part for part in parts) or len(parts) > 2:
-                msg = f"Invalid BigQuery schema identifier: {schema!r}"
-                raise exc.CompileError(msg)
-            return ".".join(self.quote(part) for part in parts)
-        return self.quote(schema)
+        return self._quote_dotted_schema(schema)
 
     def quote_column(self, value: str) -> str:
         """Quote a column or dotted STRUCT field path segment-by-segment."""
@@ -81,27 +66,7 @@ class BigQueryIdentifierPreparer(compiler.IdentifierPreparer):
         name: str | None = None,
     ) -> str:
         """Format a BigQuery table identifier supporting dataset.table and project.dataset.table."""
-        raw_name = str(table.name) if name is None else name
-        effective_schema = self.schema_for_object(table) if use_schema and not self.omit_schema else None
-        if effective_schema:
-            schema_sql = self.quote_schema(effective_schema)
-            schema_parts = effective_schema.split(".") if "." in effective_schema else [effective_schema]
-            if "." in raw_name and getattr(raw_name, "quote", None) is not True:
-                table_parts = raw_name.split(".")
-                if any(not part for part in table_parts) or len(schema_parts) + len(table_parts) > 3:
-                    msg = f"Invalid BigQuery table identifier: {effective_schema}.{raw_name}"
-                    raise exc.CompileError(msg)
-                table_sql = ".".join(self.quote(part) for part in table_parts)
-            else:
-                table_sql = self.quote(raw_name)
-            return f"{schema_sql}.{table_sql}"
-        if "." in raw_name and getattr(raw_name, "quote", None) is not True:
-            parts = raw_name.split(".")
-            if any(not part for part in parts) or len(parts) > 3:
-                msg = f"Invalid BigQuery table identifier: {raw_name!r}"
-                raise exc.CompileError(msg)
-            return ".".join(self.quote(part) for part in parts)
-        return self.quote(raw_name)
+        return self._format_dotted_table(table, use_schema=use_schema, name=name)
 
     def format_label(self, label: Label[Any], name: str | None = None) -> str:
         """Normalize and quote a column label so it satisfies BigQuery alias identifier rules."""
@@ -116,63 +81,43 @@ class BigQueryIdentifierPreparer(compiler.IdentifierPreparer):
         _ = value
         return True
 
-    def _escape_identifier(self, value: str) -> str:
-        """Escape backslashes and backticks inside backtick-quoted BigQuery identifiers."""
-        if _CONTROL_CHARACTERS_RE.search(value):
-            msg = "Identifier cannot contain control characters"
-            raise exc.CompileError(msg)
-        escaped = value.replace("\\", "\\\\").replace("`", "\\`")
-        if self._double_percents:
-            escaped = escaped.replace("%", "%%")
-        return escaped
 
-    def _unescape_identifier(self, value: str) -> str:
-        """Reverse backslash escaping on a BigQuery identifier."""
-        return _UNESCAPE_IDENTIFIER_RE.sub(r"\1", value)
-
-
-class BigQueryTypeCompiler(compiler.GenericTypeCompiler):
+class BigQueryTypeCompiler(_DeclarativeTypeCompiler):
     """Type compiler mapping SQLAlchemy generic types to BigQuery Standard SQL."""
 
-    def visit_INTEGER(self, type_: sqltypes.Integer, **kw: Any) -> str:
-        """Render BigQuery INT64 for integer types."""
-        _ = (type_, kw)
-        return "INT64"
-
-    def visit_BIGINT(self, type_: sqltypes.BigInteger, **kw: Any) -> str:
-        """Render BigQuery INT64 for big integer types."""
-        _ = (type_, kw)
-        return "INT64"
-
-    def visit_SMALLINT(self, type_: sqltypes.SmallInteger, **kw: Any) -> str:
-        """Render BigQuery INT64 for small integer types."""
-        _ = (type_, kw)
-        return "INT64"
-
-    def visit_FLOAT(self, type_: sqltypes.Float[Any], **kw: Any) -> str:
-        """Render BigQuery FLOAT64 for floating-point types."""
-        _ = (type_, kw)
-        return "FLOAT64"
-
-    def visit_REAL(self, type_: sqltypes.REAL[Any], **kw: Any) -> str:
-        """Render BigQuery FLOAT64 for real types."""
-        _ = (type_, kw)
-        return "FLOAT64"
-
-    def visit_DOUBLE(self, type_: sqltypes.Double[Any], **kw: Any) -> str:
-        """Render BigQuery FLOAT64 for double types."""
-        _ = (type_, kw)
-        return "FLOAT64"
-
-    def visit_DOUBLE_PRECISION(self, type_: sqltypes.DOUBLE_PRECISION[Any], **kw: Any) -> str:
-        """Render BigQuery FLOAT64 for double precision types."""
-        _ = (type_, kw)
-        return "FLOAT64"
-
-    def visit_BOOLEAN(self, type_: sqltypes.Boolean, **kw: Any) -> str:
-        """Render BigQuery BOOL for boolean types."""
-        _ = (type_, kw)
-        return "BOOL"
+    _STATIC_TYPES: ClassVar[Mapping[str, str]] = {
+        "INTEGER": "INT64",
+        "BIGINT": "INT64",
+        "SMALLINT": "INT64",
+        "FLOAT": "FLOAT64",
+        "REAL": "FLOAT64",
+        "DOUBLE": "FLOAT64",
+        "DOUBLE_PRECISION": "FLOAT64",
+        "BOOLEAN": "BOOL",
+        "enum": "STRING",
+        "UUID": "STRING",
+        "uuid": "STRING",
+        "JSON": "JSON",
+        "json_int_index": "INT64",
+        "json_str_index": "STRING",
+        "json_index": "STRING",
+        "json_path": "STRING",
+        "GEOGRAPHY": "GEOGRAPHY",
+        "geography": "GEOGRAPHY",
+    }
+    _TYPE_ALIASES: ClassVar[Mapping[str, str]] = {
+        "CHAR": "STRING",
+        "NCHAR": "STRING",
+        "VARCHAR": "STRING",
+        "NVARCHAR": "STRING",
+        "TEXT": "STRING",
+        "CLOB": "STRING",
+        "NCLOB": "STRING",
+        "VARBINARY": "BINARY",
+        "BLOB": "BINARY",
+        "DECIMAL": "NUMERIC",
+        "struct": "STRUCT",
+    }
 
     def visit_STRING(self, type_: sqltypes.String, **kw: Any) -> str:
         """Render BigQuery STRING with optional length constraint in column definitions."""
@@ -180,63 +125,8 @@ class BigQueryTypeCompiler(compiler.GenericTypeCompiler):
             return f"STRING({type_.length})"
         return "STRING"
 
-    def visit_CHAR(self, type_: sqltypes.CHAR, **kw: Any) -> str:
-        """Render BigQuery STRING for CHAR types."""
-        return self.visit_STRING(type_, **kw)
-
-    def visit_NCHAR(self, type_: sqltypes.NCHAR, **kw: Any) -> str:
-        """Render BigQuery STRING for NCHAR types."""
-        return self.visit_STRING(type_, **kw)
-
-    def visit_VARCHAR(self, type_: sqltypes.String, **kw: Any) -> str:
-        """Render BigQuery STRING for VARCHAR types."""
-        return self.visit_STRING(type_, **kw)
-
-    def visit_NVARCHAR(self, type_: sqltypes.NVARCHAR, **kw: Any) -> str:
-        """Render BigQuery STRING for NVARCHAR types."""
-        return self.visit_STRING(type_, **kw)
-
-    def visit_TEXT(self, type_: sqltypes.Text, **kw: Any) -> str:
-        """Render BigQuery STRING for TEXT types."""
-        return self.visit_STRING(type_, **kw)
-
-    def visit_CLOB(self, type_: sqltypes.CLOB, **kw: Any) -> str:
-        """Render BigQuery STRING for CLOB types."""
-        return self.visit_STRING(type_, **kw)
-
-    def visit_NCLOB(self, type_: sqltypes.Text, **kw: Any) -> str:
-        """Render BigQuery STRING for NCLOB types."""
-        return self.visit_STRING(type_, **kw)
-
-    def visit_enum(self, type_: sqltypes.Enum, **kw: Any) -> str:
-        """Render BigQuery STRING for Enum types."""
-        _ = (type_, kw)
-        return "STRING"
-
-    def visit_UUID(self, type_: sqltypes.Uuid[Any], **kw: Any) -> str:
-        """Render BigQuery STRING for UUID types."""
-        _ = (type_, kw)
-        return "STRING"
-
-    def visit_uuid(self, type_: sqltypes.Uuid[Any], **kw: Any) -> str:
-        """Render BigQuery STRING for generic Uuid types."""
-        _ = (type_, kw)
-        return "STRING"
-
     def visit_BINARY(self, type_: sqltypes.BINARY, **kw: Any) -> str:
         """Render BigQuery BYTES with optional length constraint in column definitions."""
-        if type_.length is not None and isinstance(kw.get("type_expression"), Column):
-            return f"BYTES({type_.length})"
-        return "BYTES"
-
-    def visit_VARBINARY(self, type_: sqltypes.VARBINARY, **kw: Any) -> str:
-        """Render BigQuery BYTES for VARBINARY types."""
-        if type_.length is not None and isinstance(kw.get("type_expression"), Column):
-            return f"BYTES({type_.length})"
-        return "BYTES"
-
-    def visit_BLOB(self, type_: sqltypes.LargeBinary, **kw: Any) -> str:
-        """Render BigQuery BYTES for BLOB and LargeBinary types."""
         if type_.length is not None and isinstance(kw.get("type_expression"), Column):
             return f"BYTES({type_.length})"
         return "BYTES"
@@ -256,34 +146,6 @@ class BigQueryTypeCompiler(compiler.GenericTypeCompiler):
             return f"{base}({precision})"
         return base
 
-    def visit_DECIMAL(self, type_: sqltypes.DECIMAL[Any], **kw: Any) -> str:
-        """Render BigQuery NUMERIC or BIGNUMERIC for DECIMAL types."""
-        return self.visit_NUMERIC(type_, **kw)
-
-    def visit_JSON(self, type_: sqltypes.JSON[Any], **kw: Any) -> str:
-        """Render BigQuery JSON."""
-        _ = (type_, kw)
-        return "JSON"
-
-    def visit_json_int_index(self, type_: Any, **kw: Any) -> str:
-        """Render INT64 for JSON integer index binds."""
-        _ = (type_, kw)
-        return "INT64"
-
-    def visit_json_str_index(self, type_: Any, **kw: Any) -> str:
-        """Render STRING for JSON string index and path binds."""
-        _ = (type_, kw)
-        return "STRING"
-
-    visit_json_index = visit_json_path = visit_json_str_index
-
-    def visit_GEOGRAPHY(self, type_: Any, **kw: Any) -> str:
-        """Render BigQuery GEOGRAPHY."""
-        _ = (type_, kw)
-        return "GEOGRAPHY"
-
-    visit_geography = visit_GEOGRAPHY
-
     def visit_ARRAY(self, type_: sqltypes.ARRAY[Any], **kw: Any) -> str:
         """Render BigQuery ARRAY<element_type>."""
         return f"ARRAY<{self.process(type_.item_type, **kw)}>"
@@ -302,33 +164,9 @@ class BigQueryTypeCompiler(compiler.GenericTypeCompiler):
             rendered.append(f"{quoted_name} {self.process(field_type, **kw)}")
         return f"STRUCT<{', '.join(rendered)}>"
 
-    visit_struct = visit_STRUCT
 
-
-class BigQueryCompiler(compiler.SQLCompiler):
+class BigQueryCompiler(_GoogleSQLCompiler):
     """SQL statement compiler for BigQuery Standard SQL with @param named binds."""
-
-    compound_keywords = {
-        key: f"{val} DISTINCT" if val in {"UNION", "EXCEPT", "INTERSECT"} else val
-        for key, val in compiler.SQLCompiler.compound_keywords.items()
-    }
-
-    def __init__(self, dialect: "Dialect", statement: Any, *args: Any, **kwargs: Any) -> None:
-        """Initialize the BigQuery SQL compiler with @param bind templates."""
-        if isinstance(statement, Column):
-            existing_compile_kwargs = kwargs.get("compile_kwargs")
-            merged_compile_kwargs = dict(existing_compile_kwargs) if existing_compile_kwargs else {}
-            merged_compile_kwargs.setdefault("include_table", False)
-            kwargs["compile_kwargs"] = merged_compile_kwargs
-        super().__init__(dialect, statement, *args, **kwargs)
-        self.compilation_bindtemplate = "@%(name)s"
-        self.bindtemplate = "@%(name)s"
-
-    def process(self, obj: Any, **kwargs: Any) -> str:
-        """Ensure @%(name)s bind templates remain active during recursive compilation."""
-        self.compilation_bindtemplate = "@%(name)s"
-        self.bindtemplate = "@%(name)s"
-        return super().process(obj, **kwargs)
 
     def visit_column(
         self,
@@ -356,215 +194,6 @@ class BigQueryCompiler(compiler.SQLCompiler):
                 if rendered.startswith(schema_prefix):
                     return rendered[len(schema_prefix) :]
         return rendered
-
-    def bindparam_string(
-        self,
-        name: str,
-        post_compile: bool = False,
-        expanding: bool = False,
-        escaped_from: str | None = None,
-        bindparam_type: Any = None,
-        accumulate_bind_names: Any = None,
-        visited_bindparam: Any = None,
-        **kw: Any,
-    ) -> str:
-        """Normalize bind names to valid BigQuery [A-Za-z_][A-Za-z0-9_]* identifiers and render @name."""
-        if not _VALID_BQ_BIND_RE.match(name):
-            normalized = _ILLEGAL_BQ_BIND_CHARS_RE.sub("_", name)
-            if not normalized or normalized[0].isdigit():
-                normalized = f"_{normalized}"
-            escaped_from = escaped_from or name
-            name = normalized
-        return super().bindparam_string(
-            name,
-            post_compile=post_compile,
-            expanding=expanding,
-            escaped_from=escaped_from,
-            bindparam_type=bindparam_type,
-            accumulate_bind_names=accumulate_bind_names,
-            visited_bindparam=visited_bindparam,
-            **kw,
-        )
-
-    def visit_insert(
-        self,
-        insert_stmt: Any,
-        visited_bindparam: Any = None,
-        visiting_cte: Any = None,
-        **kw: Any,
-    ) -> str:
-        """Compile INSERT without AUTOINCREMENT or lastrowid inline assumptions."""
-        self.inline = False
-        super_visit: Callable[..., Any] = super().visit_insert
-        return str(super_visit(insert_stmt, visited_bindparam=visited_bindparam, visiting_cte=visiting_cte, **kw))
-
-    def visit_update(self, update_stmt: Any, visiting_cte: Any = None, **kw: Any) -> str:
-        """Compile UPDATE, adding WHERE true when no WHERE predicate is present."""
-        super_visit: Callable[..., Any] = super().visit_update
-        return str(super_visit(self._ensure_where_clause(update_stmt), visiting_cte=visiting_cte, **kw))
-
-    def visit_delete(self, delete_stmt: Any, visiting_cte: Any = None, **kw: Any) -> str:
-        """Compile DELETE, adding WHERE true when no WHERE predicate is present."""
-        super_visit: Callable[..., Any] = super().visit_delete
-        return str(super_visit(self._ensure_where_clause(delete_stmt), visiting_cte=visiting_cte, **kw))
-
-    def limit_clause(self, select: Any, **kw: Any) -> str:
-        """Compile LIMIT and OFFSET clauses compatible with BigQuery Standard SQL."""
-        text = ""
-        if select._limit_clause is not None:
-            text += "\n LIMIT " + self.process(select._limit_clause, **kw)
-        if select._offset_clause is not None:
-            if select._limit_clause is None:
-                text += f"\n LIMIT {_MAX_BIGQUERY_LIMIT}"
-            text += " OFFSET " + self.process(select._offset_clause, **kw)
-        return text
-
-    def visit_json_getitem_op_binary(
-        self,
-        binary: elements.BinaryExpression[Any],
-        operator: Any,
-        _cast_applied: bool = False,
-        **kw: Any,
-    ) -> str:
-        """Compile BigQuery JSON key/index subscripting."""
-        _ = operator
-        return self._compile_json_subscript(binary, _cast_applied=_cast_applied, **kw)
-
-    def visit_json_path_getitem_op_binary(
-        self,
-        binary: elements.BinaryExpression[Any],
-        operator: Any,
-        _cast_applied: bool = False,
-        **kw: Any,
-    ) -> str:
-        """Compile BigQuery JSON nested path subscripting."""
-        _ = operator
-        return self._compile_json_subscript(binary, _cast_applied=_cast_applied, **kw)
-
-    def visit_getitem_binary(
-        self,
-        binary: elements.BinaryExpression[Any],
-        operator: Any,
-        **kw: Any,
-    ) -> str:
-        """Compile BigQuery ARRAY 0-based subscripting as array_expr[OFFSET(idx)]."""
-        _ = operator
-        return f"{self.process(binary.left, **kw)}[OFFSET({self.process(binary.right, **kw)})]"
-
-    def visit_in_op_binary(
-        self,
-        binary: elements.BinaryExpression[Any],
-        operator: Any,
-        **kw: Any,
-    ) -> str:
-        """Compile IN UNNEST(...) for ARRAY expressions or standard IN for scalar lists."""
-        right = binary.right
-        if getattr(right.type, "_is_array", False) or isinstance(right.type, sqltypes.ARRAY):
-            if isinstance(right, BindParameter) and right.expanding:
-                right = right._clone(maintain_key=True)
-                right.expanding = False
-            return f"{self.process(binary.left, **kw)} IN UNNEST({self.process(right, **kw)})"
-        _ = operator
-        return self._generate_generic_binary(binary, " IN ", **kw)
-
-    def visit_not_in_op_binary(
-        self,
-        binary: elements.BinaryExpression[Any],
-        operator: Any,
-        **kw: Any,
-    ) -> str:
-        """Compile NOT IN UNNEST(...) for ARRAY expressions or standard NOT IN for scalar lists."""
-        right = binary.right
-        if getattr(right.type, "_is_array", False) or isinstance(right.type, sqltypes.ARRAY):
-            if isinstance(right, BindParameter) and right.expanding:
-                right = right._clone(maintain_key=True)
-                right.expanding = False
-            return f"{self.process(binary.left, **kw)} NOT IN UNNEST({self.process(right, **kw)})"
-        super_visit: Callable[..., Any] = super().visit_not_in_op_binary
-        return str(super_visit(binary, operator, **kw))
-
-    def visit_regexp_match_op_binary(
-        self,
-        binary: elements.BinaryExpression[Any],
-        operator: Any,
-        **kw: Any,
-    ) -> str:
-        """Compile regex matching via REGEXP_CONTAINS."""
-        _ = operator
-        return f"REGEXP_CONTAINS({self.process(binary.left, **kw)}, {self.process(binary.right, **kw)})"
-
-    def visit_not_regexp_match_op_binary(
-        self,
-        binary: elements.BinaryExpression[Any],
-        operator: Any,
-        **kw: Any,
-    ) -> str:
-        """Compile negated regex matching via NOT REGEXP_CONTAINS."""
-        return f"NOT {self.visit_regexp_match_op_binary(binary, operator, **kw)}"
-
-    def visit_mod_binary(
-        self,
-        binary: elements.BinaryExpression[Any],
-        operator: Any,
-        **kw: Any,
-    ) -> str:
-        """Compile modulo via BigQuery MOD(left, right)."""
-        _ = operator
-        return f"MOD({self.process(binary.left, **kw)}, {self.process(binary.right, **kw)})"
-
-    def visit_now_func(self, fn: Any, **kw: Any) -> str:
-        """Compile func.now() as CURRENT_TIMESTAMP()."""
-        _ = (fn, kw)
-        return "CURRENT_TIMESTAMP()"
-
-    def visit_try_cast(self, cast: elements.Cast[Any], **kwargs: Any) -> str:
-        """Compile try_cast() as BigQuery SAFE_CAST(expr AS type)."""
-        return f"SAFE_CAST({self.process(cast.clause, **kwargs)} AS {self.process(cast.typeclause, **kwargs)})"
-
-    def _process_parameters_for_postcompile(
-        self,
-        parameters: Any,
-        _populate_self: bool = False,
-    ) -> Any:
-        """Ensure postcompile IN-list expansion renders @%(name)s placeholders."""
-        self.compilation_bindtemplate = "@%(name)s"
-        self.bindtemplate = "@%(name)s"
-        return super()._process_parameters_for_postcompile(parameters, _populate_self=_populate_self)
-
-    def _ensure_where_clause(self, statement: Any) -> Any:
-        """Inject WHERE true on UPDATE and DELETE statements that omit a WHERE predicate."""
-        where_criteria = getattr(statement, "_where_criteria", None)
-        where_clause = getattr(statement, "whereclause", None)
-        if not where_criteria and where_clause is None:
-            return statement.where(elements.literal_column("true"))
-        return statement
-
-    def _compile_json_subscript(
-        self,
-        binary: elements.BinaryExpression[Any],
-        *,
-        _cast_applied: bool = False,
-        **kw: Any,
-    ) -> str:
-        """Compile single-key or path JSON subscripting via JSON_QUERY or JSON_VALUE."""
-        is_json_result = binary.type._type_affinity is sqltypes.JSON
-        if (
-            not _cast_applied
-            and not is_json_result
-            and binary.type._type_affinity not in (sqltypes.String, sqltypes.Unicode)
-        ):
-            target_type = self.dialect.type_compiler_instance.process(binary.type, **kw)
-            inner_sql = self._compile_json_subscript(binary, _cast_applied=True, **kw)
-            return f"CAST({inner_sql} AS {target_type})"
-
-        left_sql = self.process(binary.left, **kw)
-        right = binary.right
-        if isinstance(right, BindParameter):
-            path_sql = self.process(right, **{**kw, "literal_execute": True})
-        else:
-            path_sql = self.process(right, **kw)
-        fn_name = "JSON_QUERY" if is_json_result else "JSON_VALUE"
-        return f"{fn_name}({left_sql}, {path_sql})"
 
 
 class BigQueryDDLCompiler(compiler.DDLCompiler):

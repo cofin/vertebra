@@ -1,6 +1,5 @@
 """BigQuery synchronous and asynchronous SQLSpec drivers over pure-Rust Vertebra drivers."""
 
-import inspect
 import re
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -28,6 +27,7 @@ from vertebra.extensions.sqlspec.driver import (
     BaseAsyncDriver,
     BaseSyncDriver,
     _arrow_cursor_to_pyarrow,
+    callable_accepts_param,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_pyarrow
@@ -48,6 +48,9 @@ class _BigQueryDriverMixin:
 
     __slots__ = ()
 
+    dialect: Any = "bigquery"
+    _execution_parameter_style: ClassVar[ParameterStyle | None] = ParameterStyle.NAMED_AT
+
     if TYPE_CHECKING:
         connection: Any
         driver_features: dict[str, Any]
@@ -59,6 +62,27 @@ class _BigQueryDriverMixin:
     def resolve_last_inserted_id(self, cursor: Any) -> int | str | None:
         """Return `None` so cached `INSERT` paths stay aligned with BigQuery `dispatch_execute`."""
         return None
+
+    def prepare_statement(
+        self,
+        statement: Any,
+        parameters: Any = (),
+        *,
+        statement_config: StatementConfig | None = None,
+        kwargs: dict[str, Any] | None = None,
+    ) -> SQL:
+        """Prepare a BigQuery SQL statement, staging ``tenant_id`` when session mode is active."""
+        self._consume_tenant_id(kwargs)
+        try:
+            return cast(
+                "SQL",
+                cast("Any", super()).prepare_statement(
+                    statement, parameters, statement_config=statement_config, kwargs=kwargs
+                ),
+            )
+        except BaseException:
+            self._pending_tenant_id = None
+            raise
 
     def _session_mode_active(self) -> bool:
         """Return whether session-scoped execution is enabled or an active session ID exists."""
@@ -115,6 +139,107 @@ class _BigQueryDriverMixin:
             self._declared_session_vars.setdefault(str(session_id), set()).add(key)
         self._pending_tenant_id = None
 
+    def _open_prepared_cursor(self, connection: Any) -> tuple[Any, Any]:
+        pending_tenant = self._pending_tenant_id
+        create_session = pending_tenant is not None and not getattr(connection, "session_id", None)
+        if pending_tenant is not None:
+            self._resolve_tenant_session_key()
+        return _open_cursor(connection, create_session=create_session), pending_tenant
+
+    def _build_dispatch_result(self, cursor: Any, rows: Any, description: Any) -> ExecutionResult:
+        driver = cast("Any", self)
+        if description is not None:
+            return cast(
+                "ExecutionResult",
+                driver.create_execution_result(
+                    cursor,
+                    selected_data=rows,
+                    column_names=[str(col[0]) for col in description],
+                    data_row_count=len(rows),
+                    is_select_result=True,
+                    row_format="tuple",
+                ),
+            )
+        return cast(
+            "ExecutionResult",
+            driver.create_execution_result(
+                cursor, rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount)
+            ),
+        )
+
+    def _prepare_native_arrow(
+        self,
+        statement: Any,
+        parameters: tuple[Any, ...],
+        statement_config: StatementConfig | None,
+        kwargs: dict[str, Any],
+    ) -> tuple[SQL, str, Any, dict[str, Any]]:
+        driver = cast("Any", self)
+        stmt_kwargs = dict(kwargs)
+        native_kwargs: dict[str, Any] = {}
+        for key in ("threshold_rows", "selected_fields", "row_restriction", "max_streams"):
+            val = stmt_kwargs.pop(key, None)
+            if val is not None:
+                native_kwargs[key] = val
+        prepared = self.prepare_statement(
+            statement,
+            parameters,
+            statement_config=statement_config or driver.statement_config,
+            kwargs=stmt_kwargs,
+        )
+        sql, params = compile_bigquery_statement(prepared)
+        return prepared, sql, params, native_kwargs
+
+    def _build_arrow_load_job(
+        self,
+        table: str,
+        loaded: Any,
+        inferred_rows: int,
+        payload_len: int,
+        write_disposition: str,
+        telemetry: Any,
+    ) -> StorageBridgeJob:
+        rows_processed = int(loaded) if isinstance(loaded, int) else inferred_rows
+        return cast(
+            "StorageBridgeJob",
+            cast("Any", self)._storage_job(
+                {
+                    "destination": table,
+                    "rows_processed": rows_processed,
+                    "bytes_processed": payload_len,
+                    "format": "arrow_ipc",
+                    "extra": {"mode": "PENDING", "write_disposition": write_disposition},
+                },
+                telemetry,
+                status="completed",
+            ),
+        )
+
+    def _prepare_dry_run(
+        self,
+        statement: str | SQL,
+        parameters: Mapping[str, Any] | Sequence[Any] | None,
+        tenant_id: Any,
+    ) -> tuple[str, Any]:
+        self._reject_dry_run_tenant_id(tenant_id)
+        driver = cast("Any", self)
+        sql_obj = (
+            statement
+            if isinstance(statement, SQL)
+            else SQL(statement, parameters, statement_config=driver.statement_config)
+        )
+        return compile_bigquery_statement(sql_obj)
+
+    def _prepare_script(self, statement: SQL) -> tuple[bool, str, Any, list[str]]:
+        raw_sql = statement.raw_sql
+        params = encode_typed_bigquery_parameters(statement.parameters)
+        if isinstance(params, (dict, list, tuple)) and len(params) == 0:
+            params = None
+        if is_compound_googlesql_script(raw_sql):
+            return True, raw_sql, params, []
+        statements = cast("Any", self).split_script_statements(raw_sql, statement.statement_config)
+        return False, raw_sql, params, statements
+
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:
         """Build default BigQuery ``StatementConfig`` targeting ``@name`` GoogleSQL binds."""
@@ -136,10 +261,9 @@ class _BigQueryDriverMixin:
 class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
     """BigQuery synchronous SQLSpec driver over ``SyncBigQueryDriver`` and ``BigQueryConnection``."""
 
-    __slots__ = ("_data_dictionary", "_declared_session_vars", "_pending_tenant_id")
+    __slots__ = ("_declared_session_vars", "_pending_tenant_id")
 
-    dialect: str = "bigquery"
-    _execution_parameter_style: ClassVar[ParameterStyle | None] = ParameterStyle.NAMED_AT
+    _data_dictionary_cls = BigQuerySyncDataDictionary
 
     def __init__(
         self,
@@ -161,43 +285,15 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
             observability=observability,
             shared_pool=shared_pool,
         )
-        self._data_dictionary: BigQuerySyncDataDictionary | None = None
         self._pending_tenant_id: Any = None
         self._declared_session_vars: dict[str, set[str]] = {}
-
-    @property
-    def data_dictionary(self) -> BigQuerySyncDataDictionary:
-        """Return the BigQuery synchronous data dictionary."""
-        if self._data_dictionary is None:
-            self._data_dictionary = BigQuerySyncDataDictionary()
-        return self._data_dictionary
-
-    def prepare_statement(
-        self,
-        statement: Any,
-        parameters: Any = (),
-        *,
-        statement_config: StatementConfig | None = None,
-        kwargs: dict[str, Any] | None = None,
-    ) -> SQL:
-        """Prepare a BigQuery SQL statement, staging ``tenant_id`` when session mode is active."""
-        self._consume_tenant_id(kwargs)
-        try:
-            return super().prepare_statement(statement, parameters, statement_config=statement_config, kwargs=kwargs)
-        except BaseException:
-            self._pending_tenant_id = None
-            raise
 
     @contextmanager
     def with_cursor(self, connection: Any) -> Generator[Any]:
         """Yield a native BigQuery cursor, applying pending tenant session state and closing on exit."""
         cursor: Any = None
         try:
-            pending_tenant = self._pending_tenant_id
-            create_session = pending_tenant is not None and not getattr(connection, "session_id", None)
-            if pending_tenant is not None:
-                self._resolve_tenant_session_key()
-            cursor = _open_cursor(connection, create_session=create_session)
+            cursor, pending_tenant = self._open_prepared_cursor(connection)
             if pending_tenant is not None:
                 self._apply_pending_tenant_sync(cursor, connection)
             yield cursor
@@ -214,19 +310,8 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
         cursor.execute(sql, params)
         _record_cursor_metadata(self.connection, cursor)
         description = cursor.description
-        if description is not None:
-            rows = cursor.fetchall()
-            return self.create_execution_result(
-                cursor,
-                selected_data=rows,
-                column_names=[str(col[0]) for col in description],
-                data_row_count=len(rows),
-                is_select_result=True,
-                row_format="tuple",
-            )
-        return self.create_execution_result(
-            cursor, rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount)
-        )
+        rows = cursor.fetchall() if description is not None else None
+        return self._build_dispatch_result(cursor, rows, description)
 
     def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a parameterized batch against BigQuery through the native cursor."""
@@ -246,20 +331,13 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
     def dispatch_execute_script(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute BigQuery scripts without splitting compound ``BEGIN ... END`` procedural blocks."""
         self._apply_pending_tenant_sync(cursor, self.connection)
-        raw_sql = statement.raw_sql
-        params = encode_typed_bigquery_parameters(statement.parameters)
-        if isinstance(params, (dict, list, tuple)) and len(params) == 0:
-            params = None
-        if is_compound_googlesql_script(raw_sql):
+        is_compound, raw_sql, params, statements = self._prepare_script(statement)
+        if is_compound:
             cursor.execute(raw_sql, params)
             _record_cursor_metadata(self.connection, cursor)
             return self.create_execution_result(
-                cursor,
-                statement_count=1,
-                successful_statements=1,
-                is_script_result=True,
+                cursor, statement_count=1, successful_statements=1, is_script_result=True
             )
-        statements = self.split_script_statements(raw_sql, statement.statement_config)
         for chunk in statements:
             cursor.execute(chunk, None)
             _record_cursor_metadata(self.connection, cursor)
@@ -286,19 +364,9 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
         ensure_pyarrow()
         native_arrow_fn = getattr(self.connection, "select_to_arrow", None)
         if callable(native_arrow_fn):
-            stmt_kwargs = dict(kwargs)
-            native_kwargs: dict[str, Any] = {}
-            for key in ("threshold_rows", "selected_fields", "row_restriction", "max_streams"):
-                val = stmt_kwargs.pop(key, None)
-                if val is not None:
-                    native_kwargs[key] = val
-            prepared = self.prepare_statement(
-                statement,
-                parameters,
-                statement_config=statement_config or self.statement_config,
-                kwargs=stmt_kwargs,
+            prepared, sql, params, native_kwargs = self._prepare_native_arrow(
+                statement, parameters, statement_config, kwargs
             )
-            sql, params = compile_bigquery_statement(prepared)
             exc_handler = self.handle_database_exceptions()
             try:
                 with exc_handler:
@@ -360,12 +428,8 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
                 self._pending_tenant_id = None
             return self._storage_job({"destination": str(destination)}, telemetry, status="failed")
         arrow_result = self._select_for_storage(statement, *parameters, statement_config=statement_config, **kwargs)
-        sync_pipeline = self._storage_pipeline()
         telemetry_payload = self._write_storage_result(
-            arrow_result,
-            destination,
-            format_hint=format_hint,
-            pipeline=sync_pipeline,
+            arrow_result, destination, format_hint=format_hint, pipeline=self._storage_pipeline()
         )
         self._attach_partition_telemetry(telemetry_payload, partitioner)
         return self._storage_job(telemetry_payload, telemetry)
@@ -393,36 +457,13 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
         load_fn = getattr(self.connection, "load_from_arrow", None)
         if not callable(load_fn):
             return super().load_from_arrow(
-                table,
-                source,
-                partitioner=partitioner,
-                overwrite=overwrite,
-                telemetry=telemetry,
+                table, source, partitioner=partitioner, overwrite=overwrite, telemetry=telemetry
             )
         write_disposition = "WRITE_TRUNCATE" if overwrite else "WRITE_APPEND"
         exc_handler = self.handle_database_exceptions()
         with exc_handler:
-            loaded = load_fn(
-                table,
-                payload,
-                mode="PENDING",
-                write_disposition=write_disposition,
-            )
-            rows_processed = int(loaded) if isinstance(loaded, int) else inferred_rows
-            return self._storage_job(
-                {
-                    "destination": table,
-                    "rows_processed": rows_processed,
-                    "bytes_processed": len(payload),
-                    "format": "arrow_ipc",
-                    "extra": {
-                        "mode": "PENDING",
-                        "write_disposition": write_disposition,
-                    },
-                },
-                telemetry,
-                status="completed",
-            )
+            loaded = load_fn(table, payload, mode="PENDING", write_disposition=write_disposition)
+            return self._build_arrow_load_job(table, loaded, inferred_rows, len(payload), write_disposition, telemetry)
         self._check_pending_exception(exc_handler)
         return self._storage_job({"destination": table}, telemetry, status="failed")
 
@@ -434,13 +475,7 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
         tenant_id: Any = None,
     ) -> Any:
         """Estimate query bytes processed and cacheability via native BigQuery dry run."""
-        self._reject_dry_run_tenant_id(tenant_id)
-        sql_obj = (
-            statement
-            if isinstance(statement, SQL)
-            else SQL(statement, parameters, statement_config=self.statement_config)
-        )
-        sql, params = compile_bigquery_statement(sql_obj)
+        sql, params = self._prepare_dry_run(statement, parameters, tenant_id)
         exc_handler = self.handle_database_exceptions()
         with exc_handler:
             return self.connection.dry_run(sql, params)
@@ -487,12 +522,7 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
         """List BigQuery Object Table entries preserving native ``ObjectRef`` metadata."""
         return list(
             self.connection.list_object_table_refs(
-                config,
-                store=store,
-                where=where,
-                limit=limit,
-                presign=presign,
-                expires_in_secs=expires_in_secs,
+                config, store=store, where=where, limit=limit, presign=presign, expires_in_secs=expires_in_secs
             )
         )
 
@@ -553,10 +583,9 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
 class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
     """BigQuery asynchronous SQLSpec driver over ``AsyncBigQueryDriver``."""
 
-    __slots__ = ("_data_dictionary", "_declared_session_vars", "_pending_tenant_id")
+    __slots__ = ("_declared_session_vars", "_pending_tenant_id")
 
-    dialect: str = "bigquery"
-    _execution_parameter_style: ClassVar[ParameterStyle | None] = ParameterStyle.NAMED_AT
+    _data_dictionary_cls = BigQueryAsyncDataDictionary
 
     def __init__(
         self,
@@ -578,43 +607,15 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
             observability=observability,
             shared_pool=shared_pool,
         )
-        self._data_dictionary: BigQueryAsyncDataDictionary | None = None
         self._pending_tenant_id: Any = None
         self._declared_session_vars: dict[str, set[str]] = {}
-
-    @property
-    def data_dictionary(self) -> BigQueryAsyncDataDictionary:
-        """Return the BigQuery asynchronous data dictionary."""
-        if self._data_dictionary is None:
-            self._data_dictionary = BigQueryAsyncDataDictionary()
-        return self._data_dictionary
-
-    def prepare_statement(
-        self,
-        statement: Any,
-        parameters: Any = (),
-        *,
-        statement_config: StatementConfig | None = None,
-        kwargs: dict[str, Any] | None = None,
-    ) -> SQL:
-        """Prepare a BigQuery SQL statement, staging ``tenant_id`` when session mode is active."""
-        self._consume_tenant_id(kwargs)
-        try:
-            return super().prepare_statement(statement, parameters, statement_config=statement_config, kwargs=kwargs)
-        except BaseException:
-            self._pending_tenant_id = None
-            raise
 
     @asynccontextmanager
     async def with_cursor(self, connection: Any) -> AsyncGenerator[Any]:
         """Yield an async native BigQuery cursor, applying pending tenant session state and closing on exit."""
         cursor: Any = None
         try:
-            pending_tenant = self._pending_tenant_id
-            create_session = pending_tenant is not None and not getattr(connection, "session_id", None)
-            if pending_tenant is not None:
-                self._resolve_tenant_session_key()
-            cursor = _open_cursor(connection, create_session=create_session)
+            cursor, pending_tenant = self._open_prepared_cursor(connection)
             if pending_tenant is not None:
                 await self._apply_pending_tenant_async(cursor, connection)
             yield cursor
@@ -631,19 +632,8 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         await cursor.execute(sql, params)
         _record_cursor_metadata(self.connection, cursor)
         description = cursor.description
-        if description is not None:
-            rows = await cursor.fetchall()
-            return self.create_execution_result(
-                cursor,
-                selected_data=rows,
-                column_names=[str(col[0]) for col in description],
-                data_row_count=len(rows),
-                is_select_result=True,
-                row_format="tuple",
-            )
-        return self.create_execution_result(
-            cursor, rowcount_override=BaseSyncDriver._normalize_rowcount(cursor.rowcount)
-        )
+        rows = await cursor.fetchall() if description is not None else None
+        return self._build_dispatch_result(cursor, rows, description)
 
     async def dispatch_execute_many(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a parameterized batch asynchronously against BigQuery through the native cursor."""
@@ -663,20 +653,13 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
     async def dispatch_execute_script(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute BigQuery procedural scripts asynchronously without breaking ``BEGIN ... END`` blocks."""
         await self._apply_pending_tenant_async(cursor, self.connection)
-        raw_sql = statement.raw_sql
-        params = encode_typed_bigquery_parameters(statement.parameters)
-        if isinstance(params, (dict, list, tuple)) and len(params) == 0:
-            params = None
-        if is_compound_googlesql_script(raw_sql):
+        is_compound, raw_sql, params, statements = self._prepare_script(statement)
+        if is_compound:
             await cursor.execute(raw_sql, params)
             _record_cursor_metadata(self.connection, cursor)
             return self.create_execution_result(
-                cursor,
-                statement_count=1,
-                successful_statements=1,
-                is_script_result=True,
+                cursor, statement_count=1, successful_statements=1, is_script_result=True
             )
-        statements = self.split_script_statements(raw_sql, statement.statement_config)
         for chunk in statements:
             await cursor.execute(chunk, None)
             _record_cursor_metadata(self.connection, cursor)
@@ -703,19 +686,9 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         ensure_pyarrow()
         native_arrow_fn = getattr(self.connection, "select_to_arrow", None)
         if callable(native_arrow_fn):
-            stmt_kwargs = dict(kwargs)
-            native_kwargs: dict[str, Any] = {}
-            for key in ("threshold_rows", "selected_fields", "row_restriction", "max_streams"):
-                val = stmt_kwargs.pop(key, None)
-                if val is not None:
-                    native_kwargs[key] = val
-            prepared = self.prepare_statement(
-                statement,
-                parameters,
-                statement_config=statement_config or self.statement_config,
-                kwargs=stmt_kwargs,
+            prepared, sql, params, native_kwargs = self._prepare_native_arrow(
+                statement, parameters, statement_config, kwargs
             )
-            sql, params = compile_bigquery_statement(prepared)
             exc_handler = self.handle_database_exceptions()
             try:
                 async with exc_handler:
@@ -779,12 +752,8 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         arrow_result = await self._select_for_storage(
             statement, *parameters, statement_config=statement_config, **kwargs
         )
-        async_pipeline = self._storage_pipeline()
         telemetry_payload = await self._write_storage_result(
-            arrow_result,
-            destination,
-            format_hint=format_hint,
-            pipeline=async_pipeline,
+            arrow_result, destination, format_hint=format_hint, pipeline=self._storage_pipeline()
         )
         self._attach_partition_telemetry(telemetry_payload, partitioner)
         return self._storage_job(telemetry_payload, telemetry)
@@ -812,36 +781,13 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         load_fn = getattr(self.connection, "load_from_arrow", None)
         if not callable(load_fn):
             return await super().load_from_arrow(
-                table,
-                source,
-                partitioner=partitioner,
-                overwrite=overwrite,
-                telemetry=telemetry,
+                table, source, partitioner=partitioner, overwrite=overwrite, telemetry=telemetry
             )
         write_disposition = "WRITE_TRUNCATE" if overwrite else "WRITE_APPEND"
         exc_handler = self.handle_database_exceptions()
         async with exc_handler:
-            loaded = await cast("Any", load_fn)(
-                table,
-                payload,
-                mode="PENDING",
-                write_disposition=write_disposition,
-            )
-            rows_processed = int(loaded) if isinstance(loaded, int) else inferred_rows
-            return self._storage_job(
-                {
-                    "destination": table,
-                    "rows_processed": rows_processed,
-                    "bytes_processed": len(payload),
-                    "format": "arrow_ipc",
-                    "extra": {
-                        "mode": "PENDING",
-                        "write_disposition": write_disposition,
-                    },
-                },
-                telemetry,
-                status="completed",
-            )
+            loaded = await cast("Any", load_fn)(table, payload, mode="PENDING", write_disposition=write_disposition)
+            return self._build_arrow_load_job(table, loaded, inferred_rows, len(payload), write_disposition, telemetry)
         self._check_pending_exception(exc_handler)
         return self._storage_job({"destination": table}, telemetry, status="failed")
 
@@ -876,13 +822,7 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         tenant_id: Any = None,
     ) -> Any:
         """Estimate query bytes processed asynchronously via native BigQuery dry run."""
-        self._reject_dry_run_tenant_id(tenant_id)
-        sql_obj = (
-            statement
-            if isinstance(statement, SQL)
-            else SQL(statement, parameters, statement_config=self.statement_config)
-        )
-        sql, params = compile_bigquery_statement(sql_obj)
+        sql, params = self._prepare_dry_run(statement, parameters, tenant_id)
         exc_handler = self.handle_database_exceptions()
         async with exc_handler:
             return await self.connection.dry_run(sql, params)
@@ -906,12 +846,7 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
         """List BigQuery Object Table entries asynchronously preserving native ``ObjectRef`` metadata."""
         return list(
             await self.connection.list_object_table_refs(
-                config,
-                store=store,
-                where=where,
-                limit=limit,
-                presign=presign,
-                expires_in_secs=expires_in_secs,
+                config, store=store, where=where, limit=limit, presign=presign, expires_in_secs=expires_in_secs
             )
         )
 
@@ -986,11 +921,7 @@ def _open_cursor(connection: Any, *, create_session: bool) -> Any:
     if not create_session:
         return connection.cursor()
     cursor_fn = connection.cursor
-    try:
-        params = inspect.signature(cursor_fn).parameters
-    except (TypeError, ValueError):
-        return cursor_fn(create_session=True)
-    if "create_session" in params or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
+    if callable_accepts_param(cursor_fn, "create_session", allow_var_keyword=True, on_error=True):
         return cursor_fn(create_session=True)
     return cursor_fn()
 

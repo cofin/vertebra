@@ -7,13 +7,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyMapping, PyString, PyTuple};
-use vertebra_db::py_async::{
-    ReadyAwaitable, TaskAwaitable, block_on_db, ready_ok, spawn_rust_db_task_with_attr,
-};
+use pyo3::types::{PyDict, PyList, PyMapping, PyString, PyTuple};
+use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr};
 use vertebra_db::py_cursor::{
     BufferedCursorState, BufferedExecutingGuard, CursorResultState, build_description_7tuple,
-    lock_state, rows_to_tuples,
+    impl_async_buffered_cursor_methods, impl_sync_buffered_cursor_methods, lock_state,
+    rows_to_tuples,
 };
 #[cfg(test)]
 use vertebra_db::py_errors::cursor_programming_err;
@@ -410,47 +409,11 @@ impl BigQueryCursorCore {
         &self.state
     }
 
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.state().description(py)
-    }
-
-    fn rowcount(&self) -> i64 {
-        self.state().rowcount()
-    }
-
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.state().lastrowid(py)
-    }
-
     fn query_metadata(&self, py: Python<'_>) -> Option<Py<PyDict>> {
         self.state()
             .query_metadata
             .as_ref()
             .map(|m| m.clone_ref(py))
-    }
-
-    fn arraysize(&self) -> usize {
-        self.state().arraysize()
-    }
-
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.state().set_arraysize(py, value)
-    }
-
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.state().fetchone(py)
-    }
-
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.state().fetchmany(py, size)
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.state().fetchall(py)
-    }
-
-    fn close(&self) {
-        self.state().close();
     }
 
     fn prepare_execute(
@@ -573,36 +536,10 @@ impl SyncBigQueryCursor {
     }
 }
 
-#[pymethods]
-impl SyncBigQueryCursor {
-    #[getter]
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
-
-    #[getter]
-    fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
-
-    #[getter]
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
-
+impl_sync_buffered_cursor_methods!(SyncBigQueryCursor, state = |slf| &slf.core.state, {
     #[getter]
     fn query_metadata(&self, py: Python<'_>) -> Option<Py<PyDict>> {
         self.core.query_metadata(py)
-    }
-
-    #[getter]
-    fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
-
-    #[setter]
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params=None), text_signature = "($self, sql, params=())")]
@@ -637,40 +574,7 @@ impl SyncBigQueryCursor {
         })?;
         Ok(slf.clone())
     }
-
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
-        self.core.fetchone(py)
-    }
-
-    #[pyo3(signature = (size=None))]
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<PyList>> {
-        self.core.fetchmany(py, size)
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        self.core.fetchall(py)
-    }
-
-    fn close(&self) {
-        self.core.close();
-    }
-
-    fn __enter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
-        slf
-    }
-
-    #[pyo3(signature = (exc_type=None, exc_value=None, traceback=None))]
-    fn __exit__(
-        &self,
-        exc_type: Option<&Bound<'_, PyAny>>,
-        exc_value: Option<&Bound<'_, PyAny>>,
-        traceback: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
-        let _ = (exc_type, exc_value, traceback);
-        self.core.close();
-        false
-    }
-}
+});
 
 /// Asynchronous PEP 249 cursor backed by a Google Cloud BigQuery client.
 #[pyclass(
@@ -740,36 +644,10 @@ impl AsyncBigQueryCursor {
     }
 }
 
-#[pymethods]
-impl AsyncBigQueryCursor {
-    #[getter]
-    fn description(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
-        self.core.description(py)
-    }
-
-    #[getter]
-    fn rowcount(&self) -> i64 {
-        self.core.rowcount()
-    }
-
-    #[getter]
-    fn lastrowid(&self, py: Python<'_>) -> Option<Py<PyAny>> {
-        self.core.lastrowid(py)
-    }
-
+impl_async_buffered_cursor_methods!(AsyncBigQueryCursor, state = |slf| &slf.core.state, {
     #[getter]
     fn query_metadata(&self, py: Python<'_>) -> Option<Py<PyDict>> {
         self.core.query_metadata(py)
-    }
-
-    #[getter]
-    fn arraysize(&self) -> usize {
-        self.core.arraysize()
-    }
-
-    #[setter]
-    fn set_arraysize(&self, py: Python<'_>, value: i64) -> PyResult<()> {
-        self.core.set_arraysize(py, value)
     }
 
     #[pyo3(signature = (sql, params=None), text_signature = "($self, sql, params=())")]
@@ -808,45 +686,7 @@ impl AsyncBigQueryCursor {
             run_executemany_jobs(client, options, session_id, statements),
         )
     }
-
-    fn fetchone(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let row = self.core.fetchone(py)?;
-        ready_ok(py, row.map_or_else(|| py.None(), Py::into_any))
-    }
-
-    #[pyo3(signature = (size=None))]
-    fn fetchmany(&self, py: Python<'_>, size: Option<i64>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.core.fetchmany(py, size)?;
-        ready_ok(py, rows.into_any())
-    }
-
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        let rows = self.core.fetchall(py)?;
-        ready_ok(py, rows.into_any())
-    }
-
-    fn close(&self, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        self.core.close();
-        ready_ok(py, py.None())
-    }
-
-    fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
-        ready_ok(py, slf.into_any())
-    }
-
-    #[pyo3(signature = (exc_type=None, exc_value=None, traceback=None))]
-    fn __aexit__(
-        &self,
-        py: Python<'_>,
-        exc_type: Option<&Bound<'_, PyAny>>,
-        exc_value: Option<&Bound<'_, PyAny>>,
-        traceback: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<ReadyAwaitable>> {
-        let _ = (exc_type, exc_value, traceback);
-        let _ = self.close(py)?;
-        ready_ok(py, PyBool::new(py, false).to_owned().into_any().unbind())
-    }
-}
+});
 
 /// Register BigQuery cursor classes on `vertebra.db.adapters.bigquery._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

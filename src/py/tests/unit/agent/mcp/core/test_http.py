@@ -23,6 +23,7 @@ from vertebra.agent.mcp import (
     MCPCore,
     MCPHttpHandler,
     MCPHttpRequest,
+    MCPHttpResponse,
     ToolRegistry,
     decode_mcp_header_value,
     encode_mcp_header_value,
@@ -457,3 +458,177 @@ async def test_mcp_allowed_hosts_enforced_across_http_methods(
         assert resp.status == 403
         assert resp.body == b"Host not allowed"
     await core.aclose()
+
+
+async def test_stateful_post_skips_lazy_sse_when_client_lacks_sampling_and_elicitation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clients without sampling, elicitation, or roots bypass lazy SSE when logging is disabled."""
+    core = MCPCore(config=MCPConfig(logging=False))
+    lazy_calls = 0
+    original_lazy = core._dispatch_stateful_post_with_lazy_sse
+
+    async def _tracked_lazy(**kwargs: Any) -> MCPHttpResponse:
+        nonlocal lazy_calls
+        lazy_calls += 1
+        return await original_lazy(**kwargs)
+
+    monkeypatch.setattr(core, "_dispatch_stateful_post_with_lazy_sse", _tracked_lazy)
+
+    @tool(name="ping_tool")
+    def ping_tool() -> str:
+        return "pong"
+
+    core.registry.register_tool(ping_tool)
+    owner = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+
+    plain_init = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "capabilities": {}},
+                }
+            ),
+        )
+    )
+    plain_sid = plain_init.headers["Mcp-Session-Id"]
+    plain_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            headers={
+                "MCP-Protocol-Version": "2025-11-25",
+                "Mcp-Session-Id": plain_sid,
+                "Accept": "application/json, text/event-stream",
+            },
+            body=encode_json_bytes(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ping_tool"}}
+            ),
+        )
+    )
+    assert plain_resp.status == 200
+    assert lazy_calls == 0
+
+    sampling_init = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "capabilities": {"sampling": {}}},
+                }
+            ),
+        )
+    )
+    sampling_sid = sampling_init.headers["Mcp-Session-Id"]
+    sampling_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            headers={
+                "MCP-Protocol-Version": "2025-11-25",
+                "Mcp-Session-Id": sampling_sid,
+                "Accept": "application/json, text/event-stream",
+            },
+            body=encode_json_bytes(
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "ping_tool"}}
+            ),
+        )
+    )
+    assert sampling_resp.status == 200
+    assert lazy_calls == 1
+
+    roots_init = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "capabilities": {"roots": {}}},
+                }
+            ),
+        )
+    )
+    roots_sid = roots_init.headers["Mcp-Session-Id"]
+    roots_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            headers={
+                "MCP-Protocol-Version": "2025-11-25",
+                "Mcp-Session-Id": roots_sid,
+                "Accept": "application/json, text/event-stream",
+            },
+            body=encode_json_bytes(
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "ping_tool"}}
+            ),
+        )
+    )
+    assert roots_resp.status == 200
+    assert lazy_calls == 2
+    await core.aclose()
+
+    logging_core = MCPCore(config=MCPConfig(logging=True))
+    logging_core.registry.register_tool(ping_tool)
+    logging_lazy_calls = 0
+    orig_logging_lazy = logging_core._dispatch_stateful_post_with_lazy_sse
+
+    async def _tracked_logging_lazy(**kwargs: Any) -> MCPHttpResponse:
+        nonlocal logging_lazy_calls
+        logging_lazy_calls += 1
+        return await orig_logging_lazy(**kwargs)
+
+    monkeypatch.setattr(logging_core, "_dispatch_stateful_post_with_lazy_sse", _tracked_logging_lazy)
+    try:
+        log_init = await logging_core.handle(
+            MCPHttpRequest(
+                method="POST",
+                path="/mcp",
+                context=owner,
+                body=encode_json_bytes(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-11-25", "capabilities": {}},
+                    }
+                ),
+            )
+        )
+        log_sid = log_init.headers["Mcp-Session-Id"]
+        log_resp = await logging_core.handle(
+            MCPHttpRequest(
+                method="POST",
+                path="/mcp",
+                context=owner,
+                headers={
+                    "MCP-Protocol-Version": "2025-11-25",
+                    "Mcp-Session-Id": log_sid,
+                    "Accept": "application/json, text/event-stream",
+                },
+                body=encode_json_bytes(
+                    {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "ping_tool"}}
+                ),
+            )
+        )
+        assert log_resp.status == 200
+        assert logging_lazy_calls == 1
+    finally:
+        await logging_core.aclose()

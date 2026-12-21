@@ -15,7 +15,9 @@ import msgspec
 from msgspec.json import Decoder, Encoder
 
 from vertebra.typing import PYDANTIC_INSTALLED
+from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.serializers._schema import (
+    _THREAD_ENCODER_POOL,
     DecimalFormat,
     JsonUuidFormat,
     get_thread_json_encoder,
@@ -23,6 +25,7 @@ from vertebra.utils.serializers._schema import (
     normalize_fallback_value,
 )
 from vertebra.utils.serializers.pydantic import (
+    _NON_PYDANTIC_FAST_TYPES,
     get_pydantic_serializer,
     get_pydantic_type_adapter,
 )
@@ -52,9 +55,19 @@ __all__ = (
 
 _DEFAULT_LOCK: Final[threading.Lock] = threading.Lock()
 _MAX_TYPED_DECODERS: Final[int] = 1024
-_CUSTOM_ENCODER_LOCK: Final[threading.Lock] = threading.Lock()
 _MAX_CUSTOM_ENCODERS: Final[int] = 256
-_CUSTOM_ENCODERS: "dict[tuple[tuple[Any, Callable[[Any], Any]], ...], Encoder]" = {}
+
+
+class _ThreadCustomEncoders(threading.local):
+    """Per-thread cache of custom-type msgspec JSON encoders."""
+
+    encoders: "dict[tuple[tuple[Any, Callable[[Any], Any]], ...], Encoder]"
+
+    def __init__(self) -> None:
+        self.encoders = {}
+
+
+_THREAD_CUSTOM_ENCODERS: Final[_ThreadCustomEncoders] = _ThreadCustomEncoders()
 
 
 class JSONSerializer:
@@ -64,8 +77,6 @@ class JSONSerializer:
         "_bytes_enc_hook",
         "_decimal_format",
         "_decoder",
-        "_decoder_lock",
-        "_encoder",
         "_typed_decoders",
         "_uuid_format",
     )
@@ -85,14 +96,10 @@ class JSONSerializer:
             if (decimal_format == "string" and uuid_format == "canonical")
             else _normalize_supported_value
         )
-        self._encoder: Final[Encoder] = Encoder(
-            enc_hook=self._bytes_enc_hook,
-            decimal_format=decimal_format,
-            uuid_format=uuid_format,
-        )
         self._decoder: Final[Decoder[Any]] = Decoder()
-        self._decoder_lock: Final[threading.Lock] = threading.Lock()
-        self._typed_decoders: dict[Any, Decoder[Any]] = {}
+        self._typed_decoders: Final[CopyOnWriteBoundedCache[Any, Decoder[Any]]] = CopyOnWriteBoundedCache(
+            _MAX_TYPED_DECODERS,
+        )
 
     @classmethod
     def default(cls) -> "JSONSerializer":
@@ -110,12 +117,17 @@ class JSONSerializer:
 
     def encode_bytes(self, data: Any) -> bytes:
         """Encode Python data directly into UTF-8 JSON bytes."""
-        if (
-            self._bytes_enc_hook is _normalize_json_bytes_value
-            and not isinstance(data, type)
-            and (pydantic_ser := get_pydantic_serializer(data)) is not None
-        ):
-            return cast("bytes", pydantic_ser.to_json(data))
+        if self._bytes_enc_hook is _normalize_json_bytes_value:
+            if (
+                type(data) not in _NON_PYDANTIC_FAST_TYPES
+                and not isinstance(data, (msgspec.Struct, type))
+                and (pydantic_ser := get_pydantic_serializer(data)) is not None
+            ):
+                return cast("bytes", pydantic_ser.to_json(data))
+            encoder = _THREAD_ENCODER_POOL.default_json_encoder
+            if encoder is None:
+                encoder = _init_default_json_encoder()
+            return encoder.encode(data)
         encoder = get_thread_json_encoder(
             enc_hook=self._bytes_enc_hook,
             decimal_format=self._decimal_format,
@@ -141,12 +153,18 @@ class JSONSerializer:
 
     def encode_into(self, data: Any, buffer: bytearray, offset: int = 0) -> None:
         """Encode Python data directly into a pre-allocated ``bytearray`` at ``offset`` with zero allocation."""
-        if (
-            self._bytes_enc_hook is _normalize_json_bytes_value
-            and not isinstance(data, type)
-            and (pydantic_ser := get_pydantic_serializer(data)) is not None
-        ):
-            _write_bytes_into(buffer, cast("bytes", pydantic_ser.to_json(data)), offset)
+        if self._bytes_enc_hook is _normalize_json_bytes_value:
+            if (
+                type(data) not in _NON_PYDANTIC_FAST_TYPES
+                and not isinstance(data, (msgspec.Struct, type))
+                and (pydantic_ser := get_pydantic_serializer(data)) is not None
+            ):
+                _write_bytes_into(buffer, cast("bytes", pydantic_ser.to_json(data)), offset)
+                return
+            encoder = _THREAD_ENCODER_POOL.default_json_encoder
+            if encoder is None:
+                encoder = _init_default_json_encoder()
+            encoder.encode_into(data, buffer, offset)
             return
         encoder = get_thread_json_encoder(
             enc_hook=self._bytes_enc_hook,
@@ -157,6 +175,11 @@ class JSONSerializer:
 
     def encode_lines(self, items: "Iterable[Any]") -> bytes:
         """Encode an iterable of records into newline-delimited JSON bytes."""
+        if self._bytes_enc_hook is _normalize_json_bytes_value:
+            encoder = _THREAD_ENCODER_POOL.default_json_encoder
+            if encoder is None:
+                encoder = _init_default_json_encoder()
+            return encoder.encode_lines(items)
         encoder = get_thread_json_encoder(
             enc_hook=self._bytes_enc_hook,
             decimal_format=self._decimal_format,
@@ -173,23 +196,10 @@ class JSONSerializer:
         """Return a cached msgspec Decoder for ``target_type``, or a fresh one when unhashable."""
         if target_type is Any or target_type is object:
             return self._decoder
-        try:
-            decoder = self._typed_decoders.get(target_type)
-        except TypeError:
-            return Decoder(type=target_type)
+        decoder = self._typed_decoders.get(target_type)
         if decoder is not None:
             return decoder
-        with self._decoder_lock:
-            current = self._typed_decoders
-            decoder = current.get(target_type)
-            if decoder is None:
-                decoder = Decoder(type=target_type)
-                updated = dict(current)
-                if len(updated) >= _MAX_TYPED_DECODERS:
-                    del updated[next(iter(updated))]
-                updated[target_type] = decoder
-                self._typed_decoders = updated
-        return decoder
+        return self._typed_decoders.get_or_compute(target_type, lambda: Decoder(type=target_type))
 
     @overload
     def get_decoder[T](self, target_type: "TypeForm[T]") -> "Callable[[Buffer | str], T]": ...
@@ -280,27 +290,20 @@ def encode_json_bytes_with_encoders(
     type_encoders: "Mapping[Any, Callable[[Any], Any]] | None" = None,
 ) -> bytes:
     """Encode Python data into UTF-8 JSON bytes using custom type encoders with default fallback."""
-    global _CUSTOM_ENCODERS
     if not type_encoders:
         return encode_json_bytes(data)
+    cache = _THREAD_CUSTOM_ENCODERS.encoders
     try:
         cache_key = tuple(type_encoders.items())
-        encoder = _CUSTOM_ENCODERS.get(cache_key)
+        encoder = cache.get(cache_key)
     except TypeError:
         return _build_custom_encoder(type_encoders).encode(data)
-    if encoder is not None:
-        return encoder.encode(data)
-    with _CUSTOM_ENCODER_LOCK:
-        current = _CUSTOM_ENCODERS
-        encoder = current.get(cache_key)
-        if encoder is None:
-            frozen_map = dict(cache_key)
-            encoder = _build_custom_encoder(frozen_map)
-            updated = dict(current)
-            if len(updated) >= _MAX_CUSTOM_ENCODERS:
-                del updated[next(iter(updated))]
-            updated[cache_key] = encoder
-            _CUSTOM_ENCODERS = updated
+    if encoder is None:
+        frozen_map = dict(cache_key)
+        encoder = _build_custom_encoder(frozen_map)
+        if len(cache) >= _MAX_CUSTOM_ENCODERS:
+            del cache[next(iter(cache))]
+        cache[cache_key] = encoder
     return encoder.encode(data)
 
 
@@ -406,6 +409,17 @@ def format_json(value: Any, *, indent: int = 2) -> str:
     return msgspec.json.format(encode_json_bytes(value), indent=indent).decode("utf-8")
 
 
+def _init_default_json_encoder() -> Encoder:
+    """Create and cache the calling thread's default msgspec JSON encoder."""
+    encoder = Encoder(
+        enc_hook=_normalize_json_bytes_value,
+        decimal_format="string",
+        uuid_format="canonical",
+    )
+    _THREAD_ENCODER_POOL.default_json_encoder = encoder
+    return encoder
+
+
 def _write_bytes_into(buffer: bytearray, raw: bytes, offset: int) -> None:
     """Write ``raw`` bytes into ``buffer`` at ``offset``, matching ``msgspec`` buffer semantics."""
     if offset < 0:
@@ -420,9 +434,13 @@ def _write_bytes_into(buffer: bytearray, raw: bytes, offset: int) -> None:
 
 def _normalize_json_bytes_value(value: Any) -> Any:
     """Convert non-native values for unordered JSON-bytes encoders, emitting ``msgspec.Raw`` for Pydantic v2."""
-    if not isinstance(value, type) and (pydantic_ser := get_pydantic_serializer(value)) is not None:
-        return msgspec.Raw(pydantic_ser.to_json(value))
     value_type = type(value)
+    if (
+        value_type not in _NON_PYDANTIC_FAST_TYPES
+        and not isinstance(value, (msgspec.Struct, type))
+        and (pydantic_ser := get_pydantic_serializer(value)) is not None
+    ):
+        return msgspec.Raw(pydantic_ser.to_json(value))
     if (
         PYDANTIC_INSTALLED
         and hasattr(value_type, "__get_pydantic_core_schema__")

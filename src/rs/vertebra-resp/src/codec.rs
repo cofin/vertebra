@@ -142,11 +142,16 @@ impl RespValue {
 
 /// Encode a RESP array command from owned byte vectors into `dst`.
 pub fn encode_owned_command(dst: &mut BytesMut, args: &[Vec<u8>]) {
-    let header = format!("*{}\r\n", args.len());
-    dst.put_slice(header.as_bytes());
+    let estimated: usize = 16 + args.iter().map(|a| a.len() + 12).sum::<usize>();
+    dst.reserve(estimated);
+    let mut int_buf = itoa::Buffer::new();
+    dst.put_u8(b'*');
+    dst.put_slice(int_buf.format(args.len()).as_bytes());
+    dst.put_slice(b"\r\n");
     for arg in args {
-        let prefix = format!("${}\r\n", arg.len());
-        dst.put_slice(prefix.as_bytes());
+        dst.put_u8(b'$');
+        dst.put_slice(int_buf.format(arg.len()).as_bytes());
+        dst.put_slice(b"\r\n");
         dst.put_slice(arg);
         dst.put_slice(b"\r\n");
     }
@@ -169,12 +174,14 @@ pub fn try_decode_frame(buf: &mut BytesMut) -> Result<Option<RespValue>, RespErr
 }
 
 fn find_crlf(slice: &[u8], start: usize) -> Option<usize> {
-    let mut i = start;
-    while i + 1 < slice.len() {
-        if slice[i] == b'\r' && slice[i + 1] == b'\n' {
-            return Some(i);
+    let mut pos = start;
+    while pos + 1 < slice.len() {
+        let rel = memchr::memchr(b'\r', &slice[pos..slice.len() - 1])?;
+        let idx = pos + rel;
+        if slice[idx + 1] == b'\n' {
+            return Some(idx);
         }
-        i += 1;
+        pos = idx + 1;
     }
     None
 }
@@ -684,4 +691,52 @@ pub fn sha1_hex(data: &[u8]) -> String {
     }
 
     format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_owned_command_matches_exact_resp_wire_format() {
+        let mut buf = BytesMut::new();
+        encode_owned_command(
+            &mut buf,
+            &[b"SET".to_vec(), b"mykey".to_vec(), b"hello\rworld".to_vec()],
+        );
+        assert_eq!(
+            &buf[..],
+            b"*3\r\n$3\r\nSET\r\n$5\r\nmykey\r\n$11\r\nhello\rworld\r\n"
+        );
+
+        buf.clear();
+        encode_owned_command(&mut buf, &[]);
+        assert_eq!(&buf[..], b"*0\r\n");
+    }
+
+    #[test]
+    fn find_crlf_and_decode_handle_embedded_cr_split_frames_and_large_bulk() {
+        assert_eq!(find_crlf(b"abc\rdef\r\nghi", 0), Some(7));
+        assert_eq!(find_crlf(b"abc\r", 0), None);
+        assert_eq!(find_crlf(b"\r\n", 0), Some(0));
+
+        let mut split = BytesMut::from(&b"+hello\rworld"[..]);
+        assert!(try_decode_frame(&mut split).unwrap().is_none());
+        split.put_slice(b"\r\n");
+        assert_eq!(
+            try_decode_frame(&mut split).unwrap(),
+            Some(RespValue::SimpleString(Bytes::from_static(b"hello\rworld")))
+        );
+        assert!(split.is_empty());
+
+        let big = vec![b'z'; 128 * 1024];
+        let mut frame = BytesMut::new();
+        encode_owned_command(&mut frame, std::slice::from_ref(&big));
+        let decoded = try_decode_frame(&mut frame).unwrap().unwrap();
+        assert_eq!(
+            decoded,
+            RespValue::Array(vec![RespValue::BulkString(Bytes::from(big))])
+        );
+        assert!(frame.is_empty());
+    }
 }

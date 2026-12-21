@@ -1,5 +1,7 @@
 """Synchronous and asynchronous cache storage backends for ``SyncCacheStore`` and ``AsyncCacheStore``."""
 
+import hashlib
+import struct
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -35,6 +37,21 @@ __all__ = (
     "ttl_seconds",
 )
 
+_ENVELOPE_HEADER_BYTES = 24
+_OBJECT_INCR_MAX_RETRIES = 16
+_MSGPACK_DEADLINE_FORMATS: dict[int, tuple[str, int]] = {
+    0xCA: (">f", 4),
+    0xCB: (">d", 8),
+    0xCC: (">B", 1),
+    0xCD: (">H", 2),
+    0xCE: (">I", 4),
+    0xCF: (">Q", 8),
+    0xD0: (">b", 1),
+    0xD1: (">h", 2),
+    0xD2: (">i", 4),
+    0xD3: (">q", 8),
+}
+
 
 def ttl_milliseconds(expires_in: int | timedelta | None) -> int | None:
     """Round a positive key-value lifetime up to a whole millisecond."""
@@ -52,180 +69,80 @@ def ttl_seconds(expires_in: int | timedelta | None) -> float | None:
     return None if ms is None else ms / 1000
 
 
+def _decode_envelope_deadline(raw: bytes | bytearray | memoryview) -> tuple[bool, float | None]:
+    """Decode the deadline from a 24-byte envelope prefix, returning ``(False, None)`` when a full read is needed."""
+    magic_len = len(_keys._ENVELOPE_MAGIC)
+    if len(raw) < magic_len or bytes(raw[:magic_len]) != _keys._ENVELOPE_MAGIC:
+        raise ValueError("Invalid cache object envelope magic or version")
+    if len(raw) < magic_len + 2 or raw[magic_len] != 0x92:
+        return False, None
+    tag = raw[magic_len + 1]
+    if tag == 0xC0:
+        return True, None
+    if tag <= 0x7F:
+        return True, float(tag)
+    if tag >= 0xE0:
+        return True, float(tag - 256)
+    spec = _MSGPACK_DEADLINE_FORMATS.get(tag)
+    if spec is not None:
+        fmt, width = spec
+        if len(raw) >= magic_len + 2 + width:
+            return True, float(struct.unpack_from(fmt, raw, magic_len + 2)[0])
+    return False, None
+
+
 class _SyncCacheBackend(Protocol):
     """Internal synchronous backend protocol delegated to by ``SyncCacheStore``."""
 
-    def get(self, key: str) -> bytes | None:
-        """Return live cached bytes for ``key`` or ``None``, updating backend stats."""
-        ...
-
-    def get_with_ttl(self, key: str) -> tuple[bytes, float | None] | None:
-        """Return ``(value, remaining_ttl)`` for ``key`` or ``None``, updating backend stats."""
-        ...
-
-    def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
-        """Store ``value`` under ``key`` with an already-resolved positive or ``None`` TTL."""
-        ...
-
-    def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool:
-        """Insert ``value`` only when ``key`` is absent or expired."""
-        ...
-
-    def delete(self, key: str) -> bool:
-        """Delete ``key`` and return whether a live entry was removed."""
-        ...
-
-    def has(self, key: str) -> bool:
-        """Return True if ``key`` exists and has not expired."""
-        ...
-
-    def touch(self, key: str, effective_ttl: float | None) -> bool:
-        """Refresh or clear the expiration timestamp for ``key``."""
-        ...
-
-    def incr(self, key: str, delta: int) -> tuple[int, float | None]:
-        """Increment integer bytes at ``key`` and return ``(new_value, remaining_ttl)``."""
-        ...
-
-    def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
-        """Retrieve all live entries among ``keys``."""
-        ...
-
-    def delete_many(self, unique_keys: "Sequence[str]") -> int:
-        """Delete all deduplicated ``unique_keys`` and return the count removed."""
-        ...
-
-    def delete_prefix(self, prefix: str) -> int:
-        """Delete all entries matching ``prefix`` within the backend namespace."""
-        ...
-
-    def clear(self) -> None:
-        """Remove all entries within the backend namespace."""
-        ...
-
+    def get(self, key: str) -> bytes | None: ...
+    def get_with_ttl(self, key: str) -> tuple[bytes, float | None] | None: ...
+    def set(self, key: str, value: bytes, effective_ttl: float | None) -> None: ...
+    def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool: ...
+    def delete(self, key: str) -> bool: ...
+    def has(self, key: str) -> bool: ...
+    def touch(self, key: str, effective_ttl: float | None) -> bool: ...
+    def incr(self, key: str, delta: int) -> tuple[int, float | None]: ...
+    def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None: ...
+    def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]: ...
+    def delete_many(self, unique_keys: "Sequence[str]") -> int: ...
+    def delete_prefix(self, prefix: str) -> int: ...
+    def clear(self) -> None: ...
     def append_capped(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        maxlen: int,
-        effective_ttl: float | None,
-        channel: str | None = None,
-    ) -> int:
-        """Append ``value`` to the bounded log at ``key`` and return its 1-based sequence."""
-        ...
-
-    def read_capped(self, key: str) -> tuple[int, list[bytes]]:
-        """Return ``(last_seq, entries)`` for the bounded log at ``key``."""
-        ...
-
-    def delete_capped(self, key: str) -> bool:
-        """Delete the bounded log at ``key`` and return whether it existed."""
-        ...
-
-    def stats(self) -> CacheStats:
-        """Return a snapshot of backend cache metrics."""
-        ...
-
-    def record_hit(self) -> None:
-        """Record an L1 hit against this backend's hit counter."""
-        ...
-
-    def close(self) -> None:
-        """Release underlying backend resources."""
-        ...
+        self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None, channel: str | None = None
+    ) -> int: ...
+    def read_capped(self, key: str) -> tuple[int, list[bytes]]: ...
+    def delete_capped(self, key: str) -> bool: ...
+    def stats(self) -> CacheStats: ...
+    def record_hit(self) -> None: ...
+    def close(self) -> None: ...
 
 
 class _AsyncCacheBackend(Protocol):
     """Internal asynchronous backend protocol delegated to by ``AsyncCacheStore``."""
 
-    async def remaining_ttl(self, key: str) -> float | None:
-        """Return the remaining lifetime in seconds when available."""
-        ...
-
-    async def get(self, key: str) -> bytes | None:
-        """Return live cached bytes for ``key`` or ``None``, updating backend stats."""
-        ...
-
-    async def get_with_ttl(self, key: str) -> tuple[bytes, float | None] | None:
-        """Return ``(value, remaining_ttl)`` for ``key`` or ``None``, updating backend stats."""
-        ...
-
-    async def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
-        """Store ``value`` under ``key`` with an already-resolved positive or ``None`` TTL."""
-        ...
-
-    async def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool:
-        """Insert ``value`` only when ``key`` is absent or expired."""
-        ...
-
-    async def delete(self, key: str) -> bool:
-        """Delete ``key`` and return whether a live entry was removed."""
-        ...
-
-    async def has(self, key: str) -> bool:
-        """Return True if ``key`` exists and has not expired."""
-        ...
-
-    async def touch(self, key: str, effective_ttl: float | None) -> bool:
-        """Refresh or clear the expiration timestamp for ``key``."""
-        ...
-
-    async def incr(self, key: str, delta: int) -> tuple[int, float | None]:
-        """Increment integer bytes at ``key`` and return ``(new_value, remaining_ttl)``."""
-        ...
-
-    async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
-        """Retrieve all live entries among ``keys``."""
-        ...
-
-    async def delete_many(self, unique_keys: "Sequence[str]") -> int:
-        """Delete all deduplicated ``unique_keys`` and return the count removed."""
-        ...
-
-    async def delete_prefix(self, prefix: str) -> int:
-        """Delete all entries matching ``prefix`` within the backend namespace."""
-        ...
-
-    async def clear(self) -> None:
-        """Remove all entries within the backend namespace."""
-        ...
-
+    async def remaining_ttl(self, key: str) -> float | None: ...
+    async def get(self, key: str) -> bytes | None: ...
+    async def get_with_ttl(self, key: str) -> tuple[bytes, float | None] | None: ...
+    async def set(self, key: str, value: bytes, effective_ttl: float | None) -> None: ...
+    async def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool: ...
+    async def delete(self, key: str) -> bool: ...
+    async def has(self, key: str) -> bool: ...
+    async def touch(self, key: str, effective_ttl: float | None) -> bool: ...
+    async def incr(self, key: str, delta: int) -> tuple[int, float | None]: ...
+    async def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None: ...
+    async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]: ...
+    async def delete_many(self, unique_keys: "Sequence[str]") -> int: ...
+    async def delete_prefix(self, prefix: str) -> int: ...
+    async def clear(self) -> None: ...
     async def append_capped(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        maxlen: int,
-        effective_ttl: float | None,
-        channel: str | None = None,
-    ) -> int:
-        """Append ``value`` to the bounded log at ``key`` and return its 1-based sequence."""
-        ...
-
-    async def read_capped(self, key: str) -> tuple[int, list[bytes]]:
-        """Return ``(last_seq, entries)`` for the bounded log at ``key``."""
-        ...
-
-    async def delete_capped(self, key: str) -> bool:
-        """Delete the bounded log at ``key`` and return whether it existed."""
-        ...
-
-    def relay_listener(self, pattern: str) -> "AsyncGenerator[tuple[str, bytes]]":
-        """Yield ``(channel, payload)`` messages matching ``pattern`` on RESP backends."""
-        ...
-
-    def stats(self) -> CacheStats:
-        """Return a snapshot of backend cache metrics."""
-        ...
-
-    def record_hit(self) -> None:
-        """Record an L1 hit against this backend's hit counter."""
-        ...
-
-    async def aclose(self) -> None:
-        """Asynchronously release underlying backend resources."""
-        ...
+        self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None, channel: str | None = None
+    ) -> int: ...
+    async def read_capped(self, key: str) -> tuple[int, list[bytes]]: ...
+    async def delete_capped(self, key: str) -> bool: ...
+    def relay_listener(self, pattern: str) -> "AsyncGenerator[tuple[str, bytes]]": ...
+    def stats(self) -> CacheStats: ...
+    def record_hit(self) -> None: ...
+    async def aclose(self) -> None: ...
 
 
 class _BaseMemoryBackend:
@@ -233,13 +150,7 @@ class _BaseMemoryBackend:
 
     __slots__ = ("_clock", "_default_ttl", "_state")
 
-    def __init__(
-        self,
-        state: "_MemoryState",
-        *,
-        default_ttl: float | None,
-        clock: "Callable[[], float]",
-    ) -> None:
+    def __init__(self, state: "_MemoryState", *, default_ttl: float | None, clock: "Callable[[], float]") -> None:
         self._state = state
         self._default_ttl = default_ttl
         self._clock = clock
@@ -253,7 +164,6 @@ class _BaseMemoryBackend:
         self._state.record_hit()
 
     def _get_sync(self, key: str) -> bytes | None:
-        """Return live cached bytes for ``key`` or ``None``, updating memory stats."""
         state = self._state
         with state.lock:
             entry = state.entries.get(key)
@@ -275,38 +185,23 @@ class _BaseMemoryBackend:
 
     def _get_with_ttl_sync(self, key: str) -> tuple[bytes, float | None] | None:
         hit = self._state.get_with_expiry(key, record_stats=True)
-        if hit is None:
-            return None
-        value, expires_at = hit
-        return value, self._remaining_ttl(expires_at)
+        return None if hit is None else (hit[0], self._remaining_ttl(hit[1]))
 
     def _incr_sync(self, key: str, delta: int) -> tuple[int, float | None]:
         new_val, expires_at = self._state.incr(key, delta, self._default_ttl)
         return new_val, self._remaining_ttl(expires_at)
 
+    def _incr_existing_sync(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        hit = self._state.incr_existing(key, delta)
+        return None if hit is None else (hit[0], self._remaining_ttl(hit[1]))
+
     def _get_many_sync(self, keys: "Sequence[str]") -> dict[str, bytes]:
-        result: dict[str, bytes] = {}
-        for key in keys:
-            val = self._get_sync(key)
-            if val is not None:
-                result[key] = val
-        return result
+        return {key: val for key in keys if (val := self._get_sync(key)) is not None}
 
     def _delete_many_sync(self, unique_keys: "Sequence[str]") -> int:
-        removed = 0
-        for key in unique_keys:
-            if self._state.delete(key):
-                removed += 1
-        return removed
+        return sum(1 for key in unique_keys if self._state.delete(key))
 
-    def _append_capped_sync(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        maxlen: int,
-        effective_ttl: float | None,
-    ) -> int:
+    def _append_capped_sync(self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None) -> int:
         if effective_ttl is not None and effective_ttl <= 0:
             return 0
         return self._state.append_capped(key, value, maxlen, effective_ttl)
@@ -320,60 +215,45 @@ class _SyncMemoryBackend(_BaseMemoryBackend):
     get = _BaseMemoryBackend._get_sync
     get_with_ttl = _BaseMemoryBackend._get_with_ttl_sync
     incr = _BaseMemoryBackend._incr_sync
+    incr_existing = _BaseMemoryBackend._incr_existing_sync
     get_many = _BaseMemoryBackend._get_many_sync
     delete_many = _BaseMemoryBackend._delete_many_sync
 
     def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
-        """Store ``value`` under ``key`` in memory with optional TTL."""
         self._state.set(key, value, effective_ttl)
 
     def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool:
-        """Insert ``value`` only when ``key`` is absent or expired."""
         return self._state.add(key, value, effective_ttl)
 
     def delete(self, key: str) -> bool:
-        """Remove ``key`` and return True if a live entry was removed."""
         return self._state.delete(key)
 
     def has(self, key: str) -> bool:
-        """Return True if ``key`` exists and has not expired."""
         return self._state.has(key)
 
     def touch(self, key: str, effective_ttl: float | None) -> bool:
-        """Update the expiration timestamp for ``key``."""
         return self._state.touch(key, effective_ttl)
 
     def delete_prefix(self, prefix: str) -> int:
-        """Remove all live entries whose logical keys start with ``prefix``."""
         return self._state.delete_prefix(prefix)
 
     def clear(self) -> None:
-        """Remove all entries and capped logs from this memory backend."""
         self._state.clear()
 
     def append_capped(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        maxlen: int,
-        effective_ttl: float | None,
-        channel: str | None = None,
+        self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None, channel: str | None = None
     ) -> int:
-        """Append ``value`` to the bounded in-memory log at ``key``."""
         del channel
         return self._append_capped_sync(key, value, maxlen=maxlen, effective_ttl=effective_ttl)
 
     def read_capped(self, key: str) -> tuple[int, list[bytes]]:
-        """Return ``(last_seq, entries)`` for the bounded in-memory log at ``key``."""
         return self._state.read_capped(key)
 
     def delete_capped(self, key: str) -> bool:
-        """Delete the bounded in-memory log at ``key``."""
         return self._state.delete_capped(key)
 
     def close(self) -> None:
-        """No-op close for in-memory cache backend."""
+        return None
 
 
 class _AsyncMemoryBackend(_BaseMemoryBackend):
@@ -382,86 +262,66 @@ class _AsyncMemoryBackend(_BaseMemoryBackend):
     __slots__ = ()
 
     async def remaining_ttl(self, key: str) -> float | None:
-        """Return the remaining lifetime in seconds when available."""
         hit = self._state.get_with_expiry(key, record_stats=False)
         return None if hit is None else self._remaining_ttl(hit[1])
 
     async def get(self, key: str) -> bytes | None:
-        """Return live cached bytes for ``key`` or ``None``, updating memory stats."""
         return self._get_sync(key)
 
     async def get_with_ttl(self, key: str) -> tuple[bytes, float | None] | None:
-        """Return ``(value, remaining_ttl)`` for ``key`` or ``None``."""
         return self._get_with_ttl_sync(key)
 
     async def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
-        """Store ``value`` under ``key`` in memory with optional TTL."""
         self._state.set(key, value, effective_ttl)
 
     async def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool:
-        """Insert ``value`` only when ``key`` is absent or expired."""
         return self._state.add(key, value, effective_ttl)
 
     async def delete(self, key: str) -> bool:
-        """Remove ``key`` and return True if a live entry was removed."""
         return self._state.delete(key)
 
     async def has(self, key: str) -> bool:
-        """Return True if ``key`` exists and has not expired."""
         return self._state.has(key)
 
     async def touch(self, key: str, effective_ttl: float | None) -> bool:
-        """Update the expiration timestamp for ``key``."""
         return self._state.touch(key, effective_ttl)
 
     async def incr(self, key: str, delta: int) -> tuple[int, float | None]:
-        """Increment integer bytes at ``key`` and return ``(new_value, remaining_ttl)``."""
         return self._incr_sync(key, delta)
 
+    async def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        return self._incr_existing_sync(key, delta)
+
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
-        """Retrieve all live entries among ``keys``."""
         return self._get_many_sync(keys)
 
     async def delete_many(self, unique_keys: "Sequence[str]") -> int:
-        """Delete all deduplicated ``unique_keys`` and return the count removed."""
         return self._delete_many_sync(unique_keys)
 
     async def delete_prefix(self, prefix: str) -> int:
-        """Remove all live entries whose logical keys start with ``prefix``."""
         return self._state.delete_prefix(prefix)
 
     async def clear(self) -> None:
-        """Remove all entries and capped logs from this memory backend."""
         self._state.clear()
 
     async def append_capped(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        maxlen: int,
-        effective_ttl: float | None,
-        channel: str | None = None,
+        self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None, channel: str | None = None
     ) -> int:
-        """Append ``value`` to the bounded in-memory log at ``key``."""
         del channel
         return self._append_capped_sync(key, value, maxlen=maxlen, effective_ttl=effective_ttl)
 
     async def read_capped(self, key: str) -> tuple[int, list[bytes]]:
-        """Return ``(last_seq, entries)`` for the bounded in-memory log at ``key``."""
         return self._state.read_capped(key)
 
     async def delete_capped(self, key: str) -> bool:
-        """Delete the bounded in-memory log at ``key``."""
         return self._state.delete_capped(key)
 
     def relay_listener(self, pattern: str) -> "AsyncGenerator[tuple[str, bytes]]":
-        """Reject relay subscriptions on ``memory://`` stores."""
         del pattern
         raise ValueError("relay_listener requires a redis or valkey cache URL")
 
     async def aclose(self) -> None:
-        """No-op close for in-memory cache backend."""
+        return None
 
 
 class _BaseSharedBackend:
@@ -546,26 +406,19 @@ class _BaseSharedBackend:
     def _incr_sync(self, key: str, delta: int) -> tuple[int, float | None]:
         return _incr_shm_handle(self._shm, self._key_prefix, self._default_ttl, key, delta), self._default_ttl
 
+    def _incr_existing_sync(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        new_val = self._shm.incr_existing(_keys._encode_shm_key(self._key_prefix, key), delta)
+        return None if new_val is None else (new_val, None)
+
     def _get_many_sync(self, keys: "Sequence[str]") -> dict[str, bytes]:
-        result: dict[str, bytes] = {}
-        for key in keys:
-            val = self._get_sync(key)
-            if val is not None:
-                result[key] = val
-        return result
+        return {key: val for key in keys if (val := self._get_sync(key)) is not None}
 
     def _delete_many_sync(self, unique_keys: "Sequence[str]") -> int:
-        removed = 0
-        for key in unique_keys:
-            if self._delete_sync(key):
-                removed += 1
-        return removed
+        return sum(1 for key in unique_keys if self._delete_sync(key))
 
     def _delete_prefix_sync(self, prefix: str) -> int:
         pattern = self._ns_prefix + prefix.encode("utf-8")
-        if len(pattern) > _keys._SHM_MAX_KEY_BYTES:
-            return 0
-        return int(self._shm.invalidate_prefix(pattern))
+        return 0 if len(pattern) > _keys._SHM_MAX_KEY_BYTES else int(self._shm.invalidate_prefix(pattern))
 
     def _clear_sync(self) -> None:
         self._shm.invalidate_prefix(self._ns_prefix)
@@ -584,36 +437,27 @@ class _SyncSharedBackend(_BaseSharedBackend):
     has = _BaseSharedBackend._has_sync
     touch = _BaseSharedBackend._touch_sync
     incr = _BaseSharedBackend._incr_sync
+    incr_existing = _BaseSharedBackend._incr_existing_sync
     get_many = _BaseSharedBackend._get_many_sync
     delete_many = _BaseSharedBackend._delete_many_sync
     delete_prefix = _BaseSharedBackend._delete_prefix_sync
     clear = _BaseSharedBackend._clear_sync
 
     def append_capped(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        maxlen: int,
-        effective_ttl: float | None,
-        channel: str | None = None,
+        self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None, channel: str | None = None
     ) -> int:
-        """Reject capped appends on ``shm://`` stores."""
         del key, value, maxlen, effective_ttl, channel
         raise ValueError(_keys._CAPPED_SCHEME_ERROR)
 
     def read_capped(self, key: str) -> tuple[int, list[bytes]]:
-        """Reject capped reads on ``shm://`` stores."""
         del key
         raise ValueError(_keys._CAPPED_SCHEME_ERROR)
 
     def delete_capped(self, key: str) -> bool:
-        """Reject capped deletes on ``shm://`` stores."""
         del key
         raise ValueError(_keys._CAPPED_SCHEME_ERROR)
 
     def close(self) -> None:
-        """Release the POSIX shared-memory handle."""
         self._shm.close()
 
 
@@ -623,117 +467,92 @@ class _AsyncSharedBackend(_BaseSharedBackend):
     __slots__ = ()
 
     async def remaining_ttl(self, key: str) -> float | None:
-        """Return the remaining lifetime in seconds when available."""
+        del key
         return None
 
     async def get(self, key: str) -> bytes | None:
-        """Retrieve cached bytes for ``key`` from shared memory."""
         return self._get_sync(key)
 
     async def get_with_ttl(self, key: str) -> tuple[bytes, float | None] | None:
-        """Retrieve cached bytes for ``key`` from shared memory without remaining TTL."""
         return self._get_with_ttl_sync(key)
 
     async def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
-        """Store ``value`` in shared memory or evict ``key`` when ``value`` exceeds the SHM limit."""
         self._set_sync(key, value, effective_ttl)
 
     async def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool:
-        """Insert ``value`` into shared memory only when ``key`` is absent or expired."""
         return self._add_sync(key, value, effective_ttl)
 
     async def delete(self, key: str) -> bool:
-        """Delete ``key`` from shared memory."""
         return self._delete_sync(key)
 
     async def has(self, key: str) -> bool:
-        """Return True if ``key`` exists in shared memory and has not expired."""
         return self._has_sync(key)
 
     async def touch(self, key: str, effective_ttl: float | None) -> bool:
-        """Refresh or remove the shared-memory entry for ``key``."""
         return self._touch_sync(key, effective_ttl)
 
     async def incr(self, key: str, delta: int) -> tuple[int, float | None]:
-        """Increment an integer entry in shared memory."""
         return self._incr_sync(key, delta)
 
+    async def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        return self._incr_existing_sync(key, delta)
+
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
-        """Retrieve all live shared-memory entries among ``keys``."""
         return self._get_many_sync(keys)
 
     async def delete_many(self, unique_keys: "Sequence[str]") -> int:
-        """Delete all deduplicated ``unique_keys`` from shared memory."""
         return self._delete_many_sync(unique_keys)
 
     async def delete_prefix(self, prefix: str) -> int:
-        """Invalidate all shared-memory entries matching ``prefix`` within the namespace."""
         return self._delete_prefix_sync(prefix)
 
     async def clear(self) -> None:
-        """Invalidate all shared-memory entries within this namespace."""
         self._clear_sync()
 
     async def append_capped(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        maxlen: int,
-        effective_ttl: float | None,
-        channel: str | None = None,
+        self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None, channel: str | None = None
     ) -> int:
-        """Reject capped appends on ``shm://`` stores."""
         del key, value, maxlen, effective_ttl, channel
         raise ValueError(_keys._CAPPED_SCHEME_ERROR)
 
     async def read_capped(self, key: str) -> tuple[int, list[bytes]]:
-        """Reject capped reads on ``shm://`` stores."""
         del key
         raise ValueError(_keys._CAPPED_SCHEME_ERROR)
 
     async def delete_capped(self, key: str) -> bool:
-        """Reject capped deletes on ``shm://`` stores."""
         del key
         raise ValueError(_keys._CAPPED_SCHEME_ERROR)
 
     def relay_listener(self, pattern: str) -> "AsyncGenerator[tuple[str, bytes]]":
-        """Reject relay subscriptions on ``shm://`` stores."""
         del pattern
         raise ValueError("relay_listener requires a redis or valkey cache URL")
 
     async def aclose(self) -> None:
-        """Release the POSIX shared-memory handle."""
         self._shm.close()
 
 
 class _BaseRespBackend:
     """Shared key building, TTL conversion, reply decoding, and stats helpers for RESP backends."""
 
-    __slots__ = ("_capacity", "_default_ttl", "_hits", "_key_prefix", "_misses")
+    __slots__ = ("_capacity", "_default_ttl", "_driver", "_hits", "_key_prefix", "_misses")
 
-    def __init__(
-        self,
-        *,
-        key_prefix: str,
-        default_ttl: float | None,
-        capacity: int,
-    ) -> None:
+    def __init__(self, driver: Any, *, key_prefix: str, default_ttl: float | None, capacity: int) -> None:
+        self._driver = driver
         self._key_prefix = key_prefix
         self._default_ttl = default_ttl
         self._capacity = capacity
         self._hits = 0
         self._misses = 0
 
+    @property
+    def driver(self) -> Any:
+        """Return the underlying synchronous or asynchronous Redis/Valkey driver."""
+        return self._driver
+
     def stats(self) -> CacheStats:
         """Return a snapshot of RESP backend counters."""
         return CacheStats(
-            hits=self._hits,
-            misses=self._misses,
-            evictions=0,
-            expirations=0,
-            size=0,
-            capacity=self._capacity,
+            hits=self._hits, misses=self._misses, evictions=0, expirations=0, size=0, capacity=self._capacity
         )
 
     def record_hit(self) -> None:
@@ -751,7 +570,32 @@ class _BaseRespBackend:
         return raw
 
     def _remaining_pttl(self, pttl_ms: int) -> float | None:
-        return pttl_ms / 1000.0 if pttl_ms > 0 else None
+        return None if pttl_ms < 0 else pttl_ms / 1000.0
+
+    def _decode_pipeline_get_with_ttl(self, replies: "Sequence[Any]") -> tuple[bytes, float | None] | None:
+        raw_reply, pttl_reply = replies[0], replies[1]
+        if isinstance(raw_reply, Exception):
+            raise raw_reply
+        if isinstance(pttl_reply, Exception):
+            raise pttl_reply
+        if raw_reply is None:
+            self._misses += 1
+            return None
+        pttl_ms = int(pttl_reply)
+        if pttl_ms == -2:
+            self._misses += 1
+            return None
+        self._hits += 1
+        return bytes(raw_reply), self._remaining_pttl(pttl_ms)
+
+    def _decode_incr_existing_reply(self, reply: Any) -> tuple[int, float | None] | None:
+        if reply is None or reply is False:
+            return None
+        new_val = int(reply[0])
+        pttl_ms = int(reply[1])
+        if pttl_ms == -2:
+            return new_val, 0.0
+        return new_val, self._remaining_pttl(pttl_ms)
 
     def _decode_pipeline_gets(self, unique_keys: "Sequence[str]", replies: "Sequence[Any]") -> dict[str, bytes]:
         result: dict[str, bytes] = {}
@@ -770,13 +614,7 @@ class _BaseRespBackend:
         return full_prefix, f"{_keys._escape_redis_glob(full_prefix)}*"
 
     def _append_capped_spec(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        maxlen: int,
-        effective_ttl: float | None,
-        channel: str | None,
+        self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None, channel: str | None
     ) -> tuple[tuple[str, str], tuple[bytes, int, int, str]]:
         px = _keys._resolve_px_ms(effective_ttl) if effective_ttl is not None else 0
         return _keys._capped_driver_keys(f"{self._key_prefix}{key}"), (value, maxlen, px, channel or "")
@@ -786,45 +624,27 @@ class _BaseRespBackend:
 
     def _raise_if_int_error(self, key: str, exc: Exception) -> None:
         if _keys._is_redis_int_error(exc):
-            msg = f"Cache value for key {key!r} is not a valid integer"
-            raise ValueError(msg) from exc
+            raise ValueError(f"Cache value for key {key!r} is not a valid integer") from exc
 
 
 class _SyncRespBackend(_BaseRespBackend):
     """Synchronous Redis/Valkey cache backend holding a non-optional RESP driver."""
 
-    __slots__ = ("_driver",)
-
-    def __init__(
-        self,
-        driver: "SyncValkeyDriver | SyncRedisDriver",
-        *,
-        key_prefix: str,
-        default_ttl: float | None,
-        capacity: int,
-    ) -> None:
-        super().__init__(key_prefix=key_prefix, default_ttl=default_ttl, capacity=capacity)
-        self._driver = driver
+    __slots__ = ()
+    _driver: "SyncValkeyDriver | SyncRedisDriver"
 
     @property
     def driver(self) -> "SyncValkeyDriver | SyncRedisDriver":
-        """Return the underlying synchronous Redis or Valkey driver."""
         return self._driver
 
     def get(self, key: str) -> bytes | None:
-        """Fetch ``key`` from the RESP server and update hit/miss counters."""
         return self._record_get(self._driver.get(self._driver_key(key)))
 
     def get_with_ttl(self, key: str) -> tuple[bytes, float | None] | None:
-        """Fetch ``key`` and its remaining TTL from the RESP server."""
         dkey = self._driver_key(key)
-        raw = self._record_get(self._driver.get(dkey))
-        if raw is None:
-            return None
-        return raw, self._remaining_pttl(self._driver.pttl(dkey))
+        return self._decode_pipeline_get_with_ttl(self._driver.execute_pipeline([("GET", dkey), ("PTTL", dkey)]))
 
     def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
-        """Store ``value`` under ``key`` with optional millisecond ``PX`` expiry."""
         dkey = self._driver_key(key)
         if effective_ttl is not None:
             self._driver.set(dkey, value, px=_keys._resolve_px_ms(effective_ttl))
@@ -832,7 +652,6 @@ class _SyncRespBackend(_BaseRespBackend):
             self._driver.set(dkey, value)
 
     def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool:
-        """Insert ``value`` using ``SET ... NX`` when ``key`` is absent."""
         dkey = self._driver_key(key)
         if effective_ttl is not None and effective_ttl <= 0:
             return not bool(self._driver.execute_command("EXISTS", dkey))
@@ -843,15 +662,12 @@ class _SyncRespBackend(_BaseRespBackend):
         return res is not None and res is not False
 
     def delete(self, key: str) -> bool:
-        """Delete ``key`` from the RESP server."""
         return bool(self._driver.delete(self._driver_key(key)))
 
     def has(self, key: str) -> bool:
-        """Return True if ``key`` exists on the RESP server."""
         return bool(self._driver.execute_command("EXISTS", self._driver_key(key)))
 
     def touch(self, key: str, effective_ttl: float | None) -> bool:
-        """Update or persist the TTL for ``key`` on the RESP server."""
         dkey = self._driver_key(key)
         if effective_ttl is not None and effective_ttl <= 0:
             return bool(self._driver.delete(dkey))
@@ -863,7 +679,6 @@ class _SyncRespBackend(_BaseRespBackend):
         return True
 
     def incr(self, key: str, delta: int) -> tuple[int, float | None]:
-        """Atomically increment ``key`` by ``delta`` on the RESP server."""
         dkey = self._driver_key(key)
         if self._default_ttl is not None and self._default_ttl > 0:
             created = self._driver.execute_command(
@@ -882,8 +697,16 @@ class _SyncRespBackend(_BaseRespBackend):
             self._raise_if_int_error(key, exc)
             raise
 
+    def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        dkey = self._driver_key(key)
+        try:
+            reply = self._driver.eval_script(_keys._INCR_EXISTING_SCRIPT, (dkey,), (str(delta),))
+        except Exception as exc:
+            self._raise_if_int_error(key, exc)
+            raise
+        return self._decode_incr_existing_reply(reply)
+
     def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
-        """Fetch all unique ``keys`` in one pipelined round trip."""
         unique_keys = list(dict.fromkeys(keys))
         if not unique_keys:
             return {}
@@ -891,12 +714,9 @@ class _SyncRespBackend(_BaseRespBackend):
         return self._decode_pipeline_gets(unique_keys, replies)
 
     def delete_many(self, unique_keys: "Sequence[str]") -> int:
-        """Unlink all deduplicated ``unique_keys`` in one command."""
-        dkeys = [self._driver_key(key) for key in unique_keys]
-        return int(self._driver.unlink(*dkeys))
+        return int(self._driver.unlink(*(self._driver_key(key) for key in unique_keys)))
 
     def delete_prefix(self, prefix: str) -> int:
-        """Scan and unlink all keys matching ``key_prefix + prefix``."""
         full_prefix, match = self._scan_pattern(prefix)
         cursor = 0
         removed = 0
@@ -910,19 +730,11 @@ class _SyncRespBackend(_BaseRespBackend):
         return removed
 
     def clear(self) -> None:
-        """Delete all keys within this store's ``key_prefix`` namespace."""
         self.delete_prefix("")
 
     def append_capped(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        maxlen: int,
-        effective_ttl: float | None,
-        channel: str | None = None,
+        self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None, channel: str | None = None
     ) -> int:
-        """Append ``value`` to the bounded log at ``key`` via a single Lua script call."""
         if effective_ttl is not None and effective_ttl <= 0:
             return 0
         script_keys, script_args = self._append_capped_spec(
@@ -931,24 +743,23 @@ class _SyncRespBackend(_BaseRespBackend):
         return int(self._driver.eval_script(_keys._APPEND_CAPPED_SCRIPT, script_keys, script_args))
 
     def read_capped(self, key: str) -> tuple[int, list[bytes]]:
-        """Read the bounded log sequence and entries at ``key`` via a single Lua script call."""
-        reply = self._driver.eval_script(_keys._READ_CAPPED_SCRIPT, self._capped_keys(key), ())
-        return _keys._decode_capped_reply(reply)
+        return _keys._decode_capped_reply(
+            self._driver.eval_script(_keys._READ_CAPPED_SCRIPT, self._capped_keys(key), ())
+        )
 
     def delete_capped(self, key: str) -> bool:
-        """Delete the bounded log and sequence keys at ``key``."""
         log_key, seq_key = self._capped_keys(key)
         return bool(self._driver.execute_command("DEL", log_key, seq_key))
 
     def close(self) -> None:
-        """Close the underlying synchronous RESP driver."""
         self._driver.close()
 
 
 class _AsyncRespBackend(_BaseRespBackend):
     """Asynchronous Redis/Valkey cache backend holding a non-optional RESP driver."""
 
-    __slots__ = ("_driver", "_is_valkey")
+    __slots__ = ("_is_valkey",)
+    _driver: "AsyncValkeyDriver | AsyncRedisDriver"
 
     def __init__(
         self,
@@ -959,17 +770,14 @@ class _AsyncRespBackend(_BaseRespBackend):
         capacity: int,
         is_valkey: bool,
     ) -> None:
-        super().__init__(key_prefix=key_prefix, default_ttl=default_ttl, capacity=capacity)
-        self._driver = driver
+        super().__init__(driver, key_prefix=key_prefix, default_ttl=default_ttl, capacity=capacity)
         self._is_valkey = is_valkey
 
     @property
     def driver(self) -> "AsyncValkeyDriver | AsyncRedisDriver":
-        """Return the underlying asynchronous Redis or Valkey driver."""
         return self._driver
 
     async def remaining_ttl(self, key: str) -> float | None:
-        """Return the remaining lifetime in seconds when available."""
         pttl = getattr(self._driver, "pttl", None)
         if pttl is None:
             return None
@@ -977,25 +785,13 @@ class _AsyncRespBackend(_BaseRespBackend):
         return None if remaining < 0 else float(remaining) / 1000
 
     async def get(self, key: str) -> bytes | None:
-        """Fetch ``key`` from the RESP server and update hit/miss counters."""
         return self._record_get(await self._driver.get(self._driver_key(key)))
 
     async def get_with_ttl(self, key: str) -> tuple[bytes, float | None] | None:
-        """Fetch ``key`` and its remaining TTL from the RESP server."""
         dkey = self._driver_key(key)
-        raw = self._record_get(await self._driver.get(dkey))
-        if raw is None:
-            return None
-        pttl = getattr(self._driver, "pttl", None)
-        if pttl is None:
-            return raw, None
-        remaining = await pttl(dkey)
-        if remaining == -2:
-            return None
-        return raw, None if remaining < 0 else remaining / 1000
+        return self._decode_pipeline_get_with_ttl(await self._driver.execute_pipeline([("GET", dkey), ("PTTL", dkey)]))
 
     async def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
-        """Store ``value`` under ``key`` with optional millisecond ``PX`` expiry."""
         dkey = self._driver_key(key)
         if effective_ttl is not None:
             await self._driver.set(dkey, value, px=_keys._resolve_px_ms(effective_ttl))
@@ -1003,7 +799,6 @@ class _AsyncRespBackend(_BaseRespBackend):
             await self._driver.set(dkey, value)
 
     async def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool:
-        """Insert ``value`` using ``SET ... NX`` when ``key`` is absent."""
         dkey = self._driver_key(key)
         execute = getattr(self._driver, "execute_command", None)
         if effective_ttl is not None and effective_ttl <= 0:
@@ -1019,15 +814,12 @@ class _AsyncRespBackend(_BaseRespBackend):
         return res is not None and res is not False
 
     async def delete(self, key: str) -> bool:
-        """Delete ``key`` from the RESP server."""
         return bool(await self._driver.delete(self._driver_key(key)))
 
     async def has(self, key: str) -> bool:
-        """Return True if ``key`` exists on the RESP server."""
         return bool(await self._driver.execute_command("EXISTS", self._driver_key(key)))
 
     async def touch(self, key: str, effective_ttl: float | None) -> bool:
-        """Update or persist the TTL for ``key`` on the RESP server."""
         dkey = self._driver_key(key)
         if effective_ttl is not None and effective_ttl <= 0:
             return bool(await self._driver.delete(dkey))
@@ -1039,7 +831,6 @@ class _AsyncRespBackend(_BaseRespBackend):
         return True
 
     async def incr(self, key: str, delta: int) -> tuple[int, float | None]:
-        """Atomically increment ``key`` by ``delta`` on the RESP server."""
         dkey = self._driver_key(key)
         if self._default_ttl is not None and self._default_ttl > 0:
             created = await self._driver.execute_command(
@@ -1058,22 +849,26 @@ class _AsyncRespBackend(_BaseRespBackend):
             self._raise_if_int_error(key, exc)
             raise
 
+    async def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        dkey = self._driver_key(key)
+        try:
+            reply = await self._driver.eval_script(_keys._INCR_EXISTING_SCRIPT, (dkey,), (str(delta),))
+        except Exception as exc:
+            self._raise_if_int_error(key, exc)
+            raise
+        return self._decode_incr_existing_reply(reply)
+
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
-        """Retrieve all live entries among ``keys`` from the RESP server."""
-        result: dict[str, bytes] = {}
-        for key in keys:
-            val = await self.get(key)
-            if val is not None:
-                result[key] = val
-        return result
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return {}
+        replies = await self._driver.execute_pipeline([("GET", self._driver_key(key)) for key in unique_keys])
+        return self._decode_pipeline_gets(unique_keys, replies)
 
     async def delete_many(self, unique_keys: "Sequence[str]") -> int:
-        """Unlink all deduplicated ``unique_keys`` in one command."""
-        dkeys = [self._driver_key(key) for key in unique_keys]
-        return int(await self._driver.unlink(*dkeys))
+        return int(await self._driver.unlink(*(self._driver_key(key) for key in unique_keys)))
 
     async def delete_prefix(self, prefix: str) -> int:
-        """Scan and unlink all keys matching ``key_prefix + prefix``."""
         full_prefix, match = self._scan_pattern(prefix)
         cursor = 0
         removed = 0
@@ -1087,19 +882,11 @@ class _AsyncRespBackend(_BaseRespBackend):
         return removed
 
     async def clear(self) -> None:
-        """Delete all keys within this store's ``key_prefix`` namespace."""
         await self.delete_prefix("")
 
     async def append_capped(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        maxlen: int,
-        effective_ttl: float | None,
-        channel: str | None = None,
+        self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None, channel: str | None = None
     ) -> int:
-        """Append ``value`` to the bounded log at ``key`` via a single Lua script call."""
         if effective_ttl is not None and effective_ttl <= 0:
             return 0
         script_keys, script_args = self._append_capped_spec(
@@ -1108,17 +895,14 @@ class _AsyncRespBackend(_BaseRespBackend):
         return int(await self._driver.eval_script(_keys._APPEND_CAPPED_SCRIPT, script_keys, script_args))
 
     async def read_capped(self, key: str) -> tuple[int, list[bytes]]:
-        """Read the bounded log sequence and entries at ``key`` via a single Lua script call."""
         reply = await self._driver.eval_script(_keys._READ_CAPPED_SCRIPT, self._capped_keys(key), ())
         return _keys._decode_capped_reply(reply)
 
     async def delete_capped(self, key: str) -> bool:
-        """Delete the bounded log and sequence keys at ``key``."""
         log_key, seq_key = self._capped_keys(key)
         return bool(await self._driver.execute_command("DEL", log_key, seq_key))
 
     async def relay_listener(self, pattern: str) -> "AsyncGenerator[tuple[str, bytes]]":
-        """Yield ``(channel, payload)`` for every message on channels matching ``pattern``."""
         if self._is_valkey:
             notify = ensure_module(
                 "vertebra.db.adapters.valkey.notify", package="vertebra-core[valkey]", extra="valkey"
@@ -1138,23 +922,18 @@ class _AsyncRespBackend(_BaseRespBackend):
             await source.aclose()
 
     async def aclose(self) -> None:
-        """Asynchronously close the underlying RESP driver."""
         await self._driver.close()
 
 
 class _BaseObjectBackend:
     """Shared key encoding, envelope framing, expiry math, and metrics for object-storage backends."""
 
-    __slots__ = ("_capacity", "_clock", "_default_ttl", "_expirations", "_hits", "_misses", "_ns_dir")
+    __slots__ = ("_capacity", "_clock", "_default_ttl", "_expirations", "_hits", "_misses", "_ns_dir", "_store")
 
     def __init__(
-        self,
-        *,
-        ns_dir: str,
-        default_ttl: float | None,
-        capacity: int,
-        clock: "Callable[[], float]",
+        self, store: Any, *, ns_dir: str, default_ttl: float | None, capacity: int, clock: "Callable[[], float]"
     ) -> None:
+        self._store = store
         self._ns_dir = ns_dir
         self._default_ttl = default_ttl
         self._capacity = capacity
@@ -1162,6 +941,9 @@ class _BaseObjectBackend:
         self._hits = 0
         self._misses = 0
         self._expirations = 0
+
+    def replace_store(self, store: Any) -> None:
+        self._store = store
 
     def stats(self) -> CacheStats:
         """Return a snapshot of object-storage cache metrics."""
@@ -1190,14 +972,16 @@ class _BaseObjectBackend:
     def _remaining_ttl(self, deadline: float | None) -> float | None:
         return max(0.0, deadline - self._clock()) if deadline is not None else None
 
-    def _check_live(self, found: tuple[float | None, bytes] | None) -> tuple[float | None, bytes] | None:
-        if found is None:
-            return None
-        deadline, payload = found
+    def _check_deadline_live(self, deadline: float | None) -> bool:
         if deadline is not None and self._clock() >= deadline:
             self._expirations += 1
+            return False
+        return True
+
+    def _check_live(self, found: tuple[float | None, bytes] | None) -> tuple[float | None, bytes] | None:
+        if found is None or not self._check_deadline_live(found[0]):
             return None
-        return deadline, payload
+        return found
 
     def _record_get_live(self, found: tuple[float | None, bytes] | None) -> bytes | None:
         if found is None:
@@ -1211,124 +995,111 @@ class _BaseObjectBackend:
             self._misses += 1
             return None
         self._hits += 1
-        deadline, payload = found
-        return payload, self._remaining_ttl(deadline)
+        return found[1], self._remaining_ttl(found[0])
 
     def _can_reclaim_expired(self, etag: str | None, raw: bytes) -> bool:
         deadline, _ = _keys._decode_envelope(raw)
         return etag is not None and deadline is not None and self._clock() >= deadline
 
     def _matching_prefix_paths(self, items: "Sequence[Any]", prefix_hex: str) -> list[str]:
-        paths: list[str] = []
-        for item in items:
-            item_hex = _keys._object_store_item_hex(self._ns_dir, item.path)
-            if item_hex is not None and item_hex.startswith(prefix_hex):
-                paths.append(item.path)
-        return paths
+        return [
+            item.path
+            for item in items
+            if (item_hex := _keys._object_store_item_hex(self._ns_dir, item.path)) is not None
+            and item_hex.startswith(prefix_hex)
+        ]
 
     def _decode_capped_head_entry(self, found: tuple[float | None, bytes] | None) -> tuple[int, int] | None:
         return None if found is None else _keys._decode_capped_head(found[1])
+
+    def _prepare_incr_update(
+        self, key: str, delta: int, raw: bytes, *, create: bool
+    ) -> tuple[bytes | None, int, float | None] | None:
+        deadline, payload = _keys._decode_envelope(raw)
+        if not self._check_deadline_live(deadline):
+            if not create:
+                return None
+            if self._default_ttl is not None and self._default_ttl <= 0:
+                return None, delta, None
+            new_deadline = self._deadline_for_ttl(self._default_ttl)
+            return _keys._encode_envelope(str(delta).encode("utf-8"), new_deadline), delta, self._default_ttl
+        new_val = _keys._parse_int_bytes(payload, key) + delta
+        remaining = self._remaining_ttl(deadline)
+        if not create and delta == 0:
+            return None, new_val, remaining
+        return _keys._encode_envelope(str(new_val).encode("utf-8"), deadline), new_val, remaining
+
+    @staticmethod
+    def _meta_snapshot(meta: Any) -> tuple[Any, ...]:
+        return (meta.etag, meta.version, meta.last_modified, meta.size, meta.sha256, meta.md5)
+
+    @staticmethod
+    def _meta_matches_payload(meta: Any, raw: bytes) -> bool:
+        if meta.size != len(raw):
+            return False
+        if meta.sha256 is not None and hashlib.sha256(raw).hexdigest() != meta.sha256:
+            return False
+        return meta.md5 is None or hashlib.md5(raw, usedforsecurity=False).hexdigest() == meta.md5
 
 
 class _SyncObjectBackend(_BaseObjectBackend):
     """Synchronous object-storage cache backend holding a non-optional ``SyncObjectStore``."""
 
-    __slots__ = ("_store",)
-
-    def __init__(
-        self,
-        store: "SyncObjectStore",
-        *,
-        ns_dir: str,
-        default_ttl: float | None,
-        capacity: int,
-        clock: "Callable[[], float]",
-    ) -> None:
-        super().__init__(ns_dir=ns_dir, default_ttl=default_ttl, capacity=capacity, clock=clock)
-        self._store = store
+    __slots__ = ()
+    _store: "SyncObjectStore"
 
     @property
     def store(self) -> "SyncObjectStore":
-        """Return the underlying synchronous object store handle."""
         return self._store
 
-    def replace_store(self, store: "SyncObjectStore") -> None:
-        """Replace the underlying object store handle in place."""
-        self._store = store
-
     def get(self, key: str) -> bytes | None:
-        """Retrieve live cached bytes for ``key`` from object storage."""
         return self._record_get_live(self._get_live(key))
 
     def get_with_ttl(self, key: str) -> tuple[bytes, float | None] | None:
-        """Retrieve ``(payload, remaining_ttl)`` for ``key`` from object storage."""
         return self._record_get_with_ttl(self._get_live(key))
 
     def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
-        """Write an enveloped object for ``key`` with optional TTL."""
         self._put(key, value, effective_ttl)
 
     def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool:
-        """Conditionally create an enveloped object for ``key`` when absent or expired."""
         if effective_ttl is not None and effective_ttl <= 0:
-            return self._get_live(key) is None
+            return not self._is_live_header(key)
         return self._create(key, _keys._encode_envelope(value, self._deadline_for_ttl(effective_ttl)))
 
     def delete(self, key: str) -> bool:
-        """Delete ``key`` from object storage, returning whether a live object existed."""
-        existed = self._get_live(key) is not None
+        existed = self._is_live_header(key)
         if existed:
             self._store.delete(self._object_key(key))
         return existed
 
     def has(self, key: str) -> bool:
-        """Return True if a live object exists for ``key``."""
-        return self._get_live(key) is not None
+        return self._is_live_header(key)
 
     def touch(self, key: str, effective_ttl: float | None) -> bool:
-        """Refresh or remove an existing live object for ``key``."""
         found = self._get_live(key)
         if found is None:
             return False
-        _, payload = found
         if effective_ttl is not None and effective_ttl <= 0:
             self._store.delete(self._object_key(key))
             return True
-        self._put(key, payload, effective_ttl)
+        self._put(key, found[1], effective_ttl)
         return True
 
     def incr(self, key: str, delta: int) -> tuple[int, float | None]:
-        """Increment integer bytes stored at ``key`` in object storage."""
-        found = self._get_live(key)
-        if found is None:
-            if self._default_ttl is not None and self._default_ttl <= 0:
-                return delta, None
-            self._put(key, str(delta).encode("utf-8"), self._default_ttl)
-            return delta, self._default_ttl
-        deadline, payload = found
-        new_val = _keys._parse_int_bytes(payload, key) + delta
-        self._put_deadline(key, str(new_val).encode("utf-8"), deadline)
-        return new_val, self._remaining_ttl(deadline)
-
-    def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
-        """Retrieve all live entries among ``keys``."""
-        result: dict[str, bytes] = {}
-        for key in keys:
-            val = self.get(key)
-            if val is not None:
-                result[key] = val
+        result = self._incr_impl(key, delta, create=True)
+        assert result is not None
         return result
 
+    def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        return self._incr_impl(key, delta, create=False)
+
+    def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
+        return {key: val for key in keys if (val := self.get(key)) is not None}
+
     def delete_many(self, unique_keys: "Sequence[str]") -> int:
-        """Delete all deduplicated ``unique_keys`` from object storage."""
-        removed = 0
-        for key in unique_keys:
-            if self.delete(key):
-                removed += 1
-        return removed
+        return sum(1 for key in unique_keys if self.delete(key))
 
     def delete_prefix(self, prefix: str) -> int:
-        """Delete all objects in the namespace whose logical keys start with ``prefix``."""
         prefix_hex = prefix.encode("utf-8").hex()
         cursor: str | None = None
         removed = 0
@@ -1342,19 +1113,11 @@ class _SyncObjectBackend(_BaseObjectBackend):
         return removed
 
     def clear(self) -> None:
-        """Delete all objects within this namespace."""
         self.delete_prefix("")
 
     def append_capped(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        maxlen: int,
-        effective_ttl: float | None,
-        channel: str | None = None,
+        self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None, channel: str | None = None
     ) -> int:
-        """Append ``value`` to the bounded object-storage log at ``key`` using conditional creates."""
         del channel
         if effective_ttl is not None and effective_ttl <= 0:
             return 0
@@ -1374,7 +1137,6 @@ class _SyncObjectBackend(_BaseObjectBackend):
         return seq
 
     def read_capped(self, key: str) -> tuple[int, list[bytes]]:
-        """Return ``(last_seq, entries)`` for the bounded object-storage log at ``key``."""
         head = self._capped_head(key)
         if head is None:
             return 0, []
@@ -1389,7 +1151,6 @@ class _SyncObjectBackend(_BaseObjectBackend):
         return last, entries
 
     def delete_capped(self, key: str) -> bool:
-        """Delete the bounded object-storage log and head metadata for ``key``."""
         head = self._capped_head(key)
         if head is None:
             return False
@@ -1400,15 +1161,69 @@ class _SyncObjectBackend(_BaseObjectBackend):
         return True
 
     def close(self) -> None:
-        """Close the underlying synchronous object store handle."""
         self._store.close()
 
+    def _incr_impl(self, key: str, delta: int, *, create: bool) -> tuple[int, float | None] | None:
+        store_key = self._object_key(key)
+        last_exc: Exception | None = None
+        for _ in range(_OBJECT_INCR_MAX_RETRIES):
+            try:
+                meta = self._store.head(store_key)
+                raw = self._store.get(store_key)
+                after = self._store.head(store_key)
+            except FileNotFoundError:
+                if not create:
+                    return None
+                if self._default_ttl is not None and self._default_ttl <= 0:
+                    return delta, None
+                envelope = _keys._encode_envelope(str(delta).encode("utf-8"), self._deadline_for_ttl(self._default_ttl))
+                try:
+                    self._store.put(store_key, envelope, if_not_exists=True)
+                except (FileExistsError, PreconditionError) as exc:
+                    last_exc = exc
+                    continue
+                return delta, self._default_ttl
+            if not self._meta_matches_payload(meta, raw) or self._meta_snapshot(after) != self._meta_snapshot(meta):
+                continue
+            prepared = self._prepare_incr_update(key, delta, raw, create=create)
+            if prepared is None:
+                return None
+            envelope_opt, new_val, remaining_ttl = prepared
+            if envelope_opt is None:
+                return new_val, remaining_ttl
+            if meta.etag is None:
+                raise PreconditionError(f"Object store did not return an ETag for cache key {key!r}")
+            try:
+                self._store.put(store_key, envelope_opt, if_match=meta.etag)
+            except FileNotFoundError as exc:
+                if not create:
+                    return None
+                last_exc = exc
+                continue
+            except (PreconditionError, FileExistsError) as exc:
+                last_exc = exc
+                continue
+            return new_val, remaining_ttl
+        if last_exc is not None:
+            raise last_exc
+        raise PreconditionError(
+            f"Failed to increment object cache key {key!r} after {_OBJECT_INCR_MAX_RETRIES} retries"
+        )
+
+    def _is_live_header(self, key: str) -> bool:
+        store_key = self._object_key(key)
+        try:
+            decoded, deadline = _decode_envelope_deadline(self._store.get_range(store_key, 0, _ENVELOPE_HEADER_BYTES))
+            if not decoded:
+                deadline, _ = _keys._decode_envelope(self._store.get(store_key))
+        except FileNotFoundError:
+            return False
+        return self._check_deadline_live(deadline)
+
     def _get_live(self, key: str) -> tuple[float | None, bytes] | None:
-        """Return ``(deadline, payload)`` for a live object, treating an expired one as missing."""
         return self._check_live(self._get_any(key))
 
     def _get_any(self, key: str) -> tuple[float | None, bytes] | None:
-        """Return ``(deadline, payload)`` for ``key`` whether or not its deadline has passed."""
         try:
             raw = self._store.get(self._object_key(key))
         except FileNotFoundError:
@@ -1422,7 +1237,6 @@ class _SyncObjectBackend(_BaseObjectBackend):
         self._store.put(self._object_key(key), _keys._encode_envelope(value, deadline))
 
     def _create(self, key: str, envelope: bytes) -> bool:
-        """Create ``key`` only when absent or expired, returning whether this call created it."""
         store_key = self._object_key(key)
         for _ in range(2):
             try:
@@ -1451,102 +1265,71 @@ class _SyncObjectBackend(_BaseObjectBackend):
     def _capped_top(self, key: str, head_seq: int) -> int:
         top = head_seq
         for _ in range(_keys._CAPPED_PROBES):
-            if self._get_live(_keys._capped_slot_key(key, top + 1)) is None:
+            if not self._is_live_header(_keys._capped_slot_key(key, top + 1)):
                 break
             top += 1
         return top
 
     def _delete_raw(self, key: str) -> None:
-        """Delete the object behind ``key`` regardless of its deadline."""
         self._store.delete(self._object_key(key))
 
 
 class _AsyncObjectBackend(_BaseObjectBackend):
     """Asynchronous object-storage cache backend holding a non-optional ``AsyncObjectStore``."""
 
-    __slots__ = ("_store",)
-
-    def __init__(
-        self,
-        store: "AsyncObjectStore",
-        *,
-        ns_dir: str,
-        default_ttl: float | None,
-        capacity: int,
-        clock: "Callable[[], float]",
-    ) -> None:
-        super().__init__(ns_dir=ns_dir, default_ttl=default_ttl, capacity=capacity, clock=clock)
-        self._store = store
+    __slots__ = ()
+    _store: "AsyncObjectStore"
 
     @property
     def store(self) -> "AsyncObjectStore":
-        """Return the underlying asynchronous object store handle."""
         return self._store
 
-    def replace_store(self, store: "AsyncObjectStore") -> None:
-        """Replace the underlying object store handle in place."""
-        self._store = store
-
     async def remaining_ttl(self, key: str) -> float | None:
-        """Return the remaining lifetime in seconds when available."""
+        del key
         return None
 
     async def get(self, key: str) -> bytes | None:
-        """Retrieve live cached bytes for ``key`` from object storage."""
         return self._record_get_live(await self._get_live(key))
 
     async def get_with_ttl(self, key: str) -> tuple[bytes, float | None] | None:
-        """Retrieve ``(payload, remaining_ttl)`` for ``key`` from object storage."""
         return self._record_get_with_ttl(await self._get_live(key))
 
     async def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
-        """Write an enveloped object for ``key`` with optional TTL."""
         await self._put(key, value, effective_ttl)
 
     async def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool:
-        """Conditionally create an enveloped object for ``key`` when absent or expired."""
         if effective_ttl is not None and effective_ttl <= 0:
-            return await self._get_live(key) is None
+            return not await self._is_live_header(key)
         return await self._create(key, _keys._encode_envelope(value, self._deadline_for_ttl(effective_ttl)))
 
     async def delete(self, key: str) -> bool:
-        """Delete ``key`` from object storage, returning whether a live object existed."""
-        existed = await self._get_live(key) is not None
+        existed = await self._is_live_header(key)
         if existed:
             await self._store.delete(self._object_key(key))
         return existed
 
     async def has(self, key: str) -> bool:
-        """Return True if a live object exists for ``key``."""
-        return await self._get_live(key) is not None
+        return await self._is_live_header(key)
 
     async def touch(self, key: str, effective_ttl: float | None) -> bool:
-        """Refresh or remove an existing live object for ``key``."""
         found = await self._get_live(key)
         if found is None:
             return False
-        _, payload = found
         if effective_ttl is not None and effective_ttl <= 0:
             await self._store.delete(self._object_key(key))
             return True
-        await self._put(key, payload, effective_ttl)
+        await self._put(key, found[1], effective_ttl)
         return True
 
     async def incr(self, key: str, delta: int) -> tuple[int, float | None]:
-        """Increment integer bytes stored at ``key`` in object storage."""
-        found = await self._get_live(key)
-        if found is None:
-            if self._default_ttl is not None and self._default_ttl <= 0:
-                return delta, None
-            await self._put(key, str(delta).encode("utf-8"), self._default_ttl)
-            return delta, self._default_ttl
-        deadline, payload = found
-        new_val = _keys._parse_int_bytes(payload, key) + delta
-        await self._put_deadline(key, str(new_val).encode("utf-8"), deadline)
-        return new_val, self._remaining_ttl(deadline)
+        result = await self._incr_impl(key, delta, create=True)
+        assert result is not None
+        return result
+
+    async def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        return await self._incr_impl(key, delta, create=False)
 
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes]:
-        """Retrieve all live entries among ``keys``."""
         result: dict[str, bytes] = {}
         for key in keys:
             val = await self.get(key)
@@ -1555,7 +1338,6 @@ class _AsyncObjectBackend(_BaseObjectBackend):
         return result
 
     async def delete_many(self, unique_keys: "Sequence[str]") -> int:
-        """Delete all deduplicated ``unique_keys`` from object storage."""
         removed = 0
         for key in unique_keys:
             if await self.delete(key):
@@ -1563,7 +1345,6 @@ class _AsyncObjectBackend(_BaseObjectBackend):
         return removed
 
     async def delete_prefix(self, prefix: str) -> int:
-        """Delete all objects in the namespace whose logical keys start with ``prefix``."""
         prefix_hex = prefix.encode("utf-8").hex()
         cursor: str | None = None
         removed = 0
@@ -1577,19 +1358,11 @@ class _AsyncObjectBackend(_BaseObjectBackend):
         return removed
 
     async def clear(self) -> None:
-        """Delete all objects within this namespace."""
         await self.delete_prefix("")
 
     async def append_capped(
-        self,
-        key: str,
-        value: bytes,
-        *,
-        maxlen: int,
-        effective_ttl: float | None,
-        channel: str | None = None,
+        self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None, channel: str | None = None
     ) -> int:
-        """Append ``value`` to the bounded object-storage log at ``key`` using conditional creates."""
         del channel
         if effective_ttl is not None and effective_ttl <= 0:
             return 0
@@ -1609,7 +1382,6 @@ class _AsyncObjectBackend(_BaseObjectBackend):
         return seq
 
     async def read_capped(self, key: str) -> tuple[int, list[bytes]]:
-        """Return ``(last_seq, entries)`` for the bounded object-storage log at ``key``."""
         head = await self._capped_head(key)
         if head is None:
             return 0, []
@@ -1624,7 +1396,6 @@ class _AsyncObjectBackend(_BaseObjectBackend):
         return last, entries
 
     async def delete_capped(self, key: str) -> bool:
-        """Delete the bounded object-storage log and head metadata for ``key``."""
         head = await self._capped_head(key)
         if head is None:
             return False
@@ -1635,20 +1406,75 @@ class _AsyncObjectBackend(_BaseObjectBackend):
         return True
 
     def relay_listener(self, pattern: str) -> "AsyncGenerator[tuple[str, bytes]]":
-        """Reject relay subscriptions on object-storage stores."""
         del pattern
         raise ValueError("relay_listener requires a redis or valkey cache URL")
 
     async def aclose(self) -> None:
-        """Close the underlying asynchronous object store handle."""
         self._store.close()
 
+    async def _incr_impl(self, key: str, delta: int, *, create: bool) -> tuple[int, float | None] | None:
+        store_key = self._object_key(key)
+        last_exc: Exception | None = None
+        for _ in range(_OBJECT_INCR_MAX_RETRIES):
+            try:
+                meta = await self._store.head(store_key)
+                raw = await self._store.get(store_key)
+                after = await self._store.head(store_key)
+            except FileNotFoundError:
+                if not create:
+                    return None
+                if self._default_ttl is not None and self._default_ttl <= 0:
+                    return delta, None
+                envelope = _keys._encode_envelope(str(delta).encode("utf-8"), self._deadline_for_ttl(self._default_ttl))
+                try:
+                    await self._store.put(store_key, envelope, if_not_exists=True)
+                except (FileExistsError, PreconditionError) as exc:
+                    last_exc = exc
+                    continue
+                return delta, self._default_ttl
+            if not self._meta_matches_payload(meta, raw) or self._meta_snapshot(after) != self._meta_snapshot(meta):
+                continue
+            prepared = self._prepare_incr_update(key, delta, raw, create=create)
+            if prepared is None:
+                return None
+            envelope_opt, new_val, remaining_ttl = prepared
+            if envelope_opt is None:
+                return new_val, remaining_ttl
+            if meta.etag is None:
+                raise PreconditionError(f"Object store did not return an ETag for cache key {key!r}")
+            try:
+                await self._store.put(store_key, envelope_opt, if_match=meta.etag)
+            except FileNotFoundError as exc:
+                if not create:
+                    return None
+                last_exc = exc
+                continue
+            except (PreconditionError, FileExistsError) as exc:
+                last_exc = exc
+                continue
+            return new_val, remaining_ttl
+        if last_exc is not None:
+            raise last_exc
+        raise PreconditionError(
+            f"Failed to increment object cache key {key!r} after {_OBJECT_INCR_MAX_RETRIES} retries"
+        )
+
+    async def _is_live_header(self, key: str) -> bool:
+        store_key = self._object_key(key)
+        try:
+            decoded, deadline = _decode_envelope_deadline(
+                await self._store.get_range(store_key, 0, _ENVELOPE_HEADER_BYTES)
+            )
+            if not decoded:
+                deadline, _ = _keys._decode_envelope(await self._store.get(store_key))
+        except FileNotFoundError:
+            return False
+        return self._check_deadline_live(deadline)
+
     async def _get_live(self, key: str) -> tuple[float | None, bytes] | None:
-        """Return ``(deadline, payload)`` for a live object, treating an expired one as missing."""
         return self._check_live(await self._get_any(key))
 
     async def _get_any(self, key: str) -> tuple[float | None, bytes] | None:
-        """Return ``(deadline, payload)`` for ``key`` whether or not its deadline has passed."""
         try:
             raw = await self._store.get(self._object_key(key))
         except FileNotFoundError:
@@ -1662,7 +1488,6 @@ class _AsyncObjectBackend(_BaseObjectBackend):
         await self._store.put(self._object_key(key), _keys._encode_envelope(value, deadline))
 
     async def _create(self, key: str, envelope: bytes) -> bool:
-        """Create ``key`` only when absent or expired, returning whether this call created it."""
         store_key = self._object_key(key)
         for _ in range(2):
             try:
@@ -1691,23 +1516,16 @@ class _AsyncObjectBackend(_BaseObjectBackend):
     async def _capped_top(self, key: str, head_seq: int) -> int:
         top = head_seq
         for _ in range(_keys._CAPPED_PROBES):
-            if await self._get_live(_keys._capped_slot_key(key, top + 1)) is None:
+            if not await self._is_live_header(_keys._capped_slot_key(key, top + 1)):
                 break
             top += 1
         return top
 
     async def _delete_raw(self, key: str) -> None:
-        """Delete the object behind ``key`` regardless of its deadline."""
         await self._store.delete(self._object_key(key))
 
 
-def _incr_shm_handle(
-    shm: "SharedCache",
-    key_prefix: str,
-    default_ttl: float | None,
-    key: str,
-    delta: int,
-) -> int:
+def _incr_shm_handle(shm: "SharedCache", key_prefix: str, default_ttl: float | None, key: str, delta: int) -> int:
     """Atomically increment an integer entry in a POSIX shared-memory cache handle."""
     dkey = _keys._encode_shm_key(key_prefix, key)
     while True:
@@ -1719,6 +1537,5 @@ def _incr_shm_handle(
             return delta
         if default_ttl is None:
             return int(shm.incr(dkey, delta))
-        encoded = str(delta).encode("utf-8")
-        if shm.add(dkey, encoded, ttl=default_ttl):
+        if shm.add(dkey, str(delta).encode("utf-8"), ttl=default_ttl):
             return delta

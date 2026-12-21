@@ -535,16 +535,16 @@ def test_typed_decoder_cache_hit_is_lock_free_and_immutable_snapshot(
     first_decoded = serializer.decode(payload, type=MyStruct)
     assert first_decoded == MyStruct(id=42, data="cached")
     cached_decoder = serializer._typed_decoders[MyStruct]
-    snapshot_after_first = serializer._typed_decoders
+    snapshot_after_first = serializer._typed_decoders._entries
 
     second_decoded = serializer.decode(payload, type=MyStruct)
     assert second_decoded == first_decoded
-    assert serializer._typed_decoders is snapshot_after_first
+    assert serializer._typed_decoders._entries is snapshot_after_first
     assert serializer._typed_decoders[MyStruct] is cached_decoder
 
     pool = ThreadPoolExecutor(max_workers=1)
     try:
-        with serializer._decoder_lock:
+        with serializer._typed_decoders._lock:
             future = pool.submit(serializer.decode, payload, type=MyStruct)
             locked_hit = future.result(timeout=2.0)
     finally:
@@ -554,7 +554,7 @@ def test_typed_decoder_cache_hit_is_lock_free_and_immutable_snapshot(
 
     other_decoded = serializer.decode(second_payload, type=MyData)
     assert other_decoded == MyData(name="ada", age=36)
-    assert serializer._typed_decoders is not snapshot_after_first
+    assert serializer._typed_decoders._entries is not snapshot_after_first
     assert MyData not in snapshot_after_first
     assert MyData in serializer._typed_decoders
 
@@ -602,7 +602,7 @@ def test_encode_json_bytes_with_encoders_empty_fallback(empty_encoders: dict[Any
 
 
 def test_encode_json_bytes_with_encoders_caches_mro_and_isolates_mutations() -> None:
-    """Verify custom encoder caching, lock-free hit path, MRO fallback, and caller dict mutation isolation."""
+    """Verify per-thread custom encoder caching, MRO fallback, and caller dict mutation isolation."""
 
     def _encode_v1(val: _CustomBaseValue) -> str:
         return f"v1:{val.label}"
@@ -618,25 +618,21 @@ def test_encode_json_bytes_with_encoders_caches_mro_and_isolates_mutations() -> 
         encoders,
     )
     assert decode_json(first) == {"base": "v1:a", "sub": "v1:b", "dec": "1.5"}
-    cached_encoder = _json_mod._CUSTOM_ENCODERS[cache_key]
+    cached_encoder = _json_mod._THREAD_CUSTOM_ENCODERS.encoders[cache_key]
 
     second = encode_json_bytes_with_encoders({"base": _CustomBaseValue("c")}, {_CustomBaseValue: _encode_v1})
     assert decode_json(second) == {"base": "v1:c"}
-    assert _json_mod._CUSTOM_ENCODERS[cache_key] is cached_encoder
+    assert _json_mod._THREAD_CUSTOM_ENCODERS.encoders[cache_key] is cached_encoder
 
-    pool = ThreadPoolExecutor(max_workers=1)
-    try:
-        with _json_mod._CUSTOM_ENCODER_LOCK:
-            future = pool.submit(
-                encode_json_bytes_with_encoders,
-                {"base": _CustomBaseValue("lockfree")},
-                encoders,
-            )
-            locked_hit = future.result(timeout=2.0)
-    finally:
-        pool.shutdown(wait=True)
+    def _encode_in_other_thread() -> tuple[bytes, int]:
+        out = encode_json_bytes_with_encoders({"base": _CustomBaseValue("thread")}, encoders)
+        return out, id(_json_mod._THREAD_CUSTOM_ENCODERS.encoders[cache_key])
 
-    assert locked_hit == b'{"base":"v1:lockfree"}'
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        other_out, other_encoder_id = pool.submit(_encode_in_other_thread).result(timeout=2.0)
+
+    assert other_out == b'{"base":"v1:thread"}'
+    assert other_encoder_id != id(cached_encoder)
 
     encoders[_CustomBaseValue] = _encode_v2
     mutated = encode_json_bytes_with_encoders({"base": _CustomBaseValue("d")}, encoders)
@@ -647,7 +643,7 @@ def test_encode_json_bytes_with_encoders_caches_mro_and_isolates_mutations() -> 
         {_CustomBaseValue: _encode_v1},
     )
     assert decode_json(original_still_intact) == {"base": "v1:e"}
-    assert _json_mod._CUSTOM_ENCODERS[cache_key] is cached_encoder
+    assert _json_mod._THREAD_CUSTOM_ENCODERS.encoders[cache_key] is cached_encoder
 
 
 @pytest.mark.parametrize(
@@ -668,10 +664,10 @@ def test_encode_json_bytes_with_encoders_unhashable_callable_fallback(
 
 
 def test_encode_json_bytes_with_encoders_enforces_cap() -> None:
-    """Verify _CUSTOM_ENCODERS enforces the 256-entry FIFO eviction cap."""
-    original_cache = _json_mod._CUSTOM_ENCODERS
+    """Verify per-thread custom encoder cache enforces the 256-entry FIFO eviction cap."""
+    original_cache = dict(_json_mod._THREAD_CUSTOM_ENCODERS.encoders)
     try:
-        _json_mod._CUSTOM_ENCODERS = {}
+        _json_mod._THREAD_CUSTOM_ENCODERS.encoders.clear()
         keys: list[tuple[tuple[Any, Any], ...]] = []
         for idx in range(260):
 
@@ -683,13 +679,46 @@ def test_encode_json_bytes_with_encoders_enforces_cap() -> None:
             encoded = encode_json_bytes_with_encoders({"v": _CustomBaseValue("x")}, mapping)
             assert encoded == f'{{"v":"{idx}:x"}}'.encode()
 
-        assert len(_json_mod._CUSTOM_ENCODERS) == 256
-        assert keys[0] not in _json_mod._CUSTOM_ENCODERS
-        assert keys[3] not in _json_mod._CUSTOM_ENCODERS
-        assert keys[4] in _json_mod._CUSTOM_ENCODERS
-        assert keys[-1] in _json_mod._CUSTOM_ENCODERS
+        thread_cache = _json_mod._THREAD_CUSTOM_ENCODERS.encoders
+        assert len(thread_cache) == 256
+        assert keys[0] not in thread_cache
+        assert keys[3] not in thread_cache
+        assert keys[4] in thread_cache
+        assert keys[-1] in thread_cache
     finally:
-        _json_mod._CUSTOM_ENCODERS = original_cache
+        _json_mod._THREAD_CUSTOM_ENCODERS.encoders.clear()
+        _json_mod._THREAD_CUSTOM_ENCODERS.encoders.update(original_cache)
+
+
+def test_encode_json_bytes_with_encoders_uses_distinct_per_thread_instances() -> None:
+    """Verify 8 threads concurrently encoding with custom encoders get distinct per-thread Encoder instances."""
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+
+    def _shared_encoder(val: _CustomBaseValue) -> str:
+        return f"enc:{val.label}"
+
+    shared_encoders: dict[Any, Any] = {_CustomBaseValue: _shared_encoder}
+    cache_key = tuple(shared_encoders.items())
+
+    def _worker(tid: int) -> int:
+        barrier.wait(timeout=5.0)
+        for iteration in range(60):
+            payload = {
+                "tid": tid,
+                "iter": iteration,
+                "val": _CustomBaseValue(f"t{tid}-{iteration}"),
+            }
+            encoded = encode_json_bytes_with_encoders(payload, shared_encoders)
+            expected = f'{{"tid":{tid},"iter":{iteration},"val":"enc:t{tid}-{iteration}"}}'.encode()
+            assert encoded == expected
+        return id(_json_mod._THREAD_CUSTOM_ENCODERS.encoders[cache_key])
+
+    with ThreadPoolExecutor(max_workers=thread_count) as pool:
+        futures = [pool.submit(_worker, idx) for idx in range(thread_count)]
+        encoder_ids = [future.result(timeout=15.0) for future in futures]
+
+    assert len(set(encoder_ids)) == thread_count
 
 
 def test_serializers_concurrent_barrier_reads_and_writes() -> None:
@@ -805,10 +834,10 @@ def test_msgpack_ext_hook_decode_caching_cap_and_unhashable_fallback() -> None:
     assert serializer.decode(ext_payload, ext_hook=_decode_ext) == (7, b"test-token-placeholder")
     cache_key = (Any, _decode_ext)
     first_decoder = serializer._ext_decoders[cache_key]
-    first_snapshot = serializer._ext_decoders
+    first_snapshot = serializer._ext_decoders._entries
 
     assert serializer.decode(ext_payload, ext_hook=_decode_ext) == (7, b"test-token-placeholder")
-    assert serializer._ext_decoders is first_snapshot
+    assert serializer._ext_decoders._entries is first_snapshot
     assert serializer._ext_decoders[cache_key] is first_decoder
 
     class _UnhashableExtHook:
@@ -1199,7 +1228,7 @@ def test_pydantic_v2_json_fastpath_sorted_builtins_and_msgpack_isolation(
         _assert_no_raw_in_tree(nested_builtins)
         assert nested_builtins == decode_json(encode_json_bytes(nested_dict))
 
-        assert decode_json(JSONSerializer.default()._encoder.encode(nested_dict)) == {
+        assert decode_json(JSONSerializer.default().encode_bytes(nested_dict)) == {
             "z": decode_json(expected_json),
             "a": 1,
         }
@@ -1380,21 +1409,24 @@ class _ParentChildrenStruct(msgspec.Struct, frozen=True):
 def test_type_codec_plan_orm_to_struct_projects_scalars_and_accepts_generator(use_generator: bool) -> None:
     """Verify TypeCodecPlan.orm_to_struct projects loaded SQLAlchemy scalar fields and accepts generators."""
     engine = sa.create_engine("sqlite://")
-    _SerializerOrmBase.metadata.create_all(engine)
-    with Session(engine) as session:
-        session.add(_SerializerOrmParent(id=1, data="alpha", secret="hidden-1"))
-        session.add(_SerializerOrmParent(id=2, data="beta", secret="hidden-2"))
-        session.commit()
+    try:
+        _SerializerOrmBase.metadata.create_all(engine)
+        with Session(engine) as session:
+            session.add(_SerializerOrmParent(id=1, data="alpha", secret="hidden-1"))
+            session.add(_SerializerOrmParent(id=2, data="beta", secret="hidden-2"))
+            session.commit()
 
-    plan = TypeCodecRegistry.compile(MyStruct)
-    with Session(engine) as session:
-        rows = session.scalars(sa.select(_SerializerOrmParent).order_by(_SerializerOrmParent.id)).all()
-        if use_generator:
-            result = plan.orm_to_struct((row for row in rows), ["id", "data"], no_lazy_load=True)
-            assert result == [MyStruct(id=1, data="alpha"), MyStruct(id=2, data="beta")]
-        else:
-            result = plan.orm_to_struct(rows[0], ["id", "data"], no_lazy_load=True)
-            assert result == MyStruct(id=1, data="alpha")
+        plan = TypeCodecRegistry.compile(MyStruct)
+        with Session(engine) as session:
+            rows = session.scalars(sa.select(_SerializerOrmParent).order_by(_SerializerOrmParent.id)).all()
+            if use_generator:
+                result = plan.orm_to_struct((row for row in rows), ["id", "data"], no_lazy_load=True)
+                assert result == [MyStruct(id=1, data="alpha"), MyStruct(id=2, data="beta")]
+            else:
+                result = plan.orm_to_struct(rows[0], ["id", "data"], no_lazy_load=True)
+                assert result == MyStruct(id=1, data="alpha")
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize(
@@ -1410,24 +1442,100 @@ def test_type_codec_plan_orm_to_struct_forwards_no_lazy_load_raises(
 ) -> None:
     """Verify TypeCodecPlan.orm_to_struct forwards no_lazy_load=True and raises LazyLoadError on unloaded attrs."""
     engine = sa.create_engine("sqlite://")
-    _SerializerOrmBase.metadata.create_all(engine)
-    with Session(engine) as session:
-        parent = _SerializerOrmParent(id=1, data="ada", secret="top-secret")
-        parent.children = [_SerializerOrmChild(id=10, label="child-a")]
-        session.add(parent)
-        session.commit()
+    try:
+        _SerializerOrmBase.metadata.create_all(engine)
+        with Session(engine) as session:
+            parent = _SerializerOrmParent(id=1, data="ada", secret="top-secret")
+            parent.children = [_SerializerOrmChild(id=10, label="child-a")]
+            session.add(parent)
+            session.commit()
 
-    plan = TypeCodecRegistry.compile(target_type)
-    with Session(engine) as session:
-        row = session.scalars(sa.select(_SerializerOrmParent).order_by(_SerializerOrmParent.id)).first()
-        assert row is not None
-        with pytest.raises(LazyLoadError):
-            plan.orm_to_struct(row, no_lazy_load=True)
+        plan = TypeCodecRegistry.compile(target_type)
+        with Session(engine) as session:
+            row = session.scalars(sa.select(_SerializerOrmParent).order_by(_SerializerOrmParent.id)).first()
+            assert row is not None
+            with pytest.raises(LazyLoadError):
+                plan.orm_to_struct(row, no_lazy_load=True)
 
-        hydrated = plan.orm_to_struct(row, no_lazy_load=False)
-        assert hydrated.id == 1
-        assert hydrated.data == "ada"
-        if scenario == "deferred_column":
-            assert hydrated.secret == "top-secret"
-        else:
-            assert len(hydrated.children) == 1
+            hydrated = plan.orm_to_struct(row, no_lazy_load=False)
+            assert hydrated.id == 1
+            assert hydrated.data == "ada"
+            if scenario == "deferred_column":
+                assert hydrated.secret == "top-secret"
+            else:
+                assert len(hydrated.children) == 1
+    finally:
+        engine.dispose()
+
+
+def test_json_encode_fast_path_bypasses_pydantic_lookup_and_preserves_nested_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify dict, list, and msgspec.Struct bypass get_pydantic_serializer while Pydantic models still serialize."""
+    calls: list[Any] = []
+    real_get_pydantic_serializer = _pydantic_mod.get_pydantic_serializer
+
+    def _spy_get_pydantic_serializer(obj_or_type: Any) -> Any | None:
+        calls.append(obj_or_type)
+        return real_get_pydantic_serializer(obj_or_type)
+
+    monkeypatch.setattr(_json_mod, "get_pydantic_serializer", _spy_get_pydantic_serializer)
+
+    dict_payload = {"id": 1, "name": "ada"}
+    list_payload = [1, "two", {"three": 3}]
+    struct_payload = MyStruct(id=7, data="fast")
+
+    assert encode_json_bytes(dict_payload) == b'{"id":1,"name":"ada"}'
+    assert encode_json_bytes(list_payload) == b'[1,"two",{"three":3}]'
+    assert encode_json_bytes(struct_payload) == b'{"id":7,"data":"fast"}'
+
+    buf = bytearray()
+    encode_json_into(struct_payload, buf)
+    assert bytes(buf) == b'{"id":7,"data":"fast"}'
+    assert calls == []
+
+    model = _PydanticModelUnsorted(b=decimal.Decimal("2.5"), a=4)
+    assert encode_json_bytes(model) == b'{"b":"2.5","a":"a:4"}'
+    assert calls == [model]
+
+    calls.clear()
+    nested = {"item": model}
+    assert decode_json(encode_json_bytes(nested)) == {"item": {"b": "2.5", "a": "a:4"}}
+    assert calls == [model]
+
+
+def test_json_serializer_isolates_thread_local_default_encoders() -> None:
+    """Verify JSONSerializer reuses and isolates default and custom encoders per thread."""
+    serializer = JSONSerializer.default()
+
+    assert serializer.encode_bytes({"ok": True}) == b'{"ok":true}'
+    main_encoder = _schema_mod._THREAD_ENCODER_POOL.default_json_encoder
+    assert main_encoder is not None
+    assert serializer.encode_bytes({"ok": False}) == b'{"ok":false}'
+    assert _schema_mod._THREAD_ENCODER_POOL.default_json_encoder is main_encoder
+
+    worker_encoder_ids: list[int] = []
+    custom_outputs: list[bytes] = []
+
+    def _worker(idx: int) -> None:
+        assert serializer.encode_bytes({"worker": idx}) == f'{{"worker":{idx}}}'.encode()
+        enc = _schema_mod._THREAD_ENCODER_POOL.default_json_encoder
+        assert enc is not None
+        worker_encoder_ids.append(id(enc))
+        encoded_custom = encode_json_bytes_with_encoders(
+            {"path": Path(f"/tmp/item-{idx}")},
+            {Path: lambda p: f"p:{p.as_posix()}"},
+        )
+        custom_outputs.append(encoded_custom)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(_worker, idx) for idx in range(2)]
+        for fut in futures:
+            fut.result(timeout=5.0)
+
+    assert len(worker_encoder_ids) == 2
+    assert all(enc_id != id(main_encoder) for enc_id in worker_encoder_ids)
+    assert sorted(custom_outputs) == [
+        b'{"path":"p:/tmp/item-0"}',
+        b'{"path":"p:/tmp/item-1"}',
+    ]

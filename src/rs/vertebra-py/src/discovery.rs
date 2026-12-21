@@ -135,7 +135,7 @@ pub fn discovery_publish(
         preflight_headers,
     );
 
-    if std::env::var("VERTEBRA_TRANSPORT_MODE").as_deref() == Ok("shm") {
+    if crate::transport::transport_mode_is_shm() {
         #[cfg(any(unix, windows))]
         if let Some(table) = crate::broker::resolve_env_lease_table()? {
             return publish_discovery_shm(&table, &update);
@@ -166,7 +166,7 @@ pub fn discovery_withdraw(path: &str, etag: &str) -> PyResult<bool> {
         ))
     })?;
 
-    if std::env::var("VERTEBRA_TRANSPORT_MODE").as_deref() == Ok("shm") {
+    if crate::transport::transport_mode_is_shm() {
         #[cfg(any(unix, windows))]
         if let Some(table) = crate::broker::resolve_env_lease_table()? {
             return Ok(table.publish_channel(

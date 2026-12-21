@@ -157,7 +157,7 @@ impl EventQueue {
             py,
             PendingRead {
                 queue: queue.clone_ref(py),
-                signal: None,
+                signal: Mutex::new(None),
             },
         )?
         .into_any())
@@ -218,17 +218,22 @@ impl EventQueue {
 
 /// A signal only announces readiness. The consumer removes the item when its task
 /// actually resumes, so cancellation between notification and polling loses no data.
-#[pyclass(immutable_type)]
+#[pyclass(frozen, immutable_type)]
 struct PendingRead {
     queue: Py<EventQueue>,
-    signal: Option<Object>,
+    signal: Mutex<Option<Object>>,
 }
 
-impl Drop for PendingRead {
-    fn drop(&mut self) {
-        // A cancelled reader may never receive another notification. Unlink it
+impl PendingRead {
+    fn unlink_signal(&self) {
+        // A cancelled or cleared reader may never receive another notification. Unlink it
         // now, keeping the future alive until after the queue lock is released.
-        if let Some(signal) = self.signal.take() {
+        let signal = self
+            .signal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(signal) = signal {
             self.queue
                 .get()
                 .lock()
@@ -238,11 +243,23 @@ impl Drop for PendingRead {
     }
 }
 
+impl Drop for PendingRead {
+    fn drop(&mut self) {
+        self.unlink_signal();
+    }
+}
+
 #[pymethods]
 impl PendingRead {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.signal)?;
+        if let Ok(signal) = self.signal.try_lock() {
+            visit.call(&*signal)?;
+        }
         visit.call(&self.queue)
+    }
+
+    fn __clear__(&self) {
+        self.unlink_signal();
     }
 
     fn __await__(slf: Bound<'_, Self>) -> Bound<'_, Self> {
@@ -253,8 +270,13 @@ impl PendingRead {
         slf
     }
 
-    fn __next__(&mut self, py: Python<'_>) -> PyResult<Object> {
-        self.signal = None;
+    fn __next__(&self, py: Python<'_>) -> PyResult<Object> {
+        let prev = self
+            .signal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(prev);
         if let Some(item) = self.queue.get().try_pop(py)? {
             return Err(PyStopIteration::new_err((item,)));
         }
@@ -263,7 +285,12 @@ impl PendingRead {
             .call_method0(py, pyo3::intern!(py, "__await__"))?
             .call_method0(py, pyo3::intern!(py, "__next__"))?;
         self.queue.get().lock().readers.push(signal.clone_ref(py));
-        self.signal = Some(signal);
+        let prev = self
+            .signal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(signal);
+        drop(prev);
         Ok(yielded)
     }
 }

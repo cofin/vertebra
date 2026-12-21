@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from typing import Any
+from typing import Any, cast
 
 import jwt as pyjwt
 import pytest
@@ -761,3 +761,32 @@ async def test_gchat_send_response_rejects_traversal_and_invalid_space_ids(bad_s
     finally:
         await adapter.aclose()
         client.close()
+
+
+async def test_gchat_aclose_closes_owned_client_when_verifier_aclose_raises() -> None:
+    """GoogleChatBotAdapter.aclose still closes its owned HTTP client if verifier.aclose() fails."""
+    adapter = GoogleChatBotAdapter(
+        GoogleChatBotConfig(audience=_AUDIENCE),
+        token_cache=_StubTokenCache(),
+    )
+
+    class _FailingVerifier:
+        async def aclose(self) -> None:
+            raise RuntimeError("verifier close failed")
+
+    class _TrackingClient:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    owned_client = _TrackingClient()
+    adapter._verifier = cast("Any", _FailingVerifier())
+    adapter._owns_verifier = True
+    adapter._client = cast("Any", owned_client)
+    adapter._owns_client = True
+
+    with pytest.raises(RuntimeError, match="verifier close failed"):
+        await adapter.aclose()
+    assert owned_client.closed is True

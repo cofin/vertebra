@@ -505,14 +505,15 @@ class SyncBrokerPool(Pool):
         """Acquire a SHM broker lease and reuse an idle connection entry or open a new one."""
         lease = self._acquire_partition_lease()
         entry: ConnectionPoolEntry | None = None
-        while True:
-            with self._lease_lock:
-                if not self._idle_entries:
-                    break
+        checkout_epoch = 0
+        with self._lease_lock:
+            while self._idle_entries:
                 candidate = self._idle_entries.popleft()
-            if candidate.dbapi_connection is not None:
-                entry = candidate
-                break
+                if candidate.dbapi_connection is not None:
+                    entry = candidate
+                    self._entry_leases[id(entry)] = (entry, lease)
+                    checkout_epoch = self._dispose_epoch
+                    break
 
         if entry is None:
             try:
@@ -522,10 +523,10 @@ class SyncBrokerPool(Pool):
                 if self._on_dispose is not None:
                     self._on_dispose(lease)
                 raise
+            with self._lease_lock:
+                self._entry_leases[id(entry)] = (entry, lease)
+                checkout_epoch = self._dispose_epoch
 
-        with self._lease_lock:
-            self._entry_leases[id(entry)] = (entry, lease)
-            checkout_epoch = self._dispose_epoch
         entry.info["vtb_broker_lease"] = lease
         entry.info["vtb_broker_pool"] = self
         entry.info["vtb_dispose_epoch"] = checkout_epoch

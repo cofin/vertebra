@@ -184,8 +184,11 @@ export class A2AClient {
     assertNotAborted(this.signal);
     if (token) headers.set("authorization", `Bearer ${token}`);
     if (includeTrace) {
-      const injected = TraceContext.injectHeader({}, this.traceContext);
-      for (const [k, v] of Object.entries(injected)) headers.set(k, v);
+      const traceparent = TraceContext.formatChild(this.traceContext);
+      headers.set("traceparent", traceparent);
+      if (this.traceContext?.traceState && traceparent.slice(3, 35) === this.traceContext.traceId) {
+        headers.set("tracestate", this.traceContext.traceState);
+      }
     }
     for (const [k, v] of Object.entries(extra)) headers.set(k, v);
     return headers;

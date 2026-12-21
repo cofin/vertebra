@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import gc
 import gzip
+import hashlib
 import io
 import sys
 import threading
@@ -40,6 +41,7 @@ from vertebra.storage.arrow import (
     write_batches_sync,
 )
 from vertebra.typing import (
+    IntegrityError,
     MissingDependencyError,
     reset_dependency_cache,
 )
@@ -1543,3 +1545,75 @@ async def test_sqlspec_write_arrow_async_overwrite_false_concurrent_writers(
     assert stored.equals(tables[winners[0]])
     if backend == "file":
         _assert_no_staging_files(tmp_path)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_writable_file_linear_large_chunked_write(asynchronous: bool) -> None:
+    """Verify SyncWritableFile and AsyncWritableFile handle 64 MiB of 4 KiB chunks in linear time."""
+    total_size = 64 * 1024 * 1024
+    chunk_size = 4096
+    part_size = 5 * 1024 * 1024
+    pattern = bytes(range(256)) * (chunk_size // 256)
+    num_chunks = total_size // chunk_size
+    expected_payload = pattern * num_chunks
+    expected_sha256 = hashlib.sha256(expected_payload).hexdigest()
+
+    if asynchronous:
+        store = AsyncObjectStore(MemoryConfig())
+        async with store.open_writer("large/async.bin", part_size=part_size, checksum=True) as writer:
+            for _ in range(num_chunks):
+                await writer.write(pattern)
+        assert writer.result is not None
+        assert writer.result.size == total_size
+        assert writer.result.sha256 == expected_sha256
+        assert await store.get("large/async.bin", expected_sha256=expected_sha256) == expected_payload
+        return
+
+    sync_store = SyncObjectStore(MemoryConfig())
+    with sync_store.open_writer("large/sync.bin", part_size=part_size, checksum=True) as sync_writer:
+        for _ in range(num_chunks):
+            sync_writer.write(pattern)
+    assert sync_writer.result is not None
+    assert sync_writer.result.size == total_size
+    assert sync_writer.result.sha256 == expected_sha256
+    assert sync_store.get("large/sync.bin", expected_sha256=expected_sha256) == expected_payload
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_readable_file_linear_read_verified_and_seek_reset(asynchronous: bool) -> None:
+    """Verify _read_verified streams 16 MiB in 1 KiB reads in linear time, supports seek(0), and catches mismatches."""
+    total_size = 16 * 1024 * 1024
+    unit = bytes(range(256)) * 4
+    payload = unit * (total_size // len(unit))
+    good_sha256 = hashlib.sha256(payload).hexdigest()
+    bad_sha256 = "0" * 64
+
+    if asynchronous:
+        store = AsyncObjectStore(MemoryConfig())
+        await store.put("verified/async.bin", payload)
+        async with store.open_reader("verified/async.bin", expected_sha256=good_sha256) as reader:
+            parts: list[bytes] = []
+            while chunk := await reader.read(1024):
+                parts.append(chunk)
+            assert b"".join(parts) == payload
+            assert reader.seek(0) == 0
+            assert await reader.read(2048) == payload[:2048]
+        async with store.open_reader("verified/async.bin", expected_sha256=bad_sha256) as bad_reader:
+            with pytest.raises(IntegrityError, match="sha256"):
+                await bad_reader.read()
+        return
+
+    sync_store = SyncObjectStore(MemoryConfig())
+    sync_store.put("verified/sync.bin", payload)
+    with sync_store.open_reader("verified/sync.bin", expected_sha256=good_sha256) as sync_reader:
+        sync_parts: list[bytes] = []
+        while chunk := sync_reader.read(1024):
+            sync_parts.append(chunk)
+        assert b"".join(sync_parts) == payload
+        assert sync_reader.seek(0) == 0
+        assert sync_reader.read(2048) == payload[:2048]
+    with (
+        sync_store.open_reader("verified/sync.bin", expected_sha256=bad_sha256) as bad_sync_reader,
+        pytest.raises(IntegrityError, match="sha256"),
+    ):
+        bad_sync_reader.read()

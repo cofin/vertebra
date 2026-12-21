@@ -8,12 +8,12 @@ import asyncio
 import contextlib
 import hashlib
 import heapq
+import logging
 import math
 import secrets
 import threading
 import time
 from collections.abc import Callable, Mapping
-from copy import deepcopy
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -30,6 +30,7 @@ from vertebra.agent.mcp._cache_index import (
     SlotPosition,
     claim_revision,
 )
+from vertebra.agent.mcp.middleware import _clone_json
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import AsyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
@@ -52,6 +53,7 @@ __all__ = [
 
 MCPTaskStatus = Literal["working", "input_required", "completed", "failed", "cancelled"]
 _UNSCOPED_OWNER: Any = object()
+_logger = logging.getLogger(__name__)
 
 
 class TaskLookupError(Exception):
@@ -153,6 +155,7 @@ class MCPTaskStore:
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
         self.stream_broker = stream_broker
         self._broker_source: Callable[[], SseStreamBroker] | None = None
+        self._status_listeners: tuple[Callable[[TaskRecord], None], ...] = ()
         self._clock: Callable[[], float] = _clock if _clock is not None else time.time
         self._lock = threading.Lock()
         self._tasks: dict[str, TaskRecord] = {}
@@ -307,7 +310,7 @@ class MCPTaskStore:
                 if task.is_terminal:
                     raise TaskStateError(f"Task {task_id} ended before input was available")
                 if task.status == "working" and task.inputs_received:
-                    return deepcopy(task.inputs_received)
+                    return cast("dict[str, Any]", _clone_json(task.inputs_received))
                 await self._wait_for_change(task, delay)
                 delay = min(delay * 2, max(_FIRST_POLL_S, task.poll_interval_ms / 1000))
 
@@ -329,7 +332,7 @@ class MCPTaskStore:
             return {
                 "status": "input_required",
                 "status_message": status_message or "Additional input required",
-                "input_requests": deepcopy(input_requests),
+                "input_requests": _clone_json(input_requests),
             }
 
         return await self._transition(task_id, _UNSCOPED_OWNER, rule)
@@ -349,7 +352,7 @@ class MCPTaskStore:
                 "status": "working",
                 "status_message": "Input received; resuming execution",
                 "input_requests": None,
-                "inputs_received": {**(current.inputs_received or {}), **deepcopy(inputs)},
+                "inputs_received": {**(current.inputs_received or {}), **_clone_json(inputs)},
             }
 
         return await self._transition(task_id, owner_id, rule)
@@ -375,7 +378,7 @@ class MCPTaskStore:
                 "status": "input_required" if remaining else "working",
                 "status_message": "Additional input required" if remaining else "Input received; resuming execution",
                 "input_requests": remaining or None,
-                "inputs_received": {**(current.inputs_received or {}), **deepcopy(accepted)},
+                "inputs_received": {**(current.inputs_received or {}), **_clone_json(accepted)},
             }
 
         return await self._transition(task_id, owner_id, rule)
@@ -426,7 +429,7 @@ class MCPTaskStore:
                     "status": "completed",
                     "status_message": "Completed successfully",
                     "input_requests": None,
-                    "result": deepcopy(result),
+                    "result": _clone_json(result),
                     "error": None,
                 }
             ),
@@ -445,7 +448,7 @@ class MCPTaskStore:
                     "status_message": str(error.get("message") or "Task execution failed"),
                     "input_requests": None,
                     "result": None,
-                    "error": deepcopy(error),
+                    "error": _clone_json(error),
                 }
             ),
         )
@@ -457,6 +460,18 @@ class MCPTaskStore:
         transport the core selects on first use.
         """
         self._broker_source = source
+
+    def add_status_listener(self, listener: Callable[[TaskRecord], None]) -> None:
+        """Register a callback invoked once for each created or committed task record."""
+        with self._lock:
+            if listener not in self._status_listeners:
+                self._status_listeners = (*self._status_listeners, listener)
+
+    def remove_status_listener(self, listener: Callable[[TaskRecord], None]) -> None:
+        """Unregister a previously registered task status callback if present."""
+        with self._lock:
+            if listener in self._status_listeners:
+                self._status_listeners = tuple(item for item in self._status_listeners if item != listener)
 
     async def _transition(self, task_id: str, owner_id: Any, rule: "_TransitionRule") -> TaskRecord:
         """Apply ``rule`` to the stored record and commit the change against the record read.
@@ -616,6 +631,11 @@ class MCPTaskStore:
         return datetime.fromtimestamp(self._clock(), tz=UTC).isoformat()
 
     def _emit_status(self, task: TaskRecord) -> None:
+        for listener in self._status_listeners:
+            try:
+                listener(task)
+            except Exception:
+                _logger.exception("MCP task status listener failed for task %s", task.task_id)
         if task.notification_session is None:
             return
         broker = self.stream_broker

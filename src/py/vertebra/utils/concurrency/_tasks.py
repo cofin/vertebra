@@ -6,7 +6,7 @@ import contextlib
 import contextvars
 import math
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any, Self
 
 import msgspec
@@ -367,7 +367,7 @@ class MoveOnScope:
 
 
 @contextlib.asynccontextmanager
-async def fail_after(delay: float | None) -> AsyncIterator[None]:
+async def fail_after(delay: float | None) -> AsyncGenerator[None]:
     """Raise ``TimeoutError`` if the enclosed async block does not finish within ``delay`` seconds."""
     if delay is None or math.isinf(delay):
         yield

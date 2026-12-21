@@ -4,7 +4,10 @@
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 use vertebra_core::broker::BrokerError;
-use vertebra_db::py_errors::{DbPyExceptionTypes, instantiate_db_exc, resolve_db_exceptions};
+use vertebra_db::py_errors::{
+    DbPyExceptionTypes, SqlStateCategory, classify_sqlstate as classify_shared_sqlstate,
+    instantiate_db_exc, resolve_db_exceptions,
+};
 
 /// Canonical Vertebra database exception category for a Db2 failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,22 +149,31 @@ pub fn classify_sqlstate(sqlstate: &str, sqlcode: Option<i64>) -> (Db2ErrorKind,
 
     let normalized = sqlstate.trim().to_ascii_uppercase();
     match normalized.as_str() {
-        "40001" | "40003" => return (Db2ErrorKind::SerializationFailure, true),
+        "40003" => return (Db2ErrorKind::SerializationFailure, true),
         "53300" => return (Db2ErrorKind::PoolExhausted, true),
-        "57014" => return (Db2ErrorKind::QueryCancelled, false),
         "57011" | "57019" | "57033" => return (Db2ErrorKind::Operational, true),
         _ => {}
     }
 
     match normalized.get(..2) {
-        Some("02") => (Db2ErrorKind::NotFound, false),
-        Some("08") => (Db2ErrorKind::ConnectionFailure, true),
-        Some("0A") => (Db2ErrorKind::NotSupported, false),
-        Some("22") => (Db2ErrorKind::Data, false),
-        Some("23") => (Db2ErrorKind::Integrity, false),
-        Some("28") => (Db2ErrorKind::Interface, false),
-        Some("42") => (Db2ErrorKind::Programming, false),
-        Some("58") => (Db2ErrorKind::Internal, false),
+        Some("02") => return (Db2ErrorKind::NotFound, false),
+        Some("08") => return (Db2ErrorKind::ConnectionFailure, true),
+        Some("28") => return (Db2ErrorKind::Interface, false),
+        Some("58") => return (Db2ErrorKind::Internal, false),
+        _ => {}
+    }
+
+    match classify_shared_sqlstate(&normalized) {
+        SqlStateCategory::SerializationFailure if normalized == "40001" => {
+            (Db2ErrorKind::SerializationFailure, true)
+        }
+        SqlStateCategory::QueryCancelled => (Db2ErrorKind::QueryCancelled, false),
+        SqlStateCategory::NotSupported => (Db2ErrorKind::NotSupported, false),
+        SqlStateCategory::Data => (Db2ErrorKind::Data, false),
+        SqlStateCategory::Integrity => (Db2ErrorKind::Integrity, false),
+        SqlStateCategory::Programming if normalized.starts_with("42") => {
+            (Db2ErrorKind::Programming, false)
+        }
         _ => (Db2ErrorKind::Database, false),
     }
 }

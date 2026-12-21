@@ -277,9 +277,9 @@ impl BridgeCorrelation {
     }
 
     /// Complete a batch of `BridgeResponse` items directly from `BatchResponseSink`.
-    pub fn complete_bridge_batch(&self, responses: Vec<BridgeResponse>) {
+    pub fn complete_bridge_batch(&self, mut responses: Vec<BridgeResponse>) {
         self.complete_many_inner(
-            responses,
+            &mut responses,
             |r| r.request_id,
             |r| PendingResponse {
                 status: r.status,
@@ -290,14 +290,53 @@ impl BridgeCorrelation {
         );
     }
 
-    /// Complete a batch of responses grouped by shard, releasing each shard lock before `oneshot::send`.
-    pub fn complete_many(&self, responses: Vec<(u64, PendingResponse)>) {
+    /// Complete a batch of responses grouped by shard, draining `responses` while preserving
+    /// its allocation and releasing each shard lock before `oneshot::send`.
+    pub fn complete_many(&self, responses: &mut Vec<(u64, PendingResponse)>) {
         self.complete_many_inner(responses, |r| r.0, |r| r.1);
     }
 
     #[inline]
-    fn complete_many_inner<T, FId, FResp>(&self, responses: Vec<T>, get_id: FId, into_resp: FResp)
-    where
+    fn drain_shard_bucket(
+        &self,
+        shard_idx: usize,
+        items: impl IntoIterator<Item = (CorrelationId, PendingResponse)>,
+        ready: &mut Vec<(oneshot::Sender<PendingResponse>, PendingResponse)>,
+    ) {
+        ready.clear();
+        {
+            let mut slab = self.shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (cid, resp) in items {
+                if let Some(tx) = slab.take_completed(cid) {
+                    ready.push((tx, resp));
+                } else {
+                    debug!(
+                        id = cid.raw(),
+                        shard = shard_idx,
+                        "no pending bridge request for correlation ID"
+                    );
+                }
+            }
+        }
+        if !ready.is_empty() {
+            self.active_requests
+                .0
+                .fetch_sub(ready.len(), Ordering::Release);
+            for (tx, resp) in ready.drain(..) {
+                let _ = tx.send(resp);
+            }
+        }
+    }
+
+    #[inline]
+    fn complete_many_inner<T, FId, FResp>(
+        &self,
+        responses: &mut Vec<T>,
+        get_id: FId,
+        into_resp: FResp,
+    ) where
         FId: Fn(&T) -> u64,
         FResp: Fn(T) -> PendingResponse,
     {
@@ -305,9 +344,10 @@ impl BridgeCorrelation {
             return;
         }
         if responses.len() == 1 {
-            let item = responses.into_iter().next().unwrap();
-            let raw_id = get_id(&item);
-            let _ = self.complete(raw_id, into_resp(item));
+            if let Some(item) = responses.pop() {
+                let raw_id = get_id(&item);
+                let _ = self.complete(raw_id, into_resp(item));
+            }
             return;
         }
 
@@ -318,72 +358,28 @@ impl BridgeCorrelation {
         });
 
         if all_same_shard {
-            let mut ready: Vec<(oneshot::Sender<PendingResponse>, PendingResponse)> =
-                Vec::with_capacity(responses.len());
-            {
-                let mut slab = self.shards[first_shard]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for item in responses {
-                    let cid = CorrelationId::from_raw(get_id(&item));
-                    if let Some(tx) = slab.take_completed(cid) {
-                        ready.push((tx, into_resp(item)));
-                    } else {
-                        debug!(
-                            id = cid.raw(),
-                            shard = first_shard,
-                            "no pending bridge request for correlation ID"
-                        );
-                    }
-                }
-            }
-            if !ready.is_empty() {
-                self.active_requests
-                    .0
-                    .fetch_sub(ready.len(), Ordering::Release);
-                for (tx, resp) in ready {
-                    let _ = tx.send(resp);
-                }
-            }
+            let mut ready = Vec::with_capacity(responses.len());
+            self.drain_shard_bucket(
+                first_shard,
+                responses
+                    .drain(..)
+                    .map(|item| (CorrelationId::from_raw(get_id(&item)), into_resp(item))),
+                &mut ready,
+            );
             return;
         }
 
         let mut buckets: [Vec<(CorrelationId, PendingResponse)>; BRIDGE_SHARDS] =
             std::array::from_fn(|_| Vec::new());
-        for item in responses {
+        for item in responses.drain(..) {
             let cid = CorrelationId::from_raw(get_id(&item));
             buckets[cid.shard() & BRIDGE_SHARD_MASK].push((cid, into_resp(item)));
         }
 
-        let mut ready: Vec<(oneshot::Sender<PendingResponse>, PendingResponse)> = Vec::new();
+        let mut ready = Vec::new();
         for (shard_idx, bucket) in buckets.into_iter().enumerate() {
-            if bucket.is_empty() {
-                continue;
-            }
-            ready.clear();
-            {
-                let mut slab = self.shards[shard_idx]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for (cid, resp) in bucket {
-                    if let Some(tx) = slab.take_completed(cid) {
-                        ready.push((tx, resp));
-                    } else {
-                        debug!(
-                            id = cid.raw(),
-                            shard = shard_idx,
-                            "no pending bridge request for correlation ID"
-                        );
-                    }
-                }
-            }
-            if !ready.is_empty() {
-                self.active_requests
-                    .0
-                    .fetch_sub(ready.len(), Ordering::Release);
-                for (tx, resp) in ready.drain(..) {
-                    let _ = tx.send(resp);
-                }
+            if !bucket.is_empty() {
+                self.drain_shard_bucket(shard_idx, bucket, &mut ready);
             }
         }
     }
@@ -764,7 +760,7 @@ pub(super) mod tests {
         }
         assert_eq!(rejected_503, 8);
 
-        let resps = ok_ids
+        let mut resps = ok_ids
             .into_iter()
             .map(|id| {
                 (
@@ -778,7 +774,7 @@ pub(super) mod tests {
                 )
             })
             .collect();
-        corr.complete_many(resps);
+        corr.complete_many(&mut resps);
         assert_eq!(corr.in_flight(), 0);
     }
 
@@ -822,7 +818,7 @@ pub(super) mod tests {
                 stream_rx: None,
             },
         ));
-        corr.complete_many(single_batch);
+        corr.complete_many(&mut single_batch);
         assert_eq!(corr.in_flight(), 0);
         for mut rx in rxs_s0 {
             assert_eq!(rx.try_recv().unwrap().body.as_ref(), b"s0");
@@ -849,7 +845,7 @@ pub(super) mod tests {
             ));
             mixed_rxs.push((shard_idx, rx));
         }
-        corr.complete_many(mixed_batch);
+        corr.complete_many(&mut mixed_batch);
         assert_eq!(corr.in_flight(), 0);
         for (s, mut rx) in mixed_rxs {
             let resp = rx.try_recv().unwrap();

@@ -77,6 +77,12 @@ sources:
   - id: src-vertebra-http-src-dispatcher-shm-reader-rs
     resource: repo:src/rs/vertebra-http/src/dispatcher/shm_reader.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs)"
+  - id: src-vertebra-core-src-channel-mpmc-rs
+    resource: repo:src/rs/vertebra-core/src/channel/mpmc.rs::MpmcRing
+    title: "Waiter-gated MPMC futex counters and zero-alloc try_recv_batch"
+  - id: src-vertebra-core-src-transport-control-rs
+    resource: repo:src/rs/vertebra-core/src/transport/ring_pair/control.rs::ClosedStreamRing
+    title: "Mutex-serialized SPSC control ring for closed-stream notices"
   - id: src-vertebra-py-src-webtransport-rs
     resource: repo:src/rs/vertebra-py/src/webtransport.rs
     title: "Rust implementation module (src/rs/vertebra-py/src/webtransport.rs)"
@@ -90,7 +96,8 @@ sources:
 - `BatchBridge` delivers batched unary replies through `BatchResponseSink` (with owned `Vec<u8>` handoff via `ResponseSubmitter::submit_batch_flushed`), single replies through `ResponseSink`, `ResponseStreamFrame`s through `StreamSink`, pub/sub events through `PubSubSink`, and embedded WebTransport sessions through `WebTransportSink` [^src-vertebra-core-src-bridge-rs] [^src-vertebra-http-src-dispatcher-streams-rs] [^src-vertebra-py-src-transport-rs].
 - Python exposes `submit_stream_frame` and `max_stream_frame_payload` for chunked `VRE2` delivery across ASGI, RSGI, and native streaming handlers [^src-vertebra-py-src-transport-rs].
 - Unary and streaming responses share a 24-byte `VRE2` header. The little-endian fields are magic (`u32`), correlation ID (`u64`), status and flags (`u16` each), then header and body lengths (`u32` each) [^wire-frame].
-- The consumer always polls `small`. Active bits cover only the larger tiers [^wire-frame].
+- The consumer always polls `small` and reads `active_tier_mask` under a post-write `SeqCst` handshake for larger tiers [^wire-frame].
+- SPSC and MPMC rings gate futex wakeups behind waiter counters, `MpmcRing::try_recv_batch` returns an empty `Vec` without allocating when idle, and `ClosedStreamRing` serializes control-ring drains under a mutex [^src-vertebra-core-src-channel-mpmc-rs][^src-vertebra-core-src-transport-control-rs].
 <!-- truth: end -->
 
 Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode passes `InProcessRequest` snapshots through [`BatchBridge`](../../../../../src/rs/vertebra-core/src/bridge/mod.rs)[^src-vertebra-core-src-bridge-rs]; SHM mode serializes batches into per-worker [`RingPair`](../../../../../src/rs/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs] slots borrowed zero-copy on the Python side. [`Transport`](../../../../../src/rs/vertebra-core/src/transport/mod.rs)[^src-vertebra-core-src-transport-mod-rs] wraps both backends.
@@ -113,7 +120,7 @@ Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode p
 
 ## Per-Worker `RingPair` & Response Tiers (`ring_pair.rs`, `tiered_ring.rs`)
 
-- **Container-Aware Sizing**: `RingPairConfig::default()` allocates 256 x 64 KiB request slots (16 MiB) + 30 MiB response tiers (46 MiB/worker). `compact()` allocates 64 request slots (4 MiB) + 8 MiB response tiers (12 MiB/worker). `RingPairConfig::for_environment` auto-selects `compact()` when `VERTEBRA_SHM_PROFILE=compact`, cgroup `memory.max <= 1 GiB`, or `/dev/shm` headroom is below `max(128 MiB, workers * 48 MiB)`. Dekker `consumer_sleeping` handshakes (`ShmHeader` ABI v3) cut wake syscalls to near zero under load; overflow segments fall back to `/tmp/vtb-*` when `/dev/shm` is tight or `VERTEBRA_OVERFLOW_BACKEND=tmp`.
+- **Container-Aware Sizing & Futex Waiter Gating**: `RingPairConfig::default()` allocates 256 x 64 KiB request slots (16 MiB) + 30 MiB response tiers (46 MiB/worker). `compact()` allocates 64 request slots (4 MiB) + 8 MiB response tiers (12 MiB/worker). `RingPairConfig::for_environment` auto-selects `compact()` when `VERTEBRA_SHM_PROFILE=compact`, cgroup `memory.max <= 1 GiB`, or `/dev/shm` headroom is below `max(128 MiB, workers * 48 MiB)`. Waiter-gated SPSC and MPMC futex counters (`consumer_sleeping` / waiter counts in `ShmHeader` ABI v3) avoid wake syscalls when no consumer is parked; [`MpmcRing::try_recv_batch`](../../../../../src/rs/vertebra-core/src/channel/mpmc.rs)[^src-vertebra-core-src-channel-mpmc-rs] allocates zero buffers on an empty ring, and [`ClosedStreamRing`](../../../../../src/rs/vertebra-core/src/transport/ring_pair/control.rs)[^src-vertebra-core-src-transport-control-rs] serializes SPSC control-ring access under a mutex. Overflow segments fall back to `/tmp/vtb-*` when `/dev/shm` is tight or `VERTEBRA_OVERFLOW_BACKEND=tmp`.
 - **Response Tiers (`TieredRingSet` in [`tiered_ring.rs`](../../../../../src/rs/vertebra-core/src/tiered_ring.rs)[^src-vertebra-core-src-tiered-ring-rs])**:
 
 | Tier | Slot size | Slots |
@@ -123,7 +130,7 @@ Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode p
 | `large` | 256 KiB | 32 |
 | `xlarge` | 2 MiB | 8 |
 
-- **Tier Routing & `VROV` Overflow**: `select_ring_with_bit` chooses the smallest fitting tier. The reader always polls the small ring, so sending or draining a small frame leaves the activity mask untouched. Unary responses between 2 MiB and 64 MiB (`MAX_OVERFLOW_RESPONSE_SIZE`) spill to a one-shot named segment (`/vtb-rs-...`) with a `VROV` envelope in `small` (unlinked on drain); `> 64 MiB` returns `ResponseTooLarge`. Non-small sends set bits 1..3 in the small ring's `ShmHeader.active_flags` as hints. Readers also check the ring cursors before sleeping.
+- **Tier Routing, `active_tier_mask` & `VROV` Overflow**: `select_ring_with_bit` chooses the smallest fitting tier. The reader always polls `small`, so sending or draining a small frame leaves the activity mask untouched. Non-small sends set bits 1..3 in `ShmHeader.active_flags` after the slot write with `SeqCst` ordering; readers inspect `active_tier_mask()` before scanning larger tiers and recheck ring cursors before sleeping. Unary responses between 2 MiB and 64 MiB (`MAX_OVERFLOW_RESPONSE_SIZE`) spill to a one-shot named segment (`/vtb-rs-...`) with a `VROV` envelope in `small` (unlinked on drain); `> 64 MiB` returns `ResponseTooLarge`.
 - **Unary and streaming frames** use a 24-byte header (`RESPONSE_FRAME_MAGIC`, `correlation_id`, `status`, `flags`, `headers_len`, `body_len`) followed by compact headers and body, parsed zero-copy in `drain_with` / `drain_frames_with`.
 
 ## Native `VRE2` Stream Frames & Bounded Delivery
@@ -142,6 +149,8 @@ Provenance sources: [^src-vertebra-core-src-protocol-codec-rs].
 [^src-vertebra-core-src-protocol-codec-rs]: `src/rs/vertebra-core/src/protocol/codec.rs` — Rust implementation module (src/rs/vertebra-core/src/protocol/codec.rs).
 [^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport/mod.rs` — Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs).
 [^src-vertebra-http-src-dispatcher-shm-reader-rs]: `src/rs/vertebra-http/src/dispatcher/shm_reader.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs).
+[^src-vertebra-core-src-channel-mpmc-rs]: `src/rs/vertebra-core/src/channel/mpmc.rs::MpmcRing` — Waiter-gated MPMC futex counters and zero-alloc `try_recv_batch`.
+[^src-vertebra-core-src-transport-control-rs]: `src/rs/vertebra-core/src/transport/ring_pair/control.rs::ClosedStreamRing` — Mutex-serialized SPSC control ring for closed-stream notices.
 [^src-vertebra-py-src-webtransport-rs]: `src/rs/vertebra-py/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-py/src/webtransport.rs).
 [^src-vertebra-http-src-dispatcher-streams-rs]: `src/rs/vertebra-http/src/dispatcher/streams.rs` — Bounded native response delivery and worker lifecycle cleanup.
 [^wire-node]: `src/rs/vertebra-core/src/transport/node.rs::TransportNode` — Request descriptor and method tags.

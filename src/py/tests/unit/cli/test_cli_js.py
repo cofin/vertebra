@@ -762,3 +762,25 @@ def test_js_add_and_remove_handle_multiline_dependencies_arrays(
     assert js_after_remove["dev-dependencies"] == ["vitest@3"]
     assert js_after_remove["tsconfig"] == "tsconfig.app.json"
     assert js_after_remove["tsgo_version"] == "7.0.0"
+
+
+def test_js_add_atomic_write_preserves_pyproject_on_crash(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb js add`` leaves pyproject.toml intact and removes stray temp files on write crash."""
+    pyproject = tmp_path / "pyproject.toml"
+    original = '[project]\nname = "atomic-js"\n\n[tool.vertebra.js]\ndependencies = ["react@19"]\n'
+    pyproject.write_text(original, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    def _fail_replace(_self: Path, _target: object) -> Path:
+        msg = "simulated crash"
+        raise OSError(msg)
+
+    monkeypatch.setattr(Path, "replace", _fail_replace)
+    res = runner.invoke(cli, ["js", "add", "zod@3"])
+    assert res.exit_code != 0
+    assert pyproject.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob("*.tmp")) == []

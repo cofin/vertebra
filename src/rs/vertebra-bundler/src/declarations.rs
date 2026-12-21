@@ -8,7 +8,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 /// Fast `.d.ts` declaration generator powered by `oxc_parser` AST analysis.
-#[pyclass(immutable_type)]
+#[pyclass(frozen, immutable_type)]
 #[derive(Clone, Debug, Default)]
 pub struct TypeDeclarationGenerator {
     strip_internal: bool,
@@ -83,7 +83,10 @@ impl TypeDeclarationGenerator {
                             let span = member.span();
                             let member_raw = &source_text[span.start as usize..span.end as usize];
 
-                            let prefix_start = (span.start as usize).saturating_sub(40);
+                            let mut prefix_start = (span.start as usize).saturating_sub(40);
+                            while prefix_start > 0 && !source_text.is_char_boundary(prefix_start) {
+                                prefix_start -= 1;
+                            }
                             let surrounding = &source_text[prefix_start..span.end as usize];
                             if self.strip_internal && surrounding.contains("@internal") {
                                 continue;
@@ -199,5 +202,26 @@ export interface User {
         assert!(dts.contains("export interface User"));
         assert!(dts.contains("id: number;"));
         assert!(!dts.contains("secret: string;"));
+    }
+
+    #[test]
+    fn test_emit_dts_multibyte_utf8_prefix_never_panics() {
+        let generator = TypeDeclarationGenerator::new(true);
+        let src = r#"
+export interface Localized {
+  /** 日本語のコメント説明文テスト */
+  title: string;
+  /** 日本語の説明コメント @internal */
+  hiddenToken: string;
+}
+"#;
+        let dts = generator.emit_dts("i18n.ts", src).unwrap();
+        assert!(dts.contains("export interface Localized"));
+        assert!(dts.contains("title: string;"));
+        assert!(!dts.contains("hiddenToken: string;"));
+
+        let keep_internal = TypeDeclarationGenerator::new(false);
+        let full_dts = keep_internal.emit_dts("i18n.ts", src).unwrap();
+        assert!(full_dts.contains("hiddenToken: string;"));
     }
 }

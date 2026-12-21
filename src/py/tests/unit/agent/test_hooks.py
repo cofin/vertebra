@@ -1,8 +1,10 @@
 """Unit tests for RuntimeHook protocol, BaseRuntimeHook, and built-in hooks."""
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from typing import Any
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, cast
 
 import msgspec
 import pytest
@@ -761,3 +763,35 @@ async def test_model_consult_tool_scopes_budget_per_turn() -> None:
         assert len(recorded_questions) == 2
     finally:
         await consult_wrapper.aclose()
+
+
+def test_model_consult_tool_scoped_counts_thread_safe() -> None:
+    """Concurrent threads calling ModelConsultTool._try_consume stay race-free and enforce shared-key budgets."""
+    consult = ModelConsultTool(cast("Any", object()), max_consultations=100)
+    barrier = threading.Barrier(4, timeout=5.0)
+
+    def _worker(worker_idx: int) -> None:
+        barrier.wait(timeout=5.0)
+        for idx in range(50):
+            ctx = AgentContext(turn_id=f"turn-{worker_idx}-{idx}")
+            assert consult._try_consume(ctx) == (True, 1)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for fut in [pool.submit(_worker, idx) for idx in range(4)]:
+            fut.result(timeout=5.0)
+
+    shared_consult = ModelConsultTool(cast("Any", object()), max_consultations=3)
+    shared_ctx = AgentContext(turn_id="shared-turn")
+    shared_barrier = threading.Barrier(8, timeout=5.0)
+
+    def _compete(_idx: int) -> tuple[bool, int]:
+        shared_barrier.wait(timeout=5.0)
+        return shared_consult._try_consume(shared_ctx)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(_compete, range(8), timeout=5.0))
+
+    allowed = sorted(used for ok, used in outcomes if ok)
+    denied = [used for ok, used in outcomes if not ok]
+    assert allowed == [1, 2, 3]
+    assert denied == [3, 3, 3, 3, 3]

@@ -7,7 +7,7 @@ from vertebra.extensions.broker.errors import LeaseQuarantinedError
 if TYPE_CHECKING:
     from types import TracebackType
 
-    from vertebra.extensions.broker.transport import AsyncBrokerTransport, _BaseBrokerTransport
+    from vertebra.extensions.broker.transport import AsyncBrokerTransport
 
 __all__ = (
     "AsyncBrokerLeaseSource",
@@ -21,12 +21,7 @@ __all__ = (
 class SyncBrokerLeaseSource(Protocol):
     """Protocol for synchronous shared-memory broker lease acquisition and quarantine."""
 
-    def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> Any:
+    def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> Any:
         """Acquire a leased connection slot for ``bind_key`` and ``worker_id``."""
 
     def quarantine(self, lease: Any, /) -> None:
@@ -37,12 +32,7 @@ class SyncBrokerLeaseSource(Protocol):
 class AsyncBrokerLeaseSource(Protocol):
     """Protocol for asynchronous shared-memory broker lease acquisition and quarantine."""
 
-    async def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> Any:
+    async def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> Any:
         """Acquire a leased connection slot asynchronously for ``bind_key`` and ``worker_id``."""
 
     async def quarantine(self, lease: Any, /) -> Any:
@@ -69,6 +59,8 @@ class _BaseConnectionLease:
         "ttl_ns",
         "worker_id",
     )
+
+    _transport: Any
 
     def __init__(
         self,
@@ -120,36 +112,34 @@ class _BaseConnectionLease:
         """Whether an explicit transaction is currently bound to this lease."""
         return self._in_transaction
 
-
-class SyncConnectionLease(_BaseConnectionLease):
-    """Synchronous connection lease context manager."""
-
-    _transport: "_BaseBrokerTransport | None"
-
-    def renew(self) -> None:
-        """Renew the active lease TTL heartbeat for this lease generation."""
+    def _require_not_quarantined(self, message: str) -> None:
         if self._quarantined:
-            raise LeaseQuarantinedError(
-                self.slot_index,
-                self.generation,
-                "quarantined lease cannot be renewed",
-            )
+            raise LeaseQuarantinedError(self.slot_index, self.generation, message)
+
+    def _renew_common(self) -> None:
+        self._require_not_quarantined("quarantined lease cannot be renewed")
         if self._released or self._transport is None:
             raise RuntimeError("cannot renew a released or detached lease")
         self._transport._renew_impl(self)
 
-    def release(self) -> None:
-        """Release the connection lease."""
-        if self._quarantined:
-            raise LeaseQuarantinedError(
-                self.slot_index,
-                self.generation,
-                "quarantined lease cannot be released without disposal",
-            )
+    def _release_sync_common(self) -> None:
+        self._require_not_quarantined("quarantined lease cannot be released without disposal")
         if not self._released:
             if self._transport is not None:
                 self._transport._release_impl(self.lease_id)
             self._released = True
+
+
+class SyncConnectionLease(_BaseConnectionLease):
+    """Synchronous connection lease context manager."""
+
+    def renew(self) -> None:
+        """Renew the active lease TTL heartbeat for this lease generation."""
+        self._renew_common()
+
+    def release(self) -> None:
+        """Release the connection lease."""
+        self._release_sync_common()
 
     def __enter__(self) -> "SyncConnectionLease":
         return self
@@ -171,24 +161,11 @@ class AsyncConnectionLease(_BaseConnectionLease):
 
     async def renew(self) -> None:
         """Renew the active lease TTL heartbeat asynchronously for this lease generation."""
-        if self._quarantined:
-            raise LeaseQuarantinedError(
-                self.slot_index,
-                self.generation,
-                "quarantined lease cannot be renewed",
-            )
-        if self._released or self._transport is None:
-            raise RuntimeError("cannot renew a released or detached lease")
-        self._transport._renew_impl(self)
+        self._renew_common()
 
     async def release(self) -> None:
         """Release the connection lease asynchronously."""
-        if self._quarantined:
-            raise LeaseQuarantinedError(
-                self.slot_index,
-                self.generation,
-                "quarantined lease cannot be released without disposal",
-            )
+        self._require_not_quarantined("quarantined lease cannot be released without disposal")
         if not self._released:
             if self._transport is not None:
                 await self._transport.release(self.lease_id)
@@ -196,16 +173,7 @@ class AsyncConnectionLease(_BaseConnectionLease):
 
     def release_sync(self) -> None:
         """Release the connection lease synchronously from non-greenlet teardown paths."""
-        if self._quarantined:
-            raise LeaseQuarantinedError(
-                self.slot_index,
-                self.generation,
-                "quarantined lease cannot be released without disposal",
-            )
-        if not self._released:
-            if self._transport is not None:
-                self._transport._release_impl(self.lease_id)
-            self._released = True
+        self._release_sync_common()
 
     async def __aenter__(self) -> "AsyncConnectionLease":
         return self

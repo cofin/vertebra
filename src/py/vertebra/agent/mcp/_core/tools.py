@@ -7,7 +7,7 @@ import inspect
 import logging
 import secrets
 import types
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Final, NoReturn, Union, cast, get_args, get_origin
 
 import msgspec
@@ -449,18 +449,28 @@ class ToolHandlers(CoreBase):
             )
         if target_tool._expects_mcp_context:
             exec_ctx = self._ensure_mcp_context(exec_ctx)
+
+        def _finalize_output(raw_value: Any) -> dict[str, Any]:
+            return self._format_and_validate_tool_output(target_tool, tool_name, raw_value)
+
         with self.telemetry.span_tool(tool_name, call_id):
             try:
-                raw_result = await self._invoke_tool_with_di(target_tool, resolved_arguments, exec_ctx, caller)
+                outcome = await self._invoke_tool_with_di(
+                    target_tool,
+                    resolved_arguments,
+                    exec_ctx,
+                    caller,
+                    finalize_result=_finalize_output,
+                )
                 rounds = 0
-                while isinstance(raw_result, MCPInputRequired):
+                while isinstance(outcome, MCPInputRequired):
                     self._ensure_continuation_allowed(allow_continuation)
-                    if not stateless and self._has_stateful_request_channel(caller) and raw_result.input_requests:
+                    if not stateless and self._has_stateful_request_channel(caller) and outcome.input_requests:
                         rounds += 1
                         self._check_stateful_input_rounds(rounds)
                         fulfilled = await self._fulfill_stateful_input_requests(
                             caller,
-                            raw_result,
+                            outcome,
                             timeout_s=self.config.confirmation_timeout_seconds,
                         )
                         if self._is_confirmation_continuation(fulfilled):
@@ -495,31 +505,17 @@ class ToolHandlers(CoreBase):
                             )
                         if target_tool._expects_mcp_context:
                             exec_ctx = self._ensure_mcp_context(exec_ctx)
-                        raw_result = await self._invoke_tool_with_di(target_tool, resolved_arguments, exec_ctx, caller)
+                        outcome = await self._invoke_tool_with_di(
+                            target_tool,
+                            resolved_arguments,
+                            exec_ctx,
+                            caller,
+                            finalize_result=_finalize_output,
+                        )
                         continue
-                    bound_required = self._bind_confirmation_state(raw_result, tool_name, resolved_arguments, caller)
+                    bound_required = self._bind_confirmation_state(outcome, tool_name, resolved_arguments, caller)
                     return await self._issue_continuation("tools/call", params, caller, bound_required)
-                result = self._format_tool_output(raw_result, is_error=False)
-                output_schema = target_tool.output_schema
-                if (
-                    isinstance(output_schema, Mapping)
-                    and output_schema.get("type") == "object"
-                    and not result.get("isError")
-                    and not isinstance(
-                        raw_result,
-                        (ToolCallOutput, TextContent, BlobContent, ResourceLinkContent, EmbeddedResourceContent),
-                    )
-                    and not isinstance(result.get("structuredContent"), dict)
-                ):
-                    result = {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": f"Tool '{tool_name}' output does not match declared object outputSchema",
-                            }
-                        ],
-                        "isError": True,
-                    }
+                result = cast("dict[str, Any]", outcome)
                 projection_ctx = exec_ctx if exec_ctx is not None else caller
                 if projection_ctx is not None and active_bindings:
                     result = await self._project_tool_result(active_bindings, tool_name, result, projection_ctx)
@@ -588,30 +584,74 @@ class ToolHandlers(CoreBase):
             forked.metadata[CONFIRMED_ACTION_CONTEXT_KEY] = confirmed_action
         return forked
 
+    def _format_and_validate_tool_output(
+        self,
+        target_tool: "Tool",
+        tool_name: str,
+        raw_result: Any,
+    ) -> dict[str, Any]:
+        """Format ``raw_result`` and validate declared object ``outputSchema`` compliance."""
+        result = self._format_tool_output(raw_result, is_error=False)
+        output_schema = target_tool.output_schema
+        if (
+            isinstance(output_schema, Mapping)
+            and output_schema.get("type") == "object"
+            and not result.get("isError")
+            and not isinstance(
+                raw_result,
+                (ToolCallOutput, TextContent, BlobContent, ResourceLinkContent, EmbeddedResourceContent),
+            )
+            and not isinstance(result.get("structuredContent"), dict)
+        ):
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"Tool '{tool_name}' output does not match declared object outputSchema",
+                    }
+                ],
+                "isError": True,
+            }
+        return result
+
+    @staticmethod
+    def _finalize_di_outcome(
+        raw_result: Any,
+        finalize_result: Callable[[Any], dict[str, Any]] | None,
+        *contexts: DIContext,
+    ) -> Any:
+        if isinstance(raw_result, MCPInputRequired) or finalize_result is None:
+            return raw_result
+        formatted = finalize_result(raw_result)
+        if formatted.get("isError"):
+            for ctx in contexts:
+                ctx.response_status = 500
+        return formatted
+
     async def _invoke_tool_with_di(
         self,
         target_tool: "Tool",
         arguments: dict[str, Any],
         exec_ctx: AgentContext | None,
         caller: AgentContext | None,
+        *,
+        finalize_result: Callable[[Any], dict[str, Any]] | None = None,
     ) -> Any:
         """Invoke ``target_tool`` with request/handler-scoped native DI and LIFO teardown when bindings exist."""
         eff_registry = self._di_registry
         if eff_registry is None:
-            return await self._invoke_with_context(target_tool.call, exec_ctx, caller, arguments, context=exec_ctx)
+            raw_result = await self._invoke_with_context(
+                target_tool.call, exec_ctx, caller, arguments, context=exec_ctx
+            )
+            return self._finalize_di_outcome(raw_result, finalize_result)
 
         mcp_registry = self._get_mcp_di_registry(eff_registry)
-        bindings = mcp_registry.resolve_callable_bindings(
-            target_tool.fn, signature=target_tool.signature, hints=target_tool.resolved_hints
-        )
-        di_bindings = [
-            binding
-            for binding in bindings
-            if not binding.is_variadic
-            and (binding.marker is not None or unwrap_optional_type(binding.annotation) in (DIRegistry, DIContext))
-        ]
+        di_bindings, has_app_scope = self._resolve_cached_tool_di_bindings(target_tool, mcp_registry)
         if not di_bindings:
-            return await self._invoke_with_context(target_tool.call, exec_ctx, caller, arguments, context=exec_ctx)
+            raw_result = await self._invoke_with_context(
+                target_tool.call, exec_ctx, caller, arguments, context=exec_ctx
+            )
+            return self._finalize_di_outcome(raw_result, finalize_result)
 
         for binding in di_bindings:
             if binding.name in arguments:
@@ -622,11 +662,7 @@ class ToolHandlers(CoreBase):
                 )
 
         parent_app_ctx = self._app_di_context
-        if (
-            parent_app_ctx is None
-            and "app" in mcp_registry.scopes
-            and any(provider.scope == "app" for provider in mcp_registry.providers.values())
-        ):
+        if parent_app_ctx is None and has_app_scope:
             parent_app_ctx = self._get_or_create_owned_app_di_context(mcp_registry)
 
         request_seeds: dict[DependencyKey, Any] = {}
@@ -657,7 +693,7 @@ class ToolHandlers(CoreBase):
                 resolved_deps = await self._resolve_tool_di_kwargs(
                     target_tool.name, di_bindings, mcp_registry, handler_ctx
                 )
-                return await self._invoke_with_context(
+                raw_result = await self._invoke_with_context(
                     target_tool.call,
                     exec_ctx,
                     caller,
@@ -665,6 +701,7 @@ class ToolHandlers(CoreBase):
                     context=exec_ctx,
                     resolved_dependencies=resolved_deps,
                 )
+                return self._finalize_di_outcome(raw_result, finalize_result, request_ctx, handler_ctx)
         if "request" in mcp_registry.scopes:
             async with DIContext(
                 mcp_registry,
@@ -676,7 +713,7 @@ class ToolHandlers(CoreBase):
                 resolved_deps = await self._resolve_tool_di_kwargs(
                     target_tool.name, di_bindings, mcp_registry, request_ctx
                 )
-                return await self._invoke_with_context(
+                raw_result = await self._invoke_with_context(
                     target_tool.call,
                     exec_ctx,
                     caller,
@@ -684,12 +721,13 @@ class ToolHandlers(CoreBase):
                     context=exec_ctx,
                     resolved_dependencies=resolved_deps,
                 )
+                return self._finalize_di_outcome(raw_result, finalize_result, request_ctx)
         innermost_scope = mcp_registry.scopes[-1]
         if parent_app_ctx is not None and parent_app_ctx.scope == innermost_scope:
             resolved_deps = await self._resolve_tool_di_kwargs(
                 target_tool.name, di_bindings, mcp_registry, parent_app_ctx
             )
-            return await self._invoke_with_context(
+            raw_result = await self._invoke_with_context(
                 target_tool.call,
                 exec_ctx,
                 caller,
@@ -697,6 +735,7 @@ class ToolHandlers(CoreBase):
                 context=exec_ctx,
                 resolved_dependencies=resolved_deps,
             )
+            return self._finalize_di_outcome(raw_result, finalize_result)
         async with DIContext(
             mcp_registry,
             innermost_scope,
@@ -704,7 +743,7 @@ class ToolHandlers(CoreBase):
             allow_lazy_seeds=True,
         ) as active_ctx:
             resolved_deps = await self._resolve_tool_di_kwargs(target_tool.name, di_bindings, mcp_registry, active_ctx)
-            return await self._invoke_with_context(
+            raw_result = await self._invoke_with_context(
                 target_tool.call,
                 exec_ctx,
                 caller,
@@ -712,6 +751,34 @@ class ToolHandlers(CoreBase):
                 context=exec_ctx,
                 resolved_dependencies=resolved_deps,
             )
+            return self._finalize_di_outcome(raw_result, finalize_result, active_ctx)
+
+    def _resolve_cached_tool_di_bindings(
+        self,
+        target_tool: "Tool",
+        mcp_registry: DIRegistry,
+    ) -> tuple[tuple[DependencyBinding, ...], bool]:
+        cache_key = (target_tool, mcp_registry)
+        provider_count = len(mcp_registry.providers)
+        with self._di_lock:
+            cached = self._tool_di_bindings_cache.get(cache_key)
+            if cached is not None and cached[0] == provider_count:
+                return cached[1], cached[2]
+        bindings = mcp_registry.resolve_callable_bindings(
+            target_tool.fn, signature=target_tool.signature, hints=target_tool.resolved_hints
+        )
+        di_bindings = tuple(
+            binding
+            for binding in bindings
+            if not binding.is_variadic
+            and (binding.marker is not None or unwrap_optional_type(binding.annotation) in (DIRegistry, DIContext))
+        )
+        has_app_scope = "app" in mcp_registry.scopes and any(
+            provider.scope == "app" for provider in mcp_registry.providers.values()
+        )
+        with self._di_lock:
+            self._tool_di_bindings_cache[cache_key] = (provider_count, di_bindings, has_app_scope)
+        return di_bindings, has_app_scope
 
     def _get_mcp_di_registry(self, registry: DIRegistry) -> DIRegistry:
         if registry.is_frozen and ("request" not in registry.scopes or AgentContext in registry.providers):
@@ -727,6 +794,7 @@ class ToolHandlers(CoreBase):
                 derived.register_seed(AgentContext, scope="request")
             derived.freeze()
             self._mcp_di_registry_cache[registry] = (provider_count, is_frozen, derived)
+            self._tool_di_bindings_cache.clear()
             return derived
 
     def _get_or_create_owned_app_di_context(self, registry: DIRegistry) -> DIContext:
@@ -741,7 +809,7 @@ class ToolHandlers(CoreBase):
     @staticmethod
     async def _resolve_tool_di_kwargs(
         tool_name: str,
-        di_bindings: list[DependencyBinding],
+        di_bindings: Sequence[DependencyBinding],
         mcp_registry: DIRegistry,
         active_ctx: DIContext,
     ) -> dict[str, Any]:

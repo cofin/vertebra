@@ -10,8 +10,8 @@ import warnings
 from collections.abc import AsyncIterator, Callable, Generator, Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
+from types import SimpleNamespace, get_original_bases
+from typing import Any, get_args
 
 import click
 import pytest
@@ -53,6 +53,8 @@ from vertebra.agent.workflow_store import CacheWorkflowCheckpointStore
 from vertebra.build import BuildOrchestrator
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cli import litestar as litestar_cli_mod
+from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
+from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
 from vertebra.extensions.litestar import (
     MemoryStore,
     ObjectKVStore,
@@ -65,7 +67,7 @@ from vertebra.extensions.litestar import (
 from vertebra.extensions.litestar.agent import on_litestar_app_init
 from vertebra.extensions.litestar.channels import ChannelsBackend, create_channels_plugin
 from vertebra.extensions.litestar.mcp import create_mcp_plugin
-from vertebra.extensions.litestar.store import RedisStore, ValkeyStore
+from vertebra.extensions.litestar.store import RedisStore, ValkeyStore, _RedisStoreImpl, _ValkeyStoreImpl
 from vertebra.server.channels import ChannelBus
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.protocols.asgi.runner import AsgiRunner
@@ -900,10 +902,16 @@ async def test_valkey_and_redis_store_operations_isolation_and_invalidation(
     url = resp3_server.valkey_url if store_kind == "valkey" else resp3_server.redis_url
     store_cls = ValkeyStore if store_kind == "valkey" else RedisStore
 
-    store1 = store_cls.from_url(url, key_prefix="tenant1")
+    store1: ValkeyStore | RedisStore = (
+        ValkeyStore(config_or_url=ValkeyConfig.from_url(url), key_prefix="tenant1")
+        if store_kind == "valkey"
+        else RedisStore(config_or_url=RedisConfig.from_url(url), key_prefix="tenant1")
+    )
     store2 = store_cls.from_url(url, key_prefix="tenant2")
 
     assert isinstance(store1, litestar_base_store)
+    assert get_args(get_original_bases(_ValkeyStoreImpl)[0]) == (AsyncValkeyDriver, ValkeyConfig)
+    assert get_args(get_original_bases(_RedisStoreImpl)[0]) == (AsyncRedisDriver, RedisConfig)
 
     try:
         await store1.set("session", b"token-123", expires_in=30)

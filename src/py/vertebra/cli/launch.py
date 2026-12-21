@@ -1,6 +1,9 @@
 """Server environment assembly for CLI run and dev commands."""
 
+import contextlib
 import os
+import secrets
+import stat
 import sys
 import sysconfig
 from collections.abc import Callable, Mapping
@@ -27,10 +30,50 @@ __all__ = (
     "parse_lane_concurrency_map",
     "resolve_worker_lanes",
     "server_options",
+    "write_text_atomic",
 )
 
 TLS_PROFILE_CHOICES: Final = ("compatible", "strict")
 """Values accepted by ``--tls-profile`` and ``VERTEBRA_TLS_PROFILE``."""
+
+
+def write_text_atomic(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    """Atomically write ``text`` to ``path`` via a same-directory temporary file and ``Path.replace``.
+
+    Preserves the permission bits of an existing target file; new files are created with mode
+    ``0o666`` masked by the process umask without mutating the process-global umask.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        existing_mode: int | None = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        existing_mode = None
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+    create_mode = 0o600 if existing_mode is not None else 0o666
+    for _ in range(16):
+        tmp_path = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(tmp_path, open_flags, create_mode)
+        except FileExistsError:
+            continue
+        break
+    else:
+        msg = f"Failed to allocate a unique temporary file for {path}"
+        raise FileExistsError(msg)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as handle:
+            handle.write(text)
+            handle.flush()
+            if existing_mode is not None and hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), existing_mode)
+            os.fsync(handle.fileno())
+        if existing_mode is not None and not hasattr(os, "fchmod"):
+            tmp_path.chmod(existing_mode)
+        tmp_path.replace(path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 def export_tls_profile(env: dict[str, str], tls_profile: str, *, cert_option: str, key_option: str) -> None:

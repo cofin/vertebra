@@ -43,12 +43,16 @@ __all__ = (
     "apply_before_send_sync",
     "apply_direct_before_send_async",
     "apply_direct_before_send_sync",
+    "apply_observation_before_send_async",
+    "apply_observation_before_send_sync",
     "classify_exception_logging",
     "handle_exception_async",
     "handle_exception_sync",
     "has_async_direct_before_send",
+    "is_observation_before_send",
     "log",
     "log_exception_event",
+    "mark_observation_before_send",
     "prepare_response_coercer",
 )
 
@@ -57,6 +61,8 @@ type ExceptionLogMode = Literal["none", "summary", "traceback"]
 log = logging.getLogger("vertebra.server.exceptions")
 
 _LOG_TRACEBACK_ATTR: Final[str] = "__vertebra_log_traceback__"
+_OBSERVATION_BEFORE_SEND_ATTR: Final[str] = "__vertebra_observation_only__"
+_OBSERVATION_EMITS_HEADERS_ATTR: Final[str] = "__vertebra_observation_emits_headers__"
 _NOTIFIED_LOCK: Final[threading.Lock] = threading.Lock()
 _NOTIFIED_EXCEPTIONS: weakref.WeakSet[BaseException] = weakref.WeakSet()
 _PREPARED_COERCERS: Final[WeakIdentityCache[bool, bool]] = WeakIdentityCache()
@@ -65,6 +71,34 @@ _IN_EXCEPTION_DISPATCH: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_vertebra_in_exception_dispatch",
     default=False,
 )
+
+
+def mark_observation_before_send[F: Callable[..., Any]](hook: F, *, emits_headers: bool = False) -> F:
+    """Tag a ``before_send`` hook as observation-only so native batch fast paths stay enabled.
+
+    Args:
+        hook: The ``before_send`` hook callable to mark.
+        emits_headers: Whether ``hook.on_direct_submit`` can return compact binary header bytes.
+
+    Returns:
+        The tagged ``hook`` instance.
+
+    Raises:
+        TypeError: If ``hook`` does not define a callable ``on_direct_submit`` method.
+    """
+    if not callable(getattr(hook, "on_direct_submit", None)):
+        msg = "Observation-only before_send hooks must define a callable on_direct_submit(request, status) method"
+        raise TypeError(msg)
+    if not getattr(hook, _OBSERVATION_BEFORE_SEND_ATTR, False):
+        setattr(hook, _OBSERVATION_BEFORE_SEND_ATTR, True)
+    if emits_headers and not getattr(hook, _OBSERVATION_EMITS_HEADERS_ATTR, False):
+        setattr(hook, _OBSERVATION_EMITS_HEADERS_ATTR, True)
+    return hook
+
+
+def is_observation_before_send(hook: Any) -> bool:
+    """Return True when ``hook`` is tagged as an observation-only ``before_send`` hook."""
+    return bool(getattr(hook, _OBSERVATION_BEFORE_SEND_ATTR, False))
 
 
 class ExceptionDispatchContext(msgspec.Struct, frozen=True):
@@ -79,9 +113,33 @@ class ExceptionDispatchContext(msgspec.Struct, frozen=True):
     has_async_before_send: bool = False
     has_async_exception_hooks: bool = False
     has_custom_pipeline: bool = False
+    mutating_before_send: tuple[BeforeSendHookHandler, ...] = ()
+    observation_before_send: tuple[BeforeSendHookHandler, ...] = ()
+    has_mutating_before_send: bool = False
+    has_observation_before_send: bool = False
+    has_header_emitting_observation_before_send: bool = False
+    has_async_observation_before_send: bool = False
 
     def __post_init__(self) -> None:
-        async_before = any(_is_async_callable(hook) for hook in self.before_send)
+        mutating: list[BeforeSendHookHandler] = []
+        observation: list[BeforeSendHookHandler] = []
+        for hook in self.before_send:
+            if is_observation_before_send(hook):
+                observation.append(hook)
+            else:
+                mutating.append(hook)
+        mutating_tuple = tuple(mutating)
+        observation_tuple = tuple(observation)
+        has_mutating = bool(mutating_tuple)
+        has_observation = bool(observation_tuple)
+        has_header_emitting_obs = any(
+            bool(getattr(hook, _OBSERVATION_EMITS_HEADERS_ATTR, False)) for hook in observation_tuple
+        )
+        has_async_obs = any(
+            _is_async_callable(getattr(hook, "on_direct_submit", hook)) or _is_async_callable(hook)
+            for hook in observation_tuple
+        )
+        async_before = has_async_obs or any(_is_async_callable(hook) for hook in mutating_tuple)
         async_exc = (
             async_before
             or any(_is_async_callable(handler) for handler in self.exception_handlers.values())
@@ -91,10 +149,17 @@ class ExceptionDispatchContext(msgspec.Struct, frozen=True):
         custom = bool(
             self.exception_handlers
             or self.after_exception
-            or self.before_send
+            or has_mutating
+            or has_async_obs
             or self.debug
             or self.error_handler is not None
         )
+        msgspec.structs.force_setattr(self, "mutating_before_send", mutating_tuple)
+        msgspec.structs.force_setattr(self, "observation_before_send", observation_tuple)
+        msgspec.structs.force_setattr(self, "has_mutating_before_send", has_mutating)
+        msgspec.structs.force_setattr(self, "has_observation_before_send", has_observation)
+        msgspec.structs.force_setattr(self, "has_header_emitting_observation_before_send", has_header_emitting_obs)
+        msgspec.structs.force_setattr(self, "has_async_observation_before_send", has_async_obs)
         msgspec.structs.force_setattr(self, "has_async_before_send", async_before)
         msgspec.structs.force_setattr(self, "has_async_exception_hooks", async_exc)
         msgspec.structs.force_setattr(self, "has_custom_pipeline", custom)
@@ -109,7 +174,12 @@ class ExceptionDispatchContext(msgspec.Struct, frozen=True):
             and not route_ctx.type_encoders
         ):
             return self
-        if not self.has_custom_pipeline and not self.type_encoders and route_ctx.error_handler is None:
+        if (
+            not self.has_custom_pipeline
+            and not self.has_observation_before_send
+            and not self.type_encoders
+            and route_ctx.error_handler is None
+        ):
             return route_ctx
         merged_handlers: Mapping[int | type[Exception], ExceptionHandler] = (
             {**self.exception_handlers, **route_ctx.exception_handlers}
@@ -305,6 +375,70 @@ async def apply_direct_before_send_async(
     return current
 
 
+def apply_observation_before_send_sync(
+    request: "Request | _AsyncErrorStub",
+    status: int,
+    hooks: Sequence[BeforeSendHookHandler],
+) -> bytes | None:
+    """Invoke observation-only ``before_send`` hooks without allocating a ``Response``.
+
+    Calls each hook's unified ``on_direct_submit(request, status)`` callback and concatenates
+    any returned compact binary header bytes for ``submit_batch_raw``.
+    """
+    if not hooks:
+        return None
+    single_header: bytes | None = None
+    header_chunks: list[bytes] | None = None
+    for hook in hooks:
+        result = cast("Any", hook).on_direct_submit(request, status)
+        if result is None:
+            continue
+        if type(result) is not bytes and inspect.isawaitable(result):
+            result = _resolve_sync_awaitable(result, "before_send observation hook")
+        if isinstance(result, bytes) and result:
+            if single_header is None:
+                single_header = result
+            elif header_chunks is None:
+                header_chunks = [single_header, result]
+            else:
+                header_chunks.append(result)
+    if header_chunks is not None:
+        return b"".join(header_chunks)
+    return single_header
+
+
+async def apply_observation_before_send_async(
+    request: "Request | _AsyncErrorStub",
+    status: int,
+    hooks: Sequence[BeforeSendHookHandler],
+) -> bytes | None:
+    """Invoke observation-only ``before_send`` hooks asynchronously without allocating a ``Response``.
+
+    Calls each hook's unified ``on_direct_submit(request, status)`` callback and concatenates
+    any returned compact binary header bytes for ``submit_batch_raw``.
+    """
+    if not hooks:
+        return None
+    single_header: bytes | None = None
+    header_chunks: list[bytes] | None = None
+    for hook in hooks:
+        result = cast("Any", hook).on_direct_submit(request, status)
+        if result is None:
+            continue
+        if type(result) is not bytes and inspect.isawaitable(result):
+            result = await result
+        if isinstance(result, bytes) and result:
+            if single_header is None:
+                single_header = result
+            elif header_chunks is None:
+                header_chunks = [single_header, result]
+            else:
+                header_chunks.append(result)
+    if header_chunks is not None:
+        return b"".join(header_chunks)
+    return single_header
+
+
 def handle_exception_sync(
     exc: Exception,
     request: "Request | _AsyncErrorStub",
@@ -315,21 +449,9 @@ def handle_exception_sync(
     run_before_send: bool = True,
 ) -> Any:
     """Resolve an exception synchronously, log once per policy, and run after_exception and before_send hooks."""
-    resolved_ctx = ctx if ctx is not None else _DEFAULT_CONTEXT
-    collapsed = _collapse_exception_group(exc)
-    if not isinstance(collapsed, Exception):
-        raise collapsed
-    if _IN_EXCEPTION_DISPATCH.get():
-        method, path, request_id, trace_suffix = _extract_request_context(request)
-        logger.error(
-            "Re-entrant exception during exception handling in %s %s -> 500 [request_id=%s%s]",
-            method,
-            path,
-            request_id,
-            trace_suffix,
-            exc_info=(type(collapsed), collapsed, collapsed.__traceback__),
-        )
-        return _safe_fallback_500(request, collapsed, debug=resolved_ctx.debug, logger=logger)
+    resolved_ctx, reentrant_fallback = _enter_exception_dispatch(exc, request, ctx, logger=logger)
+    if reentrant_fallback is not None:
+        return reentrant_fallback
 
     token = _IN_EXCEPTION_DISPATCH.set(True)
     try:
@@ -346,40 +468,23 @@ def handle_exception_sync(
                 if raw_response is not None:
                     effective_matched = prepared.selected_handler
             except Exception as secondary_exc:
-                method, path, request_id, trace_suffix = _extract_request_context(request)
                 logger.exception(
                     "Exception handler failed in %s %s -> 500 [request_id=%s%s]",
-                    method,
-                    path,
-                    request_id,
-                    trace_suffix,
+                    *_extract_request_context(request),
                     exc_info=(type(secondary_exc), secondary_exc, secondary_exc.__traceback__),
                 )
                 raw_response = _safe_fallback_500(request, secondary_exc, debug=resolved_ctx.debug, logger=logger)
                 already_logged = True
 
-        try:
-            response = _finalize_exception_response(
-                raw_response,
-                prepared,
-                request,
-                effective_matched=effective_matched,
-                already_logged=already_logged,
-                coerce_response=coerce_response,
-                logger=logger,
-            )
-        except Exception as finalize_exc:
-            if not already_logged:
-                method, path, request_id, trace_suffix = _extract_request_context(request)
-                logger.exception(
-                    "Exception response coercion failed in %s %s -> 500 [request_id=%s%s]",
-                    method,
-                    path,
-                    request_id,
-                    trace_suffix,
-                    exc_info=(type(finalize_exc), finalize_exc, finalize_exc.__traceback__),
-                )
-            response = _safe_fallback_500(request, finalize_exc, debug=resolved_ctx.debug, logger=logger)
+        response = _finalize_or_fallback_500(
+            raw_response,
+            prepared,
+            request,
+            effective_matched=effective_matched,
+            already_logged=already_logged,
+            coerce_response=coerce_response,
+            logger=logger,
+        )
 
         if resolved_ctx.after_exception and _claim_after_exception_notification(
             exc, prepared.collapsed, prepared.effective_exc
@@ -414,21 +519,9 @@ async def handle_exception_async(
     run_before_send: bool = True,
 ) -> Any:
     """Resolve an exception asynchronously, log once per policy, and run after_exception and before_send hooks."""
-    resolved_ctx = ctx if ctx is not None else _DEFAULT_CONTEXT
-    collapsed = _collapse_exception_group(exc)
-    if not isinstance(collapsed, Exception):
-        raise collapsed
-    if _IN_EXCEPTION_DISPATCH.get():
-        method, path, request_id, trace_suffix = _extract_request_context(request)
-        logger.error(
-            "Re-entrant exception during exception handling in %s %s -> 500 [request_id=%s%s]",
-            method,
-            path,
-            request_id,
-            trace_suffix,
-            exc_info=(type(collapsed), collapsed, collapsed.__traceback__),
-        )
-        return _safe_fallback_500(request, collapsed, debug=resolved_ctx.debug, logger=logger)
+    resolved_ctx, reentrant_fallback = _enter_exception_dispatch(exc, request, ctx, logger=logger)
+    if reentrant_fallback is not None:
+        return reentrant_fallback
 
     token = _IN_EXCEPTION_DISPATCH.set(True)
     try:
@@ -445,40 +538,23 @@ async def handle_exception_async(
                 if raw_response is not None:
                     effective_matched = prepared.selected_handler
             except Exception as secondary_exc:
-                method, path, request_id, trace_suffix = _extract_request_context(request)
                 logger.exception(
                     "Exception handler failed in %s %s -> 500 [request_id=%s%s]",
-                    method,
-                    path,
-                    request_id,
-                    trace_suffix,
+                    *_extract_request_context(request),
                     exc_info=(type(secondary_exc), secondary_exc, secondary_exc.__traceback__),
                 )
                 raw_response = _safe_fallback_500(request, secondary_exc, debug=resolved_ctx.debug, logger=logger)
                 already_logged = True
 
-        try:
-            response = _finalize_exception_response(
-                raw_response,
-                prepared,
-                request,
-                effective_matched=effective_matched,
-                already_logged=already_logged,
-                coerce_response=coerce_response,
-                logger=logger,
-            )
-        except Exception as finalize_exc:
-            if not already_logged:
-                method, path, request_id, trace_suffix = _extract_request_context(request)
-                logger.exception(
-                    "Exception response coercion failed in %s %s -> 500 [request_id=%s%s]",
-                    method,
-                    path,
-                    request_id,
-                    trace_suffix,
-                    exc_info=(type(finalize_exc), finalize_exc, finalize_exc.__traceback__),
-                )
-            response = _safe_fallback_500(request, finalize_exc, debug=resolved_ctx.debug, logger=logger)
+        response = _finalize_or_fallback_500(
+            raw_response,
+            prepared,
+            request,
+            effective_matched=effective_matched,
+            already_logged=already_logged,
+            coerce_response=coerce_response,
+            logger=logger,
+        )
 
         if resolved_ctx.after_exception and _claim_after_exception_notification(
             exc, prepared.collapsed, prepared.effective_exc
@@ -620,6 +696,63 @@ def _prepare_exception_dispatch(
         selected_handler=selected_handler,
         handler_label=handler_label,
     )
+
+
+def _enter_exception_dispatch(
+    exc: Exception,
+    request: "Request | _AsyncErrorStub",
+    ctx: ExceptionDispatchContext | None,
+    *,
+    logger: logging.Logger,
+) -> tuple[ExceptionDispatchContext, Response | None]:
+    """Collapse single-element exception groups and guard against re-entrant exception dispatch."""
+    resolved_ctx = ctx if ctx is not None else _DEFAULT_CONTEXT
+    collapsed = _collapse_exception_group(exc)
+    if not isinstance(collapsed, Exception):
+        raise collapsed
+    if _IN_EXCEPTION_DISPATCH.get():
+        method, path, request_id, trace_suffix = _extract_request_context(request)
+        logger.error(
+            "Re-entrant exception during exception handling in %s %s -> 500 [request_id=%s%s]",
+            method,
+            path,
+            request_id,
+            trace_suffix,
+            exc_info=(type(collapsed), collapsed, collapsed.__traceback__),
+        )
+        return resolved_ctx, _safe_fallback_500(request, collapsed, debug=resolved_ctx.debug, logger=logger)
+    return resolved_ctx, None
+
+
+def _finalize_or_fallback_500(
+    raw_response: Any,
+    prepared: _PreparedExceptionDispatch,
+    request: "Request | _AsyncErrorStub",
+    *,
+    effective_matched: ExceptionHandler | None,
+    already_logged: bool,
+    coerce_response: Callable[..., Any] | None,
+    logger: logging.Logger,
+) -> Any:
+    """Finalize an exception response, falling back to a safe 500 if coercion fails."""
+    try:
+        return _finalize_exception_response(
+            raw_response,
+            prepared,
+            request,
+            effective_matched=effective_matched,
+            already_logged=already_logged,
+            coerce_response=coerce_response,
+            logger=logger,
+        )
+    except Exception as finalize_exc:
+        if not already_logged:
+            logger.exception(
+                "Exception response coercion failed in %s %s -> 500 [request_id=%s%s]",
+                *_extract_request_context(request),
+                exc_info=(type(finalize_exc), finalize_exc, finalize_exc.__traceback__),
+            )
+        return _safe_fallback_500(request, finalize_exc, debug=prepared.ctx.debug, logger=logger)
 
 
 def _finalize_exception_response(

@@ -1,8 +1,8 @@
 """Vertebra Databricks SQL SQLSpec adapter package with PEP 562 lazy attribute loading."""
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
-from vertebra.utils.module_loader import lazy_exports
+from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.databricks.auth import DatabricksTokenProvider
@@ -67,74 +67,37 @@ __all__ = (
     "split_databricks_table_name",
 )
 
-_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "DatabricksAsyncConfig": ("vertebra.extensions.sqlspec.adapters.databricks.config", "DatabricksAsyncConfig"),
-    "DatabricksAsyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.databricks._typing",
-        "DatabricksAsyncConnectionContext",
-    ),
-    "DatabricksAsyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.databricks.data_dictionary",
-        "DatabricksAsyncDataDictionary",
-    ),
-    "DatabricksAsyncDriver": ("vertebra.extensions.sqlspec.adapters.databricks.driver", "DatabricksAsyncDriver"),
-    "DatabricksAsyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.databricks._typing",
-        "DatabricksAsyncSessionContext",
-    ),
-    "DatabricksConnectionParams": (
-        "vertebra.extensions.sqlspec.adapters.databricks._typing",
-        "DatabricksConnectionParams",
-    ),
-    "DatabricksDriverFeatures": (
-        "vertebra.extensions.sqlspec.adapters.databricks._typing",
-        "DatabricksDriverFeatures",
-    ),
-    "DatabricksEventQueueStore": (
-        "vertebra.extensions.sqlspec.adapters.databricks.events",
-        "DatabricksEventQueueStore",
-    ),
-    "DatabricksLitestarStore": (
-        "vertebra.extensions.sqlspec.adapters.databricks.litestar",
-        "DatabricksLitestarStore",
-    ),
-    "DatabricksPoolParams": ("vertebra.extensions.sqlspec.adapters.databricks._typing", "DatabricksPoolParams"),
-    "DatabricksSyncConfig": ("vertebra.extensions.sqlspec.adapters.databricks.config", "DatabricksSyncConfig"),
-    "DatabricksSyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.databricks._typing",
-        "DatabricksSyncConnectionContext",
-    ),
-    "DatabricksSyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.databricks.data_dictionary",
-        "DatabricksSyncDataDictionary",
-    ),
-    "DatabricksSyncDriver": ("vertebra.extensions.sqlspec.adapters.databricks.driver", "DatabricksSyncDriver"),
-    "DatabricksSyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.databricks._typing",
-        "DatabricksSyncSessionContext",
-    ),
-    "DatabricksTokenProvider": ("vertebra.db.adapters.databricks.auth", "DatabricksTokenProvider"),
-    "build_connection_config": ("vertebra.extensions.sqlspec.adapters.databricks.core", "build_connection_config"),
-    "build_statement_config": ("vertebra.extensions.sqlspec.adapters.databricks.core", "build_statement_config"),
-    "databricks_ensure_utc": ("vertebra.extensions.sqlspec.adapters.databricks.core", "databricks_ensure_utc"),
-    "databricks_row_value": ("vertebra.extensions.sqlspec.adapters.databricks.core", "databricks_row_value"),
-    "default_statement_config": ("vertebra.extensions.sqlspec.adapters.databricks.core", "default_statement_config"),
-    "driver_profile": ("vertebra.extensions.sqlspec.adapters.databricks.core", "driver_profile"),
-    "is_databricks_table_missing": (
-        "vertebra.extensions.sqlspec.adapters.databricks.core",
-        "is_databricks_table_missing",
-    ),
-    "map_databricks_exception": ("vertebra.extensions.sqlspec.adapters.databricks.core", "map_databricks_exception"),
-    "qualify_databricks_table": ("vertebra.extensions.sqlspec.adapters.databricks.core", "qualify_databricks_table"),
-    "quote_databricks_identifier": (
-        "vertebra.extensions.sqlspec.adapters.databricks.core",
-        "quote_databricks_identifier",
-    ),
-    "split_databricks_table_name": (
-        "vertebra.extensions.sqlspec.adapters.databricks.core",
-        "split_databricks_table_name",
-    ),
-}
-
-
-__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)
+__getattr__, __dir__ = lazy_exports_from_submodules(
+    __name__,
+    __all__,
+    {
+        "vertebra.db.adapters.databricks.auth": ("DatabricksTokenProvider",),
+        "._typing": (
+            "DatabricksAsyncConnectionContext",
+            "DatabricksAsyncSessionContext",
+            "DatabricksConnectionParams",
+            "DatabricksDriverFeatures",
+            "DatabricksPoolParams",
+            "DatabricksSyncConnectionContext",
+            "DatabricksSyncSessionContext",
+        ),
+        ".config": ("DatabricksAsyncConfig", "DatabricksSyncConfig"),
+        ".core": (
+            "build_connection_config",
+            "build_statement_config",
+            "databricks_ensure_utc",
+            "databricks_row_value",
+            "default_statement_config",
+            "driver_profile",
+            "is_databricks_table_missing",
+            "map_databricks_exception",
+            "qualify_databricks_table",
+            "quote_databricks_identifier",
+            "split_databricks_table_name",
+        ),
+        ".data_dictionary": ("DatabricksAsyncDataDictionary", "DatabricksSyncDataDictionary"),
+        ".driver": ("DatabricksAsyncDriver", "DatabricksSyncDriver"),
+        ".events": ("DatabricksEventQueueStore",),
+        ".litestar": ("DatabricksLitestarStore",),
+    },
+)

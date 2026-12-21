@@ -3,7 +3,7 @@
 import re
 from typing import TYPE_CHECKING
 
-from vertebra.build.codegen._emitter import SchemaEmitter, sanitize_ts_identifier
+from vertebra.build.codegen._emitter import SchemaEmitter, format_ts_property_key, sanitize_ts_identifier
 from vertebra.build.codegen._ir import (
     AnnotatedType,
     ArrayType,
@@ -73,8 +73,7 @@ class TypeScriptGenerator(SchemaEmitter):
         for field_name, raw_field_type in obj.fields.items():
             optional = "?" if field_name in obj.optional_fields else ""
             field_type = raw_field_type.base if isinstance(raw_field_type, AnnotatedType) else raw_field_type
-            key = field_name if field_name.isidentifier() else encode_json(field_name)
-            lines.append(f"  {key}{optional}: {self._type_ref(field_type)};")
+            lines.append(f"  {format_ts_property_key(field_name)}{optional}: {self._type_ref(field_type)};")
         lines.append("}")
         return "\n".join(lines)
 
@@ -126,8 +125,7 @@ class TypeScriptGenerator(SchemaEmitter):
         parts = ["{"]
         for res in resolutions:
             optional = "?" if not res.required else ""
-            key = res.external_name if res.external_name.isidentifier() else encode_json(res.external_name)
-            parts.append(f"{key}{optional}: {self._type_ref(res.base_type)};")
+            parts.append(f"{format_ts_property_key(res.external_name)}{optional}: {self._type_ref(res.base_type)};")
         parts.append("}")
         return " ".join(parts)
 
@@ -186,8 +184,7 @@ class TypeScriptGenerator(SchemaEmitter):
             parts = ["{"]
             for field_name, field_type in node.fields.items():
                 optional = "?" if field_name in node.optional_fields else ""
-                key = field_name if field_name.isidentifier() else encode_json(field_name)
-                parts.append(f"{key}{optional}: {self._type_ref(field_type)};")
+                parts.append(f"{format_ts_property_key(field_name)}{optional}: {self._type_ref(field_type)};")
             parts.append("}")
             return " ".join(parts)
         if isinstance(node, NamedTypeRef):

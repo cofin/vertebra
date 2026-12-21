@@ -15,7 +15,6 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyCapsule;
-use vertebra_core::notify::SyncCompletionQueue;
 pub use vertebra_core::py_async::{
     CompletedTask as CompletedDbTask, CompletionDrainer as DbCompletionDrainer,
     OutcomeProducer as DbOutcomeProducer, ReadyAwaitable, TaskAwaitable,
@@ -27,22 +26,13 @@ pub use vertebra_core::py_async::{
 };
 use vertebra_core::shm::{ShmCapsule, ShmRegion};
 
-/// Drive a Rust future synchronously while releasing the Python GIL and signaling completion
-/// through a [`SyncCompletionQueue`].
+/// Drive a Rust future synchronously while releasing the Python GIL via [`block_on_db`].
 pub fn run_sync_with_completion_queue<F, T>(py: Python<'_>, fut: F) -> T
 where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    py.detach(|| {
-        let queue = Arc::new(SyncCompletionQueue::<T>::new());
-        let q_producer = Arc::clone(&queue);
-        db_runtime_handle().spawn(async move {
-            let out = fut.await;
-            q_producer.push(out);
-        });
-        queue.pop_blocking()
-    })
+    py.detach(|| block_on_db(fut))
 }
 
 /// Cross-wheel transfer of immutable response bytes.
@@ -129,25 +119,7 @@ unsafe fn wrap_raw_header(py: Python<'_>, header: RawBytesCapsule) -> PyResult<B
     }
 }
 
-/// An encoded query outcome ready for delivery after Python reattaches.
-/// Empty arrays can represent zero selected rows or a write affecting many rows.
-pub struct WireResult {
-    pub payload: Result<Option<Vec<u8>>, String>,
-    pub format: WireOutputFormat,
-    pub row_count: u64,
-}
-
-impl WireResult {
-    pub fn into_response(self, py: Python<'_>, status: u16) -> PyResult<Py<PyAny>> {
-        let Some(data) = self
-            .payload
-            .map_err(pyo3::exceptions::PyValueError::new_err)?
-        else {
-            return Ok(py.None());
-        };
-        Ok(vec_to_raw_response(py, data, self.format, status, self.row_count)?.unbind())
-    }
-}
+pub use crate::wire_encode::WireResult;
 
 /// Construct the core response type through its named capsule ABI.
 pub fn vec_to_raw_response(
@@ -253,13 +225,18 @@ pub fn construct_py_arrow_cursor(
     row_count: usize,
     region: Arc<ShmRegion>,
 ) -> PyResult<Py<PyAny>> {
+    static FROM_SHM_CAPSULE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let constructor = FROM_SHM_CAPSULE.get_or_try_init(py, || -> PyResult<_> {
+        Ok(py
+            .import("vertebra._vertebra")?
+            .getattr("ArrowCursor")?
+            .getattr("_from_shm_capsule")?
+            .unbind())
+    })?;
     let capsule = wrap_shm_region_capsule(py, region)?;
-    let core_mod = py.import("vertebra._vertebra")?;
-    let arrow_cls = core_mod.getattr("ArrowCursor")?;
-    let cursor = arrow_cls.call_method1(
-        "_from_shm_capsule",
-        (shm_name, byte_len, row_count, capsule),
-    )?;
+    let cursor = constructor
+        .bind(py)
+        .call1((shm_name, byte_len, row_count, capsule))?;
     Ok(cursor.unbind())
 }
 
@@ -499,7 +476,7 @@ mod tests {
     #[test]
     fn unconsumed_shm_capsule_releases_arc_on_drop() {
         Python::initialize();
-        let region = Arc::new(ShmRegion::create(4096).unwrap());
+        let region = Arc::new(ShmRegion::create_in_process(4096).unwrap());
         let weak = Arc::downgrade(&region);
         Python::attach(|py| {
             let cap = wrap_shm_region_capsule(py, region).unwrap();
@@ -538,6 +515,17 @@ mod tests {
 
         let _guard = mt.enter();
         assert_eq!(block_on_db(async { 7_u64 }), 7);
+
+        let panic_payload = std::panic::catch_unwind(|| {
+            block_on_db(async {
+                std::panic::panic_any(String::from("sentinel-db-panic"));
+            })
+        })
+        .expect_err("panic inside nested block_on_db must unwind");
+        assert_eq!(
+            panic_payload.downcast_ref::<String>().map(String::as_str),
+            Some("sentinel-db-panic")
+        );
     }
 
     #[test]
@@ -912,5 +900,30 @@ mod tests {
 
         assert_eq!(value, 42);
         assert!(gil_acquired_on_worker.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn run_sync_with_completion_queue_propagates_panic_without_deadlock() {
+        Python::initialize();
+        let outcome = std::panic::catch_unwind(|| {
+            Python::attach(|py| {
+                run_sync_with_completion_queue(py, async {
+                    if std::hint::black_box(true) {
+                        panic!("sync bridge future panicked");
+                    }
+                    0_u8
+                })
+            })
+        });
+        let err = outcome.expect_err("panicking future must unwind instead of hanging");
+        let msg = err
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or_default();
+        assert!(
+            msg.contains("sync bridge future panicked"),
+            "unexpected panic payload: {msg}"
+        );
     }
 }

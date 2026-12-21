@@ -72,7 +72,7 @@ fn extract_header_entry(item: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, Vec<u8>)>
 }
 
 pub(crate) fn extract_buffer_bytes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
-    if let Ok(py_bytes) = obj.cast::<PyBytes>() {
+    if let Ok(py_bytes) = obj.cast_exact::<PyBytes>() {
         return Ok(crate::transport::extract_pybytes_into_bytes(py_bytes));
     }
     if let Ok(py_str) = obj.cast::<PyString>() {
@@ -88,6 +88,91 @@ pub(crate) fn extract_byte_buffer(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyR
     snapshot_or_share(py, obj, &PyBuffer::<u8>::get(obj)?)
 }
 
+#[cfg(Py_GIL_DISABLED)]
+fn array_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+    static ARRAY_TYPE: pyo3::sync::PyOnceLock<Py<PyType>> = pyo3::sync::PyOnceLock::new();
+    ARRAY_TYPE
+        .get_or_try_init(py, || -> PyResult<Py<PyType>> {
+            Ok(py
+                .import(pyo3::intern!(py, "array"))?
+                .getattr(pyo3::intern!(py, "array"))?
+                .cast_into::<PyType>()?
+                .unbind())
+        })
+        .map(|ty| ty.bind(py))
+}
+
+#[cfg(Py_GIL_DISABLED)]
+fn is_mutable_stdlib_buffer(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if obj.is_instance_of::<pyo3::types::PyByteArray>() {
+        return Ok(true);
+    }
+    obj.is_instance(array_type(py)?)
+}
+
+#[inline]
+fn with_buffer_read_lock<R>(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    f: impl FnOnce() -> PyResult<R>,
+) -> PyResult<R> {
+    #[cfg(Py_GIL_DISABLED)]
+    {
+        if obj.is_none() || obj.is_exact_instance_of::<PyBytes>() {
+            return f();
+        }
+        if obj.is_exact_instance_of::<pyo3::types::PyByteArray>() {
+            return pyo3::sync::critical_section::with_critical_section(obj, f);
+        }
+        let owner;
+        let exporter = if obj.is_instance_of::<PyMemoryView>() {
+            owner = obj.getattr(pyo3::intern!(py, "obj"))?;
+            if owner.is_none() || owner.is_exact_instance_of::<PyBytes>() {
+                return f();
+            }
+            &owner
+        } else if obj.get_type().is(array_type(py)?) {
+            return pyo3::sync::critical_section::with_critical_section(obj, f);
+        } else if let Ok(mv) = PyMemoryView::from(obj) {
+            owner = mv.getattr(pyo3::intern!(py, "obj"))?;
+            if owner.is_none() || owner.is_exact_instance_of::<PyBytes>() {
+                return f();
+            }
+            &owner
+        } else {
+            obj
+        };
+        if is_mutable_stdlib_buffer(py, exporter)? {
+            return pyo3::sync::critical_section::with_critical_section(exporter, f);
+        }
+        f()
+    }
+    #[cfg(not(Py_GIL_DISABLED))]
+    {
+        let _ = (py, obj);
+        f()
+    }
+}
+
+#[inline]
+pub(crate) fn copy_pybuffer_to_vec<T: pyo3::buffer::Element + Copy>(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    buffer: &PyBuffer<T>,
+) -> PyResult<Vec<T>> {
+    with_buffer_read_lock(py, obj, || buffer.to_vec(py))
+}
+
+#[inline]
+pub(crate) fn copy_pybuffer_to_slice<T: pyo3::buffer::Element + Copy>(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    buffer: &PyBuffer<T>,
+    target: &mut [T],
+) -> PyResult<()> {
+    with_buffer_read_lock(py, obj, || buffer.copy_to_slice(py, target))
+}
+
 fn snapshot_or_share(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
@@ -101,7 +186,7 @@ fn snapshot_or_share(
         } else {
             obj
         };
-        if let Ok(bytes) = exporter.cast::<PyBytes>()
+        if let Ok(bytes) = exporter.cast_exact::<PyBytes>()
             && buffer.len_bytes() >= crate::transport::ZERO_COPY_BYTES_THRESHOLD
             && let Some(start) =
                 (buffer.buf_ptr() as usize).checked_sub(bytes.as_bytes().as_ptr() as usize)
@@ -118,7 +203,7 @@ fn snapshot_or_share(
         }
     }
     // A read-only view can still wrap mutable storage.
-    Ok(Bytes::from(buffer.to_vec(py)?))
+    Ok(Bytes::from(copy_pybuffer_to_vec(py, obj, buffer)?))
 }
 
 pub(crate) fn extract_headers_list(
@@ -1026,6 +1111,62 @@ else:
                 );
             }
             assert_eq!(resp.headers, snapshot);
+        });
+    }
+
+    #[test]
+    fn copy_pybuffer_helpers_snapshot_bytearray_array_and_wrapped_exporters() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            py.run(
+                c"
+import array
+
+class Wrapper:
+    def __init__(self, inner):
+        self._inner = inner
+    def __buffer__(self, flags):
+        return memoryview(self._inner)
+
+ba = bytearray(b'abcd')
+arr_b = array.array('B', b'abcd')
+samples = [
+    b'abcd',
+    ba,
+    memoryview(ba),
+    memoryview(ba).toreadonly(),
+    arr_b,
+    memoryview(arr_b),
+    Wrapper(ba),
+    Wrapper(arr_b),
+]
+arr_f = array.array('f', [1.5, -2.5])
+f_samples = [arr_f, memoryview(arr_f), Wrapper(arr_f)]
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .unwrap();
+
+            let samples = locals.get_item("samples").unwrap().unwrap();
+            for item in samples.try_iter().unwrap() {
+                let obj = item.unwrap();
+                let buf = PyBuffer::<u8>::get(&obj).unwrap();
+                assert_eq!(copy_pybuffer_to_vec(py, &obj, &buf).unwrap(), b"abcd");
+                let mut dst = [0u8; 4];
+                copy_pybuffer_to_slice(py, &obj, &buf, &mut dst).unwrap();
+                assert_eq!(&dst, b"abcd");
+            }
+
+            let f_samples = locals.get_item("f_samples").unwrap().unwrap();
+            for item in f_samples.try_iter().unwrap() {
+                let obj = item.unwrap();
+                let buf = PyBuffer::<f32>::get(&obj).unwrap();
+                assert_eq!(copy_pybuffer_to_vec(py, &obj, &buf).unwrap(), [1.5, -2.5]);
+                let mut dst = [0.0f32; 2];
+                copy_pybuffer_to_slice(py, &obj, &buf, &mut dst).unwrap();
+                assert_eq!(dst, [1.5, -2.5]);
+            }
         });
     }
 }

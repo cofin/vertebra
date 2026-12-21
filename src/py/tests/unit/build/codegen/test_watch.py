@@ -1,6 +1,7 @@
 """Tests for HMR event routing and file classification."""
 
 import asyncio
+import gc
 import os
 import threading
 from pathlib import Path
@@ -204,6 +205,46 @@ async def test_hmr_event_router_broadcast_sends_to_clients() -> None:
     assert payload["type"] == "update"
     assert [item["path"] for item in payload["updates"]] == ["src/App.tsx"]
     assert router.client_count == 1
+
+
+async def test_hmr_event_router_broadcast_from_thread_tracks_pending_tasks_across_gc() -> None:
+    """Broadcast tasks scheduled from a background thread stay referenced across gc.collect and discard when done."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _GatedClient:
+        def __init__(self) -> None:
+            self.messages: list[str] = []
+
+        async def send_text(self, payload: str) -> None:
+            started.set()
+            await release.wait()
+            self.messages.append(payload)
+
+    router = HmrEventRouter()
+    client = _GatedClient()
+    loop = asyncio.get_running_loop()
+    router.set_event_loop(loop)
+    router.subscribe(client)
+
+    worker = threading.Thread(target=router.route_event, args=(["pyproject.toml"],))
+    worker.start()
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    gc.collect()
+    assert len(router._pending_tasks) == 1
+
+    release.set()
+    await asyncio.gather(*tuple(router._pending_tasks))
+    drained: asyncio.Future[None] = loop.create_future()
+    loop.call_soon(drained.set_result, None)
+    await drained
+
+    assert len(router._pending_tasks) == 0
+    assert len(client.messages) == 1
+    assert decode_json(client.messages[0]) == {"type": "full-reload", "reason": "config change"}
 
 
 def test_codegen_watcher_and_hmr_event_router_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

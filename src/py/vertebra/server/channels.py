@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextlib
 import inspect
+import threading
 import weakref
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Buffer, Callable, Iterable
@@ -71,6 +72,7 @@ class ChannelBus:
         "_closed_queues",
         "_history",
         "_listeners",
+        "_lock",
         "_max_history",
         "_maxsize",
         "_node_id",
@@ -120,9 +122,10 @@ class ChannelBus:
         self._history: dict[str, deque[bytes]] = {}
         self._subscribers: dict[str, set[asyncio.Queue[tuple[str, bytes] | None]]] = {}
         self._subscribed_channels: set[str] = set()
-        self._queues: set[asyncio.Queue[tuple[str, bytes] | None]] = set()
+        self._queues: dict[asyncio.Queue[tuple[str, bytes] | None], asyncio.AbstractEventLoop | None] = {}
         self._closed_queues: weakref.WeakSet[asyncio.Queue[tuple[str, bytes] | None]] = weakref.WeakSet()
         self._listeners: list[Callable[[str, bytes], None]] = []
+        self._lock = threading.Lock()
         self._running = False
         if self._change_feed is not None:
             self._change_feed.add_listener(self._on_changefeed_event)
@@ -184,11 +187,16 @@ class ChannelBus:
     async def on_shutdown(self) -> None:
         """Stop streams and detach active subscriber queues."""
         self._running = False
-        for queue in tuple(self._queues):
-            queue.put_nowait(None)
-            self._unregister_stream_queue(queue)
-        self._subscribers.clear()
-        self._subscribed_channels.clear()
+        running_loop = self._running_loop_or_none()
+        with self._lock:
+            targets = list(self._queues.items())
+            for queue, _ in targets:
+                self._closed_queues.add(queue)
+            self._queues.clear()
+            self._subscribers.clear()
+            self._subscribed_channels.clear()
+        for queue, owner_loop in targets:
+            self._deliver_to_owner(queue, owner_loop, None, running_loop)
 
     async def aclose(self) -> None:
         """Stop streams, close notification sources, and detach active subscriber queues."""
@@ -212,28 +220,18 @@ class ChannelBus:
     async def publish(self, data: bytes | str, channels: Iterable[str]) -> None:
         """Forward publications to an optional transport and fan out locally once."""
         payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        shared_feed = (
+            self._change_feed is not None
+            and self._notification_source is not None
+            and getattr(self._notification_source, "change_feed", None) is self._change_feed
+        )
         for channel in channels:
-            shared_feed = (
-                self._change_feed is not None
-                and self._notification_source is not None
-                and getattr(self._notification_source, "change_feed", None) is self._change_feed
-            )
             if not shared_feed:
                 self._fan_in_local(channel, payload)
             if self._notification_source is not None:
-                if self._node_id is not None:
-                    envelope = ChannelEnvelope(origin_node_id=self._node_id, channel=channel, payload=payload)
-                    envelope_bytes = _ENVELOPE_PREFIX + encode_msgpack_bytes(envelope)
-                    await self._notification_source.publish(channel, envelope_bytes)
-                else:
-                    await self._notification_source.publish(channel, payload)
+                await self._notification_source.publish(channel, self._encode_wire_payload(channel, payload))
             elif self._sync_notification_source is not None:
-                if self._node_id is not None:
-                    envelope = ChannelEnvelope(origin_node_id=self._node_id, channel=channel, payload=payload)
-                    envelope_bytes = _ENVELOPE_PREFIX + encode_msgpack_bytes(envelope)
-                    self._sync_notification_source.publish(channel, envelope_bytes)
-                else:
-                    self._sync_notification_source.publish(channel, payload)
+                self._sync_notification_source.publish(channel, self._encode_wire_payload(channel, payload))
 
     def publish_sync(self, data: bytes | str, channels: Iterable[str]) -> None:
         """Forward publications synchronously to the transport and fan out locally."""
@@ -241,12 +239,7 @@ class ChannelBus:
         for channel in channels:
             self._fan_in_local(channel, payload)
             if self._sync_notification_source is not None:
-                if self._node_id is not None:
-                    envelope = ChannelEnvelope(origin_node_id=self._node_id, channel=channel, payload=payload)
-                    envelope_bytes = _ENVELOPE_PREFIX + encode_msgpack_bytes(envelope)
-                    self._sync_notification_source.publish(channel, envelope_bytes)
-                else:
-                    self._sync_notification_source.publish(channel, payload)
+                self._sync_notification_source.publish(channel, self._encode_wire_payload(channel, payload))
 
     async def subscribe(self, channels: Iterable[str]) -> None:
         """Register topics with the transport and attach active stream queues."""
@@ -255,27 +248,22 @@ class ChannelBus:
             await self._notification_source.subscribe(topics)
         elif self._sync_notification_source is not None:
             self._sync_notification_source.subscribe(topics)
-        for channel in topics:
-            self._subscribed_channels.add(channel)
-            self._subscribers.setdefault(channel, set()).update(self._queues)
+        with self._lock:
+            for channel in topics:
+                self._subscribed_channels.add(channel)
+                self._subscribers.setdefault(channel, set()).update(self._queues)
 
     def close_subscriber(self, queue: asyncio.Queue[tuple[str, bytes] | None]) -> None:
         """Mark a subscriber queue as closed, signal termination, and evict references."""
-        self._closed_queues.add(queue)
-        with contextlib.suppress(asyncio.QueueFull):
-            queue.put_nowait(None)
-        self._unregister_stream_queue(queue)
-
-    def _evict_closed_subscribers(self) -> None:
-        """Remove closed subscriber queues and empty topic buckets from internal registries."""
-        if self._closed_queues:
-            for closed in tuple(self._closed_queues):
-                self._queues.discard(closed)
-                for topic_queues in self._subscribers.values():
-                    topic_queues.discard(closed)
-        empty_topics = [topic for topic, topic_queues in self._subscribers.items() if not topic_queues]
-        for topic in empty_topics:
-            self._subscribers.pop(topic, None)
+        with self._lock:
+            self._closed_queues.add(queue)
+            was_registered = queue in self._queues
+            owner_loop = self._queues.pop(queue, None)
+            for queues in self._subscribers.values():
+                queues.discard(queue)
+            self._evict_closed_subscribers_locked()
+        if was_registered:
+            self._deliver_to_owner(queue, owner_loop, None, self._running_loop_or_none())
 
     async def subscribe_messages(self, channels: Iterable[str]) -> AsyncIterator[ChannelMessage]:
         """Subscribe to ``channels``, yield typed ``ChannelMessage`` items, and clean up on exit."""
@@ -314,10 +302,11 @@ class ChannelBus:
             await self._notification_source.unsubscribe(topics)
         elif self._sync_notification_source is not None:
             self._sync_notification_source.unsubscribe(topics)
-        for channel in topics:
-            self._subscribed_channels.discard(channel)
-            self._subscribers.pop(channel, None)
-        self._evict_closed_subscribers()
+        with self._lock:
+            for channel in topics:
+                self._subscribed_channels.discard(channel)
+                self._subscribers.pop(channel, None)
+            self._evict_closed_subscribers_locked()
 
     async def stream_events(self) -> AsyncGenerator[tuple[str, bytes], None]:
         """Yield publications until shutdown, releasing the queue on disconnect."""
@@ -394,21 +383,92 @@ class ChannelBus:
             if not shared_feed or (channel is not None and channel != topic):
                 self._fan_in_local(channel if channel is not None else topic, payload)
 
+    def _encode_wire_payload(self, channel: str, payload: bytes) -> bytes:
+        """Wrap ``payload`` in a stamped ``ChannelEnvelope`` when ``node_id`` is configured."""
+        if self._node_id is None:
+            return payload
+        envelope = ChannelEnvelope(origin_node_id=self._node_id, channel=channel, payload=payload)
+        return _ENVELOPE_PREFIX + encode_msgpack_bytes(envelope)
+
     def _register_stream_queue(self) -> asyncio.Queue[tuple[str, bytes] | None]:
         """Attach a stream queue to all subscribed topics with bounded backpressure."""
         queue: asyncio.Queue[tuple[str, bytes] | None] = asyncio.Queue(maxsize=self._maxsize)
-        self._queues.add(queue)
-        for channel in self._subscribed_channels:
-            self._subscribers.setdefault(channel, set()).add(queue)
+        owner_loop = self._running_loop_or_none()
+        with self._lock:
+            self._queues[queue] = owner_loop
+            for channel in self._subscribed_channels:
+                self._subscribers.setdefault(channel, set()).add(queue)
         return queue
 
     def _unregister_stream_queue(self, queue: asyncio.Queue[tuple[str, bytes] | None]) -> None:
         """Detach a stream queue from every topic."""
-        self._closed_queues.add(queue)
-        self._queues.discard(queue)
-        for queues in self._subscribers.values():
-            queues.discard(queue)
-        self._evict_closed_subscribers()
+        with self._lock:
+            self._closed_queues.add(queue)
+            self._queues.pop(queue, None)
+            for queues in self._subscribers.values():
+                queues.discard(queue)
+            self._evict_closed_subscribers_locked()
+
+    def _evict_closed_subscribers(self) -> None:
+        """Remove closed subscriber queues and empty topic buckets from internal registries."""
+        with self._lock:
+            self._evict_closed_subscribers_locked()
+
+    def _evict_closed_subscribers_locked(self) -> None:
+        if self._closed_queues:
+            for closed in tuple(self._closed_queues):
+                self._queues.pop(closed, None)
+                for topic_queues in self._subscribers.values():
+                    topic_queues.discard(closed)
+        empty_topics = [topic for topic, topic_queues in self._subscribers.items() if not topic_queues]
+        for topic in empty_topics:
+            self._subscribers.pop(topic, None)
+
+    @staticmethod
+    def _running_loop_or_none() -> asyncio.AbstractEventLoop | None:
+        try:
+            return asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
+    @staticmethod
+    def _enqueue_or_evict(
+        queue: asyncio.Queue[tuple[str, bytes] | None],
+        item: tuple[str, bytes] | None,
+    ) -> None:
+        try:
+            queue.put_nowait(item)
+        except asyncio.QueueFull:
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(item)
+
+    def _deliver_to_queue(
+        self,
+        queue: asyncio.Queue[tuple[str, bytes] | None],
+        item: tuple[str, bytes] | None,
+        running_loop: asyncio.AbstractEventLoop | None,
+    ) -> None:
+        with self._lock:
+            if queue not in self._queues:
+                return
+            owner_loop = self._queues[queue]
+        self._deliver_to_owner(queue, owner_loop, item, running_loop)
+
+    def _deliver_to_owner(
+        self,
+        queue: asyncio.Queue[tuple[str, bytes] | None],
+        owner_loop: asyncio.AbstractEventLoop | None,
+        item: tuple[str, bytes] | None,
+        running_loop: asyncio.AbstractEventLoop | None,
+    ) -> None:
+        if owner_loop is not None and owner_loop is not running_loop:
+            if not owner_loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    owner_loop.call_soon_threadsafe(self._enqueue_or_evict, queue, item)
+            return
+        self._enqueue_or_evict(queue, item)
 
     @staticmethod
     def _decode_change_event(event: ChangeEvent) -> tuple[str, bytes]:
@@ -430,11 +490,14 @@ class ChannelBus:
         for listener in tuple(self._listeners):
             with contextlib.suppress(Exception):
                 listener(channel, payload)
-        for queue in tuple(self._subscribers.get(channel, ())):
-            try:
-                queue.put_nowait((channel, payload))
-            except asyncio.QueueFull:
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    queue.get_nowait()
-                with contextlib.suppress(asyncio.QueueFull):
-                    queue.put_nowait((channel, payload))
+        with self._lock:
+            subscribers = self._subscribers.get(channel)
+            if not subscribers:
+                return
+            targets = [(queue, self._queues[queue]) for queue in subscribers if queue in self._queues]
+        if not targets:
+            return
+        running_loop = self._running_loop_or_none()
+        item = (channel, payload)
+        for queue, owner_loop in targets:
+            self._deliver_to_owner(queue, owner_loop, item, running_loop)

@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import threading
 import time
 import weakref
 from typing import Any, cast
@@ -23,6 +24,7 @@ from vertebra.extensions.broker import (
     SyncBrokerLeaseSource,
     SyncBrokerTransport,
 )
+from vertebra.utils.concurrency import checkpoint
 
 
 class _LeaseTestConfig(BaseDatabaseConfig, frozen=True, gc=False):
@@ -393,3 +395,53 @@ async def test_async_transport_and_custom_async_source_checkout_and_reject_sync(
 
     with pytest.raises(TypeError, match=r"SyncBrokerLeaseSource.*AsyncBrokerLeaseSource"):
         _Driver(object(), broker=cast("Any", _BadAsyncBroker()))
+
+
+async def test_acquire_broker_lease_async_offloads_sync_broker_without_blocking_loop() -> None:
+    """Sync broker acquire in `_acquire_broker_lease_async` runs off-loop so concurrent tasks keep ticking."""
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered = asyncio.Event()
+    release = threading.Event()
+    acquire_threads: list[int] = []
+
+    class _BlockingSyncSource:
+        def __init__(self) -> None:
+            self.lease = _SelfReleasingLease()
+
+        def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> _SelfReleasingLease:
+            _ = (bind_key, worker_id)
+            acquire_threads.append(threading.get_ident())
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(timeout=5.0)
+            return self.lease
+
+        def quarantine(self, lease: Any) -> None:
+            _ = lease
+
+    source = _BlockingSyncSource()
+    driver = _LeaseTestDriver(_LeaseTestConfig(), broker=source)
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            for _ in range(4):
+                await checkpoint()
+                ticks += 1
+        finally:
+            release.set()
+
+    acquire_task = asyncio.create_task(driver._acquire_broker_lease_async(timeout_ms=1000))
+    tick_task = asyncio.create_task(ticker())
+    try:
+        lease = await asyncio.wait_for(acquire_task, timeout=5.0)
+        await tick_task
+    finally:
+        release.set()
+    assert lease is source.lease
+    assert ticks == 4
+    assert acquire_threads and acquire_threads[0] != loop_thread
+    driver._release_pid_lease(lease)
+    assert source.lease.releases == 1

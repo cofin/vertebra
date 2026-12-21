@@ -19,7 +19,7 @@ use google_cloud_spanner::value::Value as OfficialValue;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
 use vertebra_db::arrow_shm::{ShmArrowStreamWriter, write_shm_arrow_region_unregistered};
-use vertebra_db::civil::civil_from_days;
+use vertebra_db::civil::{civil_from_days, format_iso_date};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::client::SpannerError;
@@ -87,11 +87,6 @@ pub fn decode_arrow_ipc_to_ffi_input(
 ) -> Result<ArrowFfiInput, SpannerError> {
     vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow(ipc_or_vtbarrow)
         .map_err(SpannerError::InvalidArgument)
-}
-
-fn format_days_iso(days: i64) -> String {
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}")
 }
 
 fn format_rfc3339_utc(secs: i64, nanos: u32) -> String {
@@ -208,128 +203,51 @@ impl<'a> SpannerColumnEncoder<'a> {
                 array.data_type()
             ))
         };
+        macro_rules! bind_downcast {
+            ($arr_ty:ty, $variant:path) => {
+                array
+                    .as_any()
+                    .downcast_ref::<$arr_ty>()
+                    .map($variant)
+                    .ok_or_else(mismatch)
+            };
+        }
         match array.data_type() {
             DataType::Null => Ok(Self::Null),
-            DataType::Boolean => array
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .map(Self::Bool)
-                .ok_or_else(mismatch),
-            DataType::Int8 => array
-                .as_any()
-                .downcast_ref::<Int8Array>()
-                .map(Self::Int8)
-                .ok_or_else(mismatch),
-            DataType::Int16 => array
-                .as_any()
-                .downcast_ref::<Int16Array>()
-                .map(Self::Int16)
-                .ok_or_else(mismatch),
-            DataType::Int32 => array
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .map(Self::Int32)
-                .ok_or_else(mismatch),
-            DataType::Int64 => array
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .map(Self::Int64)
-                .ok_or_else(mismatch),
-            DataType::UInt8 => array
-                .as_any()
-                .downcast_ref::<UInt8Array>()
-                .map(Self::UInt8)
-                .ok_or_else(mismatch),
-            DataType::UInt16 => array
-                .as_any()
-                .downcast_ref::<UInt16Array>()
-                .map(Self::UInt16)
-                .ok_or_else(mismatch),
-            DataType::UInt32 => array
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .map(Self::UInt32)
-                .ok_or_else(mismatch),
-            DataType::UInt64 => array
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .map(Self::UInt64)
-                .ok_or_else(mismatch),
-            DataType::Float32 => array
-                .as_any()
-                .downcast_ref::<Float32Array>()
-                .map(Self::Float32)
-                .ok_or_else(mismatch),
-            DataType::Float64 => array
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .map(Self::Float64)
-                .ok_or_else(mismatch),
-            DataType::Utf8 => array
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .map(Self::Utf8)
-                .ok_or_else(mismatch),
-            DataType::LargeUtf8 => array
-                .as_any()
-                .downcast_ref::<LargeStringArray>()
-                .map(Self::LargeUtf8)
-                .ok_or_else(mismatch),
-            DataType::Utf8View => array
-                .as_any()
-                .downcast_ref::<StringViewArray>()
-                .map(Self::Utf8View)
-                .ok_or_else(mismatch),
-            DataType::Binary => array
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .map(Self::Binary)
-                .ok_or_else(mismatch),
-            DataType::LargeBinary => array
-                .as_any()
-                .downcast_ref::<LargeBinaryArray>()
-                .map(Self::LargeBinary)
-                .ok_or_else(mismatch),
-            DataType::BinaryView => array
-                .as_any()
-                .downcast_ref::<BinaryViewArray>()
-                .map(Self::BinaryView)
-                .ok_or_else(mismatch),
-            DataType::FixedSizeBinary(_) => array
-                .as_any()
-                .downcast_ref::<FixedSizeBinaryArray>()
-                .map(Self::FixedSizeBinary)
-                .ok_or_else(mismatch),
-            DataType::Date32 => array
-                .as_any()
-                .downcast_ref::<Date32Array>()
-                .map(Self::Date32)
-                .ok_or_else(mismatch),
-            DataType::Date64 => array
-                .as_any()
-                .downcast_ref::<Date64Array>()
-                .map(Self::Date64)
-                .ok_or_else(mismatch),
-            DataType::Timestamp(TimeUnit::Second, _) => array
-                .as_any()
-                .downcast_ref::<TimestampSecondArray>()
-                .map(Self::TimestampSecond)
-                .ok_or_else(mismatch),
-            DataType::Timestamp(TimeUnit::Millisecond, _) => array
-                .as_any()
-                .downcast_ref::<TimestampMillisecondArray>()
-                .map(Self::TimestampMillisecond)
-                .ok_or_else(mismatch),
-            DataType::Timestamp(TimeUnit::Microsecond, _) => array
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .map(Self::TimestampMicrosecond)
-                .ok_or_else(mismatch),
-            DataType::Timestamp(TimeUnit::Nanosecond, _) => array
-                .as_any()
-                .downcast_ref::<TimestampNanosecondArray>()
-                .map(Self::TimestampNanosecond)
-                .ok_or_else(mismatch),
+            DataType::Boolean => bind_downcast!(BooleanArray, Self::Bool),
+            DataType::Int8 => bind_downcast!(Int8Array, Self::Int8),
+            DataType::Int16 => bind_downcast!(Int16Array, Self::Int16),
+            DataType::Int32 => bind_downcast!(Int32Array, Self::Int32),
+            DataType::Int64 => bind_downcast!(Int64Array, Self::Int64),
+            DataType::UInt8 => bind_downcast!(UInt8Array, Self::UInt8),
+            DataType::UInt16 => bind_downcast!(UInt16Array, Self::UInt16),
+            DataType::UInt32 => bind_downcast!(UInt32Array, Self::UInt32),
+            DataType::UInt64 => bind_downcast!(UInt64Array, Self::UInt64),
+            DataType::Float32 => bind_downcast!(Float32Array, Self::Float32),
+            DataType::Float64 => bind_downcast!(Float64Array, Self::Float64),
+            DataType::Utf8 => bind_downcast!(StringArray, Self::Utf8),
+            DataType::LargeUtf8 => bind_downcast!(LargeStringArray, Self::LargeUtf8),
+            DataType::Utf8View => bind_downcast!(StringViewArray, Self::Utf8View),
+            DataType::Binary => bind_downcast!(BinaryArray, Self::Binary),
+            DataType::LargeBinary => bind_downcast!(LargeBinaryArray, Self::LargeBinary),
+            DataType::BinaryView => bind_downcast!(BinaryViewArray, Self::BinaryView),
+            DataType::FixedSizeBinary(_) => {
+                bind_downcast!(FixedSizeBinaryArray, Self::FixedSizeBinary)
+            }
+            DataType::Date32 => bind_downcast!(Date32Array, Self::Date32),
+            DataType::Date64 => bind_downcast!(Date64Array, Self::Date64),
+            DataType::Timestamp(TimeUnit::Second, _) => {
+                bind_downcast!(TimestampSecondArray, Self::TimestampSecond)
+            }
+            DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                bind_downcast!(TimestampMillisecondArray, Self::TimestampMillisecond)
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                bind_downcast!(TimestampMicrosecondArray, Self::TimestampMicrosecond)
+            }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                bind_downcast!(TimestampNanosecondArray, Self::TimestampNanosecond)
+            }
             DataType::Decimal128(_, scale) => array
                 .as_any()
                 .downcast_ref::<Decimal128Array>()
@@ -502,7 +420,10 @@ impl<'a> SpannerColumnEncoder<'a> {
                 if arr.is_null(row_idx) {
                     Ok(OfficialValue::null())
                 } else {
-                    Ok(format_days_iso(i64::from(arr.value(row_idx))).into())
+                    Ok(format_iso_date(i64::from(arr.value(row_idx)))
+                        .as_str()
+                        .to_owned()
+                        .into())
                 }
             }
             Self::Date64(arr) => {
@@ -510,7 +431,7 @@ impl<'a> SpannerColumnEncoder<'a> {
                     Ok(OfficialValue::null())
                 } else {
                     let days = arr.value(row_idx).div_euclid(86_400_000);
-                    Ok(format_days_iso(days).into())
+                    Ok(format_iso_date(days).as_str().to_owned().into())
                 }
             }
             Self::TimestampSecond(arr) => {

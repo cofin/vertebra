@@ -2,9 +2,10 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
-use bson::{Document, RawDocumentBuf};
+use bson::{Document, RawDocument, RawDocumentBuf};
 use mongodb::Cursor;
 use tokio::sync::Mutex;
 
@@ -15,6 +16,10 @@ use crate::error::MongoError;
 const DEFAULT_CURSOR_BATCH_DOCS: usize = 1_024;
 
 /// Enforce an optional `socket_timeout_ms` deadline on an async MongoDB operation.
+///
+/// Polls `fut` once immediately so already-buffered cursor documents complete without
+/// registering a Tokio timer-wheel entry; only pending network/RPC waits (`getMore`,
+/// command round-trips) arm `tokio::time::timeout`.
 pub(crate) async fn run_with_socket_timeout<T, F>(
     socket_timeout_ms: Option<u64>,
     fut: F,
@@ -22,17 +27,25 @@ pub(crate) async fn run_with_socket_timeout<T, F>(
 where
     F: Future<Output = Result<T, MongoError>>,
 {
-    if let Some(ms) = socket_timeout_ms {
-        tokio::time::timeout(Duration::from_millis(ms), fut)
-            .await
-            .map_err(|_| MongoError::Operational {
-                message: format!("MongoDB operation timed out after {ms} ms"),
-                vendor_code: None,
-                is_transient: true,
-            })?
-    } else {
-        fut.await
+    let Some(ms) = socket_timeout_ms else {
+        return fut.await;
+    };
+    let mut fut = std::pin::pin!(fut);
+    if let Some(result) = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+        Poll::Ready(val) => Poll::Ready(Some(val)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+    {
+        return result;
     }
+    tokio::time::timeout(Duration::from_millis(ms), fut)
+        .await
+        .map_err(|_| MongoError::Operational {
+            message: format!("MongoDB operation timed out after {ms} ms"),
+            vendor_code: None,
+            is_transient: true,
+        })?
 }
 
 /// Shared async cursor handle wrapping `mongodb::Cursor<bson::RawDocumentBuf>`.
@@ -119,8 +132,10 @@ impl MongoCursorHandle {
         .await
     }
 
-    /// Advance the cursor by one document and return its raw BSON bytes without decoding.
-    pub async fn next_raw_doc(&self) -> Result<Option<Vec<u8>>, MongoError> {
+    async fn next_mapped<T>(
+        &self,
+        map: impl FnOnce(&RawDocument) -> Result<T, MongoError>,
+    ) -> Result<Option<T>, MongoError> {
         self.check_open()?;
         let mut guard = self.cursor.lock().await;
         self.check_open()?;
@@ -129,11 +144,63 @@ impl MongoCursorHandle {
             return Ok(None);
         };
         if self.advance_cursor(cursor).await? {
-            Ok(Some(cursor.current().as_bytes().to_vec()))
+            Ok(Some(map(cursor.current())?))
         } else {
             *guard = None;
             Ok(None)
         }
+    }
+
+    async fn next_batch_mapped<T>(
+        &self,
+        max_docs: Option<usize>,
+        mut map: impl FnMut(&RawDocument) -> Result<T, MongoError>,
+    ) -> Result<Vec<T>, MongoError> {
+        if max_docs == Some(0) {
+            return Err(MongoError::config("max_docs must be greater than 0"));
+        }
+        self.check_open()?;
+        let mut guard = self.cursor.lock().await;
+        self.check_open()?;
+
+        let Some(cursor) = guard.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let limit = max_docs.unwrap_or(DEFAULT_CURSOR_BATCH_DOCS);
+        let mut batch = Vec::with_capacity(limit.min(DEFAULT_CURSOR_BATCH_DOCS));
+        while batch.len() < limit {
+            if self.advance_cursor(cursor).await? {
+                batch.push(map(cursor.current())?);
+            } else {
+                *guard = None;
+                break;
+            }
+        }
+        Ok(batch)
+    }
+
+    async fn drain_mapped<T>(
+        &self,
+        mut map: impl FnMut(&RawDocument) -> Result<T, MongoError>,
+    ) -> Result<Vec<T>, MongoError> {
+        self.check_open()?;
+        let mut guard = self.cursor.lock().await;
+        self.check_open()?;
+
+        let Some(cursor) = guard.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        while self.advance_cursor(cursor).await? {
+            out.push(map(cursor.current())?);
+        }
+        *guard = None;
+        Ok(out)
+    }
+
+    /// Advance the cursor by one document and return its raw BSON bytes without decoding.
+    pub async fn next_raw_doc(&self) -> Result<Option<Vec<u8>>, MongoError> {
+        self.next_mapped(|raw| Ok(raw.as_bytes().to_vec())).await
     }
 
     /// Advance up to `max_docs` (defaulting to `1_024`) raw BSON documents without decoding.
@@ -141,106 +208,33 @@ impl MongoCursorHandle {
         &self,
         max_docs: Option<usize>,
     ) -> Result<Vec<Vec<u8>>, MongoError> {
-        if max_docs == Some(0) {
-            return Err(MongoError::config("max_docs must be greater than 0"));
-        }
-        self.check_open()?;
-        let mut guard = self.cursor.lock().await;
-        self.check_open()?;
-
-        let Some(cursor) = guard.as_mut() else {
-            return Ok(Vec::new());
-        };
-        let limit = max_docs.unwrap_or(DEFAULT_CURSOR_BATCH_DOCS);
-        let mut batch = Vec::with_capacity(limit.min(DEFAULT_CURSOR_BATCH_DOCS));
-        while batch.len() < limit {
-            if self.advance_cursor(cursor).await? {
-                batch.push(cursor.current().as_bytes().to_vec());
-            } else {
-                *guard = None;
-                break;
-            }
-        }
-        Ok(batch)
+        self.next_batch_mapped(max_docs, |raw| Ok(raw.as_bytes().to_vec()))
+            .await
     }
 
     /// Advance the cursor by one document and decode it into an owned [`bson::Document`].
     pub async fn next_doc(&self) -> Result<Option<Document>, MongoError> {
-        self.check_open()?;
-        let mut guard = self.cursor.lock().await;
-        self.check_open()?;
-
-        let Some(cursor) = guard.as_mut() else {
-            return Ok(None);
-        };
-        if self.advance_cursor(cursor).await? {
-            let doc = Document::try_from(cursor.current()).map_err(MongoError::from)?;
-            Ok(Some(doc))
-        } else {
-            *guard = None;
-            Ok(None)
-        }
+        self.next_mapped(|raw| Document::try_from(raw).map_err(MongoError::from))
+            .await
     }
 
     /// Advance up to `max_docs` (defaulting to `1_024`) decoded [`bson::Document`] items.
     pub async fn next_batch(&self, max_docs: Option<usize>) -> Result<Vec<Document>, MongoError> {
-        if max_docs == Some(0) {
-            return Err(MongoError::config("max_docs must be greater than 0"));
-        }
-        self.check_open()?;
-        let mut guard = self.cursor.lock().await;
-        self.check_open()?;
-
-        let Some(cursor) = guard.as_mut() else {
-            return Ok(Vec::new());
-        };
-        let limit = max_docs.unwrap_or(DEFAULT_CURSOR_BATCH_DOCS);
-        let mut batch = Vec::with_capacity(limit.min(DEFAULT_CURSOR_BATCH_DOCS));
-        while batch.len() < limit {
-            if self.advance_cursor(cursor).await? {
-                let doc = Document::try_from(cursor.current()).map_err(MongoError::from)?;
-                batch.push(doc);
-            } else {
-                *guard = None;
-                break;
-            }
-        }
-        Ok(batch)
+        self.next_batch_mapped(max_docs, |raw| {
+            Document::try_from(raw).map_err(MongoError::from)
+        })
+        .await
     }
 
     /// Drain every remaining document from the cursor as raw BSON byte vectors.
     pub async fn drain_all_raw(&self) -> Result<Vec<Vec<u8>>, MongoError> {
-        self.check_open()?;
-        let mut guard = self.cursor.lock().await;
-        self.check_open()?;
-
-        let Some(cursor) = guard.as_mut() else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::new();
-        while self.advance_cursor(cursor).await? {
-            out.push(cursor.current().as_bytes().to_vec());
-        }
-        *guard = None;
-        Ok(out)
+        self.drain_mapped(|raw| Ok(raw.as_bytes().to_vec())).await
     }
 
     /// Drain every remaining document from the cursor as decoded [`bson::Document`] values.
     pub async fn drain_all_docs(&self) -> Result<Vec<Document>, MongoError> {
-        self.check_open()?;
-        let mut guard = self.cursor.lock().await;
-        self.check_open()?;
-
-        let Some(cursor) = guard.as_mut() else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::new();
-        while self.advance_cursor(cursor).await? {
-            let doc = Document::try_from(cursor.current()).map_err(MongoError::from)?;
-            out.push(doc);
-        }
-        *guard = None;
-        Ok(out)
+        self.drain_mapped(|raw| Document::try_from(raw).map_err(MongoError::from))
+            .await
     }
 
     /// Stream remaining raw BSON documents directly into an unregistered `VTBARROW` Arrow IPC
@@ -434,5 +428,53 @@ mod tests {
             .await
             .expect("unbounded future must succeed");
         assert_eq!(ok_unbounded, 7);
+    }
+
+    #[test]
+    fn test_buffered_ready_futures_bypass_timer_registration() {
+        // A runtime without `enable_time()` panics immediately if `tokio::time::timeout` is called,
+        // proving immediately-ready futures never touch the Tokio timer driver.
+        let rt_no_time = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build runtime without time driver");
+        rt_no_time.block_on(async {
+            for i in 0..2_048usize {
+                let val = run_with_socket_timeout(Some(0), std::future::ready(Ok(i)))
+                    .await
+                    .expect("immediately-ready buffered doc must bypass timeout timer");
+                assert_eq!(val, i);
+            }
+        });
+
+        let pending_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt_no_time.block_on(run_with_socket_timeout(
+                Some(10),
+                std::future::pending::<Result<usize, MongoError>>(),
+            ))
+        }))
+        .is_err();
+        assert!(
+            pending_panicked,
+            "pending future must reach tokio::time::timeout and require the time driver"
+        );
+
+        let rt_timed = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("build paused runtime");
+        let err = rt_timed
+            .block_on(run_with_socket_timeout(Some(10), async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok::<usize, MongoError>(0)
+            }))
+            .expect_err("pending RPC batch fetch must time out under socket_timeout_ms");
+        assert!(matches!(
+            err,
+            MongoError::Operational {
+                is_transient: true,
+                ..
+            }
+        ));
     }
 }

@@ -6,7 +6,8 @@ import inspect
 import logging
 import os
 import threading
-from collections.abc import Awaitable, Callable, Sequence
+from collections import deque
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any, ClassVar, Literal, Protocol
 from urllib.parse import unquote
 
@@ -31,12 +32,7 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
-__all__ = (
-    "GcpTokenCachePort",
-    "GeminiEmbedder",
-    "GrpcTransportCallable",
-    "VertexEmbedder",
-)
+__all__ = ("GcpTokenCachePort", "GeminiEmbedder", "GrpcTransportCallable", "VertexEmbedder")
 
 _logger = logging.getLogger(__name__)
 
@@ -53,10 +49,7 @@ class GcpTokenCachePort(Protocol):
         ...
 
 
-GrpcTransportCallable = Callable[
-    [str, dict[str, str], bytes],
-    Awaitable[tuple[int, dict[str, str], bytes]],
-]
+GrpcTransportCallable = Callable[[str, dict[str, str], bytes], Awaitable[tuple[int, dict[str, str], bytes]]]
 
 
 class _GoogleEmbedder(Embedder):
@@ -123,95 +116,114 @@ class _GoogleEmbedder(Embedder):
                 raise ValueError("MultimodalPart uri must not be empty")
             if not allow_gcs and part.uri.startswith("gs://"):
                 raise ValueError(f"{provider} does not support gs:// URIs; use VertexEmbedder for GCS media URIs")
-            if not part.mime_type.strip():
-                raise ValueError("MultimodalPart mime_type must not be empty")
-            return
-        if part.data is not None:
-            if len(part.data) == 0:
+        elif part.data is not None:
+            if not part.data:
                 raise ValueError("MultimodalPart data must not be empty")
-            if not part.mime_type.strip():
-                raise ValueError("MultimodalPart mime_type must not be empty")
-            return
-        if part.text is None or not part.text:
+        elif not part.text:
             raise ValueError("MultimodalPart must specify data, uri, or text")
+        if (part.uri is not None or part.data is not None) and not part.mime_type.strip():
+            raise ValueError("MultimodalPart mime_type must not be empty")
+
+    def _prepare_multimodal_items[P](
+        self,
+        items: Sequence[MultimodalPart | str],
+        *,
+        allow_gcs: bool,
+        make_text: Callable[[str], P],
+        make_uri: Callable[[str, str], P],
+        make_data: Callable[[str, bytes], P],
+    ) -> list[list[P]]:
+        """Validate and convert multimodal inputs into provider-specific part lists while recording usage."""
+        if not items:
+            raise ValueError("items must not be empty")
+        converted: list[list[P]] = []
+        usage_texts: list[str] = []
+        for item in items:
+            if isinstance(item, str):
+                converted.append([make_text(item)])
+                usage_texts.append(item)
+                continue
+            self._validate_multimodal_part(item, allow_gcs=allow_gcs, provider=self._provider_label)
+            parts: list[P] = []
+            if item.uri is not None:
+                parts.append(make_uri(item.mime_type, item.uri))
+            elif item.data is not None:
+                parts.append(make_data(item.mime_type, item.data))
+            if item.text:
+                parts.append(make_text(item.text))
+                usage_texts.append(item.text)
+            converted.append(parts)
+        self._record_usage(usage_texts)
+        return converted
+
+    @staticmethod
+    def _cancel_pending_items(items: Iterable["_PendingMicroBatchItem"]) -> None:
+        """Cancel all unfinished futures in `items`."""
+        for item in items:
+            if not item.future.done():
+                item.future.cancel()
 
     def _validate_single_request(self, text: str, *, task: str, title: str | None) -> None:
         """Hook for subclasses to validate per-request task/title constraints before queuing."""
         _ = (text, task, title)
 
-    async def _embed_single_impl(
-        self,
-        text: str,
-        *,
-        task: str = "query",
-        title: str | None = None,
-    ) -> VectorView:
+    async def _embed_single_impl(self, text: str, *, task: str = "query", title: str | None = None) -> VectorView:
         """Coalesce concurrent singular embedding calls per running event loop."""
         self._validate_single_request(text, task=task, title=title)
         self._record_usage((text,))
         if self._coalesce_window_ms <= 0.0:
-            batch = await self._embed_batch_impl([text], task=task, titles=[title])
-            return batch[0]
+            return (await self._embed_batch_impl([text], task=task, titles=[title]))[0]
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[VectorView] = loop.create_future()
-        est_tokens = max(1, len(text) // 4)
         pending_item = _PendingMicroBatchItem(
-            text=text,
-            task=task,
-            title=title,
-            estimated_tokens=est_tokens,
-            future=fut,
+            text=text, task=task, title=title, estimated_tokens=max(1, len(text) // 4), future=fut
         )
         with self._queues_lock:
-            closed_loops = [existing for existing in self._queues if existing.is_closed() and existing is not loop]
-            for closed_loop in closed_loops:
-                self._queues.pop(closed_loop, None)
             queue = self._queues.get(loop)
+            if len(self._queues) > (0 if queue is None else 1):
+                for closed_loop in [ex for ex in self._queues if ex is not loop and ex.is_closed()]:
+                    self._queues.pop(closed_loop, None)
             if queue is None:
                 queue = _LoopMicroBatchQueue()
                 self._queues[loop] = queue
-            queue.pending.append(pending_item)
+            bucket = queue.by_task.get(task)
+            if bucket is None:
+                bucket = deque()
+                queue.by_task[task] = bucket
+            bucket.append(pending_item)
             start_drain = queue.flush_task is None or queue.flush_task.done()
         if start_drain:
             queue.flush_task = loop.create_task(self._drain_micro_batches(loop, queue))
         return await fut
 
     def _pop_pending_chunk(self, queue: "_LoopMicroBatchQueue") -> "tuple[str, list[_PendingMicroBatchItem]] | None":
-        """Pop one task-consistent, token-budgeted chunk from `queue.pending` under lock."""
+        """Pop one task-consistent, token-budgeted chunk from `queue.by_task` in O(chunk) time."""
         with self._queues_lock:
-            if not queue.pending:
+            if not queue.by_task:
                 return None
+            active_task = next(iter(queue.by_task))
+            bucket = queue.by_task[active_task]
             chunk: list[_PendingMicroBatchItem] = []
             token_sum = 0
-            active_task = queue.pending[0].task
-            idx = 0
-            while idx < len(queue.pending) and len(chunk) < self._max_batch_size:
-                candidate = queue.pending[idx]
-                if candidate.task != active_task:
-                    idx += 1
-                    continue
+            while bucket and len(chunk) < self._max_batch_size:
+                candidate = bucket[0]
                 if chunk and token_sum + candidate.estimated_tokens > self._max_batch_tokens:
                     break
                 token_sum += candidate.estimated_tokens
-                chunk.append(queue.pending.pop(idx))
+                chunk.append(bucket.popleft())
+            if not bucket:
+                del queue.by_task[active_task]
+            elif len(queue.by_task) > 1:
+                queue.by_task[active_task] = queue.by_task.pop(active_task)
             return (active_task, chunk)
 
-    async def _drain_micro_batches(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        queue: "_LoopMicroBatchQueue",
-    ) -> None:
+    async def _drain_micro_batches(self, loop: asyncio.AbstractEventLoop, queue: "_LoopMicroBatchQueue") -> None:
         """Wait for the coalesce window and dispatch pending items for a single event loop."""
-        current_chunk: list[_PendingMicroBatchItem] = []
         try:
             if self._coalesce_window_ms > 0.0:
                 await asyncio.sleep(self._coalesce_window_ms / 1000.0)
-
-            while True:
-                popped = self._pop_pending_chunk(queue)
-                if popped is None:
-                    break
+            while (popped := self._pop_pending_chunk(queue)) is not None:
                 active_task, current_chunk = popped
                 try:
                     batch = await self._embed_batch_impl(
@@ -223,28 +235,22 @@ class _GoogleEmbedder(Embedder):
                         if not item.future.done():
                             item.future.set_result(batch[row_idx])
                 except asyncio.CancelledError:
-                    for item in current_chunk:
-                        if not item.future.done():
-                            item.future.cancel()
+                    self._cancel_pending_items(current_chunk)
                     raise
                 except Exception as exc:
                     _logger.debug("Google embedding batch failed; propagating to futures", exc_info=True)
                     for item in current_chunk:
                         if not item.future.done():
                             item.future.set_exception(exc)
-                finally:
-                    current_chunk = []
         except asyncio.CancelledError:
             with self._queues_lock:
-                remaining = list(queue.pending)
-                queue.pending.clear()
-            for item in remaining:
-                if not item.future.done():
-                    item.future.cancel()
+                remaining = [item for bucket in queue.by_task.values() for item in bucket]
+                queue.by_task.clear()
+            self._cancel_pending_items(remaining)
             raise
         finally:
             with self._queues_lock:
-                reschedule = bool(queue.pending) and not loop.is_closed()
+                reschedule = bool(queue.by_task) and not loop.is_closed()
                 if not reschedule:
                     queue.flush_task = None
                     if self._queues.get(loop) is queue:
@@ -255,11 +261,14 @@ class _GoogleEmbedder(Embedder):
     def _ensure_token_cache(self) -> AsyncGcpTokenCache | GcpTokenCachePort:
         """Lazily initialize the default AsyncGcpTokenCache using canonical ADC precedence."""
         if self._token_cache is None:
-            opts: dict[str, str] = {}
-            if self._target_service_account:
-                opts["target_service_account"] = self._target_service_account
-            if self._quota_project_id:
-                opts["quota_project_id"] = self._quota_project_id
+            opts = {
+                k: v
+                for k, v in (
+                    ("target_service_account", self._target_service_account),
+                    ("quota_project_id", self._quota_project_id),
+                )
+                if v
+            }
             try:
                 self._token_cache = AsyncGcpTokenCache(opts, self.DEFAULT_SCOPES)
             except ValueError as exc:
@@ -270,18 +279,12 @@ class _GoogleEmbedder(Embedder):
 
     def _build_auth_headers(self, token: str, quota_project: str | None) -> dict[str, str]:
         """Construct Bearer authorization and optional quota-project headers."""
-        headers: dict[str, str] = {"authorization": f"Bearer {token}"}
-        effective_quota = self._quota_project_id or quota_project
-        if effective_quota:
+        headers = {"authorization": f"Bearer {token}"}
+        if effective_quota := (self._quota_project_id or quota_project):
             headers["x-goog-user-project"] = effective_quota
         return headers
 
-    def _check_response_status(
-        self,
-        status: int,
-        resp_headers: dict[str, str],
-        resp_body: bytes,
-    ) -> dict[str, str]:
+    def _check_response_status(self, status: int, resp_headers: dict[str, str], resp_body: bytes) -> dict[str, str]:
         """Validate HTTP and optional gRPC status headers, raising `EmbeddingError` on failure."""
         normalized_headers = {k.lower(): v for k, v in resp_headers.items()}
         if status != 200:
@@ -294,10 +297,7 @@ class _GoogleEmbedder(Embedder):
             raise EmbeddingError(f"{self._provider_label} embedding gRPC status {grpc_status}: {msg}")
         return normalized_headers
 
-    async def _acquire_token_snapshot(
-        self,
-        cache: AsyncGcpTokenCache | GcpTokenCachePort,
-    ) -> GcpTokenSnapshot:
+    async def _acquire_token_snapshot(self, cache: AsyncGcpTokenCache | GcpTokenCachePort) -> GcpTokenSnapshot:
         """Fetch an OAuth token snapshot, translating credential resolution errors to `ImproperConfigurationError`."""
         try:
             raw_snap = cache.get_token()
@@ -307,25 +307,20 @@ class _GoogleEmbedder(Embedder):
                 f"{self._provider_label} failed to resolve GCP credentials from ADC: {exc}"
             ) from exc
 
-    async def _post_authorized(
-        self,
-        url: str,
-        headers: dict[str, str],
-        body: bytes,
-    ) -> tuple[dict[str, str], bytes]:
-        """Send an authorized POST request with single-flight token refresh retry on HTTP 401."""
+    async def _post_authorized(self, url: str, headers: dict[str, str], body: bytes) -> tuple[dict[str, str], bytes]:
+        """Send an authorized POST request with single-flight token refresh retry on HTTP 401 / gRPC 16."""
         cache = self._ensure_token_cache()
-        snap = await self._acquire_token_snapshot(cache)
-        req_headers = {**headers, **self._build_auth_headers(snap.access_token, snap.quota_project_id)}
-        status, resp_headers, resp_body = await self._transport(url, req_headers, body)
-        grpc_status = next((v for k, v in resp_headers.items() if k.lower() == "grpc-status"), None)
-        if status == 401 or (status == 200 and grpc_status == "16"):
+        resp_headers: dict[str, str] = {}
+        status, resp_body = 0, b""
+        for attempt in (0, 1):
+            snap = await self._acquire_token_snapshot(cache)
+            req_headers = {**headers, **self._build_auth_headers(snap.access_token, snap.quota_project_id)}
+            status, resp_headers, resp_body = await self._transport(url, req_headers, body)
+            grpc_status = next((v for k, v in resp_headers.items() if k.lower() == "grpc-status"), None)
+            if (status != 401 and not (status == 200 and grpc_status == "16")) or attempt == 1:
+                break
             cache.invalidate(snap.generation)
-            snap2 = await self._acquire_token_snapshot(cache)
-            req_headers2 = {**headers, **self._build_auth_headers(snap2.access_token, snap2.quota_project_id)}
-            status, resp_headers, resp_body = await self._transport(url, req_headers2, body)
-        normalized_headers = self._check_response_status(status, resp_headers, resp_body)
-        return (normalized_headers, resp_body)
+        return (self._check_response_status(status, resp_headers, resp_body), resp_body)
 
     @staticmethod
     def _require_rows(batch: VectorBatchView, expected: int, provider: str) -> VectorBatchView:
@@ -336,9 +331,7 @@ class _GoogleEmbedder(Embedder):
 
     @staticmethod
     async def _default_http_transport(
-        url: str,
-        headers: dict[str, str],
-        body: bytes,
+        url: str, headers: dict[str, str], body: bytes
     ) -> tuple[int, dict[str, str], bytes]:
         """Execute a connection-pooled HTTP/2 POST via the native Rust transport."""
         return await gcp_http2_post_async(url, headers, body)
@@ -369,15 +362,12 @@ class VertexEmbedder(_GoogleEmbedder):
         """Initialize the Vertex AI REST embedder without eager network I/O."""
         if getattr(self, "_initialized", False):
             return
-        resolved_endpoint = (
-            endpoint
-            if endpoint is not None
-            else (
-                "https://aiplatform.googleapis.com"
-                if location == "global"
-                else f"https://{location}-aiplatform.googleapis.com"
-            )
-        )
+        if endpoint is not None:
+            resolved_endpoint = endpoint
+        elif location == "global":
+            resolved_endpoint = "https://aiplatform.googleapis.com"
+        else:
+            resolved_endpoint = f"https://{location}-aiplatform.googleapis.com"
         super().__init__(
             model=model,
             dimensions=dimensions,
@@ -424,30 +414,17 @@ class VertexEmbedder(_GoogleEmbedder):
             raise ValueError("items must not be empty")
         api_task = self._resolve_task_type(task)
         _ = self._require_project()
-
-        item_parts: list[list[dict[str, Any]]] = []
-        usage_texts: list[str] = []
-        for item in items:
-            if isinstance(item, str):
-                item_parts.append([{"text": item}])
-                usage_texts.append(item)
-                continue
-            self._validate_multimodal_part(item, allow_gcs=True, provider="VertexEmbedder")
-            parts: list[dict[str, Any]] = []
-            if item.uri is not None:
-                parts.append({"fileData": {"mimeType": item.mime_type, "fileUri": item.uri}})
-            elif item.data is not None:
-                b64_data = base64.b64encode(item.data).decode("ascii")
-                parts.append({"inlineData": {"mimeType": item.mime_type, "data": b64_data}})
-            if item.text:
-                parts.append({"text": item.text})
-                usage_texts.append(item.text)
-            item_parts.append(parts)
-
-        self._record_usage(usage_texts)
+        item_parts: list[list[dict[str, Any]]] = self._prepare_multimodal_items(
+            items,
+            allow_gcs=True,
+            make_text=lambda text: {"text": text},
+            make_uri=lambda mime, uri: {"fileData": {"mimeType": mime, "fileUri": uri}},
+            make_data=lambda mime, data: {
+                "inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode("ascii")}
+            },
+        )
         rows = await self._run_embed_content_batch(item_parts, api_task=api_task)
-        batch = VectorBatchView.from_f32_rows(rows, normalize=True)
-        return self._require_rows(batch, len(items), "VertexEmbedder")
+        return self._require_rows(VectorBatchView.from_f32_rows(rows, normalize=True), len(items), "VertexEmbedder")
 
     def _require_project(self) -> str:
         """Return configured GCP project ID or raise `ImproperConfigurationError`."""
@@ -489,12 +466,10 @@ class VertexEmbedder(_GoogleEmbedder):
     @staticmethod
     def _validate_titles(task: str, titles: Sequence[str | None] | None) -> None:
         """Enforce Vertex rule that titles are only valid with document embedding tasks."""
-        if titles is None:
-            return
-        if any(title is not None for title in titles) and task not in (
-            "document",
-            "search_document",
-            "retrieval_document",
+        if (
+            titles is not None
+            and any(title is not None for title in titles)
+            and task not in ("document", "search_document", "retrieval_document")
         ):
             raise ValueError("titles are only supported for 'document' or 'search_document' tasks")
 
@@ -525,6 +500,27 @@ class VertexEmbedder(_GoogleEmbedder):
             raise EmbeddingError("VertexEmbedder response JSON must be an object")
         return decoded
 
+    async def _run_bounded[ItemT, ResultT](
+        self,
+        items: Sequence[ItemT],
+        worker: Callable[[int, ItemT], Awaitable[ResultT]],
+    ) -> list[ResultT]:
+        """Run `worker(idx, item)` over `items` with bounded concurrency, preserving input order."""
+        results: list[ResultT | None] = [None] * len(items)
+        semaphore = asyncio.Semaphore(self._max_concurrent_requests)
+
+        async def _guarded(idx: int, item: ItemT) -> None:
+            async with semaphore:
+                results[idx] = await worker(idx, item)
+
+        try:
+            async with TaskGroup() as tg:
+                for idx, item in enumerate(items):
+                    tg.start_soon(_guarded, idx, item)
+        except* Exception as eg:
+            raise eg.exceptions[0] from eg
+        return [res for res in results if res is not None]
+
     async def _run_predict_batch(
         self,
         texts: list[str],
@@ -538,59 +534,40 @@ class VertexEmbedder(_GoogleEmbedder):
         chunks: list[list[dict[str, Any]]] = []
         current_chunk: list[dict[str, Any]] = []
         current_tokens = 0
-
         for idx, text in enumerate(texts):
             est_tokens = max(1, len(text) // 4)
             if current_chunk and (
                 len(current_chunk) >= max_instances or current_tokens + est_tokens > _PREDICT_MAX_ESTIMATED_TOKENS
             ):
                 chunks.append(current_chunk)
-                current_chunk = []
-                current_tokens = 0
+                current_chunk, current_tokens = [], 0
             instance: dict[str, Any] = {"content": text, "task_type": api_task}
-            title = titles[idx]
-            if title:
-                instance["title"] = title
+            if titles[idx]:
+                instance["title"] = titles[idx]
             current_chunk.append(instance)
             current_tokens += est_tokens
         if current_chunk:
             chunks.append(current_chunk)
 
-        parameters: dict[str, Any] = {
-            "outputDimensionality": self._dimensions,
-            "autoTruncate": self._auto_truncate,
-        }
-        chunk_rows: list[list[list[float]]] = [[] for _ in chunks]
-        semaphore = asyncio.Semaphore(self._max_concurrent_requests)
+        parameters: dict[str, Any] = {"outputDimensionality": self._dimensions, "autoTruncate": self._auto_truncate}
 
-        async def _send_chunk(chunk_idx: int, instances: list[dict[str, Any]]) -> None:
-            async with semaphore:
-                payload = {"instances": instances, "parameters": parameters}
-                resp = await self._post_vertex_json(url, payload)
-                predictions = resp.get("predictions")
-                if not isinstance(predictions, list) or len(predictions) != len(instances):
-                    got = len(predictions) if isinstance(predictions, list) else "missing"
-                    raise EmbeddingError(
-                        f"VertexEmbedder :predict returned {got} predictions, expected {len(instances)}"
-                    )
-                parsed_rows: list[list[float]] = []
-                for pred in predictions:
-                    embeddings_obj = pred.get("embeddings") if isinstance(pred, dict) else None
-                    values = embeddings_obj.get("values") if isinstance(embeddings_obj, dict) else None
-                    parsed_rows.append(self._validate_vector_row(values))
-                chunk_rows[chunk_idx] = parsed_rows
+        async def _send_chunk(_idx: int, instances: list[dict[str, Any]]) -> list[list[float]]:
+            resp = await self._post_vertex_json(url, {"instances": instances, "parameters": parameters})
+            predictions = resp.get("predictions")
+            if not isinstance(predictions, list) or len(predictions) != len(instances):
+                got = len(predictions) if isinstance(predictions, list) else "missing"
+                raise EmbeddingError(f"VertexEmbedder :predict returned {got} predictions, expected {len(instances)}")
+            return [
+                self._validate_vector_row(
+                    emb.get("values") if isinstance(emb := pred.get("embeddings"), dict) else None
+                )
+                if isinstance(pred, dict)
+                else self._validate_vector_row(None)
+                for pred in predictions
+            ]
 
-        try:
-            async with TaskGroup() as tg:
-                for chunk_idx, instances in enumerate(chunks):
-                    tg.start_soon(_send_chunk, chunk_idx, instances)
-        except* Exception as eg:
-            raise eg.exceptions[0] from eg
-
-        ordered_rows: list[list[float]] = []
-        for rows in chunk_rows:
-            ordered_rows.extend(rows)
-        return ordered_rows
+        chunk_rows = await self._run_bounded(chunks, _send_chunk)
+        return [row for rows in chunk_rows for row in rows]
 
     async def _run_embed_content_batch(
         self,
@@ -601,32 +578,21 @@ class VertexEmbedder(_GoogleEmbedder):
     ) -> list[list[float]]:
         """Dispatch per-item Vertex AI `:embedContent` JSON requests with bounded concurrency."""
         url = self._vertex_url("embedContent")
-        ordered_rows: list[list[float]] = [[] for _ in item_parts]
-        semaphore = asyncio.Semaphore(self._max_concurrent_requests)
 
-        async def _send_item(item_idx: int, parts: list[dict[str, Any]]) -> None:
-            async with semaphore:
-                payload: dict[str, Any] = {
-                    "content": {"role": "user", "parts": parts},
-                    "taskType": api_task,
-                    "outputDimensionality": self._dimensions,
-                    "autoTruncate": self._auto_truncate,
-                }
-                if titles is not None and titles[item_idx]:
-                    payload["title"] = titles[item_idx]
-                resp = await self._post_vertex_json(url, payload)
-                emb_obj = resp.get("embedding")
-                values = emb_obj.get("values") if isinstance(emb_obj, dict) else None
-                ordered_rows[item_idx] = self._validate_vector_row(values)
+        async def _send_item(item_idx: int, parts: list[dict[str, Any]]) -> list[float]:
+            payload: dict[str, Any] = {
+                "content": {"role": "user", "parts": parts},
+                "taskType": api_task,
+                "outputDimensionality": self._dimensions,
+                "autoTruncate": self._auto_truncate,
+            }
+            if titles is not None and titles[item_idx]:
+                payload["title"] = titles[item_idx]
+            resp = await self._post_vertex_json(url, payload)
+            emb_obj = resp.get("embedding")
+            return self._validate_vector_row(emb_obj.get("values") if isinstance(emb_obj, dict) else None)
 
-        try:
-            async with TaskGroup() as tg:
-                for item_idx, parts in enumerate(item_parts):
-                    tg.start_soon(_send_item, item_idx, parts)
-        except* Exception as eg:
-            raise eg.exceptions[0] from eg
-
-        return ordered_rows
+        return await self._run_bounded(item_parts, _send_item)
 
     async def _embed_batch_impl(
         self,
@@ -645,22 +611,14 @@ class VertexEmbedder(_GoogleEmbedder):
 
         method, max_instances = self._vertex_model_spec()
         if method == "embed_content":
-            parts_per_item = [[{"text": text}] for text in texts]
             rows = await self._run_embed_content_batch(
-                parts_per_item,
-                api_task=api_task,
-                titles=title_list,
+                [[{"text": text}] for text in texts], api_task=api_task, titles=title_list
             )
         else:
             rows = await self._run_predict_batch(
-                texts,
-                api_task=api_task,
-                titles=title_list,
-                max_instances=max_instances,
+                texts, api_task=api_task, titles=title_list, max_instances=max_instances
             )
-
-        batch = VectorBatchView.from_f32_rows(rows, normalize=True)
-        return self._require_rows(batch, len(texts), "VertexEmbedder")
+        return self._require_rows(VectorBatchView.from_f32_rows(rows, normalize=True), len(texts), "VertexEmbedder")
 
 
 class GeminiEmbedder(_GoogleEmbedder):
@@ -713,60 +671,33 @@ class GeminiEmbedder(_GoogleEmbedder):
         task: str = "document",
     ) -> VectorBatchView:
         """Embed multimodal parts (`inline_data` raw bytes, `file_data` HTTPS URI, text) via Gemini protobuf."""
-        if not items:
-            raise ValueError("items must not be empty")
-        contents: list[list[tuple[Literal["text", "inline_data", "file_data"], str, str | bytes]]] = []
-        usage_texts: list[str] = []
-
-        for item in items:
-            if isinstance(item, str):
-                contents.append([("text", "", item)])
-                usage_texts.append(item)
-                continue
-            self._validate_multimodal_part(item, allow_gcs=False, provider="GeminiEmbedder")
-            parts: list[tuple[Literal["text", "inline_data", "file_data"], str, str | bytes]] = []
-            if item.uri is not None:
-                parts.append(("file_data", item.mime_type, item.uri))
-            elif item.data is not None:
-                parts.append(("inline_data", item.mime_type, item.data))
-            if item.text:
-                parts.append(("text", "", item.text))
-                usage_texts.append(item.text)
-            contents.append(parts)
-
-        self._record_usage(usage_texts)
-        grpc_frame = encode_gemini_embed_contents_grpc_frame(
-            self.resource_model_name,
-            contents,
-            task=task,
-            output_dimensionality=self._dimensions,
+        contents: list[list[tuple[Literal["text", "inline_data", "file_data"], str, str | bytes]]] = (
+            self._prepare_multimodal_items(
+                items,
+                allow_gcs=False,
+                make_text=lambda text: ("text", "", text),
+                make_uri=lambda mime, uri: ("file_data", mime, uri),
+                make_data=lambda mime, data: ("inline_data", mime, data),
+            )
         )
-        batch = await self._dispatch_gemini(grpc_frame)
-        return self._require_rows(batch, len(items), "GeminiEmbedder")
-
-    def _rpc_url(self) -> str:
-        """Return the Gemini `GenerativeService/BatchEmbedContents` RPC URL."""
-        return f"{self._endpoint}/google.ai.generativelanguage.v1beta.GenerativeService/BatchEmbedContents"
+        grpc_frame = encode_gemini_embed_contents_grpc_frame(
+            self.resource_model_name, contents, task=task, output_dimensionality=self._dimensions
+        )
+        return self._require_rows(await self._dispatch_gemini(grpc_frame), len(items), "GeminiEmbedder")
 
     async def _dispatch_gemini(self, frame: bytes) -> VectorBatchView:
         """Send a gRPC `BatchEmbedContents` frame via API key or ADC retry and decode results."""
-        url = self._rpc_url()
-        headers: dict[str, str] = {
-            "content-type": "application/grpc",
-            "te": "trailers",
-        }
+        url = f"{self._endpoint}/google.ai.generativelanguage.v1beta.GenerativeService/BatchEmbedContents"
+        headers = {"content-type": "application/grpc", "te": "trailers"}
         if self._api_key:
-            api_headers = {**headers, "x-goog-api-key": self._api_key}
-            status, resp_headers, resp_body = await self._transport(url, api_headers, frame)
+            status, resp_headers, resp_body = await self._transport(
+                url, {**headers, "x-goog-api-key": self._api_key}, frame
+            )
             self._check_response_status(status, resp_headers, resp_body)
         else:
             _, resp_body = await self._post_authorized(url, headers, frame)
         try:
-            return decode_gemini_embed_grpc_frame_to_batch(
-                resp_body,
-                dimensions=self._dimensions,
-                normalize=True,
-            )
+            return decode_gemini_embed_grpc_frame_to_batch(resp_body, dimensions=self._dimensions, normalize=True)
         except ValueError as exc:
             raise EmbeddingError(f"GeminiEmbedder failed to decode gRPC response: {exc}") from exc
 
@@ -779,14 +710,9 @@ class GeminiEmbedder(_GoogleEmbedder):
     ) -> VectorBatchView:
         """Encode texts into a `BatchEmbedContents` gRPC frame, dispatch, and validate row count."""
         grpc_frame = encode_gemini_embed_grpc_frame(
-            self.resource_model_name,
-            texts,
-            task=task,
-            titles=titles,
-            output_dimensionality=self._dimensions,
+            self.resource_model_name, texts, task=task, titles=titles, output_dimensionality=self._dimensions
         )
-        batch = await self._dispatch_gemini(grpc_frame)
-        return self._require_rows(batch, len(texts), "GeminiEmbedder")
+        return self._require_rows(await self._dispatch_gemini(grpc_frame), len(texts), "GeminiEmbedder")
 
 
 class _PendingMicroBatchItem(msgspec.Struct):
@@ -800,9 +726,9 @@ class _PendingMicroBatchItem(msgspec.Struct):
 
 
 class _LoopMicroBatchQueue(msgspec.Struct):
-    """Per-event-loop pending micro-batch buffer and active drain task."""
+    """Per-event-loop task-bucketed micro-batch queue and active drain task."""
 
-    pending: list[_PendingMicroBatchItem] = msgspec.field(default_factory=list)
+    by_task: dict[str, deque[_PendingMicroBatchItem]] = msgspec.field(default_factory=dict)
     flush_task: asyncio.Task[None] | None = None
 
 

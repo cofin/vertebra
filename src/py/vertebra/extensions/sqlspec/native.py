@@ -123,7 +123,15 @@ class _ConfigBinding(msgspec.Struct, frozen=True, kw_only=True):
 class _ActiveSessionHandle:
     """Bind transaction and context-manager methods once at session checkout."""
 
-    __slots__ = ("binding", "commit_fn", "exit_fn", "rollback_fn", "transactional")
+    __slots__ = (
+        "binding",
+        "commit_fn",
+        "commit_is_async",
+        "exit_fn",
+        "rollback_fn",
+        "rollback_is_async",
+        "transactional",
+    )
 
     def __init__(
         self,
@@ -135,8 +143,16 @@ class _ActiveSessionHandle:
         self.binding = binding
         self.transactional = transactional
         self.exit_fn = exit_fn
-        self.commit_fn = getattr(session, "commit", None) if transactional else None
-        self.rollback_fn = getattr(session, "rollback", None) if transactional else None
+        commit_fn = getattr(session, "commit", None) if transactional else None
+        rollback_fn = getattr(session, "rollback", None) if transactional else None
+        self.commit_fn = commit_fn
+        self.rollback_fn = rollback_fn
+        if binding.is_async:
+            self.commit_is_async = inspect.iscoroutinefunction(commit_fn) if commit_fn is not None else False
+            self.rollback_is_async = inspect.iscoroutinefunction(rollback_fn) if rollback_fn is not None else False
+        else:
+            self.commit_is_async = False
+            self.rollback_is_async = False
 
     def close(self, scope: DIContext, exc: BaseException | None) -> None:
         """Apply the request outcome and always release the session."""
@@ -163,15 +179,30 @@ class _ActiveSessionHandle:
         exit_exc = _EMPTY_EXC_INFO if exc is None else (type(exc), exc, exc.__traceback__)
         commit = exc is None and self._should_commit(scope.response_status)
         try:
-            action = self.commit_fn if commit else self.rollback_fn
+            if commit:
+                action = self.commit_fn
+                action_is_async = self.commit_is_async
+            else:
+                action = self.rollback_fn
+                action_is_async = self.rollback_is_async
             if action is not None:
-                await _maybe_await(action())
+                if action_is_async:
+                    await action()
+                else:
+                    outcome = action()
+                    if outcome is not None and inspect.isawaitable(outcome):
+                        await outcome
         except BaseException:
             if exc is None:
                 exit_exc = sys.exc_info()
             if commit and self.rollback_fn is not None:
                 try:
-                    await _maybe_await(self.rollback_fn())
+                    if self.rollback_is_async:
+                        await self.rollback_fn()
+                    else:
+                        rb_outcome = self.rollback_fn()
+                        if rb_outcome is not None and inspect.isawaitable(rb_outcome):
+                            await rb_outcome
                 except Exception:
                     logger.warning("SQLSpec session rollback failed after commit error", exc_info=True)
             raise
@@ -754,13 +785,6 @@ def _resolve_concrete_type(cfg: Any, attr: str) -> type[Any] | None:
     if candidate is Any or not isinstance(candidate, type) or candidate is object:
         return None
     return cast("type[Any]", candidate)
-
-
-async def _maybe_await(value: Any) -> Any:
-    """Await ``value`` when awaitable, otherwise return it directly."""
-    if inspect.isawaitable(value):
-        return await value
-    return value
 
 
 def _make_sqlspec_provider(sqlspec_instance: SQLSpec) -> Provider:

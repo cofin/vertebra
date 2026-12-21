@@ -2,7 +2,7 @@
 
 from collections.abc import Awaitable, Mapping, Sequence
 from types import TracebackType
-from typing import Any, Literal, final
+from typing import Any, Literal, final, overload
 
 from vertebra._vertebra import ArrowCursor, RawJsonResponse, RawMsgPackResponse
 
@@ -145,15 +145,34 @@ class SyncSQLiteClient:
     def cursor(self, *, lazy_begin: bool = False) -> SyncSQLiteCursor:
         """Return a PEP 249 cursor sharing the underlying worker pool."""
 
+    @overload
     def fetch_rows(
         self,
         sql: str,
         params: Sequence[Any] | Mapping[str, Any] | None = (),
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Execute a statement and return rows as tuples paired with column names."""
-
+        list_names: Literal[False] = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: Literal[True],
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
+    @overload
     def fetch_structs[T](
         self,
         sql: str,
@@ -161,9 +180,28 @@ class SyncSQLiteClient:
         schema_type: type[T],
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
-    ) -> list[T]:
-        """Construct schema instances directly from SQLite rows."""
-
+        return_raw_on_mismatch: Literal[False] = False,
+    ) -> list[T]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        return_raw_on_mismatch: Literal[True],
+    ) -> list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        return_raw_on_mismatch: bool = False,
+    ) -> list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
     def fetch_json_bytes(
         self,
         sql: str,
@@ -190,6 +228,13 @@ class SyncSQLiteClient:
         status: int = 200,
     ) -> RawJsonResponse | None:
         """Return one validated JSON value or None for an empty result."""
+
+    def fetch_dict(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+    ) -> dict[str, Any] | None:
+        """Execute the full statement and return its first row as a dictionary, or None."""
 
     def fetch_dicts(
         self,
@@ -380,15 +425,34 @@ class AsyncSQLiteClient:
     def cursor(self, *, lazy_begin: bool = False) -> AsyncSQLiteCursor:
         """Return an awaitable cursor sharing the underlying worker pool."""
 
+    @overload
     def fetch_rows(
         self,
         sql: str,
         params: Sequence[Any] | Mapping[str, Any] | None = (),
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
-    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]:
-        """Execute a statement asynchronously and return rows as tuples paired with column names."""
-
+        list_names: Literal[False] = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: Literal[True],
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], list[str]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        list_names: bool = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]: ...
+    @overload
     def fetch_structs[T](
         self,
         sql: str,
@@ -396,9 +460,28 @@ class AsyncSQLiteClient:
         schema_type: type[T],
         *,
         json_decode_mode: Literal["decode", "raw"] = "decode",
-    ) -> Awaitable[list[T]]:
-        """Construct schema instances directly from SQLite rows."""
-
+        return_raw_on_mismatch: Literal[False] = False,
+    ) -> Awaitable[list[T]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        return_raw_on_mismatch: Literal[True],
+    ) -> Awaitable[list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        return_raw_on_mismatch: bool = False,
+    ) -> Awaitable[list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
     def fetch_json_bytes(
         self,
         sql: str,
@@ -425,6 +508,13 @@ class AsyncSQLiteClient:
         status: int = 200,
     ) -> Awaitable[RawJsonResponse | None]:
         """Return one validated JSON value or None for an empty result."""
+
+    def fetch_dict(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+    ) -> Awaitable[dict[str, Any] | None]:
+        """Execute the full statement and return its first row as a dictionary, or None."""
 
     def fetch_dicts(
         self,

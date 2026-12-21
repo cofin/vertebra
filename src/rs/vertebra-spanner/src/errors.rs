@@ -5,8 +5,8 @@
 
 use pyo3::prelude::*;
 use pyo3::types::PyType;
-use vertebra_db::gcp::{GcpErrorInfo, code_name, gax_error_info};
-use vertebra_db::py_errors::{DbPyExceptionTypes, instantiate_db_exc, resolve_db_exceptions};
+use vertebra_db::gcp::{GcpErrorInfo, gax_error_info};
+use vertebra_db::py_errors::{DbPyExceptionTypes, instantiate_gcp_exc, resolve_db_exceptions};
 
 use crate::client::SpannerError;
 
@@ -16,22 +16,6 @@ fn select_spanner_type(types: &DbPyExceptionTypes, code: i32) -> &Py<PyType> {
         16 => &types.google_cloud_auth,
         _ => &types.spanner,
     }
-}
-
-fn attach_gcp_attrs(py: Python<'_>, err: PyErr, info: GcpErrorInfo) -> PyErr {
-    let cname = code_name(info.code);
-    let val = err.value(py);
-    if let Err(attr_err) = val
-        .setattr("code", info.code)
-        .and_then(|()| val.setattr("code_name", cname))
-        .and_then(|()| val.setattr("message", info.message))
-        .and_then(|()| val.setattr("http_status", info.http_status))
-        .and_then(|()| val.setattr("retry_delay_ms", info.retry_delay_ms))
-        .and_then(|()| val.setattr("reason", info.reason))
-    {
-        return attr_err;
-    }
-    err
 }
 
 fn spanner_error_with(py: Python<'_>, types: &DbPyExceptionTypes, err: SpannerError) -> PyErr {
@@ -52,17 +36,7 @@ fn spanner_error_with(py: Python<'_>, types: &DbPyExceptionTypes, err: SpannerEr
         SpannerError::DdlTimeout { .. } => GcpErrorInfo::new(4, err.to_string()),
     };
     let ty = select_spanner_type(types, info.code);
-    let is_transient = matches!(info.code, 4 | 8 | 10 | 14);
-    let sqlstate = (info.code == 10).then_some("40001");
-    let py_err = instantiate_db_exc(
-        py,
-        ty,
-        &info.message,
-        sqlstate,
-        Some(i64::from(info.code)),
-        is_transient,
-    );
-    attach_gcp_attrs(py, py_err, info)
+    instantiate_gcp_exc(py, ty, &info)
 }
 
 /// Convert a native [`SpannerError`] into a typed Python `SpannerError` / `SpannerAbortedError` / `GoogleCloudAuthError`.

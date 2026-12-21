@@ -118,36 +118,53 @@ class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRout
         raw_body = await extract_scope_body_fast(scope, receive, body, method=method)
         raw_qs = scope.get("query_string", b"")
         if raw_qs:
-            qs_text = (
-                bytes(raw_qs).decode("latin-1") if isinstance(raw_qs, (bytes, bytearray, memoryview)) else str(raw_qs)
-            )
+            if type(raw_qs) is bytes:
+                qs_text = raw_qs.decode("latin-1")
+            elif isinstance(raw_qs, (bytearray, memoryview)):
+                qs_text = bytes(raw_qs).decode("latin-1")
+            else:
+                qs_text = str(raw_qs)
             full_path = f"{path}?{qs_text}"
         else:
             full_path = path
-        raw_headers = scope.get("headers", ())
+        raw_headers = scope.get("headers") or ()
         req_headers = [
             (
-                bytes(k) if isinstance(k, (bytes, bytearray, memoryview)) else str(k).encode("latin-1"),
-                bytes(v) if isinstance(v, (bytes, bytearray, memoryview)) else str(v).encode("latin-1"),
+                k if type(k) is bytes else _ensure_bytes(k),
+                v if type(v) is bytes else _ensure_bytes(v),
             )
-            for k, v in (raw_headers or ())
+            for k, v in raw_headers
         ]
         scheme = str(scope.get("scheme", "http")).lower()
-        req_obj = Request.from_parts(
-            method=method,
-            path=full_path,
-            body=raw_body,
-            headers=req_headers,
-            tls=scheme == "https",
-            path_params=params,
-        )
-        dispatched = self._dispatch_view(compiled, req_obj, params, allow_async=True)
+        request_input: Request | dict[str, Any]
+        if self._requires_request_object(compiled):
+            request_input = Request.from_parts(
+                method=method,
+                path=full_path,
+                body=raw_body,
+                headers=req_headers,
+                tls=scheme == "https",
+                path_params=params,
+            )
+        else:
+            request_input = {
+                "method": method,
+                "path": full_path,
+                "headers": req_headers,
+                "body": raw_body,
+                "scheme": scheme,
+            }
+        dispatched = self._dispatch_view(compiled, request_input, params, allow_async=True)
         if dispatched is None:
             return None
         resp = dispatched if isinstance(dispatched, Response) else await dispatched
         if resp is None:
             return None
-        return int(resp.status), list(resp.headers), bytes(resp.body)
+        resp_headers = resp.headers
+        headers_list = resp_headers if type(resp_headers) is list else list(resp_headers)
+        resp_body = resp.body
+        body_bytes = resp_body if type(resp_body) is bytes else bytes(resp_body)
+        return int(resp.status), headers_list, body_bytes
 
     def dispatch_wsgi(
         self,
@@ -166,13 +183,15 @@ class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRout
         dispatched = self._dispatch_view(compiled, environ, params, allow_async=False)
         if not isinstance(dispatched, Response):
             return None
+        resp_body = dispatched.body
+        body_bytes = resp_body if type(resp_body) is bytes else bytes(resp_body)
         raw_send = getattr(start_response, "send_raw_response", None)
         if callable(raw_send):
-            return cast("list[bytes]", raw_send(int(dispatched.status), dispatched.headers, bytes(dispatched.body)))
+            return cast("list[bytes]", raw_send(int(dispatched.status), dispatched.headers, body_bytes))
         status_line = http_status_line(int(dispatched.status))
         hdrs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in dispatched.headers]
         start_response(status_line, hdrs)
-        return [bytes(dispatched.body)]
+        return [body_bytes]
 
     def wrap_wsgi(self, wsgi_app: Callable[..., Any] | None = None) -> Callable[..., Any]:
         """Wrap a WSGI callable so eligible routes execute via the zero-copy fastpath."""
@@ -208,6 +227,11 @@ class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRout
         _ = compiled
         return True
 
+    def _requires_request_object(self, compiled: RouteT) -> bool:
+        """Return whether ``dispatch_async`` must allocate a native ``Request`` for ``compiled``."""
+        _ = compiled
+        return True
+
     def _dispatch_view(
         self,
         compiled: RouteT,
@@ -225,6 +249,15 @@ class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRout
         """Resolve an optional default WSGI fallback callable once during initialization."""
         _ = compiler
         return None
+
+
+def _ensure_bytes(value: Any) -> bytes:
+    """Convert a header or payload value into ``bytes`` without copying exact ``bytes`` objects."""
+    if type(value) is bytes:
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    return str(value).encode("latin-1")
 
 
 async def _default_asgi_fallback(_scope: Any, _receive: Any, send: Any) -> None:

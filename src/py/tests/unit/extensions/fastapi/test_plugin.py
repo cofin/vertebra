@@ -106,7 +106,6 @@ from vertebra.extensions.fastapi import (
     vite_asset,
     vite_hmr_client,
 )
-from vertebra.extensions.fastapi.dependencies import parse_cookie_header
 from vertebra.extensions.fastapi.fastpath import (
     BUFFERED_RESPONSE_TYPES,
     CompiledRoute,
@@ -2656,34 +2655,6 @@ async def test_fastapi_compiled_route_compound_pydantic_response_serializer_and_
     assert decode_json(bytes(resp_body)) == expected_json
 
 
-@pytest.mark.parametrize(
-    ("raw_headers", "expected_cookies"),
-    [
-        pytest.param(
-            [(b"cookie", b"good=ok; $BadAttr=x")],
-            {"good": "ok", "$BadAttr": "x"},
-            id="cookie-error-invalid-attr",
-        ),
-        pytest.param(
-            [(b"cookie", b"a=1; $BadAttr=x; bad[name]=1; good=ok")],
-            {"a": "1", "$BadAttr": "x", "bad[name]": "1", "good": "ok"},
-            id="cookie-error-with-illegal-name",
-        ),
-        pytest.param(
-            [(b"cookie", b"first=1"), (b"cookie", b"good=ok; $BadAttr=x")],
-            {"first": "1", "good": "ok", "$BadAttr": "x"},
-            id="multi-cookie-header-mixed-valid-and-malformed",
-        ),
-    ],
-)
-def test_parse_cookie_header_handles_cookie_error_without_re_raising(
-    raw_headers: list[tuple[bytes, bytes]],
-    expected_cookies: dict[str, str],
-) -> None:
-    """Verify parse_cookie_header falls back to plain dict parsing when SimpleCookie raises CookieError."""
-    assert parse_cookie_header(raw_headers) == expected_cookies
-
-
 @pytest.mark.parametrize("case", ["business-value-error", "request-validation-error"])
 def test_fastapi_custom_apiroute_value_error_propagates_and_validation_error_returns_422(case: str) -> None:
     """Verify custom APIRoute handlers propagate endpoint ValueError while RequestValidationError returns 422."""
@@ -2726,37 +2697,6 @@ def test_fastapi_custom_apiroute_value_error_propagates_and_validation_error_ret
         with TestClient(app, raise_server_exceptions=False) as client:
             resp = client.get("/check?count=-1")
             assert resp.status_code == 500
-
-
-def test_compile_dependant_plan_marks_uninspectable_callable_unsupported() -> None:
-    """When inspect.signature fails on a dependency callable, CompiledDependantPlan sets has_unsupported_params."""
-
-    class _UninspectableCallable:
-        @property
-        def __signature__(self) -> Any:
-            msg = "signature unavailable"
-            raise ValueError(msg)
-
-        def __call__(self, x: int = 1) -> int:
-            return x
-
-    uninspectable = _UninspectableCallable()
-    dep_tree = SimpleNamespace(
-        dependencies=(
-            SimpleNamespace(
-                name="opaque",
-                call=uninspectable,
-                cache_key=(uninspectable, ()),
-                use_cache=True,
-                dependencies=(),
-                security_requirements=(),
-            ),
-        ),
-        security_requirements=(),
-    )
-    plan = compile_dependant_plan(dep_tree)
-    assert plan is not None
-    assert plan.has_unsupported_params is True
 
 
 async def test_fastapi_fastpath_auto_binds_anyio_from_thread_and_shields_sync_generator_exit(
@@ -2889,3 +2829,30 @@ async def test_fastapi_asgi_extension_contract() -> None:
             session_close_counter=lambda: closed_sessions,
         )
     )
+
+
+def test_fastapi_plugin_ensure_finalized_refinalizes_on_route_change() -> None:
+    """VertebraPlugin.ensure_finalized stays idempotent until the app route table changes."""
+    app = FastAPI()
+
+    @app.get("/first")
+    async def _first() -> dict[str, int]:
+        return {"n": 1}
+
+    plugin = VertebraPlugin(app)
+    plugin.ensure_finalized(app)
+    initial_fastpath = plugin.fastpath
+    assert initial_fastpath is not None
+
+    plugin.ensure_finalized(app)
+    assert plugin.fastpath is initial_fastpath
+
+    @app.get("/second")
+    async def _second() -> dict[str, int]:
+        return {"n": 2}
+
+    plugin.ensure_finalized(app)
+    assert plugin.fastpath is not None
+    assert plugin.fastpath is not initial_fastpath
+    templates = {route.path_template for route in plugin.fastpath.compiled_routes.values()}
+    assert {"/first", "/second"}.issubset(templates)

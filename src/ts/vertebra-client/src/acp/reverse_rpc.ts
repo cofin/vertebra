@@ -144,11 +144,13 @@ export class ACPReverseRpcDispatcher {
       }
       this.processDecodedPayload(decodeSocketPayload(rawData));
     };
-    const chained = this.pendingFrameDecodes > 0 ? this.frameDecodeQueue.then(run) : run();
+    const chained = this.pendingFrameDecodes > 0 ? this.frameDecodeQueue.then(run, run) : run();
     this.pendingFrameDecodes += 1;
-    this.frameDecodeQueue = chained.finally(() => {
-      this.pendingFrameDecodes -= 1;
-    });
+    this.frameDecodeQueue = chained
+      .catch(() => undefined)
+      .finally(() => {
+        this.pendingFrameDecodes -= 1;
+      });
   }
 
   processDecodedPayload(text: string | null): void {
@@ -309,7 +311,7 @@ export class ACPReverseRpcDispatcher {
         this.pendingSlots = Math.max(0, this.pendingSlots - 1);
       }
     });
-    this.notificationChain = slot;
+    this.notificationChain = slot.catch(() => undefined);
     void pending.then(
       () => {
         if (gen === this.generation) {
@@ -332,7 +334,7 @@ export class ACPReverseRpcDispatcher {
     const slot = new Promise<void>((resolve) => {
       releaseSlot = resolve;
     });
-    this.notificationChain = slot;
+    this.notificationChain = slot.catch(() => undefined);
 
     let slotReleased = false;
     const finishSlot = (): void => {
@@ -346,12 +348,22 @@ export class ACPReverseRpcDispatcher {
     };
     this.releaseWaiters.add(finishSlot);
 
-    void prev.then(() => {
+    const runQueued = (): void => {
       if (gen !== this.generation || this.host.isClosed()) {
         finishSlot();
         return;
       }
-      const pending = this.dispatchSessionUpdate(sessionId, update);
+      let pending: void | Promise<void>;
+      try {
+        pending = this.dispatchSessionUpdate(sessionId, update);
+      } catch (error) {
+        this.reportUpdateHandlerError(error);
+        if (gen === this.generation) {
+          this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
+        }
+        finishSlot();
+        return;
+      }
       if (!pending) {
         if (gen === this.generation) {
           this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
@@ -365,7 +377,7 @@ export class ACPReverseRpcDispatcher {
             new ACPClientError("ACP session/update handler timed out", { code: JSONRPC_INTERNAL_ERROR }),
           );
         }
-      }).then(finishSlot);
+      }).then(finishSlot, finishSlot);
       void pending.then(
         () => {
           if (gen === this.generation) {
@@ -378,7 +390,8 @@ export class ACPReverseRpcDispatcher {
           }
         },
       );
-    });
+    };
+    void prev.then(runQueued, runQueued);
   }
 
   private dispatchSessionUpdate(sessionId: string, update: ACPSessionUpdate): void | Promise<void> {

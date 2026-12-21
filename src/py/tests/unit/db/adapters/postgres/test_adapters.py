@@ -314,10 +314,11 @@ class _AuthRejectingOncePool(FakeSyncPostgresPool):
         *,
         parameter_oids: Sequence[int] | None = None,
         timeout: float | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Fail with 28P01 while configured, otherwise delegate to the parent pool."""
         self._check_auth()
-        return super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+        return super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout, list_names=list_names)
 
     def fetch_dicts(
         self,
@@ -378,10 +379,13 @@ class _AsyncAuthRejectingOncePool(FakeAsyncPostgresPool):
         *,
         parameter_oids: Sequence[int] | None = None,
         timeout: float | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Fail with 28P01 while configured, otherwise delegate to the parent pool."""
         self._check_auth()
-        return await super().fetch_rows(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+        return await super().fetch_rows(
+            sql, params, parameter_oids=parameter_oids, timeout=timeout, list_names=list_names
+        )
 
     async def fetch_dicts(
         self,
@@ -732,7 +736,7 @@ async def test_single_call_pool_route_counts_one_call_per_method(mode: Literal["
         _reset_pool_counts()
         typed = await settle(mode, drv.select("SELECT id, name FROM items ORDER BY id", schema_type=_ItemRow))
         assert typed == [_ItemRow(id=1, name="one"), _ItemRow(id=2, name="two")]
-        assert pool.calls == ["fetch_rows"]
+        assert pool.calls == ["fetch_structs"]
         if mode == "async":
             assert pool.await_count == 1
     finally:
@@ -880,10 +884,13 @@ async def test_single_call_value_options_not_found_and_trace_comment(mode: Liter
         TraceContext.set_current(ctx)
         try:
             assert await settle(mode, drv.select_value("SELECT 7")) == 7
+            default_sql = pool.recorded_calls[-1][1]
+            assert default_sql == f"SELECT 7 /*traceparent='{ctx.format()}'*/"
+            assert await settle(mode, drv.select_value("SELECT 7", propagate_trace=False)) == 7
+            untraced_sql = pool.recorded_calls[-1][1]
         finally:
             TraceContext.set_current(prev_ctx)
-        traced_sql = pool.recorded_calls[-1][1]
-        assert traced_sql.endswith(f"/*traceparent='{ctx.format()}'*/")
+        assert untraced_sql == "SELECT 7"
     finally:
         await settle(mode, drv.close())
 

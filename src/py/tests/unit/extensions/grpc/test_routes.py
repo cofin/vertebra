@@ -299,8 +299,9 @@ def test_wasm_plugin_host_execution_and_missing_dependency(monkeypatch: pytest.M
         def set_fuel(self, fuel: int) -> None:
             self.fuel = fuel
 
-        def set_limits(self, *, memory_size: int) -> None:
+        def set_limits(self, *, memory_size: int, table_elements: int = -1) -> None:
             self.memory_size = memory_size
+            self.table_elements = table_elements
 
     class _FakeInstance:
         def __init__(self, _store: _FakeStore, _module: Any, _imports: list[Any]) -> None:

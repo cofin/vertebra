@@ -1,19 +1,21 @@
 //! Response finalization, native return conversion, and unhandled exception logging.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use pyo3::exceptions::PyException;
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyModule, PyString,
-    PyTuple, PyType,
+    PyTuple, PyType, PyWeakrefMethods, PyWeakrefReference,
 };
 
-use vertebra_core::transport::{encode_headers_compact, push_compact_pair};
+use vertebra_core::transport::{BatchSnapshot, encode_headers_compact, push_compact_pair};
 
 use crate::response::{RawJsonResponse, RawMsgPackResponse, RawResponse, Response};
 use crate::transport::ResponseSubmitter;
@@ -36,6 +38,7 @@ pub(super) fn is_payload_too_large(py: Python<'_>, err: &PyErr) -> bool {
 pub(crate) enum PreparedRawBody {
     Empty,
     PyBytes(Py<PyBytes>),
+    PyString(Py<PyString>),
     Owned(Vec<u8>),
     Shared(Bytes),
 }
@@ -46,6 +49,7 @@ impl PreparedRawBody {
         match self {
             Self::Empty => b"",
             Self::PyBytes(b) => b.bind(py).as_bytes(),
+            Self::PyString(s) => s.bind(py).to_str().map_or(b"", str::as_bytes),
             Self::Owned(v) => v.as_slice(),
             Self::Shared(data) => data,
         }
@@ -55,6 +59,10 @@ impl PreparedRawBody {
         match self {
             Self::Empty => Bytes::new(),
             Self::PyBytes(b) => crate::transport::extract_pybytes_into_bytes(b.bind(py)),
+            Self::PyString(s) => s.bind(py).to_str().map_or_else(
+                |_| Bytes::new(),
+                |text| Bytes::copy_from_slice(text.as_bytes()),
+            ),
             Self::Owned(v) => v.into(),
             Self::Shared(data) => data,
         }
@@ -68,16 +76,139 @@ pub(crate) struct FlushedProtocolResponse {
     pub(crate) body: PreparedRawBody,
 }
 
+impl FlushedProtocolResponse {
+    #[inline]
+    pub(crate) fn static_error(
+        request_id: u64,
+        status: u16,
+        headers_raw: &'static [u8],
+        body: &'static [u8],
+    ) -> Self {
+        Self {
+            request_id,
+            status,
+            headers_raw: Bytes::from_static(headers_raw),
+            body: PreparedRawBody::Shared(Bytes::from_static(body)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn error_500(request_id: u64) -> Self {
+        Self::static_error(request_id, 500, ERROR_500_HEADERS_RAW, ERROR_500_BODY)
+    }
+
+    #[inline]
+    pub(crate) fn from_response(resp: &Response, fallback_request_id: u64) -> Self {
+        Self {
+            request_id: if resp.request_id == 0 {
+                fallback_request_id
+            } else {
+                resp.request_id
+            },
+            status: resp.status,
+            headers_raw: Bytes::from(encode_headers_compact(&resp.headers)),
+            body: PreparedRawBody::Shared(resp.body.clone()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn submit_raw(self, py: Python<'_>) -> PyResult<()> {
+        ResponseSubmitter::submit_raw_inner(
+            py,
+            self.request_id,
+            self.status,
+            &self.headers_raw,
+            self.body.as_slice(py),
+        )
+    }
+}
+
 pub(crate) static JSON_CONTENT_TYPE_COMPACT: &[u8] = b"\x0ccontent-type\x10\x00application/json";
 pub(crate) const ERROR_403_BODY: &[u8] = b"forbidden";
 pub(crate) const ERROR_500_HANDLER_BODY: &[u8] = b"internal server error";
 
-static ENCODE_JSON_BYTES_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+const NON_SPECIAL_CACHE_SIZE: usize = 64;
+
+struct NonSpecialTypeEntry {
+    ptr: usize,
+    type_ref: Py<PyWeakrefReference>,
+}
+
+thread_local! {
+    /// `Py<T>::drop` queues unattached decrefs into PyO3's deferred pool during TLS teardown,
+    /// avoiding `PyGILState_Ensure` during interpreter shutdown.
+    static TLS_JSON_ENCODE_FN: RefCell<Option<Py<PyAny>>> = const { RefCell::new(None) };
+    static NON_SPECIAL_STRUCT_TYPES: RefCell<[Option<NonSpecialTypeEntry>; NON_SPECIAL_CACHE_SIZE]> =
+        const { RefCell::new([const { None }; NON_SPECIAL_CACHE_SIZE]) };
+}
+
 static DISPATCH_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
 static STREAMING_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
 static IS_DATACLASS_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static MSGSPEC_STRUCT_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static FORMAT_DEFAULT_NATIVE_ERROR_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+#[inline]
+fn non_special_cache_index(ptr: usize) -> usize {
+    (((ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15u64) >> 58) as usize)
+        & (NON_SPECIAL_CACHE_SIZE - 1)
+}
+
+#[inline]
+fn is_cached_non_special_type(py: Python<'_>, ptr: usize) -> bool {
+    let idx = non_special_cache_index(ptr);
+    let upgraded = NON_SPECIAL_STRUCT_TYPES
+        .try_with(|cell| {
+            let table = cell.try_borrow().ok()?;
+            let entry = table[idx].as_ref()?;
+            if entry.ptr != ptr {
+                return None;
+            }
+            entry.type_ref.bind(py).upgrade()
+        })
+        .ok()
+        .flatten();
+    upgraded.is_some_and(|live| live.as_ptr() as usize == ptr)
+}
+
+#[inline]
+fn cache_non_special_type(raw_type: &Bound<'_, PyType>) {
+    let ptr = raw_type.as_ptr() as usize;
+    let Ok(type_ref) = PyWeakrefReference::new(raw_type.as_any()) else {
+        return;
+    };
+    let entry = NonSpecialTypeEntry {
+        ptr,
+        type_ref: type_ref.unbind(),
+    };
+    let idx = non_special_cache_index(ptr);
+    let evicted = NON_SPECIAL_STRUCT_TYPES
+        .try_with(|cell| {
+            let Ok(mut table) = cell.try_borrow_mut() else {
+                return Some(entry);
+            };
+            table[idx].replace(entry)
+        })
+        .ok()
+        .flatten();
+    drop(evicted);
+}
+
+#[inline]
+fn copy_or_static_header_bytes(slice: &[u8]) -> Bytes {
+    if slice.is_empty() {
+        Bytes::new()
+    } else if slice == JSON_CONTENT_TYPE_COMPACT {
+        Bytes::from_static(JSON_CONTENT_TYPE_COMPACT)
+    } else {
+        Bytes::copy_from_slice(slice)
+    }
+}
+
+#[inline]
+fn raw_header_to_bytes(raw_header: Option<&Bound<'_, PyBytes>>) -> Bytes {
+    raw_header.map_or_else(Bytes::new, |h| copy_or_static_header_bytes(h.as_bytes()))
+}
 
 #[pyclass(name = "_TrackedSubmit", frozen, immutable_type)]
 struct TrackedSubmit {
@@ -145,6 +276,11 @@ fn try_submit_native_special_checked<'py>(
             .map_err(SpecialSubmitError::BeforeSubmit)?;
         return Ok(SpecialOutcome::SubmittedInline);
     }
+    // SAFETY: `py` proves the thread is attached and `raw.as_ptr()` is a valid live `PyObject*`.
+    let raw_type_ptr = unsafe { ffi::Py_TYPE(raw.as_ptr()) } as usize;
+    if is_cached_non_special_type(py, raw_type_ptr) {
+        return Ok(SpecialOutcome::NotSpecial);
+    }
     let struct_type = MSGSPEC_STRUCT_TYPE
         .get_or_try_init(py, || -> PyResult<Py<PyType>> {
             let msgspec_mod = py.import(pyo3::intern!(py, "msgspec"))?;
@@ -159,12 +295,17 @@ fn try_submit_native_special_checked<'py>(
         .map_err(SpecialSubmitError::BeforeSubmit)?;
     let candidate = if is_struct {
         let raw_type = raw.get_type();
-        raw_type
+        let is_special_struct = raw_type
             .hasattr(pyo3::intern!(py, "to_fastpath_tuple"))
             .map_err(SpecialSubmitError::BeforeSubmit)?
             || raw_type
                 .hasattr(pyo3::intern!(py, "iter_tasks"))
-                .map_err(SpecialSubmitError::BeforeSubmit)?
+                .map_err(SpecialSubmitError::BeforeSubmit)?;
+        if !is_special_struct {
+            cache_non_special_type(&raw_type);
+            return Ok(SpecialOutcome::NotSpecial);
+        }
+        true
     } else {
         raw.is_instance_of::<PyTuple>()
             || raw
@@ -330,20 +471,57 @@ pub(super) fn try_submit_native_special<'py>(
     }
 }
 
+fn create_thread_json_encode_fn(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    let json_mod = py.import(pyo3::intern!(py, "vertebra.utils.serializers._json"))?;
+    let serializer = json_mod
+        .getattr(pyo3::intern!(py, "JSONSerializer"))?
+        .call_method0(pyo3::intern!(py, "default"))?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(
+        pyo3::intern!(py, "enc_hook"),
+        serializer.getattr(pyo3::intern!(py, "_bytes_enc_hook"))?,
+    )?;
+    kwargs.set_item(
+        pyo3::intern!(py, "decimal_format"),
+        serializer.getattr(pyo3::intern!(py, "_decimal_format"))?,
+    )?;
+    kwargs.set_item(
+        pyo3::intern!(py, "uuid_format"),
+        serializer.getattr(pyo3::intern!(py, "_uuid_format"))?,
+    )?;
+    let encoder = py
+        .import(pyo3::intern!(py, "msgspec.json"))?
+        .getattr(pyo3::intern!(py, "Encoder"))?
+        .call((), Some(&kwargs))?;
+    Ok(encoder.getattr(pyo3::intern!(py, "encode"))?.unbind())
+}
+
 fn encode_default_json<'py>(
     py: Python<'py>,
     raw: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let encode_fn = ENCODE_JSON_BYTES_FN.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-        let json_mod = py.import(pyo3::intern!(py, "vertebra.utils.serializers._json"))?;
-        let serializer = json_mod
-            .getattr(pyo3::intern!(py, "JSONSerializer"))?
-            .call_method0(pyo3::intern!(py, "default"))?;
-        Ok(serializer
-            .getattr(pyo3::intern!(py, "_encoder"))?
-            .getattr(pyo3::intern!(py, "encode"))?
-            .unbind())
-    })?;
+    let cached = TLS_JSON_ENCODE_FN
+        .try_with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|f| f.clone_ref(py)))
+        })
+        .ok()
+        .flatten();
+    let encode_fn = match cached {
+        Some(f) => f,
+        None => {
+            let created = create_thread_json_encode_fn(py)?;
+            let _ = TLS_JSON_ENCODE_FN.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && slot.is_none()
+                {
+                    *slot = Some(created.clone_ref(py));
+                }
+            });
+            created
+        }
+    };
     encode_fn.bind(py).call1((raw,))
 }
 
@@ -356,39 +534,27 @@ pub(super) fn prepare_native_flushed_response(
     content_type: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<FlushedProtocolResponse> {
     if let Ok(py_b) = raw.cast::<PyBytes>() {
-        let headers_raw =
-            raw_header.map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h.as_bytes()));
         return Ok(FlushedProtocolResponse {
             request_id,
             status: default_status,
-            headers_raw,
+            headers_raw: raw_header_to_bytes(raw_header),
             body: PreparedRawBody::PyBytes(py_b.clone().unbind()),
         });
     }
     if let Ok(py_s) = raw.cast::<PyString>() {
-        let headers_raw =
-            raw_header.map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h.as_bytes()));
+        let _ = py_s.to_str()?;
         return Ok(FlushedProtocolResponse {
             request_id,
             status: default_status,
-            headers_raw,
-            body: PreparedRawBody::Owned(py_s.to_str()?.as_bytes().to_vec()),
+            headers_raw: raw_header_to_bytes(raw_header),
+            body: PreparedRawBody::PyString(py_s.clone().unbind()),
         });
     }
     if let Ok(resp) = raw.cast::<Response>() {
-        let r = resp.borrow();
-        let resolved_id = if r.request_id == 0 {
-            request_id
-        } else {
-            r.request_id
-        };
-        let headers_raw = Bytes::from(encode_headers_compact(&r.headers));
-        return Ok(FlushedProtocolResponse {
-            request_id: resolved_id,
-            status: r.status,
-            headers_raw,
-            body: PreparedRawBody::Shared(r.body.clone()),
-        });
+        return Ok(FlushedProtocolResponse::from_response(
+            &resp.borrow(),
+            request_id,
+        ));
     }
     if let Some(response) = RawResponse::extract(raw) {
         let mut headers_raw = encode_headers_compact(&response.headers);
@@ -417,12 +583,10 @@ pub(super) fn prepare_native_flushed_response(
     }
     if raw.is_instance_of::<PyByteArray>() || raw.is_instance_of::<PyMemoryView>() {
         let owned = crate::response::extract_byte_buffer(py, raw)?;
-        let headers_raw =
-            raw_header.map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h.as_bytes()));
         return Ok(FlushedProtocolResponse {
             request_id,
             status: default_status,
-            headers_raw,
+            headers_raw: raw_header_to_bytes(raw_header),
             body: PreparedRawBody::Shared(owned),
         });
     }
@@ -430,7 +594,7 @@ pub(super) fn prepare_native_flushed_response(
         let encode_attr = ct.getattr(pyo3::intern!(py, "encode"))?;
         let encoded_header_any = ct.getattr(pyo3::intern!(py, "encoded_header"))?;
         let encoded_header =
-            Bytes::copy_from_slice(encoded_header_any.cast::<PyBytes>()?.as_bytes());
+            copy_or_static_header_bytes(encoded_header_any.cast::<PyBytes>()?.as_bytes());
         let encoded = if encode_attr.is_none() {
             encode_default_json(py, raw)?
         } else {
@@ -470,19 +634,19 @@ pub(super) fn prepare_native_error_response(
         .name()
         .is_ok_and(|n| n == "PermissionDeniedError");
     if is_permission_denied {
-        FlushedProtocolResponse {
+        FlushedProtocolResponse::static_error(
             request_id,
-            status: 403,
-            headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
-            body: PreparedRawBody::Owned(ERROR_403_BODY.to_vec()),
-        }
+            403,
+            ERROR_500_HEADERS_RAW,
+            ERROR_403_BODY,
+        )
     } else {
-        FlushedProtocolResponse {
+        FlushedProtocolResponse::static_error(
             request_id,
-            status: 500,
-            headers_raw: Bytes::from_static(ERROR_500_HEADERS_RAW),
-            body: PreparedRawBody::Owned(ERROR_500_HANDLER_BODY.to_vec()),
-        }
+            500,
+            ERROR_500_HEADERS_RAW,
+            ERROR_500_HANDLER_BODY,
+        )
     }
 }
 
@@ -507,19 +671,10 @@ pub(super) fn prepare_native_error_response_logged(
                 .bind(py)
                 .call1((err.value(py), request_id, method, path))?;
             if let Ok(resp) = res.cast::<Response>() {
-                let r = resp.borrow();
-                let resolved_id = if r.request_id == 0 {
-                    request_id
-                } else {
-                    r.request_id
-                };
-                let headers_raw = Bytes::from(encode_headers_compact(&r.headers));
-                return Ok(Some(FlushedProtocolResponse {
-                    request_id: resolved_id,
-                    status: r.status,
-                    headers_raw,
-                    body: PreparedRawBody::Shared(r.body.clone()),
-                }));
+                return Ok(Some(FlushedProtocolResponse::from_response(
+                    &resp.borrow(),
+                    request_id,
+                )));
             }
             Ok(None)
         })();
@@ -654,13 +809,7 @@ impl ProtocolFinalizer {
                                 method.as_ref(),
                                 path.as_str(),
                             );
-                            ResponseSubmitter::submit_raw_inner(
-                                py,
-                                flushed.request_id,
-                                flushed.status,
-                                &flushed.headers_raw,
-                                flushed.body.as_slice(py),
-                            )?;
+                            flushed.submit_raw(py)?;
                             return Ok(None);
                         }
                         return Err(err);
@@ -770,13 +919,7 @@ impl ProtocolFinalizer {
                     ),
                     None => prepare_native_error_response(py, *request_id, err),
                 };
-                ResponseSubmitter::submit_raw_inner(
-                    py,
-                    flushed.request_id,
-                    flushed.status,
-                    &flushed.headers_raw,
-                    flushed.body.as_slice(py),
-                )
+                flushed.submit_raw(py)
             }
         }
     }
@@ -788,6 +931,27 @@ pub(crate) struct AppExceptionContext<'a> {
     pub method: Option<&'a str>,
     pub path: Option<&'a str>,
     pub request_id: Option<u64>,
+}
+
+/// Log an unhandled application exception for a request slot in a `BatchSnapshot`.
+#[inline]
+pub(crate) fn log_snapshot_exception(
+    py: Python<'_>,
+    protocol_label: &str,
+    err: &PyErr,
+    snapshot: &BatchSnapshot,
+    index: usize,
+) {
+    log_app_exception(
+        py,
+        protocol_label,
+        err,
+        AppExceptionContext {
+            method: Some(snapshot.method(index)),
+            path: Some(snapshot.path(index)),
+            request_id: Some(snapshot.node(index).correlation_id),
+        },
+    );
 }
 
 /// Log an unhandled application exception on `vertebra.server` with a full `exc_info` tuple.
@@ -1629,5 +1793,151 @@ class CaptureHandler(logging.Handler):
             let _ = logger.call_method1("removeHandler", (&handler,));
             res.expect("stream_done log verification");
         });
+    }
+
+    #[test]
+    fn prepared_raw_body_pystring_and_static_errors_and_json_header_avoid_copies() {
+        Python::attach(|py| {
+            let json_hdr = PyBytes::new(py, JSON_CONTENT_TYPE_COMPACT);
+            let py_s = PyString::new(py, "hello-zero-copy");
+            let flushed =
+                prepare_native_flushed_response(py, 801, 200, py_s.as_any(), Some(&json_hdr), None)
+                    .expect("str flushed");
+            assert!(matches!(flushed.body, PreparedRawBody::PyString(_)));
+            assert_eq!(
+                flushed.headers_raw.as_ptr(),
+                JSON_CONTENT_TYPE_COMPACT.as_ptr()
+            );
+            assert_eq!(flushed.body.as_slice(py), b"hello-zero-copy");
+            assert_eq!(flushed.body.into_bytes(py).as_ref(), b"hello-zero-copy");
+
+            let helper = PyModule::from_code(
+                py,
+                c_str!(
+                    r#"
+class PermissionDeniedError(Exception):
+    pass
+
+def raise_perm():
+    raise PermissionDeniedError("no")
+
+def raise_generic():
+    raise RuntimeError("boom")
+
+def make_surrogate():
+    return "\ud800"
+"#
+                ),
+                c_str!("test_finalize_static.py"),
+                c_str!("test_finalize_static"),
+            )
+            .expect("compile static helper");
+
+            let bad_str = helper.getattr("make_surrogate").unwrap().call0().unwrap();
+            assert!(
+                prepare_native_flushed_response(py, 802, 200, &bad_str, None, None).is_err(),
+                "lone surrogate string must fail UTF-8 validation"
+            );
+
+            let perm_err = helper.getattr("raise_perm").unwrap().call0().unwrap_err();
+            let resp_403 = prepare_native_error_response(py, 803, &perm_err);
+            assert_eq!(resp_403.status, 403);
+            assert!(matches!(resp_403.body, PreparedRawBody::Shared(_)));
+            assert_eq!(resp_403.body.as_slice(py), ERROR_403_BODY);
+
+            let gen_err = helper
+                .getattr("raise_generic")
+                .unwrap()
+                .call0()
+                .unwrap_err();
+            let resp_500 = prepare_native_error_response(py, 804, &gen_err);
+            assert_eq!(resp_500.status, 500);
+            assert!(matches!(resp_500.body, PreparedRawBody::Shared(_)));
+            assert_eq!(resp_500.body.as_slice(py), ERROR_500_HANDLER_BODY);
+        });
+    }
+
+    #[test]
+    fn thread_local_json_encoder_and_non_special_struct_cache_concurrent() {
+        let (order_cls, item_cls) = Python::attach(|py| {
+            crate::ensure_embedded_vertebra_module(py);
+            let helper = PyModule::from_code(
+                py,
+                c_str!(
+                    r#"
+import msgspec
+
+class ConcurrentOrder(msgspec.Struct, frozen=True, gc=False):
+    id: int
+    tag: str
+
+class ConcurrentItem(msgspec.Struct, frozen=True, gc=False):
+    sku: str
+    qty: int
+"#
+                ),
+                c_str!("test_finalize_concurrent.py"),
+                c_str!("test_finalize_concurrent"),
+            )
+            .expect("compile concurrent helper");
+            (
+                helper.getattr("ConcurrentOrder").unwrap().unbind(),
+                helper.getattr("ConcurrentItem").unwrap().unbind(),
+            )
+        });
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            Python::attach(|py| {
+                let cls = order_cls.bind(py);
+                for i in 0..32usize {
+                    let obj = cls.call1((i, "alpha")).unwrap();
+                    let outcome = try_submit_native_special(py, i as u64, 200, &obj, None).unwrap();
+                    assert!(matches!(outcome, SpecialOutcome::NotSpecial));
+                    // SAFETY: `py` is attached and `obj` is a valid live `PyObject*`.
+                    let ptr = unsafe { ffi::Py_TYPE(obj.as_ptr()) } as usize;
+                    assert!(is_cached_non_special_type(py, ptr));
+                    let flushed =
+                        prepare_native_flushed_response(py, i as u64, 200, &obj, None, None)
+                            .unwrap();
+                    assert_eq!(
+                        flushed.body.as_slice(py),
+                        format!(r#"{{"id":{i},"tag":"alpha"}}"#).as_bytes()
+                    );
+                }
+            });
+        });
+
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            Python::attach(|py| {
+                let cls = item_cls.bind(py);
+                for i in 0..32usize {
+                    let obj = cls.call1(("sku-x", i)).unwrap();
+                    let outcome =
+                        try_submit_native_special(py, (100 + i) as u64, 200, &obj, None).unwrap();
+                    assert!(matches!(outcome, SpecialOutcome::NotSpecial));
+                    let flushed = prepare_native_flushed_response(
+                        py,
+                        (100 + i) as u64,
+                        200,
+                        &obj,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        flushed.body.as_slice(py),
+                        format!(r#"{{"sku":"sku-x","qty":{i}}}"#).as_bytes()
+                    );
+                }
+            });
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
     }
 }

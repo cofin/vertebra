@@ -87,6 +87,7 @@ from vertebra.extensions.sqlspec.provider import (
     SyncBrokerLeaseSource,
     _unlink_arrow_shm,
 )
+from vertebra.extensions.sqlspec.provider import arrow as provider_arrow
 from vertebra.extensions.sqlspec.provider.arrow import _write_vtbarrow_cursor
 from vertebra.extensions.sqlspec.proxy import (
     ProxyAsyncDriver,
@@ -96,6 +97,7 @@ from vertebra.extensions.sqlspec.proxy import (
 )
 from vertebra.extensions.sqlspec.proxy._common import (
     _SQLSPEC_ERROR_MAP,
+    _TUPLE_ROWS,
     _BaseProxyDriverMixin,
     _Projection,
     _raise_for_error,
@@ -2236,3 +2238,161 @@ assert sqlspec_pkg.BrokerPlugin is CanonicalBrokerPlugin
 """
     proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_projection_materialize_skips_tuple_copy_for_tuple_rows() -> None:
+    """Verify _Projection._materialize returns tuple rows without copying when json_positions is empty."""
+    rows = [(1, "alpha"), (2, "beta")]
+    materialized, cols = _TUPLE_ROWS._materialize(rows, ["id", "name"], None)
+    assert materialized is rows
+    assert cols == ["id", "name"]
+
+    materialized_empty_pos, _ = _TUPLE_ROWS._materialize(rows, ["id", "name"], [])
+    assert materialized_empty_pos is rows
+
+
+async def test_proxy_stmt_cache_fast_paths_and_closed_guard(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify warm _stmt_cache hits across projection, wire, Arrow, and raw-select, plus closed-proxy guard."""
+    seed = [(1, "alpha"), (2, "beta")]
+    cfg: Any = (
+        make_sync_items_config(seed_rows=seed) if mode == "sync" else await make_async_items_config(seed_rows=seed)
+    )
+    provider: Any = SQLSpecSyncProvider(cfg) if mode == "sync" else SQLSpecAsyncProvider(cfg)
+    driver: Any = ProxySyncDriver(provider) if mode == "sync" else ProxyAsyncDriver(provider)
+    try:
+        prepare_calls = 0
+        driver_cls = type(driver)
+        original_prepare = driver_cls.prepare_statement
+
+        def counting_prepare(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal prepare_calls
+            if self is driver:
+                prepare_calls += 1
+            return original_prepare(self, *args, **kwargs)
+
+        monkeypatch.setattr(driver_cls, "prepare_statement", counting_prepare)
+
+        async with enter_context(mode, driver) as active:
+            first_structs = await settle(
+                mode, active.select("SELECT id, name FROM items WHERE id = ?", 1, schema_type=ItemRow)
+            )
+            assert first_structs == [ItemRow(id=1, name="alpha")]
+            after_first = prepare_calls
+            assert after_first == 1
+
+            second_structs = await settle(
+                mode, active.select("SELECT id, name FROM items WHERE id = ?", 2, schema_type=ItemRow)
+            )
+            assert second_structs == [ItemRow(id=2, name="beta")]
+            assert prepare_calls == after_first
+
+            wire_resp = await settle(
+                mode, active.execute("SELECT id, name FROM items WHERE id = ?", 1, return_format="json_bytes")
+            )
+            assert isinstance(wire_resp, RawJsonResponse)
+            assert prepare_calls == after_first
+
+            arrow_res = await settle(mode, active.select_to_arrow("SELECT id, name FROM items WHERE id = ?", 2))
+            assert arrow_res.to_dict() == [{"id": 2, "name": "beta"}]
+            assert tuple(arrow_res.statement.parameters) == (2,)
+            assert prepare_calls == after_first
+
+            raw_rows = await settle(mode, active.select("SELECT id, name FROM items WHERE id = ?", 1))
+            assert raw_rows == [{"id": 1, "name": "alpha"}]
+            assert prepare_calls == after_first
+
+        await settle(mode, driver.close())
+
+        with pytest.raises(SQLSpecImproperConfigurationError):
+            await settle(mode, driver.select("SELECT id, name FROM items WHERE id = ?", 1, schema_type=ItemRow))
+        with pytest.raises(SQLSpecImproperConfigurationError):
+            await settle(mode, driver.execute("SELECT id, name FROM items WHERE id = ?", 1, return_format="json_bytes"))
+        with pytest.raises(SQLSpecImproperConfigurationError):
+            await settle(mode, driver.select_to_arrow("SELECT id, name FROM items WHERE id = ?", 1))
+        with pytest.raises(SQLSpecImproperConfigurationError):
+            await settle(mode, driver.select("SELECT id, name FROM items WHERE id = ?", 1))
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
+
+
+async def test_proxy_end_to_end_eperm_inline_fallback(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ProxySyncDriver and ProxyAsyncDriver decode inline responses cleanly when SHM raises PermissionError."""
+
+    class _DenyingNativeCursor:
+        @staticmethod
+        def write_ipc_to_shm(name: str, payload: Any, row_count: int) -> Any:
+            _ = (name, payload, row_count)
+            raise PermissionError("EPERM")
+
+    monkeypatch.setattr(provider_arrow, "NativeArrowCursor", _DenyingNativeCursor)
+    seed = [(1, "alpha"), (2, "beta"), (3, "gamma")]
+    cfg: Any = (
+        make_sync_items_config(seed_rows=seed) if mode == "sync" else await make_async_items_config(seed_rows=seed)
+    )
+    provider: Any = (
+        SQLSpecSyncProvider(cfg, arrow_threshold_rows=1)
+        if mode == "sync"
+        else SQLSpecAsyncProvider(cfg, arrow_threshold_rows=1)
+    )
+    proxy: Any = ProxySyncDriver(provider) if mode == "sync" else ProxyAsyncDriver(provider)
+    try:
+        async with enter_context(mode, proxy) as driver:
+            rows = await settle(mode, driver.select("SELECT id, name FROM items ORDER BY id"))
+            assert rows == [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}, {"id": 3, "name": "gamma"}]
+            assert driver.last_response is not None
+            assert driver.last_response.is_arrow_shm is False
+
+            structs = await settle(mode, driver.select("SELECT id, name FROM items ORDER BY id", schema_type=ItemRow))
+            assert structs == [ItemRow(id=1, name="alpha"), ItemRow(id=2, name="beta"), ItemRow(id=3, name="gamma")]
+            assert driver.last_response.is_arrow_shm is False
+
+            arrow_res = await settle(mode, driver.select_to_arrow("SELECT id, name FROM items ORDER BY id"))
+            assert arrow_res.to_dict() == [
+                {"id": 1, "name": "alpha"},
+                {"id": 2, "name": "beta"},
+                {"id": 3, "name": "gamma"},
+            ]
+            assert driver.last_response.is_arrow_shm is False
+            assert provider.active_arrow_buffers == frozenset()
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_proxy_driver_rejects_acquire_lease_and_begin_after_close(mode: Literal["sync", "async"]) -> None:
+    """Closed ProxySyncDriver and ProxyAsyncDriver reject acquire_lease() and begin()."""
+    cfg: Any = make_sync_items_config() if mode == "sync" else await make_async_items_config()
+    provider: Any = SQLSpecSyncProvider(cfg) if mode == "sync" else SQLSpecAsyncProvider(cfg)
+    proxy: Any = ProxySyncDriver(provider) if mode == "sync" else ProxyAsyncDriver(provider)
+    try:
+        await settle(mode, proxy.close())
+        with pytest.raises(SQLSpecImproperConfigurationError):
+            await settle(mode, proxy.acquire_lease())
+        with pytest.raises(SQLSpecImproperConfigurationError):
+            await settle(mode, proxy.begin())
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
+
+
+def test_proxy_projection_normalizes_mixed_tuple_and_list_rows() -> None:
+    """_Projection converts list rows even when the first row is already a tuple."""
+    resp = BrokerRPCResponse(
+        request_id=1,
+        ok=True,
+        columns=["id", "name"],
+        rows=cast("Any", [(1, "alpha"), [2, "beta"], (3, "gamma")]),
+        rowcount=3,
+    )
+    rows, cols = _TUPLE_ROWS.inline(resp)
+    assert cols == ["id", "name"]
+    assert rows == [(1, "alpha"), (2, "beta"), (3, "gamma")]
+    assert all(type(row) is tuple for row in rows)

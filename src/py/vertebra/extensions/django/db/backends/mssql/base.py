@@ -7,28 +7,25 @@ from typing import TYPE_CHECKING, Any, Final
 
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
-from vertebra.extensions.django.db.backends import DatabaseWrapperMixin, _FormatCursorWrapper
+from vertebra.extensions.django.db.backends import (
+    DatabaseWrapperMixin,
+    _QmarkFormatCursorWrapper,
+    translate_format_placeholders,
+)
+from vertebra.extensions.django.db.backends._common import (
+    LIKE_ESCAPE_OPERATORS,
+    BaseDatabaseClient,
+    BaseDatabaseCreation,
+    BaseDatabaseFeatures,
+    BaseDatabaseValidation,
+    BaseDatabaseWrapper,
+)
 from vertebra.extensions.django.db.backends.mssql.introspection import MSSQLIntrospection
 from vertebra.extensions.django.db.backends.mssql.operations import MSSQLOperations
 from vertebra.extensions.django.db.backends.mssql.schema import MSSQLSchemaEditor
-from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-
-    from django.db.backends.base.base import BaseDatabaseWrapper
-    from django.db.backends.base.client import BaseDatabaseClient
-    from django.db.backends.base.creation import BaseDatabaseCreation
-    from django.db.backends.base.features import BaseDatabaseFeatures
-    from django.db.backends.base.validation import BaseDatabaseValidation
-else:
-    BaseDatabaseWrapper = ensure_module("django.db.backends.base.base", package="django").BaseDatabaseWrapper
-    BaseDatabaseClient = ensure_module("django.db.backends.base.client", package="django").BaseDatabaseClient
-    BaseDatabaseCreation = ensure_module("django.db.backends.base.creation", package="django").BaseDatabaseCreation
-    BaseDatabaseFeatures = ensure_module("django.db.backends.base.features", package="django").BaseDatabaseFeatures
-    BaseDatabaseValidation = ensure_module(
-        "django.db.backends.base.validation", package="django"
-    ).BaseDatabaseValidation
 
 __all__ = (
     "DatabaseWrapper",
@@ -72,20 +69,13 @@ _DIRECT_OPTION_KEYS: Final[tuple[str, ...]] = (
 )
 
 
-class MSSQLCursorWrapper(_FormatCursorWrapper):
+class MSSQLCursorWrapper(_QmarkFormatCursorWrapper):
     """Slotted DB-API cursor wrapper translating Django ``%s`` placeholders to ``?`` for SQL Server."""
 
     __slots__ = ()
 
-    def execute(self, query: str, args: Any = None) -> Any:
-        """Execute a SQL statement, translating ``%s`` to ``?`` and ``%%`` to ``%`` when parameterized."""
-        if args is None:
-            return self.cursor.execute(query)
-        return self.cursor.execute(_format_to_qmark_mssql(query), args)
-
-    def executemany(self, query: str, args: Any) -> Any:
-        """Execute multiple parameter sets with ``%s`` translated to ``?``."""
-        return self.cursor.executemany(_format_to_qmark_mssql(query), args)
+    def _translate_sql(self, query: str) -> str:
+        return _format_to_qmark_mssql(query)
 
 
 class MSSQLClient(BaseDatabaseClient):
@@ -106,9 +96,8 @@ class MSSQLCreation(BaseDatabaseCreation):
         _ = (verbosity, autoclobber, keepdb)
         creation: Any = self
         test_database_name = str(creation._get_test_db_name())
-        quoted = self.connection.ops.quote_name(test_database_name)
         with creation._nodb_cursor() as cursor:
-            cursor.execute(f"CREATE DATABASE {quoted}")
+            cursor.execute(f"CREATE DATABASE {self.connection.ops.quote_name(test_database_name)}")
         return test_database_name
 
     def _destroy_test_db(self, test_database_name: str, verbosity: int) -> None:
@@ -213,20 +202,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         "BigAutoField": "IDENTITY (1, 1)",
         "SmallAutoField": "IDENTITY (1, 1)",
     }
-    operators: dict[str, str] = {
-        "exact": "= %s",
-        "iexact": "= UPPER(%s)",
-        "contains": r"LIKE %s ESCAPE '\'",
-        "icontains": r"LIKE UPPER(%s) ESCAPE '\'",
-        "gt": "> %s",
-        "gte": ">= %s",
-        "lt": "< %s",
-        "lte": "<= %s",
-        "startswith": r"LIKE %s ESCAPE '\'",
-        "endswith": r"LIKE %s ESCAPE '\'",
-        "istartswith": r"LIKE UPPER(%s) ESCAPE '\'",
-        "iendswith": r"LIKE UPPER(%s) ESCAPE '\'",
-    }
+    operators: dict[str, str] = dict(LIKE_ESCAPE_OPERATORS)
     pattern_esc: str = r"REPLACE(REPLACE(REPLACE(REPLACE({}, '\', '\\'), '%%', '\%%'), '_', '\_'), '[', '\[')"
     pattern_ops: dict[str, str] = {
         "contains": r"LIKE '%%' + {} + '%%' ESCAPE '\'",
@@ -245,10 +221,9 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
     def get_connection_params(self) -> dict[str, Any]:
         """Build ``MSSQLConfig`` from Django ``DATABASES`` settings, TLS, Cloud SQL, and Entra options."""
         options = dict(self.settings_dict.get("OPTIONS") or {})
-        overrides: dict[str, Any] = {}
-        for key in _DIRECT_OPTION_KEYS:
-            if key in options and options[key] is not None:
-                overrides[key] = options[key]
+        overrides: dict[str, Any] = {
+            key: options[key] for key in _DIRECT_OPTION_KEYS if key in options and options[key] is not None
+        }
         if "broker" in options:
             overrides["broker"] = options["broker"]
         elif self._share_pool:
@@ -258,26 +233,18 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
 
         explicit_dsn = options.get("dsn")
         if isinstance(explicit_dsn, str) and explicit_dsn.strip():
-            cfg = MSSQLConfig.from_url(explicit_dsn.strip(), **overrides)
-            return {"config": cfg}
+            return {"config": MSSQLConfig.from_url(explicit_dsn.strip(), **overrides)}
 
-        host = str(self.settings_dict.get("HOST") or "127.0.0.1")
         raw_port = self.settings_dict.get("PORT")
-        port = int(raw_port) if raw_port not in (None, "") else None
-        database = str(self.settings_dict.get("NAME") or "master")
-        user = str(self.settings_dict.get("USER") or "sa")
-        password = str(self.settings_dict.get("PASSWORD") or "")
-
         cfg_kwargs: dict[str, Any] = {
-            "host": host,
-            "port": port,
-            "database": database,
-            "user": user,
-            "password": password,
+            "host": str(self.settings_dict.get("HOST") or "127.0.0.1"),
+            "port": int(raw_port) if raw_port not in (None, "") else None,
+            "database": str(self.settings_dict.get("NAME") or "master"),
+            "user": str(self.settings_dict.get("USER") or "sa"),
+            "password": str(self.settings_dict.get("PASSWORD") or ""),
             **overrides,
         }
-        cfg = MSSQLConfig._resolve_driver_config(None, cfg_kwargs)
-        return {"config": cfg}
+        return {"config": MSSQLConfig._resolve_driver_config(None, cfg_kwargs)}
 
     def get_new_connection(self, conn_params: "Mapping[str, Any]") -> SyncDBAPIConnection:
         """Open an isolated native ``SyncDBAPIConnection`` using ``MSSQLConfig`` and its configured broker."""
@@ -289,10 +256,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
     def create_cursor(self, name: str | None = None) -> Any:
         """Create and return a DB-API cursor translating Django ``%s`` binds to SQL Server ``?`` binds."""
         _ = name
-        if self.connection is None:
-            msg = "Database connection is not open"
-            raise self.Database.InterfaceError(msg)
-        return MSSQLCursorWrapper(self.connection.cursor())
+        return MSSQLCursorWrapper(self._open_cursor())
 
     def get_database_version(self) -> tuple[int, ...]:
         """Query the connected SQL Server ``ProductVersion`` and return a version tuple."""
@@ -301,93 +265,18 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
             row = cursor.fetchone()
         version_str = str(row[0]) if row and row[0] is not None else "16.0"
         match = _VERSION_RE.search(version_str)
-        if match is None:
-            return (16, 0)
-        return tuple(int(group) for group in match.groups() if group is not None)
+        return (16, 0) if match is None else tuple(int(group) for group in match.groups() if group is not None)
 
 
 @functools.lru_cache(maxsize=2048)
 def _format_to_qmark_mssql(sql: str) -> str:
     """Translate unquoted ``%s`` to ``?`` and ``%%`` to ``%``, skipping strings, ``[...]``/``"..."`` identifiers, and comments."""
-    if "%" not in sql:
-        return sql
-    out: list[str] = []
-    length = len(sql)
-    idx = 0
-    while idx < length:
-        ch = sql[idx]
-        if ch == "-" and idx + 1 < length and sql[idx + 1] == "-":
-            nl = sql.find("\n", idx + 2)
-            end = length if nl == -1 else nl + 1
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch == "/" and idx + 1 < length and sql[idx + 1] == "*":
-            close_idx = sql.find("*/", idx + 2)
-            end = length if close_idx == -1 else close_idx + 2
-            out.append(sql[idx:end])
-            idx = end
-            continue
-        if ch == "'":
-            out.append(ch)
-            idx += 1
-            while idx < length:
-                c = sql[idx]
-                if c == "'":
-                    out.append(c)
-                    if idx + 1 < length and sql[idx + 1] == "'":
-                        out.append("'")
-                        idx += 2
-                        continue
-                    idx += 1
-                    break
-                if c == "%" and idx + 1 < length and sql[idx + 1] == "%":
-                    out.append("%")
-                    idx += 2
-                    continue
-                out.append(c)
-                idx += 1
-            continue
-        if ch == "[":
-            out.append(ch)
-            idx += 1
-            while idx < length:
-                c = sql[idx]
-                out.append(c)
-                if c == "]":
-                    if idx + 1 < length and sql[idx + 1] == "]":
-                        out.append("]")
-                        idx += 2
-                        continue
-                    idx += 1
-                    break
-                idx += 1
-            continue
-        if ch == '"':
-            out.append(ch)
-            idx += 1
-            while idx < length:
-                c = sql[idx]
-                out.append(c)
-                if c == '"':
-                    if idx + 1 < length and sql[idx + 1] == '"':
-                        out.append('"')
-                        idx += 2
-                        continue
-                    idx += 1
-                    break
-                idx += 1
-            continue
-        if ch == "%" and idx + 1 < length:
-            nxt = sql[idx + 1]
-            if nxt == "s":
-                out.append("?")
-                idx += 2
-                continue
-            if nxt == "%":
-                out.append("%")
-                idx += 2
-                continue
-        out.append(ch)
-        idx += 1
-    return "".join(out)
+    translated, _ = translate_format_placeholders(
+        sql,
+        placeholder="?",
+        string_quotes=("'",),
+        identifier_quotes=('"',),
+        bracket_identifiers=True,
+        backslash_escape=False,
+    )
+    return translated

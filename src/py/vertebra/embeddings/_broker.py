@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import sys
 import threading
@@ -21,12 +22,7 @@ from vertebra.utils.concurrency import is_free_threaded
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json
 
-__all__ = (
-    "BackendFactory",
-    "BackendInferenceCallable",
-    "EmbeddingBroker",
-    "EmbeddingBrokerConfig",
-)
+__all__ = ("BackendFactory", "BackendInferenceCallable", "EmbeddingBroker", "EmbeddingBrokerConfig")
 
 BackendInferenceCallable = Callable[[list[str], int], list[list[float]]]
 _logger = logging.getLogger(__name__)
@@ -42,6 +38,12 @@ class EmbeddingBrokerConfig(msgspec.Struct, frozen=True, gc=False):
     bulk_chunk_size: int = 128
     isolate_gil_subprocess: bool = True
     outlier_length_ratio: float = 4.0
+    subprocess_timeout_s: float = 60.0
+
+    def __post_init__(self) -> None:
+        """Validate positive subprocess timeout configuration."""
+        if not math.isfinite(self.subprocess_timeout_s) or self.subprocess_timeout_s <= 0:
+            raise ValueError(f"subprocess_timeout_s must be > 0 and finite, got {self.subprocess_timeout_s}")
 
 
 class BackendFactory(msgspec.Struct, frozen=True, kw_only=True):
@@ -52,9 +54,7 @@ class BackendFactory(msgspec.Struct, frozen=True, kw_only=True):
     """
 
     target: str
-    """``"package.module:qualname"`` of a callable returning a ``BackendInferenceCallable``."""
     options: dict[str, Any] = msgspec.field(default_factory=dict)
-    """Keyword arguments passed to the target callable."""
 
     def build(self) -> BackendInferenceCallable:
         """Import ``target`` and call it with ``options``.
@@ -65,8 +65,7 @@ class BackendFactory(msgspec.Struct, frozen=True, kw_only=True):
         """
         module_name, _, qualname = self.target.partition(":")
         if not module_name or not qualname:
-            msg = f"BackendFactory target must be 'module:qualname', got {self.target!r}"
-            raise ImproperConfigurationError(msg)
+            raise ImproperConfigurationError(f"BackendFactory target must be 'module:qualname', got {self.target!r}")
         resolved: Any = ensure_module(module_name)
         for attr in qualname.split("."):
             resolved = getattr(resolved, attr)
@@ -96,8 +95,7 @@ class EmbeddingBroker:
             ImproperConfigurationError: When neither ``backend_fn`` nor ``backend_factory`` is provided.
         """
         if backend_fn is None and backend_factory is None:
-            msg = "EmbeddingBroker requires backend_fn or backend_factory"
-            raise ImproperConfigurationError(msg)
+            raise ImproperConfigurationError("EmbeddingBroker requires backend_fn or backend_factory")
         self._has_custom_backend = backend_fn is not None
         self._backend_fn: BackendInferenceCallable | None = backend_fn
         self._backend_factory = backend_factory
@@ -130,25 +128,15 @@ class EmbeddingBroker:
 
     async def submit_single(self, text: str) -> VectorView:
         """Submit a singular query/document for token-budgeted, length-sorted micro-batching."""
-        if self.should_quarantine_subprocess():
-            batch = await self.submit_batch_in_subprocess([text])
-            return batch[0]
-
         loop = asyncio.get_running_loop()
         state = self._state_for_loop(loop)
         if len(state.pending) >= self._config.max_pending_requests:
-            msg = f"EmbeddingBroker pending queue exceeded max_pending_requests ({self._config.max_pending_requests})"
-            raise RuntimeError(msg)
+            raise RuntimeError(
+                f"EmbeddingBroker pending queue exceeded max_pending_requests ({self._config.max_pending_requests})"
+            )
 
         fut: asyncio.Future[VectorView] = loop.create_future()
-        est_tokens = max(1, len(text) // 4)
-        state.pending.append(
-            _QueuedBrokerRequest(
-                text=text,
-                estimated_tokens=est_tokens,
-                future=fut,
-            )
-        )
+        state.pending.append(_QueuedBrokerRequest(text=text, estimated_tokens=max(1, len(text) // 4), future=fut))
         if state.flush_task is None or state.flush_task.done():
             state.wakeup_event = asyncio.Event()
             state.flush_task = loop.create_task(self._flush_loop(loop, state))
@@ -198,8 +186,7 @@ class EmbeddingBroker:
         if not text_list:
             raise ValueError("texts must not be empty")
         if self._backend_factory is None:
-            msg = "Subprocess inference requires a backend_factory"
-            raise ImproperConfigurationError(msg)
+            raise ImproperConfigurationError("Subprocess inference requires a backend_factory")
         loop = asyncio.get_running_loop()
         state = self._state_for_loop(loop)
         async with state.subprocess_lock:
@@ -220,8 +207,10 @@ class EmbeddingBroker:
                 payload_line = encode_json(req) + "\n"
                 try:
                     proc.stdin.write(payload_line.encode("utf-8"))
-                    await proc.stdin.drain()
-                    raw_line = await proc.stdout.readline()
+                    async with asyncio.timeout(self._config.subprocess_timeout_s):
+                        await proc.stdin.drain()
+                        raw_line = await proc.stdout.readline()
+                    resp = decode_json(raw_line, type=_SubprocessRpcResponse) if raw_line else None
                 except Exception:
                     await self._reset_subprocess(state)
                     raise
@@ -230,19 +219,9 @@ class EmbeddingBroker:
                     self._terminate_process_nowait(proc)
                     reap_scheduled = self._schedule_reap_and_cleanup(loop, proc, list(shm_names_to_cleanup))
                     raise
-                if not raw_line:
+                if resp is None:
                     await self._reset_subprocess(state)
                     raise RuntimeError("Quarantined embedding subprocess terminated unexpectedly")
-                try:
-                    resp = decode_json(raw_line, type=_SubprocessRpcResponse)
-                except Exception:
-                    await self._reset_subprocess(state)
-                    raise
-                except BaseException:
-                    state.subprocess = None
-                    self._terminate_process_nowait(proc)
-                    reap_scheduled = self._schedule_reap_and_cleanup(loop, proc, list(shm_names_to_cleanup))
-                    raise
                 if resp.shm_name:
                     shm_names_to_cleanup.add(resp.shm_name)
                 if resp.error:
@@ -260,16 +239,7 @@ class EmbeddingBroker:
         """
         loop = asyncio.get_running_loop()
         with self._loop_states_lock:
-            closed_loops = [
-                existing for existing in list(self._loop_states) if existing.is_closed() and existing is not loop
-            ]
-            for closed_loop in closed_loops:
-                closed_state = self._loop_states.pop(closed_loop, None)
-                if closed_state is not None:
-                    closed_state.closed = True
-                    if closed_state.wakeup_event is not None:
-                        closed_state.wakeup_event.set()
-                    self._terminate_process_nowait(closed_state.subprocess)
+            self._prune_closed_loops_locked(loop)
             state = self._loop_states.pop(loop, None)
         if state is not None:
             state.closed = True
@@ -279,27 +249,51 @@ class EmbeddingBroker:
             if flush_task is not None and not flush_task.done():
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await flush_task
-            while state.pending:
-                item = state.pending.popleft()
-                if not item.future.done():
-                    item.future.cancel()
+            self._cancel_pending(state.pending)
             async with state.subprocess_lock:
-                proc = state.subprocess
-                if proc is not None:
-                    if proc.stdin is not None:
-                        with contextlib.suppress(Exception):
-                            proc.stdin.close()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=3.0)
-                    except TimeoutError:
-                        with contextlib.suppress(ProcessLookupError, OSError):
-                            proc.kill()
-                        with contextlib.suppress(Exception):
-                            await proc.wait()
-                    state.subprocess = None
+                await self._stop_subprocess(state, graceful_timeout=3.0)
         loop_reap_tasks = [task for task in list(self._reap_tasks) if task.get_loop() is loop]
         if loop_reap_tasks:
             await asyncio.gather(*loop_reap_tasks, return_exceptions=True)
+
+    def _prune_closed_loops_locked(self, exclude: asyncio.AbstractEventLoop) -> None:
+        """Prune closed foreign event loops and terminate their sidecars while holding `_loop_states_lock`."""
+        for closed_loop in [ex for ex in list(self._loop_states) if ex.is_closed() and ex is not exclude]:
+            closed_state = self._loop_states.pop(closed_loop, None)
+            if closed_state is not None:
+                closed_state.closed = True
+                if closed_state.wakeup_event is not None:
+                    closed_state.wakeup_event.set()
+                self._terminate_process_nowait(closed_state.subprocess)
+
+    @staticmethod
+    def _cancel_pending(pending: deque["_QueuedBrokerRequest"]) -> None:
+        """Cancel all queued futures and clear the pending deque."""
+        while pending:
+            item = pending.popleft()
+            if not item.future.done():
+                item.future.cancel()
+
+    @staticmethod
+    async def _stop_subprocess(state: "_BrokerLoopState", *, graceful_timeout: float | None = None) -> None:
+        """Close stdin and terminate or await exit of the loop's sidecar subprocess."""
+        proc = state.subprocess
+        state.subprocess = None
+        if proc is None:
+            return
+        if proc.stdin is not None:
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+        if proc.returncode is not None:
+            return
+        if graceful_timeout is not None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=graceful_timeout)
+                return
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
 
     @staticmethod
     def _terminate_process_nowait(proc: asyncio.subprocess.Process | None) -> None:
@@ -349,40 +343,17 @@ class EmbeddingBroker:
         """Return or create the per-event-loop state bucket while pruning closed loops."""
         target_loop = loop or asyncio.get_running_loop()
         with self._loop_states_lock:
-            closed_loops = [
-                existing for existing in list(self._loop_states) if existing.is_closed() and existing is not target_loop
-            ]
-            for closed_loop in closed_loops:
-                closed_state = self._loop_states.pop(closed_loop, None)
-                if closed_state is not None:
-                    closed_state.closed = True
-                    if closed_state.wakeup_event is not None:
-                        closed_state.wakeup_event.set()
-                    self._terminate_process_nowait(closed_state.subprocess)
+            self._prune_closed_loops_locked(target_loop)
             state = self._loop_states.get(target_loop)
             if state is None:
-                state = _BrokerLoopState(
-                    pending=deque(),
-                    subprocess_lock=asyncio.Lock(),
-                )
+                state = _BrokerLoopState(pending=deque(), subprocess_lock=asyncio.Lock())
                 self._loop_states[target_loop] = state
                 weakref.finalize(target_loop, self._terminate_state_ref, weakref.ref(state))
             return state
 
     async def _reset_subprocess(self, state: "_BrokerLoopState") -> None:
         """Terminate and clear a broken or exited sidecar subprocess for the active loop."""
-        proc = state.subprocess
-        state.subprocess = None
-        if proc is None:
-            return
-        if proc.stdin is not None:
-            with contextlib.suppress(Exception):
-                proc.stdin.close()
-        if proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                proc.kill()
-            with contextlib.suppress(Exception):
-                await proc.wait()
+        await self._stop_subprocess(state)
 
     async def _flush_loop(self, loop: asyncio.AbstractEventLoop, state: "_BrokerLoopState") -> None:
         """Wait for the coalesce window and drain pending singular requests on the owning loop."""
@@ -395,23 +366,14 @@ class EmbeddingBroker:
                 wakeup.clear()
                 if len(state.pending) < self._config.max_batch_requests:
                     with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            wakeup.wait(),
-                            timeout=self._config.coalesce_window_ms / 1000.0,
-                        )
+                        await asyncio.wait_for(wakeup.wait(), timeout=self._config.coalesce_window_ms / 1000.0)
             if state.closed:
-                while state.pending:
-                    item = state.pending.popleft()
-                    if not item.future.done():
-                        item.future.cancel()
+                self._cancel_pending(state.pending)
                 return
             while state.pending and not state.closed:
                 await self._drain_pending_once(state)
         except asyncio.CancelledError:
-            while state.pending:
-                item = state.pending.popleft()
-                if not item.future.done():
-                    item.future.cancel()
+            self._cancel_pending(state.pending)
             raise
         finally:
             if state.pending and not state.closed and not loop.is_closed():
@@ -433,15 +395,21 @@ class EmbeddingBroker:
             token_sum += nxt.estimated_tokens
             batch_items.append(state.pending.popleft())
 
+        texts = [item.text for item in batch_items]
         try:
-            rows = await asyncio.to_thread(
-                self._execute_length_sorted_rows,
-                [item.text for item in batch_items],
-            )
-            batch_view = VectorBatchView.from_f32_rows(rows, normalize=True)
+            if self.should_quarantine_subprocess():
+                batch_view = await self.submit_batch_in_subprocess(texts)
+            else:
+                rows = await asyncio.to_thread(self._execute_length_sorted_rows, texts)
+                batch_view = VectorBatchView.from_f32_rows(rows, normalize=True)
             for idx, item in enumerate(batch_items):
                 if not item.future.done():
                     item.future.set_result(batch_view[idx])
+        except asyncio.CancelledError:
+            for item in batch_items:
+                if not item.future.done():
+                    item.future.cancel()
+            raise
         except Exception as exc:
             _logger.debug("Embedding batch execution failed; propagating to futures", exc_info=True)
             for item in batch_items:
@@ -457,10 +425,14 @@ class EmbeddingBroker:
         token_lengths = [max(1, len(t) // 4) for t in texts]
         sorted_indices = sorted(range(n), key=lambda i: token_lengths[i])
         scattered_rows: list[list[float]] = [[] for _ in range(n)]
-
         sub_indices: list[int] = []
         sub_token_sum = 0
         sub_min_len = 0
+
+        def _flush_sub_batch() -> None:
+            sub_outputs = self._resolve_backend()([texts[i] for i in sub_indices], self._dimensions)
+            for out_pos, orig_idx in enumerate(sub_indices):
+                scattered_rows[orig_idx] = sub_outputs[out_pos]
 
         for orig_idx in sorted_indices:
             t_len = token_lengths[orig_idx]
@@ -469,10 +441,8 @@ class EmbeddingBroker:
                 sub_indices and sub_min_len > 0 and (t_len / sub_min_len) > self._config.outlier_length_ratio
             )
             if exceeds_budget or exceeds_ratio:
-                self._run_sub_batch(texts, sub_indices, scattered_rows)
-                sub_indices = [orig_idx]
-                sub_token_sum = t_len
-                sub_min_len = t_len
+                _flush_sub_batch()
+                sub_indices, sub_token_sum, sub_min_len = [orig_idx], t_len, t_len
             else:
                 if not sub_indices:
                     sub_min_len = t_len
@@ -480,40 +450,20 @@ class EmbeddingBroker:
                 sub_token_sum += t_len
 
         if sub_indices:
-            self._run_sub_batch(texts, sub_indices, scattered_rows)
-
+            _flush_sub_batch()
         return scattered_rows
-
-    def _run_sub_batch(
-        self,
-        all_texts: list[str],
-        sub_indices: list[int],
-        scattered_rows: list[list[float]],
-    ) -> None:
-        """Execute backend inference on a length-homogeneous sub-batch and scatter outputs."""
-        sub_texts = [all_texts[i] for i in sub_indices]
-        sub_outputs = self._resolve_backend()(sub_texts, self._dimensions)
-        for out_pos, orig_idx in enumerate(sub_indices):
-            scattered_rows[orig_idx] = sub_outputs[out_pos]
 
     @staticmethod
     def _build_sidecar_env() -> dict[str, str]:
         """Build subprocess environment with deduplicated PYTHONPATH entries."""
         env = dict(os.environ)
-        path_entries: list[str] = []
-        seen: set[str] = set()
-        for raw_entry in env.get("PYTHONPATH", "").split(os.pathsep):
-            if raw_entry and raw_entry not in seen:
-                seen.add(raw_entry)
-                path_entries.append(raw_entry)
+        entries: dict[str, None] = dict.fromkeys(e for e in env.get("PYTHONPATH", "").split(os.pathsep) if e)
         for sys_entry in sys.path:
             resolved_path = Path(sys_entry).resolve() if sys_entry else Path.cwd()
-            resolved = str(resolved_path)
-            if resolved_path.is_dir() and resolved not in seen:
-                seen.add(resolved)
-                path_entries.append(resolved)
-        if path_entries:
-            env["PYTHONPATH"] = os.pathsep.join(path_entries)
+            if resolved_path.is_dir():
+                entries.setdefault(str(resolved_path), None)
+        if entries:
+            env["PYTHONPATH"] = os.pathsep.join(entries)
         return env
 
     async def _ensure_subprocess(self, state: "_BrokerLoopState") -> asyncio.subprocess.Process:
@@ -576,24 +526,14 @@ class _BrokerLoopState(msgspec.Struct, weakref=True):
 
 
 def _unlink_shm_segment(shm_name: str) -> None:
-    """Best-effort `shm_unlink` of a POSIX named embedding slab segment.
-
-    Unlinks by segment name rather than through a `/dev/shm` path so cleanup also works on macOS,
-    which keeps POSIX shared memory in a kernel namespace with no filesystem mount. `_posixshmem`
-    is imported here rather than at module import because it does not exist on Windows, where
-    named mappings vanish with their last handle and there is nothing to unlink.
-
-    Args:
-        shm_name: Segment name with or without the leading `/`.
-    """
+    """Best-effort `shm_unlink` of a POSIX named embedding slab segment (no-op on Windows)."""
     clean_name = shm_name.lstrip("/")
     if not clean_name:
         return
     posixshmem = import_optional("_posixshmem")
-    if posixshmem is None:
-        return
-    with contextlib.suppress(OSError):
-        posixshmem.shm_unlink(f"/{clean_name}")
+    if posixshmem is not None:
+        with contextlib.suppress(OSError):
+            posixshmem.shm_unlink(f"/{clean_name}")
 
 
 def _run_sidecar_worker_main() -> None:
@@ -610,22 +550,13 @@ def _run_sidecar_worker_main() -> None:
             if backend is None:
                 backend = req.factory.build()
                 backends[cache_key] = backend
-            rows = backend(req.texts, req.dimensions)
-            batch = VectorBatchView.create_shm(req.shm_name, rows, normalize=True)
+            batch = VectorBatchView.create_shm(req.shm_name, backend(req.texts, req.dimensions), normalize=True)
             resp = _SubprocessRpcResponse(
-                shm_name=batch.shm_name or req.shm_name,
-                count=batch.count,
-                dimensions=batch.dimensions,
-                error=None,
+                shm_name=batch.shm_name or req.shm_name, count=batch.count, dimensions=batch.dimensions
             )
         except Exception as exc:
             _logger.debug("Embedding subprocess RPC handler raised exception", exc_info=True)
-            resp = _SubprocessRpcResponse(
-                shm_name="",
-                count=0,
-                dimensions=0,
-                error=str(exc),
-            )
+            resp = _SubprocessRpcResponse(shm_name="", count=0, dimensions=0, error=str(exc))
         sys.stdout.write(encode_json(resp) + "\n")
         sys.stdout.flush()
 

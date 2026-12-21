@@ -5,17 +5,22 @@ import base64
 import binascii
 import collections
 import contextlib
+import gc
+import hashlib
 import socket
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Literal
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 import pytest
 
 import vertebra.db.adapters.redis._native as native_redis
 import vertebra.db.adapters.redis.core as redis_core_mod
+import vertebra.db.adapters.redis.driver as redis_driver_mod
 import vertebra.db.adapters.valkey._native as native_valkey
 import vertebra.db.adapters.valkey.core as valkey_core_mod
 import vertebra.db.driver.resp as shared_resp_mod
@@ -337,6 +342,7 @@ def test_sync_socketpair_hello3_client_tracking_and_iam_refresh() -> None:
             b"PREFIX",
             b"order:",
             b"BCAST",
+            b"NOLOOP",
         ]
         assert received_commands[2] == [b"PING"]
 
@@ -1482,6 +1488,7 @@ async def test_valkey_resp3_client_tracking_and_litestar_integration(resp3_serve
     assert b"HELLO" in cmds[0]
     assert b"TRACKING" in cmds[1]
     assert b"BCAST" in cmds[1]
+    assert b"NOLOOP" in cmds[1]
 
     mem_vcfg = ValkeyConfig(
         url=resp3_server.valkey_url,
@@ -1734,3 +1741,296 @@ async def test_resp_shared_pubsub_socket_interleaved_commands_and_push(
             finally:
                 await source.aclose()
                 await async_driver.close()
+
+
+def test_resolve_resp_native_respects_sys_modules_and_monkeypatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_resolve_resp_native resolves installed native modules and honors sys.modules or import_optional overrides."""
+    resolved_name, resolved_mod = shared_resp_mod._resolve_resp_native(None)
+    assert resolved_name == "vertebra.db.adapters.valkey._native"
+    assert resolved_mod is native_valkey
+
+    assert hash_slot("user:{42}:profile") == native_valkey.valkey_hash_slot(b"user:{42}:profile")
+    assert parse_cluster_redirect("MOVED 3999 127.0.0.1:6381") == ClusterRedirect(
+        kind="MOVED",
+        slot=3999,
+        host="127.0.0.1",
+        port=6381,
+    )
+
+    class _FakeNative:
+        @staticmethod
+        def valkey_hash_slot(_raw: bytes) -> int:
+            return 777
+
+        @staticmethod
+        def parse_cluster_redirect(_msg: str) -> tuple[str, int, str, int]:
+            return ("ASK", 777, "10.0.0.9", 6399)
+
+    fake_valkey = _FakeNative()
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.valkey._native", cast("Any", fake_valkey))
+    assert shared_resp_mod._resolve_resp_native("vertebra.db.adapters.valkey._native") == (
+        "vertebra.db.adapters.valkey._native",
+        fake_valkey,
+    )
+    assert shared_resp_mod._resolve_resp_native(None) == ("vertebra.db.adapters.valkey._native", fake_valkey)
+    assert shared_resp_mod.hash_slot("any") == 777
+    assert shared_resp_mod.parse_cluster_redirect("anything") == ClusterRedirect(
+        kind="ASK", slot=777, host="10.0.0.9", port=6399
+    )
+
+    monkeypatch.setattr(shared_resp_mod, "import_optional", lambda _name: None)
+    with pytest.raises(MissingDependencyError):
+        shared_resp_mod._resolve_resp_native("vertebra.db.adapters.redis._native")
+
+
+def test_valkey_eval_and_evalsha_accept_numeric_args_and_reject_bool_or_bare_str(
+    resp3_server: "Resp3FakeServer",
+) -> None:
+    """Valkey native eval, evalsha, and pipeline accept int and float args and reject bool or bare str."""
+    script = "return ARGV[1]"
+    sha = hashlib.sha1(script.encode("utf-8")).hexdigest()
+    client = native_valkey.SyncValkeyClient.from_url(resp3_server.valkey_url)
+    try:
+        assert client.eval(script, (), (42, 2.5)) == b"42"
+        assert client.evalsha(sha, (), (-7, 3.25)) == b"-7"
+        pipe = client.pipeline()
+        pipe.eval(script, (), (9, 1.5))
+        pipe.evalsha(sha, (), (2.5, 11))
+        assert pipe.execute() == [b"9", b"2.5"]
+
+        evalsha_cmds = [cmd for cmd in resp3_server.commands if cmd and cmd[0] == b"EVALSHA"]
+        assert any(cmd[-2:] == [b"-7", b"3.25"] for cmd in evalsha_cmds)
+
+        with pytest.raises(TypeError):
+            client.eval(script, (), cast("Any", (True,)))
+        with pytest.raises(TypeError):
+            client.evalsha(sha, (), cast("Any", (False,)))
+        with pytest.raises(TypeError):
+            client.eval(script, (), cast("Any", "bare"))
+        with pytest.raises(TypeError):
+            client.evalsha(sha, (), cast("Any", "bare"))
+        with pytest.raises(TypeError):
+            client.pipeline().evalsha(sha, (), cast("Any", (True,)))
+        with pytest.raises(TypeError):
+            client.pipeline().eval(script, (), cast("Any", "bare"))
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        pytest.param(bytearray(b"abc"), id="bytearray"),
+        pytest.param(memoryview(b"abc"), id="memoryview"),
+    ],
+)
+def test_valkey_eval_and_evalsha_reject_bare_buffer_args(
+    resp3_server: "Resp3FakeServer",
+    bad_args: bytearray | memoryview,
+) -> None:
+    """Valkey native eval, evalsha, and pipeline reject bare bytearray and memoryview arg sequences."""
+    script = "return ARGV[1]"
+    sha = hashlib.sha1(script.encode("utf-8")).hexdigest()
+    client = native_valkey.SyncValkeyClient.from_url(resp3_server.valkey_url)
+    try:
+        with pytest.raises(TypeError):
+            client.eval(script, (), cast("Any", bad_args))
+        with pytest.raises(TypeError):
+            client.evalsha(sha, (), cast("Any", bad_args))
+        with pytest.raises(TypeError):
+            client.pipeline().eval(script, (), cast("Any", bad_args))
+        with pytest.raises(TypeError):
+            client.pipeline().evalsha(sha, (), cast("Any", bad_args))
+    finally:
+        client.close()
+
+
+def test_sync_resp_ensure_token_avoids_stale_downgrade_and_forces_same_token_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sync _ensure_token re-reads after concurrent rotation and reconnects on same-token force_refresh."""
+    stale_entered = threading.Event()
+    allow_stale_return = threading.Event()
+
+    class _RacingProvider:
+        def __init__(self) -> None:
+            self.current = "tok-1"
+            self.pause_next = False
+            self.invalidations = 0
+
+        def invalidate(self) -> None:
+            self.invalidations += 1
+
+        def resolve_sync(self, *, force_refresh: bool = False) -> str:
+            _ = force_refresh
+            if self.pause_next:
+                self.pause_next = False
+                stale_entered.set()
+                assert allow_stale_return.wait(timeout=5.0)
+                return "tok-2"
+            return self.current
+
+        async def resolve_async(self, *, force_refresh: bool = False) -> str:
+            return self.resolve_sync(force_refresh=force_refresh)
+
+    class _FakeSyncClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.password: str | None = kwargs.get("password")
+            self.reconnects: list[str | None] = []
+
+        def reconnect(self, password: str | None = None) -> None:
+            self.reconnects.append(password)
+            self.password = password
+
+        def close(self) -> None:
+            return None
+
+    class _FakeMod:
+        SyncRedisClient = _FakeSyncClient
+
+    monkeypatch.setattr(redis_driver_mod, "ensure_module", lambda *_a, **_kw: _FakeMod)
+    provider = _RacingProvider()
+    driver = SyncRedisDriver(RedisConfig(url="redis://127.0.0.1:6379/0", username="u", token_provider=provider))
+    try:
+        provider.pause_next = True
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(driver._ensure_token)
+            try:
+                assert stale_entered.wait(timeout=5.0)
+                provider.current = "tok-3"
+                driver._ensure_token()
+                assert driver._client_token == "tok-3"
+            finally:
+                allow_stale_return.set()
+            fut.result(timeout=5.0)
+
+        assert driver._client_token == "tok-3"
+        fake_client = cast("Any", driver._client)
+        assert fake_client.reconnects == ["tok-3"]
+
+        driver._ensure_token(force_refresh=True)
+        assert provider.invalidations == 1
+        assert fake_client.reconnects == ["tok-3", "tok-3"]
+        assert driver._client_token == "tok-3"
+    finally:
+        driver.close()
+
+
+async def test_async_resp_ensure_token_avoids_stale_downgrade_and_forces_same_token_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Async _ensure_token re-reads after concurrent rotation and reconnects on same-token force_refresh."""
+    stale_entered = asyncio.Event()
+    allow_stale_return = asyncio.Event()
+
+    class _RacingAsyncProvider:
+        def __init__(self) -> None:
+            self.current = "tok-1"
+            self.pause_next = False
+            self.invalidations = 0
+
+        def invalidate(self) -> None:
+            self.invalidations += 1
+
+        def resolve_sync(self, *, force_refresh: bool = False) -> str:
+            _ = force_refresh
+            return self.current
+
+        async def resolve_async(self, *, force_refresh: bool = False) -> str:
+            _ = force_refresh
+            if self.pause_next:
+                self.pause_next = False
+                stale_entered.set()
+                await asyncio.wait_for(allow_stale_return.wait(), timeout=5.0)
+                return "tok-2"
+            return self.current
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.password: str | None = kwargs.get("password")
+            self.reconnects: list[str | None] = []
+
+        async def reconnect(self, password: str | None = None) -> None:
+            self.reconnects.append(password)
+            self.password = password
+
+        def close(self) -> None:
+            return None
+
+    class _FakeMod:
+        AsyncRedisClient = _FakeAsyncClient
+
+    monkeypatch.setattr(redis_driver_mod, "ensure_module", lambda *_a, **_kw: _FakeMod)
+    provider = _RacingAsyncProvider()
+    driver = AsyncRedisDriver(RedisConfig(url="redis://127.0.0.1:6379/0", username="u", token_provider=provider))
+    try:
+        await driver._apply_token("tok-1")
+        provider.pause_next = True
+        stale_task = asyncio.create_task(driver._ensure_token())
+        try:
+            await asyncio.wait_for(stale_entered.wait(), timeout=5.0)
+            provider.current = "tok-3"
+            await driver._ensure_token()
+            assert driver._client_token == "tok-3"
+        finally:
+            allow_stale_return.set()
+            await asyncio.wait_for(stale_task, timeout=5.0)
+
+        assert driver._client_token == "tok-3"
+        fake_client = cast("Any", driver._client)
+        assert fake_client.reconnects == ["tok-3"]
+
+        await driver._ensure_token(force_refresh=True)
+        assert provider.invalidations == 1
+        assert fake_client.reconnects == ["tok-3", "tok-3"]
+        assert driver._client_token == "tok-3"
+    finally:
+        await driver.close()
+
+
+def test_async_resp_get_token_lock_isolates_and_evicts_event_loops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_get_token_lock returns one lock per running loop, is thread-safe, and evicts collected loops."""
+
+    class _FakeAsyncClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class _FakeMod:
+        AsyncRedisClient = _FakeAsyncClient
+
+    monkeypatch.setattr(redis_driver_mod, "ensure_module", lambda *_a, **_kw: _FakeMod)
+    driver = AsyncRedisDriver(RedisConfig(url="redis://127.0.0.1:6379/0"))
+
+    async def _fetch_pair() -> tuple[asyncio.Lock, asyncio.Lock]:
+        return driver._get_token_lock(), driver._get_token_lock()
+
+    loop1 = asyncio.new_event_loop()
+    loop2 = asyncio.new_event_loop()
+    loop1_ref = weakref.ref(loop1)
+    loop2_ref = weakref.ref(loop2)
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def _run_on(loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
+        barrier.wait()
+        first, second = loop.run_until_complete(_fetch_pair())
+        assert first is second
+        return first
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lock1, lock2 = list(pool.map(_run_on, (loop1, loop2)))
+        assert lock1 is not lock2
+        assert len(driver._token_locks) == 2
+        loop1.run_until_complete(driver.close())
+    finally:
+        loop1.close()
+        loop2.close()
+
+    del lock1, lock2, loop1, loop2
+    gc.collect()
+    assert loop1_ref() is None
+    assert loop2_ref() is None
+    assert len(driver._token_locks) == 0

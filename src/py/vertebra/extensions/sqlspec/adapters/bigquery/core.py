@@ -39,6 +39,12 @@ from vertebra._vertebra import (
 )
 from vertebra.db.adapters.bigquery import BigQueryConfig, BigQueryCore
 from vertebra.db.arrow import ArrowCursor
+from vertebra.extensions.sqlspec.driver._helpers import (
+    parse_utc_timestamp as _parse_utc_timestamp,
+)
+from vertebra.extensions.sqlspec.driver._helpers import (
+    positive_int_or_none as _positive_int_or_none,
+)
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json
@@ -168,12 +174,11 @@ def is_compound_googlesql_script(sql: str) -> bool:
 
 def positive_int_or_none(value: Any, key: str) -> int | None:
     """Validate optional positive integer configuration values cleanly."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+    try:
+        return _positive_int_or_none(value, key)
+    except ValueError as exc:
         msg = f"BigQuery option '{key}' must be a positive integer"
-        raise ImproperConfigurationError(msg)
-    return value
+        raise ImproperConfigurationError(msg) from exc
 
 
 def quote_bigquery_identifier(identifier: str) -> str:
@@ -335,18 +340,11 @@ def parse_utc_timestamp(value: Any) -> datetime:
     """Normalize BigQuery ISO-8601 strings, epoch values, or datetimes to timezone-aware UTC."""
     if value is None:
         return datetime.now(UTC)
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(float(value), tz=UTC)
-    if isinstance(value, str):
-        text = value.strip()
-        if text.endswith("Z"):
-            text = f"{text[:-1]}+00:00"
-        parsed = datetime.fromisoformat(text)
-        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-    msg = f"Unsupported BigQuery timestamp value: {value!r}"
-    raise DataError(msg)
+    try:
+        return _parse_utc_timestamp(value)
+    except TypeError as exc:
+        msg = f"Unsupported BigQuery timestamp value: {value!r}"
+        raise DataError(msg) from exc
 
 
 def extract_bigquery_job_config(

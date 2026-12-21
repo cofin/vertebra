@@ -6,17 +6,22 @@ use std::time::Duration;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
-use vertebra_core::notify::SyncCompletionQueue;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
+pub(crate) use vertebra_db::py_async::run_sync_with_completion_queue;
 use vertebra_db::py_async::{
-    TaskAwaitable, construct_py_arrow_cursor, db_runtime_handle, spawn_rust_db_task_with_attr,
+    TaskAwaitable, WireResult, construct_py_arrow_cursor, raw_status, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
+use vertebra_db::wire_encode::{
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
+    validate_json, write_json_cell,
+};
 use vertebra_db::{AuthType, CloudSqlInstanceUri, IpType, LeaseGuard, TlsProfile};
 
 use crate::MSSQL_COMPLETION_DRAINER_ATTR;
 use crate::browser::validate_instance_name;
 use crate::client::MssqlClient;
+use crate::codecs::{MssqlCellValue, MssqlQueryResult};
 use crate::config::{
     MssqlClientConfig, MssqlCloudSqlConfig, MssqlEncryptionMode, split_host_instance,
 };
@@ -24,28 +29,135 @@ use crate::cursor;
 use crate::errors::{MssqlError, mssql_error_to_py};
 use crate::params::{prepare_many_sql_and_params, prepare_sql_and_params};
 
-/// Drive a Rust future synchronously while releasing the Python GIL and signaling completion
-/// through a [`SyncCompletionQueue`].
-pub(crate) fn run_sync_with_completion_queue<F, T>(py: Python<'_>, fut: F) -> T
-where
-    F: std::future::Future<Output = T> + Send + 'static,
-    T: Send + 'static,
-{
-    py.detach(|| {
-        let queue = Arc::new(SyncCompletionQueue::<T>::new());
-        let q_producer = Arc::clone(&queue);
-        db_runtime_handle().spawn(async move {
-            let out = fut.await;
-            q_producer.push(out);
-        });
-        queue.pop_blocking()
-    })
-}
-
 enum ArrowIngestSource {
     FfiStream(ArrowFfiInput),
     IpcBytes(Vec<u8>),
     ShmName(String),
+}
+
+struct MssqlResultWireEncoder<'a> {
+    result: &'a MssqlQueryResult,
+}
+
+impl MssqlResultWireEncoder<'_> {
+    fn encode_row_with<S: WireCellSink + ?Sized>(
+        &self,
+        row_idx: usize,
+        sink: &mut S,
+    ) -> Result<(), String> {
+        for (idx, cell) in self.result.rows[row_idx].iter().enumerate() {
+            emit_mssql_cell(cell, |wc| sink.write_cell(idx, wc))?;
+        }
+        Ok(())
+    }
+}
+
+impl RowWireEncoder for MssqlResultWireEncoder<'_> {
+    fn column_names(&self) -> &[String] {
+        &[]
+    }
+
+    fn column_count(&self) -> usize {
+        self.result.columns.len()
+    }
+
+    fn column_name(&self, idx: usize) -> &str {
+        self.result.columns[idx].name.as_str()
+    }
+
+    fn row_count(&self) -> usize {
+        self.result.rows.len()
+    }
+
+    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+}
+
+fn emit_mssql_cell(
+    cell: &MssqlCellValue,
+    write: impl FnOnce(WireCell<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let text;
+    let wc = match cell {
+        MssqlCellValue::Null => WireCell::Null,
+        MssqlCellValue::Bool(b) => WireCell::Bool(*b),
+        MssqlCellValue::Int64(v) => WireCell::I64(*v),
+        MssqlCellValue::Float64(v) => WireCell::F64(*v),
+        MssqlCellValue::String(s) | MssqlCellValue::Xml(s) => WireCell::Str(s),
+        MssqlCellValue::Bytes(b) => WireCell::Bytes(b),
+        MssqlCellValue::Decimal(n) => {
+            text = n.to_string();
+            WireCell::DecimalStr(&text)
+        }
+        MssqlCellValue::Uuid(u) => WireCell::Uuid(*u.as_bytes()),
+        MssqlCellValue::Date(d) => {
+            text = d.format("%Y-%m-%d").to_string();
+            WireCell::DateIso(&text)
+        }
+        MssqlCellValue::Time(t) => {
+            text = t.format("%H:%M:%S%.f").to_string();
+            WireCell::DateIso(&text)
+        }
+        MssqlCellValue::DateTime(dt) => {
+            text = dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string();
+            WireCell::DateIso(&text)
+        }
+        MssqlCellValue::DateTimeOffset(dto) => {
+            text = dto.to_rfc3339();
+            WireCell::DateIso(&text)
+        }
+    };
+    write(wc)
+}
+
+fn extract_mssql_raw_json_value(result: &MssqlQueryResult) -> Result<Option<Vec<u8>>, String> {
+    if result.rows.is_empty() {
+        return Ok(None);
+    }
+    if result.columns.len() != 1 || result.rows.len() > 1 {
+        return Err("Expected one column and at most one row for a JSON value".to_owned());
+    }
+    let Some(cell) = result.rows[0].first() else {
+        return Err("Expected one JSON column".to_owned());
+    };
+    let data = match cell {
+        MssqlCellValue::String(s) => {
+            validate_json(s.as_bytes())?;
+            s.as_bytes().to_vec()
+        }
+        other => {
+            let mut out = Vec::new();
+            emit_mssql_cell(other, |c| write_json_cell(&mut out, c))?;
+            out
+        }
+    };
+    Ok(Some(data))
+}
+
+fn encode_mssql_wire(result: &MssqlQueryResult, query: WireQuery) -> WireResult {
+    let row_count = if result.columns.is_empty() {
+        result.rows_affected
+    } else {
+        result.rows.len() as u64
+    };
+    let encoder = MssqlResultWireEncoder { result };
+    let (format, payload) = match query {
+        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
+        WireQuery::JsonValue => (
+            WireOutputFormat::JsonBytes,
+            extract_mssql_raw_json_value(result),
+        ),
+    };
+    WireResult {
+        payload,
+        format,
+        row_count,
+    }
 }
 
 fn extract_arrow_ingest_source(
@@ -285,6 +397,26 @@ impl SyncMSSQLClient {
     /// Borrow the underlying [`MssqlClient`].
     pub fn inner(&self) -> &Arc<MssqlClient> {
         &self.inner
+    }
+
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<Py<PyAny>> {
+        let status = raw_status(status)?;
+        let (rewritten, bound) =
+            prepare_sql_and_params(sql, params).map_err(|e| mssql_error_to_py(py, e))?;
+        let client = Arc::clone(&self.inner);
+        let encoded = run_sync_with_completion_queue(py, async move {
+            let result = client.query(rewritten, bound).await?;
+            Ok::<WireResult, MssqlError>(encode_mssql_wire(&result, query))
+        })
+        .map_err(|e| mssql_error_to_py(py, e))?;
+        encoded.into_response(py, status)
     }
 }
 
@@ -582,6 +714,51 @@ impl SyncMSSQLClient {
             .map_err(|e| mssql_error_to_py(py, e))
     }
 
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    fn fetch_json_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    fn fetch_msgpack_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    fn fetch_raw_json_value(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<Py<PyAny>> {
+        self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
+    }
+
     fn execute_many(
         &self,
         py: Python<'_>,
@@ -731,6 +908,30 @@ impl AsyncMSSQLClient {
     /// Borrow the underlying [`MssqlClient`].
     pub fn inner(&self) -> &Arc<MssqlClient> {
         &self.inner
+    }
+
+    fn fetch_wire(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+        query: WireQuery,
+    ) -> PyResult<TaskAwaitable> {
+        let status = raw_status(status)?;
+        let (rewritten, bound) =
+            prepare_sql_and_params(sql, params).map_err(|e| mssql_error_to_py(py, e))?;
+        let client = Arc::clone(&self.inner);
+        spawn_rust_db_task_with_attr(
+            py,
+            async move {
+                let result = client.query(rewritten, bound).await?;
+                Ok::<WireResult, MssqlError>(encode_mssql_wire(&result, query))
+            },
+            move |py, encoded| encoded.into_response(py, status),
+            mssql_error_to_py,
+            MSSQL_COMPLETION_DRAINER_ATTR,
+        )
     }
 }
 
@@ -1065,6 +1266,51 @@ impl AsyncMSSQLClient {
         )
     }
 
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    fn fetch_json_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<TaskAwaitable> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::JsonBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    fn fetch_msgpack_bytes(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<TaskAwaitable> {
+        self.fetch_wire(
+            py,
+            sql,
+            params,
+            status,
+            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+        )
+    }
+
+    #[pyo3(signature = (sql, params=None, *, status=200))]
+    fn fetch_raw_json_value(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        params: Option<&Bound<'_, PyAny>>,
+        status: i64,
+    ) -> PyResult<TaskAwaitable> {
+        self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
+    }
+
     fn execute_many(
         &self,
         py: Python<'_>,
@@ -1365,6 +1611,69 @@ mod tests {
         assert!(
             async_repr.contains("instance_name=Some(\"SQLEXPRESS\")"),
             "{async_repr}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wire_encode_tests {
+    use super::*;
+    use crate::codecs::MssqlColumnMeta;
+    use tiberius::ColumnType;
+
+    #[test]
+    fn encodes_mssql_rows_json_msgpack_and_non_finite() {
+        let result = MssqlQueryResult {
+            columns: vec![
+                MssqlColumnMeta {
+                    name: "id".to_owned(),
+                    column_type: ColumnType::Int8,
+                },
+                MssqlColumnMeta {
+                    name: "label".to_owned(),
+                    column_type: ColumnType::NVarchar,
+                },
+                MssqlColumnMeta {
+                    name: "flag".to_owned(),
+                    column_type: ColumnType::Bit,
+                },
+            ],
+            rows: vec![vec![
+                MssqlCellValue::Int64(1),
+                MssqlCellValue::String("ok".to_owned()),
+                MssqlCellValue::Bool(true),
+            ]],
+            rows_affected: 1,
+            extra_sets: Vec::new(),
+        };
+        let json = encode_mssql_wire(&result, WireQuery::Rows(WireOutputFormat::JsonBytes));
+        assert_eq!(json.row_count, 1);
+        assert_eq!(
+            String::from_utf8(json.payload.unwrap().unwrap()).unwrap(),
+            r#"[{"id":1,"label":"ok","flag":true}]"#
+        );
+
+        let mp = encode_mssql_wire(&result, WireQuery::Rows(WireOutputFormat::MsgPackBytes));
+        assert!(!mp.payload.unwrap().unwrap().is_empty());
+
+        let nan_res = MssqlQueryResult {
+            columns: vec![MssqlColumnMeta {
+                name: "x".to_owned(),
+                column_type: ColumnType::Float8,
+            }],
+            rows: vec![vec![MssqlCellValue::Float64(f64::INFINITY)]],
+            rows_affected: 1,
+            extra_sets: Vec::new(),
+        };
+        assert!(
+            encode_mssql_wire(&nan_res, WireQuery::Rows(WireOutputFormat::JsonBytes))
+                .payload
+                .is_err()
+        );
+        assert!(
+            encode_mssql_wire(&nan_res, WireQuery::Rows(WireOutputFormat::MsgPackBytes))
+                .payload
+                .is_ok()
         );
     }
 }

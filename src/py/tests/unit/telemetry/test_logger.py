@@ -2,6 +2,7 @@
 
 import io
 import logging
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +13,8 @@ import pytest
 import vertebra.telemetry.logger as logger_mod
 from vertebra.telemetry import LoggingConfig, LogHandler, LogSink, TraceContext
 from vertebra.telemetry.logger import TRACE_LEVEL
+from vertebra.telemetry.logging_setup import DevFormatter, JsonFormatter, StructuredFormatter
+from vertebra.utils.serializers import decode_json
 
 
 def test_w3c_traceparent_and_non_blocking_rust_log_handler() -> None:
@@ -586,3 +589,65 @@ def test_log_handler_prefers_explicit_trace_fields_and_breaks_cycles() -> None:
     assert payload["trace_id"] == "explicit-trace-id"
     assert payload["span_id"] == "explicit-span-id"
     assert payload["graph"] == {"name": "root", "self": "<cycle>"}
+
+
+def test_deduplicated_formatters_and_log_handler_preserve_exact_output() -> None:
+    """LogHandler (plain/JSON), DevFormatter, StructuredFormatter, and JsonFormatter share helpers with exact parity."""
+
+    def _fail() -> None:
+        msg = "boom"
+        raise ValueError(msg)
+
+    try:
+        _fail()
+    except ValueError:
+        exc_info: Any = sys.exc_info()
+
+    record = logging.LogRecord(
+        name="vertebra.parity",
+        level=logging.ERROR,
+        pathname="parity.py",
+        lineno=10,
+        msg="failed %s",
+        args=("job",),
+        exc_info=exc_info,
+        sinfo="Stack (most recent call last):\n  frame",
+    )
+    record.created = 1_700_000_000.123
+    record.trace_id = "trace-123"
+    record.span_id = "span-456"
+    record.user_note = "hello world"
+
+    structured_out = StructuredFormatter().format(record)
+    assert " | ERROR    | vertebra.parity | failed job | " in structured_out
+    assert "trace_id=trace-123" in structured_out
+    assert "span_id=span-456" in structured_out
+    assert 'user_note="hello world"' in structured_out
+    assert "ValueError: boom" in structured_out
+    assert "Stack (most recent call last):" in structured_out
+
+    dev_out = DevFormatter(color=False).format(record)
+    assert "ERROR    vertebra.parity failed job | " in dev_out
+    assert 'user_note="hello world"' in dev_out
+    assert "ValueError: boom" in dev_out
+
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+    record.cyclic = cyclic
+    json_out = decode_json(JsonFormatter().format(record))
+    assert json_out["level"] == "ERROR"
+    assert json_out["msg"] == "failed job"
+    assert json_out["trace_id"] == "trace-123"
+    assert json_out["span_id"] == "span-456"
+    assert json_out["cyclic"] == {"self": "<cycle>"}
+    assert "ValueError: boom" in json_out["exception"]
+
+    sink = LogSink(capacity=4)
+    plain_handler = LogHandler(sink, log_format="plain")
+    plain_handler.emit(record)
+    plain_bytes = sink.drain()[0].decode("utf-8")
+    assert " | ERROR    | vertebra.parity | failed job | " in plain_bytes
+    assert "trace_id=trace-123" in plain_bytes
+    assert "span_id=span-456" in plain_bytes
+    assert 'user_note="hello world"' in plain_bytes
+    assert "ValueError: boom" in plain_bytes

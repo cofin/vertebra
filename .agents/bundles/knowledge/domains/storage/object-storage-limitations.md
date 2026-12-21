@@ -14,6 +14,9 @@ generated:
   by: flow/0.28.0
   at: "2026-11-09T00:44:30Z"
 verified:
+- by: agent:executor
+  at: "2026-12-20T20:55:00Z"
+  commit: "712f80c60"
 - by: agent:bb-executor
   at: "2026-12-17T06:00:00Z"
   commit: 5adf4c459
@@ -94,6 +97,7 @@ sources:
 - GCS CMEK (`kms_key_name`) attaches `x-goog-encryption-kms-key-name` on GCS XML writes/copies, attaches `kmsKeyName` on JSON `objects.compose`, and embeds `x-goog-encryption-kms-key-name` in the signed canonical headers of presigned GCS V4 `PUT` URLs (`store.sign(..., method="PUT")`, `presign_put()`), while rejecting store-level `kms_key_name` on non-GCS schemes [^storage-store-rs] [^storage-signing-rs] [^py-store] [^py-signing].
 - `delete_many(keys)` rejects bare `str` / `bytes` / `bytearray` / `Path` inputs (`TypeError`), drains all chunks before raising an aggregated error with processed counts, and treats already-missing keys as processed so retries remain idempotent [^storage-store-rs] [^py-store].
 - `ObjectStoreBackend` URI path segments (for example `gs://bucket/prefix` paired with `x.parquet`) are applied as object key prefixes (`prefix/x.parquet`); drop the path segment from the URI for bucket-root placement [^ext-sqlspec-storage].
+- `SyncWritableFile` and `AsyncWritableFile` accumulate buffered chunks in linear `bytearray` storage, and async local filesystem helpers offload blocking OS calls off the event loop [^py-store].
 <!-- truth: end -->
 
 ## Caller Guidance
@@ -106,6 +110,8 @@ sources:
 ## Open Limitations
 
 Open limitations include non-Unix parent-directory `fsync` omission in `get_file`, cancellation cleanup pool windows, total request timeouts bounding streamed response bodies, OCI PAR lacking URL-embedded expiry/signatures, and `DjangoStorage.get_created_time` / `get_accessed_time` raising `NotImplementedError` on remote stores without ISO-8601 timestamp attributes. Non-atomic `copy` + `delete` fallback on S3/R2/GCS/Azure/HTTP when `atomic_only=False` and cloud/HTTP create-only multipart pre-checks under `object_store 0.13.2` (`PutMultipartOptions` carries no `PutMode`) also remain open. The R2 presigned-host rule, whole-segment `list(prefix)` matching, progressive `VerifyingStream` EOF checks, `open_reader(..., expected_sha256=...)` sequential-read restriction, and trailing-`/` normalization follow provider and `object_store` semantics and are documented behavior rather than engine defects.
+
+`RSA_SIGNING_KEY_CACHE` and `RSA_VERIFYING_KEY_CACHE` in `vertebra_storage::signing` expire entries after a 15-minute TTL [^storage-signing-rs]. `clear_rsa_key_cache()` is a Rust `pub fn` only and is not exposed on Python `vertebra.storage._native`.
 
 [^py-store]: `src/py/vertebra/storage/_sync.py::SyncObjectStore` — Python `SyncObjectStore` and `AsyncObjectStore` facades.
 [^py-signing]: `src/py/vertebra/storage/signing.py::SigningConfig` — Python `SigningConfig` and multicloud URL presigning/verification bridge.

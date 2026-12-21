@@ -1,7 +1,12 @@
 """Unit tests for Rust-accelerated vertebra.utils.text and vertebra.utils.humanize."""
 
+import math
+
 import pytest
 
+from vertebra import _vertebra as _native_mod
+from vertebra.utils import humanize as humanize_mod
+from vertebra.utils import text as text_mod
 from vertebra.utils.humanize import (
     humanize,
     humanize_bytes,
@@ -446,3 +451,64 @@ def test_humanize_rate_parity(
 ) -> None:
     """Verify humanize_rate computes and formats throughput rates across Rust and Python."""
     assert humanize_rate(count, seconds, unit=unit) == expected
+
+
+_EXPECTED_TEXT_EXPORTS = (
+    "camelize",
+    "kebabize",
+    "normalize_identifier",
+    "pascalize",
+    "quote_backtick_identifier",
+    "quote_bracket_identifier",
+    "quote_dialect_identifier",
+    "quote_identifier",
+    "slugify",
+    "snake_case",
+    "split_qualified_identifier",
+    "truncate",
+    "truncate_utf8_bytes",
+    "validate_identifier",
+)
+
+_EXPECTED_HUMANIZE_EXPORTS = (
+    "humanize",
+    "humanize_bytes",
+    "humanize_duration",
+    "humanize_number",
+    "humanize_rate",
+    "ordinalize",
+    "parse_bytes",
+    "parse_duration",
+    "pluralize",
+    "singularize",
+    "titleize",
+)
+
+
+@pytest.mark.parametrize("name", _EXPECTED_TEXT_EXPORTS)
+def test_text_direct_native_reexport_identity(name: str) -> None:
+    """Verify each text export binds directly to its native _vertebra implementation."""
+    assert getattr(text_mod, name) is getattr(_native_mod, name)
+
+
+@pytest.mark.parametrize("name", ["humanize", "titleize", "pluralize", "singularize", "ordinalize"])
+def test_humanize_direct_native_reexport_identity(name: str) -> None:
+    """Verify each passthrough humanize export binds directly to its native _vertebra implementation."""
+    assert getattr(humanize_mod, name) is getattr(_native_mod, name)
+
+
+def test_text_and_humanize_direct_native_reexports_and_edge_cases() -> None:
+    """Verify direct native re-exports preserve __all__ and validation wrappers keep edge-case guards."""
+    assert text_mod.__all__ == _EXPECTED_TEXT_EXPORTS
+    assert humanize_mod.__all__ == _EXPECTED_HUMANIZE_EXPORTS
+
+    assert humanize_bytes(-128) == "0 B"
+    assert humanize_bytes(1024.4) == "1.0 KiB"
+    with pytest.raises(ValueError, match="Byte size must be non-negative"):
+        parse_bytes(-1)
+    with pytest.raises(ValueError, match="Duration must be non-negative"):
+        parse_duration(-0.5)
+    with pytest.raises(ValueError, match="Duration must be non-negative"):
+        parse_duration(math.nan)
+    with pytest.raises(ValueError, match="Duration must be non-negative"):
+        parse_duration(math.inf)

@@ -1,6 +1,6 @@
 """SAP ASE / Sybase synchronous and asynchronous SQLSpec drivers over Vertebra TDS 5.0."""
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, ClassVar, cast
 
 from sqlspec.core import ParameterStyle, StatementConfig
 from sqlspec.driver import validate_savepoint_name
@@ -15,45 +15,39 @@ from vertebra.extensions.sqlspec.adapters.sybase.data_dictionary import (
 )
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
-if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.adapters.sybase._typing import SybaseDriverFeatures
-
 __all__ = ("SybaseAsyncDriver", "SybaseSyncDriver")
 
 
-class SybaseSyncDriver(BaseSyncDriver):
+class _SybaseDriverMixin:
+    """Shared dialect hooks inherited by synchronous and asynchronous Sybase drivers."""
+
+    __slots__ = ()
+
+    dialect: Any = "sybase"
+    _cache_hit_supports_list_names: ClassVar[bool] = True
+    _enable_raw_select_executor: ClassVar[bool] = True
+    _execution_parameter_style: ClassVar[ParameterStyle | None] = ParameterStyle.QMARK
+    _SAVEPOINT_SQL: ClassVar[tuple[str, str, str]] = (
+        "SAVE TRANSACTION {name}",
+        "",
+        "ROLLBACK TRANSACTION {name}",
+    )
+
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        """Build default SAP ASE / Sybase ``StatementConfig`` targeting ``ParameterStyle.QMARK``."""
+        return default_statement_config()
+
+    def _map_exception(self, exc: BaseException) -> Exception | None:
+        return map_sybase_exception(exc)
+
+
+class SybaseSyncDriver(_SybaseDriverMixin, BaseSyncDriver):
     """Synchronous SAP ASE / Sybase SQLSpec driver backed by Vertebra ``SyncSybaseDriver``."""
 
-    __slots__ = ("_data_dictionary",)
+    __slots__ = ()
 
-    dialect: str = "sybase"
-    _execution_parameter_style = ParameterStyle.QMARK
-
-    def __init__(
-        self,
-        connection: Any,
-        statement_config: StatementConfig | None = None,
-        driver_features: "SybaseDriverFeatures | dict[str, Any] | None" = None,
-        observability: Any = None,
-        *,
-        shared_pool: bool = False,
-    ) -> None:
-        """Initialize the synchronous Sybase SQLSpec driver targeting ``ParameterStyle.QMARK``."""
-        super().__init__(
-            connection,
-            statement_config=statement_config,
-            driver_features=cast("dict[str, Any] | None", driver_features),
-            observability=observability,
-            shared_pool=shared_pool,
-        )
-        self._data_dictionary: SybaseSyncDataDictionary | None = None
-
-    @property
-    def data_dictionary(self) -> SybaseSyncDataDictionary:
-        """Return lazily instantiated synchronous SAP ASE / Sybase data dictionary."""
-        if self._data_dictionary is None:
-            self._data_dictionary = SybaseSyncDataDictionary()
-        return self._data_dictionary
+    _data_dictionary_cls = SybaseSyncDataDictionary
 
     def create_savepoint(self, name: str) -> None:
         """Create a Sybase ASE savepoint via ``SAVE TRANSACTION <name>``."""
@@ -71,57 +65,13 @@ class SybaseSyncDriver(BaseSyncDriver):
         if callable(fn):
             fn(valid)
 
-    def rollback_to_savepoint(self, name: str) -> None:
-        """Roll back to a Sybase ASE savepoint via ``ROLLBACK TRANSACTION <name>``."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "rollback_to_savepoint", None)
-        if callable(fn):
-            fn(valid)
-            return
-        self.connection.execute(f"ROLLBACK TRANSACTION {valid}")
 
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default SAP ASE / Sybase ``StatementConfig`` targeting ``ParameterStyle.QMARK``."""
-        return default_statement_config()
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_sybase_exception(exc)
-
-
-class SybaseAsyncDriver(BaseAsyncDriver):
+class SybaseAsyncDriver(_SybaseDriverMixin, BaseAsyncDriver):
     """Asynchronous SAP ASE / Sybase SQLSpec driver backed by Vertebra ``AsyncSybaseDriver``."""
 
-    __slots__ = ("_data_dictionary",)
+    __slots__ = ()
 
-    dialect: str = "sybase"
-    _execution_parameter_style = ParameterStyle.QMARK
-
-    def __init__(
-        self,
-        connection: Any,
-        statement_config: StatementConfig | None = None,
-        driver_features: "SybaseDriverFeatures | dict[str, Any] | None" = None,
-        observability: Any = None,
-        *,
-        shared_pool: bool = False,
-    ) -> None:
-        """Initialize the asynchronous Sybase SQLSpec driver targeting ``ParameterStyle.QMARK``."""
-        super().__init__(
-            connection,
-            statement_config=statement_config,
-            driver_features=cast("dict[str, Any] | None", driver_features),
-            observability=observability,
-            shared_pool=shared_pool,
-        )
-        self._data_dictionary: SybaseAsyncDataDictionary | None = None
-
-    @property
-    def data_dictionary(self) -> SybaseAsyncDataDictionary:
-        """Return lazily instantiated asynchronous SAP ASE / Sybase data dictionary."""
-        if self._data_dictionary is None:
-            self._data_dictionary = SybaseAsyncDataDictionary()
-        return self._data_dictionary
+    _data_dictionary_cls = SybaseAsyncDataDictionary
 
     async def create_savepoint(self, name: str) -> None:
         """Create a Sybase ASE savepoint asynchronously via ``SAVE TRANSACTION <name>``."""
@@ -138,20 +88,3 @@ class SybaseAsyncDriver(BaseAsyncDriver):
         fn = getattr(self.connection, "release_savepoint", None)
         if callable(fn):
             await cast("Any", fn)(valid)
-
-    async def rollback_to_savepoint(self, name: str) -> None:
-        """Roll back to a Sybase ASE savepoint asynchronously via ``ROLLBACK TRANSACTION <name>``."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "rollback_to_savepoint", None)
-        if callable(fn):
-            await cast("Any", fn)(valid)
-            return
-        await self.connection.execute(f"ROLLBACK TRANSACTION {valid}")
-
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build default SAP ASE / Sybase ``StatementConfig`` targeting ``ParameterStyle.QMARK``."""
-        return default_statement_config()
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        return map_sybase_exception(exc)

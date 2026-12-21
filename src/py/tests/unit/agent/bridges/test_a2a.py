@@ -1,12 +1,14 @@
 """Exercise outbound A2A skills against official generated wire types."""
 
 import sys
+from collections.abc import Mapping
 from typing import Any
 
 import pytest
 from a2a.types import a2a_pb2 as proto
 from google.protobuf.json_format import MessageToDict, ParseDict
 
+import vertebra.agent.bridges.a2a as a2a_bridge_mod
 from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import (
@@ -529,3 +531,52 @@ async def test_a2a_to_tools_blocks_private_endpoints_by_default_and_supports_acl
     async with tools as ctx_tools:
         assert len(ctx_tools) == 1
     await tools.aclose()
+
+
+async def test_a2a_to_tools_sets_http_client_address_policy_public_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """a2a_to_tools constructs AsyncHttpClient with address_policy='public' by default and 'private' when opted in."""
+    captured_kwargs: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.content = encode_json_bytes(payload)
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class _SpyAsyncHttpClient:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_kwargs.append(dict(kwargs))
+
+        async def request(
+            self,
+            _method: str,
+            _url: str,
+            *,
+            headers: Mapping[str, str] | None = None,
+            body: bytes | None = None,
+            timeout_s: float | None = None,
+        ) -> _FakeResp:
+            _ = (headers, timeout_s)
+            req_doc = decode_json(body or b"{}")
+            return _FakeResp({"jsonrpc": "2.0", "id": req_doc["id"], "result": {"ok": True}})
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(a2a_bridge_mod, "AsyncHttpClient", _SpyAsyncHttpClient)
+
+    async with a2a_to_tools("https://agent.example.com/a2a") as public_tools:
+        res_public = await public_tools[0].invoke({"prompt": "hi"})
+        assert res_public == {"ok": True}
+
+    async with a2a_to_tools("http://127.0.0.1:8080/a2a", allow_private_endpoints=True) as private_tools:
+        res_private = await private_tools[0].invoke({"prompt": "hi"})
+        assert res_private == {"ok": True}
+
+    assert captured_kwargs == [
+        {"follow_redirects": False, "address_policy": "public"},
+        {"follow_redirects": False, "address_policy": "private"},
+    ]

@@ -26,6 +26,7 @@ use bytes::Bytes;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 use vertebra_core::bridge::BatchBridge;
@@ -33,6 +34,13 @@ use vertebra_core::transport::Transport;
 
 /// Global SHM transport, set once by `init_transport(mode="shm")`.
 static SHM_TRANSPORT: OnceLock<Transport> = OnceLock::new();
+
+const TRANSPORT_MODE_UNSET: u8 = 0;
+const TRANSPORT_MODE_INPROCESS: u8 = 1;
+const TRANSPORT_MODE_SHM: u8 = 2;
+
+/// Cached transport mode set once by `init_transport` (`0 = Unset`, `1 = InProcess`, `2 = Shm`).
+static TRANSPORT_MODE: AtomicU8 = AtomicU8::new(TRANSPORT_MODE_UNSET);
 /// Serializes multi-thread producer writes to the single-producer SHM response rings.
 #[derive(Default)]
 struct ShmResponseLock {
@@ -109,6 +117,36 @@ pub(crate) fn shm_transport_initialized() -> bool {
     SHM_TRANSPORT.get().is_some()
 }
 
+/// Report whether the active transport mode is shared memory.
+///
+/// Fast-path returns immediately without touching process environment variables once
+/// `init_transport` has pinned the mode. Falls back to `VERTEBRA_TRANSPORT_MODE` only
+/// while the cached mode is unset.
+#[inline]
+pub(crate) fn transport_mode_is_shm() -> bool {
+    if shm_transport_initialized() {
+        return true;
+    }
+    match TRANSPORT_MODE.load(Ordering::Acquire) {
+        TRANSPORT_MODE_SHM => true,
+        TRANSPORT_MODE_INPROCESS => false,
+        _ => std::env::var_os("VERTEBRA_TRANSPORT_MODE").is_some_and(|v| v == "shm"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_transport_mode_for_test(mode: u8) -> u8 {
+    TRANSPORT_MODE.swap(mode, Ordering::AcqRel)
+}
+
+/// Reset the cached transport mode back to unset so tests can exercise `VERTEBRA_TRANSPORT_MODE`
+/// after an earlier test called `init_transport("inprocess")`.
+#[pyfunction]
+#[pyo3(name = "_reset_transport_mode")]
+pub fn reset_transport_mode() {
+    TRANSPORT_MODE.store(TRANSPORT_MODE_UNSET, Ordering::Release);
+}
+
 /// Initialize the transport channel. Called once during worker startup.
 ///
 /// # Modes
@@ -135,6 +173,7 @@ pub fn init_transport(mode: &str) -> PyResult<()> {
                 SHM_TRANSPORT
                     .set(transport)
                     .map_err(|_| PyRuntimeError::new_err("SHM transport already initialized"))?;
+                TRANSPORT_MODE.store(TRANSPORT_MODE_SHM, Ordering::Release);
                 closed_streams::start_shm_control_watcher(ring_pair);
 
                 Ok(())
@@ -147,8 +186,10 @@ pub fn init_transport(mode: &str) -> PyResult<()> {
             }
         }
         _ => match BatchBridge::init(1) {
-            Ok(()) => Ok(()),
-            Err("bridge already initialized") => Ok(()),
+            Ok(()) | Err("bridge already initialized") => {
+                TRANSPORT_MODE.store(TRANSPORT_MODE_INPROCESS, Ordering::Release);
+                Ok(())
+            }
             Err(e) => Err(PyRuntimeError::new_err(e.to_string())),
         },
     }

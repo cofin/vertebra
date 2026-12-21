@@ -6,16 +6,22 @@ use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
-use vertebra_db::py_async::db_runtime_handle;
+use vertebra_db::py_async::{WireResult, db_runtime_handle};
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
-use vertebra_db::py_cursor::{DEFAULT_PLAN_CACHE_CAPACITY, lock_state};
+use vertebra_db::py_cursor::{DEFAULT_PLAN_CACHE_CAPACITY, lock_state, names_to_py_list};
+use vertebra_db::wire_encode::{
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
+    validate_json, write_json_cell,
+};
 
 pub(crate) use vertebra_db::lease_guard::{LeaseGuard, LeaseSlot};
-pub(crate) use vertebra_db::py_async::{construct_py_arrow_cursor, run_sync_with_completion_queue};
+pub(crate) use vertebra_db::py_async::{
+    construct_py_arrow_cursor, raw_status, run_sync_with_completion_queue,
+};
 
 use crate::arrow_export::ShmArrowBatchPart;
 use crate::broker::Db2BrokerBackend;
-use crate::codecs::Db2Param;
+use crate::codecs::{Db2CellValue, Db2Param};
 use crate::config::{
     DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_DB2_PORT, DEFAULT_DB2_TLS_PORT, DEFAULT_FETCH_BATCH_SIZE,
     DEFAULT_LOB_CHUNK_SIZE, DEFAULT_QUERY_TIMEOUT_MS, Db2AuthMethod, Db2ClientConfig,
@@ -541,10 +547,11 @@ pub(crate) fn stmt_cache_stats_to_py(
     Ok(dict.into_any().unbind())
 }
 
-/// Convert a [`Db2StatementOutcome`] into `(list[tuple], tuple[str, ...])`.
+/// Convert a [`Db2StatementOutcome`] into `(list[tuple], tuple[str, ...] | list[str])`.
 pub(crate) fn outcome_to_rows_and_names(
     py: Python<'_>,
     outcome: &Db2StatementOutcome,
+    list_names: bool,
 ) -> PyResult<Py<PyAny>> {
     let mut rows = Vec::with_capacity(outcome.rows.len());
     for row in &outcome.rows {
@@ -552,12 +559,134 @@ pub(crate) fn outcome_to_rows_and_names(
     }
     let rows_list = PyList::new(py, rows)?;
     let col_names: Vec<&str> = outcome.columns.iter().map(|c| c.name.as_str()).collect();
-    let cols_tuple = PyTuple::new(py, col_names)?;
-    Ok(
-        PyTuple::new(py, [rows_list.into_any(), cols_tuple.into_any()])?
-            .into_any()
-            .unbind(),
-    )
+    let cols_any: Bound<'_, PyAny> = if list_names {
+        names_to_py_list(py, &col_names)?.into_any()
+    } else {
+        PyTuple::new(py, col_names)?.into_any()
+    };
+    Ok(PyTuple::new(py, [rows_list.into_any(), cols_any])?
+        .into_any()
+        .unbind())
+}
+
+struct Db2OutcomeWireEncoder<'a> {
+    outcome: &'a Db2StatementOutcome,
+}
+
+impl Db2OutcomeWireEncoder<'_> {
+    fn encode_row_with<S: WireCellSink + ?Sized>(
+        &self,
+        row_idx: usize,
+        sink: &mut S,
+    ) -> Result<(), String> {
+        for (idx, cell) in self.outcome.rows[row_idx].iter().enumerate() {
+            emit_db2_cell(cell, |wc| sink.write_cell(idx, wc))?;
+        }
+        Ok(())
+    }
+}
+
+impl RowWireEncoder for Db2OutcomeWireEncoder<'_> {
+    fn column_names(&self) -> &[String] {
+        &[]
+    }
+
+    fn column_count(&self) -> usize {
+        self.outcome.columns.len()
+    }
+
+    fn column_name(&self, idx: usize) -> &str {
+        self.outcome.columns[idx].name.as_str()
+    }
+
+    fn row_count(&self) -> usize {
+        self.outcome.rows.len()
+    }
+
+    fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+
+    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
+        self.encode_row_with(row_idx, sink)
+    }
+}
+
+fn emit_db2_cell(
+    cell: &Db2CellValue,
+    write: impl FnOnce(WireCell<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let text;
+    let wc = match cell {
+        Db2CellValue::Null => WireCell::Null,
+        Db2CellValue::Bool(b) => WireCell::Bool(*b),
+        Db2CellValue::Int64(v) => WireCell::I64(*v),
+        Db2CellValue::Float64(v) => WireCell::F64(*v),
+        Db2CellValue::Decimal(s) => WireCell::DecimalStr(s),
+        Db2CellValue::String(s) => WireCell::Str(s),
+        Db2CellValue::Bytes(b) => WireCell::Bytes(b),
+        Db2CellValue::Date(d) => {
+            text = d.format("%Y-%m-%d").to_string();
+            WireCell::DateIso(&text)
+        }
+        Db2CellValue::Time(t) => {
+            text = t.format("%H:%M:%S%.f").to_string();
+            WireCell::DateIso(&text)
+        }
+        Db2CellValue::Timestamp(ts) => {
+            text = ts.format("%Y-%m-%dT%H:%M:%S%.f").to_string();
+            WireCell::DateIso(&text)
+        }
+        Db2CellValue::Lob(_) => {
+            return Err("Unmaterialized Db2 progressive LOB cannot be wire-encoded".to_owned());
+        }
+    };
+    write(wc)
+}
+
+fn extract_db2_raw_json_value(outcome: &Db2StatementOutcome) -> Result<Option<Vec<u8>>, String> {
+    if outcome.rows.is_empty() {
+        return Ok(None);
+    }
+    if outcome.columns.len() != 1 || outcome.rows.len() > 1 {
+        return Err("Expected one column and at most one row for a JSON value".to_owned());
+    }
+    let Some(cell) = outcome.rows[0].first() else {
+        return Err("Expected one JSON column".to_owned());
+    };
+    let data = match cell {
+        Db2CellValue::String(s) => {
+            validate_json(s.as_bytes())?;
+            s.as_bytes().to_vec()
+        }
+        other => {
+            let mut out = Vec::new();
+            emit_db2_cell(other, |c| write_json_cell(&mut out, c))?;
+            out
+        }
+    };
+    Ok(Some(data))
+}
+
+pub(crate) fn encode_db2_wire(outcome: &Db2StatementOutcome, query: WireQuery) -> WireResult {
+    let row_count = if outcome.columns.is_empty() {
+        outcome.rowcount.max(0) as u64
+    } else {
+        outcome.rows.len() as u64
+    };
+    let encoder = Db2OutcomeWireEncoder { outcome };
+    let (format, payload) = match query {
+        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
+        WireQuery::JsonValue => (
+            WireOutputFormat::JsonBytes,
+            extract_db2_raw_json_value(outcome),
+        ),
+    };
+    WireResult {
+        payload,
+        format,
+        row_count,
+    }
 }
 
 /// Convert a [`Db2StatementOutcome`] into `list[dict[str, Any]]`.
@@ -779,13 +908,34 @@ impl Db2ClientCore {
         sql: String,
         params: Vec<Db2Param>,
     ) -> Result<Db2StatementOutcome, Db2Error> {
+        self.run_statement_inner(sql, params, false).await
+    }
+
+    pub(crate) async fn run_statement_materializing_lobs_async(
+        self: Arc<Self>,
+        sql: String,
+        params: Vec<Db2Param>,
+    ) -> Result<Db2StatementOutcome, Db2Error> {
+        self.run_statement_inner(sql, params, true).await
+    }
+
+    async fn run_statement_inner(
+        self: Arc<Self>,
+        sql: String,
+        params: Vec<Db2Param>,
+        materialize_lobs: bool,
+    ) -> Result<Db2StatementOutcome, Db2Error> {
         self.check_usable()?;
         let mut guard = self.conn.lock().await;
         self.ensure_connected_guard(&mut guard).await?;
         let Some(ref mut owned) = *guard else {
             return Err(Db2Error::config("client is closed"));
         };
-        let res = Db2StatementRunner::run_statement(owned, &sql, &params, false).await;
+        let res = if materialize_lobs {
+            Db2StatementRunner::run_statement_materializing_lobs(owned, &sql, &params, false).await
+        } else {
+            Db2StatementRunner::run_statement(owned, &sql, &params, false).await
+        };
         self.in_transaction
             .store(owned.in_transaction, Ordering::Release);
         res
@@ -1241,5 +1391,62 @@ mod tests {
             assert!(!r2.contains("top_secret_krb_token"));
             assert!(r2.contains("kerberos"));
         });
+    }
+}
+
+#[cfg(test)]
+mod wire_encode_tests {
+    use super::*;
+    use crate::codecs::{Db2ColumnMeta, Db2SqlType};
+
+    #[test]
+    fn encodes_db2_rows_json_msgpack_and_dml() {
+        let outcome = Db2StatementOutcome {
+            columns: vec![
+                Db2ColumnMeta {
+                    name: "id".to_owned(),
+                    sql_type: Db2SqlType::BigInt,
+                    nullable: false,
+                    display_size: None,
+                    precision: None,
+                    scale: None,
+                },
+                Db2ColumnMeta {
+                    name: "amt".to_owned(),
+                    sql_type: Db2SqlType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    },
+                    nullable: true,
+                    display_size: None,
+                    precision: Some(10),
+                    scale: Some(2),
+                },
+            ],
+            rows: vec![vec![
+                Db2CellValue::Int64(9),
+                Db2CellValue::Decimal("42.10".to_owned()),
+            ]],
+            rowcount: 1,
+            lastrowid: None,
+            has_result_set: true,
+        };
+        let json = encode_db2_wire(&outcome, WireQuery::Rows(WireOutputFormat::JsonBytes));
+        assert_eq!(json.row_count, 1);
+        assert_eq!(
+            String::from_utf8(json.payload.unwrap().unwrap()).unwrap(),
+            r#"[{"id":9,"amt":"42.10"}]"#
+        );
+
+        let dml = Db2StatementOutcome {
+            columns: vec![],
+            rows: vec![],
+            rowcount: 5,
+            lastrowid: None,
+            has_result_set: false,
+        };
+        let dml_mp = encode_db2_wire(&dml, WireQuery::Rows(WireOutputFormat::MsgPackBytes));
+        assert_eq!(dml_mp.row_count, 5);
+        assert_eq!(dml_mp.payload.unwrap().unwrap(), vec![0x90]);
     }
 }

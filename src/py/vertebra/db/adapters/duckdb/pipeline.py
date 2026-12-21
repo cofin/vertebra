@@ -1,10 +1,9 @@
 """Delayed-commit synchronous and asynchronous query pipelines for the DuckDB driver."""
 
-import itertools
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any
 
-from vertebra.utils.concurrency import shield_cleanup
+from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SQLPipelineBase, _SyncSQLPipelineBase
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.duckdb.driver import AsyncDuckDBDriver, SyncDuckDBDriver
@@ -15,23 +14,18 @@ __all__ = (
 )
 
 
-class _DuckDBPipelineBase[DriverT]:
-    """Shared no-I/O state and operation queueing for DuckDB pipelines."""
+class _DuckDBPipelineMixin[DriverT](_SQLPipelineBase[DriverT]):
+    """Shared DuckDB pipeline configuration and schema-typed ``select``."""
 
-    __slots__ = ("_driver", "_failed", "_opened_transaction", "_ops", "_savepoint", "_transaction")
+    __slots__ = ()
+
+    _lazy_scope = False
+    _rollback_on_results_error = False
+    _pass_schema_type = True
 
     def __init__(self, driver: DriverT, *, transaction: bool = True) -> None:
         """Initialize a pipeline bound to the given DuckDB driver."""
-        self._driver: DriverT = driver
-        self._transaction = bool(transaction)
-        self._opened_transaction = False
-        self._savepoint: str | None = None
-        self._failed = False
-        self._ops: list[tuple[str, str, Sequence[Any] | Mapping[str, Any] | None, type[Any] | None]] = []
-
-    def execute(self, sql: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None) -> None:
-        """Queue a DML or DDL statement for ordered execution."""
-        self._ops.append(("execute", sql, parameters, None))
+        super().__init__(driver, transaction=transaction)
 
     def select(
         self,
@@ -44,148 +38,17 @@ class _DuckDBPipelineBase[DriverT]:
         self._ops.append(("select", sql, parameters, schema_type))
 
 
-class SyncDuckDBPipeline(_DuckDBPipelineBase["SyncDuckDBDriver"]):
+class SyncDuckDBPipeline(_DuckDBPipelineMixin["SyncDuckDBDriver"], _SyncSQLPipelineBase["SyncDuckDBDriver"]):
     """Synchronous delayed-commit query pipeline batching operations on `SyncDuckDBDriver`."""
 
     __slots__ = ()
 
     _driver: "SyncDuckDBDriver"
 
-    def __enter__(self) -> Self:
-        """Enter the synchronous pipeline context, opening a transaction or nested savepoint."""
-        self._failed = False
-        if self._transaction:
-            if self._driver.in_transaction:
-                sp_name = f"_vtb_pipe_{next(_PIPELINE_SAVEPOINT_COUNTER)}"
-                self._driver.savepoint(sp_name)
-                self._savepoint = sp_name
-            else:
-                self._driver.begin()
-                self._opened_transaction = True
-        return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        """Flush remaining operations and commit on clean exit, or roll back on exception."""
-        if exc_type is not None or self._failed:
-            self._ops.clear()
-            if self._savepoint is not None:
-                sp_name = self._savepoint
-                self._savepoint = None
-                self._driver.rollback_to_savepoint(sp_name)
-            elif self._opened_transaction:
-                self._opened_transaction = False
-                self._driver.rollback()
-            return
-
-        try:
-            if self._ops:
-                self.results()
-        except BaseException:
-            self._ops.clear()
-            if self._savepoint is not None:
-                sp_name = self._savepoint
-                self._savepoint = None
-                self._driver.rollback_to_savepoint(sp_name)
-            elif self._opened_transaction:
-                self._opened_transaction = False
-                self._driver.rollback()
-            raise
-
-        if self._savepoint is not None:
-            sp_name = self._savepoint
-            self._savepoint = None
-            self._driver.release_savepoint(sp_name)
-        elif self._opened_transaction:
-            self._opened_transaction = False
-            self._driver.commit()
-
-    def results(self) -> list[Any]:
-        """Execute all queued operations in FIFO order and return their results."""
-        queued = list(self._ops)
-        self._ops.clear()
-        out: list[Any] = []
-        try:
-            for kind, sql, params, schema_type in queued:
-                if kind == "select":
-                    out.append(self._driver.select(sql, params, schema_type=schema_type))
-                else:
-                    out.append(self._driver.execute(sql, params))
-        except BaseException:
-            self._failed = True
-            raise
-        return out
-
-
-class AsyncDuckDBPipeline(_DuckDBPipelineBase["AsyncDuckDBDriver"]):
+class AsyncDuckDBPipeline(_DuckDBPipelineMixin["AsyncDuckDBDriver"], _AsyncSQLPipelineBase["AsyncDuckDBDriver"]):
     """Asynchronous delayed-commit query pipeline batching operations on `AsyncDuckDBDriver`."""
 
     __slots__ = ()
 
     _driver: "AsyncDuckDBDriver"
-
-    async def __aenter__(self) -> Self:
-        """Enter the asynchronous pipeline context, opening a transaction or nested savepoint."""
-        self._failed = False
-        if self._transaction:
-            if self._driver.in_transaction:
-                sp_name = f"_vtb_pipe_{next(_PIPELINE_SAVEPOINT_COUNTER)}"
-                await self._driver.savepoint(sp_name)
-                self._savepoint = sp_name
-            else:
-                await self._driver.begin()
-                self._opened_transaction = True
-        return self
-
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        """Flush remaining operations and commit on clean exit, or roll back under a shielded scope on error."""
-        if exc_type is not None or self._failed:
-            self._ops.clear()
-            if self._savepoint is not None:
-                sp_name = self._savepoint
-                self._savepoint = None
-                await shield_cleanup(self._driver.rollback_to_savepoint(sp_name))
-            elif self._opened_transaction:
-                self._opened_transaction = False
-                await shield_cleanup(self._driver.rollback())
-            return
-
-        try:
-            if self._ops:
-                await self.results()
-        except BaseException:
-            self._ops.clear()
-            if self._savepoint is not None:
-                sp_name = self._savepoint
-                self._savepoint = None
-                await shield_cleanup(self._driver.rollback_to_savepoint(sp_name))
-            elif self._opened_transaction:
-                self._opened_transaction = False
-                await shield_cleanup(self._driver.rollback())
-            raise
-
-        if self._savepoint is not None:
-            sp_name = self._savepoint
-            self._savepoint = None
-            await self._driver.release_savepoint(sp_name)
-        elif self._opened_transaction:
-            self._opened_transaction = False
-            await self._driver.commit()
-
-    async def results(self) -> list[Any]:
-        """Execute all queued operations asynchronously in FIFO order and return their results."""
-        queued = list(self._ops)
-        self._ops.clear()
-        out: list[Any] = []
-        try:
-            for kind, sql, params, schema_type in queued:
-                if kind == "select":
-                    out.append(await self._driver.select(sql, params, schema_type=schema_type))
-                else:
-                    out.append(await self._driver.execute(sql, params))
-        except BaseException:
-            self._failed = True
-            raise
-        return out
-
-
-_PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)

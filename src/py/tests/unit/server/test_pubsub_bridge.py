@@ -14,12 +14,21 @@ import pytest
 import vertebra._vertebra as _native
 from vertebra._vertebra import (
     LeaseBroker,
+    _reset_transport_mode,
     discovery_publish,
     discovery_withdraw,
     init_transport,
     sse_drain_detached,
 )
 from vertebra.server.channels import pubsub_publish
+
+
+@pytest.fixture(autouse=True)
+def _reset_transport_mode_fixture() -> Any:
+    _reset_transport_mode()
+    yield
+    _reset_transport_mode()
+
 
 _SHM_PUBSUB_CHANNEL: Final[str] = "__vtb_pubsub__"
 _SHM_DISCOVERY_CHANNEL: Final[str] = "__vtb_discovery__"
@@ -216,20 +225,6 @@ def test_pubsub_publish_shm_mode_without_broker_fd_skips_overflow_allocation(
     assert pubsub_publish("orders", payload, "no-broker-key") is None
 
 
-@pytest.mark.parametrize("payload", ["embedded-text", b"x" * 512])
-def test_pubsub_publish_embedded_mode_allows_large_payload_without_sink(
-    monkeypatch: pytest.MonkeyPatch,
-    payload: bytes | str,
-) -> None:
-    """Verify Embedded mode routes through ``BatchBridge`` and tolerates payloads larger than 256 bytes."""
-    monkeypatch.delenv("VERTEBRA_TRANSPORT_MODE", raising=False)
-    monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
-    monkeypatch.delenv("VERTEBRA_BROKER_SHM_SIZE", raising=False)
-    init_transport("inprocess")
-
-    assert pubsub_publish("alerts", payload, "embedded-key") is None
-
-
 def test_init_transport_shm_missing_env_raises_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify ``init_transport('shm')`` attempts SHM initialization and reports missing env vars."""
     monkeypatch.delenv("VERTEBRA_REQ_RING_FD", raising=False)
@@ -268,3 +263,32 @@ def test_shm_discovery_publish_and_sse_drain_detached_with_broker_shm_fd(
     assert withdraw_frames[0][0] == _SHM_DISCOVERY_CHANNEL
 
     assert sse_drain_detached() == []
+
+
+@pytest.mark.parametrize("payload", ["embedded-text", b"x" * 512])
+def test_pubsub_publish_embedded_mode_allows_large_payload_without_sink(
+    monkeypatch: pytest.MonkeyPatch,
+    payload: bytes | str,
+) -> None:
+    """Verify Embedded mode routes through ``BatchBridge`` and tolerates payloads larger than 256 bytes."""
+    monkeypatch.delenv("VERTEBRA_TRANSPORT_MODE", raising=False)
+    monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
+    monkeypatch.delenv("VERTEBRA_BROKER_SHM_SIZE", raising=False)
+    init_transport("inprocess")
+
+    assert pubsub_publish("alerts", payload, "embedded-key") is None
+
+
+def test_init_transport_inprocess_pins_transport_mode_against_env_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once ``init_transport('inprocess')`` runs, mutating ``VERTEBRA_TRANSPORT_MODE`` does not switch to SHM."""
+    broker = LeaseBroker(pool_size=2, max_overflow=1, stmt_capacity=8)
+    assert broker.shm_fd is not None
+    init_transport("inprocess")
+    monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
+    monkeypatch.setenv("VERTEBRA_BROKER_SHM_FD", str(broker.shm_fd))
+    monkeypatch.setenv("VERTEBRA_BROKER_SHM_SIZE", str(broker.shm_size))
+
+    assert pubsub_publish("pinned.topic", b"inprocess-only", None) is None
+    assert broker.drain_channel(_SHM_PUBSUB_CHANNEL) == []

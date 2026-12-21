@@ -5,10 +5,10 @@
 //! - `[8..16]`: `u64` little-endian payload byte length
 //! - `[16..16 + byte_len]`: Arrow IPC stream bytes (`Schema` + `RecordBatch*` + `EOS`)
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use dashmap::DashMap;
-use vertebra_core::shm::{ShmRegion, os_page_size};
+use vertebra_core::shm::{ShmError, ShmRegion, os_page_size};
 
 /// 8-byte magic header prefixing every `VTBARROW` shared-memory frame.
 pub const SHM_ARROW_MAGIC: &[u8; 8] = b"VTBARROW";
@@ -83,41 +83,127 @@ fn page_align(size: usize) -> Result<usize, String> {
         .ok_or_else(|| "SHM Arrow page alignment overflow".to_string())
 }
 
+fn has_permission_os_error_code(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(idx) = rest.find("os error ") {
+        let after = &rest[idx + "os error ".len()..];
+        if let Some(end) = after.find(')') {
+            let digits = &after[..end];
+            if !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(code) = digits.parse::<i32>()
+                && ShmError::Sys(std::io::Error::from_raw_os_error(code)).is_permission_error()
+            {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Return `true` when an error message indicates OS shared-memory creation failed due to
+/// permission or sandbox restrictions (`EPERM`, `EACCES`, `EROFS`, `ENOSYS`, or `PermissionDenied`).
+///
+/// Numeric `(os error N)` suffixes are delegated to [`ShmError::is_permission_error`] so errno
+/// classification stays scoped to the target OS (for example, Unix `EIO` 5 is never matched).
+#[must_use]
+pub fn is_shm_permission_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("read-only file system")
+        || lower.contains("function not implemented")
+        || lower.contains("eperm")
+        || lower.contains("eacces")
+        || lower.contains("erofs")
+        || lower.contains("enosys")
+        || has_permission_os_error_code(&lower)
+}
+
 #[inline]
-fn allocate_shm_region(norm_name: &str, alloc_size: usize) -> Result<ShmRegion, String> {
+fn force_shm_eperm_enabled() -> bool {
+    static FORCE_EPERM: OnceLock<bool> = OnceLock::new();
+    *FORCE_EPERM.get_or_init(|| {
+        std::env::var_os("VERTEBRA_SHM_FORCE_EPERM")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+fn allocate_shm_region_with<F>(
+    norm_name: &str,
+    alloc_size: usize,
+    allow_in_process_fallback: bool,
+    create_named: F,
+) -> Result<ShmRegion, String>
+where
+    F: FnOnce(&str, usize) -> Result<ShmRegion, ShmError>,
+{
     let Some(rest) = norm_name.strip_prefix('/') else {
         return Err(format!("invalid Arrow ShmRegion name `{norm_name}`"));
     };
     if rest.is_empty() || rest.contains('/') || rest.contains('\0') || norm_name.len() > 255 {
         return Err(format!("invalid Arrow ShmRegion name `{norm_name}`"));
     }
-    #[cfg(any(unix, windows))]
-    {
-        ShmRegion::create_named(norm_name, alloc_size)
-            .map_err(|e| format!("failed to create Arrow ShmRegion `{norm_name}`: {e}"))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        ShmRegion::create(alloc_size)
-            .map_err(|e| format!("failed to create Arrow ShmRegion `{norm_name}`: {e}"))
+    match create_named(norm_name, alloc_size) {
+        Ok(region) => Ok(region),
+        Err(err) if allow_in_process_fallback && err.is_permission_error() => {
+            ShmRegion::create_in_process(alloc_size).map_err(|fallback_err| {
+                format!("failed to create in-process Arrow ShmRegion `{norm_name}`: {fallback_err}")
+            })
+        }
+        Err(err) => Err(format!(
+            "failed to create Arrow ShmRegion `{norm_name}`: {err}"
+        )),
     }
 }
 
-/// Write an Arrow IPC byte stream into a shared-memory `ShmRegion` without inserting it into
-/// [`ACTIVE_ARROW_SHM_REGIONS`], returning `(normalized_shm_name, payload_len, Arc<ShmRegion>)`.
-///
-/// Used when ownership of the `Arc<ShmRegion>` is handed directly across extension boundaries
-/// via [`vertebra_core::shm::ShmCapsule`].
-pub fn write_shm_arrow_region_unregistered(
+#[inline]
+fn allocate_shm_region(
+    norm_name: &str,
+    alloc_size: usize,
+    allow_in_process_fallback: bool,
+) -> Result<ShmRegion, String> {
+    #[cfg(any(unix, windows))]
+    {
+        allocate_shm_region_with(
+            norm_name,
+            alloc_size,
+            allow_in_process_fallback,
+            |name, size| {
+                if force_shm_eperm_enabled() {
+                    return Err(ShmError::Sys(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Operation not permitted (simulated EPERM)",
+                    )));
+                }
+                ShmRegion::create_named(name, size)
+            },
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        allocate_shm_region_with(
+            norm_name,
+            alloc_size,
+            allow_in_process_fallback,
+            |_, size| ShmRegion::create(size),
+        )
+    }
+}
+
+fn write_shm_arrow_region_inner(
     shm_name: &str,
     ipc_bytes: &[u8],
+    allow_in_process_fallback: bool,
 ) -> Result<(String, usize, Arc<ShmRegion>), String> {
     let name = normalize_shm_name(shm_name);
     let total_size = ShmArrowFrameHeader::SIZE
         .checked_add(ipc_bytes.len())
         .ok_or_else(|| "SHM Arrow frame size overflow".to_string())?;
     let alloc_size = page_align(total_size)?;
-    let mut region = allocate_shm_region(&name, alloc_size)?;
+    let mut region = allocate_shm_region(&name, alloc_size, allow_in_process_fallback)?;
 
     let header = ShmArrowFrameHeader {
         magic: *SHM_ARROW_MAGIC,
@@ -136,13 +222,38 @@ pub fn write_shm_arrow_region_unregistered(
     Ok((name, ipc_bytes.len(), Arc::new(region)))
 }
 
-/// Write an Arrow IPC byte stream into a shared-memory `ShmRegion`, returning
+/// Write an Arrow IPC byte stream into a shared-memory `ShmRegion` without inserting it into
+/// [`ACTIVE_ARROW_SHM_REGIONS`], returning `(normalized_shm_name, payload_len, Arc<ShmRegion>)`.
+///
+/// Used when ownership of the `Arc<ShmRegion>` is handed directly across extension boundaries
+/// via [`vertebra_core::shm::ShmCapsule`].
+pub fn write_shm_arrow_region_unregistered(
+    shm_name: &str,
+    ipc_bytes: &[u8],
+) -> Result<(String, usize, Arc<ShmRegion>), String> {
+    write_shm_arrow_region_inner(shm_name, ipc_bytes, true)
+}
+
+/// A capsule can carry an anonymous mapping, but a remote consumer needs
+/// the owner trailer installed by named shared memory creation.
+pub fn require_named_arrow_region(region: &ShmRegion) -> Result<(), String> {
+    if region.owner_pid().is_none() {
+        return Err("permission denied creating named Arrow shared memory".to_owned());
+    }
+    Ok(())
+}
+
+/// Write an Arrow IPC byte stream into a named shared-memory `ShmRegion`, returning
 /// `(normalized_shm_name, payload_len, Arc<ShmRegion>)`.
+///
+/// Fails before allocating or copying into an anonymous fallback region when named shared memory
+/// cannot be created, preserving the original OS error.
 pub fn write_shm_arrow_region(
     shm_name: &str,
     ipc_bytes: &[u8],
 ) -> Result<(String, usize, Arc<ShmRegion>), String> {
-    let (name, len, arc_region) = write_shm_arrow_region_unregistered(shm_name, ipc_bytes)?;
+    let (name, len, arc_region) = write_shm_arrow_region_inner(shm_name, ipc_bytes, false)?;
+    require_named_arrow_region(&arc_region)?;
     ACTIVE_ARROW_SHM_REGIONS.insert(name.clone(), Arc::clone(&arc_region));
     Ok((name, len, arc_region))
 }
@@ -151,6 +262,69 @@ pub fn write_shm_arrow_region(
 pub fn write_shm_arrow_frame(shm_name: &str, ipc_bytes: &[u8]) -> Result<(String, usize), String> {
     let (name, len, _) = write_shm_arrow_region(shm_name, ipc_bytes)?;
     Ok((name, len))
+}
+
+/// Delivery representation of a serialized Arrow IPC result set.
+#[derive(Clone, Debug)]
+pub enum ArrowIpcDelivery {
+    /// Zero-copy `VTBARROW` shared-memory region (named POSIX SHM or in-process `EPERM` fallback).
+    Shm {
+        shm_name: String,
+        byte_len: usize,
+        row_count: usize,
+        region: Arc<ShmRegion>,
+    },
+    /// Inline Arrow IPC stream bytes reserved strictly for explicit below-threshold inline paths.
+    Inline {
+        ipc_bytes: Vec<u8>,
+        row_count: usize,
+        columns: Vec<String>,
+    },
+}
+
+/// Serialize `batches` conforming to `schema` into an Arrow IPC stream and write it into an
+/// unregistered `VTBARROW` shared-memory region, or return [`ArrowIpcDelivery::Inline`] strictly
+/// when `row_count < inline_threshold`.
+///
+/// Named POSIX SHM permission errors (`EPERM`/`EACCES`/`EROFS`/`ENOSYS`) fall back transparently
+/// to [`ShmRegion::create_in_process`] inside [`allocate_shm_region`], keeping delivery in
+/// [`ArrowIpcDelivery::Shm`].
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+pub fn write_batches_to_shm_ipc(
+    shm_name: &str,
+    schema: &arrow_schema::SchemaRef,
+    batches: &[arrow_array::RecordBatch],
+    inline_threshold: usize,
+) -> Result<ArrowIpcDelivery, String> {
+    let row_count: usize = batches.iter().map(arrow_array::RecordBatch::num_rows).sum();
+    let mut ipc_bytes = Vec::new();
+    {
+        let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut ipc_bytes, schema.as_ref())
+            .map_err(|e| format!("failed to initialize Arrow IPC stream writer: {e}"))?;
+        for batch in batches {
+            writer
+                .write(batch)
+                .map_err(|e| format!("failed to write Arrow IPC record batch: {e}"))?;
+        }
+        writer
+            .finish()
+            .map_err(|e| format!("failed to finish Arrow IPC stream writer: {e}"))?;
+    }
+    if row_count < inline_threshold {
+        let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
+        return Ok(ArrowIpcDelivery::Inline {
+            ipc_bytes,
+            row_count,
+            columns,
+        });
+    }
+    let (norm_name, byte_len, region) = write_shm_arrow_region_unregistered(shm_name, &ipc_bytes)?;
+    Ok(ArrowIpcDelivery::Shm {
+        shm_name: norm_name,
+        byte_len,
+        row_count,
+        region,
+    })
 }
 
 #[inline]
@@ -272,6 +446,7 @@ pub struct ShmArrowStreamWriter {
     write_offset: usize,
     row_count: usize,
     batch_count: usize,
+    allow_in_process_fallback: bool,
 }
 
 impl ShmArrowStreamWriter {
@@ -282,6 +457,29 @@ impl ShmArrowStreamWriter {
         initial_capacity: usize,
         schema_ipc_frame: &[u8],
     ) -> Result<Self, String> {
+        Self::create_inner(shm_name, initial_capacity, schema_ipc_frame, true)
+    }
+
+    /// Initialize a named-only `ShmArrowStreamWriter` for cross-process consumers.
+    ///
+    /// Rejects permission/sandbox failures before allocating an anonymous in-process region so
+    /// callers preserve the original OS error without copying payload bytes.
+    pub fn create_named(
+        shm_name: &str,
+        initial_capacity: usize,
+        schema_ipc_frame: &[u8],
+    ) -> Result<Self, String> {
+        let writer = Self::create_inner(shm_name, initial_capacity, schema_ipc_frame, false)?;
+        require_named_arrow_region(&writer.region)?;
+        Ok(writer)
+    }
+
+    fn create_inner(
+        shm_name: &str,
+        initial_capacity: usize,
+        schema_ipc_frame: &[u8],
+        allow_in_process_fallback: bool,
+    ) -> Result<Self, String> {
         let norm_name = normalize_shm_name(shm_name);
         let stripped_schema = Self::strip_trailing_eos(schema_ipc_frame);
         let padded_schema_len = (stripped_schema.len() + 7) & !7;
@@ -290,7 +488,7 @@ impl ShmArrowStreamWriter {
             .and_then(|v| v.checked_add(ARROW_IPC_EOS_MARKER.len()))
             .ok_or_else(|| "SHM stream initial capacity overflow".to_string())?;
         let capacity = page_align(initial_capacity.max(min_required))?;
-        let region = allocate_shm_region(&norm_name, capacity)?;
+        let region = allocate_shm_region(&norm_name, capacity, allow_in_process_fallback)?;
 
         let mut writer = Self {
             shm_name: norm_name,
@@ -299,6 +497,7 @@ impl ShmArrowStreamWriter {
             write_offset: ShmArrowFrameHeader::SIZE,
             row_count: 0,
             batch_count: 0,
+            allow_in_process_fallback,
         };
         if !stripped_schema.is_empty() {
             writer.write_padded_bytes(stripped_schema)?;
@@ -352,7 +551,11 @@ impl ShmArrowStreamWriter {
         #[cfg(any(unix, windows))]
         let _ = self.region.unlink_now();
 
-        let mut next_region = allocate_shm_region(&self.shm_name, next_capacity)?;
+        let mut next_region = allocate_shm_region(
+            &self.shm_name,
+            next_capacity,
+            self.allow_in_process_fallback,
+        )?;
         // SAFETY: Both `self.region` and `next_region` are exclusively owned by `self` and have
         // at least `self.write_offset` valid initialized bytes.
         unsafe {
@@ -450,9 +653,97 @@ impl ShmArrowStreamWriter {
     /// `ShmArrowFrameHeader` at offset `0..16`, and publishing `Arc<ShmRegion>` in
     /// [`ACTIVE_ARROW_SHM_REGIONS`].
     pub fn finish(self) -> Result<(String, usize, Arc<ShmRegion>), String> {
+        require_named_arrow_region(&self.region)?;
         let (shm_name, byte_len, arc_region) = self.finish_unregistered()?;
+        require_named_arrow_region(&arc_region)?;
         ACTIVE_ARROW_SHM_REGIONS.insert(shm_name.clone(), Arc::clone(&arc_region));
         Ok((shm_name, byte_len, arc_region))
+    }
+}
+
+/// Incremental `RecordBatch` writer that encodes one Arrow IPC frame at a time into a
+/// [`ShmArrowStreamWriter`], reusing a single frame scratch buffer instead of retaining all
+/// `RecordBatch`es or the full IPC stream on the heap.
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+pub struct ShmArrowBatchWriter {
+    ipc_writer: arrow_ipc::writer::StreamWriter<Vec<u8>>,
+    shm_writer: ShmArrowStreamWriter,
+}
+
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+impl ShmArrowBatchWriter {
+    /// Open a streaming `VTBARROW` writer initialized with `schema`.
+    pub fn create(
+        shm_name: &str,
+        initial_capacity: usize,
+        schema: &arrow_schema::Schema,
+    ) -> Result<Self, String> {
+        Self::create_inner(shm_name, initial_capacity, schema, true)
+    }
+
+    /// Open a named-only streaming `VTBARROW` writer initialized with `schema` for cross-process
+    /// consumers, failing before allocating an anonymous in-process fallback region.
+    pub fn create_named(
+        shm_name: &str,
+        initial_capacity: usize,
+        schema: &arrow_schema::Schema,
+    ) -> Result<Self, String> {
+        Self::create_inner(shm_name, initial_capacity, schema, false)
+    }
+
+    fn create_inner(
+        shm_name: &str,
+        initial_capacity: usize,
+        schema: &arrow_schema::Schema,
+        allow_in_process_fallback: bool,
+    ) -> Result<Self, String> {
+        let mut ipc_writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), schema)
+            .map_err(|e| format!("failed to initialize Arrow IPC stream writer: {e}"))?;
+        let shm_writer = {
+            let buf = ipc_writer.get_mut();
+            let writer = if allow_in_process_fallback {
+                ShmArrowStreamWriter::create(shm_name, initial_capacity, buf)?
+            } else {
+                ShmArrowStreamWriter::create_named(shm_name, initial_capacity, buf)?
+            };
+            buf.clear();
+            writer
+        };
+        Ok(Self {
+            ipc_writer,
+            shm_writer,
+        })
+    }
+
+    /// Encode and append a single `RecordBatch` frame to the shared-memory stream.
+    pub fn write(&mut self, batch: &arrow_array::RecordBatch) -> Result<(), String> {
+        self.ipc_writer
+            .write(batch)
+            .map_err(|e| format!("failed to write Arrow IPC record batch: {e}"))?;
+        let buf = self.ipc_writer.get_mut();
+        let res = self.shm_writer.append_ipc_frame(buf, batch.num_rows());
+        buf.clear();
+        res
+    }
+
+    /// Number of record-batch frames appended so far.
+    #[inline]
+    pub fn batch_count(&self) -> usize {
+        self.shm_writer.batch_count()
+    }
+
+    /// Finalize the stream and return `(normalized_shm_name, byte_len, row_count, Arc<ShmRegion>)`
+    /// without inserting into [`ACTIVE_ARROW_SHM_REGIONS`].
+    pub fn finish_unregistered(mut self) -> Result<(String, usize, usize, Arc<ShmRegion>), String> {
+        self.ipc_writer
+            .finish()
+            .map_err(|e| format!("failed to finish Arrow IPC stream writer: {e}"))?;
+        let trailing = self.ipc_writer.get_mut();
+        self.shm_writer.append_raw_stream_chunk(trailing, 0)?;
+        trailing.clear();
+        let row_count = self.shm_writer.row_count();
+        let (shm_name, byte_len, region) = self.shm_writer.finish_unregistered()?;
+        Ok((shm_name, byte_len, row_count, region))
     }
 }
 
@@ -478,7 +769,7 @@ mod tests {
     fn u64_max_byte_len_header_returns_error_without_overflow() {
         let page = os_page_size().unwrap();
         let name = format!("/vtb-arrow-overflow-{}", std::process::id());
-        let mut region = ShmRegion::create(page).unwrap();
+        let mut region = ShmRegion::create_in_process(page).unwrap();
         let corrupt = ShmArrowFrameHeader {
             magic: *SHM_ARROW_MAGIC,
             byte_len: u64::MAX,
@@ -536,5 +827,94 @@ mod tests {
         writer2.append_ipc_frame(&batch, 5).expect("batch");
         let (norm2, _, _region2) = writer2.finish().expect("finish");
         assert!(release_shm_arrow_frame(&norm2));
+    }
+
+    #[test]
+    fn is_shm_permission_error_classifies_sandbox_and_permission_failures() {
+        assert!(is_shm_permission_error(
+            "failed to create Arrow ShmRegion `/vtb-a`: system call failed: Operation not permitted (os error 1)"
+        ));
+        assert!(is_shm_permission_error("Permission denied (os error 13)"));
+        assert!(is_shm_permission_error(
+            "Read-only file system (os error 30)"
+        ));
+        assert!(is_shm_permission_error(
+            "Function not implemented (os error 38)"
+        ));
+        assert!(is_shm_permission_error("Access is denied. (os error 5)"));
+        assert!(!is_shm_permission_error("invalid Arrow ShmRegion name `/`"));
+        assert!(!is_shm_permission_error(
+            "No space left on device (os error 28)"
+        ));
+        #[cfg(unix)]
+        {
+            assert!(!is_shm_permission_error("Input/output error (os error 5)"));
+            assert!(!is_shm_permission_error("failed (os error 5)"));
+            assert!(is_shm_permission_error("failed (os error 1)"));
+            assert!(is_shm_permission_error("failed (os error 13)"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!is_shm_permission_error("failed (os error 38)"));
+            assert!(is_shm_permission_error("failed (os error 78)"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(is_shm_permission_error("failed (os error 5)"));
+            assert!(!is_shm_permission_error("failed (os error 1)"));
+            assert!(!is_shm_permission_error("failed (os error 13)"));
+            assert!(!is_shm_permission_error("failed (os error 30)"));
+            assert!(!is_shm_permission_error("failed (os error 38)"));
+        }
+    }
+
+    #[test]
+    fn allocate_shm_region_with_falls_back_to_in_process_on_eperm_and_rejects_invalid_names() {
+        let page = os_page_size().expect("page size");
+        let mut region = allocate_shm_region_with("/vtb-eperm-test", page, true, |_, _| {
+            Err(ShmError::Sys(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated EPERM",
+            )))
+        })
+        .expect("EPERM must fall back to in-process ShmRegion");
+        assert_eq!(region.len(), page);
+        #[cfg(unix)]
+        assert!(region.handle().is_none());
+        // SAFETY: `region` is exclusively owned by this test.
+        unsafe {
+            region.as_mut_slice()[..8].copy_from_slice(SHM_ARROW_MAGIC);
+            assert_eq!(&region.as_slice()[..8], SHM_ARROW_MAGIC);
+        }
+
+        let named_err = allocate_shm_region_with("/vtb-eperm-named", page, false, |_, _| {
+            Err(ShmError::Sys(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "original-os-eperm",
+            )))
+        })
+        .expect_err("named-only callers must not fall back to in-process ShmRegion");
+        assert!(
+            named_err.contains("original-os-eperm"),
+            "expected original OS error, got: {named_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let eio_err = allocate_shm_region_with("/vtb-eio-test", page, true, |_, _| {
+                Err(ShmError::Sys(std::io::Error::from_raw_os_error(5)))
+            })
+            .expect_err("Unix EIO (errno 5) must not fall back to in-process ShmRegion");
+            assert!(
+                eio_err.contains("os error 5"),
+                "unexpected error: {eio_err}"
+            );
+        }
+
+        let invalid = allocate_shm_region_with("/bad/nested", page, true, |_, _| {
+            unreachable!("invalid names must fail before allocation")
+        })
+        .expect_err("invalid name must still fail");
+        assert!(invalid.contains("/bad/nested"));
     }
 }

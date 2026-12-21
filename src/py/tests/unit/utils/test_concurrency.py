@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import contextvars
 import math
+import os
 import sys
 import sysconfig
 import threading
@@ -46,6 +47,7 @@ from vertebra.utils.concurrency import (
     unregister_loop_backend,
 )
 from vertebra.utils.concurrency import _loops as _loops_mod
+from vertebra.utils.concurrency import _pool as _pool_mod
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
@@ -940,3 +942,95 @@ async def test_conftest_shared_runner_survives_parametrized_module_fixture_teard
     assert param in {"p1", "p2"}
     assert param_loop is _shared_module_async_resource
     assert asyncio.get_running_loop() is _shared_module_async_resource
+
+
+async def test_async_loop_sharded_resource_single_flight_and_error_recovery() -> None:
+    """Concurrent cold-start get() calls invoke the async factory once and recover cleanly after errors."""
+    calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _factory() -> object:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await asyncio.wait_for(release.wait(), timeout=5.0)
+        return object()
+
+    resource: AsyncLoopShardedResource[object] = AsyncLoopShardedResource(_factory)
+    tasks = [asyncio.create_task(resource.get()) for _ in range(16)]
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
+    finally:
+        release.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert calls == 1
+    assert all(item is results[0] for item in results)
+    assert resource.shard_count == 1
+
+    attempts = 0
+
+    async def _flaky_factory() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            msg = "transient cold-start failure"
+            raise RuntimeError(msg)
+        return "recovered"
+
+    flaky: AsyncLoopShardedResource[str] = AsyncLoopShardedResource(_flaky_factory)
+    with pytest.raises(RuntimeError, match="transient cold-start failure"):
+        await flaky.get()
+    assert await flaky.get() == "recovered"
+    assert attempts == 2
+
+
+async def test_sync_pool_and_capacity_limiter_avoid_warm_getpid_and_reset_on_fork(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warm SyncPool and CapacityLimiter paths skip os.getpid() and reset cleanly on fork-epoch bump."""
+    pool = SyncPool(max_workers=2)
+    limiter = CapacityLimiter(4)
+    try:
+        assert await pool.submit_async(lambda x: x + 1, 1) == 2
+        async with limiter:
+            pass
+
+        pid_calls = 0
+        real_getpid = os.getpid
+
+        def _spy_getpid() -> int:
+            nonlocal pid_calls
+            pid_calls += 1
+            return real_getpid()
+
+        monkeypatch.setattr(os, "getpid", _spy_getpid)
+
+        for idx in range(8):
+            assert await pool.submit_async(lambda x: x * 2, idx) == idx * 2
+            async with limiter:
+                pass
+        assert pid_calls == 0
+
+        sem_before_resize = limiter._semaphore
+        limiter.total_tokens = 2
+        assert limiter.total_tokens == 2
+        sem_after_resize = limiter._semaphore
+        assert sem_after_resize is not sem_before_resize
+
+        exec_before_fork = pool._ensure_executor()
+        sem_before_fork = limiter._semaphore
+        _pool_mod._bump_fork_epoch()
+        exec_after_fork = pool._ensure_executor()
+        sem_after_fork = limiter._semaphore
+        assert exec_after_fork is not exec_before_fork
+        assert sem_after_fork is not sem_before_fork
+        assert await pool.submit_async(lambda x: x + 10, 5) == 15
+        exec_before_fork.shutdown(wait=True)
+    finally:
+        pool.shutdown(wait=True)

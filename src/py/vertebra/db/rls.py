@@ -4,6 +4,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Protocol
 
 from vertebra.typing import FrozenBaseStruct
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
@@ -146,10 +147,10 @@ class AsyncTenantConnectionScope[DriverT: _AsyncTenantDriver]:
     ) -> None:
         _ = (exc_type, exc_tb)
         try:
-            await self._driver.exit_tenant_scope(self._config)
-        except Exception as reset_exc:
+            await shield_cleanup(self._driver.exit_tenant_scope(self._config))
+        except BaseException as reset_exc:
             with suppress(Exception):
-                await self._driver.evict_connection()
+                await shield_cleanup(self._driver.evict_connection())
             if exc_val is not None:
                 raise reset_exc from exc_val
             raise

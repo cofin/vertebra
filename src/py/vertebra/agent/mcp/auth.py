@@ -338,7 +338,8 @@ class MCPAuthPolicy:
         digest = b""
         if ttl:
             digest = hashlib.sha256(raw_token.encode()).digest()
-            cached = self._verifications.get(digest)
+            with self._verifications_lock:
+                cached = self._verifications.get(digest)
             if cached is not None and cached[0] > self._clock():
                 return cached[1]
         try:
@@ -576,6 +577,7 @@ class MCPTokenProvider:
         self._enterprise = enterprise
         self._ttl = max_cache_seconds
         self._clock = clock
+        self._state_lock = threading.Lock()
         self._locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
         self._generation = 0
         self._cache: tuple[bytes, str, float] | None = None
@@ -586,8 +588,9 @@ class MCPTokenProvider:
 
     async def invalidate(self) -> None:
         """Discard any cached access token after credential rotation or revocation."""
-        self._generation += 1
-        self._cache = None
+        with self._state_lock:
+            self._generation += 1
+            self._cache = None
 
     async def __call__(self) -> str:
         """Return a verified access token for the configured profile and current principal."""
@@ -615,21 +618,24 @@ class MCPTokenProvider:
 
     def _loop_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
-        lock = self._locks.get(loop)
-        if lock is None:
-            for stale in [known for known in list(self._locks) if known.is_closed()]:
-                self._locks.pop(stale, None)
-            lock = self._locks.setdefault(loop, asyncio.Lock())
-        return lock
+        with self._state_lock:
+            lock = self._locks.get(loop)
+            if lock is None:
+                for stale in [known for known in list(self._locks) if known.is_closed()]:
+                    self._locks.pop(stale, None)
+                lock = self._locks.setdefault(loop, asyncio.Lock())
+            return lock
 
     def _cached_token(self, key: bytes | None) -> str | None:
-        cached = self._cache
+        with self._state_lock:
+            cached = self._cache
         if cached is not None and (key is None or cached[0] == key) and cached[2] > self._clock():
             return cached[1]
         return None
 
     async def _issue(self, enterprise: EnterpriseIdentity | None, assertion: str, key: bytes | None) -> str:
-        generation = self._generation
+        with self._state_lock:
+            generation = self._generation
         identity: AuthenticatedPrincipal | None = None
         if enterprise is None:
             fields = self._target_fields()
@@ -671,8 +677,9 @@ class MCPTokenProvider:
         expiry = min(_expiry(principal), now + ttl)
         if identity is not None:
             expiry = min(expiry, _expiry(identity))
-        if generation == self._generation:
-            self._cache = (key or b"", token, expiry) if expiry > now else None
+        with self._state_lock:
+            if generation == self._generation:
+                self._cache = (key or b"", token, expiry) if expiry > now else None
         return token
 
     def _target_fields(self) -> dict[str, str]:

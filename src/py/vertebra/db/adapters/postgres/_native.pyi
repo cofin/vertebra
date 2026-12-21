@@ -2,7 +2,7 @@
 
 from collections.abc import Awaitable, Buffer, Callable, Mapping, Sequence
 from types import TracebackType
-from typing import Any, Literal, Self, final
+from typing import Any, Literal, Self, final, overload
 
 from vertebra._vertebra import ArrowCursor as _NativeArrowCursor
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
@@ -61,6 +61,7 @@ class SyncPostgresClient:
     def cursor(self, *, lazy_begin: bool = False) -> SyncPostgresCursor:
         """Create a synchronous PEP 249 cursor bound to this client session without network I/O."""
 
+    @overload
     def fetch_rows(
         self,
         sql: str,
@@ -69,9 +70,30 @@ class SyncPostgresClient:
         parameter_oids: Sequence[int] | None = None,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Run one statement and return its rows and column names."""
-
+        list_names: Literal[False] = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: Literal[True],
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
     def fetch_json_bytes(
         self,
         sql: str,
@@ -105,6 +127,7 @@ class SyncPostgresClient:
     ) -> RawJsonResponse | None:
         """Return a single JSON value. SQL NULL yields JSON null and an empty result yields None."""
 
+    @overload
     def fetch_structs[T](
         self,
         sql: str,
@@ -114,9 +137,32 @@ class SyncPostgresClient:
         parameter_oids: Sequence[int] | None = None,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
-    ) -> list[T]:
-        """Hydrate msgspec structs directly from the projected PostgreSQL rows."""
-
+        return_raw_on_mismatch: Literal[False] = False,
+    ) -> list[T]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: Literal[True],
+    ) -> list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
     def fetch_dicts(
         self,
         sql: str,
@@ -353,6 +399,12 @@ class SyncPostgresCursor:
     ) -> bool:
         """Close the cursor on context exit without suppressing exceptions."""
 
+    def __iter__(self) -> SyncPostgresCursor:
+        """Return this cursor as a row iterator."""
+
+    def __next__(self) -> tuple[Any, ...]:
+        """Return the next buffered row or raise StopIteration."""
+
     @property
     def description(self) -> tuple[tuple[str, int, None, None, None, None, None], ...] | None:
         """Return 7-item column description tuples, or None when no result set is present."""
@@ -413,6 +465,7 @@ class AsyncPostgresClient:
     def cursor(self, *, lazy_begin: bool = False) -> AsyncPostgresCursor:
         """Create an asynchronous PEP 249 cursor bound to this client session without network I/O."""
 
+    @overload
     def fetch_rows(
         self,
         sql: str,
@@ -421,9 +474,30 @@ class AsyncPostgresClient:
         parameter_oids: Sequence[int] | None = None,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
-    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]:
-        """Run one statement asynchronously and return its rows and column names."""
-
+        list_names: Literal[False] = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: Literal[True],
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], list[str]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: bool = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]: ...
     def fetch_json_bytes(
         self,
         sql: str,
@@ -457,6 +531,7 @@ class AsyncPostgresClient:
     ) -> Awaitable[RawJsonResponse | None]:
         """Return a single JSON value. SQL NULL yields JSON null and an empty result yields None."""
 
+    @overload
     def fetch_structs[T](
         self,
         sql: str,
@@ -466,9 +541,32 @@ class AsyncPostgresClient:
         parameter_oids: Sequence[int] | None = None,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
-    ) -> Awaitable[list[T]]:
-        """Hydrate msgspec structs directly from the projected PostgreSQL rows."""
-
+        return_raw_on_mismatch: Literal[False] = False,
+    ) -> Awaitable[list[T]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: Literal[True],
+    ) -> Awaitable[list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> Awaitable[list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
     def fetch_dicts(
         self,
         sql: str,
@@ -787,6 +885,7 @@ class SyncPostgresPool:
     def cursor(self, *, lazy_begin: bool = False) -> SyncPostgresCursor:
         """Create a synchronous PEP 249 cursor backed by this pool's one-shot path without I/O."""
 
+    @overload
     def fetch_rows(
         self,
         sql: str,
@@ -795,9 +894,30 @@ class SyncPostgresPool:
         parameter_oids: Sequence[int] | None = None,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Run one statement and return its rows and column names."""
-
+        list_names: Literal[False] = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: Literal[True],
+    ) -> tuple[list[tuple[Any, ...]], list[str]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]: ...
     def fetch_json_bytes(
         self,
         sql: str,
@@ -831,6 +951,7 @@ class SyncPostgresPool:
     ) -> RawJsonResponse | None:
         """Return a single JSON value. SQL NULL yields JSON null and an empty result yields None."""
 
+    @overload
     def fetch_structs[T](
         self,
         sql: str,
@@ -840,9 +961,32 @@ class SyncPostgresPool:
         parameter_oids: Sequence[int] | None = None,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
-    ) -> list[T]:
-        """Hydrate msgspec structs directly from the projected PostgreSQL rows."""
-
+        return_raw_on_mismatch: Literal[False] = False,
+    ) -> list[T]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: Literal[True],
+    ) -> list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]: ...
     def fetch_dicts(
         self,
         sql: str,
@@ -972,6 +1116,7 @@ class AsyncPostgresPool:
     def cursor(self, *, lazy_begin: bool = False) -> AsyncPostgresCursor:
         """Create an asynchronous PEP 249 cursor backed by this pool's one-shot path without I/O."""
 
+    @overload
     def fetch_rows(
         self,
         sql: str,
@@ -980,9 +1125,30 @@ class AsyncPostgresPool:
         parameter_oids: Sequence[int] | None = None,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
-    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]:
-        """Run one statement asynchronously and return its rows and column names."""
-
+        list_names: Literal[False] = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: Literal[True],
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], list[str]]]: ...
+    @overload
+    def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        list_names: bool = False,
+    ) -> Awaitable[tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]]: ...
     def fetch_json_bytes(
         self,
         sql: str,
@@ -1016,6 +1182,7 @@ class AsyncPostgresPool:
     ) -> Awaitable[RawJsonResponse | None]:
         """Return a single JSON value. SQL NULL yields JSON null and an empty result yields None."""
 
+    @overload
     def fetch_structs[T](
         self,
         sql: str,
@@ -1025,9 +1192,32 @@ class AsyncPostgresPool:
         parameter_oids: Sequence[int] | None = None,
         json_decode_mode: Literal["decode", "raw"] = "decode",
         timeout: float | None = None,
-    ) -> Awaitable[list[T]]:
-        """Hydrate msgspec structs directly from the projected PostgreSQL rows."""
-
+        return_raw_on_mismatch: Literal[False] = False,
+    ) -> Awaitable[list[T]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: Literal[True],
+    ) -> Awaitable[list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
+    @overload
+    def fetch_structs[T](
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[T],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> Awaitable[list[T] | tuple[list[tuple[Any, ...]], tuple[str, ...]]]: ...
     def fetch_dicts(
         self,
         sql: str,

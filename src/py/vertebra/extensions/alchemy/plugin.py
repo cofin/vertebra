@@ -29,57 +29,29 @@ try:
     from advanced_alchemy.config import EngineConfig as BaseEngineConfig
     from advanced_alchemy.utils.dataclass import Empty
 except ImportError as exc:
-    raise MissingDependencyError(
-        "advanced-alchemy",
-        install_package="advanced-alchemy",
-    ) from exc
+    raise MissingDependencyError("advanced-alchemy", install_package="advanced-alchemy") from exc
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from advanced_alchemy.config import RoutingConfig
-    from advanced_alchemy.extensions.fastapi import (
-        AdvancedAlchemy as FastAPIAdvancedAlchemy,
-    )
-    from advanced_alchemy.extensions.fastapi import (
-        SQLAlchemyAsyncConfig as FastAPISQLAlchemyAsyncConfig,
-    )
-    from advanced_alchemy.extensions.fastapi import (
-        SQLAlchemySyncConfig as FastAPISQLAlchemySyncConfig,
-    )
-    from advanced_alchemy.extensions.flask import (
-        AdvancedAlchemy as FlaskAdvancedAlchemy,
-    )
-    from advanced_alchemy.extensions.flask import (
-        SQLAlchemyAsyncConfig as FlaskSQLAlchemyAsyncConfig,
-    )
-    from advanced_alchemy.extensions.flask import (
-        SQLAlchemySyncConfig as FlaskSQLAlchemySyncConfig,
-    )
-    from advanced_alchemy.extensions.litestar import (
-        SQLAlchemyAsyncConfig,
-        SQLAlchemyPlugin,
-        SQLAlchemySyncConfig,
-    )
-    from advanced_alchemy.extensions.starlette import (
-        AdvancedAlchemy as StarletteAdvancedAlchemy,
-    )
-    from advanced_alchemy.extensions.starlette import (
-        SQLAlchemyAsyncConfig as StarletteSQLAlchemyAsyncConfig,
-    )
-    from advanced_alchemy.extensions.starlette import (
-        SQLAlchemySyncConfig as StarletteSQLAlchemySyncConfig,
-    )
+    from advanced_alchemy.extensions.fastapi import AdvancedAlchemy as FastAPIAdvancedAlchemy
+    from advanced_alchemy.extensions.fastapi import SQLAlchemyAsyncConfig as FastAPISQLAlchemyAsyncConfig
+    from advanced_alchemy.extensions.fastapi import SQLAlchemySyncConfig as FastAPISQLAlchemySyncConfig
+    from advanced_alchemy.extensions.flask import AdvancedAlchemy as FlaskAdvancedAlchemy
+    from advanced_alchemy.extensions.flask import SQLAlchemyAsyncConfig as FlaskSQLAlchemyAsyncConfig
+    from advanced_alchemy.extensions.flask import SQLAlchemySyncConfig as FlaskSQLAlchemySyncConfig
+    from advanced_alchemy.extensions.litestar import SQLAlchemyAsyncConfig, SQLAlchemyPlugin, SQLAlchemySyncConfig
+    from advanced_alchemy.extensions.starlette import AdvancedAlchemy as StarletteAdvancedAlchemy
+    from advanced_alchemy.extensions.starlette import SQLAlchemyAsyncConfig as StarletteSQLAlchemyAsyncConfig
+    from advanced_alchemy.extensions.starlette import SQLAlchemySyncConfig as StarletteSQLAlchemySyncConfig
     from fastapi import FastAPI
     from flask import Flask
     from sqlalchemy import Engine
     from sqlalchemy.ext.asyncio import AsyncEngine
     from starlette.applications import Starlette
 
-    from vertebra.extensions.alchemy.broker import (
-        AsyncSessionBroker,
-        SyncSessionBroker,
-    )
+    from vertebra.extensions.alchemy.broker import AsyncSessionBroker, SyncSessionBroker
     from vertebra.extensions.broker.transport import (
         AsyncBrokerLeaseSource,
         AsyncBrokerTransport,
@@ -118,6 +90,8 @@ type BrokerTransportInput = (
     | SyncBrokerTransport
     | AsyncBrokerTransport
 )
+type _StorageArg = ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None
+type _CacheArg = CacheConfig | SyncCacheRegion | SyncCacheStore | str | None
 
 __all__ = (
     "create_alchemy_plugin",
@@ -129,6 +103,8 @@ __all__ = (
     "normalize_alchemy_url",
 )
 
+_SUPPORTED_FRAMEWORKS: tuple[FrameworkHost, ...] = ("vertebra", "litestar", "fastapi", "starlette", "flask")
+
 
 @overload
 def create_async_alchemy_config[ConfigT](
@@ -138,14 +114,12 @@ def create_async_alchemy_config[ConfigT](
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: type[ConfigT],
     **kwargs: object,
 ) -> ConfigT: ...
-
-
 @overload
 def create_async_alchemy_config(
     connection_string: str | None = None,
@@ -154,14 +128,12 @@ def create_async_alchemy_config(
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: None = None,
     **kwargs: object,
 ) -> AsyncAlchemyConfig: ...
-
-
 @overload
 def create_async_alchemy_config(
     connection_string: str | None = None,
@@ -170,14 +142,12 @@ def create_async_alchemy_config(
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: None = None,
     **kwargs: object,
 ) -> "SQLAlchemyAsyncConfig": ...
-
-
 @overload
 def create_async_alchemy_config(
     connection_string: str | None = None,
@@ -186,14 +156,12 @@ def create_async_alchemy_config(
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: None = None,
     **kwargs: object,
 ) -> "FastAPISQLAlchemyAsyncConfig": ...
-
-
 @overload
 def create_async_alchemy_config(
     connection_string: str | None = None,
@@ -202,14 +170,12 @@ def create_async_alchemy_config(
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: None = None,
     **kwargs: object,
 ) -> "StarletteSQLAlchemyAsyncConfig": ...
-
-
 @overload
 def create_async_alchemy_config(
     connection_string: str | None = None,
@@ -218,14 +184,12 @@ def create_async_alchemy_config(
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: None = None,
     **kwargs: object,
 ) -> "FlaskSQLAlchemyAsyncConfig": ...
-
-
 @overload
 def create_async_alchemy_config(
     connection_string: str | None = None,
@@ -234,9 +198,9 @@ def create_async_alchemy_config(
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: None = None,
     **kwargs: object,
 ) -> AnyAsyncAlchemyConfig: ...
@@ -249,9 +213,9 @@ def create_async_alchemy_config[ConfigT](
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: type[ConfigT] | None = None,
     **kwargs: object,
 ) -> ConfigT | AnyAsyncAlchemyConfig:
@@ -283,14 +247,12 @@ def create_sync_alchemy_config[ConfigT](
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: type[ConfigT],
     **kwargs: object,
 ) -> ConfigT: ...
-
-
 @overload
 def create_sync_alchemy_config(
     connection_string: str | None = None,
@@ -299,14 +261,12 @@ def create_sync_alchemy_config(
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: None = None,
     **kwargs: object,
 ) -> SyncAlchemyConfig: ...
-
-
 @overload
 def create_sync_alchemy_config(
     connection_string: str | None = None,
@@ -315,14 +275,12 @@ def create_sync_alchemy_config(
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: None = None,
     **kwargs: object,
 ) -> "SQLAlchemySyncConfig": ...
-
-
 @overload
 def create_sync_alchemy_config(
     connection_string: str | None = None,
@@ -331,14 +289,12 @@ def create_sync_alchemy_config(
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: None = None,
     **kwargs: object,
 ) -> "FastAPISQLAlchemySyncConfig": ...
-
-
 @overload
 def create_sync_alchemy_config(
     connection_string: str | None = None,
@@ -347,14 +303,12 @@ def create_sync_alchemy_config(
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: None = None,
     **kwargs: object,
 ) -> "StarletteSQLAlchemySyncConfig": ...
-
-
 @overload
 def create_sync_alchemy_config(
     connection_string: str | None = None,
@@ -363,14 +317,12 @@ def create_sync_alchemy_config(
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: None = None,
     **kwargs: object,
 ) -> "FlaskSQLAlchemySyncConfig": ...
-
-
 @overload
 def create_sync_alchemy_config(
     connection_string: str | None = None,
@@ -379,9 +331,9 @@ def create_sync_alchemy_config(
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: None = None,
     **kwargs: object,
 ) -> AnySyncAlchemyConfig: ...
@@ -394,9 +346,9 @@ def create_sync_alchemy_config[ConfigT](
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None = None,
+    cache_config: _CacheArg = None,
     config_cls: type[ConfigT] | None = None,
     **kwargs: object,
 ) -> ConfigT | AnySyncAlchemyConfig:
@@ -422,84 +374,102 @@ def create_sync_alchemy_config[ConfigT](
 
 def create_alchemy_plugin(
     *configs: "SQLAlchemyAsyncConfig | SQLAlchemySyncConfig",
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
     **kwargs: object,
 ) -> "SQLAlchemyPlugin":
     """Create an Advanced Alchemy Litestar SQLAlchemyPlugin from one or more engine configurations."""
-    if not configs:
-        msg = "create_alchemy_plugin requires at least one configuration instance"
-        raise ValueError(msg)
-    mod = _import_framework_extension("litestar")
-    if storage_backend is not None:
-        _register_config_storage(storage_backend, storage_key)
-    cfg_arg: SQLAlchemyAsyncConfig | SQLAlchemySyncConfig | list[SQLAlchemyAsyncConfig | SQLAlchemySyncConfig] = (
-        configs[0] if len(configs) == 1 else list(configs)
+    return cast(
+        "SQLAlchemyPlugin",
+        _create_framework_extension(
+            "create_alchemy_plugin", "litestar", "SQLAlchemyPlugin", configs, storage_backend, storage_key, kwargs
+        ),
     )
-    return cast("SQLAlchemyPlugin", mod.SQLAlchemyPlugin(config=cfg_arg, **kwargs))
 
 
 def create_fastapi_alchemy(
     *configs: "FastAPISQLAlchemyAsyncConfig | FastAPISQLAlchemySyncConfig",
     app: "FastAPI | None" = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
 ) -> "FastAPIAdvancedAlchemy":
     """Create an Advanced Alchemy FastAPI extension instance with lazy framework import."""
-    if not configs:
-        msg = "create_fastapi_alchemy requires at least one configuration instance"
-        raise ValueError(msg)
-    mod = _import_framework_extension("fastapi")
-    if storage_backend is not None:
-        _register_config_storage(storage_backend, storage_key)
-    cfg_arg = configs[0] if len(configs) == 1 else list(configs)
-    return cast("FastAPIAdvancedAlchemy", mod.AdvancedAlchemy(config=cfg_arg, app=app))
+    return cast(
+        "FastAPIAdvancedAlchemy",
+        _create_framework_extension(
+            "create_fastapi_alchemy", "fastapi", "AdvancedAlchemy", configs, storage_backend, storage_key, {"app": app}
+        ),
+    )
 
 
 def create_starlette_alchemy(
     *configs: "StarletteSQLAlchemyAsyncConfig | StarletteSQLAlchemySyncConfig",
     app: "Starlette | None" = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
 ) -> "StarletteAdvancedAlchemy":
     """Create an Advanced Alchemy Starlette extension instance with lazy framework import."""
-    if not configs:
-        msg = "create_starlette_alchemy requires at least one configuration instance"
-        raise ValueError(msg)
-    mod = _import_framework_extension("starlette")
-    if storage_backend is not None:
-        _register_config_storage(storage_backend, storage_key)
-    cfg_arg = configs[0] if len(configs) == 1 else list(configs)
-    return cast("StarletteAdvancedAlchemy", mod.AdvancedAlchemy(config=cfg_arg, app=app))
+    return cast(
+        "StarletteAdvancedAlchemy",
+        _create_framework_extension(
+            "create_starlette_alchemy",
+            "starlette",
+            "AdvancedAlchemy",
+            configs,
+            storage_backend,
+            storage_key,
+            {"app": app},
+        ),
+    )
 
 
 def create_flask_alchemy(
     *configs: "FlaskSQLAlchemyAsyncConfig | FlaskSQLAlchemySyncConfig",
     app: "Flask | None" = None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None = None,
+    storage_backend: _StorageArg = None,
     storage_key: str = "default",
     **kwargs: object,
 ) -> "FlaskAdvancedAlchemy":
     """Create an Advanced Alchemy Flask extension instance with lazy framework import."""
+    return cast(
+        "FlaskAdvancedAlchemy",
+        _create_framework_extension(
+            "create_flask_alchemy",
+            "flask",
+            "AdvancedAlchemy",
+            configs,
+            storage_backend,
+            storage_key,
+            {"app": app, **kwargs},
+        ),
+    )
+
+
+def _create_framework_extension(
+    fn_name: str,
+    framework: FrameworkHost,
+    attr: str,
+    configs: tuple[Any, ...],
+    storage_backend: _StorageArg,
+    storage_key: str,
+    kwargs: dict[str, object],
+) -> object:
+    """Validate configs, register optional storage, and instantiate a host framework Alchemy extension."""
     if not configs:
-        msg = "create_flask_alchemy requires at least one configuration instance"
+        msg = f"{fn_name} requires at least one configuration instance"
         raise ValueError(msg)
-    mod = _import_framework_extension("flask")
+    mod = _import_framework_extension(framework)
     if storage_backend is not None:
         _register_config_storage(storage_backend, storage_key)
-    cfg_arg = configs[0] if len(configs) == 1 else list(configs)
-    return cast("FlaskAdvancedAlchemy", mod.AdvancedAlchemy(config=cfg_arg, app=app, **kwargs))
-
-
-_SUPPORTED_FRAMEWORKS: tuple[FrameworkHost, ...] = ("vertebra", "litestar", "fastapi", "starlette", "flask")
+    cfg_arg: Any = configs[0] if len(configs) == 1 else list(configs)
+    return cast("Callable[..., object]", getattr(mod, attr))(config=cfg_arg, **kwargs)
 
 
 def _import_framework_extension(framework: FrameworkHost) -> "_FrameworkExtensionModule":
     """Import the Advanced Alchemy extension module for an optional web framework host."""
     if import_optional(framework) is None:
         raise MissingDependencyError(framework, install_package=framework)
-    mod = import_optional(f"advanced_alchemy.extensions.{framework}")
-    if mod is None:
+    if (mod := import_optional(f"advanced_alchemy.extensions.{framework}")) is None:
         raise MissingDependencyError(framework, install_package=framework)
     return cast("_FrameworkExtensionModule", mod)
 
@@ -514,15 +484,9 @@ def _resolve_framework_types(
         msg = f"Unsupported framework host: {framework!r}. Expected one of {_SUPPORTED_FRAMEWORKS}"
         raise ValueError(msg)
     if framework == "vertebra":
-        native_cfg: type[AnyAsyncAlchemyConfig | AnySyncAlchemyConfig] = (
-            AsyncAlchemyConfig if is_async else SyncAlchemyConfig
-        )
-        return native_cfg, BaseEngineConfig
+        return (AsyncAlchemyConfig if is_async else SyncAlchemyConfig), BaseEngineConfig
     mod = _import_framework_extension(framework)
-    resolved_cfg: type[AnyAsyncAlchemyConfig | AnySyncAlchemyConfig] = (
-        mod.SQLAlchemyAsyncConfig if is_async else mod.SQLAlchemySyncConfig
-    )
-    return resolved_cfg, mod.EngineConfig
+    return (mod.SQLAlchemyAsyncConfig if is_async else mod.SQLAlchemySyncConfig), mod.EngineConfig
 
 
 def _probe_external_config_source(target_cls: Any) -> tuple[str | None, Any]:
@@ -530,8 +494,7 @@ def _probe_external_config_source(target_cls: Any) -> tuple[str | None, Any]:
     loader = getattr(target_cls, "from_pyproject", None) or getattr(target_cls, "from_env", None)
     if not callable(loader):
         return None, None
-    probed = loader()
-    probed_conn = getattr(probed, "connection_string", None)
+    probed_conn = getattr(loader(), "connection_string", None)
     if isinstance(probed_conn, str) and probed_conn.strip():
         return probed_conn.strip(), loader
     return None, None
@@ -549,12 +512,8 @@ def _resolve_probe_url(
         if routing_config.primary_connection_string:
             return routing_config.primary_connection_string
         default_configs = routing_config.get_engine_configs(routing_config.default_group)
-        if default_configs:
-            return default_configs[0].connection_string or ""
-        return ""
-    if engine_instance is not None:
-        return str(engine_instance.url)
-    return ""
+        return (default_configs[0].connection_string or "") if default_configs else ""
+    return str(engine_instance.url) if engine_instance is not None else ""
 
 
 def _build_alchemy_config[ConfigT](
@@ -566,9 +525,9 @@ def _build_alchemy_config[ConfigT](
     routing_config: "RoutingConfig | None",
     engine_instance: "Engine | AsyncEngine | None",
     broker: BrokerTransportInput | None,
-    storage_backend: ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None,
+    storage_backend: _StorageArg,
     storage_key: str,
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None,
+    cache_config: _CacheArg,
     config_cls: type[ConfigT] | None,
     kwargs: dict[str, object],
 ) -> ConfigT | AnyAsyncAlchemyConfig | AnySyncAlchemyConfig:
@@ -598,7 +557,6 @@ def _build_alchemy_config[ConfigT](
     resolved_routing = (
         _normalize_routing_config(routing_config, is_async=is_async) if routing_config is not None else None
     )
-
     probe_url = _resolve_probe_url(resolved_url, resolved_routing, engine_instance)
     _prepare_engine_config(
         probe_url,
@@ -621,9 +579,8 @@ def _build_alchemy_config[ConfigT](
     if engine_instance is not None:
         kwargs["engine_instance"] = engine_instance
 
-    if external_loader is not None:
-        return cast("ConfigT | AnyAsyncAlchemyConfig | AnySyncAlchemyConfig", external_loader(**kwargs))
-    return cast("ConfigT | AnyAsyncAlchemyConfig | AnySyncAlchemyConfig", target_cls(**kwargs))
+    builder = external_loader if external_loader is not None else target_cls
+    return cast("ConfigT | AnyAsyncAlchemyConfig | AnySyncAlchemyConfig", builder(**kwargs))
 
 
 def _prepare_engine_config(
@@ -639,11 +596,10 @@ def _prepare_engine_config(
 ) -> None:
     """Configure EngineConfig defaults, broker leasing connection args, and SyncBrokerPool/AsyncBrokerPool."""
     existing = kwargs.get("engine_config")
+    engine_ctor = cast("Callable[..., BaseEngineConfig]", engine_config_cls)
     if engine_instance is not None:
-        if isinstance(existing, BaseEngineConfig):
-            kwargs["engine_config"] = existing
-        elif isinstance(existing, dict):
-            kwargs["engine_config"] = cast("Callable[..., BaseEngineConfig]", engine_config_cls)(**existing)
+        if isinstance(existing, dict):
+            kwargs["engine_config"] = engine_ctor(**existing)
         return
 
     decoded_conn = unquote(probe_url)
@@ -655,13 +611,9 @@ def _prepare_engine_config(
         if not is_memory:
             cfg_dict.setdefault("pool_pre_ping", True)
             cfg_dict.setdefault("pool_recycle", 1800)
-        cfg = cast("Callable[..., BaseEngineConfig]", engine_config_cls)(**cfg_dict)
+        cfg = engine_ctor(**cfg_dict)
     else:
-        cfg = (
-            cast("Callable[..., BaseEngineConfig]", engine_config_cls)(pool_pre_ping=True, pool_recycle=1800)
-            if not is_memory
-            else engine_config_cls()
-        )
+        cfg = engine_ctor(pool_pre_ping=True, pool_recycle=1800) if not is_memory else engine_config_cls()
 
     if not is_memory:
         if cfg.pool_pre_ping is Empty:
@@ -677,33 +629,26 @@ def _prepare_engine_config(
         broker=broker,
         is_async=is_async,
     )
-
     kwargs["engine_config"] = cfg
 
 
-def _prepare_cache_config(
-    cache_config: CacheConfig | SyncCacheRegion | SyncCacheStore | str | None,
-    kwargs: dict[str, object],
-) -> None:
+def _prepare_cache_config(cache_config: _CacheArg, kwargs: dict[str, object]) -> None:
     """Normalize `cache_config` into a `CacheConfig` and attach upstream `CacheManager`."""
     if cache_config is None:
         return
     if isinstance(cache_config, (SyncCacheStore, SyncCacheRegion)):
         region = SyncCacheRegion(cache_config) if isinstance(cache_config, SyncCacheStore) else cache_config
-
-        def _region_factory(_cfg: CacheConfig) -> SyncCacheRegion:
-            return region
-
         resolved_cfg = CacheConfig(
             serializer=msgspec_model_serializer,
             deserializer=msgspec_model_deserializer,
-            region_factory=_region_factory,
+            region_factory=lambda _cfg: region,
         )
     elif isinstance(cache_config, str):
         resolved_cfg = create_cache_config(url=cache_config)
     else:
         resolved_cfg = cache_config
     existing_mgr = kwargs.get("cache_manager")
-    manager = existing_mgr if isinstance(existing_mgr, CacheManager) else CacheManager(resolved_cfg)
     kwargs["cache_config"] = resolved_cfg
-    kwargs.setdefault("cache_manager", manager)
+    kwargs.setdefault(
+        "cache_manager", existing_mgr if isinstance(existing_mgr, CacheManager) else CacheManager(resolved_cfg)
+    )

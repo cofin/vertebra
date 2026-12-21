@@ -188,11 +188,9 @@ export class ApexRegion {
   static parseIslands(input: string | Record<string, string>): IslandDescriptor[] | IslandDescriptor {
     if (typeof input === "string") {
       const results: IslandDescriptor[] = [];
-      const tagRegex = /<vertebra-island\b([^>]*)>/gi;
-      for (const match of input.matchAll(tagRegex)) {
-        const attrText = match[1] ?? "";
+      const attrRegex = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+      for (const attrText of extractIslandOpeningTags(input)) {
         const attrs: Record<string, string> = {};
-        const attrRegex = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
         for (const attrMatch of attrText.matchAll(attrRegex)) {
           const key = attrMatch[1];
           const val = attrMatch[2] ?? attrMatch[3] ?? "";
@@ -340,4 +338,51 @@ export class ApexRegion {
       this.apexGlobal,
     );
   }
+}
+
+const ISLAND_TAG_PREFIX = "<vertebra-island";
+
+function isTagNameBoundary(ch: string | undefined): boolean {
+  return (
+    ch === undefined ||
+    ch === ">" ||
+    ch === "/" ||
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "\f"
+  );
+}
+
+function extractIslandOpeningTags(html: string): string[] {
+  const lower = html.toLowerCase();
+  const tags: string[] = [];
+  let pos = 0;
+  while (pos < lower.length) {
+    const start = lower.indexOf(ISLAND_TAG_PREFIX, pos);
+    if (start === -1) break;
+    const afterName = start + ISLAND_TAG_PREFIX.length;
+    if (!isTagNameBoundary(lower[afterName])) {
+      pos = afterName;
+      continue;
+    }
+    let quote: '"' | "'" | null = null;
+    let end = -1;
+    for (let i = afterName; i < html.length; i += 1) {
+      const ch = html[i];
+      if (quote !== null) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === ">") {
+        end = i;
+        break;
+      }
+    }
+    if (end === -1) break;
+    tags.push(html.slice(afterName, end));
+    pos = end + 1;
+  }
+  return tags;
 }

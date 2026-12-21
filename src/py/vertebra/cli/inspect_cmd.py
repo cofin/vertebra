@@ -14,6 +14,7 @@ import vertebra
 from vertebra.agent.core.schema import validate_tool_descriptions
 from vertebra.cli.ai import collect_mcp_tools
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
+from vertebra.cli.launch import write_text_atomic
 from vertebra.cli.plugin_registry import app_options
 from vertebra.framework.app import Vertebra
 from vertebra.framework.asyncapi import AsyncAPIPlugin, AsyncAPISpecBuilder
@@ -238,8 +239,7 @@ def schema(
         )
 
     if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(rendered + "\n", encoding="utf-8")
+        write_text_atomic(output, rendered + "\n")
         return
     click.echo(rendered)
 
@@ -679,6 +679,21 @@ def _format_info_text(payload: _AppInfo) -> str:
     return "\n".join(lines)
 
 
+def _format_plain_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> list[str]:
+    """Render an aligned plain-text table with a dashed divider line."""
+    col_count = len(headers)
+    widths = [
+        max(len(headers[col]), *(len(row[col]) for row in rows)) if rows else len(headers[col])
+        for col in range(col_count)
+    ]
+    lines = [
+        "  ".join(f"{headers[col]:<{widths[col]}}" for col in range(col_count)).rstrip(),
+        "  ".join("-" * widths[col] for col in range(col_count)).rstrip(),
+    ]
+    lines.extend("  ".join(f"{row[col]:<{widths[col]}}" for col in range(col_count)).rstrip() for row in rows)
+    return lines
+
+
 def _format_routes_text(entries: Sequence[_RouteSummary]) -> str:
     """Format route summaries into an aligned plain-text table."""
     if not entries:
@@ -688,11 +703,7 @@ def _format_routes_text(entries: Sequence[_RouteSummary]) -> str:
         (entry.method, entry.path, entry.name or "-", entry.route_type, entry.handler, ", ".join(entry.tags))
         for entry in entries
     ]
-    widths = [max(len(headers[col]), *(len(row[col]) for row in table_rows)) for col in range(len(headers))]
-    header_line = "  ".join(f"{headers[col]:<{widths[col]}}" for col in range(len(headers))).rstrip()
-    divider_line = "  ".join("-" * widths[col] for col in range(len(headers))).rstrip()
-    body_lines = ["  ".join(f"{row[col]:<{widths[col]}}" for col in range(len(headers))).rstrip() for row in table_rows]
-    return "\n".join([header_line, divider_line, *body_lines])
+    return "\n".join(_format_plain_table(headers, table_rows))
 
 
 def _format_route_leaf(entry: _RouteSummary) -> str:
@@ -1015,15 +1026,7 @@ def _format_security_report_text(
             )
         )
 
-    widths = [
-        max(len(headers[col]), *(len(row[col]) for row in rows)) if rows else len(headers[col])
-        for col in range(len(headers))
-    ]
-    lines: list[str] = [
-        "  ".join(f"{headers[col]:<{widths[col]}}" for col in range(len(headers))).rstrip(),
-        "  ".join("-" * widths[col] for col in range(len(headers))).rstrip(),
-    ]
-    lines.extend("  ".join(f"{row[col]:<{widths[col]}}" for col in range(len(headers))).rstrip() for row in rows)
+    lines = _format_plain_table(headers, rows)
     lines.append("")
     lines.append(f"{report.total} routes, {report.excluded} excluded")
     if report.excluded_with_guards:

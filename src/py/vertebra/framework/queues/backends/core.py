@@ -161,53 +161,72 @@ class SharedQueueBackend:
         timeout_seconds: float = 0.0,
     ) -> list[TaskEnvelope]:
         """Claim ready tasks across lanes with atomic cross-process CAS fencing."""
-        await self.promote_scheduled()
         ring = self.ring
         now = time.time()
         claimed: list[TaskEnvelope] = []
         target_lanes = set(lanes) if lanes else set(_VALID_LANES)
 
-        raw_records = ring.list_records("task:")
-        parsed: list[tuple[str, bytes, dict[str, Any]]] = []
-        for rec_key, raw in raw_records:
-            decoded = decode_json(raw)
-            if isinstance(decoded, dict):
-                parsed.append((rec_key, raw, decoded))
+        expired: list[tuple[str, bytes, dict[str, Any]]] = []
+        due_scheduled: list[tuple[str, bytes, dict[str, Any]]] = []
+        ready_by_lane: dict[str, list[tuple[str, bytes, dict[str, Any]]]] = {lane: [] for lane in lanes}
 
-        expired = [
-            (rec_key, raw, data)
-            for rec_key, raw, data in parsed
-            if data.get("status") == "in_flight"
-            and (data.get("locked_until") or 0.0) <= now
-            and str(data.get("lane", "io")) in target_lanes
-        ]
-        expired.sort(
-            key=lambda item: (float(item[2].get("locked_until") or 0.0), int(item[2].get("seq") or 0), item[0])
-        )
-        for rec_key, raw, data in expired:
-            if len(claimed) >= batch_size:
-                break
-            new_handle = uuid.uuid4().hex
-            new_attempt = int(data.get("attempt", 1)) + 1
-            reclaimed_env = self._dict_to_envelope(data, receipt_handle=new_handle, attempt=new_attempt)
-            updated = self._envelope_to_dict(
-                reclaimed_env,
-                status="in_flight",
-                seq=int(data.get("seq") or 0),
-                locked_until=now + self._visibility_timeout_seconds,
-                expires_at=data.get("expires_at"),
+        for rec_key, raw in ring.list_records("task:"):
+            decoded = decode_json(raw)
+            if not isinstance(decoded, dict):
+                continue
+            status = decoded.get("status")
+            if status == "in_flight":
+                if (decoded.get("locked_until") or 0.0) <= now and str(decoded.get("lane", "io")) in target_lanes:
+                    expired.append((rec_key, raw, decoded))
+            elif status == "scheduled":
+                sched = decoded.get("scheduled_at")
+                if sched is not None and float(sched) <= now:
+                    due_scheduled.append((rec_key, raw, decoded))
+            elif status == "ready":
+                lane_bucket = ready_by_lane.get(str(decoded.get("lane", "io")))
+                if lane_bucket is not None:
+                    lane_bucket.append((rec_key, raw, decoded))
+
+        promoted_keys: set[str] = set()
+        if due_scheduled:
+            due_scheduled.sort(key=lambda item: (float(item[2].get("scheduled_at") or 0.0), item[0]))
+            for rec_key, raw, data in due_scheduled[:100]:
+                data["status"] = "ready"
+                promoted_raw = encode_json_bytes(data)
+                if ring.cas_record(rec_key, raw, promoted_raw):
+                    promoted_keys.add(rec_key)
+                    lane_bucket = ready_by_lane.get(str(data.get("lane", "io")))
+                    if lane_bucket is not None:
+                        lane_bucket.append((rec_key, promoted_raw, data))
+
+        claimed_keys: set[str] = set()
+        if expired:
+            expired.sort(
+                key=lambda item: (float(item[2].get("locked_until") or 0.0), int(item[2].get("seq") or 0), item[0])
             )
-            if ring.cas_record(rec_key, raw, encode_json_bytes(updated)):
-                claimed.append(reclaimed_env)
+            for rec_key, raw, data in expired:
+                if len(claimed) >= batch_size:
+                    break
+                new_handle = uuid.uuid4().hex
+                new_attempt = int(data.get("attempt", 1)) + 1
+                reclaimed_env = self._dict_to_envelope(data, receipt_handle=new_handle, attempt=new_attempt)
+                updated = self._envelope_to_dict(
+                    reclaimed_env,
+                    status="in_flight",
+                    seq=int(data.get("seq") or 0),
+                    locked_until=now + self._visibility_timeout_seconds,
+                    expires_at=data.get("expires_at"),
+                )
+                if ring.cas_record(rec_key, raw, encode_json_bytes(updated)):
+                    claimed.append(reclaimed_env)
+                    claimed_keys.add(rec_key)
 
         for lane in lanes:
             if len(claimed) >= batch_size:
                 break
-            lane_ready = [
-                (rec_key, raw, data)
-                for rec_key, raw, data in parsed
-                if data.get("status") == "ready" and str(data.get("lane", "io")) == lane
-            ]
+            lane_ready = ready_by_lane[lane]
+            if not lane_ready:
+                continue
             lane_ready.sort(
                 key=lambda item: (-int(item[2].get("priority") or 0), int(item[2].get("seq") or 0), item[0])
             )
@@ -225,6 +244,10 @@ class SharedQueueBackend:
                 )
                 if ring.cas_record(rec_key, raw, encode_json_bytes(updated)):
                     claimed.append(active_env)
+                    claimed_keys.add(rec_key)
+
+        if promoted_keys - claimed_keys:
+            self._emit_wakeup()
 
         if not claimed and timeout_seconds > 0.0:
             deadline = time.monotonic() + timeout_seconds
@@ -692,20 +715,29 @@ class SharedQueueBackend:
         return released or cleared
 
     async def get_task(self, task_id: str) -> TaskRecord | None:
-        """Retrieve a ``TaskRecord`` snapshot for ``task_id`` from active, DLQ, or result SHM records."""
+        """Retrieve a ``TaskRecord`` snapshot for ``task_id`` from active, result, or DLQ SHM records."""
         ring = self.ring
         raw = ring.get_record(f"task:{task_id}")
         if raw is not None:
             data = decode_json(raw)
             if isinstance(data, dict):
                 return self._dict_to_record(data)
+        res = self.get_result(task_id)
+        if res is not None and res.status != "dead_letter":
+            return TaskRecord(
+                task_id=res.task_id,
+                task_name="",
+                status=res.status,
+                completed_at=res.completed_at or None,
+                result=res.result,
+                error=res.error,
+            )
         for _, dlq_raw in ring.list_records("dlq:"):
             dlq_data = decode_json(dlq_raw)
             if isinstance(dlq_data, dict) and isinstance(dlq_data.get("envelope"), dict):
                 env_dict = dlq_data["envelope"]
                 if str(env_dict.get("task_id")) == task_id:
                     return self._dlq_to_record(dlq_data)
-        res = self.get_result(task_id)
         if res is not None:
             return TaskRecord(
                 task_id=res.task_id,

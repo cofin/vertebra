@@ -69,21 +69,16 @@ def ensure_vertebra_integration(app: Any, *, native: bool = True) -> Any:
         or mod_name.startswith("fastapi")
         or (hasattr(app, "dependency_overrides") and hasattr(app, "routes") and hasattr(app, "router"))
     ):
-        _ensure_fastapi_integration(app, native=native)
+        _ensure_asgi_plugin_integration(app, "vertebra.extensions.fastapi.plugin", native=native)
     elif (
         cls_name == "Starlette"
         or mod_name.startswith("starlette")
         or (hasattr(app, "user_middleware") and hasattr(app, "routes") and hasattr(app, "state"))
     ):
-        _ensure_starlette_integration(app, native=native)
+        _ensure_asgi_plugin_integration(app, "vertebra.extensions.starlette.plugin", native=native)
     elif _is_django_app(app, cls_name, mod_name):
         _ensure_django_integration(app, native=native)
-    elif not _is_quart_app(app, cls_name, mod_name) and (
-        cls_name == "Flask"
-        or mod_name == "flask"
-        or mod_name.startswith("flask.")
-        or (hasattr(app, "url_map") and hasattr(app, "view_functions"))
-    ):
+    elif _is_flask_app(app):
         _ensure_flask_integration(app, native=native)
 
     return app
@@ -188,32 +183,18 @@ def _ensure_litestar_integration(app: Any, *, native: bool) -> None:
         plugin.ensure_finalized(app)
 
 
-def _ensure_fastapi_integration(app: Any, *, native: bool) -> None:
-    plugin_mod = import_optional("vertebra.extensions.fastapi.plugin")
+def _ensure_asgi_plugin_integration(app: Any, module_name: str, *, native: bool) -> None:
+    if not native:
+        return
+    plugin_mod = import_optional(module_name)
     if plugin_mod is None:
         return
     plugin_cls = plugin_mod.VertebraPlugin
-
-    state = getattr(app, "state", None)
-    plugin = _get_state_attr(state, "vertebra_plugin")
-    if not isinstance(plugin, plugin_cls) and native:
-        plugin = plugin_cls(app)
-    elif isinstance(plugin, plugin_cls) and native:
+    plugin = _get_state_attr(getattr(app, "state", None), "vertebra_plugin")
+    if isinstance(plugin, plugin_cls):
         plugin.ensure_finalized(app)
-
-
-def _ensure_starlette_integration(app: Any, *, native: bool) -> None:
-    plugin_mod = import_optional("vertebra.extensions.starlette.plugin")
-    if plugin_mod is None:
-        return
-    plugin_cls = plugin_mod.VertebraPlugin
-
-    state = getattr(app, "state", None)
-    plugin = _get_state_attr(state, "vertebra_plugin")
-    if not isinstance(plugin, plugin_cls) and native:
-        plugin = plugin_cls(app)
-    elif isinstance(plugin, plugin_cls) and native:
-        plugin.ensure_finalized(app)
+    else:
+        plugin_cls(app)
 
 
 def _is_quart_app(app: Any, cls_name: str, mod_name: str) -> bool:
@@ -242,6 +223,25 @@ def _is_django_app(app: Any, cls_name: str, mod_name: str) -> bool:
     )
 
 
+def _get_django_plugin_from_apps() -> Any:
+    django_apps_mod = sys.modules.get("django.apps")
+    apps_registry = getattr(django_apps_mod, "apps", None) if django_apps_mod is not None else None
+    if apps_registry is None or not getattr(apps_registry, "ready", False):
+        return None
+    with contextlib.suppress(LookupError, Exception):
+        app_cfg = apps_registry.get_app_config("vertebra_django")
+        return getattr(app_cfg, "plugin", None)
+    return None
+
+
+def _get_configured_django_settings() -> Any:
+    django_conf_mod = sys.modules.get("django.conf")
+    django_settings = getattr(django_conf_mod, "settings", None) if django_conf_mod is not None else None
+    if django_settings is not None and bool(getattr(django_settings, "configured", False)):
+        return django_settings
+    return None
+
+
 def _ensure_django_integration(app: Any, *, native: bool) -> None:
     """Attach or reuse a Django ``VertebraPlugin`` so middleware offloads export for ``vtb run``."""
     config_mod = import_optional("vertebra.extensions.django.config")
@@ -253,25 +253,17 @@ def _ensure_django_integration(app: Any, *, native: bool) -> None:
 
     plugin = getattr(app, "__vertebra_django_plugin__", None)
     if not isinstance(plugin, plugin_cls):
-        django_apps_mod = sys.modules.get("django.apps")
-        apps_registry = getattr(django_apps_mod, "apps", None) if django_apps_mod is not None else None
-        if apps_registry is not None and getattr(apps_registry, "ready", False):
-            with contextlib.suppress(LookupError, Exception):
-                app_cfg = apps_registry.get_app_config("vertebra_django")
-                candidate = getattr(app_cfg, "plugin", None)
-                if isinstance(candidate, plugin_cls):
-                    plugin = candidate
+        candidate = _get_django_plugin_from_apps()
+        if isinstance(candidate, plugin_cls):
+            plugin = candidate
 
-    django_conf_mod = sys.modules.get("django.conf")
-    django_settings = getattr(django_conf_mod, "settings", None) if django_conf_mod is not None else None
-    settings_configured = django_settings is not None and bool(getattr(django_settings, "configured", False))
-
-    if not isinstance(plugin, plugin_cls) and settings_configured:
+    django_settings = _get_configured_django_settings()
+    if not isinstance(plugin, plugin_cls) and django_settings is not None:
         candidate = getattr(django_settings, "_vertebra_plugin", None)
         if isinstance(candidate, plugin_cls):
             plugin = candidate
 
-    if not isinstance(plugin, plugin_cls) and native and settings_configured:
+    if not isinstance(plugin, plugin_cls) and native and django_settings is not None:
         raw_cfg = getattr(django_settings, "VERTEBRA", None)
         cfg: Any
         if raw_cfg is not None and isinstance(raw_cfg, config_cls):
@@ -329,21 +321,18 @@ def _enter_framework_lifespans(
 
     cls_name = type(app).__name__
     mod_name = getattr(type(app), "__module__", "") or ""
-    if cls_name == "Litestar" or mod_name.startswith("litestar"):
-        plugin_mod = import_optional("vertebra.extensions.litestar.plugin")
-        if plugin_mod is not None:
-            stack.enter_context(plugin_mod.enter_litestar_server_lifespan(app, app_path=app_path))
-        return
-    if cls_name == "FastAPI" or mod_name.startswith("fastapi"):
-        plugin_mod = import_optional("vertebra.extensions.fastapi.plugin")
-        if plugin_mod is not None:
-            stack.enter_context(plugin_mod.enter_fastapi_server_lifespan(app))
-        return
-    if cls_name == "Starlette" or mod_name.startswith("starlette"):
-        plugin_mod = import_optional("vertebra.extensions.starlette.plugin")
-        if plugin_mod is not None:
-            stack.enter_context(plugin_mod.enter_starlette_server_lifespan(app))
-        return
+    for framework_cls, mod_prefix, plugin_path, fn_name, pass_path in (
+        ("Litestar", "litestar", "vertebra.extensions.litestar.plugin", "enter_litestar_server_lifespan", True),
+        ("FastAPI", "fastapi", "vertebra.extensions.fastapi.plugin", "enter_fastapi_server_lifespan", False),
+        ("Starlette", "starlette", "vertebra.extensions.starlette.plugin", "enter_starlette_server_lifespan", False),
+    ):
+        if cls_name == framework_cls or mod_name.startswith(mod_prefix):
+            plugin_mod = import_optional(plugin_path)
+            if plugin_mod is not None:
+                enter_fn = getattr(plugin_mod, fn_name)
+                cm = enter_fn(app, app_path=app_path) if pass_path else enter_fn(app)
+                stack.enter_context(cm)
+            return
 
     lifespan_fn = getattr(app, "lifespan", None)
     if callable(lifespan_fn):
@@ -353,15 +342,32 @@ def _enter_framework_lifespans(
                 stack.enter_context(cast("contextlib.AbstractContextManager[Any]", cm))
 
 
+def _decode_offload_config_dict(raw: str | None) -> dict[str, Any]:
+    config = decode_json(raw) if raw else {}
+    if not isinstance(config, dict):
+        msg = "Vertebra offload configuration must be a JSON object"
+        raise ValueError(msg)
+    return config
+
+
+def _render_plugin_offload_json(plugin: Any) -> str | None:
+    if plugin is None:
+        return None
+    bundle = getattr(plugin, "offload_bundle", None)
+    to_json_fn = getattr(bundle, "to_server_config_json", None)
+    if callable(to_json_fn):
+        rendered = to_json_fn()
+        if isinstance(rendered, str) and rendered:
+            return rendered
+    return None
+
+
 def _attach_frontend_policy(app: Vertebra, raw: str | None) -> str | None:
     policy = app.cross_origin_isolation
     key = "cross_origin_isolation"
     if policy.mode == "off" and (raw is None or key not in raw):
         return raw
-    config = decode_json(raw) if raw else {}
-    if not isinstance(config, dict):
-        msg = "Vertebra offload configuration must be a JSON object"
-        raise ValueError(msg)
+    config = _decode_offload_config_dict(raw)
     if policy.mode == "off":
         config.pop(key, None)
     else:
@@ -391,10 +397,7 @@ def _attach_realtime_mounts(app: Vertebra, raw: str | None) -> str | None:
     if duplicate is not None:
         msg = f"Two LiveState mounts use the prefix {duplicate}"
         raise ValueError(msg)
-    config = decode_json(raw) if raw else {}
-    if not isinstance(config, dict):
-        msg = "Vertebra offload configuration must be a JSON object"
-        raise ValueError(msg)
+    config = _decode_offload_config_dict(raw)
     config["realtime_mounts"] = [mount.ingress_config(prefix) for prefix, mount in found]
     return encode_json(config)
 
@@ -419,22 +422,11 @@ def _extract_offload_config_json(app: Any) -> str | None:
 
     extensions = getattr(app, "extensions", None)
     flask_plugin = extensions.get("vertebra") if isinstance(extensions, dict) else getattr(app, "vertebra", None)
-    if flask_plugin is not None:
-        bundle = getattr(flask_plugin, "offload_bundle", None)
-        to_json_fn = getattr(bundle, "to_server_config_json", None)
-        if callable(to_json_fn):
-            rendered = to_json_fn()
-            if isinstance(rendered, str) and rendered:
-                return rendered
+    if rendered := _render_plugin_offload_json(flask_plugin):
+        return rendered
 
-    django_plugin = getattr(app, "__vertebra_django_plugin__", None)
-    if django_plugin is not None:
-        bundle = getattr(django_plugin, "offload_bundle", None)
-        to_json_fn = getattr(bundle, "to_server_config_json", None)
-        if callable(to_json_fn):
-            rendered = to_json_fn()
-            if isinstance(rendered, str) and rendered:
-                return rendered
+    if rendered := _render_plugin_offload_json(getattr(app, "__vertebra_django_plugin__", None)):
+        return rendered
 
     direct_offload = getattr(app, "__vertebra_offload_config_json__", None)
     if isinstance(direct_offload, str) and direct_offload:
@@ -443,24 +435,13 @@ def _extract_offload_config_json(app: Any) -> str | None:
     cls_name = type(app).__name__
     mod_name = getattr(type(app), "__module__", "") or ""
     if _is_django_app(app, cls_name, mod_name):
-        django_conf_mod = sys.modules.get("django.conf")
-        django_settings = getattr(django_conf_mod, "settings", None) if django_conf_mod is not None else None
-        if django_settings is not None and getattr(django_settings, "configured", False):
+        django_settings = _get_configured_django_settings()
+        if django_settings is not None:
             settings_offload = getattr(django_settings, "_vertebra_offload_config_json", None)
             if isinstance(settings_offload, str) and settings_offload:
                 return settings_offload
-        django_apps_mod = sys.modules.get("django.apps")
-        apps_registry = getattr(django_apps_mod, "apps", None) if django_apps_mod is not None else None
-        if apps_registry is not None and getattr(apps_registry, "ready", False):
-            with contextlib.suppress(LookupError, Exception):
-                app_cfg = apps_registry.get_app_config("vertebra_django")
-                cfg_plugin = getattr(app_cfg, "plugin", None)
-                bundle = getattr(cfg_plugin, "offload_bundle", None)
-                to_json_fn = getattr(bundle, "to_server_config_json", None)
-                if callable(to_json_fn):
-                    rendered = to_json_fn()
-                    if isinstance(rendered, str) and rendered:
-                        return rendered
+        if rendered := _render_plugin_offload_json(_get_django_plugin_from_apps()):
+            return rendered
 
     return None
 
@@ -536,6 +517,23 @@ def _load_module_from_file(file_path: Path) -> Any:
     return import_module(module_name)
 
 
+def _required_positional_params(target: Any) -> list[inspect.Parameter] | None:
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return None
+    return [
+        param
+        for param in sig.parameters.values()
+        if param.default is inspect.Parameter.empty
+        and param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+
+
+def _accepts_script_info(required: list[inspect.Parameter] | None) -> bool:
+    return required is not None and len(required) == 1 and required[0].name in {"info", "script_info"}
+
+
 def _invoke_callable_factory(
     factory: Callable[..., Any],
     *,
@@ -550,22 +548,11 @@ def _invoke_callable_factory(
     try:
         return factory()
     except TypeError as zero_arg_exc:
-        try:
-            sig = inspect.signature(factory)
-        except (TypeError, ValueError):
-            sig = None
-        if sig is not None:
-            required = [
-                param
-                for param in sig.parameters.values()
-                if param.default is inspect.Parameter.empty
-                and param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-            ]
-            if len(required) == 1 and required[0].name in {"info", "script_info"}:
-                flask_cli = import_optional("flask.cli")
-                script_info_cls = getattr(flask_cli, "ScriptInfo", None)
-                if callable(script_info_cls):
-                    return factory(script_info_cls(app_import_path=target_label))
+        if _accepts_script_info(_required_positional_params(factory)):
+            flask_cli = import_optional("flask.cli")
+            script_info_cls = getattr(flask_cli, "ScriptInfo", None)
+            if callable(script_info_cls):
+                return factory(script_info_cls(app_import_path=target_label))
         msg = f"Failed to invoke application factory {target_label!r}: {zero_arg_exc}"
         raise ImproperConfigurationError(msg) from zero_arg_exc
 
@@ -582,19 +569,10 @@ def _is_callable_defaulted_factory(target: Any) -> bool:
         or inspect.isasyncgenfunction(unwrapped)
     ):
         return False
-    try:
-        sig = inspect.signature(target)
-    except (TypeError, ValueError):
+    required = _required_positional_params(target)
+    if required is None:
         return False
-    required = [
-        param
-        for param in sig.parameters.values()
-        if param.default is inspect.Parameter.empty
-        and param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    if not required:
-        return True
-    return len(required) == 1 and required[0].name in {"info", "script_info"}
+    return not required or _accepts_script_info(required)
 
 
 def _resolve_from_loaded_module(module: Any, attr_expr: str | None, *, raw_target: str) -> tuple[Any, str, bool]:

@@ -1,5 +1,7 @@
 """OAuth authorization proxy and ASGI endpoints."""
 
+import asyncio
+import contextlib
 import functools
 import hmac
 import logging
@@ -7,7 +9,7 @@ import math
 import secrets
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlencode, urlsplit
 
@@ -64,7 +66,7 @@ from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.framework.routing.router import Route
 from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.concurrency import run_sync
+from vertebra.utils.concurrency import fail_after, run_sync
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -99,9 +101,12 @@ class OAuthProxy:
         "_dynamic_clients",
         "_lock",
         "_metadata_path",
+        "_native_public_client",
         "_owns_cache_store",
         "_owns_client",
         "_preregistered_clients",
+        "_refresh_in_flight",
+        "_refresh_locks",
         "_refresh_tokens",
         "_relative_key_prefix",
         "_transactions",
@@ -125,6 +130,9 @@ class OAuthProxy:
             client,
             allow_insecure_localhost=config.allow_insecure_localhost,
         )
+        self._native_public_client = (
+            self._owns_client and self._uses_native_client and not config.allow_insecure_localhost
+        )
         self._dns_resolver = dns_resolver
         self._clock = clock
         self._base_path = urlsplit(config.issuer).path.rstrip("/")
@@ -137,6 +145,8 @@ class OAuthProxy:
         self._auth_codes: dict[bytes, _ProxyAuthCode] = {}
         self._access_tokens: dict[bytes, _AccessTokenRecord] = {}
         self._refresh_tokens: dict[bytes, _RefreshTokenRecord] = {}
+        self._refresh_in_flight: set[bytes] = set()
+        self._refresh_locks: dict[tuple[asyncio.AbstractEventLoop, bytes], tuple[asyncio.Lock, int]] = {}
         self._owns_cache_store = cache_store is None and config.cache_url is not None
         self._cache_store: SyncCacheStore | AsyncCacheStore | None
         if cache_store is not None:
@@ -314,6 +324,7 @@ class OAuthProxy:
             allow_insecure_localhost=self._config.allow_insecure_localhost,
             dns_resolver=self._dns_resolver,
             enforce_os_dns=self._uses_native_client,
+            native_public_client=self._native_public_client,
             label="CIMD client_id",
         )
         parts = urlsplit(client_id)
@@ -770,6 +781,7 @@ class OAuthProxy:
                 allow_insecure_localhost=self._config.allow_insecure_localhost,
                 dns_resolver=self._dns_resolver,
                 enforce_os_dns=self._uses_native_client,
+                native_public_client=False,
                 label="upstream_authorization_endpoint",
             )
         except MCPAuthError as exc:
@@ -796,10 +808,13 @@ class OAuthProxy:
             )
         else:
             with self._lock:
-                self._prune_expired(self._transactions, now)
-                if len(self._transactions) >= self._config.max_pending_transactions:
-                    del self._transactions[next(iter(self._transactions))]
-                self._transactions[_sha256_digest(upstream_state)] = tx
+                self._store_bounded(
+                    self._transactions,
+                    _sha256_digest(upstream_state),
+                    tx,
+                    now=now,
+                    capacity=self._config.max_pending_transactions,
+                )
 
         upstream_params: dict[str, str] = {
             "response_type": "code",
@@ -904,10 +919,13 @@ class OAuthProxy:
             )
         else:
             with self._lock:
-                self._prune_expired(self._auth_codes, now)
-                if len(self._auth_codes) >= self._config.max_pending_transactions:
-                    del self._auth_codes[next(iter(self._auth_codes))]
-                self._auth_codes[_sha256_digest(proxy_code)] = code_record
+                self._store_bounded(
+                    self._auth_codes,
+                    _sha256_digest(proxy_code),
+                    code_record,
+                    now=now,
+                    capacity=self._config.max_pending_transactions,
+                )
 
         redirect_params: dict[str, str] = {"code": proxy_code}
         if tx.client_state is not None:
@@ -980,6 +998,29 @@ class OAuthProxy:
             now=now,
         )
 
+    @contextlib.asynccontextmanager
+    async def _acquire_refresh_lock(self, token_digest: bytes) -> AsyncGenerator[None]:
+        key = (asyncio.get_running_loop(), token_digest)
+        with self._lock:
+            entry = self._refresh_locks.get(key)
+            if entry is None:
+                lock = asyncio.Lock()
+                self._refresh_locks[key] = (lock, 1)
+            else:
+                lock = entry[0]
+                self._refresh_locks[key] = (lock, entry[1] + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            with self._lock:
+                current = self._refresh_locks.get(key)
+                if current is not None and current[0] is lock:
+                    if current[1] <= 1:
+                        self._refresh_locks.pop(key, None)
+                    else:
+                        self._refresh_locks[key] = (lock, current[1] - 1)
+
     async def _exchange_refresh_token(
         self,
         headers: Mapping[str, str],
@@ -989,64 +1030,141 @@ class OAuthProxy:
         if not raw_refresh:
             return _json_error(400, "invalid_request", "Missing refresh_token")
 
-        now = self._clock()
-        if self._cache_store is not None:
-            record = await self._consume_cached_record("rt", raw_refresh, _RefreshTokenRecord, now)
-        else:
-            with self._lock:
-                record = self._refresh_tokens.pop(_sha256_digest(raw_refresh), None)
-            if record is not None and record.expires_at <= now:
-                record = None
-        if record is None:
-            return _json_error(400, "invalid_grant", "Invalid or expired refresh_token")
+        token_digest = _sha256_digest(raw_refresh)
+        async with self._acquire_refresh_lock(token_digest):
+            now = self._clock()
+            if self._cache_store is not None:
+                record = await self._peek_cached_record("rt", raw_refresh, _RefreshTokenRecord, now)
+            else:
+                with self._lock:
+                    record = self._refresh_tokens.get(token_digest)
+                    if record is not None and record.expires_at <= now:
+                        self._refresh_tokens.pop(token_digest, None)
+                        record = None
+            if record is None:
+                return _json_error(400, "invalid_grant", "Invalid or expired refresh_token")
 
-        try:
-            client = await self._authenticate_token_client(headers, form, expected_client_id=record.client_id)
-        except MCPAuthError as exc:
-            return _json_error(401, "invalid_client", str(exc))
-
-        raw_scope = form.get("scope", "")
-        granted_scopes = record.scopes
-        if raw_scope:
             try:
-                requested = _normalize_scopes(tuple(raw_scope.split()))
+                client = await self._authenticate_token_client(headers, form, expected_client_id=record.client_id)
             except MCPAuthError as exc:
-                return _json_error(400, "invalid_scope", str(exc))
-            if not set(requested).issubset(record.scopes):
-                return _json_error(400, "invalid_scope", "Requested scope exceeds originally granted scopes")
-            granted_scopes = requested
+                return _json_error(401, "invalid_client", str(exc))
 
-        upstream_access = record.upstream_access_token
-        upstream_refresh = record.upstream_refresh_token
-        upstream_expires_at = record.upstream_expires_at
-        if upstream_refresh is not None and upstream_expires_at is not None and upstream_expires_at <= now:
-            refresh_form: dict[str, str] = {
-                "grant_type": "refresh_token",
-                "refresh_token": upstream_refresh,
-            }
+            raw_scope = form.get("scope", "")
+            granted_scopes = record.scopes
+            if raw_scope:
+                try:
+                    requested = _normalize_scopes(tuple(raw_scope.split()))
+                except MCPAuthError as exc:
+                    return _json_error(400, "invalid_scope", str(exc))
+                if not set(requested).issubset(record.scopes):
+                    return _json_error(400, "invalid_scope", "Requested scope exceeds originally granted scopes")
+                granted_scopes = requested
+
+            upstream_access = record.upstream_access_token
+            upstream_refresh = record.upstream_refresh_token
+            upstream_expires_at = record.upstream_expires_at
+            has_expiring_upstream = upstream_refresh is not None and upstream_expires_at is not None
+            needs_upstream_refresh = (
+                upstream_refresh is not None and upstream_expires_at is not None and upstream_expires_at <= now
+            )
+            cache_claim_key: str | None = None
+            cache_claim_token: bytes | None = None
+            claim_release_deadline_mono = 0.0
+            claim_release_deadline_clock: float | None = None
+            upstream_deadline_mono: float | None = None
+            claimed_memory = False
+            if self._cache_store is not None:
+                if has_expiring_upstream:
+                    claim_key = f"{self._cache_key('rt', raw_refresh)}:refreshing"
+                    claim_ttl = max(1.0, min(60.0, record.expires_at - now))
+                    claim_token = secrets.token_bytes(16)
+                    claim_started_mono = time.monotonic()
+                    claim_started_clock = None if self._clock is time.time else self._clock()
+                    if not await self._cache_add(claim_key, claim_token, ttl=claim_ttl):
+                        return _json_error(400, "invalid_grant", "Invalid or expired refresh_token")
+                    cache_claim_key = claim_key
+                    cache_claim_token = claim_token
+                    release_window = claim_ttl - min(1.0, claim_ttl * 0.1)
+                    claim_release_deadline_mono = claim_started_mono + release_window
+                    if claim_started_clock is not None:
+                        claim_release_deadline_clock = claim_started_clock + release_window
+                    upstream_budget = claim_ttl - min(5.0, claim_ttl * 0.25)
+                    upstream_deadline_mono = claim_started_mono + upstream_budget
+            elif needs_upstream_refresh:
+                with self._lock:
+                    if token_digest in self._refresh_in_flight or token_digest not in self._refresh_tokens:
+                        return _json_error(400, "invalid_grant", "Invalid or expired refresh_token")
+                    self._refresh_in_flight.add(token_digest)
+                    claimed_memory = True
+
             try:
-                refreshed_doc = await self._post_upstream_token(refresh_form)
-            except MCPAuthError:
-                return _json_error(400, "invalid_grant", "Upstream refresh token exchange failed")
-            new_upstream_access = refreshed_doc.get("access_token")
-            if not isinstance(new_upstream_access, str) or not new_upstream_access:
-                return _json_error(400, "invalid_grant", "Upstream refresh omitted access_token")
-            upstream_access = new_upstream_access
-            new_upstream_refresh = refreshed_doc.get("refresh_token")
-            if isinstance(new_upstream_refresh, str) and new_upstream_refresh:
-                upstream_refresh = new_upstream_refresh
-            upstream_expires_at = _parse_expires_at(refreshed_doc.get("expires_in"), now)
+                if needs_upstream_refresh and upstream_refresh is not None:
+                    if self._cache_store is not None:
+                        rechecked = await self._peek_cached_record(
+                            "rt", raw_refresh, _RefreshTokenRecord, self._clock()
+                        )
+                        if rechecked is None:
+                            return _json_error(400, "invalid_grant", "Invalid or expired refresh_token")
+                    refresh_form: dict[str, str] = {
+                        "grant_type": "refresh_token",
+                        "refresh_token": upstream_refresh,
+                    }
+                    try:
+                        if upstream_deadline_mono is not None:
+                            remaining_budget = upstream_deadline_mono - time.monotonic()
+                            if remaining_budget <= 0:
+                                return _json_error(400, "invalid_grant", "Upstream refresh token exchange failed")
+                            async with fail_after(remaining_budget):
+                                refreshed_doc = await self._post_upstream_token(refresh_form)
+                        else:
+                            refreshed_doc = await self._post_upstream_token(refresh_form)
+                    except (MCPAuthError, TimeoutError):
+                        return _json_error(400, "invalid_grant", "Upstream refresh token exchange failed")
+                    new_upstream_access = refreshed_doc.get("access_token")
+                    if not isinstance(new_upstream_access, str) or not new_upstream_access:
+                        return _json_error(400, "invalid_grant", "Upstream refresh omitted access_token")
+                    upstream_access = new_upstream_access
+                    new_upstream_refresh = refreshed_doc.get("refresh_token")
+                    if isinstance(new_upstream_refresh, str) and new_upstream_refresh:
+                        upstream_refresh = new_upstream_refresh
+                    upstream_expires_at = _parse_expires_at(refreshed_doc.get("expires_in"), now)
 
-        return await self._issue_proxy_tokens(
-            client_id=client.client_id,
-            subject=record.subject,
-            scopes=granted_scopes,
-            resource=record.resource,
-            upstream_access_token=upstream_access,
-            upstream_refresh_token=upstream_refresh,
-            upstream_expires_at=upstream_expires_at,
-            now=now,
-        )
+                consume_now = self._clock()
+                if self._cache_store is not None:
+                    consumed = await self._consume_cached_record("rt", raw_refresh, _RefreshTokenRecord, consume_now)
+                else:
+                    with self._lock:
+                        if not claimed_memory and token_digest in self._refresh_in_flight:
+                            consumed = None
+                        else:
+                            consumed = self._refresh_tokens.pop(token_digest, None)
+                    if consumed is not None and consumed.expires_at <= consume_now:
+                        consumed = None
+            finally:
+                if cache_claim_key is not None and cache_claim_token is not None:
+                    await self._release_refresh_claim(
+                        cache_claim_key,
+                        cache_claim_token,
+                        deadline_mono=claim_release_deadline_mono,
+                        deadline_clock=claim_release_deadline_clock,
+                    )
+                if claimed_memory:
+                    with self._lock:
+                        self._refresh_in_flight.discard(token_digest)
+
+            if consumed is None:
+                return _json_error(400, "invalid_grant", "Invalid or expired refresh_token")
+
+            return await self._issue_proxy_tokens(
+                client_id=client.client_id,
+                subject=consumed.subject,
+                scopes=granted_scopes,
+                resource=consumed.resource,
+                upstream_access_token=upstream_access,
+                upstream_refresh_token=upstream_refresh,
+                upstream_expires_at=upstream_expires_at,
+                now=consume_now,
+            )
 
     async def _exchange_client_credentials(
         self,
@@ -1198,10 +1316,13 @@ class OAuthProxy:
                 )
             else:
                 with self._lock:
-                    self._prune_expired(self._access_tokens, now)
-                    if len(self._access_tokens) >= self._config.max_active_tokens:
-                        del self._access_tokens[next(iter(self._access_tokens))]
-                    self._access_tokens[_sha256_digest(access_token)] = access_record
+                    self._store_bounded(
+                        self._access_tokens,
+                        _sha256_digest(access_token),
+                        access_record,
+                        now=now,
+                        capacity=self._config.max_active_tokens,
+                    )
 
         payload: dict[str, Any] = {
             "access_token": access_token,
@@ -1228,10 +1349,13 @@ class OAuthProxy:
                 )
             else:
                 with self._lock:
-                    self._prune_expired(self._refresh_tokens, now)
-                    if len(self._refresh_tokens) >= self._config.max_active_tokens:
-                        del self._refresh_tokens[next(iter(self._refresh_tokens))]
-                    self._refresh_tokens[_sha256_digest(refresh_token)] = refresh_record
+                    self._store_bounded(
+                        self._refresh_tokens,
+                        _sha256_digest(refresh_token),
+                        refresh_record,
+                        now=now,
+                        capacity=self._config.max_active_tokens,
+                    )
             payload["refresh_token"] = refresh_token
         if scopes:
             payload["scope"] = " ".join(scopes)
@@ -1319,6 +1443,7 @@ class OAuthProxy:
             allow_insecure_localhost=self._config.allow_insecure_localhost,
             dns_resolver=self._dns_resolver,
             enforce_os_dns=self._uses_native_client,
+            native_public_client=self._native_public_client,
             label="upstream_token_endpoint",
         )
         headers: dict[str, str] = {
@@ -1413,6 +1538,49 @@ class OAuthProxy:
         except Exception:
             _logger.debug("Best-effort OAuth cache record deletion failed", exc_info=True)
 
+    async def _release_refresh_claim(
+        self,
+        key: str,
+        owner_token: bytes,
+        *,
+        deadline_mono: float,
+        deadline_clock: float | None,
+    ) -> None:
+        """Delete a refresh claim only while owned by ``owner_token`` and before its release deadline."""
+        if time.monotonic() >= deadline_mono or (deadline_clock is not None and self._clock() >= deadline_clock):
+            return
+        try:
+            current = await self._cache_get(key)
+            if current is None or not hmac.compare_digest(current, owner_token):
+                return
+            if time.monotonic() >= deadline_mono or (deadline_clock is not None and self._clock() >= deadline_clock):
+                return
+            await self._cache_delete(key)
+        except Exception:
+            _logger.debug("Best-effort OAuth refresh claim release failed", exc_info=True)
+
+    async def _peek_cached_record[T: (_AuthTransaction, _ProxyAuthCode, _RefreshTokenRecord)](
+        self,
+        kind: str,
+        raw_value: str,
+        record_type: type[T],
+        now: float,
+    ) -> T | None:
+        record_key = self._cache_key(kind, raw_value)
+        raw = await self._cache_get(record_key)
+        if raw is None:
+            return None
+        try:
+            record = decode_json(raw, type=record_type)
+        except msgspec.DecodeError:
+            return None
+        if record.expires_at <= now:
+            await self._best_effort_cache_delete(record_key)
+            return None
+        if await self._cache_get(f"{record_key}:consumed") is not None:
+            return None
+        return record
+
     async def _consume_cached_record[T: (_AuthTransaction, _ProxyAuthCode, _RefreshTokenRecord)](
         self,
         kind: str,
@@ -1437,6 +1605,28 @@ class OAuthProxy:
             return None
         await self._best_effort_cache_delete(record_key)
         return record
+
+    @classmethod
+    def _store_bounded(
+        cls,
+        store: dict[bytes, Any],
+        key: bytes,
+        record: Any,
+        *,
+        now: float,
+        capacity: int,
+    ) -> None:
+        while store:
+            first_key = next(iter(store))
+            if store[first_key].expires_at <= now:
+                del store[first_key]
+            else:
+                break
+        if len(store) >= capacity:
+            cls._prune_expired(store, now)
+            if len(store) >= capacity:
+                del store[next(iter(store))]
+        store[key] = record
 
     @staticmethod
     def _prune_expired(store: dict[bytes, Any], now: float) -> None:

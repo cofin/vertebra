@@ -1,8 +1,8 @@
 """Lazy PEP 562 public exports for the Vertebra BigQuery SQLSpec adapter, Events, Litestar, and reconcile."""
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
-from vertebra.utils.module_loader import lazy_exports
+from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
@@ -75,58 +75,33 @@ __all__ = (
     "map_bigquery_exception",
 )
 
-_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "BIGQUERY_STATEMENT_CONFIG": ("vertebra.extensions.sqlspec.adapters.bigquery.core", "BIGQUERY_STATEMENT_CONFIG"),
-    "BigQueryAsyncConfig": ("vertebra.extensions.sqlspec.adapters.bigquery.config", "BigQueryAsyncConfig"),
-    "BigQueryAsyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.bigquery._typing",
-        "BigQueryAsyncConnectionContext",
-    ),
-    "BigQueryAsyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.bigquery.data_dictionary",
-        "BigQueryAsyncDataDictionary",
-    ),
-    "BigQueryAsyncDriver": ("vertebra.extensions.sqlspec.adapters.bigquery.driver", "BigQueryAsyncDriver"),
-    "BigQueryAsyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.bigquery._typing",
-        "BigQueryAsyncSessionContext",
-    ),
-    "BigQueryConnection": ("vertebra.extensions.sqlspec.adapters.bigquery.core", "BigQueryConnection"),
-    "BigQueryConnectionParams": (
-        "vertebra.extensions.sqlspec.adapters.bigquery._typing",
-        "BigQueryConnectionParams",
-    ),
-    "BigQueryConnectionQueryJob": ("vertebra.extensions.sqlspec.adapters.bigquery.core", "BigQueryConnectionQueryJob"),
-    "BigQueryDriverFeatures": ("vertebra.extensions.sqlspec.adapters.bigquery._typing", "BigQueryDriverFeatures"),
-    "BigQueryEventQueueStore": ("vertebra.extensions.sqlspec.adapters.bigquery.events", "BigQueryEventQueueStore"),
-    "BigQueryEventsConfig": ("vertebra.extensions.sqlspec.adapters.bigquery.events", "BigQueryEventsConfig"),
-    "BigQueryLitestarConfig": ("vertebra.extensions.sqlspec.adapters.bigquery.litestar", "BigQueryLitestarConfig"),
-    "BigQueryLitestarStore": ("vertebra.extensions.sqlspec.adapters.bigquery.litestar", "BigQueryLitestarStore"),
-    "BigQueryMetadataScope": (
-        "vertebra.extensions.sqlspec.adapters.bigquery.data_dictionary",
-        "BigQueryMetadataScope",
-    ),
-    "BigQueryPoolParams": ("vertebra.extensions.sqlspec.adapters.bigquery._typing", "BigQueryPoolParams"),
-    "BigQuerySyncConfig": ("vertebra.extensions.sqlspec.adapters.bigquery.config", "BigQuerySyncConfig"),
-    "BigQuerySyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.bigquery._typing",
-        "BigQuerySyncConnectionContext",
-    ),
-    "BigQuerySyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.bigquery.data_dictionary",
-        "BigQuerySyncDataDictionary",
-    ),
-    "BigQuerySyncDriver": ("vertebra.extensions.sqlspec.adapters.bigquery.driver", "BigQuerySyncDriver"),
-    "BigQuerySyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.bigquery._typing",
-        "BigQuerySyncSessionContext",
-    ),
-    "build_profile": ("vertebra.extensions.sqlspec.adapters.bigquery.core", "build_profile"),
-    "build_statement_config": ("vertebra.extensions.sqlspec.adapters.bigquery.core", "build_statement_config"),
-    "default_statement_config": ("vertebra.extensions.sqlspec.adapters.bigquery.core", "default_statement_config"),
-    "driver_profile": ("vertebra.extensions.sqlspec.adapters.bigquery.core", "driver_profile"),
-    "map_bigquery_exception": ("vertebra.extensions.sqlspec.adapters.bigquery.core", "map_bigquery_exception"),
-}
-
-
-__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)
+__getattr__, __dir__ = lazy_exports_from_submodules(
+    __name__,
+    __all__,
+    {
+        "._typing": (
+            "BigQueryAsyncConnectionContext",
+            "BigQueryAsyncSessionContext",
+            "BigQueryConnectionParams",
+            "BigQueryDriverFeatures",
+            "BigQueryPoolParams",
+            "BigQuerySyncConnectionContext",
+            "BigQuerySyncSessionContext",
+        ),
+        ".config": ("BigQueryAsyncConfig", "BigQuerySyncConfig"),
+        ".core": (
+            "BIGQUERY_STATEMENT_CONFIG",
+            "BigQueryConnection",
+            "BigQueryConnectionQueryJob",
+            "build_profile",
+            "build_statement_config",
+            "default_statement_config",
+            "driver_profile",
+            "map_bigquery_exception",
+        ),
+        ".data_dictionary": ("BigQueryAsyncDataDictionary", "BigQueryMetadataScope", "BigQuerySyncDataDictionary"),
+        ".driver": ("BigQueryAsyncDriver", "BigQuerySyncDriver"),
+        ".events": ("BigQueryEventQueueStore", "BigQueryEventsConfig"),
+        ".litestar": ("BigQueryLitestarConfig", "BigQueryLitestarStore"),
+    },
+)

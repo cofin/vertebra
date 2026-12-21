@@ -9,13 +9,15 @@ from vertebra._vertebra import NotFoundError
 from vertebra.db.arrow import (
     ARROW_SHM_THRESHOLD_ROWS,
     ArrowCursor,
-    _table_to_rows_and_cols,
 )
-from vertebra.db.driver._common import BaseDatabaseConfig, CommonDriverMixin
+from vertebra.db.driver._common import (
+    BaseDatabaseConfig,
+    CommonDriverMixin,
+    prepare_tabular_insert,
+)
 from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.schema import to_value_type
-from vertebra.utils.text import quote_dialect_identifier, validate_identifier
 
 __all__ = (
     "AsyncDatabaseDriver",
@@ -168,11 +170,11 @@ class AsyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
-        rows = await self.select(sql, parameters, schema_type=schema_type, **kwargs)
+        rows, cols = await self.execute_with_description(sql, parameters, **kwargs)
         if not rows:
             msg = "Query returned no rows"
             raise NotFoundError(msg)
-        return rows[0]
+        return self.hydrate_rows((rows[0],), cols, schema_type)[0]
 
     async def select_one_or_none(
         self,
@@ -183,8 +185,10 @@ class AsyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query and return the first row or `None` when empty."""
-        rows = await self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        return rows[0] if rows else None
+        rows, cols = await self.execute_with_description(sql, parameters, **kwargs)
+        if not rows:
+            return None
+        return self.hydrate_rows((rows[0],), cols, schema_type)[0]
 
     async def select_value(
         self,
@@ -250,20 +254,10 @@ class AsyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT
         **kwargs: Any,
     ) -> int:
         """Bulk-load an `ArrowCursor`, PyArrow Table, Polars DataFrame, or row sequence into `table_name`."""
-        validate_identifier(table_name, "table_name", allow_dots=True)
-        if columns is not None:
-            for col in columns:
-                validate_identifier(str(col), "column", allow_dots=False)
-        rows, cols = _table_to_rows_and_cols(data, columns)
-        for col in cols:
-            validate_identifier(str(col), "column", allow_dots=False)
-        if not rows or not cols:
+        prepared = prepare_tabular_insert(table_name, data, columns, getattr(self, "dialect", "ansi"))
+        if prepared is None:
             return 0
-        dialect = getattr(self, "dialect", "ansi")
-        quoted_table = quote_dialect_identifier(table_name, dialect)
-        col_list = ", ".join(quote_dialect_identifier(str(col), dialect) for col in cols)
-        placeholders = ", ".join("?" for _ in cols)
-        sql = f"INSERT INTO {quoted_table} ({col_list}) VALUES ({placeholders})"
+        sql, rows = prepared
         return await self.execute_many(sql, rows, **kwargs)
 
 

@@ -15,9 +15,29 @@ from vertebra.extensions.sqlspec.adapters.postgres.core import (
     postgres_storage_params_sql,
     validate_pg_table_name,
 )
-from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
+from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore, LitestarSQLTemplates
 
 __all__ = ("PostgresLitestarStore",)
+
+_POSTGRES_TEMPLATES = LitestarSQLTemplates(
+    get_sql=(
+        "SELECT data, expires_at FROM {table} "
+        "WHERE session_id = $1 AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)"
+    ),
+    renew_sql="UPDATE {table} SET expires_at = $1, updated_at = CURRENT_TIMESTAMP WHERE session_id = $2",
+    set_sql=(
+        "INSERT INTO {table} (session_id, data, expires_at) VALUES ($1, $2, $3) "
+        "ON CONFLICT (session_id) DO UPDATE SET "
+        "data = EXCLUDED.data, expires_at = EXCLUDED.expires_at, updated_at = CURRENT_TIMESTAMP"
+    ),
+    delete_sql="DELETE FROM {table} WHERE session_id = $1",
+    delete_all_sql="DELETE FROM {table}",
+    exists_sql=(
+        "SELECT 1 FROM {table} WHERE session_id = $1 AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)"
+    ),
+    expires_in_sql="SELECT expires_at FROM {table} WHERE session_id = $1",
+    delete_expired_sql="DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP",
+)
 
 
 class PostgresLitestarStore(AdapterLitestarStore):
@@ -26,6 +46,7 @@ class PostgresLitestarStore(AdapterLitestarStore):
     __slots__ = ()
 
     _use_threadpool_for_sync: ClassVar[bool] = False
+    _templates: ClassVar[LitestarSQLTemplates | None] = _POSTGRES_TEMPLATES
     extension_config_options = BaseSQLSpecStore.extension_config_options | frozenset(
         {"autovacuum_analyze_scale_factor", "autovacuum_vacuum_scale_factor", "fillfactor"}
     )
@@ -39,17 +60,12 @@ class PostgresLitestarStore(AdapterLitestarStore):
         """Return the partial PostgreSQL session expiration companion index."""
         return [self._companion_index()]
 
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """Create missing companion partial index on a synchronous driver without committing."""
-        self._run_companion_reconcile_sync(driver)
-
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """Create missing companion partial index on an asynchronous driver without committing."""
-        await self._run_companion_reconcile_async(driver)
-
     @staticmethod
     def _ensure_table_name(table_name: str) -> None:
         validate_pg_table_name(table_name)
+
+    def _resolve_table_ref(self) -> str:
+        return pg_table_ref(self._table_name)
 
     def _split_table_name(self) -> tuple[str | None, str]:
         parts = validate_pg_table_name(self._table_name)
@@ -57,17 +73,15 @@ class PostgresLitestarStore(AdapterLitestarStore):
 
     def _companion_index(self) -> CompanionIndex:
         schema_name, bare_table = self._split_table_name()
-        table_ref = pg_table_ref(self._table_name)
         idx_name = pg_index_name("idx", self._table_name, "expires_at")
         return CompanionIndex(
             name=idx_name,
             table=bare_table,
             schema=schema_name,
-            ddl=f"CREATE INDEX IF NOT EXISTS {idx_name} ON {table_ref} (expires_at) WHERE expires_at IS NOT NULL;",
+            ddl=f"CREATE INDEX IF NOT EXISTS {idx_name} ON {self._table_ref_cached} (expires_at) WHERE expires_at IS NOT NULL;",
         )
 
     def _table_ddl(self) -> str:
-        table_ref = pg_table_ref(self._table_name)
         ext = getattr(self._config, "extension_config", None) or {}
         litestar_cfg = ext.get("litestar", {}) if isinstance(ext, dict) else {}
         tuning = postgres_storage_params_sql(
@@ -78,7 +92,7 @@ class PostgresLitestarStore(AdapterLitestarStore):
             include_autovacuum=True,
         )
         return (
-            f"CREATE TABLE IF NOT EXISTS {table_ref} ("
+            f"CREATE TABLE IF NOT EXISTS {self._table_ref_cached} ("
             "session_id TEXT PRIMARY KEY, "
             "data BYTEA NOT NULL, "
             "expires_at TIMESTAMPTZ, "
@@ -89,9 +103,8 @@ class PostgresLitestarStore(AdapterLitestarStore):
         )
 
     def _drop_table_sql(self) -> list[str]:
-        table_ref = pg_table_ref(self._table_name)
         idx_name = pg_index_name("idx", self._table_name, "expires_at")
-        return [f"DROP INDEX IF EXISTS {idx_name};", f"DROP TABLE IF EXISTS {table_ref};"]
+        return [f"DROP INDEX IF EXISTS {idx_name};", f"DROP TABLE IF EXISTS {self._table_ref_cached};"]
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return is_pg_table_missing(exc)
@@ -101,48 +114,3 @@ class PostgresLitestarStore(AdapterLitestarStore):
 
     def _decode_expires_at(self, raw: Any) -> datetime | None:
         return None if raw is None else pg_ensure_utc(raw)
-
-    def _get_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        table_ref = pg_table_ref(self._table_name)
-        sql = (
-            f"SELECT data, expires_at FROM {table_ref} "
-            "WHERE session_id = $1 AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)"
-        )
-        return sql, (key,)
-
-    def _renew_query(self, key: str, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        table_ref = pg_table_ref(self._table_name)
-        return (
-            f"UPDATE {table_ref} SET expires_at = $1, updated_at = CURRENT_TIMESTAMP WHERE session_id = $2",
-            (encoded_expires_at, key),
-        )
-
-    def _set_query(self, key: str, data: bytes, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        table_ref = pg_table_ref(self._table_name)
-        sql = (
-            f"INSERT INTO {table_ref} (session_id, data, expires_at) VALUES ($1, $2, $3) "
-            "ON CONFLICT (session_id) DO UPDATE SET "
-            "data = EXCLUDED.data, expires_at = EXCLUDED.expires_at, updated_at = CURRENT_TIMESTAMP"
-        )
-        return sql, (key, data, encoded_expires_at)
-
-    def _delete_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        return f"DELETE FROM {pg_table_ref(self._table_name)} WHERE session_id = $1", (key,)
-
-    def _delete_all_query(self) -> tuple[str, tuple[Any, ...]]:
-        return f"DELETE FROM {pg_table_ref(self._table_name)}", ()
-
-    def _exists_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        table_ref = pg_table_ref(self._table_name)
-        sql = (
-            f"SELECT 1 FROM {table_ref} "
-            "WHERE session_id = $1 AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)"
-        )
-        return sql, (key,)
-
-    def _expires_in_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        return f"SELECT expires_at FROM {pg_table_ref(self._table_name)} WHERE session_id = $1", (key,)
-
-    def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        table_ref = pg_table_ref(self._table_name)
-        return f"DELETE FROM {table_ref} WHERE expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP", ()

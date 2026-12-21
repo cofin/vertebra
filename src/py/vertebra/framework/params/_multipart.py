@@ -5,12 +5,9 @@ import io
 import types
 from collections.abc import Mapping, Sequence
 from typing import (
-    Annotated,
     Any,
     Final,
     Literal,
-    NewType,
-    TypeAliasType,
     Union,
     cast,
     get_args,
@@ -23,10 +20,13 @@ import msgspec
 from vertebra._vertebra import parse_multipart_body
 from vertebra.framework.exceptions import PayloadTooLargeException
 from vertebra.framework.params.markers import (
+    _SEQUENCE_ORIGINS,
     ParamValidationError,
-    _extract_pydantic_validation_entries,
-    _parse_msgspec_error,
+    _allows_none,
+    _build_body_validation_error,
+    _is_sequence_type,
     _pydantic_dec_hook,
+    _strip_wrappers,
 )
 from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import get_pydantic_type_adapter
@@ -34,12 +34,12 @@ from vertebra.utils.serializers.pydantic import get_pydantic_validator, is_pydan
 
 __all__ = (
     "UploadFile",
+    "compile_multipart_plan",
     "decode_multipart_body",
     "is_multipart_upload_annotation",
 )
 
 type _MultipartTargetKind = Literal["single_file", "file_list", "file_tuple", "mapping", "model"]
-_SEQUENCE_ORIGINS: Final[frozenset[Any]] = frozenset({list, tuple, set, frozenset, Sequence})
 _MAPPING_ORIGINS: Final[frozenset[Any]] = frozenset({dict, Mapping})
 _RAW_BYTES_TYPES: Final[frozenset[Any]] = frozenset({bytes, bytearray})
 
@@ -133,97 +133,157 @@ def is_multipart_upload_annotation(annotation: Any, seen: set[int] | None = None
     return False
 
 
+class _MultipartPlan(msgspec.Struct, frozen=True):
+    """Startup-compiled multipart decoding plan avoiding per-request reflection."""
+
+    target_type: Any
+    non_none: Any
+    kind: _MultipartTargetKind
+    part_limit: int
+    is_optional: bool
+    mapping_passthrough: bool
+    model_field_flags: dict[str, tuple[bool, bool]]
+    pyd_validator: Any
+    is_pydantic_schema: bool
+
+    def decode(self, request: Any, *, content_type: str | None = None) -> Any:
+        """Decode a ``multipart/form-data`` request using this precompiled plan."""
+        resolved_ct = _extract_content_type(request) if content_type is None else content_type
+        is_empty = _is_request_body_empty(request)
+        ct_lower = resolved_ct.lower()
+        has_missing_boundary_ct = "multipart/form-data" in ct_lower and "boundary=" not in ct_lower
+
+        if is_empty and not has_missing_boundary_ct:
+            return self._handle_empty()
+
+        raw_parts = _parse_request_parts(request, resolved_ct, max_fields=self.part_limit)
+        if not raw_parts:
+            return self._handle_empty()
+
+        kind = self.kind
+        if kind == "single_file":
+            for part in raw_parts:
+                if part[4]:
+                    return _part_to_upload_file(part)
+            if self.is_optional:
+                return None
+            message = "Missing required multipart upload file"
+            raise ParamValidationError(
+                message,
+                errors=({"source": "body", "message": message},),
+                status_code=400,
+            )
+
+        if kind == "file_list":
+            return [_part_to_upload_file(part) for part in raw_parts if part[4]]
+
+        if kind == "file_tuple":
+            return tuple(_part_to_upload_file(part) for part in raw_parts if part[4])
+
+        if kind == "mapping":
+            payload = _build_mapping_payload(raw_parts)
+            if self.mapping_passthrough:
+                return payload
+            return self._convert_structured(payload)
+
+        payload = _build_model_payload(raw_parts, self.model_field_flags)
+        return self._convert_structured(payload)
+
+    def _handle_empty(self) -> Any:
+        """Resolve an empty multipart body according to target cardinality and optionality."""
+        kind = self.kind
+        if kind == "single_file":
+            if self.is_optional:
+                return None
+            message = "Missing required multipart upload file"
+            raise ParamValidationError(
+                message,
+                errors=({"source": "body", "message": message},),
+                status_code=400,
+            )
+        if kind == "file_list":
+            return []
+        if kind == "file_tuple":
+            return ()
+        if self.is_optional:
+            return None
+        if kind == "mapping":
+            return {}
+        return self._convert_structured({})
+
+    def _convert_structured(self, payload: dict[str, Any]) -> Any:
+        """Validate and convert an assembled multipart dictionary into ``target_type``."""
+        try:
+            if self.pyd_validator is not None:
+                return self.pyd_validator.validate_python(payload, strict=False)
+            if self.is_pydantic_schema:
+                return get_pydantic_type_adapter(self.target_type).validate_python(payload, strict=False)
+            return msgspec.convert(payload, type=self.target_type, strict=False, dec_hook=_pydantic_dec_hook)
+        except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError) as exc:
+            raise _build_body_validation_error(exc) from exc
+
+
+def compile_multipart_plan(
+    target_type: Any,
+    *,
+    part_limit: int | None = None,
+    optional: bool = False,
+) -> _MultipartPlan:
+    """Precompile a ``_MultipartPlan`` resolving model field hints and validators once."""
+    effective_limit = part_limit if part_limit is not None else 128
+    unwrapped = _strip_wrappers(target_type)
+    is_optional = optional or _allows_none(unwrapped)
+    non_none = _strip_none_from_union(unwrapped)
+    kind = _classify_target_kind(non_none)
+
+    mapping_passthrough = False
+    model_field_flags: dict[str, tuple[bool, bool]] = {}
+    pyd_validator: Any = None
+    is_pydantic_schema = False
+
+    if kind == "mapping":
+        if non_none is dict or non_none is Any or get_origin(non_none) is Mapping:
+            mapping_passthrough = True
+        else:
+            args = get_args(non_none)
+            mapping_passthrough = not args or args == (str, Any)
+        if not mapping_passthrough:
+            pyd_validator = get_pydantic_validator(non_none)
+            is_pydantic_schema = pyd_validator is None and is_pydantic_schema_type(target_type)
+    elif kind == "model":
+        field_hints = _resolve_model_field_hints(non_none)
+        model_field_flags = {
+            name: (_is_sequence_type(hint), _expects_raw_bytes(hint)) for name, hint in field_hints.items()
+        }
+        pyd_validator = get_pydantic_validator(non_none)
+        is_pydantic_schema = pyd_validator is None and is_pydantic_schema_type(target_type)
+
+    return _MultipartPlan(
+        target_type=target_type,
+        non_none=non_none,
+        kind=kind,
+        part_limit=effective_limit,
+        is_optional=is_optional,
+        mapping_passthrough=mapping_passthrough,
+        model_field_flags=model_field_flags,
+        pyd_validator=pyd_validator,
+        is_pydantic_schema=is_pydantic_schema,
+    )
+
+
 def decode_multipart_body(
     request: Any,
     target_type: Any,
     *,
     part_limit: int | None = None,
     optional: bool = False,
+    content_type: str | None = None,
 ) -> Any:
     """Decode a ``multipart/form-data`` request via Rust ``multer`` into ``target_type``."""
-    effective_limit = part_limit if part_limit is not None else 128
-    unwrapped = _strip_wrappers(target_type)
-    is_optional = optional or _union_allows_none(unwrapped)
-    non_none = _strip_none_from_union(unwrapped)
-    kind = _classify_target_kind(non_none)
-
-    content_type = _extract_content_type(request)
-    is_empty = _is_request_body_empty(request)
-    has_missing_boundary_ct = "multipart/form-data" in content_type.lower() and "boundary=" not in content_type.lower()
-
-    if is_empty and not has_missing_boundary_ct:
-        return _handle_empty_multipart(kind, non_none, target_type, is_optional=is_optional)
-
-    raw_parts = _parse_request_parts(request, content_type, max_fields=effective_limit)
-    if not raw_parts:
-        return _handle_empty_multipart(kind, non_none, target_type, is_optional=is_optional)
-
-    if kind == "single_file":
-        for part in raw_parts:
-            if part[4]:
-                return _part_to_upload_file(part)
-        if is_optional:
-            return None
-        message = "Missing required multipart upload file"
-        raise ParamValidationError(
-            message,
-            errors=({"source": "body", "message": message},),
-            status_code=400,
-        )
-
-    if kind == "file_list":
-        return [_part_to_upload_file(part) for part in raw_parts if part[4]]
-
-    if kind == "file_tuple":
-        return tuple(_part_to_upload_file(part) for part in raw_parts if part[4])
-
-    if kind == "mapping":
-        payload = _build_mapping_payload(raw_parts)
-        if non_none is dict or non_none is Any or get_origin(non_none) is Mapping:
-            return payload
-        args = get_args(non_none)
-        if not args or args == (str, Any):
-            return payload
-        return _convert_structured_payload(payload, target_type, non_none)
-
-    field_hints = _resolve_model_field_hints(non_none)
-    payload = _build_model_payload(raw_parts, field_hints)
-    return _convert_structured_payload(payload, target_type, non_none)
-
-
-def _strip_wrappers(annotation: Any) -> Any:
-    """Unwrap outer ``Annotated``, ``NewType``, and ``TypeAliasType`` layers."""
-    cursor = annotation
-    seen: set[int] = set()
-    while True:
-        obj_id = id(cursor)
-        if obj_id in seen:
-            return cursor
-        seen.add(obj_id)
-        if isinstance(cursor, NewType):
-            cursor = cursor.__supertype__
-            continue
-        if isinstance(cursor, TypeAliasType):
-            cursor = cursor.__value__
-            continue
-        if get_origin(cursor) is Annotated:
-            args = get_args(cursor)
-            if not args:
-                return cursor
-            cursor = args[0]
-            continue
-        return cursor
-
-
-def _union_allows_none(annotation: Any) -> bool:
-    """Return True when ``annotation`` is ``NoneType``, ``Any``, or a union containing ``NoneType``."""
-    stripped = _strip_wrappers(annotation)
-    if stripped is Any or stripped is type(None):
-        return True
-    origin = get_origin(stripped)
-    if origin in (Union, types.UnionType):
-        return any(_union_allows_none(arg) for arg in get_args(stripped))
-    return False
+    return compile_multipart_plan(target_type, part_limit=part_limit, optional=optional).decode(
+        request,
+        content_type=content_type,
+    )
 
 
 def _strip_none_from_union(annotation: Any) -> Any:
@@ -249,15 +309,6 @@ def _classify_target_kind(non_none: Any) -> _MultipartTargetKind:
     if non_none is dict or non_none is Any or origin in _MAPPING_ORIGINS:
         return "mapping"
     return "model"
-
-
-def _is_sequence_annotation(annotation: Any) -> bool:
-    """Return True when ``annotation`` (or its non-None union arm) is a sequence collection."""
-    stripped = _strip_wrappers(annotation)
-    origin = get_origin(stripped)
-    if origin in (Union, types.UnionType):
-        return any(_is_sequence_annotation(arg) for arg in get_args(stripped) if _strip_wrappers(arg) is not type(None))
-    return origin in _SEQUENCE_ORIGINS
 
 
 def _expects_raw_bytes(annotation: Any) -> bool:
@@ -389,32 +440,29 @@ def _part_to_upload_file(part: tuple[str, str | None, str | None, str | bytes, b
     return _make_upload_file(value, filename=filename, content_type=content_type)
 
 
-def _handle_empty_multipart(
-    kind: _MultipartTargetKind,
-    non_none: Any,
-    target_type: Any,
+def _insert_payload_value(
+    payload: dict[str, Any],
+    name: str,
+    item: Any,
     *,
-    is_optional: bool,
-) -> Any:
-    """Resolve an empty multipart body according to target cardinality and optionality."""
-    if kind == "single_file":
-        if is_optional:
-            return None
-        message = "Missing required multipart upload file"
-        raise ParamValidationError(
-            message,
-            errors=({"source": "body", "message": message},),
-            status_code=400,
-        )
-    if kind == "file_list":
-        return []
-    if kind == "file_tuple":
-        return ()
-    if is_optional:
-        return None
-    if kind == "mapping":
-        return {}
-    return _convert_structured_payload({}, target_type, non_none)
+    force_list: bool = False,
+) -> None:
+    """Insert a multipart field value, promoting repeated or sequence-typed fields to lists."""
+    if force_list:
+        existing_list = payload.get(name)
+        if existing_list is None:
+            payload[name] = [item]
+        else:
+            existing_list.append(item)
+        return
+    if name in payload:
+        existing = payload[name]
+        if isinstance(existing, list):
+            existing.append(item)
+        else:
+            payload[name] = [existing, item]
+    else:
+        payload[name] = item
 
 
 def _build_mapping_payload(
@@ -424,77 +472,27 @@ def _build_mapping_payload(
     payload: dict[str, Any] = {}
     for name, filename, content_type, value, is_file in raw_parts:
         item: Any = _make_upload_file(value, filename=filename, content_type=content_type) if is_file else value
-        if name in payload:
-            existing = payload[name]
-            if isinstance(existing, list):
-                existing.append(item)
-            else:
-                payload[name] = [existing, item]
-        else:
-            payload[name] = item
+        _insert_payload_value(payload, name, item)
     return payload
 
 
 def _build_model_payload(
     raw_parts: Sequence[tuple[str, str | None, str | None, str | bytes, bool]],
-    field_hints: Mapping[str, Any],
+    field_flags: Mapping[str, tuple[bool, bool]],
 ) -> dict[str, Any]:
     """Assemble parsed multipart parts into a dictionary honoring sequence and raw-bytes model fields."""
     payload: dict[str, Any] = {}
     for name, filename, content_type, value, is_file in raw_parts:
-        field_type = field_hints.get(name)
+        flags = field_flags.get(name)
+        is_seq = flags[0] if flags is not None else False
+        expects_bytes = flags[1] if flags is not None else False
         item: Any
         if is_file:
-            if field_type is not None and _expects_raw_bytes(field_type):
+            if expects_bytes:
                 item = value if isinstance(value, bytes) else value.encode("utf-8")
             else:
                 item = _make_upload_file(value, filename=filename, content_type=content_type)
         else:
             item = value
-
-        if field_type is not None and _is_sequence_annotation(field_type):
-            existing_list = payload.get(name)
-            if existing_list is None:
-                payload[name] = [item]
-            else:
-                existing_list.append(item)
-        elif name in payload:
-            existing = payload[name]
-            if isinstance(existing, list):
-                existing.append(item)
-            else:
-                payload[name] = [existing, item]
-        else:
-            payload[name] = item
+        _insert_payload_value(payload, name, item, force_list=is_seq)
     return payload
-
-
-def _convert_structured_payload(payload: dict[str, Any], target_type: Any, non_none: Any) -> Any:
-    """Validate and convert an assembled multipart dictionary into ``target_type``."""
-    try:
-        pyd_validator = get_pydantic_validator(non_none)
-        if pyd_validator is not None:
-            return pyd_validator.validate_python(payload, strict=False)
-        if is_pydantic_schema_type(target_type):
-            return get_pydantic_type_adapter(target_type).validate_python(payload, strict=False)
-        return msgspec.convert(payload, type=target_type, strict=False, dec_hook=_pydantic_dec_hook)
-    except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError) as exc:
-        if (entries := _extract_pydantic_validation_entries(exc, source="body")) is not None:
-            raise ParamValidationError(
-                entries[0]["message"],
-                errors=entries,
-                status_code=400,
-            ) from exc
-        raw_message = str(exc)
-        if isinstance(exc, msgspec.ValidationError):
-            clean_message, key = _parse_msgspec_error(raw_message)
-        else:
-            clean_message, key = raw_message, None
-        entry: dict[str, Any] = {"message": clean_message, "source": "body"}
-        if key is not None:
-            entry["key"] = key
-        raise ParamValidationError(
-            clean_message,
-            errors=(entry,),
-            status_code=400,
-        ) from exc

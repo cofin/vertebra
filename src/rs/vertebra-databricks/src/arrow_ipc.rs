@@ -9,7 +9,9 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use bytes::Bytes;
 use lz4_flex::frame::FrameDecoder;
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::{ARROW_IPC_EOS_MARKER, ShmArrowStreamWriter};
+use vertebra_db::arrow_shm::{
+    ARROW_IPC_EOS_MARKER, ArrowIpcDelivery, ShmArrowStreamWriter, write_batches_to_shm_ipc,
+};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::codec::DatabricksColumnSchema;
@@ -449,14 +451,20 @@ impl DatabricksArrowShmStream {
             return Ok((shm_name, byte_len, total_rows, region));
         }
 
-        let schema = arrow_schema_from_columns(&self.fallback_columns)?;
-        let empty_ipc = encode_empty_schema_ipc(&schema)?;
-        let writer =
-            ShmArrowStreamWriter::create(&self.shm_name, DEFAULT_SHM_INITIAL_CAPACITY, &empty_ipc)
-                .map_err(DatabricksError::Shm)?;
-        let (shm_name, byte_len, region) =
-            writer.finish_unregistered().map_err(DatabricksError::Shm)?;
-        Ok((shm_name, byte_len, 0, region))
+        let schema = Arc::new(arrow_schema_from_columns(&self.fallback_columns)?);
+        match write_batches_to_shm_ipc(&self.shm_name, &schema, &[], 0)
+            .map_err(DatabricksError::Shm)?
+        {
+            ArrowIpcDelivery::Shm {
+                shm_name,
+                byte_len,
+                row_count,
+                region,
+            } => Ok((shm_name, byte_len, row_count, region)),
+            ArrowIpcDelivery::Inline { .. } => {
+                unreachable!("inline_threshold == 0 always delivers Shm")
+            }
+        }
     }
 }
 

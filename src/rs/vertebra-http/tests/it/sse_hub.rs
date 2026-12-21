@@ -439,6 +439,25 @@ mod scoped {
     }
 
     #[tokio::test]
+    async fn late_event_reaches_live_subscriber_without_displacing_newer_replay() {
+        let hub = hub();
+        configure(&hub, "t", "", 2);
+        let mut live = stream(hub.attach(AttachRequest::new("t")));
+        for seq in [4, 5, 3] {
+            sequenced(&hub, "t", seq, b"event");
+            assert_eq!(
+                next(&mut live).await.unwrap(),
+                frame(&seq.to_string(), b"event")
+            );
+        }
+        let mut req = AttachRequest::new("t");
+        req.resume_seq = 3;
+        let mut resumed = stream(hub.attach(req));
+        assert_eq!(next(&mut resumed).await.unwrap(), frame("4", b"event"));
+        assert_eq!(next(&mut resumed).await.unwrap(), frame("5", b"event"));
+    }
+
+    #[tokio::test]
     async fn late_lower_seq_is_delivered_once_and_replayed_in_seq_order() {
         let hub = hub();
         configure(&hub, "t", "", 0);

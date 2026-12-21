@@ -22,6 +22,7 @@ from vertebra.extensions.litestar._responses import (
     can_pathsend_file_response,
     close_scope_upload_files,
     ensure_content_length_header,
+    has_scope_upload_files,
     offload_sse_response,
 )
 from vertebra.extensions.litestar.offload import (
@@ -268,8 +269,8 @@ async def dispatch_handler_direct(
     method = raw_method if isinstance(raw_method, str) and raw_method.isupper() else str(raw_method).upper()
 
     try:
-        async with contextlib.AsyncExitStack() as exit_stack:
-            if compiled.has_injection_setup:
+        if compiled.has_injection_setup:
+            async with contextlib.AsyncExitStack() as exit_stack:
                 create_di_ctx = getattr(compiled.route_handler, "_create_di_request_context", None)
                 app_obj = scope.get("litestar_app") or scope.get("app")
                 dep_context = getattr(app_obj, "dependency_context", None) if app_obj is not None else None
@@ -279,78 +280,90 @@ async def dispatch_handler_direct(
                         await exit_stack.enter_async_context(di_ctx)
                     elif hasattr(di_ctx, "__enter__"):
                         exit_stack.enter_context(di_ctx)
+                return await _invoke_compiled_handler(compiled, request, scope, receive, send, method)
+        return await _invoke_compiled_handler(compiled, request, scope, receive, send, method)
+    finally:
+        if has_scope_upload_files(scope):
+            await close_scope_upload_files(scope)
 
-            if compiled.has_guards:
-                await compiled.route_handler.authorize_connection(request)
 
-            if compiled.handler_owns_call_handler:
-                asgi_response = await compiled.route_handler._call_handler_function(request=request)
-            elif compiled.handler_owns_get_response:
-                asgi_response = await compiled.route_handler._get_response_for_request(request=request)
-            else:
-                asgi_response = await compiled.route._get_response_for_request(
-                    scope=scope,
-                    request=request,
-                    route_handler=compiled.route_handler,
-                    parameter_model=compiled.kwargs_model,
-                )
+async def _invoke_compiled_handler(
+    compiled: CompiledRoute,
+    request: Any,
+    scope: Any,
+    receive: Any,
+    send: Any,
+    method: str,
+) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
+    if compiled.has_guards:
+        await compiled.route_handler.authorize_connection(request)
 
-            result: tuple[int, list[tuple[bytes, bytes]], bytes] | None = None
-            resp_cls_name = type(asgi_response).__name__
+    if compiled.handler_owns_call_handler:
+        asgi_response = await compiled.route_handler._call_handler_function(request=request)
+    elif compiled.handler_owns_get_response:
+        asgi_response = await compiled.route_handler._get_response_for_request(request=request)
+    else:
+        asgi_response = await compiled.route._get_response_for_request(
+            scope=scope,
+            request=request,
+            route_handler=compiled.route_handler,
+            parameter_model=compiled.kwargs_model,
+        )
 
-            if type(asgi_response) is _get_asgi_response_cls() or resp_cls_name == "ASGIResponse":
-                encoded_headers = list(asgi_response.encode_headers())
-                raw_body = asgi_response.body if isinstance(asgi_response.body, bytes) else bytes(asgi_response.body)
-                if method == "HEAD":
-                    encoded_headers = ensure_content_length_header(encoded_headers, len(raw_body))
-                    raw_body = b""
-                background = getattr(asgi_response, "background", None)
-                if background is not None and callable(background):
-                    bg_res = background()
-                    if inspect.isawaitable(bg_res):
-                        await bg_res
-                result = (int(asgi_response.status_code), encoded_headers, raw_body)
-            elif resp_cls_name == "ASGIFileResponse" and can_pathsend_file_response(
-                asgi_response,
-                scope=scope,
-                method=method,
-            ):
-                file_path = getattr(asgi_response, "file_path", None)
-                file_info = getattr(asgi_response, "file_info", None)
-                start_resp_fn: Any = getattr(asgi_response, "start_response", None)
-                if inspect.iscoroutine(file_info):
-                    if callable(start_resp_fn):
-                        start_res: Any = start_resp_fn(send)
-                        await start_res
-                        await send({"type": "http.response.pathsend", "path": str(file_path)})
-                    else:
-                        await asgi_response(scope, receive, send)
-                else:
-                    await send(
-                        {
-                            "type": "http.response.start",
-                            "status": int(getattr(asgi_response, "status_code", 200)),
-                            "headers": asgi_response.encode_headers(),
-                        }
-                    )
-                    await send({"type": "http.response.pathsend", "path": str(file_path)})
-            elif resp_cls_name in ("ASGIStreamingSSEResponse", "ASGIStreamingResponse") and (
-                hasattr(asgi_response, "_ping_interval")
-                or any(k.lower() == b"x-vertebra-sse-ping-interval" for k, _ in asgi_response.encode_headers())
-                or type(getattr(asgi_response, "iterator", None)).__name__ == "_ServerSentEventIterator"
-            ):
-                await offload_sse_response(asgi_response, send)
+    result: tuple[int, list[tuple[bytes, bytes]], bytes] | None = None
+    resp_cls_name = type(asgi_response).__name__
+
+    if type(asgi_response) is _get_asgi_response_cls() or resp_cls_name == "ASGIResponse":
+        encoded_headers = list(asgi_response.encode_headers())
+        raw_body = asgi_response.body if isinstance(asgi_response.body, bytes) else bytes(asgi_response.body)
+        if method == "HEAD":
+            encoded_headers = ensure_content_length_header(encoded_headers, len(raw_body))
+            raw_body = b""
+        background = getattr(asgi_response, "background", None)
+        if background is not None and callable(background):
+            bg_res = background()
+            if inspect.isawaitable(bg_res):
+                await bg_res
+        result = (int(asgi_response.status_code), encoded_headers, raw_body)
+    elif resp_cls_name == "ASGIFileResponse" and can_pathsend_file_response(
+        asgi_response,
+        scope=scope,
+        method=method,
+    ):
+        file_path = getattr(asgi_response, "file_path", None)
+        file_info = getattr(asgi_response, "file_info", None)
+        start_resp_fn: Any = getattr(asgi_response, "start_response", None)
+        if inspect.iscoroutine(file_info):
+            if callable(start_resp_fn):
+                start_res: Any = start_resp_fn(send)
+                await start_res
+                await send({"type": "http.response.pathsend", "path": str(file_path)})
             else:
                 await asgi_response(scope, receive, send)
+        else:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": int(getattr(asgi_response, "status_code", 200)),
+                    "headers": asgi_response.encode_headers(),
+                }
+            )
+            await send({"type": "http.response.pathsend", "path": str(file_path)})
+    elif resp_cls_name in ("ASGIStreamingSSEResponse", "ASGIStreamingResponse") and (
+        hasattr(asgi_response, "_ping_interval")
+        or any(k.lower() == b"x-vertebra-sse-ping-interval" for k, _ in asgi_response.encode_headers())
+        or type(getattr(asgi_response, "iterator", None)).__name__ == "_ServerSentEventIterator"
+    ):
+        await offload_sse_response(asgi_response, send)
+    else:
+        await asgi_response(scope, receive, send)
 
-            if compiled.after_response is not None:
-                after_res = compiled.after_response(request)
-                if inspect.isawaitable(after_res):
-                    await after_res
+    if compiled.after_response is not None:
+        after_res = compiled.after_response(request)
+        if inspect.isawaitable(after_res):
+            await after_res
 
-            return result
-    finally:
-        await close_scope_upload_files(scope)
+    return result
 
 
 def _get_asgi_response_cls() -> type[Any]:

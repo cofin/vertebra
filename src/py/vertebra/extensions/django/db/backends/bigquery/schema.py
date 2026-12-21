@@ -1,20 +1,16 @@
 """Non-transactional GoogleSQL DDL schema editor for the Django BigQuery backend."""
 
-from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.utils.module_loader import ensure_module
+from vertebra.extensions.django.db.backends._common import (
+    BaseDatabaseSchemaEditor,
+    NotSupportedError,
+    extract_primary_key_columns,
+    quote_sql_literal,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
-
-    from django.db.backends.base.schema import BaseDatabaseSchemaEditor
-    from django.db.utils import NotSupportedError
-else:
-    BaseDatabaseSchemaEditor = ensure_module(
-        "django.db.backends.base.schema", package="django"
-    ).BaseDatabaseSchemaEditor
-    NotSupportedError = ensure_module("django.db.utils", package="django").NotSupportedError
 
 __all__ = ("BigQuerySchemaEditor",)
 
@@ -46,7 +42,7 @@ class BigQuerySchemaEditor(BaseDatabaseSchemaEditor):
     def table_sql(self, model: Any) -> tuple[str, list[Any]]:
         """Render GoogleSQL ``CREATE TABLE`` with table-level ``PRIMARY KEY (<cols>) NOT ENFORCED``."""
         sql, params = super().table_sql(model)
-        pk_columns = self._primary_key_columns(model)
+        pk_columns = extract_primary_key_columns(model)
         if pk_columns:
             pk_clause = self._pk_constraint_sql(pk_columns)
             if pk_clause not in sql:
@@ -70,46 +66,14 @@ class BigQuerySchemaEditor(BaseDatabaseSchemaEditor):
 
     def quote_value(self, value: Any) -> str:
         """Quote a Python literal value for GoogleSQL DDL statements."""
-        if value is None:
-            return "NULL"
-        if isinstance(value, bool):
-            return "TRUE" if value else "FALSE"
-        if isinstance(value, (int, float, Decimal)):
-            return str(value)
-        if isinstance(value, (bytes, bytearray, memoryview)):
-            return f"FROM_HEX('{bytes(value).hex()}')"
-        escaped = (
-            str(value)
-            .replace("\\", "\\\\")
-            .replace("'", "\\'")
-            .replace("\n", "\\n")
-            .replace("\r", "\\r")
-            .replace("\t", "\\t")
-        )
-        return f"'{escaped}'"
+        return quote_sql_literal(value, mode="googlesql")
 
     def prepare_default(self, value: Any) -> str:
         """Format a column default value as a GoogleSQL literal."""
         return self.quote_value(value)
 
     def _pk_constraint_sql(self, columns: "Iterable[str]") -> str:
-        """Render a GoogleSQL table-level ``PRIMARY KEY (<cols>) NOT ENFORCED`` clause."""
         return self.sql_pk_constraint % {"columns": ", ".join(self.quote_name(column) for column in columns)}
-
-    def _primary_key_columns(self, model: Any) -> list[str]:
-        pk = model._meta.pk
-        if pk is None:
-            return []
-        pk_columns = getattr(pk, "columns", None)
-        if pk_columns:
-            return [str(col) for col in pk_columns]
-        pk_fields = getattr(pk, "fields", None)
-        if pk_fields:
-            return [str(field.column) for field in pk_fields]
-        pk_col = getattr(pk, "column", None)
-        if pk_col:
-            return [str(pk_col)]
-        return []
 
     def _iter_column_sql(
         self,
@@ -128,43 +92,26 @@ class BigQuerySchemaEditor(BaseDatabaseSchemaEditor):
             field_db_params,
             include_default,
         ):
-            if part in {"PRIMARY KEY", "UNIQUE"}:
-                continue
-            yield part
+            if part not in {"PRIMARY KEY", "UNIQUE"}:
+                yield part
 
     def _create_fk_sql(self, model: Any, field: Any, suffix: str) -> Any:
         _ = (model, field, suffix)
-        return None
 
     def _delete_fk_sql(self, model: Any, name: str) -> Any:
         _ = (model, name)
-        return None
 
     def _create_index_sql(self, model: Any, *args: Any, **kwargs: Any) -> Any:
         _ = (model, args, kwargs)
-        return None
 
     def _delete_index_sql(self, model: Any, name: str, sql: str | None = None) -> Any:
         _ = (model, name, sql)
-        return None
 
     def _create_unique_sql(self, model: Any, fields: Any, *args: Any, **kwargs: Any) -> Any:
         _ = (model, fields, args, kwargs)
-        return None
 
-    def _delete_unique_sql(
-        self,
-        model: Any,
-        name: str,
-        condition: Any = None,
-        deferrable: Any = None,
-        include: Any = None,
-        opclasses: Any = None,
-        expressions: Any = None,
-        nulls_distinct: Any = None,
-    ) -> Any:
-        _ = (model, name, condition, deferrable, include, opclasses, expressions, nulls_distinct)
-        return None
+    def _delete_unique_sql(self, model: Any, name: str, *args: Any, **kwargs: Any) -> Any:
+        _ = (model, name, args, kwargs)
 
     def _model_indexes_sql(self, model: Any) -> list[Any]:
         _ = model
@@ -179,7 +126,4 @@ class BigQuerySchemaEditor(BaseDatabaseSchemaEditor):
         if not new_field.null:
             msg = "BigQuery does not support adding NOT NULL constraints to existing columns"
             raise NotSupportedError(msg)
-        return (
-            self.sql_alter_column_null % {"column": self.quote_name(new_field.column)},
-            [],
-        )
+        return self.sql_alter_column_null % {"column": self.quote_name(new_field.column)}, []

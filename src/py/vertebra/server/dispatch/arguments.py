@@ -35,14 +35,16 @@ if TYPE_CHECKING:
     from vertebra.server.dispatch.handlers import _CompiledHandlerPlan
 
 __all__ = (
+    "_SeedBuilder",
     "_assemble_async_args",
     "_bind_guard_param_readers",
+    "_bind_request_seed_builder",
     "_build_default_route_registry",
     "_build_no_di_flat_invoker",
-    "_build_request_seeds",
     "_build_sync_arg_resolver",
     "_can_solve_subgraph_sync_fast",
     "_compile_handler_param_plans",
+    "_resolve_sync_fast_di_arg",
 )
 
 _WEBSOCKET_SEED_TYPES: frozenset[type[Any]] = frozenset({WebSocket, WebSocketConnectAuthorization})
@@ -53,6 +55,7 @@ _EMPTY_PARAM_MAP: MappingProxyType[str, Any] = MappingProxyType({})
 _EMPTY_VALIDATED_PARAMS: MappingProxyType[ParamKey, Any] = MappingProxyType({})
 _EMPTY_SEED_MAP: dict[DependencyKey, Any] = {}
 type _ParamExtractor = Callable[[Any], Mapping[ParamKey, Any]]
+type _SeedBuilder = Callable[[Request], dict[DependencyKey, Any]]
 type _PreGuardReader = Callable[[Any], tuple[Mapping[ParamKey, Any], Mapping[str, Any] | None]]
 type _PostGuardReader = Callable[
     [Any, Mapping[ParamKey, Any], Mapping[str, Any] | None, DIContext | None],
@@ -206,21 +209,37 @@ def _build_default_route_registry(
     return registry.freeze()
 
 
-def _build_request_seeds(
-    request: Request,
-    *,
+def _empty_request_seeds(_request: Request) -> dict[DependencyKey, Any]:
+    """Return the shared empty seed mapping when a route seeds neither Request nor Route."""
+    return _EMPTY_SEED_MAP
+
+
+def _seed_request_only(request: Request) -> dict[DependencyKey, Any]:
+    """Return a single-entry seed mapping containing only the active Request."""
+    return {Request: request}
+
+
+def _bind_request_seed_builder(
     seed_request: bool,
     bound_route: Route | None,
     seed_route: bool,
-) -> dict[DependencyKey, Any]:
-    """Build the per-request DI seed mapping for Request and Route seeds."""
+) -> _SeedBuilder:
+    """Bind a compile-time zero-branch request seed builder for ``Request`` and ``Route``."""
     if seed_request and seed_route and bound_route is not None:
-        return {Request: request, Route: bound_route}
+
+        def _seed_both(request: Request, _route: Route = bound_route) -> dict[DependencyKey, Any]:
+            return {Request: request, Route: _route}
+
+        return _seed_both
     if seed_request:
-        return {Request: request}
+        return _seed_request_only
     if seed_route and bound_route is not None:
-        return {Route: bound_route}
-    return _EMPTY_SEED_MAP
+
+        def _seed_route_only(_request: Request, _route: Route = bound_route) -> dict[DependencyKey, Any]:
+            return {Route: _route}
+
+        return _seed_route_only
+    return _empty_request_seeds
 
 
 def _unwrap_optional_type(annotation: Any) -> tuple[Any, bool]:
@@ -325,8 +344,8 @@ def _resolve_sync_fast_di_arg(
     req_seeds: Mapping[DependencyKey, Any],
     req_scope_index: int | None,
     handler_scope_index: int | None,
-    req_cache: dict[DependencyKey, Any],
-    handler_cache: dict[DependencyKey, Any],
+    req_cache: dict[DependencyKey, Any] | None,
+    handler_cache: dict[DependencyKey, Any] | None,
 ) -> Any:
     """Resolve one DI parameter on the allocation-free pure-sync fast path."""
     if plan.is_seed:
@@ -384,6 +403,18 @@ def _resolve_sync_fast_di_arg(
     )
 
 
+def _resolve_aux_plan_arg(plan: _ParamPlan, ctx: DIContext | None) -> Any:
+    """Resolve ``di_context``, ``default``, ``seed``, and fallback handler arguments."""
+    kind = plan.kind
+    if kind == "di_context":
+        return ctx if ctx is not None else (plan.default if plan.has_default else None)
+    if kind == "default":
+        return plan.default
+    if kind == "seed":
+        return _resolve_standalone_seed(plan, ctx)
+    return plan.default if plan.has_default else None
+
+
 def _assemble_sync_fast_args(
     plans: tuple[_ParamPlan, ...],
     request: Request,
@@ -395,9 +426,39 @@ def _assemble_sync_fast_args(
     handler_scope_index: int | None,
 ) -> list[Any]:
     """Assemble handler arguments on the zero-allocation pure-sync fast path."""
+    count = len(plans)
+    if count == 0:
+        return []
     app_scope_index = app_ctx.scope_index if app_ctx is not None else None
-    req_cache: dict[DependencyKey, Any] = {}
-    handler_cache: dict[DependencyKey, Any] = {}
+    if count == 1:
+        plan = plans[0]
+        kind = plan.kind
+        if kind == "param":
+            if plan.param_key is not None and plan.param_key in validated:
+                return [validated[plan.param_key]]
+            return [plan.default if plan.has_default else None]
+        if kind == "request":
+            return [request]
+        if kind == "di" and plan.di_key is not None:
+            return [
+                _resolve_sync_fast_di_arg(
+                    plan,
+                    plan.di_key,
+                    validated,
+                    registry,
+                    app_ctx,
+                    app_scope_index,
+                    req_seeds,
+                    req_scope_index,
+                    handler_scope_index,
+                    None,
+                    None,
+                )
+            ]
+        return [_resolve_aux_plan_arg(plan, app_ctx)]
+
+    req_cache: dict[DependencyKey, Any] | None = None
+    handler_cache: dict[DependencyKey, Any] | None = None
     args: list[Any] = []
     append = args.append
     for plan in plans:
@@ -410,6 +471,15 @@ def _assemble_sync_fast_args(
         elif kind == "request":
             append(request)
         elif kind == "di" and plan.di_key is not None:
+            if not plan.is_seed:
+                if req_scope_index is not None and plan.scope_index == req_scope_index and req_cache is None:
+                    req_cache = {}
+                elif (
+                    handler_scope_index is not None
+                    and plan.scope_index == handler_scope_index
+                    and handler_cache is None
+                ):
+                    handler_cache = {}
             append(
                 _resolve_sync_fast_di_arg(
                     plan,
@@ -425,12 +495,8 @@ def _assemble_sync_fast_args(
                     handler_cache,
                 )
             )
-        elif kind == "default":
-            append(plan.default)
-        elif kind == "seed":
-            append(_resolve_standalone_seed(plan, app_ctx))
         else:
-            append(plan.default if plan.has_default else None)
+            append(_resolve_aux_plan_arg(plan, app_ctx))
     return args
 
 
@@ -461,14 +527,8 @@ def _assemble_sync_args(
                     append(None)
                     continue
             append(ctx.solve_sync(plan.di_key))
-        elif kind == "di_context":
-            append(ctx if ctx is not None else (plan.default if plan.has_default else None))
-        elif kind == "default":
-            append(plan.default)
-        elif kind == "seed":
-            append(_resolve_standalone_seed(plan, ctx))
         else:
-            append(plan.default if plan.has_default else None)
+            append(_resolve_aux_plan_arg(plan, ctx))
     return args
 
 
@@ -499,14 +559,8 @@ async def _assemble_async_args(
                     append(None)
                     continue
             append(await ctx.solve(plan.di_key))
-        elif kind == "di_context":
-            append(ctx if ctx is not None else (plan.default if plan.has_default else None))
-        elif kind == "default":
-            append(plan.default)
-        elif kind == "seed":
-            append(_resolve_standalone_seed(plan, ctx))
         else:
-            append(plan.default if plan.has_default else None)
+            append(_resolve_aux_plan_arg(plan, ctx))
     return args
 
 
@@ -730,6 +784,7 @@ def _build_sync_arg_resolver(plan: "_CompiledHandlerPlan") -> Callable[[Any], tu
         return _name_invoker(_resolve_non_di, "_resolve_sync_args")
 
     if plan.can_use_sync_fast:
+        build_seeds = _bind_request_seed_builder(seed_req, bound_route, seed_route)
 
         def _resolve_fast(
             request: Request,
@@ -739,18 +794,12 @@ def _build_sync_arg_resolver(plan: "_CompiledHandlerPlan") -> Callable[[Any], tu
             _app_ctx: DIContext | None = app_ctx,
             _req_idx: int | None = req_idx,
             _h_idx: int | None = handler_idx,
-            _seed_req: bool = seed_req,
-            _bound_route: Route | None = bound_route,
-            _seed_route: bool = seed_route,
+            _build_seeds: _SeedBuilder = build_seeds,
         ) -> tuple[Any, ...]:
-            seeds = _build_request_seeds(
-                request,
-                seed_request=_seed_req,
-                bound_route=_bound_route,
-                seed_route=_seed_route,
-            )
             return tuple(
-                _assemble_sync_fast_args(_plans, request, _extract(request), _reg, _app_ctx, seeds, _req_idx, _h_idx)
+                _assemble_sync_fast_args(
+                    _plans, request, _extract(request), _reg, _app_ctx, _build_seeds(request), _req_idx, _h_idx
+                )
             )
 
         return _name_invoker(_resolve_fast, "_resolve_sync_args")
@@ -768,9 +817,7 @@ def _build_scoped_sync_arg_resolver(
     app_ctx = plan.bound_app_ctx
     req_idx = plan.req_scope_index
     handler_idx = plan.handler_scope_index
-    seed_req = plan.seed_request
-    bound_route = plan.bound_route
-    seed_route = plan.seed_route
+    build_seeds = _bind_request_seed_builder(plan.seed_request, plan.bound_route, plan.seed_route)
 
     if plan.has_req_scope and req_idx is not None:
         if plan.has_handler_scope and handler_idx is not None:
@@ -783,24 +830,16 @@ def _build_scoped_sync_arg_resolver(
                 _app_ctx: DIContext | None = app_ctx,
                 _req_idx: int = req_idx,
                 _h_idx: int = handler_idx,
-                _seed_req: bool = seed_req,
-                _bound_route: Route | None = bound_route,
-                _seed_route: bool = seed_route,
+                _build_seeds: _SeedBuilder = build_seeds,
             ) -> tuple[Any, ...]:
                 validated = _extract(request)
-                seeds = _build_request_seeds(
-                    request,
-                    seed_request=_seed_req,
-                    bound_route=_bound_route,
-                    seed_route=_seed_route,
-                )
                 with (
                     DIContext._create_fast(
                         _reg,
                         "request",
                         _req_idx,
                         parent=_app_ctx,
-                        seeds=seeds,
+                        seeds=_build_seeds(request),
                         request_params=validated,
                     ) as req_ctx,
                     DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx,
@@ -816,23 +855,15 @@ def _build_scoped_sync_arg_resolver(
             _reg: DIRegistry = registry,
             _app_ctx: DIContext | None = app_ctx,
             _req_idx: int = req_idx,
-            _seed_req: bool = seed_req,
-            _bound_route: Route | None = bound_route,
-            _seed_route: bool = seed_route,
+            _build_seeds: _SeedBuilder = build_seeds,
         ) -> tuple[Any, ...]:
             validated = _extract(request)
-            seeds = _build_request_seeds(
-                request,
-                seed_request=_seed_req,
-                bound_route=_bound_route,
-                seed_route=_seed_route,
-            )
             with DIContext._create_fast(
                 _reg,
                 "request",
                 _req_idx,
                 parent=_app_ctx,
-                seeds=seeds,
+                seeds=_build_seeds(request),
                 request_params=validated,
             ) as req_ctx:
                 return tuple(_assemble_sync_args(_plans, request, validated, req_ctx))

@@ -234,7 +234,7 @@ test-integrations = [
     "botocore",
     "brotli",
     "datafusion",
-    "fastembed",
+    "fastembed; python_version < '3.15'",
     "numpy",
     "rloop; sys_platform != 'win32'",
     "uuid-utils",
@@ -496,6 +496,8 @@ max-returns = 28
 "src/py/vertebra/utils/module_loader.py" = ["TID251"]
 "src/py/vertebra/build/packaging/_onefile_extract.py" = ["TID251"]
 "src/py/vertebra/utils/serializers/_schema.py" = ["TID251"]
+"src/py/vertebra/extensions/broker/host.py" = ["BLE001"]
+"src/py/vertebra/extensions/web/cache_codec.py" = ["S301"]
 "src/py/vertebra/framework/di/core.py" = ["S307"]
 "src/py/vertebra/server/dispatch/batch.py" = ["BLE001"]
 "src/py/vertebra/server/responses/*.py" = ["BLE001"]

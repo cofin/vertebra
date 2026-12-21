@@ -1,6 +1,7 @@
 """Unit tests for ASGI pre-yield disconnect cancellation, single receive ownership, and deadline precedence."""
 
 import asyncio
+import inspect
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
@@ -8,6 +9,7 @@ from typing import Any
 import msgspec
 import pytest
 
+import vertebra.extensions.grpc.registry as grpc_registry_mod
 from vertebra.extensions.grpc import (
     GrpcServiceRegistry,
     decode_lpm_frames,
@@ -412,3 +414,422 @@ async def test_root_path_slash_preserves_mount_prefix_fallback(root_path: str, p
     assert dict(sent[-1]["headers"])[b"grpc-status"] == b"0"
     raw = b"".join(e["body"] for e in sent if e["type"] == "http.response.body")
     assert decode_msgpack(decode_lpm_frames(raw)[0], type=_StreamResp).value == "pong:ok"
+
+
+@pytest.mark.parametrize("extra_headers", [[], [(b"grpc-timeout", b"5S")]])
+async def test_fast_unary_rpc_executes_without_spawning_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+    extra_headers: list[tuple[bytes, bytes]],
+) -> None:
+    """Fast unary RPCs execute directly in the current task without spawning work or receive tasks."""
+
+    @grpc_method(service="FastService", package="vertebra.fast")
+    async def echo(req: _StreamReq) -> _StreamResp:
+        return _StreamResp(value=f"fast:{req.value}")
+
+    registry = GrpcServiceRegistry()
+    registry.register(echo)
+
+    spawned_tasks = 0
+    orig_create_task = asyncio.create_task
+
+    def _counting_create_task(*args: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        nonlocal spawned_tasks
+        spawned_tasks += 1
+        return orig_create_task(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_task", _counting_create_task)
+
+    body = encode_lpm_frame(encode_msgpack_bytes(_StreamReq(value="hi")))
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(event: dict[str, Any]) -> None:
+        sent.append(event)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/vertebra.fast.FastService/Echo",
+        "headers": [(b"content-type", b"application/grpc+msgpack"), *extra_headers],
+    }
+    await registry.handle_asgi(scope, receive, send)
+
+    assert spawned_tasks == 0
+    assert dict(sent[-1]["headers"])[b"grpc-status"] == b"0"
+    raw = b"".join(e["body"] for e in sent if e["type"] == "http.response.body")
+    assert decode_msgpack(decode_lpm_frames(raw)[0], type=_StreamResp).value == "fast:hi"
+
+
+async def test_slow_unary_rpc_cancels_cleanly_on_disconnect() -> None:
+    """Slow unary RPCs engage disconnect watching on suspension and cancel cleanly without leaking tasks."""
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    finally_runs = 0
+
+    @grpc_method(service="SlowService", package="vertebra.slow")
+    async def slow_echo(req: _StreamReq) -> _StreamResp:
+        nonlocal finally_runs
+        entered.set()
+        try:
+            await gate.wait()
+            return _StreamResp(value=req.value)
+        finally:
+            finally_runs += 1
+
+    registry = GrpcServiceRegistry()
+    registry.register(slow_echo)
+
+    body = encode_lpm_frame(encode_msgpack_bytes(_StreamReq(value="wait")))
+    disconnect_ev = asyncio.Event()
+    delivered = False
+    sent: list[dict[str, Any]] = []
+    baseline_tasks = set(asyncio.all_tasks())
+
+    async def receive() -> dict[str, Any]:
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnect_ev.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(event: dict[str, Any]) -> None:
+        sent.append(event)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/vertebra.slow.SlowService/SlowEcho",
+        "headers": [(b"content-type", b"application/grpc+msgpack")],
+    }
+    call_task = asyncio.create_task(registry.handle_asgi(scope, receive, send))
+    await asyncio.wait_for(entered.wait(), 2.0)
+    disconnect_ev.set()
+    await asyncio.wait_for(call_task, 2.0)
+
+    assert finally_runs == 1
+    assert sent == []
+    assert set(asyncio.all_tasks()) == baseline_tasks
+
+
+async def test_direct_driven_unary_handle_asgi_promotes_task_for_timeout_and_disconnect() -> None:
+    """Direct-driven handle_asgi (current_task() is None) promotes before asyncio.timeout() and watches disconnect."""
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    cancelled = False
+    observed_initial_task: list[asyncio.Task[Any] | None] = []
+
+    @grpc_method(service="DirectService", package="vertebra.direct")
+    async def wait_with_timeout(req: _StreamReq) -> _StreamResp:
+        nonlocal cancelled
+        async with asyncio.timeout(5.0):
+            entered.set()
+            try:
+                await gate.wait()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+        return _StreamResp(value=req.value)
+
+    registry = GrpcServiceRegistry()
+    registry.register(wait_with_timeout)
+
+    body = encode_lpm_frame(encode_msgpack_bytes(_StreamReq(value="direct")))
+    disconnect_ev = asyncio.Event()
+    delivered = False
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnect_ev.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(event: dict[str, Any]) -> None:
+        sent.append(event)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/vertebra.direct.DirectService/WaitWithTimeout",
+        "headers": [(b"content-type", b"application/grpc+msgpack"), (b"grpc-timeout", b"5S")],
+    }
+
+    loop = asyncio.get_running_loop()
+    promoted: asyncio.Future[asyncio.Task[None]] = loop.create_future()
+
+    def _step_outside_task() -> None:
+        observed_initial_task.append(asyncio.current_task())
+        coro = registry.handle_asgi(scope, receive, send)
+        try:
+            first_yield = coro.send(None)
+        except StopIteration:
+            promoted.set_exception(AssertionError("expected promotion yield"))
+            return
+
+        async def _resume() -> None:
+            await grpc_registry_mod._ResumedCoroutine(coro, first_yield)
+
+        promoted.set_result(loop.create_task(_resume()))
+
+    loop.call_soon(_step_outside_task)
+    call_task = await asyncio.wait_for(promoted, 2.0)
+    assert observed_initial_task == [None]
+    await asyncio.wait_for(entered.wait(), 2.0)
+    disconnect_ev.set()
+    await asyncio.wait_for(call_task, 2.0)
+    assert cancelled is True
+    assert sent == []
+
+
+async def test_unary_rpc_uncancels_when_handler_swallows_disconnect_cancellation() -> None:
+    """Disconnect cancellation count is cleared in finally even when the handler swallows CancelledError."""
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    swallowed = False
+
+    @grpc_method(service="SwallowService", package="vertebra.swallow")
+    async def swallow_cancel(req: _StreamReq) -> _StreamResp:
+        nonlocal swallowed
+        entered.set()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            swallowed = True
+        return _StreamResp(value=req.value)
+
+    registry = GrpcServiceRegistry()
+    registry.register(swallow_cancel)
+
+    body = encode_lpm_frame(encode_msgpack_bytes(_StreamReq(value="x")))
+    disconnect_ev = asyncio.Event()
+    delivered = False
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnect_ev.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(event: dict[str, Any]) -> None:
+        sent.append(event)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/vertebra.swallow.SwallowService/SwallowCancel",
+        "headers": [(b"content-type", b"application/grpc+msgpack")],
+    }
+    remaining_cancels: list[int] = []
+
+    async def _runner() -> None:
+        await registry.handle_asgi(scope, receive, send)
+        task = asyncio.current_task()
+        assert task is not None
+        remaining_cancels.append(task.cancelling())
+
+    call_task = asyncio.create_task(_runner())
+    await asyncio.wait_for(entered.wait(), 2.0)
+    disconnect_ev.set()
+    await asyncio.wait_for(call_task, 2.0)
+    assert swallowed is True
+    assert remaining_cancels == [0]
+    assert sent == []
+
+
+async def test_run_with_deadline_closes_unawaited_coroutine_on_cancel_during_promotion() -> None:
+    """_run_with_deadline closes its unawaited coroutine if cancelled while yielding with no current task."""
+
+    async def _inner() -> int:
+        return 1
+
+    inner = _inner()
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[bool] = loop.create_future()
+
+    def _drive() -> None:
+        outer = grpc_registry_mod._run_with_deadline(inner, loop.time() + 5.0)
+        try:
+            assert asyncio.current_task() is None
+            outer.send(None)
+            with pytest.raises(asyncio.CancelledError):
+                outer.throw(asyncio.CancelledError())
+            done.set_result(True)
+        except (AssertionError, RuntimeError, StopIteration, TypeError, ValueError) as exc:
+            outer.close()
+            done.set_exception(exc)
+
+    loop.call_soon(_drive)
+    assert await asyncio.wait_for(done, 2.0) is True
+    assert inspect.getcoroutinestate(inner) == inspect.CORO_CLOSED
+
+
+@pytest.mark.parametrize(
+    ("codec", "decoder_attr"),
+    [
+        ("json", "decode_json"),
+        ("msgpack", "decode_msgpack"),
+    ],
+)
+def test_decode_message_propagates_unexpected_runtime_error(
+    monkeypatch: pytest.MonkeyPatch,
+    codec: str,
+    decoder_attr: str,
+) -> None:
+    """_decode_message propagates unexpected RuntimeError instead of wrapping it as INVALID_ARGUMENT."""
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("unexpected decoder failure")
+
+    monkeypatch.setattr(grpc_registry_mod, decoder_attr, _boom)
+    registry = GrpcServiceRegistry()
+    with pytest.raises(RuntimeError, match="unexpected decoder failure"):
+        registry._decode_message(b"{}", _StreamReq, codec)
+
+
+@pytest.mark.parametrize("mode", ["unary", "streaming"])
+async def test_asgi_disconnect_plus_external_cancel_propagates_cancelled_error(mode: str) -> None:
+    """External task.cancel() concurrent with http.disconnect propagates CancelledError for unary and streaming."""
+    entered = asyncio.Event()
+    cancelled_in_handler = asyncio.Event()
+    gate = asyncio.Event()
+    release_handler = asyncio.Event()
+    registry = GrpcServiceRegistry()
+
+    if mode == "unary":
+
+        @grpc_method(service="BothCancelService", package="vertebra.disc")
+        async def hold_unary(req: _StreamReq) -> _StreamResp:
+            entered.set()
+            try:
+                await gate.wait()
+            except asyncio.CancelledError:
+                cancelled_in_handler.set()
+                await release_handler.wait()
+                raise
+            return _StreamResp(value=req.value)
+
+        registry.register(hold_unary)
+        path = "/vertebra.disc.BothCancelService/HoldUnary"
+    else:
+
+        @grpc_method(service="BothCancelService", package="vertebra.disc")
+        async def hold_stream(req: _StreamReq) -> AsyncIterator[_StreamResp]:
+            async def _gen() -> AsyncIterator[_StreamResp]:
+                entered.set()
+                try:
+                    await gate.wait()
+                except asyncio.CancelledError:
+                    cancelled_in_handler.set()
+                    await release_handler.wait()
+                    raise
+                yield _StreamResp(value=req.value)
+
+            return _gen()
+
+        registry.register(hold_stream)
+        path = "/vertebra.disc.BothCancelService/HoldStream"
+
+    body = encode_lpm_frame(encode_msgpack_bytes(_StreamReq(value="hold")))
+    disconnect_ev = asyncio.Event()
+    delivered = False
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnect_ev.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(event: dict[str, Any]) -> None:
+        sent.append(event)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": path,
+        "headers": [(b"content-type", b"application/grpc+msgpack")],
+    }
+    call_task = asyncio.create_task(registry.handle_asgi(scope, receive, send))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        disconnect_ev.set()
+        await asyncio.wait_for(cancelled_in_handler.wait(), timeout=5.0)
+        call_task.cancel()
+        release_handler.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(call_task, timeout=5.0)
+    finally:
+        gate.set()
+        disconnect_ev.set()
+        release_handler.set()
+        if not call_task.done():
+            call_task.cancel()
+        await asyncio.gather(call_task, return_exceptions=True)
+    assert sent == []
+
+
+async def test_run_with_deadline_outside_task_raises_deadline_exceeded_signal() -> None:
+    """_run_with_deadline driven outside an asyncio.Task delegates to a task and raises _DeadlineExceededSignal."""
+    never = asyncio.Event()
+
+    async def _hang() -> None:
+        await never.wait()
+
+    inner = _hang()
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[bool] = loop.create_future()
+    outer = grpc_registry_mod._run_with_deadline(inner, loop.time() - 1.0)
+
+    def _step(fut: asyncio.Future[Any] | None = None) -> None:
+        if done.done():
+            return
+        try:
+            assert asyncio.current_task() is None
+            if fut is None:
+                yielded = outer.send(None)
+            elif fut.cancelled():
+                yielded = outer.throw(asyncio.CancelledError())
+            else:
+                exc = fut.exception()
+                yielded = outer.throw(exc) if exc is not None else outer.send(fut.result())
+        except grpc_registry_mod._DeadlineExceededSignal:
+            done.set_result(True)
+            return
+        except (
+            AssertionError,
+            RuntimeError,
+            StopIteration,
+            TimeoutError,
+            TypeError,
+            ValueError,
+            asyncio.CancelledError,
+        ) as exc:
+            outer.close()
+            done.set_exception(exc)
+            return
+        if yielded is None:
+            loop.call_soon(_step)
+        elif asyncio.isfuture(yielded):
+            yielded.add_done_callback(_step)
+        else:
+            outer.close()
+            done.set_exception(AssertionError(f"Unexpected yielded value: {yielded!r}"))
+
+    loop.call_soon(_step)
+    try:
+        assert await asyncio.wait_for(done, timeout=5.0) is True
+    finally:
+        outer.close()
+        never.set()
+    assert inspect.getcoroutinestate(inner) == inspect.CORO_CLOSED

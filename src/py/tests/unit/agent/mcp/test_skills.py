@@ -1,6 +1,7 @@
 """Conformance tests for MCP notifications, resource subscriptions, skills, UI extensions, completions, and cache."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -1702,3 +1703,119 @@ async def test_hybrid_skill_catalog_loads_static_sources_alongside_manual_and_as
     assert fetched_async.body == "Async body"
     assert await catalog.aread_file(ctx, "skill://static-only/note.txt") == b"static"
     assert await catalog.aread_file(ctx, "skill://async-only/dyn.txt") == b"dynamic"
+
+
+@pytest.mark.parametrize("bad_path", ["../secret.txt", "/abs/path.txt", "sub/../escape.txt", "a//b.txt"])
+def test_skill_build_rejects_invalid_relative_paths(bad_path: str) -> None:
+    """Skill.build rejects traversal, absolute, and empty-segment relative file paths."""
+    with pytest.raises(ValueError, match="Path traversal|Invalid skill file relative path"):
+        Skill.build("safe-skill", "desc", files={bad_path: b"nope"})
+
+
+async def test_skill_build_validates_relative_paths_and_filesystem_skips_dot_dirs(tmp_path: Path) -> None:
+    """FilesystemSkillSource skips dot-directories/dot-files and rejects reads escaping its root."""
+    mismatched = SkillFile.from_content("actual.txt", b"data")
+    with pytest.raises(ValueError, match="does not match mapping key"):
+        Skill.build("safe-skill", "desc", files={"other.txt": mismatched})
+
+    skills_root = tmp_path / "skills"
+    skill_dir = skills_root / "repo-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: repo-skill\ndescription: Clean skill\n---\n\n# Body\n")
+    (skill_dir / "notes.txt").write_text("visible")
+    (skill_dir / ".env").write_text("SECRET=1")
+    git_dir = skill_dir / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("[core]\n")
+    hidden_sub = skill_dir / ".hidden" / "nested"
+    hidden_sub.mkdir(parents=True)
+    (hidden_sub / "secret.txt").write_text("hidden")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("nope")
+
+    source = FilesystemSkillSource([skills_root])
+    loaded = source.load_skills()
+    assert len(loaded) == 1
+    skill = loaded[0]
+    assert set(skill.files.keys()) == {"SKILL.md", "notes.txt"}
+    assert all(not d.startswith(".") for d in skill.directories)
+
+    outside_file = SkillFile(path="outside.txt", digest="sha256:00", size_bytes=4, real_path=str(outside))
+    dotdot_file = SkillFile(
+        path="notes.txt",
+        digest="sha256:00",
+        size_bytes=4,
+        real_path=str(skill_dir / ".." / ".." / "outside.txt"),
+    )
+    with pytest.raises(SkillAccessError, match="escapes configured root"):
+        await source.read_file(None, skill, outside_file)
+    with pytest.raises(SkillAccessError, match="escapes configured root"):
+        await source.read_file(None, skill, dotdot_file)
+
+    catalog = SkillCatalog()
+
+    def _worker(idx: int) -> None:
+        for step in range(20):
+            s = Skill.build(f"s-{idx}-{step}", "desc", body="b")
+            catalog.register_skill(s)
+            _ = catalog.list_skills()
+            _ = catalog.get_skill(s.name)
+            catalog.unregister_skill(s.name)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(_worker, i) for i in range(4)]
+        for fut in futures:
+            fut.result()
+    assert catalog.list_skills() == []
+
+
+async def test_static_filesystem_skill_reads_route_through_rooted_file_and_reject_symlink_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Static FilesystemSkillSource reads route through _read_rooted_file and fail when base root becomes a symlink."""
+    skills_root = tmp_path / "skills"
+    skill_dir = skills_root / "rooted-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: rooted-skill\ndescription: Rooted\n---\n\n# Body\n")
+    (skill_dir / "notes.txt").write_text("hello-rooted")
+
+    source = FilesystemSkillSource([skills_root])
+    catalog = SkillCatalog(sources=(source,))
+    calls: list[str] = []
+    orig_read_rooted = source._read_rooted_file
+
+    def _spy_read_rooted(real_path: str, size_bytes: int) -> bytes:
+        calls.append(real_path)
+        return orig_read_rooted(real_path, size_bytes)
+
+    monkeypatch.setattr(source, "_read_rooted_file", _spy_read_rooted)
+    uri = "skill://rooted-skill/notes.txt"
+    skill = catalog.get_skill("rooted-skill")
+    assert skill is not None
+    descriptor = skill.files["notes.txt"]
+
+    assert await catalog.read_file(uri) == b"hello-rooted"
+    assert await catalog.read_descriptor(uri, descriptor) == b"hello-rooted"
+    assert await catalog.aread_descriptor(None, uri, skill, descriptor, source=None) == b"hello-rooted"
+    assert len(calls) == 3
+
+    assert catalog.refresh() is False
+    refreshed = catalog.get_skill("rooted-skill")
+    assert refreshed is not None
+    refreshed_desc = refreshed.files["notes.txt"]
+    assert await catalog.read_file(uri) == b"hello-rooted"
+    assert await catalog.read_descriptor(uri, refreshed_desc) == b"hello-rooted"
+    assert await catalog.aread_descriptor(None, uri, refreshed, refreshed_desc, source=None) == b"hello-rooted"
+    assert len(calls) == 6
+
+    moved_root = tmp_path / "moved_skills"
+    skills_root.rename(moved_root)
+    skills_root.symlink_to(moved_root, target_is_directory=True)
+
+    with pytest.raises(SkillAccessError, match="escapes configured root"):
+        await catalog.read_file(uri)
+    with pytest.raises(SkillAccessError, match="escapes configured root"):
+        await catalog.read_descriptor(uri, refreshed_desc)
+    with pytest.raises(SkillAccessError, match="escapes configured root"):
+        await catalog.aread_descriptor(None, uri, refreshed, refreshed_desc, source=None)

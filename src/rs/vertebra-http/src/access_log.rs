@@ -79,47 +79,47 @@ fn default_redacted_value() -> String {
     "***".to_string()
 }
 
+fn owned_vec(items: &[&str]) -> Vec<String> {
+    items.iter().map(|&s| s.to_owned()).collect()
+}
+
 fn default_obfuscate_headers() -> Vec<String> {
-    vec![
-        "authorization".to_string(),
-        "cookie".to_string(),
-        "set-cookie".to_string(),
-        "x-api-key".to_string(),
-        "proxy-authorization".to_string(),
-    ]
+    owned_vec(&[
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "proxy-authorization",
+    ])
 }
 
 fn default_obfuscate_cookies() -> Vec<String> {
-    vec![
-        "session".to_string(),
-        "__host-session".to_string(),
-        "csrf_token".to_string(),
-        "vtb_csrf".to_string(),
-        "__host-vtb-session-binding".to_string(),
-        "inertia_flash".to_string(),
-    ]
+    owned_vec(&[
+        "session",
+        "__host-session",
+        "csrf_token",
+        "vtb_csrf",
+        "__host-vtb-session-binding",
+        "inertia_flash",
+    ])
 }
 
 fn default_request_fields() -> Vec<String> {
-    vec![
-        "method".to_string(),
-        "path".to_string(),
-        "query".to_string(),
-        "client_ip".to_string(),
-        "scheme".to_string(),
-        "host".to_string(),
-        "request_id".to_string(),
-        "trace_id".to_string(),
-        "span_id".to_string(),
-    ]
+    owned_vec(&[
+        "method",
+        "path",
+        "query",
+        "client_ip",
+        "scheme",
+        "host",
+        "request_id",
+        "trace_id",
+        "span_id",
+    ])
 }
 
 fn default_response_fields() -> Vec<String> {
-    vec![
-        "status".to_string(),
-        "body_size".to_string(),
-        "duration_ms".to_string(),
-    ]
+    owned_vec(&["status", "body_size", "duration_ms"])
 }
 
 /// Structured HTTP request/response logging configuration offloaded to Rust.
@@ -323,196 +323,84 @@ impl CompiledRequestLogging {
 
     /// Format a structured single-line JSON log record with configured fields and redactions.
     pub fn format_json(&self, ctx: &StructuredLogContext<'_>) -> String {
-        let mut out = String::with_capacity(320);
-        out.push('{');
-        let mut first = true;
-        let push_key = |buf: &mut String, is_first: &mut bool, key: &str| {
-            if !*is_first {
-                buf.push(',');
-            }
-            *is_first = false;
-            buf.push('"');
-            buf.push_str(key);
-            buf.push_str("\":");
-        };
-
-        if (self.req_flags & REQ_METHOD) != 0 {
-            push_key(&mut out, &mut first, "method");
-            push_json_escaped(&mut out, ctx.method);
-        }
-        if (self.req_flags & REQ_PATH) != 0 {
-            push_key(&mut out, &mut first, "path");
-            push_json_escaped(&mut out, ctx.path);
-        }
-        if (self.req_flags & REQ_QUERY) != 0 {
-            push_key(&mut out, &mut first, "query");
-            push_json_escaped(&mut out, ctx.query.unwrap_or(""));
-        }
-        if (self.req_flags & REQ_CLIENT_IP) != 0 {
-            push_key(&mut out, &mut first, "client_ip");
-            push_json_escaped(&mut out, ctx.client_ip);
-        }
-        if (self.req_flags & REQ_SCHEME) != 0 {
-            push_key(&mut out, &mut first, "scheme");
-            push_json_escaped(&mut out, ctx.scheme);
-        }
-        if (self.req_flags & REQ_HOST) != 0 {
-            push_key(&mut out, &mut first, "host");
-            push_json_escaped(&mut out, ctx.host);
-        }
-        if (self.req_flags & REQ_PROTOCOL) != 0 {
-            push_key(&mut out, &mut first, "protocol");
-            push_json_escaped(&mut out, ctx.protocol);
-        }
-        if (self.req_flags & REQ_REFERER) != 0 {
-            push_key(&mut out, &mut first, "referer");
-            push_json_escaped(&mut out, ctx.referer);
-        }
-        if (self.req_flags & REQ_USER_AGENT) != 0 {
-            push_key(&mut out, &mut first, "user_agent");
-            push_json_escaped(&mut out, ctx.user_agent);
-        }
-        if (self.req_flags & REQ_REQUEST_ID) != 0
-            && let Some(req_id) = ctx.request_id
-        {
-            push_key(&mut out, &mut first, "request_id");
-            push_json_escaped(&mut out, req_id);
-        }
-        if (self.req_flags & REQ_TRACE_ID) != 0
-            && let Some(tc) = ctx.trace_context
-        {
-            push_key(&mut out, &mut first, "trace_id");
-            out.push('"');
-            push_hex_bytes(&mut out, &tc.trace_id);
-            out.push('"');
-        }
-        if (self.req_flags & REQ_SPAN_ID) != 0
-            && let Some(tc) = ctx.trace_context
-        {
-            push_key(&mut out, &mut first, "span_id");
-            out.push('"');
-            push_hex_bytes(&mut out, &tc.span_id);
-            out.push('"');
-        }
-        if (self.req_flags & REQ_HEADERS) != 0 {
-            push_key(&mut out, &mut first, "headers");
-            if let Some(hdrs) = ctx.request_headers {
-                self.push_headers_json(&mut out, hdrs);
-            } else {
-                out.push_str("{}");
-            }
-        }
-        if (self.req_flags & REQ_COOKIES) != 0 {
-            push_key(&mut out, &mut first, "cookies");
-            if let Some(hdrs) = ctx.request_headers {
-                self.push_request_cookies_json(&mut out, hdrs);
-            } else {
-                out.push_str("{}");
-            }
-        }
-        if (self.resp_flags & RESP_STATUS) != 0 {
-            push_key(&mut out, &mut first, "status");
-            let _ = write!(out, "{}", ctx.status);
-        }
-        if (self.resp_flags & RESP_BODY_SIZE) != 0 {
-            push_key(&mut out, &mut first, "body_size");
-            let _ = write!(out, "{}", ctx.response_bytes);
-        }
-        if (self.resp_flags & RESP_DURATION_MS) != 0 {
-            push_key(&mut out, &mut first, "duration_ms");
-            let _ = write!(out, "{:.3}", ctx.duration_micros as f64 / 1_000.0);
-        }
-        if (self.resp_flags & RESP_DURATION_US) != 0 {
-            push_key(&mut out, &mut first, "duration_us");
-            let _ = write!(out, "{}", ctx.duration_micros);
-        }
-        if (self.resp_flags & RESP_HEADERS) != 0 {
-            push_key(&mut out, &mut first, "response_headers");
-            if let Some(hdrs) = ctx.response_headers {
-                self.push_headers_json(&mut out, hdrs);
-            } else {
-                out.push_str("{}");
-            }
-        }
-        if (self.resp_flags & RESP_COOKIES) != 0 {
-            push_key(&mut out, &mut first, "response_cookies");
-            if let Some(hdrs) = ctx.response_headers {
-                self.push_response_cookies_json(&mut out, hdrs);
-            } else {
-                out.push_str("{}");
-            }
-        }
-
-        out.push('}');
-        out
+        self.format_structured_fields(ctx, true)
     }
 
     /// Format a structured single-line `key=value` text log record with configured fields and redactions.
     pub fn format_text(&self, ctx: &StructuredLogContext<'_>) -> String {
-        let mut out = String::with_capacity(256);
+        self.format_structured_fields(ctx, false)
+    }
+
+    fn format_structured_fields(&self, ctx: &StructuredLogContext<'_>, json: bool) -> String {
+        let mut out = String::with_capacity(if json { 320 } else { 256 });
+        if json {
+            out.push('{');
+        }
         let mut first = true;
         let push_key = |buf: &mut String, is_first: &mut bool, key: &str| {
             if !*is_first {
-                buf.push(' ');
+                buf.push(if json { ',' } else { ' ' });
             }
             *is_first = false;
-            buf.push_str(key);
-            buf.push('=');
+            if json {
+                buf.push('"');
+                buf.push_str(key);
+                buf.push_str("\":");
+            } else {
+                buf.push_str(key);
+                buf.push('=');
+            }
+        };
+        let push_str_val = |buf: &mut String, val: &str| {
+            if json {
+                push_json_escaped(buf, val);
+            } else {
+                push_token_escaped(buf, val);
+            }
+        };
+        let push_hex_val = |buf: &mut String, bytes: &[u8]| {
+            if json {
+                buf.push('"');
+                push_hex_bytes(buf, bytes);
+                buf.push('"');
+            } else {
+                push_hex_bytes(buf, bytes);
+            }
         };
 
-        if (self.req_flags & REQ_METHOD) != 0 {
-            push_key(&mut out, &mut first, "method");
-            push_token_escaped(&mut out, ctx.method);
-        }
-        if (self.req_flags & REQ_PATH) != 0 {
-            push_key(&mut out, &mut first, "path");
-            push_token_escaped(&mut out, ctx.path);
-        }
-        if (self.req_flags & REQ_QUERY) != 0 {
-            push_key(&mut out, &mut first, "query");
-            push_token_escaped(&mut out, ctx.query.unwrap_or(""));
-        }
-        if (self.req_flags & REQ_CLIENT_IP) != 0 {
-            push_key(&mut out, &mut first, "client_ip");
-            push_token_escaped(&mut out, ctx.client_ip);
-        }
-        if (self.req_flags & REQ_SCHEME) != 0 {
-            push_key(&mut out, &mut first, "scheme");
-            push_token_escaped(&mut out, ctx.scheme);
-        }
-        if (self.req_flags & REQ_HOST) != 0 {
-            push_key(&mut out, &mut first, "host");
-            push_token_escaped(&mut out, ctx.host);
-        }
-        if (self.req_flags & REQ_PROTOCOL) != 0 {
-            push_key(&mut out, &mut first, "protocol");
-            push_token_escaped(&mut out, ctx.protocol);
-        }
-        if (self.req_flags & REQ_REFERER) != 0 {
-            push_key(&mut out, &mut first, "referer");
-            push_token_escaped(&mut out, ctx.referer);
-        }
-        if (self.req_flags & REQ_USER_AGENT) != 0 {
-            push_key(&mut out, &mut first, "user_agent");
-            push_token_escaped(&mut out, ctx.user_agent);
+        for (flag, key, val) in [
+            (REQ_METHOD, "method", ctx.method),
+            (REQ_PATH, "path", ctx.path),
+            (REQ_QUERY, "query", ctx.query.unwrap_or("")),
+            (REQ_CLIENT_IP, "client_ip", ctx.client_ip),
+            (REQ_SCHEME, "scheme", ctx.scheme),
+            (REQ_HOST, "host", ctx.host),
+            (REQ_PROTOCOL, "protocol", ctx.protocol),
+            (REQ_REFERER, "referer", ctx.referer),
+            (REQ_USER_AGENT, "user_agent", ctx.user_agent),
+        ] {
+            if (self.req_flags & flag) != 0 {
+                push_key(&mut out, &mut first, key);
+                push_str_val(&mut out, val);
+            }
         }
         if (self.req_flags & REQ_REQUEST_ID) != 0
             && let Some(req_id) = ctx.request_id
         {
             push_key(&mut out, &mut first, "request_id");
-            push_token_escaped(&mut out, req_id);
+            push_str_val(&mut out, req_id);
         }
         if (self.req_flags & REQ_TRACE_ID) != 0
             && let Some(tc) = ctx.trace_context
         {
             push_key(&mut out, &mut first, "trace_id");
-            push_hex_bytes(&mut out, &tc.trace_id);
+            push_hex_val(&mut out, &tc.trace_id);
         }
         if (self.req_flags & REQ_SPAN_ID) != 0
             && let Some(tc) = ctx.trace_context
         {
             push_key(&mut out, &mut first, "span_id");
-            push_hex_bytes(&mut out, &tc.span_id);
+            push_hex_val(&mut out, &tc.span_id);
         }
         if (self.req_flags & REQ_HEADERS) != 0 {
             push_key(&mut out, &mut first, "headers");
@@ -562,7 +450,9 @@ impl CompiledRequestLogging {
                 out.push_str("{}");
             }
         }
-
+        if json {
+            out.push('}');
+        }
         out
     }
 
@@ -606,46 +496,39 @@ impl CompiledRequestLogging {
         out.push('}');
     }
 
+    fn push_redacted_cookie_pair(&self, out: &mut String, pair: &str) -> bool {
+        let Some((k, v)) = pair.split_once('=') else {
+            return false;
+        };
+        let cname = k.trim();
+        out.push_str(cname);
+        out.push('=');
+        out.push_str(if self.is_cookie_obfuscated(cname) {
+            &self.redacted_value
+        } else {
+            v.trim()
+        });
+        true
+    }
+
     fn push_redacted_cookie_header(&self, out: &mut String, raw: &str) {
         let mut first = true;
-        for segment in raw.split(';') {
-            let trimmed = segment.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
+        for trimmed in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             if !first {
                 out.push_str("; ");
             }
             first = false;
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let cname = k.trim();
-                out.push_str(cname);
-                out.push('=');
-                if self.is_cookie_obfuscated(cname) {
-                    out.push_str(&self.redacted_value);
-                } else {
-                    out.push_str(v.trim());
-                }
-            } else {
+            if !self.push_redacted_cookie_pair(out, trimmed) {
                 out.push_str(trimmed);
             }
         }
     }
 
     fn push_redacted_set_cookie_header(&self, out: &mut String, raw: &str) {
-        let (first_part, rest) = match raw.split_once(';') {
-            Some((head, tail)) => (head, Some(tail)),
-            None => (raw, None),
-        };
-        if let Some((k, v)) = first_part.split_once('=') {
-            let cname = k.trim();
-            out.push_str(cname);
-            out.push('=');
-            if self.is_cookie_obfuscated(cname) {
-                out.push_str(&self.redacted_value);
-            } else {
-                out.push_str(v.trim());
-            }
+        let (first_part, rest) = raw
+            .split_once(';')
+            .map_or((raw, None), |(h, t)| (h, Some(t)));
+        if self.push_redacted_cookie_pair(out, first_part) {
             if let Some(tail) = rest {
                 out.push(';');
                 out.push_str(tail);
@@ -655,32 +538,40 @@ impl CompiledRequestLogging {
         }
     }
 
+    fn push_cookie_kv_json(&self, out: &mut String, first: &mut bool, pair: &str) {
+        let Some((k, v)) = pair.split_once('=') else {
+            return;
+        };
+        let cname = k.trim();
+        if cname.is_empty() {
+            return;
+        }
+        if !*first {
+            out.push(',');
+        }
+        *first = false;
+        push_json_escaped(out, cname);
+        out.push(':');
+        push_json_escaped(
+            out,
+            if self.is_cookie_obfuscated(cname) {
+                &self.redacted_value
+            } else {
+                v.trim()
+            },
+        );
+    }
+
     fn push_request_cookies_json(&self, out: &mut String, headers: &HeaderMap) {
         out.push('{');
         let mut first = true;
-        for val in headers.get_all(header::COOKIE) {
-            let Ok(raw) = val.to_str() else {
-                continue;
-            };
+        for raw in headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+        {
             for segment in raw.split(';') {
-                let trimmed = segment.trim();
-                if let Some((k, v)) = trimmed.split_once('=') {
-                    let cname = k.trim();
-                    if cname.is_empty() {
-                        continue;
-                    }
-                    if !first {
-                        out.push(',');
-                    }
-                    first = false;
-                    push_json_escaped(out, cname);
-                    out.push(':');
-                    if self.is_cookie_obfuscated(cname) {
-                        push_json_escaped(out, &self.redacted_value);
-                    } else {
-                        push_json_escaped(out, v.trim());
-                    }
-                }
+                self.push_cookie_kv_json(out, &mut first, segment.trim());
             }
         }
         out.push('}');
@@ -689,28 +580,13 @@ impl CompiledRequestLogging {
     fn push_response_cookies_json(&self, out: &mut String, headers: &HeaderMap) {
         out.push('{');
         let mut first = true;
-        for val in headers.get_all(header::SET_COOKIE) {
-            let Ok(raw) = val.to_str() else {
-                continue;
-            };
+        for raw in headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+        {
             let head = raw.split(';').next().unwrap_or(raw).trim();
-            if let Some((k, v)) = head.split_once('=') {
-                let cname = k.trim();
-                if cname.is_empty() {
-                    continue;
-                }
-                if !first {
-                    out.push(',');
-                }
-                first = false;
-                push_json_escaped(out, cname);
-                out.push(':');
-                if self.is_cookie_obfuscated(cname) {
-                    push_json_escaped(out, &self.redacted_value);
-                } else {
-                    push_json_escaped(out, v.trim());
-                }
-            }
+            self.push_cookie_kv_json(out, &mut first, head);
         }
         out.push('}');
     }

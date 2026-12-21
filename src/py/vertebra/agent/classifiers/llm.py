@@ -2,30 +2,21 @@
 
 import base64
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 
 from vertebra.agent.agents import AgentMessage
-from vertebra.agent.classifiers._parsing import (
-    parse_finite_float,
-    parse_optional_unit_float,
-    parse_probabilities,
-    parse_unit_float,
-)
+from vertebra.agent.classifiers._parsing import AsyncClassifierMixin, decode_answer_item
 from vertebra.agent.classifiers.types import (
     Answer,
     Binary,
-    BinaryAnswer,
     Choice,
-    ChoiceAnswer,
     ClassifierInput,
     ClassifierInputPart,
     ClassifierResponse,
     Question,
     RefusalAnswer,
-    ScoreAnswer,
     validate_questions,
 )
 from vertebra.agent.core.awaitables import aclose_quietly
@@ -49,7 +40,7 @@ _DEFAULT_SYSTEM_INSTRUCTION: str = (
 )
 
 
-class LLMClassifier:
+class LLMClassifier(AsyncClassifierMixin):
     """Fallback classifier backed by any ``ModelProvider`` or ``BatchedModelProvider`` implementation."""
 
     __slots__ = ("model", "provider", "system_instruction")
@@ -64,19 +55,6 @@ class LLMClassifier:
         self.provider = provider
         self.system_instruction = system_instruction
         self.model = model
-
-    async def __aenter__(self) -> Self:
-        """Enter the async context manager."""
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        """Exit the async context manager and run ``aclose``."""
-        await self.aclose()
 
     async def aclose(self) -> None:
         """No-op close hook because ``provider`` ownership remains with the caller."""
@@ -259,44 +237,4 @@ def _refuse_all(questions: Mapping[str, Question], *, reason: str, code: str) ->
 
 
 def _decode_question_answer(key: str, question: Question, raw_item: object) -> Answer:
-    if not isinstance(raw_item, Mapping):
-        return RefusalAnswer(reason=f"Missing or invalid answer for question '{key}'", code="missing_answer")
-    if raw_item.get("type") == "refusal":
-        reason_raw = raw_item.get("reason")
-        code_raw = raw_item.get("code")
-        return RefusalAnswer(
-            reason=str(reason_raw) if reason_raw is not None else "",
-            code=str(code_raw) if code_raw is not None else None,
-        )
-
-    confidence, confidence_ok = parse_optional_unit_float(raw_item.get("confidence"))
-    if not confidence_ok:
-        return RefusalAnswer(reason=f"Invalid confidence value for question '{key}'", code="invalid_confidence")
-
-    if isinstance(question, Choice):
-        choice_val = raw_item.get("choice")
-        if not isinstance(choice_val, str) or choice_val not in question.labels():
-            return RefusalAnswer(reason=f"Unknown choice label for question '{key}'", code="invalid_choice")
-        probabilities, probs_ok = parse_probabilities(raw_item.get("probabilities"))
-        if not probs_ok:
-            return RefusalAnswer(reason=f"Invalid probabilities for question '{key}'", code="invalid_probabilities")
-        return ChoiceAnswer(choice=choice_val, probabilities=probabilities, confidence=confidence)
-
-    if isinstance(question, Binary):
-        prob, prob_ok = parse_unit_float(raw_item.get("probability"))
-        if not prob_ok or prob is None:
-            return RefusalAnswer(reason=f"Invalid probability for binary question '{key}'", code="invalid_probability")
-        return BinaryAnswer(probability=prob, confidence=confidence)
-
-    score_val, score_ok = parse_finite_float(raw_item.get("score"))
-    if not score_ok or score_val is None:
-        return RefusalAnswer(reason=f"Invalid score for question '{key}'", code="invalid_score")
-    probabilities, probs_ok = parse_probabilities(raw_item.get("probabilities"))
-    if not probs_ok:
-        return RefusalAnswer(reason=f"Invalid probabilities for question '{key}'", code="invalid_probabilities")
-    return ScoreAnswer(
-        score=score_val,
-        probabilities=probabilities,
-        confidence=confidence,
-        legend=question.levels,
-    )
+    return decode_answer_item(key, question, raw_item)

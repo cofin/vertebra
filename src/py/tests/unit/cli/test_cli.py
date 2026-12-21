@@ -1,6 +1,9 @@
 """CLI smoke tests."""
 
 import importlib
+import os
+import stat
+import subprocess
 import sys
 import types
 from typing import TYPE_CHECKING, Any
@@ -11,6 +14,8 @@ from click.testing import CliRunner
 
 from vertebra import Vertebra
 from vertebra.cli import _build_cli, cli
+from vertebra.cli.launch import write_text_atomic
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -37,21 +42,26 @@ def test_cli_tree_enforces_no_single_command_groups_or_deep_nesting() -> None:
     allowed_nested_groups: frozenset[tuple[str, ...]] = frozenset({("ai", "models")})
     removed_top_level = {"flask", "security"}
     fresh_cli = _build_cli()
-    assert removed_top_level.isdisjoint(fresh_cli.commands.keys())
+    root_ctx = click.Context(fresh_cli, info_name="vtb")
+    top_names = set(fresh_cli.list_commands(root_ctx))
+    assert removed_top_level.isdisjoint(top_names)
 
-    def _audit(group: click.Group, path: tuple[str, ...]) -> None:
+    def _audit(group: click.Group, ctx: click.Context, path: tuple[str, ...]) -> None:
+        names = group.list_commands(ctx)
         if path:
-            assert len(group.commands) >= 2, f"Single-command CLI group is forbidden: {' '.join(path)}"
-        for name, cmd in group.commands.items():
+            assert len(names) >= 2, f"Single-command CLI group is forbidden: {' '.join(path)}"
+        for name in names:
+            cmd = group.get_command(ctx, name)
+            assert cmd is not None
             child_path = (*path, name)
             if isinstance(cmd, click.Group):
                 if len(child_path) > 1:
                     assert child_path in allowed_nested_groups, (
                         f"Unexpected nested CLI subgroup {' '.join(child_path)!r}; keep vtb shallow (PY-15)."
                     )
-                _audit(cmd, child_path)
+                _audit(cmd, click.Context(cmd, info_name=name, parent=ctx), child_path)
 
-    _audit(fresh_cli, ())
+    _audit(fresh_cli, root_ctx, ())
 
 
 def test_cli_version(runner: CliRunner) -> None:
@@ -762,3 +772,56 @@ def test_root_getattr_raises_actionable_vertebra_server_hint(monkeypatch: pytest
     monkeypatch.setitem(sys.modules, "vertebra.framework.app", None)
     with pytest.raises(ModuleNotFoundError, match=r"uv add vertebra-server"):
         vertebra.__getattr__("Vertebra")
+
+
+@pytest.mark.parametrize(
+    ("argv", "forbidden_modules"),
+    [
+        (["--version"], ("vertebra.cli.run", "vertebra.cli.convert", "vertebra.cli.doctor", "vertebra.cli.build")),
+        (["doctor", "--help"], ("vertebra.cli.run", "vertebra.cli.convert", "vertebra.cli.build")),
+        (["build", "--help"], ("vertebra.cli.run", "vertebra.cli.convert", "vertebra.cli.doctor")),
+    ],
+    ids=["version", "doctor-help", "build-help"],
+)
+def test_lazy_cli_startup_avoids_unrelated_subcommands_and_user_app(
+    tmp_path: "Path",
+    argv: list[str],
+    forbidden_modules: tuple[str, ...],
+) -> None:
+    """Verify fresh Python subprocess CLI invocations load subcommands lazily and skip user app.py."""
+    (tmp_path / "app.py").write_text("raise RuntimeError('user app must not be imported')\n", encoding="utf-8")
+    probe = (
+        "import json, sys\n"
+        "from click.testing import CliRunner\n"
+        "from vertebra.cli import cli\n"
+        f"res = CliRunner().invoke(cli, {argv!r})\n"
+        "print(json.dumps({'exit_code': res.exit_code, 'loaded': sorted(sys.modules.keys())}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = decode_json(proc.stdout.splitlines()[-1])
+    assert payload["exit_code"] == 0, proc.stdout + proc.stderr
+    loaded = set(payload["loaded"])
+    assert "app" not in loaded
+    for forbidden in forbidden_modules:
+        assert forbidden not in loaded, f"Unexpected eager import of {forbidden!r} for {argv!r}"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits are not enforced on Windows")
+@pytest.mark.parametrize("mode", [0o600, 0o644, 0o750])
+def test_write_text_atomic_preserves_existing_file_mode(tmp_path: "Path", mode: int) -> None:
+    """Verify write_text_atomic keeps existing target permission bits and leaves no temp files."""
+    target = tmp_path / "config.txt"
+    target.write_text("initial", encoding="utf-8")
+    target.chmod(mode)
+
+    write_text_atomic(target, "updated")
+
+    assert target.read_text(encoding="utf-8") == "updated"
+    assert stat.S_IMODE(target.stat().st_mode) == mode
+    assert list(tmp_path.glob(".config.txt.*.tmp")) == []

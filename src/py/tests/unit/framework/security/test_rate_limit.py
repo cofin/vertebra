@@ -11,6 +11,7 @@ import pytest
 from tests._support.http import status_route
 from vertebra._vertebra import Request, SharedCache
 from vertebra.cache import AsyncCacheStore
+from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
 from vertebra.framework import TooManyRequestsException
 from vertebra.framework.app import Vertebra
 from vertebra.framework.security import (
@@ -21,7 +22,14 @@ from vertebra.framework.security import (
     SecurityConfig,
     SecurityPlugin,
 )
-from vertebra.framework.security.rate_limit import CacheRateLimitStore, _hashed_bucket_key, resolve_rate_limit_store
+from vertebra.framework.security.rate_limit import (
+    CacheRateLimitStore,
+    KVRateLimitStore,
+    SQLSpecRateLimitStore,
+    _hashed_bucket_key,
+    resolve_rate_limit_store,
+)
+from vertebra.framework.stores import MemoryStore
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -387,3 +395,163 @@ async def test_cache_rate_limit_store_avoids_repeated_remaining_ttl_lookups(monk
         assert remaining_calls == [preseeded]
     finally:
         await store.aclose()
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_sqlspec_rate_limit_store_preformats_sql_and_uses_select_value(
+    is_async: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SQLSpecRateLimitStore caches DDL/upsert/purge SQL in __init__ and uses select_value on hit."""
+    now = [1000.0]
+    cfg: Any = (
+        SQLiteAsyncConfig(connection_config={"database": ":memory:"})
+        if is_async
+        else SQLiteSyncConfig(connection_config={"database": ":memory:"})
+    )
+    store = SQLSpecRateLimitStore(cfg, table_name="rl_buckets", clock=lambda: now[0])
+    assert store.ddl() is store.ddl()
+    assert "rl_buckets" in store._upsert_sql_cached
+    assert "rl_buckets" in store._purge_sql_cached
+    await store.create_table()
+
+    select_value_calls = 0
+    select_one_calls = 0
+    seen_upsert_sql: list[Any] = []
+    driver_cls = cfg.driver_type
+    real_select_value = driver_cls.select_value
+    real_select_one = driver_cls.select_one
+
+    if is_async:
+
+        async def _counting_select_value_async(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal select_value_calls
+            select_value_calls += 1
+            seen_upsert_sql.append(args[0])
+            return await real_select_value(self, *args, **kwargs)
+
+        async def _counting_select_one_async(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal select_one_calls
+            select_one_calls += 1
+            return await real_select_one(self, *args, **kwargs)
+
+        monkeypatch.setattr(driver_cls, "select_value", _counting_select_value_async)
+        monkeypatch.setattr(driver_cls, "select_one", _counting_select_one_async)
+    else:
+
+        def _counting_select_value_sync(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal select_value_calls
+            select_value_calls += 1
+            seen_upsert_sql.append(args[0])
+            return real_select_value(self, *args, **kwargs)
+
+        def _counting_select_one_sync(self: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal select_one_calls
+            select_one_calls += 1
+            return real_select_one(self, *args, **kwargs)
+
+        monkeypatch.setattr(driver_cls, "select_value", _counting_select_value_sync)
+        monkeypatch.setattr(driver_cls, "select_one", _counting_select_one_sync)
+
+    try:
+        d1 = await store.hit("client-a", limit=2, window_seconds=10.0)
+        d2 = await store.hit("client-a", limit=2, window_seconds=10.0)
+        d3 = await store.hit("client-a", limit=2, window_seconds=10.0)
+        assert d1.allowed is True
+        assert d2.allowed is True
+        assert d3.allowed is False
+        assert d3.retry_after is not None and d3.retry_after >= 1
+        assert select_value_calls == 3
+        assert select_one_calls == 0
+        assert all(sql is store._upsert_sql_cached for sql in seen_upsert_sql)
+
+        now[0] += 15.0
+        purged = await store.purge_expired()
+        assert purged == 1
+        d4 = await store.hit("client-a", limit=2, window_seconds=10.0)
+        assert d4.allowed is True
+        assert select_value_calls == 4
+    finally:
+        if is_async:
+            await cfg.close_pool()
+        else:
+            cfg.close_pool()
+
+
+async def test_kv_rate_limit_store_runs_disjoint_keys_concurrently_and_is_multiloop_safe() -> None:
+    """KVRateLimitStore overlaps disjoint keys in flight, serializes same-key hits, and works across loops."""
+
+    class _BarrierKVStore:
+        def __init__(self) -> None:
+            self._inner = MemoryStore()
+            self._entered = 0
+            self._both_in_flight = asyncio.Event()
+            self.gate_enabled = True
+
+        async def get(self, key: str, renew_for: Any = None) -> bytes | None:
+            if self.gate_enabled:
+                self._entered += 1
+                if self._entered >= 2:
+                    self._both_in_flight.set()
+                await asyncio.wait_for(self._both_in_flight.wait(), timeout=2.0)
+            return await self._inner.get(key, renew_for=renew_for)
+
+        async def set(self, key: str, value: str | bytes, expires_in: Any = None) -> None:
+            await self._inner.set(key, value, expires_in=expires_in)
+
+        async def delete(self, key: str) -> None:
+            await self._inner.delete(key)
+
+        async def delete_all(self) -> None:
+            await self._inner.delete_all()
+
+        async def exists(self, key: str) -> bool:
+            return await self._inner.exists(key)
+
+        async def expires_in(self, key: str) -> int | None:
+            return await self._inner.expires_in(key)
+
+    backend = _BarrierKVStore()
+    store = KVRateLimitStore(backend, clock=lambda: 1000.0)
+    d1, d2 = await asyncio.gather(
+        store.hit("k1", limit=2, window_seconds=60.0),
+        store.hit("k2", limit=2, window_seconds=60.0),
+    )
+    assert d1.allowed is True
+    assert d2.allowed is True
+
+    backend.gate_enabled = False
+    same_key_decisions = await asyncio.gather(
+        store.hit("same", limit=2, window_seconds=60.0),
+        store.hit("same", limit=2, window_seconds=60.0),
+        store.hit("same", limit=2, window_seconds=60.0),
+    )
+    assert sum(1 for item in same_key_decisions if item.allowed) == 2
+    assert sum(1 for item in same_key_decisions if not item.allowed) == 1
+
+    multiloop_store = KVRateLimitStore(MemoryStore(), clock=lambda: 1000.0)
+    r1 = await asyncio.to_thread(asyncio.run, multiloop_store.hit("ml", limit=2, window_seconds=60.0))
+    r2 = await asyncio.to_thread(asyncio.run, multiloop_store.hit("ml", limit=2, window_seconds=60.0))
+    r3 = await asyncio.to_thread(asyncio.run, multiloop_store.hit("ml", limit=2, window_seconds=60.0))
+    assert (r1.allowed, r2.allowed, r3.allowed) == (True, True, False)
+
+
+async def test_memory_rate_limit_store_bounded_heap_pruning_and_capacity_eviction() -> None:
+    """MemoryRateLimitStore prunes via heap heads, evicts earliest-expiring live key at capacity, and purges exact counts."""
+    now = [1000.0]
+    store = MemoryRateLimitStore(max_keys=5050, clock=lambda: now[0])
+    for idx in range(5000):
+        assert (await store.hit(f"live-{idx}", limit=5, window_seconds=600.0)).allowed is True
+    for idx in range(10):
+        assert (await store.hit(f"short-{idx}", limit=5, window_seconds=10.0)).allowed is True
+
+    now[0] = 1015.0
+    assert await store.purge_expired() == 10
+    assert len(store._buckets) == 5000
+
+    bounded = MemoryRateLimitStore(max_keys=2, clock=lambda: now[0])
+    await bounded.hit("earliest", limit=1, window_seconds=10.0)
+    await bounded.hit("later", limit=1, window_seconds=100.0)
+    await bounded.hit("newest", limit=1, window_seconds=100.0)
+    assert "earliest" not in bounded._buckets
+    assert set(bounded._buckets) == {"later", "newest"}

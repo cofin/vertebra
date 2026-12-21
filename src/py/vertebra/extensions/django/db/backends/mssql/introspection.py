@@ -3,13 +3,16 @@
 from collections import namedtuple
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.utils.module_loader import ensure_module
+from vertebra.extensions.django.db.backends._common import (
+    BaseDatabaseIntrospection,
+    TableInfo,
+    make_constraint_entry,
+)
+from vertebra.extensions.django.db.backends._common import FieldInfo as _BaseFieldInfo
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from typing import NamedTuple
-
-    from django.db.backends.base.introspection import BaseDatabaseIntrospection, TableInfo
 
     class FieldInfo(NamedTuple):
         """SQL Server column metadata extending Django's base ``FieldInfo`` with identity state."""
@@ -25,13 +28,15 @@ if TYPE_CHECKING:
         collation: Any
         is_identity: bool
 else:
-    _introspection_mod = ensure_module("django.db.backends.base.introspection", package="django")
-    BaseDatabaseIntrospection = _introspection_mod.BaseDatabaseIntrospection
-    _BaseFieldInfo = _introspection_mod.FieldInfo
     FieldInfo = namedtuple("FieldInfo", [*_BaseFieldInfo._fields, "is_identity"])  # noqa: PYI024
-    TableInfo = _introspection_mod.TableInfo
 
 __all__ = ("MSSQLIntrospection",)
+
+_IDENTITY_FIELD_MAP: dict[str, str] = {
+    "BigIntegerField": "BigAutoField",
+    "SmallIntegerField": "SmallAutoField",
+    "IntegerField": "AutoField",
+}
 
 
 class MSSQLIntrospection(BaseDatabaseIntrospection):
@@ -68,12 +73,7 @@ class MSSQLIntrospection(BaseDatabaseIntrospection):
         """Map SQL Server column types and identity metadata to Django field class names."""
         field_type = str(super().get_field_type(data_type, description))
         if getattr(description, "is_identity", False):
-            if field_type == "BigIntegerField":
-                return "BigAutoField"
-            if field_type == "SmallIntegerField":
-                return "SmallAutoField"
-            if field_type == "IntegerField":
-                return "AutoField"
+            return _IDENTITY_FIELD_MAP.get(field_type, field_type)
         return field_type
 
     def get_table_list(self, cursor: Any) -> list[TableInfo]:
@@ -98,31 +98,27 @@ class MSSQLIntrospection(BaseDatabaseIntrospection):
             "ORDER BY ic.ORDINAL_POSITION",
             [table_name],
         )
-        results: list[FieldInfo] = []
-        for row in cursor.fetchall():
-            max_len = None if row[2] == -1 else row[2]
-            results.append(
-                FieldInfo(
-                    name=row[0],
-                    type_code=cast("Any", str(row[1]).lower()),
-                    display_size=cast("Any", None),
-                    internal_size=cast("Any", max_len),
-                    precision=row[3],
-                    scale=row[4],
-                    null_ok=str(row[5]).upper() == "YES",
-                    default=row[6],
-                    collation=row[7],
-                    is_identity=bool(row[8]),
-                )
+        return [
+            FieldInfo(
+                name=row[0],
+                type_code=cast("Any", str(row[1]).lower()),
+                display_size=cast("Any", None),
+                internal_size=cast("Any", None if row[2] == -1 else row[2]),
+                precision=row[3],
+                scale=row[4],
+                null_ok=str(row[5]).upper() == "YES",
+                default=row[6],
+                collation=row[7],
+                is_identity=bool(row[8]),
             )
-        return results
+            for row in cursor.fetchall()
+        ]
 
     def get_sequences(self, cursor: Any, table_name: str, table_fields: "Iterable[Any]" = ()) -> list[Any]:
         """Return identity column descriptors from ``sys.identity_columns`` for ``table_name``."""
         _ = table_fields
         cursor.execute(
-            "SELECT ic.name "
-            "FROM sys.identity_columns ic "
+            "SELECT ic.name FROM sys.identity_columns ic "
             "JOIN sys.tables t ON t.object_id = ic.object_id "
             "WHERE SCHEMA_NAME(t.schema_id) = SCHEMA_NAME() AND t.name = %s",
             [table_name],
@@ -143,11 +139,14 @@ class MSSQLIntrospection(BaseDatabaseIntrospection):
             "ORDER BY fk.name, fkc.constraint_column_id",
             [table_name],
         )
-        relations: dict[str, tuple[str, str, Any]] = {}
-        for col_name, ref_col, ref_table, raw_delete_rule in cursor.fetchall():
-            delete_rule = str(raw_delete_rule or "NO_ACTION").replace("_", " ").upper()
-            relations[col_name] = (ref_col, ref_table, self.on_delete_types.get(delete_rule))
-        return relations
+        return {
+            col_name: (
+                ref_col,
+                ref_table,
+                self.on_delete_types.get(str(raw_rule or "NO_ACTION").replace("_", " ").upper()),
+            )
+            for col_name, ref_col, ref_table, raw_rule in cursor.fetchall()
+        }
 
     def get_constraints(self, cursor: Any, table_name: str) -> dict[str, Any]:
         """Return primary key, unique, foreign key, check, and index definitions for ``table_name``."""
@@ -156,10 +155,8 @@ class MSSQLIntrospection(BaseDatabaseIntrospection):
             "SELECT tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, kcu.COLUMN_NAME "
             "FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc "
             "LEFT JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu "
-            "ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME "
-            "AND tc.TABLE_NAME = kcu.TABLE_NAME "
-            "AND kcu.TABLE_SCHEMA = tc.TABLE_SCHEMA "
-            "AND kcu.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA "
+            "ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_NAME = kcu.TABLE_NAME "
+            "AND kcu.TABLE_SCHEMA = tc.TABLE_SCHEMA AND kcu.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA "
             "WHERE tc.TABLE_SCHEMA = SCHEMA_NAME() AND tc.TABLE_NAME = %s "
             "ORDER BY tc.CONSTRAINT_NAME, kcu.ORDINAL_POSITION",
             [table_name],
@@ -168,18 +165,14 @@ class MSSQLIntrospection(BaseDatabaseIntrospection):
             kind_upper = str(kind).upper()
             entry = constraints.setdefault(
                 name,
-                {
-                    "columns": [],
-                    "orders": [],
-                    "primary_key": kind_upper == "PRIMARY KEY",
-                    "unique": kind_upper in {"PRIMARY KEY", "UNIQUE"},
-                    "foreign_key": None,
-                    "check": kind_upper == "CHECK",
-                    "index": kind_upper in {"PRIMARY KEY", "UNIQUE"},
-                    "type": None,
-                    "definition": None,
-                    "options": None,
-                },
+                make_constraint_entry(
+                    primary_key=kind_upper == "PRIMARY KEY",
+                    unique=kind_upper in {"PRIMARY KEY", "UNIQUE"},
+                    check=kind_upper == "CHECK",
+                    index=kind_upper in {"PRIMARY KEY", "UNIQUE"},
+                    include_orders=True,
+                    include_type=True,
+                ),
             )
             if col_name is not None and col_name not in entry["columns"]:
                 entry["columns"].append(col_name)
@@ -217,18 +210,13 @@ class MSSQLIntrospection(BaseDatabaseIntrospection):
                 continue
             entry = constraints.setdefault(
                 idx_name,
-                {
-                    "columns": [],
-                    "orders": [],
-                    "primary_key": bool(is_primary_key),
-                    "unique": bool(is_unique),
-                    "foreign_key": None,
-                    "check": False,
-                    "index": True,
-                    "type": "idx",
-                    "definition": None,
-                    "options": None,
-                },
+                make_constraint_entry(
+                    primary_key=bool(is_primary_key),
+                    unique=bool(is_unique),
+                    index=True,
+                    constraint_type="idx",
+                    include_orders=True,
+                ),
             )
             entry["columns"].append(col_name)
             entry["orders"].append("DESC" if is_desc else "ASC")

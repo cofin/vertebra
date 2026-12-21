@@ -6,6 +6,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 from sqlalchemy import exc, text
 from sqlalchemy.engine import reflection
 
+from vertebra.extensions.sqlalchemy.dialects._base import (
+    _BaseReflectionMixin,
+    _inspect_driver_server_version,
+    _parse_version_tuple,
+)
 from vertebra.extensions.sqlalchemy.dialects.sybase.types import resolve_sybase_type
 
 if TYPE_CHECKING:
@@ -27,9 +32,22 @@ _SYBASE_VERSION_RE: Final[re.Pattern[str]] = re.compile(
 )
 _SYBASE_MAX_INDEX_KEYS: Final[int] = 31
 _SYBASE_MAX_FK_KEYS: Final[int] = 16
+_SYBASE_INDEX_COL_EXPRS: Final[str] = ", ".join(
+    f"index_col(o.name, i.indid, {pos}, u.uid)" for pos in range(1, _SYBASE_MAX_INDEX_KEYS + 1)
+)
+_SYBASE_INDEXES_STMT: Final = text(
+    "SELECT i.name, i.indid, i.status, i.keycnt, i.status2, "
+    f"{_SYBASE_INDEX_COL_EXPRS} "
+    "FROM sysindexes AS i "
+    "JOIN sysobjects AS o ON i.id = o.id "
+    "JOIN sysusers AS u ON o.uid = u.uid "
+    "WHERE u.uid = USER_ID(:schema_name) AND o.name = :table_name AND o.type IN ('U', 'V') "
+    "AND i.indid > 0 AND i.indid < 255 "
+    "ORDER BY i.indid"
+)
 
 
-class SybaseReflectionMixin:
+class SybaseReflectionMixin(_BaseReflectionMixin):
     """SAP ASE catalog reflection methods querying system catalog tables."""
 
     ischema_names: ClassVar[dict[str, Any]]
@@ -181,29 +199,14 @@ class SybaseReflectionMixin:
         schema: str | None = None,
         **kw: Any,
     ) -> "ReflectedPrimaryKeyConstraint":
-        """Reflect primary key constraint metadata from sysindexes and index_col."""
+        """Reflect primary key constraint metadata from sysindexes in a single batched query."""
         _ = kw
         schema_name = self._resolve_sybase_schema(connection, schema)
-        stmt = text(
-            "SELECT i.name, i.indid, i.status, i.keycnt "
-            "FROM sysindexes AS i "
-            "JOIN sysobjects AS o ON i.id = o.id "
-            "JOIN sysusers AS u ON o.uid = u.uid "
-            "WHERE u.name = :schema_name AND o.name = :table_name AND o.type IN ('U', 'V') "
-            "AND i.indid > 0 AND i.indid < 255 "
-            "ORDER BY i.indid"
-        )
-        rows = connection.execute(stmt, {"schema_name": schema_name, "table_name": table_name}).fetchall()
+        rows = self._load_table_indexes(connection, schema_name, table_name)
         for row in rows:
             status_bits = int(row[2] or 0)
             if status_bits & 2048:
-                cols = self._resolve_index_columns(
-                    connection,
-                    schema_name,
-                    table_name,
-                    int(row[1]),
-                    row[3],
-                )
+                cols = _extract_batched_index_columns(row)
                 return {
                     "constrained_columns": cols,
                     "name": str(row[0]).strip() if row[0] is not None else None,
@@ -302,19 +305,10 @@ class SybaseReflectionMixin:
         schema: str | None = None,
         **kw: Any,
     ) -> list["ReflectedIndex"]:
-        """Reflect non-primary-key index definitions from sysindexes and index_col."""
+        """Reflect non-primary-key index definitions from sysindexes in a single batched query."""
         _ = kw
         schema_name = self._resolve_sybase_schema(connection, schema)
-        stmt = text(
-            "SELECT i.name, i.indid, i.status, i.keycnt, i.status2 "
-            "FROM sysindexes AS i "
-            "JOIN sysobjects AS o ON i.id = o.id "
-            "JOIN sysusers AS u ON o.uid = u.uid "
-            "WHERE u.name = :schema_name AND o.name = :table_name AND o.type IN ('U', 'V') "
-            "AND i.indid > 0 AND i.indid < 255 "
-            "ORDER BY i.indid"
-        )
-        rows = connection.execute(stmt, {"schema_name": schema_name, "table_name": table_name}).fetchall()
+        rows = self._load_table_indexes(connection, schema_name, table_name)
         if not rows:
             if not self.has_table(connection, table_name, schema=schema):
                 self._raise_missing_table(schema, table_name)
@@ -326,13 +320,7 @@ class SybaseReflectionMixin:
             status2_bits = int(row[4] or 0)
             if status_bits & 2048:
                 continue
-            cols = self._resolve_index_columns(
-                connection,
-                schema_name,
-                table_name,
-                int(row[1]),
-                row[3],
-            )
+            cols = _extract_batched_index_columns(row)
             if not cols:
                 continue
             col_names: list[str | None] = list(cols)
@@ -354,19 +342,10 @@ class SybaseReflectionMixin:
         schema: str | None = None,
         **kw: Any,
     ) -> list["ReflectedUniqueConstraint"]:
-        """Reflect declarative UNIQUE constraints from sysindexes (status2 & 2) and index_col."""
+        """Reflect declarative UNIQUE constraints from sysindexes (status2 & 2) in a single batched query."""
         _ = kw
         schema_name = self._resolve_sybase_schema(connection, schema)
-        stmt = text(
-            "SELECT i.name, i.indid, i.status, i.keycnt, i.status2 "
-            "FROM sysindexes AS i "
-            "JOIN sysobjects AS o ON i.id = o.id "
-            "JOIN sysusers AS u ON o.uid = u.uid "
-            "WHERE u.name = :schema_name AND o.name = :table_name AND o.type IN ('U', 'V') "
-            "AND i.indid > 0 AND i.indid < 255 "
-            "ORDER BY i.indid"
-        )
-        rows = connection.execute(stmt, {"schema_name": schema_name, "table_name": table_name}).fetchall()
+        rows = self._load_table_indexes(connection, schema_name, table_name)
         if not rows:
             if not self.has_table(connection, table_name, schema=schema):
                 self._raise_missing_table(schema, table_name)
@@ -377,13 +356,7 @@ class SybaseReflectionMixin:
             status_bits = int(row[2] or 0)
             status2_bits = int(row[4] or 0)
             if (status2_bits & 2) and not (status_bits & 2048):
-                cols = self._resolve_index_columns(
-                    connection,
-                    schema_name,
-                    table_name,
-                    int(row[1]),
-                    row[3],
-                )
+                cols = _extract_batched_index_columns(row)
                 if cols:
                     uniques.append({"name": str(row[0]).strip(), "column_names": cols})
         return uniques
@@ -425,25 +398,9 @@ class SybaseReflectionMixin:
 
     def _get_server_version_info(self, connection: "Connection") -> tuple[int, ...]:
         """Resolve SAP ASE server version from driver metadata or SELECT @@version."""
-        raw_conn = getattr(getattr(connection, "connection", None), "dbapi_connection", None)
-        if raw_conn is not None:
-            get_driver_fn = getattr(self, "get_driver_connection", None)
-            driver_conn = get_driver_fn(raw_conn) if callable(get_driver_fn) else raw_conn
-            candidates = (
-                raw_conn,
-                driver_conn,
-                getattr(driver_conn, "driver", None),
-                getattr(driver_conn, "_driver", None),
-                getattr(driver_conn, "client", None),
-                getattr(driver_conn, "_client", None),
-            )
-            for candidate in candidates:
-                if candidate is None:
-                    continue
-                parsed = _parse_sybase_version(getattr(candidate, "server_version_info", None))
-                if parsed is not None:
-                    return parsed
-
+        driver_ver = _inspect_driver_server_version(connection, _parse_sybase_version, dialect=self)
+        if driver_ver is not None:
+            return driver_ver
         try:
             raw_version = connection.exec_driver_sql("SELECT @@version").scalar()
         except (exc.SQLAlchemyError, RuntimeError, NotImplementedError, TypeError, ValueError):
@@ -466,57 +423,37 @@ class SybaseReflectionMixin:
         default_schema = getattr(self, "default_schema_name", None) or self._get_default_schema_name(connection)
         return str(default_schema).strip() or "dbo"
 
-    def _raise_missing_table(self, schema: str | None, table_name: str) -> None:
-        qualified = f"{schema}.{table_name}" if schema else table_name
-        raise exc.NoSuchTableError(qualified)
-
-    def _resolve_index_columns(
+    def _load_table_indexes(
         self,
         connection: "Connection",
         schema_name: str,
         table_name: str,
-        indid: int,
-        keycnt: Any,
-    ) -> list[str]:
-        max_keys = (
-            min(keycnt, _SYBASE_MAX_INDEX_KEYS)
-            if isinstance(keycnt, int) and not isinstance(keycnt, bool) and keycnt > 0
-            else _SYBASE_MAX_INDEX_KEYS
+    ) -> list[Any]:
+        return list(
+            connection.execute(_SYBASE_INDEXES_STMT, {"schema_name": schema_name, "table_name": table_name}).fetchall()
         )
-        stmt = text("SELECT index_col(:table_name, :indid, :key_num, USER_ID(:schema_name))")
-        cols: list[str] = []
-        for pos in range(1, max_keys + 1):
-            col_name = connection.scalar(
-                stmt,
-                {"table_name": table_name, "indid": indid, "key_num": pos, "schema_name": schema_name},
-            )
-            if col_name is None:
-                break
-            cleaned = str(col_name).strip()
-            if not cleaned:
-                break
-            cols.append(cleaned)
-        return cols
+
+
+def _extract_batched_index_columns(row: Any) -> list[str]:
+    keycnt = row[3]
+    max_keys = (
+        min(keycnt, _SYBASE_MAX_INDEX_KEYS)
+        if isinstance(keycnt, int) and not isinstance(keycnt, bool) and keycnt > 0
+        else _SYBASE_MAX_INDEX_KEYS
+    )
+    cols: list[str] = []
+    for raw_col in row[5 : 5 + max_keys]:
+        if raw_col is None:
+            break
+        cleaned = str(raw_col).strip()
+        if not cleaned:
+            break
+        cols.append(cleaned)
+    return cols
 
 
 def _parse_sybase_version(raw: Any) -> tuple[int, ...] | None:
-    if raw is None:
-        return None
-    if isinstance(raw, (tuple, list)):
-        parts: list[int] = []
-        for item in raw:
-            if isinstance(item, int) and not isinstance(item, bool):
-                parts.append(item)
-            elif isinstance(item, str) and item.strip().isdigit():
-                parts.append(int(item.strip()))
-            else:
-                return None
-        return tuple(parts) if parts else None
-    text_val = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)
-    match = _SYBASE_VERSION_RE.search(text_val.strip())
-    if match is None:
-        return None
-    return tuple(int(group) for group in match.groups() if group is not None)
+    return _parse_version_tuple(raw, _SYBASE_VERSION_RE)
 
 
 def _parse_sybase_default(raw: Any) -> str | None:

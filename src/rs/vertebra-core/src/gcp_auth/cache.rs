@@ -9,9 +9,9 @@ use serde::Serialize;
 
 use super::source::{
     AdcCredentialFile, ParsedAdcSource, check_delegates_exclude_target,
-    check_not_self_impersonation, extract_impersonation_url_sa_slice, normalize_gcp_options,
-    parse_adc_source_value, parse_delegates_option, parse_scopes_option,
-    source_uses_loopback_endpoint,
+    check_not_self_impersonation, env_non_empty, extract_impersonation_url_sa_slice,
+    first_env_non_empty, normalize_gcp_options, parse_adc_source_value, parse_delegates_option,
+    parse_sa_key_path_or_json, parse_scopes_option, source_uses_loopback_endpoint, trim_opt_str,
 };
 use super::{
     DEFAULT_GCP_SCOPES, DEFAULT_IAM_ENDPOINT, DEFAULT_OAUTH_TOKEN_URI, DEFAULT_REFRESH_SKEW_MS,
@@ -30,6 +30,53 @@ pub(super) struct ServiceAccountJwtClaims<'a> {
     pub(super) aud: &'a str,
     pub(super) iat: u64,
     pub(super) exp: u64,
+}
+
+pub(super) fn sign_service_account_jwt(
+    key: &ServiceAccountKey,
+    aud: &str,
+    scope: Option<String>,
+    now_secs: u64,
+    err_label: &str,
+) -> Result<String, String> {
+    let claims = ServiceAccountJwtClaims {
+        iss: &key.client_email,
+        sub: &key.client_email,
+        scope,
+        aud,
+        iat: now_secs,
+        exp: now_secs + 3600,
+    };
+    let encoding_key = EncodingKey::from_rsa_pem(key.private_key_pem.as_bytes())
+        .map_err(|e| format!("invalid service account RSA private key PEM: {e}"))?;
+    let header = Header::new(Algorithm::RS256);
+    encode(&header, &claims, &encoding_key)
+        .map_err(|e| format!("failed to encode {err_label}: {e}"))
+}
+
+fn opt_trimmed(opts: &HashMap<String, String>, key: &str) -> Option<String> {
+    trim_opt_str(opts.get(key).map(String::as_str))
+}
+
+fn merge_impersonation_overrides(
+    mut adc_delegates: Vec<String>,
+    option_delegates: Vec<String>,
+    target_sa: &str,
+    adc_iam_endpoint: String,
+    adc_impersonation_url: Option<String>,
+    explicit_non_default_iam_endpoint: Option<String>,
+) -> Result<(Vec<String>, String, Option<String>), String> {
+    for delegate in option_delegates {
+        if !adc_delegates.contains(&delegate) {
+            adc_delegates.push(delegate);
+        }
+    }
+    check_delegates_exclude_target(&adc_delegates, target_sa)?;
+    let (iam_endpoint, impersonation_url) = match explicit_non_default_iam_endpoint {
+        Some(override_ep) => (override_ep, None),
+        None => (adc_iam_endpoint, adc_impersonation_url),
+    };
+    Ok((adc_delegates, iam_endpoint, impersonation_url))
 }
 
 struct CachedToken {
@@ -187,31 +234,13 @@ impl GcpTokenCache {
         let allow_ambient = opts
             .get("allow_ambient_adc")
             .is_none_or(|v| v != "false" && v != "0");
-        let quota_project_id = opts
-            .get("quota_project_id")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        let quota_project_id = opt_trimmed(&opts, "quota_project_id")
             .or_else(|| discover_ambient_quota_project(allow_ambient));
-        let target_service_account = opts
-            .get("target_service_account")
-            .or_else(|| opts.get("impersonate_service_account"))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        let target_service_account = opt_trimmed(&opts, "target_service_account")
+            .or_else(|| opt_trimmed(&opts, "impersonate_service_account"))
             .or_else(|| discover_ambient_impersonated_service_account(allow_ambient));
-        let universe_domain_override = opts
-            .get("universe_domain")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                if allow_ambient {
-                    std::env::var("GOOGLE_CLOUD_UNIVERSE_DOMAIN")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                } else {
-                    None
-                }
-            });
+        let universe_domain_override = opt_trimmed(&opts, "universe_domain")
+            .or_else(|| allow_ambient.then(|| env_non_empty("GOOGLE_CLOUD_UNIVERSE_DOMAIN"))?);
         let custom_scopes = parse_scopes_option(&opts);
         let fallback_scopes = || -> Vec<String> {
             let base = if default_scopes.is_empty() {
@@ -243,10 +272,7 @@ impl GcpTokenCache {
         let option_delegates = parse_delegates_option(&opts)?;
 
         let mut base_source: Option<GcpAuthSource> = None;
-        let mut resolved_project_id: Option<String> = opts
-            .get("project_id")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let mut resolved_project_id: Option<String> = opt_trimmed(&opts, "project_id");
         let mut explicit_credential_requested = false;
 
         let parse_adc_source_str = |raw: &str| -> Result<ParsedAdcSource, String> {
@@ -317,22 +343,11 @@ impl GcpTokenCache {
             .filter(|v| !v.trim().is_empty())
         {
             explicit_credential_requested = true;
-            let trimmed = sa_path_or_json.trim();
-            let sa_key = if trimmed.starts_with('{') {
-                parse_service_account_key_json(
-                    trimmed,
-                    quota_project_id.as_deref(),
-                    token_uri_override,
-                )
-            } else {
-                std::fs::read_to_string(trimmed).ok().and_then(|raw| {
-                    parse_service_account_key_json(
-                        &raw,
-                        quota_project_id.as_deref(),
-                        token_uri_override,
-                    )
-                })
-            }
+            let sa_key = parse_sa_key_path_or_json(
+                sa_path_or_json,
+                quota_project_id.as_deref(),
+                token_uri_override,
+            )
             .ok_or_else(|| "invalid service_account_path or service_account JSON".to_string())?;
             base_source = Some(GcpAuthSource::ServiceAccount {
                 key: sa_key,
@@ -447,20 +462,18 @@ impl GcpTokenCache {
                     }
                 }
             }
-            if base_source.is_none() && target_service_account.is_none() {
-                for env_var in ["GOOGLE_OAUTH_ACCESS_TOKEN", "CLOUDSDK_AUTH_ACCESS_TOKEN"] {
-                    if let Ok(tok) = std::env::var(env_var) {
-                        let trimmed = tok.trim();
-                        if !trimmed.is_empty() {
-                            base_source = Some(GcpAuthSource::Static {
-                                access_token: trimmed.to_string(),
-                                expires_at_unix_ms: None,
-                                quota_project_id: quota_project_id.clone(),
-                            });
-                            break;
-                        }
-                    }
-                }
+            if base_source.is_none()
+                && target_service_account.is_none()
+                && let Some(tok) = first_env_non_empty(&[
+                    "GOOGLE_OAUTH_ACCESS_TOKEN",
+                    "CLOUDSDK_AUTH_ACCESS_TOKEN",
+                ])
+            {
+                base_source = Some(GcpAuthSource::Static {
+                    access_token: tok,
+                    expires_at_unix_ms: None,
+                    quota_project_id: quota_project_id.clone(),
+                });
             }
             let allow_metadata_fallback = !opts
                 .get("use_metadata_server")
@@ -479,7 +492,7 @@ impl GcpTokenCache {
                     iam_endpoint: adc_iam_endpoint,
                     impersonation_url: adc_impersonation_url,
                     scopes: adc_scopes,
-                    delegates: mut adc_delegates,
+                    delegates: adc_delegates,
                     quota_project_id: adc_qp,
                     project_id: adc_project_id,
                 }) => {
@@ -488,18 +501,15 @@ impl GcpTokenCache {
                             "conflicting impersonation target_service_account '{target_sa}' does not match impersonated_service_account ADC target '{adc_target_sa}'"
                         ));
                     }
-                    for delegate in option_delegates {
-                        if !adc_delegates.contains(&delegate) {
-                            adc_delegates.push(delegate);
-                        }
-                    }
-                    check_delegates_exclude_target(&adc_delegates, &adc_target_sa)?;
-                    let (iam_endpoint, impersonation_url) =
-                        if let Some(override_ep) = explicit_non_default_iam_endpoint {
-                            (override_ep, None)
-                        } else {
-                            (adc_iam_endpoint, adc_impersonation_url)
-                        };
+                    let (delegates, iam_endpoint, impersonation_url) =
+                        merge_impersonation_overrides(
+                            adc_delegates,
+                            option_delegates,
+                            &adc_target_sa,
+                            adc_iam_endpoint,
+                            adc_impersonation_url,
+                            explicit_non_default_iam_endpoint,
+                        )?;
                     let merged_project_id = resolved_project_id.clone().or(adc_project_id);
                     if resolved_project_id.is_none() {
                         resolved_project_id = merged_project_id.clone();
@@ -510,7 +520,7 @@ impl GcpTokenCache {
                         iam_endpoint,
                         impersonation_url,
                         scopes: custom_scopes.unwrap_or(adc_scopes),
-                        delegates: adc_delegates,
+                        delegates,
                         quota_project_id: quota_project_id.or(adc_qp),
                         project_id: merged_project_id,
                     }
@@ -550,23 +560,19 @@ impl GcpTokenCache {
                     iam_endpoint: adc_iam_endpoint,
                     impersonation_url: adc_impersonation_url,
                     scopes,
-                    mut delegates,
+                    delegates,
                     quota_project_id: adc_qp,
                     project_id,
                 } = resolved
             {
-                for delegate in option_delegates {
-                    if !delegates.contains(&delegate) {
-                        delegates.push(delegate);
-                    }
-                }
-                check_delegates_exclude_target(&delegates, &target_service_account)?;
-                let (iam_endpoint, impersonation_url) =
-                    if let Some(override_ep) = explicit_non_default_iam_endpoint {
-                        (override_ep, None)
-                    } else {
-                        (adc_iam_endpoint, adc_impersonation_url)
-                    };
+                let (delegates, iam_endpoint, impersonation_url) = merge_impersonation_overrides(
+                    delegates,
+                    option_delegates,
+                    &target_service_account,
+                    adc_iam_endpoint,
+                    adc_impersonation_url,
+                    explicit_non_default_iam_endpoint,
+                )?;
                 GcpAuthSource::ImpersonatedServiceAccount {
                     base,
                     target_service_account,
@@ -644,54 +650,39 @@ impl GcpTokenCache {
     }
 
     pub fn effective_service_account_email(&self) -> Option<&str> {
-        match &self.source {
-            GcpAuthSource::ServiceAccount { key, .. } => Some(key.client_email.as_str()),
-            GcpAuthSource::ImpersonatedServiceAccount {
-                target_service_account,
-                ..
-            } => Some(target_service_account.as_str()),
-            GcpAuthSource::GcloudCli {
-                impersonate_service_account,
-                ..
-            } => impersonate_service_account.as_deref(),
-            GcpAuthSource::ExternalAccount {
-                service_account_impersonation_url: Some(url),
-                ..
-            } => extract_impersonation_url_sa_slice(url),
-            _ => None,
-        }
+        self.service_account_key()
+            .map(|key| key.client_email.as_str())
+            .or_else(|| self.target_service_account())
     }
 
     pub fn principal(&self) -> Option<&str> {
-        match &self.source {
-            GcpAuthSource::ServiceAccount { key, .. } => Some(key.client_email.as_str()),
-            GcpAuthSource::ImpersonatedServiceAccount {
-                target_service_account,
-                ..
-            } => Some(target_service_account.as_str()),
-            GcpAuthSource::MetadataServer {
-                service_account, ..
-            } => {
-                let trimmed = service_account.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
+        self.effective_service_account_email()
+            .or_else(|| match &self.source {
+                GcpAuthSource::MetadataServer {
+                    service_account, ..
+                } => {
+                    let trimmed = service_account.trim();
+                    (!trimmed.is_empty()).then_some(trimmed)
                 }
-            }
-            GcpAuthSource::GcloudCli {
-                impersonate_service_account,
-                ..
-            } => impersonate_service_account.as_deref(),
-            GcpAuthSource::ExternalAccount {
-                audience,
-                service_account_impersonation_url,
-                ..
-            } => service_account_impersonation_url
-                .as_deref()
-                .and_then(extract_impersonation_url_sa_slice)
-                .or(Some(audience.as_str())),
-            GcpAuthSource::Static { .. } | GcpAuthSource::AuthorizedUser { .. } => None,
+                GcpAuthSource::ExternalAccount { audience, .. } => Some(audience.as_str()),
+                _ => None,
+            })
+    }
+
+    /// Return `true` when this cache is backed directly or via impersonation by a static token.
+    pub fn is_static(&self) -> bool {
+        Self::source_is_static(&self.source)
+    }
+
+    fn source_is_static(source: &GcpAuthSource) -> bool {
+        match source {
+            GcpAuthSource::Static { .. } => true,
+            GcpAuthSource::ImpersonatedServiceAccount { base, .. } => Self::source_is_static(base),
+            GcpAuthSource::ServiceAccount { .. }
+            | GcpAuthSource::ExternalAccount { .. }
+            | GcpAuthSource::AuthorizedUser { .. }
+            | GcpAuthSource::MetadataServer { .. }
+            | GcpAuthSource::GcloudCli { .. } => false,
         }
     }
 
@@ -747,20 +738,13 @@ impl GcpTokenCache {
         if trimmed_aud.is_empty() {
             return Err("audience must not be empty".to_string());
         }
-        let now_secs = unix_now_ms() / 1_000;
-        let claims = ServiceAccountJwtClaims {
-            iss: &key.client_email,
-            sub: &key.client_email,
-            scope: None,
-            aud: trimmed_aud,
-            iat: now_secs,
-            exp: now_secs + 3600,
-        };
-        let encoding_key = EncodingKey::from_rsa_pem(key.private_key_pem.as_bytes())
-            .map_err(|e| format!("invalid service account RSA private key PEM: {e}"))?;
-        let header = Header::new(Algorithm::RS256);
-        encode(&header, &claims, &encoding_key)
-            .map_err(|e| format!("failed to encode audience JWT: {e}"))
+        sign_service_account_jwt(
+            key,
+            trimmed_aud,
+            None,
+            unix_now_ms() / 1_000,
+            "audience JWT",
+        )
     }
 
     pub fn generation(&self) -> u64 {

@@ -3,7 +3,7 @@
 import contextvars
 import inspect
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -61,7 +61,7 @@ def current_active_provider() -> Any:
 
 
 @contextmanager
-def bind_active_provider(provider: Any) -> Iterator[Any]:
+def bind_active_provider(provider: Any) -> Generator[Any]:
     """Bind ``provider`` to the active context so nested delegation tools inherit it."""
     token = _ACTIVE_PROVIDER.set(provider)
     try:

@@ -172,6 +172,7 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Vectorized batch API
     m.add_function(wrap_pyfunction!(transport::init_transport, m)?)?;
+    m.add_function(wrap_pyfunction!(transport::reset_transport_mode, m)?)?;
     m.add_function(wrap_pyfunction!(transport::get_batch, m)?)?;
     m.add_function(wrap_pyfunction!(transport::submit_batch_raw, m)?)?;
     m.add_function(wrap_pyfunction!(transport::max_stream_frame_payload, m)?)?;

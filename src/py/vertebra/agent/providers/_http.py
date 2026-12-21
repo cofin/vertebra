@@ -5,7 +5,7 @@ framing, and typed extraction; adapters await one `ProviderDeltaBatch` per wake 
 terminal `ProviderStreamSummary` into a usage delta and tool calls.
 """
 
-import math
+import threading
 from collections.abc import AsyncGenerator, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, Self
 from urllib.parse import urlsplit
@@ -17,6 +17,7 @@ from vertebra._vertebra import (
     ProviderStream,
     ProviderStreamSummary,
 )
+from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -56,23 +57,10 @@ type ProviderDialect = Literal[
 ]
 
 
-def _validate_positive_int(name: str, value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive integer")
-    return value
-
-
 def _validate_optional_timeout(timeout_s: object) -> float | None:
     if timeout_s is None:
         return None
-    if (
-        isinstance(timeout_s, bool)
-        or not isinstance(timeout_s, (int, float))
-        or not math.isfinite(timeout_s)
-        or timeout_s <= 0
-    ):
-        raise ValueError("timeout_s must be a finite positive number or None")
-    return float(timeout_s)
+    return require_positive_finite(timeout_s, "timeout_s")
 
 
 def normalized_origin(url: str) -> tuple[str, str, int | None] | None:
@@ -110,12 +98,13 @@ class ProviderTransport:
         timeout_s: float | None = None,
         max_hops: int = DEFAULT_MAX_HOPS,
     ) -> None:
-        self._max_frame_bytes = _validate_positive_int("max_frame_bytes", max_frame_bytes)
-        self._max_buffered_bytes = _validate_positive_int("max_buffered_bytes", max_buffered_bytes)
+        self._max_frame_bytes = require_positive_int(max_frame_bytes, "max_frame_bytes")
+        self._max_buffered_bytes = require_positive_int(max_buffered_bytes, "max_buffered_bytes")
         self._timeout_s = _validate_optional_timeout(timeout_s)
-        self.max_hops = _validate_positive_int("max_hops", max_hops)
+        self.max_hops = require_positive_int(max_hops, "max_hops")
         self._client = client
         self._owns_client = client is None
+        self._client_lock = threading.Lock()
 
     @property
     def max_frame_bytes(self) -> int:
@@ -143,9 +132,7 @@ class ProviderTransport:
         aws_sigv4: AWSSigV4 | None = None,
     ) -> ProviderStream:
         """POST a JSON model request and return its native stream."""
-        if self._client is None:
-            self._client = AsyncHttpClient(follow_redirects=False)
-        return self._client.provider_stream(
+        return self._ensure_client().provider_stream(
             url,
             headers={"Content-Type": "application/json", **headers},
             body=encode_json_bytes(payload),
@@ -168,11 +155,10 @@ class ProviderTransport:
     ) -> dict[str, Any]:
         """Send an HTTP request without following redirects and decode a JSON object response."""
         effective_timeout = self._timeout_s if timeout_s is None else _validate_optional_timeout(timeout_s)
-        if self._client is None:
-            self._client = AsyncHttpClient(follow_redirects=False)
+        client = self._ensure_client()
         request_headers = {"Content-Type": "application/json", **headers} if payload is not None else dict(headers)
         body = encode_json_bytes(payload) if payload is not None else None
-        response = await self._client.request(
+        response = await client.request(
             method,
             url,
             headers=request_headers,
@@ -194,8 +180,11 @@ class ProviderTransport:
 
     async def aclose(self) -> None:
         """Close an internally created client."""
-        if self._client is not None and self._owns_client:
-            client, self._client = self._client, None
+        with self._client_lock:
+            client = self._client if self._owns_client else None
+            if client is not None:
+                self._client = None
+        if client is not None:
             client.close()
 
     async def __aenter__(self) -> Self:
@@ -210,6 +199,16 @@ class ProviderTransport:
     ) -> None:
         """Close any owned client when exiting the async context manager."""
         await self.aclose()
+
+    def _ensure_client(self) -> AsyncHttpClient:
+        client = self._client
+        if client is not None:
+            return client
+        with self._client_lock:
+            if self._client is None:
+                self._client = AsyncHttpClient(follow_redirects=False)
+                self._owns_client = True
+            return self._client
 
 
 async def stream_batches(
@@ -238,7 +237,7 @@ async def stream_batches(
     current = stream
     needs_close = True
     try:
-        limit = _validate_positive_int("max_hops", max_hops)
+        limit = require_positive_int(max_hops, "max_hops")
         hops = 1
         while True:
             batch = await current.next_batch()

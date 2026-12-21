@@ -1,10 +1,7 @@
 """DuckDB task queue backend backed by native SQL queue stores with lazy schema initialization."""
 
 import os
-import time
-from typing import Any, Final, Self, cast
-
-import msgspec
+from typing import Any, Final, Self
 
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, SyncDuckDBDriver
 from vertebra.db.adapters.duckdb.config import DuckDBConfig
@@ -14,17 +11,9 @@ from vertebra.db.adapters.duckdb.queue import (
 )
 from vertebra.framework.queues.backends.sql import (
     _SqlQueueBackendBase,
-    envelope_to_queue_entry,
-    error_type_and_message,
     unpack_queue_settings,
 )
-from vertebra.framework.queues.base import (
-    DeadLetterEntry,
-    QueueBackendSettings,
-    QueueConfig,
-    TaskEnvelope,
-    make_claim_id,
-)
+from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 
@@ -80,24 +69,15 @@ CREATE TABLE IF NOT EXISTS vertebra_queue_unique_keys (
 """
 
 
-class DuckDBQueueBackend(_SqlQueueBackendBase):
+class DuckDBQueueBackend(_SqlQueueBackendBase[AsyncDuckDBQueueStore, SyncDuckDBQueueStore]):
     """DuckDB task queue backend over ``SyncDuckDBQueueStore`` and ``AsyncDuckDBQueueStore``."""
 
-    __slots__ = (
-        "_auto_create_schema",
-        "_claim_id",
-        "_config",
-        "_dsn",
-        "_duckdb_config",
-        "_owned_driver",
-        "_owned_sync_driver",
-        "_schema_ready",
-        "_store",
-        "_sync_store",
-    )
+    __slots__ = ("_dsn", "_duckdb_config", "_owned_sync_driver")
 
     _async_store_label = "AsyncDuckDBQueueStore"
     _sync_store_label = "SyncDuckDBQueueStore"
+    _default_nack_delay_seconds = 0.0
+    _pass_now_ms_to_promote = True
 
     def __init__(
         self,
@@ -112,22 +92,20 @@ class DuckDBQueueBackend(_SqlQueueBackendBase):
         auto_create_schema: bool = True,
     ) -> None:
         """Bind the DuckDB queue backend to a DSN, DuckDBConfig, driver, or pre-built queue store."""
-        queue_cfg, resolved_duckdb_cfg, resolved_dsn = _normalize_init_config(config, dsn, duckdb_config)
+        queue_cfg, resolved_duckdb_cfg, resolved_dsn = self._normalize_embedded_init_config(
+            config, dsn, duckdb_config, DuckDBConfig, lambda cfg: f"duckdb:///{cfg.resolved_path()}"
+        )
         unpacked_store, unpacked_sync_store, unpacked_driver, unpacked_sync_driver = unpack_queue_settings(
             queue_cfg, store, sync_store, driver, sync_driver
         )
-        self._config: QueueConfig | QueueBackendSettings = queue_cfg or QueueConfig(
-            backend_url=resolved_dsn or "duckdb:///:memory:"
+        self._init_base(
+            queue_cfg,
+            default_backend_url=resolved_dsn or "duckdb:///:memory:",
+            auto_create_schema=auto_create_schema,
         )
-        self._claim_id = make_claim_id(self._config.consumer_name)
-        self._auto_create_schema = bool(auto_create_schema)
-        self._schema_ready = not self._auto_create_schema
         self._dsn: str | None = resolved_dsn
         self._duckdb_config: DuckDBConfig | None = resolved_duckdb_cfg
-        self._owned_driver: AsyncDuckDBDriver | None = None
         self._owned_sync_driver: SyncDuckDBDriver | None = None
-        self._store: AsyncDuckDBQueueStore | None = None
-        self._sync_store: SyncDuckDBQueueStore | None = None
 
         if unpacked_store is not None or unpacked_sync_store is not None:
             self._bind_stores(unpacked_store, unpacked_sync_store)
@@ -144,11 +122,15 @@ class DuckDBQueueBackend(_SqlQueueBackendBase):
             self._duckdb_config = final_duckdb_cfg
             self._dsn = effective_dsn or f"duckdb:///{final_duckdb_cfg.resolved_path()}"
             async_drv = AsyncDuckDBDriver(final_duckdb_cfg)
-            sync_drv = SyncDuckDBDriver(final_duckdb_cfg, _client=async_drv._require_client().to_sync())
-            self._owned_driver = async_drv
-            self._owned_sync_driver = sync_drv
             self._store = AsyncDuckDBQueueStore(async_drv)
-            self._sync_store = SyncDuckDBQueueStore(sync_drv)
+            self._owns_store = True
+
+            def _make_sync_store() -> SyncDuckDBQueueStore:
+                sync_drv = SyncDuckDBDriver(final_duckdb_cfg, _client=async_drv._require_client().to_sync())
+                self._owned_sync_driver = sync_drv
+                return SyncDuckDBQueueStore(sync_drv)
+
+            self._sync_store_factory = _make_sync_store
 
     @classmethod
     def from_settings(
@@ -159,11 +141,7 @@ class DuckDBQueueBackend(_SqlQueueBackendBase):
         auto_create_schema: bool = True,
     ) -> Self:
         """Construct a ``DuckDBQueueBackend`` from ``QueueConfig`` or ``QueueBackendSettings``."""
-        return cls(
-            settings,
-            duckdb_config=duckdb_config,
-            auto_create_schema=auto_create_schema,
-        )
+        return cls(settings, duckdb_config=duckdb_config, auto_create_schema=auto_create_schema)
 
     @property
     def dsn(self) -> str | None:
@@ -175,108 +153,9 @@ class DuckDBQueueBackend(_SqlQueueBackendBase):
         """Resolved ``DuckDBConfig`` when constructed from config, DSN, or driver."""
         return self._duckdb_config
 
-    @property
-    def store(self) -> AsyncDuckDBQueueStore | None:
-        """Active asynchronous native DuckDB queue store, or ``None`` if unset."""
-        return self._store
-
-    @property
-    def sync_store(self) -> SyncDuckDBQueueStore | None:
-        """Active synchronous native DuckDB queue store, or ``None`` if unset."""
-        return self._sync_store
-
-    @property
-    def auto_create_schema(self) -> bool:
-        """Whether schema tables and indexes are lazily created on first operation."""
-        return self._auto_create_schema
-
-    async def ensure_schema(self) -> None:
-        """Ensure backing DuckDB queue tables and indexes exist."""
-        store = self._require_store()
-        ensure_fn = getattr(store, "ensure_schema", None)
-        if callable(ensure_fn):
-            await cast("Any", ensure_fn)()
-        self._schema_ready = True
-
-    def enqueue_sync(self, envelope: TaskEnvelope) -> TaskEnvelope:
-        """Enqueue a task envelope synchronously via the bound ``SyncDuckDBQueueStore``."""
-        sync_store = self._ensure_ready_sync()
-        assigned_id = sync_store.enqueue(envelope_to_queue_entry(envelope))
-        if assigned_id != envelope.task_id:
-            return msgspec.structs.replace(envelope, task_id=assigned_id)
-        return envelope
-
-    async def enqueue(self, envelope: TaskEnvelope) -> TaskEnvelope:
-        """Insert a task envelope into the backing DuckDB queue store."""
-        store = await self._ensure_ready()
-        assigned_id = await store.enqueue(envelope_to_queue_entry(envelope))
-        if assigned_id != envelope.task_id:
-            return msgspec.structs.replace(envelope, task_id=assigned_id)
-        return envelope
-
-    async def nack(
-        self,
-        envelope: TaskEnvelope,
-        *,
-        error: Exception | str,
-        delay_seconds: float | None = None,
-        send_to_dlq: bool = False,
-    ) -> DeadLetterEntry | None:
-        """Route a failed task to dead-letter storage or reschedule with backoff."""
-        store = await self._ensure_ready()
-        err_type, err_msg = error_type_and_message(error)
-        formatted_error = f"{err_type}: {err_msg}"
-        if send_to_dlq or envelope.attempt >= envelope.max_retries:
-            nacked = await store.nack(
-                envelope.task_id,
-                attempt=envelope.attempt,
-                error=formatted_error,
-                retry_delay_s=None,
-                worker_id=self._claim_id,
-            )
-            if not nacked:
-                return None
-            return DeadLetterEntry(
-                dlq_id=envelope.task_id,
-                envelope=envelope,
-                error_type=err_type,
-                error_message=err_msg,
-                failed_at=time.time(),
-            )
-        await store.nack(
-            envelope.task_id,
-            attempt=envelope.attempt,
-            error=formatted_error,
-            retry_delay_s=delay_seconds if delay_seconds is not None else 0.0,
-            worker_id=self._claim_id,
-        )
-        return None
-
-    async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
-        """Promote due scheduled jobs in the backing DuckDB queue store."""
-        store = await self._ensure_ready()
-        now_ms = int(now * 1000) if now is not None else None
-        return await store.promote_scheduled(limit=batch_size, now_ms=now_ms)
-
-    async def reap_stale(self, *, lease_seconds: float | None = None) -> int:
-        """Reap abandoned in-flight claims back to ready or dead-letter status."""
-        store = await self._ensure_ready()
-        effective_lease = lease_seconds if lease_seconds is not None else self._config.visibility_timeout_seconds
-        return await store.reap_stale(lease_seconds=effective_lease)
-
-    async def release_lease(self, lease_key: str, owner_id: str) -> bool:
-        """Release a held cron leader lease matching ``owner_id``."""
-        store = await self._ensure_ready()
-        return await store.release_lease(lease_key, owner_id=owner_id)
-
-    async def close(self) -> None:
-        """Close the DuckDB driver owned by this backend, leaving caller-owned resources open."""
-        owned = self._owned_driver
+    def _close_owned_sync_store(self) -> None:
         owned_sync = self._owned_sync_driver
-        self._owned_driver = None
         self._owned_sync_driver = None
-        if owned is not None:
-            await owned.close()
         if owned_sync is not None:
             owned_sync._closed = True
             owned_sync._bind_client(None)
@@ -337,42 +216,6 @@ class DuckDBQueueBackend(_SqlQueueBackendBase):
             if client is not None and hasattr(client, "to_async"):
                 async_drv = AsyncDuckDBDriver(sync_driver.config, _client=client.to_async())
                 self._store = AsyncDuckDBQueueStore(async_drv)
-
-    async def _ensure_ready(self) -> AsyncDuckDBQueueStore:
-        store = cast("AsyncDuckDBQueueStore", self._require_store())
-        if not self._schema_ready:
-            ensure_fn = getattr(store, "ensure_schema", None)
-            if callable(ensure_fn):
-                await cast("Any", ensure_fn)()
-            self._schema_ready = True
-        return store
-
-    def _ensure_ready_sync(self) -> SyncDuckDBQueueStore:
-        if self._sync_store is None:
-            msg = f"Synchronous enqueue requires a configured {self._sync_store_label}"
-            raise ImproperConfigurationError(msg)
-        if not self._schema_ready:
-            ensure_fn = getattr(self._sync_store, "ensure_schema", None)
-            if callable(ensure_fn):
-                ensure_fn()
-            self._schema_ready = True
-        return self._sync_store
-
-
-def _normalize_init_config(
-    config: QueueConfig | QueueBackendSettings | DuckDBConfig | str | os.PathLike[str] | None,
-    dsn: str | os.PathLike[str] | None,
-    duckdb_config: DuckDBConfig | None,
-) -> tuple[QueueConfig | QueueBackendSettings | None, DuckDBConfig | None, str | None]:
-    """Normalize positional config, DSN, and DuckDBConfig arguments into canonical components."""
-    resolved_dsn = os.fspath(dsn) if dsn is not None else None
-    resolved_duckdb_cfg = duckdb_config
-    if isinstance(config, DuckDBConfig):
-        resolved_duckdb_cfg = config
-        return None, resolved_duckdb_cfg, resolved_dsn or f"duckdb:///{config.resolved_path()}"
-    if isinstance(config, (str, os.PathLike)):
-        return None, resolved_duckdb_cfg, resolved_dsn or os.fspath(config)
-    return config, resolved_duckdb_cfg, resolved_dsn
 
 
 def _resolve_duckdb_config(dsn: str | None) -> DuckDBConfig:

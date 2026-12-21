@@ -310,7 +310,7 @@ impl MongoClientConfig {
             "compatible" => {}
             "strict" => {
                 return Err(MongoError::config(
-                    "tls_profile=\"strict\" is not supported by mongodb 3.10.2 because rustls::ClientConfig is constructed internally without protocol or key-exchange hooks",
+                    "tls_profile=\"strict\" is not supported by mongodb 3.11.0 because rustls::ClientConfig is constructed internally without protocol or key-exchange hooks",
                 ));
             }
             _ => {

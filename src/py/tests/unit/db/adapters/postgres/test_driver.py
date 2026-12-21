@@ -1,6 +1,7 @@
 """Unit and loopback tests for PostgreSQL sync/async drivers, facades, and timezones."""
 
 import asyncio
+import contextvars
 import gc
 import inspect
 import socket
@@ -9,10 +10,11 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, TypedDict
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import msgspec
 import pytest
@@ -1715,3 +1717,542 @@ async def test_postgres_pinned_and_unleased_cursor_contracts(
         assert broker.stats().total_released == 1
     finally:
         await settle(mode, driver.close())
+
+
+async def test_async_postgres_driver_isolates_tx_savepoint_and_tenant_state_per_task() -> None:
+    """Two concurrent tasks sharing one AsyncPostgreSQLDriver never observe each other's tx or tenant state."""
+
+    class _MultiSessionAsyncPool(FakeAsyncPostgresPool):
+        async def acquire(self) -> Any:
+            client = FakeAsyncPostgresClient(FakePostgresCluster(), release_hook=self._release_client)
+            self.active.append(client)
+            return client
+
+    cluster = FakePostgresCluster()
+    pool = _MultiSessionAsyncPool(cluster)
+    driver = AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
+    cfg = TenantScopeConfig(setting_name="app.tenant_id")
+
+    task_a_ready = asyncio.Event()
+    task_b_checked_tx_free = asyncio.Event()
+    task_b_in_tx = asyncio.Event()
+    release_all = asyncio.Event()
+
+    observed: dict[str, Any] = {}
+
+    async def worker_a() -> None:
+        async with AsyncTenantConnectionScope(driver, "tenant-a", cfg):
+            tenant_conn_a = driver._tenant_conn
+            assert tenant_conn_a is not None
+            await driver.begin()
+            sp_a = await driver.savepoint()
+            observed["a_tx_conn"] = driver._tx_conn
+            observed["a_tenant_conn"] = tenant_conn_a
+            observed["a_savepoints"] = list(driver._savepoint_tokens)
+            observed["a_context"] = dict(driver._session_context)
+            task_a_ready.set()
+            await asyncio.wait_for(release_all.wait(), timeout=5.0)
+            assert driver.in_transaction is True
+            assert driver._tx_conn is tenant_conn_a
+            assert driver._session_context == {"app.tenant_id": "tenant-a"}
+            assert driver._savepoint_tokens == [sp_a]
+            await driver.release_savepoint(sp_a)
+            await driver.commit()
+
+    async def worker_b() -> None:
+        await asyncio.wait_for(task_a_ready.wait(), timeout=5.0)
+        initial_in_tx = driver.in_transaction
+        assert initial_in_tx is False
+        initial_tx_conn = driver._tx_conn
+        assert initial_tx_conn is None
+        initial_tenant_conn = driver._tenant_conn
+        assert initial_tenant_conn is None
+        assert driver._state_var.get() is None
+        async with AsyncTenantConnectionScope(driver, "tenant-b", cfg):
+            tenant_conn_b = driver._tenant_conn
+            assert tenant_conn_b is not None
+            scoped_in_tx = driver.in_transaction
+            assert scoped_in_tx is False
+            scoped_tx_conn = driver._tx_conn
+            assert scoped_tx_conn is None
+            assert driver._session_context == {"app.tenant_id": "tenant-b"}
+            task_b_checked_tx_free.set()
+            await driver.begin()
+            sp_b = await driver.savepoint()
+            observed["b_tx_conn"] = driver._tx_conn
+            observed["b_tenant_conn"] = tenant_conn_b
+            observed["b_savepoints"] = list(driver._savepoint_tokens)
+            observed["b_context"] = dict(driver._session_context)
+            task_b_in_tx.set()
+            await asyncio.wait_for(release_all.wait(), timeout=5.0)
+            assert driver.in_transaction is True
+            assert driver._tx_conn is tenant_conn_b
+            assert driver._session_context == {"app.tenant_id": "tenant-b"}
+            assert driver._savepoint_tokens == [sp_b]
+            await driver.release_savepoint(sp_b)
+            await driver.commit()
+
+    async def read_only_worker() -> None:
+        await asyncio.wait_for(task_b_in_tx.wait(), timeout=5.0)
+        assert driver.in_transaction is False
+        assert driver._state_var.get() is None
+        assert await driver.select_value("SELECT 1") == 1
+        assert driver._state_var.get() is None
+
+    try:
+        t_a = asyncio.create_task(worker_a())
+        t_b = asyncio.create_task(worker_b())
+        t_ro = asyncio.create_task(read_only_worker())
+        await asyncio.wait_for(task_b_checked_tx_free.wait(), timeout=5.0)
+        await asyncio.wait_for(t_ro, timeout=5.0)
+        release_all.set()
+        await asyncio.wait_for(asyncio.gather(t_a, t_b), timeout=5.0)
+
+        assert observed["a_tx_conn"] is not observed["b_tx_conn"]
+        assert observed["a_tenant_conn"] is not observed["b_tenant_conn"]
+        assert observed["a_context"] == {"app.tenant_id": "tenant-a"}
+        assert observed["b_context"] == {"app.tenant_id": "tenant-b"}
+        assert observed["a_savepoints"] == [1]
+        assert observed["b_savepoints"] == [1]
+        assert len(pool.active) == 0
+    finally:
+        await driver.close()
+        assert driver._state_var.get() is None
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_select_routes_msgspec_struct_to_fetch_structs_and_falls_back(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`select(..., schema_type=T)` hydrates raw mismatch tuples once and never re-executes on TypeError."""
+
+    class StructRow(msgspec.Struct, frozen=True):
+        key: int
+
+    @dataclass(frozen=True)
+    class DataRow:
+        key: int
+
+    cluster = FakePostgresCluster()
+    pool_cls: Any = FakeSyncPostgresPool if mode == "sync" else FakeAsyncPostgresPool
+    driver_cls: Any = SyncPostgreSQLDriver if mode == "sync" else AsyncPostgreSQLDriver
+    recorder: Any = MagicMock if mode == "sync" else AsyncMock
+    pool = pool_cls(cluster, max_size=2)
+    driver = await settle(mode, driver_cls(PostgreSQLConfig(), pool=pool).connect())
+    try:
+        structs_spy = recorder(return_value=[StructRow(7)])
+        monkeypatch.setattr(pool, "fetch_structs", structs_spy)
+        assert await settle(mode, driver.select("SELECT 7 AS key", schema_type=StructRow)) == [StructRow(7)]
+        structs_spy.assert_called_once()
+        assert structs_spy.call_args.kwargs["return_raw_on_mismatch"] is True
+
+        fetch_rows_spy = recorder(return_value=([(7,)], ("key",)))
+        monkeypatch.setattr(pool, "fetch_rows", fetch_rows_spy)
+        assert await settle(mode, driver.select("SELECT 7 AS key", schema_type=DataRow)) == [DataRow(7)]
+        assert structs_spy.call_count == 1
+        fetch_rows_spy.assert_called_once()
+
+        mismatch_structs = recorder(return_value=([(7,)], ("key",)))
+        monkeypatch.setattr(pool, "fetch_structs", mismatch_structs)
+        assert await settle(mode, driver.select("SELECT 7 AS key", schema_type=StructRow)) == [StructRow(7)]
+        mismatch_structs.assert_called_once()
+        assert mismatch_structs.call_args.kwargs["return_raw_on_mismatch"] is True
+        assert fetch_rows_spy.call_count == 1
+
+        failing_structs = recorder(side_effect=TypeError("unsupported cell"))
+        monkeypatch.setattr(pool, "fetch_structs", failing_structs)
+        with pytest.raises(TypeError, match="unsupported cell"):
+            await settle(mode, driver.select("SELECT 7 AS key", schema_type=StructRow))
+        failing_structs.assert_called_once()
+        assert fetch_rows_spy.call_count == 1
+    finally:
+        await settle(mode, driver.close())
+        cluster.close()
+
+
+class _PgInnerStruct(msgspec.Struct, frozen=True):
+    x: int
+
+
+class _PgRenamedStruct(msgspec.Struct, frozen=True, rename="camel"):
+    item_id: int
+
+
+class _PgNestedStruct(msgspec.Struct, frozen=True):
+    inner: _PgInnerStruct
+
+
+class _PgStrictStruct(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    key: int
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("schema_type", "raw_result", "expected"),
+    [
+        pytest.param(_PgRenamedStruct, ([(7,)], ("itemId",)), [_PgRenamedStruct(item_id=7)], id="renamed"),
+        pytest.param(
+            _PgNestedStruct,
+            ([({"x": 3},)], ("inner",)),
+            [_PgNestedStruct(inner=_PgInnerStruct(x=3))],
+            id="nested",
+        ),
+        pytest.param(_PgStrictStruct, ([(9,)], ("key",)), [_PgStrictStruct(key=9)], id="forbid-unknown"),
+    ],
+)
+async def test_select_skips_fetch_structs_for_ineligible_schemas(
+    mode: Literal["sync", "async"],
+    schema_type: type[Any],
+    raw_result: tuple[list[tuple[Any, ...]], tuple[str, ...]],
+    expected: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Renamed, nested, and forbid_unknown_fields structs bypass native fetch_structs."""
+    cluster = FakePostgresCluster()
+    pool_cls: Any = FakeSyncPostgresPool if mode == "sync" else FakeAsyncPostgresPool
+    driver_cls: Any = SyncPostgreSQLDriver if mode == "sync" else AsyncPostgreSQLDriver
+    recorder: Any = MagicMock if mode == "sync" else AsyncMock
+    pool = pool_cls(cluster, max_size=2)
+    driver = await settle(mode, driver_cls(PostgreSQLConfig(), pool=pool).connect())
+    try:
+        structs_spy = recorder(side_effect=AssertionError("fetch_structs must not be called"))
+        rows_spy = recorder(return_value=raw_result)
+        monkeypatch.setattr(pool, "fetch_structs", structs_spy)
+        monkeypatch.setattr(pool, "fetch_rows", rows_spy)
+        assert await settle(mode, driver.select("SELECT 1", schema_type=schema_type)) == expected
+        structs_spy.assert_not_called()
+        rows_spy.assert_called_once()
+    finally:
+        await settle(mode, driver.close())
+        cluster.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_postgres_execute_with_description_list_names(mode: Literal["sync", "async"]) -> None:
+    """`execute_with_description` returns tuple column names by default and a list when `list_names=True`."""
+    cluster = FakePostgresCluster()
+    pool_cls: Any = FakeSyncPostgresPool if mode == "sync" else FakeAsyncPostgresPool
+    driver_cls: Any = SyncPostgreSQLDriver if mode == "sync" else AsyncPostgreSQLDriver
+    pool = pool_cls(cluster, max_size=2)
+    driver = await settle(mode, driver_cls(PostgreSQLConfig(), pool=pool).connect())
+    try:
+        rows, cols = await settle(mode, driver.execute_with_description("SELECT 1 AS id, 'a' AS label"))
+        assert rows == [(1, "a")]
+        assert cols == ("id", "label")
+        list_rows, list_cols = await settle(
+            mode, driver.execute_with_description("SELECT 1 AS id, 'a' AS label", list_names=True)
+        )
+        assert list_rows == [(1, "a")]
+        assert list_cols == ["id", "label"]
+    finally:
+        await settle(mode, driver.close())
+        cluster.close()
+
+
+async def test_postgres_session_state_child_task_cow_isolation() -> None:
+    """Child task session-state updates do not mutate the parent snapshot, and idle resets to None."""
+    cluster = FakePostgresCluster()
+    pool = FakeAsyncPostgresPool(cluster, max_size=4)
+    driver = await AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool).connect()
+    try:
+
+        async def _child_tx() -> None:
+            await driver.begin()
+            assert driver.in_transaction is True
+            await driver.rollback()
+            assert driver._state_var.get() is None
+
+        await asyncio.create_task(_child_tx())
+        assert driver.in_transaction is False
+        assert driver._state_var.get() is None
+
+        await driver.begin()
+        parent_state = driver._state_var.get()
+        assert parent_state is not None
+        assert parent_state.savepoint_tokens == ()
+
+        async def _child_savepoint() -> tuple[int, ...]:
+            token = await driver.savepoint()
+            child_state = driver._state_var.get()
+            assert child_state is not None
+            assert child_state is not parent_state
+            assert child_state.savepoint_tokens == (token,)
+            return child_state.savepoint_tokens
+
+        child_tokens = await asyncio.create_task(_child_savepoint())
+        assert len(child_tokens) == 1
+        assert driver._state_var.get() is parent_state
+        assert parent_state.savepoint_tokens == ()
+
+        await driver.rollback()
+        assert driver._state_var.get() is None
+    finally:
+        await driver.close()
+        cluster.close()
+
+
+def test_postgres_sync_cross_thread_cancel_and_cross_context_close() -> None:
+    """Sync cancel() and close() reach pinned transaction clients opened in another thread or context."""
+    cluster = FakePostgresCluster()
+    pool = FakeSyncPostgresPool(cluster, max_size=2)
+    driver = SyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool).connect()
+    pinned_holder: list[FakeSyncPostgresClient] = []
+    begun = threading.Event()
+    release = threading.Event()
+
+    def _open_tx() -> None:
+        driver.begin()
+        pinned_holder.append(pool.active[0])
+        begun.set()
+        release.wait(timeout=5.0)
+
+    worker = threading.Thread(target=_open_tx)
+    worker.start()
+    try:
+        assert begun.wait(timeout=5.0)
+        assert driver.in_transaction is False
+        pinned = pinned_holder[0]
+        assert bool(pinned.in_transaction) is True
+
+        driver.cancel()
+        assert pinned.cancel_calls == 1
+
+        driver.close()
+        assert bool(pinned.in_transaction) is False
+        assert pool.active == []
+        assert pool.closed is True
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+        cluster.close()
+
+
+async def test_postgres_async_cross_context_cancel_and_close() -> None:
+    """Async cancel() and close() reach pinned transaction clients opened in a sibling context."""
+    cluster = FakePostgresCluster()
+    pool = FakeAsyncPostgresPool(cluster, max_size=2)
+    driver = await AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool).connect()
+    try:
+        other_ctx = contextvars.copy_context()
+
+        async def _begin_in_other() -> FakeAsyncPostgresClient:
+            await driver.begin()
+            client: FakeAsyncPostgresClient = pool.active[0]
+            return client
+
+        pinned = await asyncio.create_task(_begin_in_other(), context=other_ctx)
+        assert driver.in_transaction is False
+        assert bool(pinned.in_transaction) is True
+
+        await driver.cancel()
+        assert pinned.cancel_calls == 1
+
+        await driver.close()
+        assert bool(pinned.in_transaction) is False
+        assert pool.active == []
+        assert pool.closed is True
+    finally:
+        cluster.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_postgres_commit_raises_interface_error_after_drain_or_cross_context_close(
+    mode: Literal["sync", "async"],
+) -> None:
+    """commit() raises InterfaceError when the pinned transaction was drained or closed from another context."""
+    cluster = FakePostgresCluster()
+    pool: Any = (
+        FakeSyncPostgresPool(cluster, max_size=2) if mode == "sync" else FakeAsyncPostgresPool(cluster, max_size=2)
+    )
+    driver_cls: Any = SyncPostgreSQLDriver if mode == "sync" else AsyncPostgreSQLDriver
+    driver: Any = await settle(mode, driver_cls(PostgreSQLConfig(), pool=pool).connect())
+    try:
+        await settle(mode, driver.commit())
+
+        await settle(mode, driver.begin())
+        drained_tx, _ = driver._drain_pinned_clients()
+        assert len(drained_tx) == 1
+        with pytest.raises(InterfaceError, match="closed or detached"):
+            await settle(mode, driver.commit())
+        await settle(mode, drained_tx[0][0].rollback())
+        await settle(mode, driver._release_pooled_client(drained_tx[0][0], evict=True))
+
+        other_ctx = contextvars.copy_context()
+        if mode == "sync":
+            other_ctx.run(driver.begin)
+            driver.close()
+            with pytest.raises(InterfaceError, match="closed or detached"):
+                other_ctx.run(driver.commit)
+        else:
+            await asyncio.create_task(driver.begin(), context=other_ctx)
+            await driver.close()
+            with pytest.raises(InterfaceError, match="closed or detached"):
+                await asyncio.create_task(driver.commit(), context=other_ctx)
+    finally:
+        await settle(mode, pool.close())
+        cluster.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("tenant_pinned", [False, True], ids=["owned", "tenant-pinned"])
+async def test_postgres_begin_rolls_back_and_evicts_when_closed_during_begin(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["sync", "async"],
+    tenant_pinned: bool,
+) -> None:
+    """begin() rolls back and evicts the connection if _closed flips while client.begin() executes."""
+    cluster = FakePostgresCluster()
+    pool: Any = (
+        FakeSyncPostgresPool(cluster, max_size=2) if mode == "sync" else FakeAsyncPostgresPool(cluster, max_size=2)
+    )
+    driver_cls: Any = SyncPostgreSQLDriver if mode == "sync" else AsyncPostgreSQLDriver
+    driver: Any = await settle(mode, driver_cls(PostgreSQLConfig(), pool=pool).connect())
+    rollbacks: list[Any] = []
+    evicted: list[Any] = []
+    try:
+        if tenant_pinned:
+            tenant_client = await settle(mode, driver._acquire_pool_client())
+            driver._update_session_state(tenant_conn=tenant_client)
+
+        if mode == "sync":
+            orig_begin = FakeSyncPostgresClient.begin
+            orig_rollback = FakeSyncPostgresClient.rollback
+            orig_evict = pool.evict
+
+            def _closing_begin(self: FakeSyncPostgresClient) -> None:
+                orig_begin(self)
+                driver._closed = True
+
+            def _spy_rollback(self: FakeSyncPostgresClient) -> None:
+                rollbacks.append(self)
+                orig_rollback(self)
+
+            def _spy_evict(client: FakeSyncPostgresClient) -> None:
+                evicted.append(client)
+                orig_evict(client)
+
+            monkeypatch.setattr(FakeSyncPostgresClient, "begin", _closing_begin)
+            monkeypatch.setattr(FakeSyncPostgresClient, "rollback", _spy_rollback)
+            monkeypatch.setattr(pool, "evict", _spy_evict)
+        else:
+            orig_abegin = FakeAsyncPostgresClient.begin
+            orig_arollback = FakeAsyncPostgresClient.rollback
+            orig_aevict = pool.evict
+
+            async def _closing_abegin(self: FakeAsyncPostgresClient) -> None:
+                await orig_abegin(self)
+                driver._closed = True
+
+            async def _spy_arollback(self: FakeAsyncPostgresClient) -> None:
+                rollbacks.append(self)
+                await orig_arollback(self)
+
+            async def _spy_aevict(client: FakeAsyncPostgresClient) -> None:
+                evicted.append(client)
+                await orig_aevict(client)
+
+            monkeypatch.setattr(FakeAsyncPostgresClient, "begin", _closing_abegin)
+            monkeypatch.setattr(FakeAsyncPostgresClient, "rollback", _spy_arollback)
+            monkeypatch.setattr(pool, "evict", _spy_aevict)
+
+        with pytest.raises(InterfaceError, match="closed"):
+            await settle(mode, driver.begin())
+
+        assert len(rollbacks) == 1
+        assert evicted == rollbacks
+        assert driver.in_transaction is False
+        assert not driver._pinned_tx_clients
+        assert not driver._pinned_tenant_clients
+        assert pool.active == []
+    finally:
+        await settle(mode, pool.close())
+        cluster.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_postgres_select_one_raw_json_mode_and_execute_with_description_list_names(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["sync", "async"],
+) -> None:
+    """select_one/select_one_or_none forward json_decode_mode='raw' and list_names=True works on fast and checked paths."""
+    cluster = FakePostgresCluster()
+    pool: Any = (
+        FakeSyncPostgresPool(cluster, max_size=2) if mode == "sync" else FakeAsyncPostgresPool(cluster, max_size=2)
+    )
+    driver_cls: Any = SyncPostgreSQLDriver if mode == "sync" else AsyncPostgreSQLDriver
+    driver: Any = await settle(mode, driver_cls(PostgreSQLConfig(), pool=pool).connect())
+    seen_kwargs: list[dict[str, Any]] = []
+    next_rows: list[list[tuple[Any, ...]]] = [[('{"a":1}',)]]
+    checked_calls = 0
+    try:
+        if mode == "sync":
+
+            def _fail_dicts(*_args: Any, **_kwargs: Any) -> Any:
+                raise AssertionError("fetch_dicts must not be called when json_decode_mode is passed")
+
+            def _fake_fetch_rows(_sql: str, _params: Any = (), **kwargs: Any) -> Any:
+                seen_kwargs.append(dict(kwargs))
+                names: list[str] | tuple[str, ...] = ["payload"] if kwargs.get("list_names") else ("payload",)
+                return (list(next_rows[0]), names)
+
+            orig_checked = SyncPostgreSQLDriver._single_call_checked
+
+            def _spy_checked(self: SyncPostgreSQLDriver, *args: Any, **kwargs: Any) -> Any:
+                nonlocal checked_calls
+                checked_calls += 1
+                return orig_checked(self, *args, **kwargs)
+
+            monkeypatch.setattr(pool, "fetch_dicts", _fail_dicts)
+            monkeypatch.setattr(pool, "fetch_rows", _fake_fetch_rows)
+            monkeypatch.setattr(SyncPostgreSQLDriver, "_single_call_checked", _spy_checked)
+        else:
+
+            async def _fail_adicts(*_args: Any, **_kwargs: Any) -> Any:
+                raise AssertionError("fetch_dicts must not be called when json_decode_mode is passed")
+
+            async def _fake_afetch_rows(_sql: str, _params: Any = (), **kwargs: Any) -> Any:
+                seen_kwargs.append(dict(kwargs))
+                names: list[str] | tuple[str, ...] = ["payload"] if kwargs.get("list_names") else ("payload",)
+                return (list(next_rows[0]), names)
+
+            orig_achecked = AsyncPostgreSQLDriver._single_call_checked
+
+            async def _spy_achecked(self: AsyncPostgreSQLDriver, *args: Any, **kwargs: Any) -> Any:
+                nonlocal checked_calls
+                checked_calls += 1
+                return await orig_achecked(self, *args, **kwargs)
+
+            monkeypatch.setattr(pool, "fetch_dicts", _fail_adicts)
+            monkeypatch.setattr(pool, "fetch_rows", _fake_afetch_rows)
+            monkeypatch.setattr(AsyncPostgreSQLDriver, "_single_call_checked", _spy_achecked)
+
+        assert await settle(mode, driver.select_one("SELECT payload", json_decode_mode="raw")) == {"payload": '{"a":1}'}
+        assert await settle(mode, driver.select_one_or_none("SELECT payload", json_decode_mode="raw")) == {
+            "payload": '{"a":1}'
+        }
+        next_rows[0] = []
+        assert await settle(mode, driver.select_one_or_none("SELECT payload", json_decode_mode="raw")) is None
+        assert [kw.get("json_decode_mode") for kw in seen_kwargs] == ["raw", "raw", "raw"]
+
+        seen_kwargs.clear()
+        checked_calls = 0
+        next_rows[0] = [(1,)]
+        assert driver._fast_pool is pool
+        fast_rows, fast_names = await settle(mode, driver.execute_with_description("SELECT 1", list_names=True))
+        assert fast_rows == [(1,)]
+        assert fast_names == ["payload"]
+        assert isinstance(fast_names, list)
+        assert checked_calls == 0
+        assert seen_kwargs[-1]["list_names"] is True
+
+        driver._fast_pool = None
+        checked_rows, checked_names = await settle(mode, driver.execute_with_description("SELECT 1", list_names=True))
+        assert checked_rows == [(1,)]
+        assert checked_names == ["payload"]
+        assert isinstance(checked_names, list)
+        assert checked_calls == 1
+        assert seen_kwargs[-1]["list_names"] is True
+    finally:
+        await settle(mode, driver.close())
+        cluster.close()

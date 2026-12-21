@@ -6,7 +6,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::shm::ShmRegion;
 
@@ -793,17 +793,28 @@ pub fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// Cosine similarity between two `f32` slices given a precomputed L2 norm for `a`.
+#[inline]
+pub fn cosine_similarity_with_norm_f32(a: &[f32], norm_a: f32, b: &[f32]) -> f32 {
+    if norm_a <= 0.0 || norm_a.is_nan() {
+        return 0.0;
+    }
+    let n = a.len().min(b.len());
+    let a = &a[..n];
+    let b = &b[..n];
+    let dot = dot_product_f32(a, b);
+    let nb = l2_norm_f32(b);
+    let denom = norm_a * nb;
+    if denom > 1e-12 { dot / denom } else { 0.0 }
+}
+
 /// Cosine similarity between two `f32` slices.
 #[inline]
 pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let a = &a[..n];
     let b = &b[..n];
-    let dot = dot_product_f32(a, b);
-    let na = l2_norm_f32(a);
-    let nb = l2_norm_f32(b);
-    let denom = na * nb;
-    if denom > 1e-12 { dot / denom } else { 0.0 }
+    cosine_similarity_with_norm_f32(a, l2_norm_f32(a), b)
 }
 
 /// Integer dot product over `i8` slices.
@@ -943,12 +954,19 @@ pub fn top_k_search(
         Float32Query::None
     };
 
+    let f32_query_norm =
+        if slab.dtype() == VectorDtype::Float32 && metric == SimilarityMetric::Cosine {
+            l2_norm_f32(f32_query.as_slice())
+        } else {
+            0.0
+        };
+
     let mut heap: BinaryHeap<MinScoreEntry> = BinaryHeap::with_capacity(k.min(slab.count()) + 1);
     for idx in 0..slab.count() {
         let score = match (slab.dtype(), metric) {
             (VectorDtype::Float32, SimilarityMetric::Cosine) => {
                 let row = slab.row_f32(idx)?;
-                cosine_similarity_f32(f32_query.as_slice(), row)
+                cosine_similarity_with_norm_f32(f32_query.as_slice(), f32_query_norm, row)
             }
             (VectorDtype::Float32, SimilarityMetric::Dot) => {
                 let row = slab.row_f32(idx)?;
@@ -1104,6 +1122,17 @@ pub fn splice_prefix_tokens(
     {
         out.push(eos);
     }
+}
+
+/// Compute 64-bit FNV-1a hash over ASCII-lowercased bytes in registers without allocation.
+#[inline]
+fn fnv1a_64_ascii_lowercase(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b.to_ascii_lowercase() as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if hash == 0 { 1 } else { hash }
 }
 
 /// Compute 64-bit FNV-1a hash for vector cache keys.
@@ -1307,8 +1336,9 @@ impl VectorCache {
             let ptr = self.slot_ptr(idx);
             // SAFETY: `ptr` is 64-byte aligned and points to a valid `VectorCacheSlotHeader`.
             let hdr = unsafe { &*(ptr as *const VectorCacheSlotHeader) };
-            // SAFETY: `ptr.add(64)` points to `self.dimensions` `f32` elements inside the slot.
-            let vec_ptr = unsafe { ptr.add(64) as *const f32 };
+            // SAFETY: `ptr` is 64-byte aligned, so `ptr.add(64)` is 4-byte aligned and points to
+            // `self.dimensions` `AtomicU32` words storing `f32` bit patterns inside the slot.
+            let vec_ptr = unsafe { ptr.add(64) as *const AtomicU32 };
 
             for _attempt in 0..4 {
                 let seq1 = hdr.seq.load(Ordering::Acquire);
@@ -1320,8 +1350,9 @@ impl VectorCache {
                     break;
                 }
                 for (i, item) in dst.iter_mut().enumerate() {
-                    // SAFETY: `i < self.dimensions`; volatile read pairs with the seqlock fence below.
-                    *item = unsafe { std::ptr::read_volatile(vec_ptr.add(i)) };
+                    // SAFETY: `i < self.dimensions`; relaxed atomic load pairs with the seqlock fence below.
+                    let bits = unsafe { (*vec_ptr.add(i)).load(Ordering::Relaxed) };
+                    *item = f32::from_bits(bits);
                 }
                 std::sync::atomic::fence(Ordering::Acquire);
                 let seq2 = hdr.seq.load(Ordering::Relaxed);
@@ -1368,8 +1399,9 @@ impl VectorCache {
         let ptr = self.slot_ptr(target_idx) as *mut u8;
         // SAFETY: `ptr` is 64-byte aligned and points to the target `VectorCacheSlotHeader`.
         let hdr = unsafe { &*(ptr as *const VectorCacheSlotHeader) };
-        // SAFETY: `ptr.add(64)` points to `self.dimensions` `f32` elements inside the target slot.
-        let vec_ptr = unsafe { ptr.add(64) as *mut f32 };
+        // SAFETY: `ptr` is 64-byte aligned, so `ptr.add(64)` is 4-byte aligned and points to
+        // `self.dimensions` `AtomicU32` words storing `f32` bit patterns inside the target slot.
+        let vec_ptr = unsafe { ptr.add(64) as *const AtomicU32 };
 
         loop {
             let cur = hdr.seq.load(Ordering::Acquire);
@@ -1382,6 +1414,9 @@ impl VectorCache {
                 .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
+                // Pair with readers' `fence(Acquire)` before `seq2` so relaxed payload
+                // stores cannot become visible ahead of the odd sequence on ARM64.
+                std::sync::atomic::fence(Ordering::Release);
                 hdr.key_hash.store(key_hash, Ordering::Relaxed);
                 let now_tick = self.tick.fetch_add(1, Ordering::Relaxed);
                 hdr.updated_tick.store(now_tick, Ordering::Relaxed);
@@ -1389,7 +1424,7 @@ impl VectorCache {
                     // SAFETY: Exclusive writer lock (`seq` is odd) guarantees no concurrent writer
                     // on `vec_ptr`, and `i < self.dimensions`.
                     unsafe {
-                        std::ptr::write_volatile(vec_ptr.add(i), val);
+                        (*vec_ptr.add(i)).store(val.to_bits(), Ordering::Relaxed);
                     }
                 }
                 hdr.seq.store(cur + 2, Ordering::Release);
@@ -1415,6 +1450,11 @@ impl VectorCache {
         if k == 0 {
             return Ok(Vec::new());
         }
+        let query_norm = if metric == SimilarityMetric::Cosine {
+            l2_norm_f32(query)
+        } else {
+            0.0
+        };
         let mut heap: BinaryHeap<MinScoreEntry> = BinaryHeap::with_capacity(k + 1);
         let mut row_buf = vec![0.0f32; self.dimensions];
 
@@ -1422,8 +1462,9 @@ impl VectorCache {
             let ptr = self.slot_ptr(idx);
             // SAFETY: `ptr` is 64-byte aligned and points to a valid `VectorCacheSlotHeader`.
             let hdr = unsafe { &*(ptr as *const VectorCacheSlotHeader) };
-            // SAFETY: `ptr.add(64)` points to `self.dimensions` `f32` elements inside the slot.
-            let vec_ptr = unsafe { ptr.add(64) as *const f32 };
+            // SAFETY: `ptr` is 64-byte aligned, so `ptr.add(64)` is 4-byte aligned and points to
+            // `self.dimensions` `AtomicU32` words storing `f32` bit patterns inside the slot.
+            let vec_ptr = unsafe { ptr.add(64) as *const AtomicU32 };
 
             let seq1 = hdr.seq.load(Ordering::Acquire);
             if seq1 == 0 || (seq1 & 1) == 1 {
@@ -1434,8 +1475,9 @@ impl VectorCache {
                 continue;
             }
             for (i, dst) in row_buf.iter_mut().enumerate() {
-                // SAFETY: `i < self.dimensions`; volatile read pairs with the seqlock fence below.
-                *dst = unsafe { std::ptr::read_volatile(vec_ptr.add(i)) };
+                // SAFETY: `i < self.dimensions`; relaxed atomic load pairs with the seqlock fence below.
+                let bits = unsafe { (*vec_ptr.add(i)).load(Ordering::Relaxed) };
+                *dst = f32::from_bits(bits);
             }
             std::sync::atomic::fence(Ordering::Acquire);
             let seq2 = hdr.seq.load(Ordering::Relaxed);
@@ -1444,7 +1486,9 @@ impl VectorCache {
             }
 
             let score = match metric {
-                SimilarityMetric::Cosine => cosine_similarity_f32(query, &row_buf),
+                SimilarityMetric::Cosine => {
+                    cosine_similarity_with_norm_f32(query, query_norm, &row_buf)
+                }
                 SimilarityMetric::Dot => dot_product_f32(query, &row_buf),
                 SimilarityMetric::Hamming => {
                     return Err("Hamming metric requires binary vectors".to_string());
@@ -1590,17 +1634,42 @@ impl StaticTextEmbedder {
             if token.is_empty() {
                 continue;
             }
-            let lower = token.to_ascii_lowercase();
             let row_idx = if let Some(ref map) = self.vocab {
-                if let Some(&idx) = map.get(&lower)
-                    && idx < vocab_len
-                {
-                    idx
+                if !token.bytes().any(|b| b.is_ascii_uppercase()) {
+                    if let Some(&idx) = map.get(token)
+                        && idx < vocab_len
+                    {
+                        idx
+                    } else {
+                        (fnv1a_64(token.as_bytes()) as usize) % vocab_len
+                    }
+                } else if token.len() <= 128 {
+                    let mut stack_buf = [0u8; 128];
+                    for (dst, &src) in stack_buf.iter_mut().zip(token.as_bytes()) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    // SAFETY: `token` is valid UTF-8 and `u8::to_ascii_lowercase` only maps
+                    // ASCII `A..=Z` to `a..=z`, preserving UTF-8 validity.
+                    let lower = unsafe { std::str::from_utf8_unchecked(&stack_buf[..token.len()]) };
+                    if let Some(&idx) = map.get(lower)
+                        && idx < vocab_len
+                    {
+                        idx
+                    } else {
+                        (fnv1a_64(lower.as_bytes()) as usize) % vocab_len
+                    }
                 } else {
-                    (fnv1a_64(lower.as_bytes()) as usize) % vocab_len
+                    let lower = token.to_ascii_lowercase();
+                    if let Some(&idx) = map.get(lower.as_str())
+                        && idx < vocab_len
+                    {
+                        idx
+                    } else {
+                        (fnv1a_64(lower.as_bytes()) as usize) % vocab_len
+                    }
                 }
             } else {
-                (fnv1a_64(lower.as_bytes()) as usize) % vocab_len
+                (fnv1a_64_ascii_lowercase(token.as_bytes()) as usize) % vocab_len
             };
             let row = self.weights.row_f32(row_idx)?;
             for (dst_val, &src_val) in out.iter_mut().zip(row[..target_dim].iter()) {
@@ -2110,5 +2179,170 @@ mod tests {
         assert!(VectorSlab::compute_layout(1, usize::MAX, VectorDtype::Float32, false).is_err());
         assert!(VectorCache::new_in_memory(usize::MAX, 4).is_err());
         assert!(VectorCache::new_in_memory(1, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn test_vector_cache_atomic_seqlock_concurrent_consistency() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let dims = 16;
+        let cache = Arc::new(VectorCache::new_in_memory(16, dims).expect("cache"));
+        let key = compute_vector_cache_key("m", "q", dims, VectorDtype::Float32, "concurrent");
+        cache.put(key, &vec![1.0f32; dims]).expect("seed");
+
+        let barrier = Arc::new(Barrier::new(5));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let cache_c = Arc::clone(&cache);
+            let barrier_c = Arc::clone(&barrier);
+            let stop_c = Arc::clone(&stop);
+            readers.push(thread::spawn(move || {
+                let mut buf = vec![0.0f32; dims];
+                barrier_c.wait();
+                while !stop_c.load(Ordering::Relaxed) {
+                    if cache_c.get_into(key, &mut buf) {
+                        let first = buf[0];
+                        assert!(
+                            buf.iter().all(|&v| v.to_bits() == first.to_bits()),
+                            "torn seqlock vector read: {buf:?}"
+                        );
+                    }
+                }
+            }));
+        }
+
+        barrier.wait();
+        for step in 1..=2000u32 {
+            let val = step as f32;
+            let vec_data = vec![val; dims];
+            cache.put(key, &vec_data).expect("put");
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in readers {
+            h.join().expect("reader thread panicked");
+        }
+
+        let matches = cache
+            .similarity_search(&vec![1.0f32; dims], 1, SimilarityMetric::Cosine)
+            .expect("similarity search");
+        assert_eq!(matches.len(), 1);
+    }
+
+    #[test]
+    fn cosine_threshold_applies_to_the_product_of_norms() {
+        let tiny = [1e-13_f32, 0.0];
+        let large = [-100.0, 0.0];
+        for (a, b) in [(&tiny, &large), (&large, &tiny)] {
+            assert!((cosine_similarity_f32(a, b) + 1.0).abs() < 1e-6);
+            assert!((cosine_similarity_with_norm_f32(a, l2_norm_f32(a), b) + 1.0).abs() < 1e-6);
+        }
+        assert_eq!(cosine_similarity_f32(&tiny, &tiny), 0.0);
+    }
+
+    #[test]
+    fn test_cosine_similarity_with_norm_and_hoisted_search_parity() {
+        let rows: [[f32; 4]; 4] = [
+            [1.0, 2.0, 3.0, 4.0],
+            [-1.0, 0.5, 2.0, -0.25],
+            [0.0, 0.0, 0.0, 0.0],
+            [3.0, 1.0, 0.5, 2.0],
+        ];
+        let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+        let slab = VectorSlab::from_f32_slice(&flat, 4, 4, false).expect("slab");
+        let cache = VectorCache::new_in_memory(16, 4).expect("cache");
+        for (i, row) in rows.iter().enumerate() {
+            cache.put((i as u64) + 100, row).expect("put");
+        }
+
+        // Zero-norm query must return 0.0 everywhere.
+        let zero_q = [0.0f32; 4];
+        assert_eq!(
+            cosine_similarity_with_norm_f32(&zero_q, l2_norm_f32(&zero_q), &rows[0]),
+            0.0
+        );
+        let zero_q_bytes: Vec<u8> = zero_q.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let zero_slab_matches =
+            top_k_search(&zero_q_bytes, &slab, SimilarityMetric::Cosine, 4).expect("zero slab");
+        assert!(zero_slab_matches.iter().all(|m| m.score == 0.0));
+        let zero_cache_matches = cache
+            .similarity_search(&zero_q, 4, SimilarityMetric::Cosine)
+            .expect("zero cache");
+        assert!(zero_cache_matches.iter().all(|m| m.score == 0.0));
+
+        // Non-zero query matches cosine_similarity_f32 within 1e-6 and preserves ranking.
+        let query = [0.5f32, 1.5, 2.5, 3.5];
+        let query_norm = l2_norm_f32(&query);
+        for row in &rows {
+            let expected = cosine_similarity_f32(&query, row);
+            let actual = cosine_similarity_with_norm_f32(&query, query_norm, row);
+            assert!((expected - actual).abs() < 1e-6);
+        }
+
+        let query_bytes: Vec<u8> = query.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let slab_matches =
+            top_k_search(&query_bytes, &slab, SimilarityMetric::Cosine, 4).expect("slab search");
+        assert_eq!(slab_matches.len(), 4);
+        assert_eq!(slab_matches[0].index, 0);
+        for m in &slab_matches {
+            let expected = cosine_similarity_f32(&query, &rows[m.index]);
+            assert!((m.score - expected).abs() < 1e-6);
+        }
+
+        let cache_matches = cache
+            .similarity_search(&query, 4, SimilarityMetric::Cosine)
+            .expect("cache search");
+        assert_eq!(cache_matches.len(), 4);
+        assert!((cache_matches[0].score - cosine_similarity_f32(&query, &rows[0])).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_static_text_embedder_zero_alloc_tokenization_parity() {
+        // 1. Vocab-less embedder: mixed-case ASCII, Unicode, and >128B tokens match lowercase.
+        let hash_embedder = StaticTextEmbedder::new(64, 8, 42).expect("embedder");
+        let long_upper = "A".repeat(200);
+        let long_lower = "a".repeat(200);
+        let mixed = format!("Hello WORLD Café NAÏVE 東京 {long_upper}");
+        let lower = format!("hello world Café NAÏVE 東京 {long_lower}");
+
+        let mut out_mixed = [0.0f32; 8];
+        let mut out_lower = [0.0f32; 8];
+        hash_embedder
+            .embed_text_into(&mixed, 8, &mut out_mixed)
+            .expect("embed mixed");
+        hash_embedder
+            .embed_text_into(&lower, 8, &mut out_lower)
+            .expect("embed lower");
+        assert_eq!(out_mixed, out_lower);
+
+        // 2. Vocab-backed embedder: ASCII <=128B, already-lowercase, Unicode, and >128B tokens.
+        let long_vocab_key = "z".repeat(160);
+        let mut vocab = HashMap::new();
+        vocab.insert("alpha".to_string(), 0);
+        vocab.insert("café".to_string(), 1);
+        vocab.insert(long_vocab_key.clone(), 2);
+        let weights = vec![
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0],
+            vec![0.0, 0.0, 0.0, 1.0],
+        ];
+        let vocab_embedder =
+            StaticTextEmbedder::from_vocab_and_weights(vocab, &weights).expect("vocab embedder");
+
+        let mut out_v1 = [0.0f32; 4];
+        let mut out_v2 = [0.0f32; 4];
+        let text_mixed = format!("ALPHA alpha Café {} OOVToken", "Z".repeat(160));
+        let text_lower = format!("alpha alpha café {long_vocab_key} oovtoken");
+        vocab_embedder
+            .embed_text_into(&text_mixed, 4, &mut out_v1)
+            .expect("vocab mixed");
+        vocab_embedder
+            .embed_text_into(&text_lower, 4, &mut out_v2)
+            .expect("vocab lower");
+        // Note: `to_ascii_lowercase` keeps `É`/`é` as-is (`Café` -> `café` because `C` is ASCII).
+        assert_eq!(out_v1, out_v2);
     }
 }

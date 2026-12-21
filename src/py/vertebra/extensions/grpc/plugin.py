@@ -67,32 +67,25 @@ class GrpcPlugin(InitPlugin):
             or not compression
             or bool(interceptors)
         ):
-            msg = (
+            raise ValueError(
                 "GrpcPlugin accepts either a GrpcServiceRegistry or "
                 "(max_message_bytes, jwks, auth_required, compression, interceptors), not both"
             )
-            raise ValueError(msg)
-        if isinstance(jwks, JWKSConfig):
-            resolved_verifier: JWKSVerifier | None = JWKSVerifier(jwks)
-            self._owns_jwks = True
+        self._owns_jwks = isinstance(jwks, JWKSConfig)
+        self._jwks_verifier: JWKSVerifier | None = JWKSVerifier(jwks) if isinstance(jwks, JWKSConfig) else jwks
+        if registry is not None:
+            self._registry = registry
+            if mount_prefix:
+                self._registry.set_mount_prefix(mount_prefix)
         else:
-            resolved_verifier = jwks
-            self._owns_jwks = False
-        self._jwks_verifier = resolved_verifier
-        self._registry = (
-            registry
-            if registry is not None
-            else GrpcServiceRegistry(
+            self._registry = GrpcServiceRegistry(
                 max_message_bytes=max_message_bytes,
-                jwks_verifier=resolved_verifier,
+                jwks_verifier=self._jwks_verifier,
                 auth_required=auth_required,
                 compression=compression,
                 interceptors=interceptors,
                 mount_prefix=mount_prefix or "",
             )
-        )
-        if registry is not None and mount_prefix:
-            self._registry.set_mount_prefix(mount_prefix)
         for handler in handlers:
             self._registry.register(handler)
         self._health_service: GrpcHealthService | None = register_health_service(self._registry) if health else None
@@ -122,16 +115,9 @@ class GrpcPlugin(InitPlugin):
         """Register ``GrpcServiceRegistry`` in state/DI, attach native routes, and schedule mounts."""
         app_config.state[self._state_key] = self._registry
         app_config.state["grpc_plugin"] = self
-        app_config.dependencies.setdefault(
-            GrpcServiceRegistry,
-            Provider.value(self._registry, key=GrpcServiceRegistry, scope="app"),
-        )
-        app_config.dependencies.setdefault(
-            self._state_key,
-            Provider.value(self._registry, key=self._state_key, scope="app"),
-        )
-        for route in self._routes:
-            app_config.route_handlers.append(route)
+        for key in (GrpcServiceRegistry, self._state_key):
+            app_config.dependencies.setdefault(key, Provider.value(self._registry, key=key, scope="app"))
+        app_config.route_handlers.extend(self._routes)
         if self._mount_prefix is not None:
             app_config.on_app_ready.append(self._mount_on_app)
         if self._health_service is not None:
@@ -141,17 +127,14 @@ class GrpcPlugin(InitPlugin):
         return app_config
 
     def _mount_on_app(self, app: "Vertebra") -> None:
-        """Mount the ``GrpcServiceRegistry`` ASGI dispatcher at the configured prefix."""
         if self._mount_prefix is not None:
             app.mount(self._mount_prefix, self._registry.handle_asgi, protocol="asgi")
 
     async def _shutdown_health(self) -> None:
-        """Notify ``NOT_SERVING`` and release all active health watchers during shutdown."""
         if self._health_service is not None:
             self._health_service.shutdown()
 
     async def _close_jwks(self) -> None:
-        """Close plugin-owned ``JWKSVerifier`` HTTP clients during shutdown."""
         if self._jwks_verifier is not None:
             self._jwks_verifier.close()
             await self._jwks_verifier.aclose()

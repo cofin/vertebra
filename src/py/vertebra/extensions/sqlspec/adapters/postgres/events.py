@@ -1,20 +1,14 @@
 """PostgreSQL event queue store and LISTEN/NOTIFY event backends over native notifications."""
 
-import asyncio
 import collections
-import contextlib
-import logging
-import threading
-import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlspec.extensions.events import (
     MAX_NOTIFY_BYTES,
     AsyncEventBackendProtocol,
-    BaseEventQueueStore,
     EventMessage,
     SyncEventBackendProtocol,
     decode_notify_payload,
@@ -22,7 +16,6 @@ from sqlspec.extensions.events import (
     fits_notify_payload,
     normalize_event_channel_name,
 )
-from sqlspec.migrations.schema import DropStatement, SchemaTarget, metadata_has_index
 
 from vertebra.db.adapters.postgres.notify import AsyncPostgresNotificationSource, SyncPostgresNotificationSource
 from vertebra.extensions.sqlspec.adapters.postgres.core import (
@@ -36,12 +29,15 @@ from vertebra.extensions.sqlspec.adapters.postgres.core import (
     postgres_storage_params_sql,
     validate_pg_table_name,
 )
-from vertebra.extensions.sqlspec.driver import _build_companion_index
+from vertebra.extensions.sqlspec.events import (
+    AdapterEventQueueStore,
+    _AsyncNotifyPumpMixin,
+    _SyncNotifyPumpMixin,
+    build_event_message_from_row,
+)
 from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
-    from sqlspec.extensions.litestar.store import CompanionIndex
-
     from vertebra.extensions.sqlspec.adapters.postgres.config import PostgresAsyncConfig, PostgresSyncConfig
 
 __all__ = (
@@ -50,38 +46,31 @@ __all__ = (
     "PostgresSyncEventsBackend",
 )
 
-_logger = logging.getLogger(__name__)
 
-
-class PostgresEventQueueStore(BaseEventQueueStore["PostgresSyncConfig | PostgresAsyncConfig"]):
+class PostgresEventQueueStore(AdapterEventQueueStore["PostgresSyncConfig | PostgresAsyncConfig"]):
     """PostgreSQL durable event queue store using JSONB and TIMESTAMPTZ columns."""
 
     __slots__ = ()
 
-    extension_config_options = BaseEventQueueStore.extension_config_options | frozenset(
-        {
-            "autovacuum_analyze_scale_factor",
-            "autovacuum_vacuum_scale_factor",
-            "fillfactor",
-            "listener_queue_capacity",
-        }
+    dialect: ClassVar[str] = "postgres"
+    extension_config_options = AdapterEventQueueStore.extension_config_options | frozenset(
+        {"autovacuum_analyze_scale_factor", "autovacuum_vacuum_scale_factor", "fillfactor", "listener_queue_capacity"}
     )
+    _column_types_spec: ClassVar[tuple[str, str, str]] = ("JSONB", "JSONB", "TIMESTAMPTZ")
+    _check_index_existence: ClassVar[bool] = True
+    _split_schema_target: ClassVar[bool] = True
 
     def create_statements(self) -> list[str]:
         """Build idempotent PostgreSQL DDL for the event queue table and partial pending index."""
         table_ref = pg_table_ref(self.table_name)
         table_sql = self._wrap_create_statement(
             f"CREATE TABLE IF NOT EXISTS {table_ref} ("
-            "event_id VARCHAR(64) PRIMARY KEY, "
-            "channel VARCHAR(128) NOT NULL, "
-            "payload_json JSONB NOT NULL, "
-            "metadata_json JSONB, "
+            "event_id VARCHAR(64) PRIMARY KEY, channel VARCHAR(128) NOT NULL, "
+            "payload_json JSONB NOT NULL, metadata_json JSONB, "
             "status VARCHAR(32) NOT NULL DEFAULT 'pending', "
             "available_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, "
-            "lease_expires_at TIMESTAMPTZ, "
-            "attempts INTEGER NOT NULL DEFAULT 0, "
-            "created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP"
-            ");",
+            "lease_expires_at TIMESTAMPTZ, attempts INTEGER NOT NULL DEFAULT 0, "
+            "created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP);",
             "table",
         )
         return [table_sql, self._index_ddl()]
@@ -89,72 +78,21 @@ class PostgresEventQueueStore(BaseEventQueueStore["PostgresSyncConfig | Postgres
     def drop_statements(self) -> list[str]:
         """Return PostgreSQL DROP statements for queue index and table."""
         table_ref = pg_table_ref(self.table_name)
-        idx_name = self._index_name()
-        return [f"DROP INDEX IF EXISTS {idx_name};", f"DROP TABLE IF EXISTS {table_ref};"]
-
-    def get_schema_targets(self) -> list[SchemaTarget]:
-        """Return ordered `SchemaTarget` definitions for the PostgreSQL event queue table."""
-        return [self._schema_target()]
-
-    def companion_index_statement(self) -> str:
-        """Return PostgreSQL partial pending-index DDL for the event queue table."""
-        return self._index_ddl()
-
-    def get_companion_indexes(self) -> "list[CompanionIndex]":
-        """Return companion partial index descriptors for the PostgreSQL event queue table."""
-        schema_name, bare_table = self._split_table_name()
-        return [
-            _build_companion_index(
-                name=self._index_name(),
-                table=bare_table,
-                schema=schema_name,
-                ddl=self.companion_index_statement(),
-            )
-        ]
-
-    def reconcile_companion_objects_sync(self, driver: Any) -> None:
-        """Create missing companion partial index on a synchronous driver without committing."""
-        for index in self.get_companion_indexes():
-            rows = driver.data_dictionary.get_indexes(driver, table=index.table, schema=index.schema)
-            if not metadata_has_index(rows, index.table, index.name, schema_name=index.schema):
-                driver.execute_script(index.ddl)
-
-    async def reconcile_companion_objects_async(self, driver: Any) -> None:
-        """Create missing companion partial index on an asynchronous driver without committing."""
-        for index in self.get_companion_indexes():
-            rows = await driver.data_dictionary.get_indexes(driver, table=index.table, schema=index.schema)
-            if not metadata_has_index(rows, index.table, index.name, schema_name=index.schema):
-                await driver.execute_script(index.ddl)
-
-    def downgrade_drops(self) -> list[DropStatement]:
-        """Return downgrade drop statements for the PostgreSQL event queue index and table."""
-        return [DropStatement(statement) for statement in self.drop_statements()]
+        return [f"DROP INDEX IF EXISTS {self._index_name()};", f"DROP TABLE IF EXISTS {table_ref};"]
 
     def _split_table_name(self) -> tuple[str | None, str]:
         parts = validate_pg_table_name(self.table_name)
-        if len(parts) == 2:
-            return parts[0], parts[1]
-        return None, parts[0]
-
-    def _column_types(self) -> tuple[str, str, str]:
-        return "JSONB", "JSONB", "TIMESTAMPTZ"
-
-    def _string_type(self, length: int) -> str:
-        return f"VARCHAR({length})"
+        return (parts[0], parts[1]) if len(parts) == 2 else (None, parts[0])
 
     def _index_name(self) -> str:
         return pg_index_name("idx", self.table_name, "channel_status")
 
     def _index_ddl(self) -> str:
         table_ref = pg_table_ref(self.table_name)
-        idx_name = self._index_name()
         return (
-            f"CREATE INDEX IF NOT EXISTS {idx_name} ON {table_ref} (channel, status, available_at) "
+            f"CREATE INDEX IF NOT EXISTS {self._index_name()} ON {table_ref} (channel, status, available_at) "
             "WHERE status = 'pending';"
         )
-
-    def _index_existence_target(self) -> tuple[str | None, str]:
-        return self._split_table_name()
 
     def _wrap_create_statement(self, statement: str, object_type: str) -> str:
         if object_type != "table":
@@ -166,42 +104,122 @@ class PostgresEventQueueStore(BaseEventQueueStore["PostgresSyncConfig | Postgres
             default_analyze_scale=0.02,
             include_autovacuum=True,
         )
-        if not tuning:
-            return statement
-        return f"{statement.rstrip(';')}{tuning};"
-
-    def _schema_target(self) -> SchemaTarget:
-        schema_name, bare_table = self._split_table_name()
-        return SchemaTarget.from_ddl(
-            bare_table,
-            self.create_statements()[0],
-            schema=schema_name,
-            dialect="postgres",
-        )
+        return f"{statement.rstrip(';')}{tuning};" if tuning else statement
 
 
-class PostgresSyncEventsBackend(SyncEventBackendProtocol):
-    """Synchronous PostgreSQL event backend combining LISTEN/NOTIFY with `EventQueueStore` spill."""
+class _PostgresEventsBackendBase:
+    """Shared state and pre-formatted SQL helpers for sync and async PostgreSQL event backends."""
 
     __slots__ = (
+        "_ack_sql",
         "_closed",
-        "_cond",
         "_config",
         "_owns_source",
-        "_pump_done",
-        "_pump_error",
-        "_pump_thread",
         "_queue",
-        "_raw_queues",
         "_source",
+        "_spill_insert_sql",
+        "_spill_lease_sql",
+        "_spill_select_sql",
         "_spilled_buffers",
         "_spilled_event_ids",
         "_subscribed",
         "_unacked",
     )
 
-    supports_sync: ClassVar[bool] = True
     backend_name: ClassVar[str] = "postgres_listen_notify"
+    _source: Any
+
+    def _init_pg_backend(self, config: Any, *, source: Any, queue: PostgresEventQueueStore | None) -> None:
+        self._config = config
+        self._source = source
+        self._owns_source = False
+        self._queue = queue or PostgresEventQueueStore(config)
+        self._subscribed: set[str] = set()
+        self._spilled_buffers: dict[str, collections.deque[EventMessage]] = collections.defaultdict(collections.deque)
+        self._spilled_event_ids: set[str] = set()
+        self._unacked: dict[str, tuple[str, EventMessage]] = {}
+        self._closed = False
+        table_ref = pg_table_ref(self._queue.table_name)
+        self._ack_sql = f"UPDATE {table_ref} SET status = 'acked' WHERE event_id = $1"
+        self._spill_insert_sql = (
+            f"INSERT INTO {table_ref} (event_id, channel, payload_json, metadata_json, status, available_at) "
+            "VALUES ($1, $2, $3::jsonb, $4::jsonb, 'pending', CURRENT_TIMESTAMP) ON CONFLICT (event_id) DO NOTHING"
+        )
+        self._spill_select_sql = (
+            "SELECT event_id, channel, payload_json, metadata_json, attempts, available_at, created_at "
+            f"FROM {table_ref} WHERE event_id = $1"
+        )
+        self._spill_lease_sql = f"UPDATE {table_ref} SET status = 'leased', attempts = attempts + 1 WHERE event_id = $1"
+
+    def _extract_notify_item(self, event: Any) -> tuple[str, Any]:
+        return (normalize_event_channel_name(event.channel) if event.channel else ""), event
+
+    def _prepare_publish(
+        self, channel: str, payload: dict[str, Any], metadata: dict[str, Any] | None
+    ) -> tuple[str, str, str | None]:
+        if self._closed:
+            msg = f"{type(self).__name__} has been shut down"
+            raise RuntimeError(msg)
+        norm_channel = normalize_event_channel_name(channel)
+        event_id = uuid.uuid4().hex
+        if fits_notify_payload(payload, metadata, event_id=event_id):
+            encoded = encode_notify_payload(event_id, payload, metadata)
+            if len(encoded) <= MAX_NOTIFY_BYTES:
+                return norm_channel, event_id, encoded
+        return norm_channel, event_id, None
+
+    def _pop_buffered_spilled(self, norm_channel: str) -> EventMessage | None:
+        buffered = self._spilled_buffers.get(norm_channel)
+        if not buffered:
+            return None
+        msg = buffered.popleft()
+        self._unacked[msg.event_id] = (norm_channel, msg)
+        return msg
+
+    def _record_dequeued(self, norm_channel: str, msg: EventMessage | None, *, spilled: bool) -> EventMessage | None:
+        if msg is None:
+            return None
+        if spilled:
+            self._spilled_event_ids.add(msg.event_id)
+        self._unacked[msg.event_id] = (norm_channel, msg)
+        return msg
+
+    def _begin_ack(self, event_id: str) -> bool:
+        was_unacked = self._unacked.pop(event_id, None) is not None
+        was_spilled = event_id in self._spilled_event_ids
+        self._spilled_event_ids.discard(event_id)
+        return not (was_unacked and not was_spilled)
+
+    def _finish_nack(self, event_id: str) -> None:
+        entry = self._unacked.pop(event_id, None)
+        if entry is None:
+            return
+        channel, msg = entry
+        msg.attempts += 1
+        self._spilled_buffers[channel].append(msg)
+
+    def _clear_pg_state(self) -> None:
+        self._unacked.clear()
+        self._spilled_buffers.clear()
+        self._spilled_event_ids.clear()
+
+    def _ensure_pg_source[SourceT](self, source_cls: Callable[[Any], SourceT]) -> SourceT:
+        if self._source is not None:
+            return cast("SourceT", self._source)
+        direct_cfg = self._config.derive_direct_config()
+        source = source_cls(direct_cfg._driver_cls(direct_cfg.driver_config))
+        self._source = source
+        self._owns_source = True
+        return source
+
+
+class PostgresSyncEventsBackend(_PostgresEventsBackendBase, _SyncNotifyPumpMixin, SyncEventBackendProtocol):
+    """Synchronous PostgreSQL event backend combining LISTEN/NOTIFY with `EventQueueStore` spill."""
+
+    __slots__ = ("_cond", "_pump_done", "_pump_error", "_pump_stop", "_pump_thread", "_raw_queues")
+
+    supports_sync: ClassVar[bool] = True
+    _pump_log_label: ClassVar[str] = "PostgreSQL sync event pump"
 
     def __init__(
         self,
@@ -211,37 +229,15 @@ class PostgresSyncEventsBackend(SyncEventBackendProtocol):
         queue: PostgresEventQueueStore | None = None,
     ) -> None:
         """Initialize the synchronous PostgreSQL LISTEN/NOTIFY + table-spill backend."""
-        self._config = config
-        self._source = source
-        self._owns_source = False
-        self._queue = queue or PostgresEventQueueStore(config)
-        self._subscribed: set[str] = set()
-        self._cond = threading.Condition()
-        self._raw_queues: dict[str, collections.deque[Any]] = collections.defaultdict(collections.deque)
-        self._pump_thread: threading.Thread | None = None
-        self._pump_done = False
-        self._pump_error: BaseException | None = None
-        self._spilled_buffers: dict[str, collections.deque[EventMessage]] = collections.defaultdict(collections.deque)
-        self._spilled_event_ids: set[str] = set()
-        self._unacked: dict[str, tuple[str, EventMessage]] = {}
-        self._closed = False
+        self._init_pg_backend(config, source=source, queue=queue)
+        self._init_sync_pump()
 
     def publish(self, channel: str, payload: dict[str, Any], metadata: dict[str, Any] | None = None) -> str:
         """Publish an event over `pg_notify`, spilling frames over `MAX_NOTIFY_BYTES` to `EventQueueStore`."""
-        if self._closed:
-            msg = "PostgresSyncEventsBackend has been shut down"
-            raise RuntimeError(msg)
-        norm_channel = normalize_event_channel_name(channel)
-        event_id = uuid.uuid4().hex
-        if (
-            fits_notify_payload(payload, metadata, event_id=event_id)
-            and len(encode_notify_payload(event_id, payload, metadata)) <= MAX_NOTIFY_BYTES
-        ):
-            encoded = encode_notify_payload(event_id, payload, metadata)
-        else:
+        norm_channel, event_id, encoded = self._prepare_publish(channel, payload, metadata)
+        if encoded is None:
             self._persist_spilled_row(event_id, norm_channel, payload, metadata)
             encoded = _encode_spill_wakeup(event_id)
-
         if self._source is not None:
             self._source.publish(norm_channel, encoded)
         else:
@@ -259,76 +255,30 @@ class PostgresSyncEventsBackend(SyncEventBackendProtocol):
         if self._closed:
             return None
         norm_channel = normalize_event_channel_name(channel)
-        buffered = self._spilled_buffers.get(norm_channel)
-        if buffered:
-            msg = buffered.popleft()
-            self._unacked[msg.event_id] = (norm_channel, msg)
-            return msg
-
+        buffered = self._pop_buffered_spilled(norm_channel)
+        if buffered is not None:
+            return buffered
         source = self._ensure_source()
         if norm_channel not in self._subscribed:
             source.subscribe([norm_channel])
             self._subscribed.add(norm_channel)
-
-        event: Any = None
-        with self._cond:
-            raw_q = self._raw_queues[norm_channel]
-            if raw_q:
-                event = raw_q.popleft()
-            else:
-                if self._pump_thread is None or not self._pump_thread.is_alive():
-                    self._pump_done = False
-                    self._pump_error = None
-                    self._pump_thread = threading.Thread(
-                        target=self._pump_sync_stream,
-                        args=(source,),
-                        daemon=True,
-                    )
-                    self._pump_thread.start()
-                if poll_interval <= 0:
-                    if not raw_q and not self._pump_done:
-                        self._cond.wait(timeout=0.01)
-                else:
-                    deadline = time.monotonic() + float(poll_interval)
-                    while not raw_q and not self._pump_done and not self._closed:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        self._cond.wait(timeout=remaining)
-                if self._pump_error is not None:
-                    err = self._pump_error
-                    self._pump_error = None
-                    raise err
-                if raw_q:
-                    event = raw_q.popleft()
+        event = self._pop_or_wait_sync_pump(source, norm_channel, poll_interval)
         if event is None:
             return None
-
-        raw_payload = event.payload
-        spill_id = _decode_spill_marker(raw_payload)
+        spill_id = _decode_spill_marker(event.payload)
         if spill_id is not None:
-            hydrated = self._hydrate_spilled_row(spill_id, norm_channel)
-            if hydrated is None:
-                return None
-            self._spilled_event_ids.add(hydrated.event_id)
-            self._unacked[hydrated.event_id] = (norm_channel, hydrated)
-            return hydrated
-
-        msg = _decode_pg_notify_event(event.channel or norm_channel, raw_payload)
-        self._unacked[msg.event_id] = (norm_channel, msg)
-        return msg
+            return self._record_dequeued(norm_channel, self._hydrate_spilled_row(spill_id, norm_channel), spilled=True)
+        return self._record_dequeued(
+            norm_channel, _decode_pg_notify_event(event.channel or norm_channel, event.payload), spilled=False
+        )
 
     def ack(self, event_id: str) -> None:
         """Acknowledge delivery of `event_id` and mark any spilled queue row acknowledged."""
-        was_unacked = self._unacked.pop(event_id, None) is not None
-        was_spilled = event_id in self._spilled_event_ids
-        self._spilled_event_ids.discard(event_id)
-        if was_unacked and not was_spilled:
+        if not self._begin_ack(event_id):
             return
-        table_ref = pg_table_ref(self._queue.table_name)
         try:
             with self._config.provide_session() as driver:
-                driver.execute(f"UPDATE {table_ref} SET status = 'acked' WHERE event_id = $1", event_id)
+                driver.execute(self._ack_sql, event_id)
                 driver.commit()
         except Exception as exc:
             if not is_pg_table_missing(exc):
@@ -336,53 +286,31 @@ class PostgresSyncEventsBackend(SyncEventBackendProtocol):
 
     def nack(self, event_id: str) -> None:
         """Return an unacknowledged message to the channel queue for immediate redelivery."""
-        entry = self._unacked.pop(event_id, None)
-        if entry is None:
-            return
-        channel, msg = entry
-        msg.attempts += 1
-        self._spilled_buffers[channel].append(msg)
+        self._finish_nack(event_id)
 
     def shutdown(self) -> None:
         """Close owned PostgreSQL notification listeners and clear buffered deliveries."""
         with self._cond:
             self._closed = True
+            self._pump_stop = True
             self._cond.notify_all()
         try:
             if self._source is not None and self._owns_source:
                 self._source.close()
         finally:
-            if self._pump_thread is not None and self._pump_thread.is_alive():
-                self._pump_thread.join(timeout=0.2)
+            self._join_and_clear_sync_pump()
             with self._cond:
-                self._pump_thread = None
-                self._raw_queues.clear()
-                self._unacked.clear()
-                self._spilled_buffers.clear()
-                self._spilled_event_ids.clear()
+                self._clear_pg_state()
 
     def _ensure_source(self) -> SyncPostgresNotificationSource:
-        if self._source is not None:
-            return self._source
-        direct_cfg = self._config.derive_direct_config()
-        driver_cls = direct_cfg._driver_cls
-        native_driver = driver_cls(direct_cfg.driver_config)
-        self._source = SyncPostgresNotificationSource(native_driver)
-        self._owns_source = True
-        return self._source
+        return self._ensure_pg_source(SyncPostgresNotificationSource)
 
     def _persist_spilled_row(
         self, event_id: str, channel: str, payload: dict[str, Any], metadata: dict[str, Any] | None
     ) -> None:
-        table_ref = pg_table_ref(self._queue.table_name)
-        sql = (
-            f"INSERT INTO {table_ref} (event_id, channel, payload_json, metadata_json, status, available_at) "
-            "VALUES ($1, $2, $3::jsonb, $4::jsonb, 'pending', CURRENT_TIMESTAMP) "
-            "ON CONFLICT (event_id) DO NOTHING"
-        )
         with self._config.provide_session() as driver:
             driver.execute(
-                sql,
+                self._spill_insert_sql,
                 event_id,
                 channel,
                 pg_json_dumps(payload),
@@ -391,63 +319,21 @@ class PostgresSyncEventsBackend(SyncEventBackendProtocol):
             driver.commit()
 
     def _hydrate_spilled_row(self, event_id: str, channel: str) -> EventMessage | None:
-        table_ref = pg_table_ref(self._queue.table_name)
         with self._config.provide_session() as driver:
-            row = driver.select_one_or_none(
-                f"SELECT event_id, channel, payload_json, metadata_json, attempts, available_at, created_at "
-                f"FROM {table_ref} WHERE event_id = $1",
-                event_id,
-            )
+            row = driver.select_one_or_none(self._spill_select_sql, event_id)
             if row is not None:
-                driver.execute(
-                    f"UPDATE {table_ref} SET status = 'leased', attempts = attempts + 1 WHERE event_id = $1",
-                    event_id,
-                )
+                driver.execute(self._spill_lease_sql, event_id)
                 driver.commit()
-        if row is None:
-            return None
-        return _row_to_event_message(row, channel)
-
-    def _pump_sync_stream(self, source: SyncPostgresNotificationSource) -> None:
-        try:
-            for event in source.listen():
-                if self._closed:
-                    break
-                ev_ch = normalize_event_channel_name(event.channel) if event.channel else ""
-                with self._cond:
-                    self._raw_queues[ev_ch].append(event)
-                    self._cond.notify_all()
-        except BaseException as exc:
-            _logger.debug("PostgreSQL sync event pump raised exception", exc_info=True)
-            with self._cond:
-                self._pump_error = exc
-                self._cond.notify_all()
-        finally:
-            with self._cond:
-                self._pump_done = True
-                self._cond.notify_all()
+        return _row_to_event_message(row, channel) if row is not None else None
 
 
-class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
+class PostgresAsyncEventsBackend(_PostgresEventsBackendBase, _AsyncNotifyPumpMixin, AsyncEventBackendProtocol):
     """Asynchronous PostgreSQL event backend combining LISTEN/NOTIFY with `EventQueueStore` spill."""
 
-    __slots__ = (
-        "_channel_queues",
-        "_closed",
-        "_config",
-        "_owns_source",
-        "_pump_error",
-        "_pump_task",
-        "_queue",
-        "_source",
-        "_spilled_buffers",
-        "_spilled_event_ids",
-        "_subscribed",
-        "_unacked",
-    )
+    __slots__ = ("_channel_queues", "_pump_error", "_pump_stop", "_pump_task")
 
     supports_async: ClassVar[bool] = True
-    backend_name: ClassVar[str] = "postgres_listen_notify"
+    _pump_log_label: ClassVar[str] = "PostgreSQL async event pump"
 
     def __init__(
         self,
@@ -457,35 +343,15 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
         queue: PostgresEventQueueStore | None = None,
     ) -> None:
         """Initialize the asynchronous PostgreSQL LISTEN/NOTIFY + table-spill backend."""
-        self._config = config
-        self._source = source
-        self._owns_source = False
-        self._queue = queue or PostgresEventQueueStore(config)
-        self._subscribed: set[str] = set()
-        self._channel_queues: dict[str, asyncio.Queue[Any]] = {}
-        self._pump_task: asyncio.Task[None] | None = None
-        self._pump_error: BaseException | None = None
-        self._spilled_buffers: dict[str, collections.deque[EventMessage]] = collections.defaultdict(collections.deque)
-        self._spilled_event_ids: set[str] = set()
-        self._unacked: dict[str, tuple[str, EventMessage]] = {}
-        self._closed = False
+        self._init_pg_backend(config, source=source, queue=queue)
+        self._init_async_pump()
 
     async def publish(self, channel: str, payload: dict[str, Any], metadata: dict[str, Any] | None = None) -> str:
         """Asynchronously publish an event via `pg_notify`, spilling oversized payloads."""
-        if self._closed:
-            msg = "PostgresAsyncEventsBackend has been shut down"
-            raise RuntimeError(msg)
-        norm_channel = normalize_event_channel_name(channel)
-        event_id = uuid.uuid4().hex
-        if (
-            fits_notify_payload(payload, metadata, event_id=event_id)
-            and len(encode_notify_payload(event_id, payload, metadata)) <= MAX_NOTIFY_BYTES
-        ):
-            encoded = encode_notify_payload(event_id, payload, metadata)
-        else:
+        norm_channel, event_id, encoded = self._prepare_publish(channel, payload, metadata)
+        if encoded is None:
             await self._persist_spilled_row(event_id, norm_channel, payload, metadata)
             encoded = _encode_spill_wakeup(event_id)
-
         if self._source is not None:
             await self._source.publish(norm_channel, encoded)
         else:
@@ -496,93 +362,39 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
 
     async def publish_many(self, events: Sequence[tuple[str, dict[str, Any], dict[str, Any] | None]]) -> list[str]:
         """Asynchronously publish multiple events preserving input order."""
-        ids: list[str] = []
-        for channel, payload, metadata in events:
-            ids.append(await self.publish(channel, payload, metadata))
-        return ids
+        return [await self.publish(channel, payload, metadata) for channel, payload, metadata in events]
 
     async def dequeue(self, channel: str, poll_interval: float) -> EventMessage | None:
         """Asynchronously dequeue a notification event on `channel`, hydrating spilled rows."""
         if self._closed:
             return None
         norm_channel = normalize_event_channel_name(channel)
-        buffered = self._spilled_buffers.get(norm_channel)
-        if buffered:
-            msg = buffered.popleft()
-            self._unacked[msg.event_id] = (norm_channel, msg)
-            return msg
-
+        buffered = self._pop_buffered_spilled(norm_channel)
+        if buffered is not None:
+            return buffered
         source = self._ensure_source()
         if norm_channel not in self._subscribed:
             await source.subscribe([norm_channel])
             self._subscribed.add(norm_channel)
-        q = self._channel_queues.setdefault(norm_channel, asyncio.Queue())
-
-        event: Any = None
-        if not q.empty():
-            event = q.get_nowait()
-        else:
-            if self._pump_task is None or self._pump_task.done():
-                if self._pump_error is not None:
-                    err = self._pump_error
-                    self._pump_error = None
-                    raise err
-                self._pump_task = asyncio.create_task(self._pump_stream(source))
-            if poll_interval <= 0:
-                await asyncio.sleep(0)
-                if self._pump_error is not None:
-                    err = self._pump_error
-                    self._pump_error = None
-                    raise err
-                if not q.empty():
-                    event = q.get_nowait()
-            else:
-                get_task = asyncio.create_task(q.get())
-                done, _ = await asyncio.wait(
-                    {get_task, self._pump_task},
-                    timeout=poll_interval,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if get_task in done:
-                    event = get_task.result()
-                else:
-                    get_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await get_task
-                    if self._pump_error is not None:
-                        err = self._pump_error
-                        self._pump_error = None
-                        raise err
-                    if not q.empty():
-                        event = q.get_nowait()
+        event = await self._pop_or_wait_async_pump(source, norm_channel, poll_interval)
         if event is None:
             return None
-
-        raw_payload = event.payload
-        spill_id = _decode_spill_marker(raw_payload)
+        spill_id = _decode_spill_marker(event.payload)
         if spill_id is not None:
-            hydrated = await self._hydrate_spilled_row(spill_id, norm_channel)
-            if hydrated is None:
-                return None
-            self._spilled_event_ids.add(hydrated.event_id)
-            self._unacked[hydrated.event_id] = (norm_channel, hydrated)
-            return hydrated
-
-        msg = _decode_pg_notify_event(event.channel or norm_channel, raw_payload)
-        self._unacked[msg.event_id] = (norm_channel, msg)
-        return msg
+            return self._record_dequeued(
+                norm_channel, await self._hydrate_spilled_row(spill_id, norm_channel), spilled=True
+            )
+        return self._record_dequeued(
+            norm_channel, _decode_pg_notify_event(event.channel or norm_channel, event.payload), spilled=False
+        )
 
     async def ack(self, event_id: str) -> None:
         """Asynchronously acknowledge event delivery."""
-        was_unacked = self._unacked.pop(event_id, None) is not None
-        was_spilled = event_id in self._spilled_event_ids
-        self._spilled_event_ids.discard(event_id)
-        if was_unacked and not was_spilled:
+        if not self._begin_ack(event_id):
             return
-        table_ref = pg_table_ref(self._queue.table_name)
         try:
             async with self._config.provide_session() as driver:
-                await driver.execute(f"UPDATE {table_ref} SET status = 'acked' WHERE event_id = $1", event_id)
+                await driver.execute(self._ack_sql, event_id)
                 await driver.commit()
         except Exception as exc:
             if not is_pg_table_missing(exc):
@@ -590,52 +402,27 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
 
     async def nack(self, event_id: str) -> None:
         """Asynchronously return an unacknowledged message for redelivery."""
-        entry = self._unacked.pop(event_id, None)
-        if entry is None:
-            return
-        channel, msg = entry
-        msg.attempts += 1
-        self._spilled_buffers[channel].append(msg)
+        self._finish_nack(event_id)
 
     async def shutdown(self) -> None:
         """Close owned async PostgreSQL listeners and clear buffered events."""
         self._closed = True
         try:
-            if self._pump_task is not None:
-                self._pump_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._pump_task
-                self._pump_task = None
+            await self._cancel_and_clear_async_pump()
         finally:
-            self._channel_queues.clear()
-            self._unacked.clear()
-            self._spilled_buffers.clear()
-            self._spilled_event_ids.clear()
+            self._clear_pg_state()
             if self._source is not None and self._owns_source:
                 await self._source.aclose()
 
     def _ensure_source(self) -> AsyncPostgresNotificationSource:
-        if self._source is not None:
-            return self._source
-        direct_cfg = self._config.derive_direct_config()
-        driver_cls = direct_cfg._driver_cls
-        native_driver = driver_cls(direct_cfg.driver_config)
-        self._source = AsyncPostgresNotificationSource(native_driver)
-        self._owns_source = True
-        return self._source
+        return self._ensure_pg_source(AsyncPostgresNotificationSource)
 
     async def _persist_spilled_row(
         self, event_id: str, channel: str, payload: dict[str, Any], metadata: dict[str, Any] | None
     ) -> None:
-        table_ref = pg_table_ref(self._queue.table_name)
-        sql = (
-            f"INSERT INTO {table_ref} (event_id, channel, payload_json, metadata_json, status, available_at) "
-            "VALUES ($1, $2, $3::jsonb, $4::jsonb, 'pending', CURRENT_TIMESTAMP) "
-            "ON CONFLICT (event_id) DO NOTHING"
-        )
         async with self._config.provide_session() as driver:
             await driver.execute(
-                sql,
+                self._spill_insert_sql,
                 event_id,
                 channel,
                 pg_json_dumps(payload),
@@ -644,36 +431,12 @@ class PostgresAsyncEventsBackend(AsyncEventBackendProtocol):
             await driver.commit()
 
     async def _hydrate_spilled_row(self, event_id: str, channel: str) -> EventMessage | None:
-        table_ref = pg_table_ref(self._queue.table_name)
         async with self._config.provide_session() as driver:
-            row = await driver.select_one_or_none(
-                f"SELECT event_id, channel, payload_json, metadata_json, attempts, available_at, created_at "
-                f"FROM {table_ref} WHERE event_id = $1",
-                event_id,
-            )
+            row = await driver.select_one_or_none(self._spill_select_sql, event_id)
             if row is not None:
-                await driver.execute(
-                    f"UPDATE {table_ref} SET status = 'leased', attempts = attempts + 1 WHERE event_id = $1",
-                    event_id,
-                )
+                await driver.execute(self._spill_lease_sql, event_id)
                 await driver.commit()
-        if row is None:
-            return None
-        return _row_to_event_message(row, channel)
-
-    async def _pump_stream(self, source: AsyncPostgresNotificationSource) -> None:
-        try:
-            async for event in source.listen():
-                if self._closed:
-                    break
-                ev_ch = normalize_event_channel_name(event.channel) if event.channel else ""
-                q = self._channel_queues.setdefault(ev_ch, asyncio.Queue())
-                q.put_nowait(event)
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:
-            _logger.debug("PostgreSQL async event pump raised exception", exc_info=True)
-            self._pump_error = exc
+        return _row_to_event_message(row, channel) if row is not None else None
 
 
 _SPILL_KEY = "__vtb_spilled__"
@@ -686,33 +449,22 @@ def _encode_spill_wakeup(event_id: str) -> str:
 
 def _decode_spill_marker(raw_payload: Any) -> str | None:
     """Return spilled `event_id` if `raw_payload` is a compact wakeup marker."""
-    if isinstance(raw_payload, dict) and raw_payload.get(_SPILL_KEY):
-        ev_id = raw_payload.get("event_id")
-        return str(ev_id) if ev_id else None
+    decoded = raw_payload
     if isinstance(raw_payload, (str, bytes, bytearray)):
         try:
             decoded = decode_json(bytes(raw_payload) if isinstance(raw_payload, bytearray) else raw_payload)
         except (TypeError, ValueError):
             return None
-        if isinstance(decoded, dict) and decoded.get(_SPILL_KEY):
-            ev_id = decoded.get("event_id")
-            return str(ev_id) if ev_id else None
+    if isinstance(decoded, dict) and decoded.get(_SPILL_KEY):
+        ev_id = decoded.get("event_id")
+        return str(ev_id) if ev_id else None
     return None
 
 
 def _row_to_event_message(row: Any, fallback_channel: str) -> EventMessage:
     """Convert a PostgreSQL event queue row into an `EventMessage`."""
-    payload = pg_json_loads(pg_row_value(row, "payload_json", 2))
-    metadata = pg_json_loads(pg_row_value(row, "metadata_json", 3))
-    return EventMessage(
-        event_id=str(pg_row_value(row, "event_id", 0)),
-        channel=str(pg_row_value(row, "channel", 1) or fallback_channel),
-        payload=payload if isinstance(payload, dict) else {"value": payload},
-        metadata=metadata if isinstance(metadata, dict) else None,
-        attempts=int(pg_row_value(row, "attempts", 4) or 0) + 1,
-        available_at=pg_ensure_utc(pg_row_value(row, "available_at", 5)),
-        lease_expires_at=None,
-        created_at=pg_ensure_utc(pg_row_value(row, "created_at", 6)),
+    return build_event_message_from_row(
+        row, fallback_channel, json_loads=pg_json_loads, row_value=pg_row_value, ensure_utc=pg_ensure_utc
     )
 
 
@@ -720,25 +472,18 @@ def _decode_pg_notify_event(event_channel: str, raw_payload: Any) -> EventMessag
     """Decode an inline PostgreSQL LISTEN/NOTIFY payload into an `EventMessage`."""
     now = datetime.now(UTC)
     if isinstance(raw_payload, dict) and "event_id" in raw_payload and "payload" in raw_payload:
+        ev_id = str(raw_payload["event_id"])
         body = raw_payload["payload"]
         meta = raw_payload.get("metadata")
-        return EventMessage(
-            event_id=str(raw_payload["event_id"]),
-            channel=event_channel,
-            payload=body if isinstance(body, dict) else {"value": body},
-            metadata=meta if isinstance(meta, dict) else None,
-            attempts=1,
-            available_at=now,
-            lease_expires_at=None,
-            created_at=now,
-        )
-    text = raw_payload if isinstance(raw_payload, str) else pg_json_dumps(raw_payload)
-    decoded = decode_notify_payload(event_channel, text)
+    else:
+        text = raw_payload if isinstance(raw_payload, str) else pg_json_dumps(raw_payload)
+        decoded = decode_notify_payload(event_channel, text)
+        ev_id, body, meta = decoded.event_id, decoded.payload, decoded.metadata
     return EventMessage(
-        event_id=decoded.event_id,
+        event_id=ev_id,
         channel=event_channel,
-        payload=decoded.payload,
-        metadata=decoded.metadata if isinstance(decoded.metadata, dict) else None,
+        payload=body if isinstance(body, dict) else {"value": body},
+        metadata=meta if isinstance(meta, dict) else None,
         attempts=1,
         available_at=now,
         lease_expires_at=None,

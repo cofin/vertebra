@@ -281,6 +281,48 @@ describe("QueryCache", () => {
     expect(tiny.get(kA, 0)).toBeUndefined();
     expect(tiny.get(kB, 0)).toBeUndefined();
   });
+
+  it("evicts the oldest unlistened entry without reordering listened entries and retains version on fallback eviction", () => {
+    const k1 = QueryCache.stableKey("GET", "/1", undefined);
+    const k2 = QueryCache.stableKey("GET", "/2", undefined);
+    const k3 = QueryCache.stableKey("GET", "/3", undefined);
+    const k4 = QueryCache.stableKey("GET", "/4", undefined);
+    const k5 = QueryCache.stableKey("GET", "/5", undefined);
+
+    const cache = createQueryCache({ maxEntries: 3 });
+    cache.set(k1, 1);
+    cache.set(k2, 2);
+    cache.set(k3, 3);
+    const unsub1 = cache.onKeyChange(k1, vi.fn());
+
+    cache.set(k4, 4);
+    expect(cache.has(k2)).toBe(false);
+    expect(cache.versionOf(k2)).toBe(0);
+    expect(cache.has(k1)).toBe(true);
+    expect(cache.has(k3)).toBe(true);
+    expect(cache.has(k4)).toBe(true);
+
+    unsub1();
+    cache.set(k5, 5);
+    expect(cache.has(k1)).toBe(false);
+    expect(cache.has(k3)).toBe(true);
+    expect(cache.has(k4)).toBe(true);
+    expect(cache.has(k5)).toBe(true);
+
+    const allListened = createQueryCache({ maxEntries: 2 });
+    allListened.set(k1, 1);
+    allListened.set(k2, 2);
+    allListened.onKeyChange(k1, vi.fn());
+    allListened.onKeyChange(k2, vi.fn());
+    const v1 = allListened.versionOf(k1);
+    expect(v1).toBeGreaterThan(0);
+
+    allListened.set(k3, 3);
+    expect(allListened.has(k1)).toBe(false);
+    expect(allListened.versionOf(k1)).toBe(v1);
+    expect(allListened.has(k2)).toBe(true);
+    expect(allListened.has(k3)).toBe(true);
+  });
 });
 
 describe("query_transfer (t05)", () => {

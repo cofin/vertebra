@@ -73,6 +73,10 @@ impl MssqlCancelHandle {
     pub fn trigger_now(&self) {
         self.state.trigger();
     }
+
+    pub(crate) fn disarm(&self) {
+        self.state.take_armed();
+    }
 }
 
 impl CancelHandle for MssqlCancelHandle {
@@ -509,6 +513,10 @@ impl MssqlSession {
             &mut TiberiusClient<Compat<ResettableTdsStream<TransportStream>>>,
         ) -> BoxFuture<'_, Result<T, MssqlError>>,
     {
+        // Pin and enable before checking the flag so notify_waiters cannot fall between them.
+        let notified = self.cancel_state.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.cancel_state.take_armed() {
             if !matches!(
                 tokio::time::timeout(Duration::from_secs(5), self.client.cancel_query()).await,
@@ -522,12 +530,11 @@ impl MssqlSession {
         }
 
         let timeout = self.query_timeout;
-        let cancel_state = Arc::clone(&self.cancel_state);
         let outcome = {
             let fut = op(&mut self.client);
             tokio::select! {
                 biased;
-                () = cancel_state.notify.notified() => {
+                () = &mut notified => {
                     Err(CancelReason::Attention)
                 }
                 res = tokio::time::timeout(timeout, fut) => {
@@ -548,7 +555,7 @@ impl MssqlSession {
                 Err(err)
             }
             Err(reason) => {
-                cancel_state.take_armed();
+                self.cancel_state.take_armed();
                 if !matches!(
                     tokio::time::timeout(Duration::from_secs(5), self.client.cancel_query()).await,
                     Ok(Ok(())),
@@ -2261,5 +2268,54 @@ mod tests {
         ));
         assert!(!contains_utf16le(&captured[1], "@params"));
         assert!(!contains_utf16le(&captured[1], "nvarchar(4000)"));
+    }
+
+    #[tokio::test]
+    async fn run_cancellable_does_not_lose_trigger_between_take_armed_and_select() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            if read_wire_tds_message(&mut sock).await.is_err() {
+                return;
+            }
+            let _ = sock.write_all(&build_prelogin_response_packet(0x02)).await;
+            if read_wire_tds_message(&mut sock).await.is_err() {
+                return;
+            }
+            let _ = sock.write_all(&build_login_ack_packet()).await;
+            let _ = sock.flush().await;
+            // Read the ATTENTION packet and close so cancel_query returns promptly.
+            let _ = read_wire_tds_message(&mut sock).await;
+        });
+
+        let mut cfg = MssqlClientConfig::from_dsn(&format!(
+            "mssql://sa:Secret123!@127.0.0.1:{}/tempdb?encrypt=not_supported",
+            addr.port()
+        ))
+        .expect("valid dsn");
+        cfg.connect_timeout = Duration::from_secs(5);
+        cfg.query_timeout = Duration::from_secs(30);
+
+        let mut sess = MssqlSession::connect(&cfg).await.expect("connect");
+        let handle = sess.mssql_cancel_handle();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            sess.run_cancellable::<(), _>(|_client| {
+                // Runs after take_armed() and before tokio::select! first polls `notified`.
+                handle.trigger_now();
+                Box::pin(std::future::pending())
+            }),
+        )
+        .await
+        .expect("cancel wakeup must not be lost before first poll")
+        .expect_err("operation must report cancellation");
+        assert_eq!(err.kind, MssqlErrorKind::QueryCancelled);
+        assert!(!sess.cancel_state.take_armed());
+        server.abort();
     }
 }

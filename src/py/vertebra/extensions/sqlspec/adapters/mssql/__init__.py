@@ -1,8 +1,8 @@
 """Vertebra SQL Server (MSSQL) SQLSpec adapter package with PEP 562 lazy attribute loading."""
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
-from vertebra.utils.module_loader import lazy_exports
+from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
     from vertebra.db.cloud import AzureEntraTokenProvider
@@ -57,48 +57,32 @@ __all__ = (
     "rewrite_mssql_placeholders",
 )
 
-_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "AzureEntraTokenProvider": ("vertebra.db.cloud", "AzureEntraTokenProvider"),
-    "MSSQLAsyncConfig": ("vertebra.extensions.sqlspec.adapters.mssql.config", "MSSQLAsyncConfig"),
-    "MSSQLAsyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.mssql._typing",
-        "MSSQLAsyncConnectionContext",
-    ),
-    "MSSQLAsyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.mssql.data_dictionary",
-        "MSSQLAsyncDataDictionary",
-    ),
-    "MSSQLAsyncDriver": ("vertebra.extensions.sqlspec.adapters.mssql.driver", "MSSQLAsyncDriver"),
-    "MSSQLAsyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.mssql._typing",
-        "MSSQLAsyncSessionContext",
-    ),
-    "MSSQLConnectionParams": ("vertebra.extensions.sqlspec.adapters.mssql._typing", "MSSQLConnectionParams"),
-    "MSSQLDriverFeatures": ("vertebra.extensions.sqlspec.adapters.mssql._typing", "MSSQLDriverFeatures"),
-    "MSSQLEventQueueStore": ("vertebra.extensions.sqlspec.adapters.mssql.events", "MSSQLEventQueueStore"),
-    "MSSQLLitestarStore": ("vertebra.extensions.sqlspec.adapters.mssql.litestar", "MSSQLLitestarStore"),
-    "MSSQLPoolParams": ("vertebra.extensions.sqlspec.adapters.mssql._typing", "MSSQLPoolParams"),
-    "MSSQLSyncConfig": ("vertebra.extensions.sqlspec.adapters.mssql.config", "MSSQLSyncConfig"),
-    "MSSQLSyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.mssql._typing",
-        "MSSQLSyncConnectionContext",
-    ),
-    "MSSQLSyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.mssql.data_dictionary",
-        "MSSQLSyncDataDictionary",
-    ),
-    "MSSQLSyncDriver": ("vertebra.extensions.sqlspec.adapters.mssql.driver", "MSSQLSyncDriver"),
-    "MSSQLSyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.mssql._typing",
-        "MSSQLSyncSessionContext",
-    ),
-    "build_connection_config": ("vertebra.extensions.sqlspec.adapters.mssql.core", "build_connection_config"),
-    "build_statement_config": ("vertebra.extensions.sqlspec.adapters.mssql.core", "build_statement_config"),
-    "default_statement_config": ("vertebra.extensions.sqlspec.adapters.mssql.core", "default_statement_config"),
-    "driver_profile": ("vertebra.extensions.sqlspec.adapters.mssql.core", "driver_profile"),
-    "map_mssql_exception": ("vertebra.extensions.sqlspec.adapters.mssql.core", "map_mssql_exception"),
-    "rewrite_mssql_placeholders": ("vertebra.extensions.sqlspec.adapters.mssql.core", "rewrite_mssql_placeholders"),
-}
-
-
-__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)
+__getattr__, __dir__ = lazy_exports_from_submodules(
+    __name__,
+    __all__,
+    {
+        "vertebra.db.cloud": ("AzureEntraTokenProvider",),
+        "._typing": (
+            "MSSQLAsyncConnectionContext",
+            "MSSQLAsyncSessionContext",
+            "MSSQLConnectionParams",
+            "MSSQLDriverFeatures",
+            "MSSQLPoolParams",
+            "MSSQLSyncConnectionContext",
+            "MSSQLSyncSessionContext",
+        ),
+        ".config": ("MSSQLAsyncConfig", "MSSQLSyncConfig"),
+        ".core": (
+            "build_connection_config",
+            "build_statement_config",
+            "default_statement_config",
+            "driver_profile",
+            "map_mssql_exception",
+            "rewrite_mssql_placeholders",
+        ),
+        ".data_dictionary": ("MSSQLAsyncDataDictionary", "MSSQLSyncDataDictionary"),
+        ".driver": ("MSSQLAsyncDriver", "MSSQLSyncDriver"),
+        ".events": ("MSSQLEventQueueStore",),
+        ".litestar": ("MSSQLLitestarStore",),
+    },
+)

@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
+import pyarrow as pa
 import pytest
 from sqlspec import StatementStack
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
@@ -56,6 +57,7 @@ from vertebra.extensions.sqlspec.provider import (
 from vertebra.extensions.sqlspec.provider import (
     _common as _base,
 )
+from vertebra.extensions.sqlspec.provider import arrow as provider_arrow
 from vertebra.extensions.sqlspec.provider.arrow import _ProviderStream
 from vertebra.extensions.sqlspec.proxy import (
     ProxyAsyncDriver,
@@ -1115,3 +1117,145 @@ async def test_provider_keeps_large_rows_inline_without_arrow(
     finally:
         await settle(mode, provider.close())
         await settle(mode, cfg.close_pool())
+
+
+async def test_provider_eperm_shm_fallback_emits_inline_without_tracking(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify select and select_to_arrow emit inline responses without tracking SHM when write_ipc_to_shm raises EPERM."""
+
+    class _DenyingNativeCursor:
+        @staticmethod
+        def write_ipc_to_shm(name: str, payload: Any, row_count: int) -> Any:
+            _ = (name, payload, row_count)
+            raise PermissionError("EPERM")
+
+    monkeypatch.setattr(provider_arrow, "NativeArrowCursor", _DenyingNativeCursor)
+    seed = [(1, "alpha"), (2, "beta"), (3, "gamma")]
+    cfg: SQLiteSyncConfig | SQLiteAsyncConfig
+    provider: SQLSpecSyncProvider | SQLSpecAsyncProvider
+    if mode == "sync":
+        cfg = make_sync_items_config(seed_rows=seed)
+        provider = SQLSpecSyncProvider(cfg, arrow_threshold_rows=1)
+    else:
+        cfg = await make_async_items_config(seed_rows=seed)
+        provider = SQLSpecAsyncProvider(cfg, arrow_threshold_rows=1)
+    try:
+        sel_resp = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRPCRequest(request_id=1, op="select", sql="SELECT id, name FROM items ORDER BY id")
+            ),
+        )
+        assert sel_resp.ok is True
+        assert sel_resp.is_arrow_shm is False
+        assert sel_resp.columns == ["id", "name"]
+        assert sel_resp.rows == [[1, "alpha"], [2, "beta"], [3, "gamma"]]
+        assert sel_resp.rowcount == 3
+        assert provider.active_arrow_buffers == frozenset()
+
+        arrow_resp = await settle(
+            mode,
+            provider.handle_request(
+                BrokerRPCRequest(request_id=2, op="select_to_arrow", sql="SELECT id, name FROM items ORDER BY id")
+            ),
+        )
+        assert arrow_resp.ok is True
+        assert arrow_resp.is_arrow_shm is False
+        assert arrow_resp.columns == ["id", "name"]
+        assert arrow_resp.rows == []
+        assert arrow_resp.arrow_ipc is not None
+        assert arrow_resp.arrow_byte_len == len(arrow_resp.arrow_ipc)
+        assert arrow_resp.rowcount == 3
+        decoded = pa.ipc.open_stream(pa.py_buffer(arrow_resp.arrow_ipc)).read_all()
+        assert decoded.to_pylist() == [
+            {"id": 1, "name": "alpha"},
+            {"id": 2, "name": "beta"},
+            {"id": 3, "name": "gamma"},
+        ]
+        async with enter_context(mode, cfg.provide_session()) as session:
+            expected_arrow = await settle(
+                mode, cast("Any", session).select_to_arrow("SELECT id, name FROM items ORDER BY id")
+            )
+        assert decoded.schema == expected_arrow.get_data().schema
+        assert provider.active_arrow_buffers == frozenset()
+
+        int32_schema = pa.schema([("id", pa.int32()), ("label", pa.string())])
+        empty_int32 = pa.table({"id": pa.array([], type=pa.int32()), "label": pa.array([], type=pa.string())})
+        driver_cls: Any = SQLiteSyncDriver if mode == "sync" else SQLiteAsyncDriver
+        if mode == "sync":
+            monkeypatch.setattr(
+                driver_cls,
+                "select_to_arrow",
+                lambda _self, *_a, **_kw: SimpleNamespace(to_arrow=lambda: empty_int32, column_names=["id", "label"]),
+            )
+        else:
+
+            async def _fake_empty_arrow(_self: Any, *_a: Any, **_kw: Any) -> Any:
+                return SimpleNamespace(to_arrow=lambda: empty_int32, column_names=["id", "label"])
+
+            monkeypatch.setattr(driver_cls, "select_to_arrow", _fake_empty_arrow)
+
+        empty_resp = await settle(
+            mode,
+            provider.handle_request(BrokerRPCRequest(request_id=3, op="select_to_arrow", sql="SELECT id, label")),
+        )
+        assert empty_resp.ok is True
+        assert empty_resp.is_arrow_shm is False
+        assert empty_resp.rows == []
+        assert empty_resp.rowcount == 0
+        assert empty_resp.columns == ["id", "label"]
+        assert empty_resp.arrow_ipc is not None
+        empty_decoded = pa.ipc.open_stream(pa.py_buffer(empty_resp.arrow_ipc)).read_all()
+        assert empty_decoded.num_rows == 0
+        assert empty_decoded.schema == int32_schema
+    finally:
+        await settle(mode, provider.close())
+        await settle(mode, cfg.close_pool())
+
+
+def test_provider_build_spilled_select_response_releases_empty_buffer_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_build_spilled_select_response closes an empty cursor.buffer_view() via its context manager."""
+    events: list[str] = []
+
+    class _EmptyView:
+        def __enter__(self) -> "_EmptyView":
+            events.append("enter")
+            return self
+
+        def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+            events.append("exit")
+
+        def __bool__(self) -> bool:
+            return False
+
+    class _EmptyInlineCursor:
+        used_shm = False
+        columns = ("id",)
+        row_count = 0
+
+        def buffer_view(self) -> _EmptyView:
+            return _EmptyView()
+
+    monkeypatch.setattr(SQLSpecSyncProvider, "_cursor_positional_rows", lambda _self, _cursor, _cols: ([], ["id"]))
+    cfg = make_sync_items_config(seed_rows=[])
+    provider = SQLSpecSyncProvider(cfg, arrow_threshold_rows=1)
+    try:
+        resp = provider._build_spilled_select_response(
+            BrokerRPCRequest(request_id=9, op="select_to_arrow", sql="SELECT id"),
+            False,
+            ["id"],
+            0,
+            cast("Any", _EmptyInlineCursor()),
+        )
+        assert events == ["enter", "exit"]
+        assert resp.ok is True
+        assert resp.is_arrow_shm is False
+        assert resp.rows == []
+        assert resp.columns == ["id"]
+    finally:
+        provider.close()
+        cfg.close_pool()

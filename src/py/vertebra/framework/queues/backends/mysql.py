@@ -12,13 +12,8 @@ from vertebra.framework.queues.backends.sql import (
     _SqlQueueBackendBase,
     unpack_queue_settings,
 )
-from vertebra.framework.queues.base import (
-    QueueBackendSettings,
-    QueueConfig,
-    make_claim_id,
-)
+from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import ensure_module
 
 __all__ = (
     "CLAIM_MYSQL_JOBS_SQL",
@@ -46,18 +41,10 @@ FOR UPDATE SKIP LOCKED
 """
 
 
-class MySQLQueueBackend(_SqlQueueBackendBase):
+class MySQLQueueBackend(_SqlQueueBackendBase[AsyncMySQLQueueStore, SyncMySQLQueueStore]):
     """MySQL and MariaDB queue backend using FOR UPDATE SKIP LOCKED over native stores."""
 
-    __slots__ = (
-        "_claim_id",
-        "_config",
-        "_mysql_config",
-        "_owned_driver",
-        "_owned_sync_driver",
-        "_store",
-        "_sync_store",
-    )
+    __slots__ = ("_mysql_config",)
 
     _async_store_label = "AsyncMySQLQueueStore"
     _sync_store_label = "SyncMySQLQueueStore"
@@ -74,19 +61,10 @@ class MySQLQueueBackend(_SqlQueueBackendBase):
     ) -> None:
         """Bind the queue backend to native MySQL/MariaDB queue stores, drivers, or a DSN."""
         store, sync_store, driver, sync_driver = unpack_queue_settings(config, store, sync_store, driver, sync_driver)
-        self._config = config or QueueConfig()
-        self._claim_id = make_claim_id(self._config.consumer_name)
+        self._init_base(config)
         self._mysql_config = mysql_config
-        self._owned_driver: AsyncMySQLDriver | None = None
-        self._owned_sync_driver: SyncMySQLDriver | None = None
-        if store is not None or sync_store is not None:
-            self._store: AsyncMySQLQueueStore | None = store
-            self._sync_store: SyncMySQLQueueStore | None = sync_store
-        elif driver is not None or sync_driver is not None:
-            self._store = AsyncMySQLQueueStore(driver) if driver is not None else None
-            self._sync_store = SyncMySQLQueueStore(sync_driver) if sync_driver is not None else None
-        else:
-            ensure_module("vertebra.db.adapters.mysql._native", package="vertebra-core[mysql]", extra="mysql")
+
+        def _resolve_config() -> MySQLConfig:
             dsn = (self._mysql_config.dsn if self._mysql_config is not None else self._config.backend_url).strip()
             allowed_prefixes = (*tuple(f"{scheme}://" for scheme in MySQLConfig.url_schemes), "cloudsql://")
             lower_dsn = dsn.lower()
@@ -97,36 +75,24 @@ class MySQLQueueBackend(_SqlQueueBackendBase):
             ):
                 msg = "MySQLQueueBackend requires a configured MySQL or MariaDB DSN, driver, or store"
                 raise ImproperConfigurationError(msg)
-            resolved_cfg = self._mysql_config or MySQLConfig.from_url(dsn)
-            async_drv = AsyncMySQLDriver(resolved_cfg)
-            sync_drv = SyncMySQLDriver(resolved_cfg)
-            self._owned_driver = async_drv
-            self._owned_sync_driver = sync_drv
-            self._store = AsyncMySQLQueueStore(async_drv)
-            self._sync_store = SyncMySQLQueueStore(sync_drv)
+            return self._mysql_config or MySQLConfig.from_url(dsn)
+
+        self._bind_remote_stores(
+            store=store,
+            sync_store=sync_store,
+            driver=driver,
+            sync_driver=sync_driver,
+            make_async_store=AsyncMySQLQueueStore,
+            make_sync_store=SyncMySQLQueueStore,
+            native_module="vertebra.db.adapters.mysql._native",
+            extra_package="vertebra-core[mysql]",
+            extra="mysql",
+            resolve_config=_resolve_config,
+            async_driver_factory=AsyncMySQLDriver,
+            sync_driver_factory=SyncMySQLDriver,
+        )
 
     @property
     def mysql_config(self) -> MySQLConfig | None:
         """Optional explicit ``MySQLConfig`` bound to this backend."""
         return self._mysql_config
-
-    @property
-    def store(self) -> AsyncMySQLQueueStore | None:
-        """Active asynchronous native MySQL queue store, or ``None`` if unset."""
-        return self._store
-
-    @property
-    def sync_store(self) -> SyncMySQLQueueStore | None:
-        """Active synchronous native MySQL queue store, or ``None`` if unset."""
-        return self._sync_store
-
-    async def close(self) -> None:
-        """Close MySQL/MariaDB drivers owned by this backend, leaving caller-owned resources open."""
-        owned = self._owned_driver
-        owned_sync = self._owned_sync_driver
-        self._owned_driver = None
-        self._owned_sync_driver = None
-        if owned is not None:
-            await owned.close()
-        if owned_sync is not None:
-            owned_sync.close()

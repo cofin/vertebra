@@ -4,7 +4,6 @@ import inspect
 import math
 import os
 import re
-import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from typing import Any, Final
@@ -18,8 +17,9 @@ from vertebra.db.cloud._common import (
     TokenSnapshot,
     _AsyncTokenDialerMixin,
     _BaseTokenDialerMixin,
+    _decode_json_mapping,
+    _fetch_credential_http_bytes,
     _parse_iso8601_timestamp,
-    _read_credential_response,
     _read_secret_token_file,
     _reject_awaitable,
     _require_https_unless_loopback,
@@ -29,14 +29,13 @@ from vertebra.db.cloud._common import (
     _SyncTokenDialerMixin,
     _TokenCacheSlot,
     _validate_http_url,
+    _validate_token_dialer_inputs,
     build_verify_full_tls_context,
     format_dialer_url_host,
     validate_dialer_non_empty,
-    validate_dialer_port,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
-from vertebra.utils.serializers import decode_json
 
 __all__ = (
     "AsyncAzureEntraDialer",
@@ -118,38 +117,24 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
             if normalized_tenant != self.tenant_id:
                 msgspec.structs.force_setattr(self, "tenant_id", normalized_tenant)
 
-        if self.client_id is not None:
-            normalized_client_id = self.client_id.strip()
-            if not normalized_client_id:
-                msg = "client_id must be a non-empty string when provided"
-                raise ImproperConfigurationError(msg)
-            if normalized_client_id != self.client_id:
-                msgspec.structs.force_setattr(self, "client_id", normalized_client_id)
+        for field_name in ("client_id", "federated_token_file", "scope"):
+            raw_val = getattr(self, field_name)
+            if raw_val is not None:
+                normalized_val = raw_val.strip()
+                if not normalized_val:
+                    msg = f"{field_name} must be a non-empty string when provided"
+                    raise ImproperConfigurationError(msg)
+                if normalized_val != raw_val:
+                    msgspec.structs.force_setattr(self, field_name, normalized_val)
 
         if self.client_secret is not None and not self.client_secret.strip():
             msg = "client_secret must be a non-empty string when provided"
             raise ImproperConfigurationError(msg)
 
-        if self.federated_token_file is not None:
-            normalized_ftf = self.federated_token_file.strip()
-            if not normalized_ftf:
-                msg = "federated_token_file must be a non-empty string when provided"
-                raise ImproperConfigurationError(msg)
-            if normalized_ftf != self.federated_token_file:
-                msgspec.structs.force_setattr(self, "federated_token_file", normalized_ftf)
-
         if self.authority_host is not None:
             normalized_ah = _validate_azure_authority_host(self.authority_host, field_name="authority_host")
             if normalized_ah != self.authority_host:
                 msgspec.structs.force_setattr(self, "authority_host", normalized_ah)
-
-        if self.scope is not None:
-            normalized_scope = self.scope.strip()
-            if not normalized_scope:
-                msg = "scope must be a non-empty string when provided"
-                raise ImproperConfigurationError(msg)
-            if normalized_scope != self.scope:
-                msgspec.structs.force_setattr(self, "scope", normalized_scope)
 
         if self.token_endpoint is not None:
             normalized_token_ep = _require_https_unless_loopback(
@@ -183,6 +168,11 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
                 _validate_tenant_id(effective_tenant_id)
 
         msgspec.structs.force_setattr(self, "_cache_slot", _TokenCacheSlot())
+        msgspec.structs.force_setattr(
+            self,
+            "_fetcher_mode",
+            _detect_fetcher_mode(self.fetcher) if self.fetcher is not None else None,
+        )
 
     def __repr__(self) -> str:
         """Return a redacted representation that omits client secrets and cached tokens."""
@@ -244,12 +234,10 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
     def _invoke_fetcher(self, scope: str) -> Any:
         fetcher = self.fetcher
         assert fetcher is not None
-        sig = inspect.signature(fetcher)
-        params = sig.parameters
-        if not params:
+        mode: str = self.__dict__["_fetcher_mode"]
+        if mode == "no_args":
             return fetcher()
-        scope_param = params.get("scope")
-        if scope_param is not None and scope_param.kind == inspect.Parameter.KEYWORD_ONLY:
+        if mode == "kw_scope":
             return fetcher(scope=scope)
         return fetcher(scope)
 
@@ -268,6 +256,31 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
         authority = _validate_azure_authority_host(raw_authority, field_name="AZURE_AUTHORITY_HOST")
         return f"{authority}/{quote(validated_tenant, safe='')}/oauth2/v2.0/token"
 
+    def _post_oauth_form(
+        self,
+        now_ts: float,
+        *,
+        tenant_id: str | None,
+        form_params: Mapping[str, str],
+    ) -> TokenSnapshot:
+        url = self._resolve_oauth_token_url(tenant_id)
+        body = urlencode(form_params).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        host = (urlsplit(url).hostname or "").lower()
+        return _execute_entra_token_request(
+            req,
+            now_ts=now_ts,
+            bypass_proxy=_should_bypass_proxy(host),
+        )
+
     def _fetch_client_credentials_snapshot(
         self,
         now_ts: float,
@@ -283,29 +296,15 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
         if not client_secret.strip():
             msg = "Azure Entra client-credentials authentication requires a non-empty client_secret"
             raise ImproperConfigurationError(msg)
-        url = self._resolve_oauth_token_url(tenant_id)
-        body = urlencode(
-            {
+        return self._post_oauth_form(
+            now_ts,
+            tenant_id=tenant_id,
+            form_params={
                 "grant_type": "client_credentials",
                 "client_id": client_id,
                 "client_secret": client_secret,
                 "scope": scope,
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Accept": "application/json",
             },
-            method="POST",
-        )
-        host = (urlsplit(url).hostname or "").lower()
-        return _execute_entra_token_request(
-            req,
-            now_ts=now_ts,
-            bypass_proxy=_should_bypass_proxy(host),
         )
 
     def _fetch_workload_identity_snapshot(
@@ -321,31 +320,41 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
             msg = "Azure Entra Workload Identity authentication requires client_id or AZURE_CLIENT_ID"
             raise ImproperConfigurationError(msg)
         assertion = _read_secret_token_file(token_file, label="Azure federated token file")
-        url = self._resolve_oauth_token_url(tenant_id)
-        body = urlencode(
-            {
+        return self._post_oauth_form(
+            now_ts,
+            tenant_id=tenant_id,
+            form_params={
                 "grant_type": "client_credentials",
                 "client_id": client_id,
                 "client_assertion_type": _JWT_BEARER_ASSERTION_TYPE,
                 "client_assertion": assertion,
                 "scope": scope,
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Accept": "application/json",
             },
-            method="POST",
         )
-        host = (urlsplit(url).hostname or "").lower()
-        return _execute_entra_token_request(
-            req,
-            now_ts=now_ts,
-            bypass_proxy=_should_bypass_proxy(host),
-        )
+
+    def _fetch_msi_get_snapshot(
+        self,
+        now_ts: float,
+        scope: str,
+        *,
+        endpoint: str,
+        headers: dict[str, str],
+        client_id: str | None,
+        empty_resource_msg: str,
+    ) -> TokenSnapshot:
+        resource = scope.removesuffix("/.default")
+        if not resource:
+            raise ImproperConfigurationError(empty_resource_msg)
+        parsed = urlsplit(endpoint)
+        existing_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        query_pairs = [(k, v) for k, v in existing_pairs if k not in {"api-version", "resource", "client_id"}]
+        query_pairs.append(("api-version", self.api_version))
+        query_pairs.append(("resource", resource))
+        if client_id:
+            query_pairs.append(("client_id", client_id))
+        url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query_pairs), ""))
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        return _execute_entra_token_request(req, now_ts=now_ts, bypass_proxy=True)
 
     def _fetch_app_service_msi_snapshot(
         self,
@@ -360,51 +369,28 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
         if "\r" in identity_header or "\n" in identity_header:
             msg = "IDENTITY_HEADER must not contain CR or LF characters"
             raise ImproperConfigurationError(msg)
-        resource = scope.removesuffix("/.default")
-        if not resource:
-            msg = "Azure Entra Managed Identity resource derived from scope cannot be empty"
-            raise ImproperConfigurationError(msg)
-        parsed = urlsplit(validated_ep)
-        existing_pairs = parse_qsl(parsed.query, keep_blank_values=True)
-        query_pairs = [(k, v) for k, v in existing_pairs if k not in {"api-version", "resource", "client_id"}]
-        query_pairs.append(("api-version", self.api_version))
-        query_pairs.append(("resource", resource))
-        if client_id:
-            query_pairs.append(("client_id", client_id))
-        url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query_pairs), ""))
-        req = urllib.request.Request(
-            url,
+        return self._fetch_msi_get_snapshot(
+            now_ts,
+            scope,
+            endpoint=validated_ep,
             headers={
                 "X-IDENTITY-HEADER": identity_header,
                 "Metadata": "true",
                 "Accept": "application/json",
             },
-            method="GET",
+            client_id=client_id,
+            empty_resource_msg="Azure Entra Managed Identity resource derived from scope cannot be empty",
         )
-        return _execute_entra_token_request(req, now_ts=now_ts, bypass_proxy=True)
 
     def _fetch_imds_snapshot(self, now_ts: float, scope: str, *, client_id: str | None) -> TokenSnapshot:
-        resource = scope.removesuffix("/.default")
-        if not resource:
-            msg = "Azure Entra IMDS resource derived from scope cannot be empty"
-            raise ImproperConfigurationError(msg)
-        parsed = urlsplit(self.imds_endpoint)
-        existing_pairs = parse_qsl(parsed.query, keep_blank_values=True)
-        query_pairs = [(k, v) for k, v in existing_pairs if k not in {"api-version", "resource", "client_id"}]
-        query_pairs.append(("api-version", self.api_version))
-        query_pairs.append(("resource", resource))
-        if client_id:
-            query_pairs.append(("client_id", client_id))
-        url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query_pairs), ""))
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Metadata": "true",
-                "Accept": "application/json",
-            },
-            method="GET",
+        return self._fetch_msi_get_snapshot(
+            now_ts,
+            scope,
+            endpoint=self.imds_endpoint,
+            headers={"Metadata": "true", "Accept": "application/json"},
+            client_id=client_id,
+            empty_resource_msg="Azure Entra IMDS resource derived from scope cannot be empty",
         )
-        return _execute_entra_token_request(req, now_ts=now_ts, bypass_proxy=True)
 
     def _acquire_ambient_sync(self, now_ts: float, scope: str) -> TokenSnapshot:
         effective_client_id = self.client_id or (os.environ.get("AZURE_CLIENT_ID") or "").strip() or None
@@ -551,14 +537,7 @@ def _parse_entra_token_mapping(payload: Mapping[str, Any], *, now_ts: float) -> 
 
 def _parse_entra_token_bytes(raw_bytes: bytes, *, now_ts: float) -> TokenSnapshot:
     """Decode an Azure Entra JSON token payload without leaking secrets on failure."""
-    try:
-        decoded = decode_json(raw_bytes)
-    except Exception as exc:
-        msg = "Malformed Azure Entra token JSON payload"
-        raise ImproperConfigurationError(msg) from exc
-    if not isinstance(decoded, Mapping):
-        msg = "Azure Entra token JSON payload must be an object"
-        raise ImproperConfigurationError(msg)
+    decoded = _decode_json_mapping(raw_bytes, source_label="Azure Entra token")
     return _parse_entra_token_mapping(decoded, now_ts=now_ts)
 
 
@@ -614,22 +593,13 @@ def _execute_entra_token_request(
     bypass_proxy: bool = False,
 ) -> TokenSnapshot:
     """Execute an Entra OAuth2, Managed Identity, or IMDS HTTP request and decode the token snapshot."""
-    try:
-        raw_bytes = _read_credential_response(
-            req,
-            timeout=_DEFAULT_ENTRA_HTTP_TIMEOUT_SECONDS,
-            bypass_proxy=bypass_proxy,
-            endpoint_label="Azure Entra token endpoint",
-        )
-    except urllib.error.HTTPError as exc:
-        msg = f"Azure Entra token endpoint returned HTTP {exc.code}"
-        raise ImproperConfigurationError(msg) from exc
-    except urllib.error.URLError as exc:
-        msg = f"Azure Entra token request failed: {type(exc.reason).__name__}"
-        raise ImproperConfigurationError(msg) from exc
-    except OSError as exc:
-        msg = f"Azure Entra token request failed: {type(exc).__name__}"
-        raise ImproperConfigurationError(msg) from exc
+    raw_bytes = _fetch_credential_http_bytes(
+        req,
+        timeout=_DEFAULT_ENTRA_HTTP_TIMEOUT_SECONDS,
+        bypass_proxy=bypass_proxy,
+        endpoint_label="Azure Entra token endpoint",
+        error_prefix="Azure Entra token",
+    )
     return _parse_entra_token_bytes(raw_bytes, now_ts=now_ts)
 
 
@@ -672,12 +642,7 @@ class _BaseAzureEntraDialer(_BaseTokenDialerMixin):
         clock: Callable[[], float] | None = None,
         fetcher: Callable[..., Any] | None = None,
     ) -> None:
-        if port is not None:
-            validate_dialer_port(port)
-        raw_provider: Any = token_provider
-        if raw_provider is not None and not isinstance(raw_provider, DatabaseTokenProvider):
-            msg = "token_provider must implement DatabaseTokenProvider"
-            raise ImproperConfigurationError(msg)
+        _validate_token_dialer_inputs(port, token_provider)
 
         if isinstance(endpoint_host, AzureEntraDialer):
             if port is None and engine is None:
@@ -782,16 +747,6 @@ class _BaseAzureEntraDialer(_BaseTokenDialerMixin):
         """Return the database login username used by `connection_kwargs()`."""
         return self._username
 
-    @property
-    def ca_pem(self) -> str | None:
-        """Return the custom Root CA PEM override, or `None` when using system WebPKI roots."""
-        return self._ca_pem
-
-    @property
-    def token_provider(self) -> DatabaseTokenProvider:
-        """Return the `DatabaseTokenProvider` acquiring Microsoft Entra ID database tokens."""
-        return self._token_provider
-
     def connection_kwargs(self, *, database: str | None = None, **overrides: Any) -> dict[str, Any]:
         """Return driver-ready `PostgreSQLConfig`, `MySQLConfig`, or `MSSQLConfig` keyword arguments."""
         db_name = validate_dialer_non_empty(database, field_name="database") if database is not None else self._database
@@ -851,3 +806,14 @@ class AsyncAzureEntraDialer(_AsyncTokenDialerMixin, _BaseAzureEntraDialer):
     """Asynchronous Microsoft Azure Entra ID `verify-full` TLS and OAuth2 database dialer."""
 
     __slots__ = ()
+
+
+def _detect_fetcher_mode(fetcher: Callable[..., Any]) -> str:
+    """Inspect a custom Entra token fetcher once to select its invocation mode."""
+    params = inspect.signature(fetcher).parameters
+    if not params:
+        return "no_args"
+    scope_param = params.get("scope")
+    if scope_param is not None and scope_param.kind == inspect.Parameter.KEYWORD_ONLY:
+        return "kw_scope"
+    return "pos_scope"

@@ -1,6 +1,7 @@
 """Unit tests for the standalone Django Vertebra plugin, fastpath, MCP, mail, channels, and middleware."""
 
 import asyncio
+import contextlib
 import io
 import subprocess
 import sys
@@ -25,9 +26,12 @@ from django.http import HttpResponse, StreamingHttpResponse
 from django.template import Context, Engine
 from django.utils import deprecation as django_deprecation
 
+import vertebra.extensions.django.channels as django_channels_mod
 import vertebra.extensions.django.db.backends as django_backends
+import vertebra.extensions.django.fastpath as django_fp_mod
+import vertebra.extensions.django.router as django_router_mod
 from tests.unit.extensions.django._isolation import ensure_django_configured
-from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, WsgiEnviron, run_wsgi_callable
+from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, WsgiEnviron, WsgiInput, run_wsgi_callable
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.models import MCPConfig as CanonicalMCPConfig
@@ -87,6 +91,7 @@ from vertebra.framework.security import JWKSVerifier as NeutralJWKSVerifier
 from vertebra.framework.storage import AsyncStorageRegistry as NeutralAsyncStorageRegistry
 from vertebra.framework.storage import SyncStorageRegistry as NeutralSyncStorageRegistry
 from vertebra.server.channels import ChannelBus
+from vertebra.server.routing.compiled import coerce_path_param as real_coerce_path_param
 from vertebra.storage import AsyncObjectStore, MemoryConfig, SyncObjectStore
 from vertebra.utils.concurrency import run_async
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -1551,3 +1556,190 @@ def test_django_compiled_route_caches_immutable_param_converters_map(
         cast("Any", compiled.param_converters_map)["mutated"] = "str"
     assert resp is not None
     assert decode_json(bytes(resp.body)) == expected_body
+
+
+def test_django_compiled_router_static_dict_and_precedence() -> None:
+    """CompiledRouter indexes unshadowed static routes in O(1) dict while preserving dynamic precedence."""
+
+    def _noop() -> None:
+        return None
+
+    patterns = [
+        _MockURLPattern("health/", _noop, name="health"),
+        _MockURLPattern("items/<slug:slug>/", _noop, name="by_slug"),
+        _MockURLPattern("items/special/", _noop, name="shadowed_static"),
+        _MockURLPattern("about/", _noop, name="unshadowed_after_dynamic"),
+    ]
+    compiler = RouteCompiler(urlpatterns=patterns)
+    router = compiler.router
+
+    assert "/health/" in router._static_by_method["GET"]
+    assert "/about/" in router._static_by_method["GET"]
+    assert "/items/special/" not in router._static_by_method["GET"]
+
+    matched_health = router.match_route("GET", "/health/")
+    assert matched_health is not None
+    assert compiler.entries_by_id[matched_health[0]].name == "health"
+    assert matched_health[1] == {}
+
+    matched_special = router.match_route("GET", "/items/special/")
+    assert matched_special is not None
+    assert compiler.entries_by_id[matched_special[0]].name == "by_slug"
+    assert matched_special[1] == {"slug": "special"}
+
+    matched_about = router.match_route("GET", "/about/")
+    assert matched_about is not None
+    assert compiler.entries_by_id[matched_about[0]].name == "unshadowed_after_dynamic"
+
+
+def test_django_fastpath_coerces_path_params_once_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Parameterized Django fastpath views run coerce_path_param once per request across router and fastpath."""
+    calls: list[tuple[str, str]] = []
+
+    def _counting_coerce(value: str, converter: str) -> Any:
+        calls.append((value, converter))
+        return real_coerce_path_param(value, converter)
+
+    monkeypatch.setattr(django_router_mod, "coerce_path_param", _counting_coerce)
+    monkeypatch.setattr(django_fp_mod, "coerce_path_param", _counting_coerce)
+
+    @vertebra_view(methods=("GET",))
+    def item_view(item_id: int, uid: Any) -> dict[str, Any]:
+        return {"item_id": item_id, "uid": str(uid)}
+
+    dispatcher = DirectRouteDispatcher.from_app(
+        SimpleNamespace(urlpatterns=[_MockURLPattern("items/<int:item_id>/<uuid:uid>/", item_view, name="item")])
+    )
+    assert dispatcher is not None
+    uid_str = "550e8400-e29b-41d4-a716-446655440000"
+    resp = dispatcher.dispatch(Request.from_parts(method="GET", path=f"/items/42/{uid_str}/"))
+    assert resp is not None
+    assert decode_json(bytes(resp.body)) == {"item_id": 42, "uid": uid_str}
+    assert calls == [("42", "int"), (uid_str, "uuid")]
+
+
+async def test_django_channel_layer_atomic_capacity_and_idle_slot_eviction() -> None:
+    """ChannelLayer enforces capacity atomically under cross-loop bursts and prunes expired idle slots."""
+    layer = ChannelLayer(capacity=2, expiry=1)
+    try:
+        ch_active = await layer.new_channel("active")
+        ch_idle = await layer.new_channel("idle")
+
+        await layer.send(ch_active, {"seq": 1})
+        await layer.send(ch_active, {"seq": 2})
+        with pytest.raises(ChannelFull):
+            await layer.send(ch_active, {"seq": 3})
+
+        assert (await layer.receive(ch_active)) == {"seq": 1}
+        assert (await layer.receive(ch_active)) == {"seq": 2}
+
+        errors: list[BaseException] = []
+
+        def _burst_from_thread() -> None:
+            for idx in range(3):
+                try:
+                    layer.publish_sync(ch_active, {"thread_seq": idx})
+                except ChannelFull as exc:
+                    errors.append(exc)
+
+        t = threading.Thread(target=_burst_from_thread)
+        t.start()
+        t.join(timeout=5.0)
+        assert len(errors) == 1
+        assert (await asyncio.wait_for(layer.receive(ch_active), timeout=5.0)) == {"thread_seq": 0}
+        assert (await asyncio.wait_for(layer.receive(ch_active), timeout=5.0)) == {"thread_seq": 1}
+
+        layer._channels[ch_idle].last_active = time.monotonic() - 10.0
+        layer._channels.move_to_end(ch_idle, last=False)
+        await layer.send(ch_active, {"trigger_prune": True})
+        assert ch_idle not in layer._channels
+        assert ch_active in layer._channels
+    finally:
+        await layer.aclose()
+
+
+async def test_django_channel_layer_preserves_idle_waiter_and_evicts_waiterless_slot_behind_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An active receive() waiter survives past expiry while an expired waiter-less slot behind it is evicted."""
+    now = [time.monotonic()]
+    monkeypatch.setattr(django_channels_mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    layer = ChannelLayer(capacity=4, expiry=5)
+    recv_task: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        ch_waiter = await layer.new_channel("waiter")
+        now[0] += 1.0
+        ch_idle = await layer.new_channel("idle")
+
+        recv_task = asyncio.create_task(layer.receive(ch_waiter))
+        for _ in range(100):
+            if recv_task.done() or layer._channels[ch_waiter].waiters > 0:
+                break
+            await asyncio.sleep(0)
+        assert not recv_task.done()
+        assert layer._channels[ch_waiter].waiters == 1
+
+        now[0] += 1.0
+        layer._channels[ch_idle].last_active = now[0]
+        layer._channels.move_to_end(ch_idle)
+        assert list(layer._channels.keys()) == [ch_waiter, ch_idle]
+
+        now[0] += 10.0
+        ch_probe = await layer.new_channel("probe")
+        assert ch_waiter in layer._channels
+        assert ch_idle not in layer._channels
+        assert ch_probe in layer._channels
+
+        await layer.send(ch_waiter, {"hello": "still-here"})
+        assert await asyncio.wait_for(recv_task, timeout=2.0) == {"hello": "still-here"}
+    finally:
+        if recv_task is not None and not recv_task.done():
+            recv_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(recv_task, timeout=2.0)
+        await layer.aclose()
+
+
+def test_django_fastpath_plain_wsgi_dict_with_wsgi_input_populates_request_and_body() -> None:
+    """Plain dict WSGI environ carrying WsgiInput populates both request.body and the decoded payload."""
+
+    class _Payload(msgspec.Struct, frozen=True):
+        name: str
+        count: int
+
+    @vertebra_view(methods=("POST",))
+    def _create_item(request: Request, payload: _Payload) -> dict[str, Any]:
+        return {
+            "raw": bytes(request.body or b"").decode("utf-8"),
+            "name": payload.name,
+            "count": payload.count,
+        }
+
+    dispatcher = DirectRouteDispatcher.from_app(
+        SimpleNamespace(urlpatterns=[_MockURLPattern("items/", _create_item, name="create_item")])
+    )
+    assert dispatcher is not None
+    raw = b'{"name":"widget","count":3}'
+    statuses: list[str] = []
+
+    def _start_response(status: str, _headers: list[tuple[str, str]]) -> None:
+        statuses.append(status)
+
+    chunks = dispatcher.dispatch_wsgi(
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/items/",
+            "CONTENT_TYPE": "application/json",
+            "CONTENT_LENGTH": str(len(raw)),
+            "wsgi.url_scheme": "http",
+            "wsgi.input": WsgiInput(raw),
+        },
+        _start_response,
+    )
+    assert chunks is not None
+    assert statuses == ["200 OK"]
+    assert decode_json(b"".join(chunks)) == {
+        "raw": raw.decode("utf-8"),
+        "name": "widget",
+        "count": 3,
+    }

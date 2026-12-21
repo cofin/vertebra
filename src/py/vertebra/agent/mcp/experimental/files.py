@@ -7,7 +7,6 @@ import hmac
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from copy import deepcopy
 from datetime import UTC, datetime
 from secrets import token_bytes, token_urlsafe
 from threading import Lock
@@ -21,6 +20,7 @@ from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionToolStep
+from vertebra.agent.mcp.middleware import _clone_json
 
 __all__ = [
     "FILES_EXTENSION",
@@ -182,7 +182,7 @@ class MemoryFileTransferStore:
             if not self._available(size) or record.identifier in self._records:
                 msg = "File storage capacity is exhausted"
                 raise ValueError(msg)
-            self._records[record.identifier] = deepcopy(record)
+            self._records[record.identifier] = _clone_upload_record(record)
             self._bytes_reserved += size
             result: list[dict[str, Any]] = []
             for item in record.files:
@@ -221,7 +221,7 @@ class MemoryFileTransferStore:
         """Read a caller-bound state snapshot for verification."""
         with self._lock:
             record = self._records.get(identifier)
-            return deepcopy(record) if record is not None and record.expires_at > self._clock() else None
+            return _clone_upload_record(record) if record is not None and record.expires_at > self._clock() else None
 
     def staged(self, identifier: str, file_id: str) -> bytes | None:
         """Read immutable staged bytes under the file's granter record."""
@@ -408,9 +408,9 @@ class FilesBinding:
                     identifier=token_urlsafe(24),
                     owner=owner,
                     tool=tool,
-                    arguments=deepcopy(dict(original)),
-                    effective_arguments=deepcopy(dict(arguments)),
-                    settings=deepcopy(dict(settings)),
+                    arguments=_clone_json(dict(original)),
+                    effective_arguments=_clone_json(dict(arguments)),
+                    settings=_clone_json(dict(settings)),
                     files=pending,
                     expires_at=self._clock() + self._ttl,
                 )
@@ -535,6 +535,15 @@ _DOWNLOAD_CONTEXT = "mcp.files.downloads"
 _CAPABILITIES = "mcp_client_capabilities"
 _STATE_PREFIX = "files.v1."
 _MEDIA_TYPE = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+/[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+
+
+def _clone_upload_record(record: UploadRecord) -> UploadRecord:
+    return msgspec.structs.replace(
+        record,
+        arguments=_clone_json(record.arguments),
+        effective_arguments=_clone_json(record.effective_arguments),
+        settings=_clone_json(record.settings),
+    )
 
 
 def _settings(context: AgentContext) -> Mapping[str, Any]:

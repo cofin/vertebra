@@ -3,10 +3,20 @@
 import builtins
 import datetime as dt
 import inspect
+import io
 import os
-from collections.abc import AsyncIterable, AsyncIterator, Buffer, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Buffer,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Self, cast
+from typing import TYPE_CHECKING, Any, Final, Self, cast
 
 from vertebra.extensions.storage_common import normalize_storage_uri, resolve_object_store_pair
 from vertebra.storage import (
@@ -22,6 +32,8 @@ from vertebra.storage import (
 from vertebra.storage.arrow import normalize_arrow_format, write_batches_async, write_batches_sync
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
+from vertebra.utils.concurrency import run_sync, shield_cleanup
+from vertebra.utils.type_guards import is_coroutine_callable
 
 try:
     from advanced_alchemy.types.file_object import StorageBackend as AAStorageBackend
@@ -43,6 +55,17 @@ __all__ = (
 )
 
 _READER_BOUNDED_CACHE: Final[WeakIdentityCache[str, bool]] = WeakIdentityCache()
+_PROTOCOL_ALIASES: Final[dict[str, str]] = {
+    "gs": "gcs",
+    "az": "azure",
+    "abfs": "azure",
+    "abfss": "azure",
+    "wasb": "azure",
+    "wasbs": "azure",
+    "adl": "azure",
+    "s3a": "s3",
+    "local": "file",
+}
 
 
 def _inspect_reader_accepts_size(reader: Callable[..., object]) -> bool:
@@ -82,22 +105,7 @@ class ObjectStoreBackend(AAStorageBackend):
         token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
         **kwargs: object,
     ) -> None:
-        """Initialize the storage backend for Advanced Alchemy FileObject and StoredObject columns.
-
-        Args:
-            key: Logical storage backend key registered in Advanced Alchemy's `storages` registry.
-            fs: Either an `ObjectStore` instance, a `StorageConfig`, a local `Path`, or a storage URI string.
-            store: Explicit `ObjectStore`, `StorageConfig`, `Path`, or URI keyword taking precedence over `fs`.
-            prefix: Optional key namespace prefix prepended to all stored object paths.
-            signing: Optional `SigningConfig` for presigned GET/PUT URLs when building a store from a config or URI.
-            token_cache: Optional shared GCS OAuth2 token cache when building a store from a config or URI.
-            **kwargs: Optional scalar string options applied when the target is a URI string.
-
-        Raises:
-            ImproperConfigurationError: When no target is supplied, or `signing` / `token_cache` accompany a
-                prebuilt object store whose authentication is already fixed.
-            TypeError: When the target is not an object store, storage config, Path, or URI string.
-        """
+        """Initialize the storage backend for Advanced Alchemy FileObject and StoredObject columns."""
         string_options: dict[str, str] = {
             str(k): str(v) for k, v in kwargs.items() if isinstance(v, (str, int, float, bool))
         }
@@ -105,8 +113,9 @@ class ObjectStoreBackend(AAStorageBackend):
         explicit_prefix = self._clean_key(prefix).strip("/")
         extracted_prefix = ""
         resolved_target: SyncObjectStore | AsyncObjectStore | str | Path | StorageConfig | None = target
-        if isinstance(target, Path) or (isinstance(target, str) and target.strip()):
-            store_url, extracted_prefix, extracted_options = normalize_storage_uri(target)
+        is_path_or_uri = isinstance(target, Path) or (isinstance(target, str) and bool(target.strip()))
+        if is_path_or_uri:
+            store_url, extracted_prefix, extracted_options = normalize_storage_uri(cast("str | Path", target))
             resolved_target = store_url
             string_options = {**extracted_options, **string_options}
         self._prefix = "/".join(part for part in (extracted_prefix.strip("/"), explicit_prefix) if part)
@@ -117,7 +126,7 @@ class ObjectStoreBackend(AAStorageBackend):
             token_cache=token_cache,
             missing_message="An explicit object store, storage config, or URI is required",
             strict_uri_type=True,
-            already_normalized=isinstance(target, Path) or (isinstance(target, str) and bool(target.strip())),
+            already_normalized=is_path_or_uri,
         )
 
         super().__init__(key=key, fs=sync_store, **kwargs)
@@ -131,6 +140,31 @@ class ObjectStoreBackend(AAStorageBackend):
     def closed(self) -> bool:
         """Return True after `close()` or `aclose()` has been called."""
         return self._closed
+
+    @property
+    def store(self) -> SyncObjectStore:
+        """Return the underlying SyncObjectStore instance."""
+        return self._sync_store
+
+    @property
+    def sync_store(self) -> SyncObjectStore:
+        """Return the underlying SyncObjectStore instance."""
+        return self._sync_store
+
+    @property
+    def async_store(self) -> AsyncObjectStore:
+        """Return the underlying AsyncObjectStore instance."""
+        return self._async_store
+
+    @property
+    def prefix(self) -> str:
+        """Return the configured object key prefix."""
+        return self._prefix
+
+    @property
+    def supports_signing(self) -> bool:
+        """Return True when presigned URL generation is configured on the underlying store."""
+        return self._sync_store.supports_signing
 
     def close(self) -> None:
         """Close owned underlying object stores; no-op on injected external stores or repeated calls."""
@@ -168,31 +202,6 @@ class ObjectStoreBackend(AAStorageBackend):
         _ = (exc_type, exc_val, exc_tb)
         await self.aclose()
 
-    @property
-    def store(self) -> SyncObjectStore:
-        """Return the underlying SyncObjectStore instance."""
-        return self._sync_store
-
-    @property
-    def sync_store(self) -> SyncObjectStore:
-        """Return the underlying SyncObjectStore instance."""
-        return self._sync_store
-
-    @property
-    def async_store(self) -> AsyncObjectStore:
-        """Return the underlying AsyncObjectStore instance."""
-        return self._async_store
-
-    @property
-    def prefix(self) -> str:
-        """Return the configured object key prefix."""
-        return self._prefix
-
-    @property
-    def supports_signing(self) -> bool:
-        """Return True when presigned URL generation is configured on the underlying store."""
-        return self._sync_store.supports_signing
-
     def get_content(self, path: "PathLike", *, options: Mapping[str, object] | None = None) -> bytes:
         """Read full object bytes synchronously."""
         _ = options
@@ -205,13 +214,11 @@ class ObjectStoreBackend(AAStorageBackend):
 
     def get_range(self, path: "PathLike", start: int, end: int) -> bytes:
         """Read a byte range [start, end) synchronously."""
-        length = max(0, end - start)
-        return self._sync_store.get_range(self._qualify(path), start, length)
+        return self._sync_store.get_range(self._qualify(path), start, max(0, end - start))
 
     async def get_range_async(self, path: "PathLike", start: int, end: int) -> bytes:
         """Read a byte range [start, end) asynchronously."""
-        length = max(0, end - start)
-        return await self._async_store.get_range(self._qualify(path), start, length)
+        return await self._async_store.get_range(self._qualify(path), start, max(0, end - start))
 
     def get_metadata(self, path: "PathLike") -> ObjectMeta:
         """Read stored object metadata synchronously."""
@@ -244,56 +251,23 @@ class ObjectStoreBackend(AAStorageBackend):
     ) -> "FileObject":
         """Persist a FileObject payload synchronously and populate size, etag, and last_modified."""
         _ = max_concurrency
-        if chunk_size < 1:
-            msg = "chunk_size must be >= 1"
-            raise ValueError(msg)
-        qualified = self._qualify(file_object.path)
-        content_type, attributes = self._resolve_upload_headers(file_object)
+        qualified, put_kwargs = self._prepare_put(
+            file_object,
+            chunk_size=chunk_size,
+            checksum=checksum,
+            expected_sha256=expected_sha256,
+            expected_crc32c=expected_crc32c,
+            expected_md5=expected_md5,
+        )
         if isinstance(data, Path):
             if use_multipart is False and data.stat().st_size <= chunk_size:
-                put_res = self._sync_store.put(
-                    qualified,
-                    data.read_bytes(),
-                    content_type=content_type,
-                    attributes=attributes,
-                    checksum=checksum,
-                    expected_sha256=expected_sha256,
-                    expected_crc32c=expected_crc32c,
-                    expected_md5=expected_md5,
-                )
+                put_res = self._sync_store.put(qualified, data.read_bytes(), **put_kwargs)
             else:
-                put_res = self._sync_store.put_stream(
-                    qualified,
-                    self._iter_path_chunks(data, chunk_size),
-                    content_type=content_type,
-                    attributes=attributes,
-                    checksum=checksum,
-                    expected_sha256=expected_sha256,
-                    expected_crc32c=expected_crc32c,
-                    expected_md5=expected_md5,
-                )
+                put_res = self._sync_store.put_stream(qualified, self._iter_path_chunks(data, chunk_size), **put_kwargs)
         elif isinstance(data, Buffer) and not use_multipart:
-            put_res = self._sync_store.put(
-                qualified,
-                data,
-                content_type=content_type,
-                attributes=attributes,
-                checksum=checksum,
-                expected_sha256=expected_sha256,
-                expected_crc32c=expected_crc32c,
-                expected_md5=expected_md5,
-            )
+            put_res = self._sync_store.put(qualified, data, **put_kwargs)
         else:
-            put_res = self._sync_store.put_stream(
-                qualified,
-                self._iter_sync_data(data, chunk_size),
-                content_type=content_type,
-                attributes=attributes,
-                checksum=checksum,
-                expected_sha256=expected_sha256,
-                expected_crc32c=expected_crc32c,
-                expected_md5=expected_md5,
-            )
+            put_res = self._sync_store.put_stream(qualified, self._iter_sync_data(data, chunk_size), **put_kwargs)
         self._apply_put_metadata(file_object, put_res.size, put_res.etag)
         return file_object
 
@@ -312,55 +286,30 @@ class ObjectStoreBackend(AAStorageBackend):
     ) -> "FileObject":
         """Persist a FileObject payload asynchronously and populate size, etag, and last_modified."""
         _ = max_concurrency
-        if chunk_size < 1:
-            msg = "chunk_size must be >= 1"
-            raise ValueError(msg)
-        qualified = self._qualify(file_object.path)
-        content_type, attributes = self._resolve_upload_headers(file_object)
+        qualified, put_kwargs = self._prepare_put(
+            file_object,
+            chunk_size=chunk_size,
+            checksum=checksum,
+            expected_sha256=expected_sha256,
+            expected_crc32c=expected_crc32c,
+            expected_md5=expected_md5,
+        )
         if isinstance(data, Path):
-            if use_multipart is False and data.stat().st_size <= chunk_size:
-                put_res = await self._async_store.put(
-                    qualified,
-                    data.read_bytes(),
-                    content_type=content_type,
-                    attributes=attributes,
-                    checksum=checksum,
-                    expected_sha256=expected_sha256,
-                    expected_crc32c=expected_crc32c,
-                    expected_md5=expected_md5,
-                )
+            if use_multipart is False and (await run_sync(data.stat)).st_size <= chunk_size:
+                put_res = await self._async_store.put(qualified, await run_sync(data.read_bytes), **put_kwargs)
             else:
                 put_res = await self._async_store.put_stream(
                     qualified,
                     self._iter_path_chunks_async(data, chunk_size),
-                    content_type=content_type,
-                    attributes=attributes,
-                    checksum=checksum,
-                    expected_sha256=expected_sha256,
-                    expected_crc32c=expected_crc32c,
-                    expected_md5=expected_md5,
+                    **put_kwargs,
                 )
         elif isinstance(data, Buffer) and not use_multipart:
-            put_res = await self._async_store.put(
-                qualified,
-                data,
-                content_type=content_type,
-                attributes=attributes,
-                checksum=checksum,
-                expected_sha256=expected_sha256,
-                expected_crc32c=expected_crc32c,
-                expected_md5=expected_md5,
-            )
+            put_res = await self._async_store.put(qualified, data, **put_kwargs)
         else:
             put_res = await self._async_store.put_stream(
                 qualified,
                 self._iter_async_data(data, chunk_size),
-                content_type=content_type,
-                attributes=attributes,
-                checksum=checksum,
-                expected_sha256=expected_sha256,
-                expected_crc32c=expected_crc32c,
-                expected_md5=expected_md5,
+                **put_kwargs,
             )
         self._apply_put_metadata(file_object, put_res.size, put_res.etag)
         return file_object
@@ -382,26 +331,20 @@ class ObjectStoreBackend(AAStorageBackend):
         **codec_options: object,
     ) -> PutResult:
         """Stream an Arrow Table, RecordBatch, or batch iterable directly to storage synchronously."""
-        qualified, resolved_format, merged_options = self._prepare_arrow_write(
+        qualified, arrow_kwargs = self._prepare_arrow_kwargs(
             path,
             file_format=file_format,
             format=format,
-            options=options,
-            codec_options=codec_options,
-        )
-        return write_batches_sync(
-            self._sync_store,
-            qualified,
-            data,
-            file_format=resolved_format,
             batch_size=batch_size,
             schema=schema,
-            options=merged_options,
+            options=options,
             checksum=checksum,
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            codec_options=codec_options,
         )
+        return write_batches_sync(self._sync_store, qualified, data, **arrow_kwargs)
 
     async def save_arrow_async(
         self,
@@ -420,26 +363,20 @@ class ObjectStoreBackend(AAStorageBackend):
         **codec_options: object,
     ) -> PutResult:
         """Stream an Arrow Table, RecordBatch, or batch iterable directly to storage asynchronously."""
-        qualified, resolved_format, merged_options = self._prepare_arrow_write(
+        qualified, arrow_kwargs = self._prepare_arrow_kwargs(
             path,
             file_format=file_format,
             format=format,
-            options=options,
-            codec_options=codec_options,
-        )
-        return await write_batches_async(
-            self._async_store,
-            qualified,
-            data,
-            file_format=resolved_format,
             batch_size=batch_size,
             schema=schema,
-            options=merged_options,
+            options=options,
             checksum=checksum,
             expected_sha256=expected_sha256,
             expected_crc32c=expected_crc32c,
             expected_md5=expected_md5,
+            codec_options=codec_options,
         )
+        return await write_batches_async(self._async_store, qualified, data, **arrow_kwargs)
 
     def copy_object(self, src: "PathLike", dst: "PathLike") -> None:
         """Copy an object synchronously within the storage backend."""
@@ -451,21 +388,18 @@ class ObjectStoreBackend(AAStorageBackend):
 
     def list_objects(self, prefix: "PathLike" = "") -> builtins.list[ObjectMeta]:
         """List stored object metadata under the given prefix synchronously."""
-        qualified_prefix = self._qualify(prefix) if prefix else self._prefix
-        return self._sync_store.list(qualified_prefix)
+        return self._sync_store.list(self._qualify(prefix) if prefix else self._prefix)
 
     async def list_objects_async(self, prefix: "PathLike" = "") -> builtins.list[ObjectMeta]:
         """List stored object metadata under the given prefix asynchronously."""
-        qualified_prefix = self._qualify(prefix) if prefix else self._prefix
-        return await self._async_store.list(qualified_prefix)
+        return await self._async_store.list(self._qualify(prefix) if prefix else self._prefix)
 
     def delete_object(self, paths: "PathLike | Sequence[PathLike]") -> None:
         """Delete one or more stored objects synchronously."""
         if isinstance(paths, (str, Path, os.PathLike)):
             self._sync_store.delete(self._qualify(paths))
             return
-        qualified = [self._qualify(item) for item in paths]
-        if qualified:
+        if qualified := [self._qualify(item) for item in paths]:
             self._sync_store.delete_many(qualified)
 
     async def delete_object_async(self, paths: "PathLike | Sequence[PathLike]") -> None:
@@ -473,8 +407,7 @@ class ObjectStoreBackend(AAStorageBackend):
         if isinstance(paths, (str, Path, os.PathLike)):
             await self._async_store.delete(self._qualify(paths))
             return
-        qualified = [self._qualify(item) for item in paths]
-        if qualified:
+        if qualified := [self._qualify(item) for item in paths]:
             await self._async_store.delete_many(qualified)
 
     def sign(
@@ -484,12 +417,7 @@ class ObjectStoreBackend(AAStorageBackend):
         expires_in: int | None = None,
         for_upload: bool = False,
     ) -> str | list[str]:
-        """Generate presigned GET or PUT URLs for one or more object paths.
-
-        Raises:
-            NotImplementedError: When the underlying store has no `SigningConfig`.
-            ValueError: When the native signer rejects the expiry or credentials.
-        """
+        """Generate presigned GET or PUT URLs for one or more object paths."""
         ttl = 3600 if expires_in is None else expires_in
         if isinstance(paths, (str, Path, os.PathLike)):
             return self._sign_one(paths, expires_in=ttl, for_upload=for_upload)
@@ -502,54 +430,81 @@ class ObjectStoreBackend(AAStorageBackend):
         expires_in: int | None = None,
         for_upload: bool = False,
     ) -> str | list[str]:
-        """Generate presigned GET or PUT URLs asynchronously.
-
-        Raises:
-            NotImplementedError: When the underlying store has no `SigningConfig`.
-            ValueError: When the native signer rejects the expiry or credentials.
-        """
+        """Generate presigned GET or PUT URLs asynchronously."""
         ttl = 3600 if expires_in is None else expires_in
         if isinstance(paths, (str, Path, os.PathLike)):
             return await self._sign_one_async(paths, expires_in=ttl, for_upload=for_upload)
         return [await self._sign_one_async(item, expires_in=ttl, for_upload=for_upload) for item in paths]
 
-    def _prepare_arrow_write(
+    def _prepare_put(
+        self,
+        file_object: "FileObject",
+        *,
+        chunk_size: int,
+        checksum: bool,
+        expected_sha256: str | None,
+        expected_crc32c: str | None,
+        expected_md5: str | None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Validate chunk size and resolve qualified key plus common store upload keyword arguments."""
+        if chunk_size < 1:
+            msg = "chunk_size must be >= 1"
+            raise ValueError(msg)
+        content_type, attributes = self._resolve_upload_headers(file_object)
+        return self._qualify(file_object.path), {
+            "content_type": content_type,
+            "attributes": attributes,
+            "checksum": checksum,
+            "expected_sha256": expected_sha256,
+            "expected_crc32c": expected_crc32c,
+            "expected_md5": expected_md5,
+        }
+
+    def _prepare_arrow_kwargs(
         self,
         path: "PathLike",
         *,
         file_format: str | None,
         format: str | None,
+        batch_size: int,
+        schema: object,
         options: Mapping[str, object] | None,
+        checksum: bool,
+        expected_sha256: str | None,
+        expected_crc32c: str | None,
+        expected_md5: str | None,
         codec_options: dict[str, object],
-    ) -> tuple[str, str, dict[str, object]]:
-        """Qualify an Arrow object key, resolve its target format, and merge codec options."""
+    ) -> tuple[str, dict[str, Any]]:
+        """Qualify an Arrow object key and build shared ``write_batches_*`` keyword arguments."""
         qualified = self._qualify(path)
-        raw_format = file_format if file_format is not None else format
-        resolved_format = normalize_arrow_format(raw_format, qualified)
-        merged = {**(options or {}), **codec_options}
-        return qualified, resolved_format, merged
-
-    def _require_signing(self) -> None:
-        """Reject signing requests when the underlying store has no `SigningConfig`."""
-        if not self.supports_signing:
-            msg = f"URL signing is not configured for backend {self.key!r}: no SigningConfig is attached"
-            raise NotImplementedError(msg)
+        return qualified, {
+            "file_format": normalize_arrow_format(file_format if file_format is not None else format, qualified),
+            "batch_size": batch_size,
+            "schema": schema,
+            "options": {**(options or {}), **codec_options},
+            "checksum": checksum,
+            "expected_sha256": expected_sha256,
+            "expected_crc32c": expected_crc32c,
+            "expected_md5": expected_md5,
+        }
 
     def _sign_one(self, path: "PathLike", *, expires_in: int, for_upload: bool) -> str:
         """Sign a single path using the underlying SyncObjectStore presigner."""
         qualified = self._qualify(path)
-        self._require_signing()
-        if for_upload:
-            return self._sync_store.presign_put(qualified, expires_in_secs=expires_in)
-        return self._sync_store.presign_get(qualified, expires_in_secs=expires_in)
+        if not self.supports_signing:
+            msg = f"URL signing is not configured for backend {self.key!r}: no SigningConfig is attached"
+            raise NotImplementedError(msg)
+        signer = self._sync_store.presign_put if for_upload else self._sync_store.presign_get
+        return signer(qualified, expires_in_secs=expires_in)
 
     async def _sign_one_async(self, path: "PathLike", *, expires_in: int, for_upload: bool) -> str:
         """Sign a single path using the underlying AsyncObjectStore presigner."""
         qualified = self._qualify(path)
-        self._require_signing()
-        if for_upload:
-            return await self._async_store.presign_put(qualified, expires_in_secs=expires_in)
-        return await self._async_store.presign_get(qualified, expires_in_secs=expires_in)
+        if not self.supports_signing:
+            msg = f"URL signing is not configured for backend {self.key!r}: no SigningConfig is attached"
+            raise NotImplementedError(msg)
+        signer = self._async_store.presign_put if for_upload else self._async_store.presign_get
+        return await signer(qualified, expires_in_secs=expires_in)
 
     def _qualify(self, path: "PathLike") -> str:
         """Normalize a PathLike key and prepend any configured namespace prefix."""
@@ -573,23 +528,13 @@ class ObjectStoreBackend(AAStorageBackend):
     def _normalize_protocol(scheme: str) -> str:
         """Normalize scheme aliases to canonical Advanced Alchemy protocol identifiers."""
         lowered = scheme.lower()
-        if lowered == "gs":
-            return "gcs"
-        if lowered in {"az", "abfs", "abfss", "wasb", "wasbs", "adl"}:
-            return "azure"
-        if lowered == "s3a":
-            return "s3"
-        if lowered == "local":
-            return "file"
-        return lowered
+        return _PROTOCOL_ALIASES.get(lowered, lowered)
 
     @staticmethod
     def _resolve_upload_headers(file_object: "FileObject") -> tuple[str | None, dict[str, str] | None]:
         """Extract normalized content type and string attributes from a FileObject."""
-        content_type = file_object.content_type
         raw_metadata = file_object.metadata
-        attributes = {str(k): str(v) for k, v in raw_metadata.items()} if raw_metadata else None
-        return content_type, attributes
+        return file_object.content_type, ({str(k): str(v) for k, v in raw_metadata.items()} if raw_metadata else None)
 
     @staticmethod
     def _iter_path_chunks(path: Path, chunk_size: int) -> Iterator[bytes]:
@@ -600,9 +545,13 @@ class ObjectStoreBackend(AAStorageBackend):
 
     @classmethod
     async def _iter_path_chunks_async(cls, path: Path, chunk_size: int) -> AsyncIterator[bytes]:
-        """Asynchronously yield bounded byte slices from a local file path."""
-        for chunk in cls._iter_path_chunks(path, chunk_size):
-            yield chunk
+        """Asynchronously yield bounded byte slices from a local file path off the event loop."""
+        handle = await run_sync(path.open, "rb")
+        try:
+            while chunk := await run_sync(handle.read, chunk_size):
+                yield chunk
+        finally:
+            await shield_cleanup(run_sync(handle.close))
 
     @staticmethod
     def _apply_put_metadata(file_object: "FileObject", size: int, etag: str | None) -> None:
@@ -627,15 +576,25 @@ class ObjectStoreBackend(AAStorageBackend):
 
     @classmethod
     async def _iter_async_data(cls, data: "AsyncDataLike", chunk_size: int) -> AsyncIterator[Buffer]:
-        """Yield async chunks and bounded reads, retaining legacy one-read objects."""
+        """Yield async chunks and bounded reads, offloading ``io.IOBase`` readers via ``run_sync``.
+
+        Non-``io.IOBase`` readers (including coroutine functions, PyO3 native async handles, and
+        synchronous wrappers returning an ``Awaitable``) run on the active event loop so they never
+        execute in a worker thread lacking a running loop.
+        """
         if isinstance(data, Buffer):
             for chunk in cls._iter_sync_data(data, chunk_size):
                 yield chunk
         elif (reader := cls._get_reader(data)) is not None:
             bounded = _reader_accepts_size(reader)
+            owner = getattr(reader, "__self__", None)
+            offload_sync = isinstance(owner, io.IOBase) and not is_coroutine_callable(reader)
             while True:
-                result = reader(chunk_size) if bounded else reader()
-                raw_chunk = await result if inspect.isawaitable(result) else result
+                if offload_sync:
+                    raw_chunk = await (run_sync(reader, chunk_size) if bounded else run_sync(reader))
+                else:
+                    result = reader(chunk_size) if bounded else reader()
+                    raw_chunk = await result if inspect.isawaitable(result) else result
                 if not raw_chunk:
                     break
                 yield cast("Buffer", raw_chunk)
@@ -672,21 +631,7 @@ def register_storage_backend(
     signing: SigningConfig | None = None,
     token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
 ) -> ObjectStoreBackend:
-    """Register an ObjectStoreBackend into Advanced Alchemy's `storages` registry.
-
-    Args:
-        store_or_key: Either a configured ObjectStore, storage URI string, or backend key name.
-        store: Optional explicit ObjectStore or storage URI string when first argument is key name.
-        key: Backend key referenced by `FileObject(backend=key)` and `StoredObject(backend=key)`.
-        prefix: Optional object key prefix applied to all operations on this backend.
-        set_default: When True, configure `ObjectStoreBackend` as the registry's default URI backend class.
-        registry: Optional custom StorageRegistry instance (defaults to advanced_alchemy.types.file_object.storages).
-        signing: Optional `SigningConfig` forwarded when the store is built from a config or URI.
-        token_cache: Optional shared GCS OAuth2 token cache forwarded when the store is built from a config or URI.
-
-    Returns:
-        The registered `ObjectStoreBackend` instance.
-    """
+    """Register an ObjectStoreBackend into Advanced Alchemy's `storages` registry."""
     target_registry = storages if registry is None else registry
     if store is not None:
         resolved_key = str(store_or_key) if key == "default" else key

@@ -3,6 +3,7 @@ import { ARROW_FILE_MAGIC, ARROW_FILE_MIME, ARROW_STREAM_MIME, ArrowStreamClient
 
 describe("ArrowStreamClient", () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -180,5 +181,87 @@ describe("ArrowStreamClient", () => {
         }
       })(),
     ).rejects.toThrow("Invalid Arrow IPC payload");
+  });
+
+  it("cancels error response bodies and supports fetchImpl, tokenProvider, retry, timeoutMs, and csrf hooks", async () => {
+    const continuation = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0x10, 0x00, 0x00, 0x00]);
+    const errCancel = vi.fn();
+    const wrongMimeCancel = vi.fn();
+    let callCount = 0;
+    const seenHeaders: Array<Record<string, string>> = [];
+
+    const customFetch: typeof fetch = vi.fn(async (_input, init) => {
+      callCount += 1;
+      seenHeaders.push(Object.fromEntries(new Headers(init?.headers).entries()));
+      if (callCount === 1) {
+        return new Response(new ReadableStream<Uint8Array>({ cancel: errCancel }), { status: 503 });
+      }
+      if (callCount === 2) {
+        return new Response(continuation, { status: 200, headers: { "content-type": ARROW_STREAM_MIME } });
+      }
+      return new Response(new ReadableStream<Uint8Array>({ cancel: wrongMimeCancel }), {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      });
+    });
+
+    const client = new ArrowStreamClient({
+      endpoint: "/api/arrow",
+      fetchImpl: customFetch,
+      tokenProvider: async () => "arrow-tok",
+      retry: { maxAttempts: 1, initialDelay: 0 },
+      timeoutMs: 5_000,
+    });
+
+    const bytes = await client.fetchBytes();
+    expect(bytes).toEqual(continuation);
+    expect(errCancel).toHaveBeenCalledTimes(1);
+    expect(seenHeaders[0]?.authorization).toBe("Bearer arrow-tok");
+
+    await expect(client.fetchBytes()).rejects.toThrow("Unexpected Arrow IPC content-type: text/plain");
+    expect(wrongMimeCancel).toHaveBeenCalledTimes(1);
+
+    vi.useFakeTimers();
+    try {
+      const slowFetch: typeof fetch = vi.fn(
+        (_input, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+          }),
+      );
+      const timeoutClient = new ArrowStreamClient({
+        endpoint: "/api/slow",
+        fetchImpl: slowFetch,
+        timeoutMs: 10,
+        retry: false,
+      });
+      const pending = expect(timeoutClient.fetchBytes()).rejects.toThrow(/timed out/i);
+      await vi.advanceTimersByTimeAsync(10);
+      await pending;
+      expect(slowFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("validates timeoutMs and retry options and allows zero retries", async () => {
+    for (const timeoutMs of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new ArrowStreamClient({ endpoint: "/api/arrow", timeoutMs })).toThrow(TypeError);
+    }
+    for (const maxAttempts of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => new ArrowStreamClient({ endpoint: "/api/arrow", retry: { maxAttempts } })).toThrow(TypeError);
+    }
+    for (const initialDelay of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new ArrowStreamClient({ endpoint: "/api/arrow", retry: { initialDelay } })).toThrow(TypeError);
+    }
+
+    const fetchMock: typeof fetch = vi.fn(async () => new Response("unavailable", { status: 503 }));
+    const noRetry = new ArrowStreamClient({
+      endpoint: "/api/arrow",
+      fetchImpl: fetchMock,
+      retry: { maxAttempts: 0, initialDelay: 0 },
+    });
+    await expect(noRetry.fetchBytes()).rejects.toThrow("Failed to fetch Arrow IPC stream: HTTP 503");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

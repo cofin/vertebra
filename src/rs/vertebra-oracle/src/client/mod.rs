@@ -13,6 +13,7 @@ pub(crate) use extract::{
     extract_out_bind_spec, extract_pipeline_ops,
 };
 pub use py::{AsyncOracleClient, OraclePipelineOutcome, SyncOracleClient};
+pub(crate) use py::{encode_oracle_wire_reply, reply_rows_and_names_list};
 pub use sql_facts::validate_savepoint_identifier;
 pub(crate) use sql_facts::{StatementFacts, StatementKind, statement_facts};
 pub use worker::{OracleBreakHandle, OracleWorkerHandle};

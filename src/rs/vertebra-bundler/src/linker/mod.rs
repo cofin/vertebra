@@ -3,7 +3,6 @@
 mod helpers;
 mod live_bindings;
 mod rewrite;
-mod visit;
 
 #[cfg(test)]
 mod tests;
@@ -22,7 +21,13 @@ use rewrite::rewrite_program;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
+
+fn append_chunk(code: &mut String, line_offset: &mut u32, chunk: &str) {
+    code.push_str(chunk);
+    *line_offset += chunk.bytes().filter(|&b| b == b'\n').count() as u32;
+}
 
 pub(crate) struct LinkedBundle {
     pub code: String,
@@ -39,8 +44,9 @@ pub(super) struct ModuleExportSummary {
     pub(super) export_all_external: Vec<String>,
 }
 
-pub(crate) fn link_module_graph(
-    graph: &ModuleGraph,
+pub(crate) fn link_module_graph<'a>(
+    allocator: &'a Allocator,
+    graph: &mut ModuleGraph<'a>,
     minify: bool,
     target: &str,
     sourcemap: bool,
@@ -65,15 +71,19 @@ pub(crate) fn link_module_graph(
     }
 
     let mut code = String::new();
+    let mut line_offset: u32 = 0;
     for (idx, specifier) in external_list.iter().enumerate() {
         let escaped =
             escape_js_line_separators(serde_json::to_string(specifier).map_err(|e| {
                 BundlerError::Transform(format!("Invalid external specifier: {e}"))
             })?);
-        code.push_str(&format!("import * as __vtb_ext_{idx} from {escaped};\n"));
+        let _ = writeln!(code, "import * as __vtb_ext_{idx} from {escaped};");
+        line_offset += 1;
     }
 
-    code.push_str(
+    append_chunk(
+        &mut code,
+        &mut line_offset,
         "var __vtb_modules = {};\n\
          var __vtb_cache = {};\n\
          var __vtb_def_prop = Object.defineProperty;\n\
@@ -108,11 +118,12 @@ pub(crate) fn link_module_graph(
     #[cfg(test)]
     let mut bundled_paths = Vec::with_capacity(graph.modules.len());
 
-    for module in &graph.modules {
+    for module in &mut graph.modules {
         #[cfg(test)]
         bundled_paths.push(module.path.clone());
         let rel_posix = relative_posix_path(&canonical_root, &module.path);
         let lowered = lower_module(
+            allocator,
             module,
             &external_map,
             &transform_options,
@@ -124,29 +135,33 @@ pub(crate) fn link_module_graph(
 
         match module.format {
             ModuleFormat::Esm => {
-                code.push_str(&format!(
+                let _ = write!(
+                    code,
                     "__vtb_modules[{}] = function(__vtb_module, __vtb_exports, __vtb_require) {{\n\"use strict\";\n",
                     module.id
-                ));
+                );
+                line_offset += 2;
             }
             ModuleFormat::Cjs | ModuleFormat::Json => {
-                code.push_str(&format!(
-                    "__vtb_modules[{}] = function(module, exports, require) {{\n",
+                let _ = writeln!(
+                    code,
+                    "__vtb_modules[{}] = function(module, exports, require) {{",
                     module.id
-                ));
+                );
+                line_offset += 1;
             }
         }
 
-        let line_offset = code.bytes().filter(|&b| b == b'\n').count() as u32;
         if let Some(map) = lowered.sourcemap {
             owned_maps.push((map, line_offset));
         }
 
-        code.push_str(&lowered.code);
+        append_chunk(&mut code, &mut line_offset, &lowered.code);
         if !lowered.code.is_empty() && !lowered.code.ends_with('\n') {
             code.push('\n');
+            line_offset += 1;
         }
-        code.push_str("};\n");
+        append_chunk(&mut code, &mut line_offset, "};\n");
     }
 
     let entry_summary = export_summaries.get(&graph.entry_id);
@@ -221,8 +236,9 @@ struct LoweredModule {
     exports: ModuleExportSummary,
 }
 
-fn lower_module(
-    module: &ModuleNode,
+fn lower_module<'a>(
+    allocator: &'a Allocator,
+    module: &mut ModuleNode<'a>,
     external_map: &HashMap<String, usize>,
     transform_options: &TransformOptions,
     minify: bool,
@@ -231,7 +247,7 @@ fn lower_module(
 ) -> Result<LoweredModule> {
     if module.format == ModuleFormat::Json {
         let parsed: Value =
-            serde_json::from_str(&module.source).map_err(|e| BundlerError::Parse {
+            serde_json::from_str(module.source).map_err(|e| BundlerError::Parse {
                 path: module.path.to_string_lossy().into_owned(),
                 message: format!("Invalid JSON module: {e}"),
             })?;
@@ -246,7 +262,7 @@ fn lower_module(
                 vec![],
                 None,
                 vec![Cow::Owned(rel_posix.to_string())],
-                vec![Some(Cow::Owned(module.source.clone()))],
+                vec![Some(Cow::Owned(module.source.to_string()))],
                 vec![Token::new(0, 0, 0, 0, Some(0), None)].into_boxed_slice(),
                 None,
             ))
@@ -271,25 +287,31 @@ fn lower_module(
         .map(|edge| (edge.specifier.as_str(), edge.target))
         .collect();
 
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(&module.path).unwrap_or_else(|_| SourceType::mjs());
-    let mut ret = Parser::new(&allocator, &module.source, source_type).parse();
-    if !ret.diagnostics.is_empty() {
-        return Err(BundlerError::Parse {
-            path: module.path.to_string_lossy().into_owned(),
-            message: ret
-                .diagnostics
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; "),
-        });
-    }
+    let mut program = match module.program.take() {
+        Some(program) => program,
+        None => {
+            let source_type =
+                SourceType::from_path(&module.path).unwrap_or_else(|_| SourceType::mjs());
+            let ret = Parser::new(allocator, module.source, source_type).parse();
+            if !ret.diagnostics.is_empty() {
+                return Err(BundlerError::Parse {
+                    path: module.path.to_string_lossy().into_owned(),
+                    message: ret
+                        .diagnostics
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                });
+            }
+            ret.program
+        }
+    };
 
-    let semantic_ret = SemanticBuilder::new().build(&ret.program);
+    let semantic_ret = SemanticBuilder::new().build(&program);
     let scoping = semantic_ret.semantic.into_scoping();
-    let transform_result = Transformer::new(&allocator, &module.path, transform_options)
-        .build_with_scoping(scoping, &mut ret.program);
+    let transform_result = Transformer::new(allocator, &module.path, transform_options)
+        .build_with_scoping(scoping, &mut program);
     if !transform_result.diagnostics.is_empty() {
         let msgs: Vec<String> = transform_result
             .diagnostics
@@ -300,8 +322,8 @@ fn lower_module(
     }
 
     let exports = rewrite_program(
-        &allocator,
-        &mut ret.program,
+        allocator,
+        &mut program,
         &module.path,
         module.format,
         &edge_map,
@@ -320,7 +342,7 @@ fn lower_module(
             source_map_path,
             ..CodegenOptions::default()
         })
-        .build(&ret.program);
+        .build(&program);
 
     Ok(LoweredModule {
         code: codegen.code,

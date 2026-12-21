@@ -1,8 +1,8 @@
 """Lazy PEP 562 public exports for the Vertebra Cloud Spanner SQLSpec adapter, Events, Litestar, and reconcile."""
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
-from vertebra.utils.module_loader import lazy_exports
+from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.spanner._typing import (
@@ -95,77 +95,42 @@ __all__ = (
     "sqlspec_dialect_name",
 )
 
-_EXPORT_MAP: Final[dict[str, tuple[str, str]]] = {
-    "ADAPTER_NAME": ("vertebra.extensions.sqlspec.adapters.spanner.core", "ADAPTER_NAME"),
-    "DEFAULT_SPANNER_SCOPES": ("vertebra.extensions.sqlspec.adapters.spanner.core", "DEFAULT_SPANNER_SCOPES"),
-    "SpangresAsyncConfig": ("vertebra.extensions.sqlspec.adapters.spanner.config", "SpangresAsyncConfig"),
-    "SpangresSyncConfig": ("vertebra.extensions.sqlspec.adapters.spanner.config", "SpangresSyncConfig"),
-    "SpannerAsyncConfig": ("vertebra.extensions.sqlspec.adapters.spanner.config", "SpannerAsyncConfig"),
-    "SpannerAsyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.spanner._typing",
-        "SpannerAsyncConnectionContext",
-    ),
-    "SpannerAsyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.spanner.data_dictionary",
-        "SpannerAsyncDataDictionary",
-    ),
-    "SpannerAsyncDriver": ("vertebra.extensions.sqlspec.adapters.spanner.driver", "SpannerAsyncDriver"),
-    "SpannerAsyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.spanner._typing",
-        "SpannerAsyncSessionContext",
-    ),
-    "SpannerConnection": ("vertebra.extensions.sqlspec.adapters.spanner.core", "SpannerConnection"),
-    "SpannerConnectionBatch": ("vertebra.extensions.sqlspec.adapters.spanner.core", "SpannerConnectionBatch"),
-    "SpannerConnectionParams": ("vertebra.extensions.sqlspec.adapters.spanner._typing", "SpannerConnectionParams"),
-    "SpannerDriverFeatures": ("vertebra.extensions.sqlspec.adapters.spanner._typing", "SpannerDriverFeatures"),
-    "SpannerEventQueueStore": ("vertebra.extensions.sqlspec.adapters.spanner.events", "SpannerEventQueueStore"),
-    "SpannerEventsConfig": ("vertebra.extensions.sqlspec.adapters.spanner.events", "SpannerEventsConfig"),
-    "SpannerLitestarConfig": ("vertebra.extensions.sqlspec.adapters.spanner.litestar", "SpannerLitestarConfig"),
-    "SpannerLitestarStore": ("vertebra.extensions.sqlspec.adapters.spanner.litestar", "SpannerLitestarStore"),
-    "SpannerPoolParams": ("vertebra.extensions.sqlspec.adapters.spanner._typing", "SpannerPoolParams"),
-    "SpannerSyncConfig": ("vertebra.extensions.sqlspec.adapters.spanner.config", "SpannerSyncConfig"),
-    "SpannerSyncConnectionContext": (
-        "vertebra.extensions.sqlspec.adapters.spanner._typing",
-        "SpannerSyncConnectionContext",
-    ),
-    "SpannerSyncDataDictionary": (
-        "vertebra.extensions.sqlspec.adapters.spanner.data_dictionary",
-        "SpannerSyncDataDictionary",
-    ),
-    "SpannerSyncDriver": ("vertebra.extensions.sqlspec.adapters.spanner.driver", "SpannerSyncDriver"),
-    "SpannerSyncSessionContext": (
-        "vertebra.extensions.sqlspec.adapters.spanner._typing",
-        "SpannerSyncSessionContext",
-    ),
-    "default_statement_config": ("vertebra.extensions.sqlspec.adapters.spanner.core", "default_statement_config"),
-    "encode_spanner_batch_parameters": (
-        "vertebra.extensions.sqlspec.adapters.spanner.core",
-        "encode_spanner_batch_parameters",
-    ),
-    "encode_spanner_parameters": (
-        "vertebra.extensions.sqlspec.adapters.spanner.core",
-        "encode_spanner_parameters",
-    ),
-    "encode_typed_spanner_value": (
-        "vertebra.extensions.sqlspec.adapters.spanner.core",
-        "encode_typed_spanner_value",
-    ),
-    "farm_fingerprint_shard": ("vertebra.extensions.sqlspec.adapters.spanner.core", "farm_fingerprint_shard"),
-    "is_spanner_table_missing": (
-        "vertebra.extensions.sqlspec.adapters.spanner.core",
-        "is_spanner_table_missing",
-    ),
-    "map_spanner_exception": ("vertebra.extensions.sqlspec.adapters.spanner.core", "map_spanner_exception"),
-    "normalize_spanner_dialect": (
-        "vertebra.extensions.sqlspec.adapters.spanner.core",
-        "normalize_spanner_dialect",
-    ),
-    "parse_utc_timestamp": ("vertebra.extensions.sqlspec.adapters.spanner.core", "parse_utc_timestamp"),
-    "positive_int_or_none": ("vertebra.extensions.sqlspec.adapters.spanner.core", "positive_int_or_none"),
-    "resolve_spanner_config": ("vertebra.extensions.sqlspec.adapters.spanner.core", "resolve_spanner_config"),
-    "resolve_storage_backend": ("vertebra.extensions.sqlspec.adapters.spanner.core", "resolve_storage_backend"),
-    "sqlspec_dialect_name": ("vertebra.extensions.sqlspec.adapters.spanner.core", "sqlspec_dialect_name"),
-}
-
-
-__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)
+__getattr__, __dir__ = lazy_exports_from_submodules(
+    __name__,
+    __all__,
+    {
+        "._typing": (
+            "SpannerAsyncConnectionContext",
+            "SpannerAsyncSessionContext",
+            "SpannerConnectionParams",
+            "SpannerDriverFeatures",
+            "SpannerPoolParams",
+            "SpannerSyncConnectionContext",
+            "SpannerSyncSessionContext",
+        ),
+        ".config": ("SpangresAsyncConfig", "SpangresSyncConfig", "SpannerAsyncConfig", "SpannerSyncConfig"),
+        ".core": (
+            "ADAPTER_NAME",
+            "DEFAULT_SPANNER_SCOPES",
+            "SpannerConnection",
+            "SpannerConnectionBatch",
+            "default_statement_config",
+            "encode_spanner_batch_parameters",
+            "encode_spanner_parameters",
+            "encode_typed_spanner_value",
+            "farm_fingerprint_shard",
+            "is_spanner_table_missing",
+            "map_spanner_exception",
+            "normalize_spanner_dialect",
+            "parse_utc_timestamp",
+            "positive_int_or_none",
+            "resolve_spanner_config",
+            "resolve_storage_backend",
+            "sqlspec_dialect_name",
+        ),
+        ".data_dictionary": ("SpannerAsyncDataDictionary", "SpannerSyncDataDictionary"),
+        ".driver": ("SpannerAsyncDriver", "SpannerSyncDriver"),
+        ".events": ("SpannerEventQueueStore", "SpannerEventsConfig"),
+        ".litestar": ("SpannerLitestarConfig", "SpannerLitestarStore"),
+    },
+)

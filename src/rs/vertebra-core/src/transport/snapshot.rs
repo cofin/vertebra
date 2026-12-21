@@ -442,6 +442,24 @@ impl BatchSnapshot {
         self.len() == 0
     }
 
+    /// Return `true` if any request in this batch targets a reserved internal handler ID.
+    #[inline]
+    pub fn has_reserved(&self) -> bool {
+        match &self.backing {
+            SnapshotBacking::Slab { nodes, .. } => nodes
+                .iter()
+                .any(|node| crate::router::is_reserved_handler_id(node.handler_id)),
+            SnapshotBacking::InProcess { requests } => requests
+                .iter()
+                .any(|req| crate::router::is_reserved_handler_id(req.node.handler_id)),
+            SnapshotBacking::ShmSlot {
+                slot, node_count, ..
+            } => Self::shm_nodes(slot, *node_count)
+                .iter()
+                .any(|node| crate::router::is_reserved_handler_id(node.handler_id)),
+        }
+    }
+
     /// Protocol flags for this batch.
     pub fn flags(&self) -> u32 {
         self.flags

@@ -13,9 +13,26 @@ from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     extension_pragma_statements,
     julian_to_datetime,
 )
-from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
+from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore, LitestarSQLTemplates
 
 __all__ = ("SQLiteLitestarConfig", "SQLiteLitestarStore")
+
+_SQLITE_TEMPLATES = LitestarSQLTemplates(
+    get_sql=(
+        "SELECT data, expires_at FROM {table} "
+        "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > julianday('now'))"
+    ),
+    renew_sql="UPDATE {table} SET expires_at = ? WHERE session_id = ?",
+    set_sql=(
+        "INSERT INTO {table} (session_id, data, expires_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(session_id) DO UPDATE SET data = excluded.data, expires_at = excluded.expires_at"
+    ),
+    delete_sql="DELETE FROM {table} WHERE session_id = ?",
+    delete_all_sql="DELETE FROM {table}",
+    exists_sql="SELECT 1 FROM {table} WHERE session_id = ? AND (expires_at IS NULL OR expires_at > julianday('now'))",
+    expires_in_sql="SELECT expires_at FROM {table} WHERE session_id = ?",
+    delete_expired_sql="DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= julianday('now')",
+)
 
 
 class SQLiteLitestarConfig(LitestarConfig):
@@ -38,6 +55,7 @@ class SQLiteLitestarStore(AdapterLitestarStore):
     _use_threadpool_for_sync: ClassVar[bool] = False
     _reconcile_after_create_table: ClassVar[bool] = True
     _uses_select_value: ClassVar[bool] = True
+    _templates: ClassVar[LitestarSQLTemplates | None] = _SQLITE_TEMPLATES
     extension_config_options = BaseSQLSpecStore.extension_config_options | frozenset(
         {"pragma_overrides", "pragma_profile"}
     )
@@ -98,39 +116,3 @@ class SQLiteLitestarStore(AdapterLitestarStore):
 
     def _decode_expires_at(self, raw: Any) -> datetime | None:
         return None if raw is None else julian_to_datetime(raw)
-
-    def _get_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        sql = (
-            f"SELECT data, expires_at FROM {self._table_name} "
-            "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > julianday('now'))"
-        )
-        return sql, (key,)
-
-    def _renew_query(self, key: str, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        return f"UPDATE {self._table_name} SET expires_at = ? WHERE session_id = ?", (encoded_expires_at, key)
-
-    def _set_query(self, key: str, data: bytes, encoded_expires_at: Any) -> tuple[str, tuple[Any, ...]]:
-        sql = (
-            f"INSERT INTO {self._table_name} (session_id, data, expires_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(session_id) DO UPDATE SET data = excluded.data, expires_at = excluded.expires_at"
-        )
-        return sql, (key, data, encoded_expires_at)
-
-    def _delete_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        return f"DELETE FROM {self._table_name} WHERE session_id = ?", (key,)
-
-    def _delete_all_query(self) -> tuple[str, tuple[Any, ...]]:
-        return f"DELETE FROM {self._table_name}", ()
-
-    def _exists_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        sql = (
-            f"SELECT 1 FROM {self._table_name} "
-            "WHERE session_id = ? AND (expires_at IS NULL OR expires_at > julianday('now'))"
-        )
-        return sql, (key,)
-
-    def _expires_in_query(self, key: str) -> tuple[str, tuple[Any, ...]]:
-        return f"SELECT expires_at FROM {self._table_name} WHERE session_id = ?", (key,)
-
-    def _delete_expired_query(self, now: datetime) -> tuple[str, tuple[Any, ...]]:
-        return f"DELETE FROM {self._table_name} WHERE expires_at IS NOT NULL AND expires_at <= julianday('now')", ()

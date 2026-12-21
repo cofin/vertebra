@@ -20,6 +20,7 @@ from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient, HttpClientError
+from vertebra.framework.auth._common import encode_b64url, set_utc_field
 from vertebra.framework.di import Provider
 from vertebra.framework.expiring_store import ExpiringStore
 from vertebra.framework.plugins import InitPlugin
@@ -438,13 +439,7 @@ class ProviderTokenSet(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if self.expires_in is not None and (isinstance(self.expires_in, bool) or self.expires_in <= 0):
             msg = "ProviderTokenSet.expires_in must be a positive integer when provided"
             raise ValueError(msg)
-        if self.expires_at is not None:
-            if self.expires_at.tzinfo is None or self.expires_at.utcoffset() is None:
-                msg = "ProviderTokenSet.expires_at must be a timezone-aware datetime"
-                raise ValueError(msg)
-            utc_expires = self.expires_at.astimezone(UTC)
-            if utc_expires is not self.expires_at:
-                msgspec.structs.force_setattr(self, "expires_at", utc_expires)
+        set_utc_field(self, "expires_at", self.expires_at)
 
     @property
     def scopes(self) -> frozenset[str]:
@@ -701,16 +696,15 @@ async def verify_apple_notification(
             algorithms=validated_algs,
             clock_skew_seconds=skew,
         )
+    elif http_client is None:
+        with _borrow_apple_jwks_verifier(jwks_uri, allowed_audiences, validated_algs, skew) as verifier:
+            try:
+                claims = (await verifier.verify_token(token)).claims
+            except (RuntimeError, ValueError, HttpClientError):
+                raise OAuthError from None
     else:
         verifier = JWKSVerifier(
-            JWKSConfig(
-                jwks_uri,
-                issuer=_APPLE_ISSUER,
-                audience=allowed_audiences,
-                algorithms=validated_algs,
-                leeway_seconds=float(skew),
-                subject_required=False,
-            ),
+            _build_apple_jwks_config(jwks_uri, allowed_audiences, validated_algs, skew),
             async_client=http_client,
         )
         try:
@@ -749,16 +743,15 @@ def verify_apple_notification_sync(
             algorithms=validated_algs,
             clock_skew_seconds=skew,
         )
+    elif http_client is None:
+        with _borrow_apple_jwks_verifier(jwks_uri, allowed_audiences, validated_algs, skew) as verifier:
+            try:
+                claims = verifier.verify_token_sync(token).claims
+            except (RuntimeError, ValueError, HttpClientError):
+                raise OAuthError from None
     else:
         verifier = JWKSVerifier(
-            JWKSConfig(
-                jwks_uri,
-                issuer=_APPLE_ISSUER,
-                audience=allowed_audiences,
-                algorithms=validated_algs,
-                leeway_seconds=float(skew),
-                subject_required=False,
-            ),
+            _build_apple_jwks_config(jwks_uri, allowed_audiences, validated_algs, skew),
             sync_client=http_client,
         )
         try:
@@ -1579,8 +1572,7 @@ class OAuthClient[T]:
             body = urlencode(data).encode()
             request_headers["Content-Type"] = "application/x-www-form-urlencoded"
         if auth is not None:
-            credentials = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode("ascii")
-            request_headers["Authorization"] = f"Basic {credentials}"
+            request_headers["Authorization"] = self._basic_auth_header(auth)
         try:
             response = await self._client().request(method, url, headers=request_headers, body=body)
             response.raise_for_status()
@@ -1592,14 +1584,15 @@ class OAuthClient[T]:
         return parsed
 
     @staticmethod
+    def _basic_auth_header(auth: tuple[str, str]) -> str:
+        credentials = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode("ascii")
+        return f"Basic {credentials}"
+
+    @staticmethod
     def _form_headers(*, auth: tuple[str, str] | None = None) -> dict[str, str]:
-        headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/x-www-form-urlencoded",
-        }
+        headers = {"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}
         if auth is not None:
-            credentials = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode("ascii")
-            headers["Authorization"] = f"Basic {credentials}"
+            headers["Authorization"] = OAuthClient._basic_auth_header(auth)
         return headers
 
     @staticmethod
@@ -1629,7 +1622,7 @@ class OAuthClient[T]:
 
     @staticmethod
     def _s256(verifier: str) -> str:
-        return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+        return encode_b64url(hashlib.sha256(verifier.encode("ascii")).digest())
 
     @staticmethod
     def _numeric_date(value: Any) -> bool:
@@ -1748,6 +1741,11 @@ _ASYMMETRIC_ALGORITHMS = frozenset(
 )
 _APPLE_NOTIFICATION_EVENT_TYPES = frozenset({"consent-revoked", "account-delete", "email-disabled", "email-enabled"})
 _APPLE_MAX_CLIENT_SECRET_TTL_SECONDS: Final = 15_777_000
+_APPLE_JWKS_CACHE_MAX: Final = 64
+_APPLE_JWKS_CACHE_LOCK = threading.Lock()
+_APPLE_JWKS_VERIFIERS: dict[tuple[str, tuple[str, ...], tuple[str, ...], int], JWKSVerifier] = {}
+_APPLE_JWKS_IN_USE: dict[int, int] = {}
+_APPLE_JWKS_EVICTED: set[int] = set()
 _MAX_APPLE_FORM_USER_BYTES: Final = 8192
 _MAX_NOTIFICATION_TOKEN_BYTES: Final = 16_384
 _DISCOVERY_FRESH_SECONDS: Final = 300.0
@@ -1861,28 +1859,24 @@ def _provider_audiences(config: OAuthProvider) -> tuple[str, ...]:
     return tuple(dict.fromkeys((config.client_id, *config.trusted_audiences)))
 
 
-def _clean_untrusted_text(value: Any, *, allow_spaces: bool) -> str | None:
+def _clean_untrusted_text(value: Any, *, allow_spaces: bool, strict: bool = False) -> str | None:
     if not isinstance(value, str):
         return None
     cleaned = value.strip()
-    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+    if not cleaned:
         return None
-    if not allow_spaces and contains_control_or_whitespace(cleaned):
+    invalid = any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned) or (
+        not allow_spaces and contains_control_or_whitespace(cleaned)
+    )
+    if invalid:
+        if strict:
+            raise OAuthError
         return None
     return cleaned
 
 
 def _clean_profile_arg(value: str | None, *, allow_spaces: bool) -> str | None:
-    if value is None:
-        return None
-    cleaned = value.strip()
-    if not cleaned:
-        return None
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
-        raise OAuthError
-    if not allow_spaces and contains_control_or_whitespace(cleaned):
-        raise OAuthError
-    return cleaned
+    return None if value is None else _clean_untrusted_text(value, allow_spaces=allow_spaces, strict=True)
 
 
 def _parse_apple_form_user(raw_user: Any) -> tuple[str | None, str | None]:
@@ -1917,6 +1911,65 @@ def _apple_nonce_matches(expected_nonce: str, token_nonce: Any) -> bool:
     return secrets.compare_digest(token_nonce, expected_nonce) or (
         len(token_nonce) == 64 and secrets.compare_digest(token_nonce.lower(), digest)
     )
+
+
+def _build_apple_jwks_config(
+    jwks_uri: str,
+    allowed_audiences: tuple[str, ...],
+    validated_algs: tuple[str, ...],
+    skew: int,
+) -> JWKSConfig:
+    return JWKSConfig(
+        jwks_uri,
+        issuer=_APPLE_ISSUER,
+        audience=allowed_audiences,
+        algorithms=validated_algs,
+        leeway_seconds=float(skew),
+        subject_required=False,
+    )
+
+
+@contextmanager
+def _borrow_apple_jwks_verifier(
+    jwks_uri: str,
+    allowed_audiences: tuple[str, ...],
+    validated_algs: tuple[str, ...],
+    skew: int,
+) -> "Generator[JWKSVerifier]":
+    """Borrow a cached Apple ``JWKSVerifier``, closing evicted owned clients once idle."""
+    key = (jwks_uri, allowed_audiences, validated_algs, skew)
+    to_close: JWKSVerifier | None = None
+    with _APPLE_JWKS_CACHE_LOCK:
+        verifier = _APPLE_JWKS_VERIFIERS.get(key)
+        if verifier is None:
+            verifier = JWKSVerifier(_build_apple_jwks_config(jwks_uri, allowed_audiences, validated_algs, skew))
+            if len(_APPLE_JWKS_VERIFIERS) >= _APPLE_JWKS_CACHE_MAX:
+                evicted = _APPLE_JWKS_VERIFIERS.pop(next(iter(_APPLE_JWKS_VERIFIERS)))
+                evicted_id = id(evicted)
+                if _APPLE_JWKS_IN_USE.get(evicted_id, 0) > 0:
+                    _APPLE_JWKS_EVICTED.add(evicted_id)
+                else:
+                    to_close = evicted
+            _APPLE_JWKS_VERIFIERS[key] = verifier
+        verifier_id = id(verifier)
+        _APPLE_JWKS_IN_USE[verifier_id] = _APPLE_JWKS_IN_USE.get(verifier_id, 0) + 1
+    try:
+        if to_close is not None:
+            to_close.close()
+        yield verifier
+    finally:
+        close_self = False
+        with _APPLE_JWKS_CACHE_LOCK:
+            remaining = _APPLE_JWKS_IN_USE.get(verifier_id, 1) - 1
+            if remaining <= 0:
+                _APPLE_JWKS_IN_USE.pop(verifier_id, None)
+                if verifier_id in _APPLE_JWKS_EVICTED:
+                    _APPLE_JWKS_EVICTED.discard(verifier_id)
+                    close_self = True
+            else:
+                _APPLE_JWKS_IN_USE[verifier_id] = remaining
+        if close_self:
+            verifier.close()
 
 
 def _validate_notification_options(

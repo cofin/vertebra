@@ -104,6 +104,28 @@ class ParsedSpiffeId(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Original validated SPIFFE URI."""
 
 
+_MTLS_NETWORK_CACHE_MAX: Final[int] = 1024
+_mtls_network_cache: dict[tuple[str, ...], tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]] = {}
+_mtls_network_lock = threading.Lock()
+
+
+def _parse_mtls_networks(
+    cidrs: tuple[str, ...],
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    parsed: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for value in cidrs:
+        try:
+            parsed.append(ipaddress.ip_network(value, strict=False))
+        except ValueError as exc:
+            raise ValueError(f"Invalid trusted proxy CIDR: {value!r}") from exc
+    networks = tuple(parsed)
+    with _mtls_network_lock:
+        if len(_mtls_network_cache) >= _MTLS_NETWORK_CACHE_MAX:
+            _mtls_network_cache.clear()
+        _mtls_network_cache[cidrs] = networks
+    return networks
+
+
 class MtlsIdentitySource(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Trust a certificate subject header only from explicitly configured proxies."""
 
@@ -115,11 +137,7 @@ class MtlsIdentitySource(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     def __post_init__(self) -> None:
         if not self.trusted_proxies:
             raise ValueError("MtlsIdentitySource requires at least one trusted proxy CIDR")
-        for value in self.trusted_proxies:
-            try:
-                ipaddress.ip_network(value, strict=False)
-            except ValueError as exc:
-                raise ValueError(f"Invalid trusted proxy CIDR: {value!r}") from exc
+        _parse_mtls_networks(self.trusted_proxies)
         msgspec.structs.force_setattr(self, "header", self.header.lower())
 
     def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
@@ -130,7 +148,10 @@ class MtlsIdentitySource(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             peer = ipaddress.ip_address(request.peer)
         except ValueError:
             return None
-        if any(peer in ipaddress.ip_network(value, strict=False) for value in self.trusted_proxies):
+        networks = _mtls_network_cache.get(self.trusted_proxies)
+        if networks is None:
+            networks = _parse_mtls_networks(self.trusted_proxies)
+        if any(peer in network for network in networks):
             return context_module.CallerIdentity(client_cert_subject=subject, auth_scheme="mtls")
         return None
 
@@ -226,9 +247,15 @@ class IapIdentitySource:
         self._sync_client: SyncHttpRequester | None = sync_client
         self._owns_sync_client = sync_client is None
         self._lock = threading.Lock()
-        self._cached_jwks: dict[str, dict[str, Any]] = {}
+        self._cached_jwks: dict[str, Any] = {}
         self._cached_at: float = 0.0
         self._last_refresh_attempt: float | None = None
+        required_claims = ["exp", "aud", "iss"]
+        if self.subject_required:
+            required_claims.append("sub")
+        if self.max_lifetime_seconds is not None:
+            required_claims.append("iat")
+        self._required_claims: tuple[str, ...] = tuple(required_claims)
         if self.jwks is not None:
             self._cached_jwks = self._index_jwks(self.jwks)
 
@@ -246,18 +273,25 @@ class IapIdentitySource:
             package="pyjwt",
             install_package="pyjwt[crypto]",
         )
-        duplicates = getattr(request.headers, "duplicates", ())
-        if self.header_name in duplicates:
-            return None
-
+        headers = request.headers
         assertion: str | None = None
-        matches = 0
-        for key, value in request.headers.items():
-            if key.lower() == self.header_name:
-                matches += 1
-                if matches > 1:
-                    return None
-                assertion = value.strip()
+        if isinstance(headers, context_module.LoweredHeaders):
+            if self.header_name in headers.duplicates:
+                return None
+            raw_assertion = headers.get(self.header_name)
+            if raw_assertion:
+                assertion = raw_assertion.strip()
+        else:
+            duplicates = getattr(headers, "duplicates", ())
+            if self.header_name in duplicates:
+                return None
+            matches = 0
+            for key, value in headers.items():
+                if key.lower() == self.header_name:
+                    matches += 1
+                    if matches > 1:
+                        return None
+                    assertion = value.strip()
         if not assertion:
             return None
         if len(assertion.encode("utf-8")) > self.max_assertion_bytes:
@@ -266,12 +300,6 @@ class IapIdentitySource:
         expected_audiences = self._resolve_expected_audiences(request)
         if not expected_audiences:
             return None
-
-        required_claims = ["exp", "aud", "iss"]
-        if self.subject_required:
-            required_claims.append("sub")
-        if self.max_lifetime_seconds is not None:
-            required_claims.append("iat")
 
         try:
             unverified_header = jwt_mod.get_unverified_header(assertion)
@@ -283,17 +311,16 @@ class IapIdentitySource:
             kid = unverified_header.get("kid")
             if not isinstance(kid, str) or not kid:
                 return None
-            jwk_entry = self._resolve_jwk(kid)
-            if jwk_entry is None:
+            signing_key = self._resolve_jwk(kid)
+            if signing_key is None:
                 return None
-            signing_key = jwt_mod.PyJWK.from_dict(jwk_entry).key
             claims = jwt_mod.decode(
                 assertion,
                 signing_key,
                 algorithms=[alg],
                 audience=list(expected_audiences),
                 issuer=self.issuer,
-                options={"require": required_claims},
+                options={"require": list(self._required_claims)},
             )
         except Exception as exc:
             logger.warning("IAP assertion verification failed (%s)", type(exc).__name__, exc_info=True)
@@ -363,7 +390,7 @@ class IapIdentitySource:
             return (self.audience,)
         return self.audience
 
-    def _resolve_jwk(self, kid: str) -> dict[str, Any] | None:
+    def _resolve_jwk(self, kid: str) -> Any | None:
         """Return the signing key for kid, refetching the key set when it is stale or lacks the key.
 
         A key id missing from a fresh key set triggers at most one refetch per
@@ -422,16 +449,24 @@ class IapIdentitySource:
         return dict(payload)
 
     @staticmethod
-    def _index_jwks(payload: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    def _index_jwks(payload: Mapping[str, Any]) -> dict[str, Any]:
         keys = payload.get("keys")
-        if not isinstance(keys, list):
+        if not isinstance(keys, list) or not keys:
             return {}
-        indexed: dict[str, dict[str, Any]] = {}
+        jwt_mod = ensure_module(
+            "jwt",
+            package="pyjwt",
+            install_package="pyjwt[crypto]",
+        )
+        indexed: dict[str, Any] = {}
         for entry in keys:
             if isinstance(entry, Mapping):
                 kid = entry.get("kid")
                 if isinstance(kid, str) and kid:
-                    indexed[kid] = dict(entry)
+                    try:
+                        indexed[kid] = jwt_mod.PyJWK.from_dict(dict(entry)).key
+                    except Exception:
+                        logger.warning("Skipping invalid JWK entry for kid=%r", kid, exc_info=True)
         return indexed
 
 
@@ -497,7 +532,10 @@ def extract_bearer_token(
     """Extract a Bearer token string from HTTP/ASGI headers, returning None if absent or non-Bearer."""
     target = header_name.lower()
     raw_value: str | None = None
-    if isinstance(headers, Mapping):
+    if isinstance(headers, context_module.LoweredHeaders):
+        candidate = headers.get(target)
+        raw_value = candidate if isinstance(candidate, str) else None
+    elif isinstance(headers, Mapping):
         for key, value in headers.items():
             if str(key).lower() == target and isinstance(value, str):
                 raw_value = value

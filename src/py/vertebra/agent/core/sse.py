@@ -96,15 +96,20 @@ class SseFrame(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_hash=T
         if isinstance(payload, str):
             payload = payload.encode("utf-8")
         event_id = self.id
-        head = b"id: %b\ndata: " % event_id.encode("utf-8") if event_id else b"data: "
         event = self.event
-        if event != "message" or self.retry_ms is not None:
-            head = b"id: %b\n" % event_id.encode("utf-8") if event_id else b""
+        retry_ms = self.retry_ms
+        if event == "message" and retry_ms is None:
+            head = b"id: %b\ndata: " % event_id.encode("utf-8") if event_id else b"data: "
+        else:
+            parts: list[bytes] = []
+            if event_id:
+                parts.append(b"id: %b\n" % event_id.encode("utf-8"))
             if event and event != "message":
-                head += b"event: %b\n" % event.encode("utf-8")
-            if self.retry_ms is not None:
-                head += b"retry: %d\n" % self.retry_ms
-            head += b"data: "
+                parts.append(b"event: %b\n" % event.encode("utf-8"))
+            if retry_ms is not None:
+                parts.append(b"retry: %d\n" % retry_ms)
+            parts.append(b"data: ")
+            head = b"".join(parts)
         if not payload:
             return head[:-1] + b"\n\n"
         if 0x0A in payload or 0x0D in payload:

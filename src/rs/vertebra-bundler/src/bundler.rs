@@ -20,21 +20,29 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
-/// Main bundler class exposed to Python via PyO3
 #[derive(Default)]
-#[pyclass(name = "Bundler", immutable_type)]
-pub struct Bundler {
-    config: Option<BundleConfig>,
-    dev_config: Option<BundleDevConfig>,
+struct BundlerDevState {
     watcher: Option<SourceWatcher>,
     rx: Option<Receiver<HmrEvent>>,
     hmr_port: Option<u16>,
     is_dev_mode: bool,
+}
+
+/// Main bundler class exposed to Python via PyO3
+#[derive(Default)]
+#[pyclass(name = "Bundler", frozen, immutable_type)]
+pub struct Bundler {
+    config: Option<BundleConfig>,
+    dev_config: Option<BundleDevConfig>,
+    dev_state: Mutex<BundlerDevState>,
 }
 
 #[pymethods]
@@ -85,7 +93,7 @@ impl Bundler {
     /// Exit a context manager scope, stopping any active dev watcher.
     #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
     pub fn __exit__(
-        &mut self,
+        &self,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
@@ -108,8 +116,12 @@ impl Bundler {
 
     /// Start development mode with HMR using the bound dev configuration or an explicit override.
     #[pyo3(signature = (config=None))]
-    pub fn start_dev(&mut self, _py: Python<'_>, config: Option<&BundleDevConfig>) -> PyResult<()> {
-        if self.is_dev_mode {
+    pub fn start_dev(&self, _py: Python<'_>, config: Option<&BundleDevConfig>) -> PyResult<()> {
+        let mut dev = self
+            .dev_state
+            .lock()
+            .map_err(|_| BundlerError::Poisoned("bundler dev_state"))?;
+        if dev.is_dev_mode {
             return Err(BundlerError::Watcher("Dev mode already started".to_string()).into());
         }
 
@@ -129,28 +141,32 @@ impl Bundler {
 
         watcher.start()?;
 
-        self.watcher = Some(watcher);
-        self.rx = Some(rx);
-        self.hmr_port = Some(effective.hmr_port);
-        self.is_dev_mode = true;
+        dev.watcher = Some(watcher);
+        dev.rx = Some(rx);
+        dev.hmr_port = Some(effective.hmr_port);
+        dev.is_dev_mode = true;
 
         Ok(())
     }
 
     /// Stop development mode
-    pub fn stop_dev(&mut self) -> PyResult<()> {
-        if !self.is_dev_mode {
+    pub fn stop_dev(&self) -> PyResult<()> {
+        let mut dev = self
+            .dev_state
+            .lock()
+            .map_err(|_| BundlerError::Poisoned("bundler dev_state"))?;
+        if !dev.is_dev_mode {
             return Ok(());
         }
 
-        if let Some(ref mut w) = self.watcher {
+        if let Some(ref mut w) = dev.watcher {
             w.stop()?;
         }
 
-        self.watcher = None;
-        self.rx = None;
-        self.hmr_port = None;
-        self.is_dev_mode = false;
+        dev.watcher = None;
+        dev.rx = None;
+        dev.hmr_port = None;
+        dev.is_dev_mode = false;
 
         Ok(())
     }
@@ -158,8 +174,15 @@ impl Bundler {
     /// Drain updated file paths from the dev watcher receiver.
     #[pyo3(signature = (timeout_ms=None))]
     pub fn poll_events(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<Vec<String>> {
-        let Some(rx) = self.rx.clone() else {
-            return Ok(Vec::new());
+        let rx = {
+            let dev = self
+                .dev_state
+                .lock()
+                .map_err(|_| BundlerError::Poisoned("bundler dev_state"))?;
+            match &dev.rx {
+                Some(rx) => rx.clone(),
+                None => return Ok(Vec::new()),
+            }
         };
         Ok(py.detach(|| drain_hmr_events(&rx, timeout_ms)))
     }
@@ -184,7 +207,11 @@ impl Bundler {
     /// Notify connected clients of a type definition change
     #[pyo3(signature = (version=None))]
     pub fn notify_type_change(&self, version: Option<String>) -> PyResult<()> {
-        if let Some(ref w) = self.watcher {
+        let dev = self
+            .dev_state
+            .lock()
+            .map_err(|_| BundlerError::Poisoned("bundler dev_state"))?;
+        if let Some(ref w) = dev.watcher {
             w.notify_type_change(&version.unwrap_or_else(|| "latest".to_string()));
         }
         Ok(())
@@ -192,7 +219,11 @@ impl Bundler {
 
     /// Trigger a full reload for connected clients
     pub fn notify_reload(&self) -> PyResult<()> {
-        if let Some(ref w) = self.watcher {
+        let dev = self
+            .dev_state
+            .lock()
+            .map_err(|_| BundlerError::Poisoned("bundler dev_state"))?;
+        if let Some(ref w) = dev.watcher {
             w.notify_reload();
         }
         Ok(())
@@ -200,13 +231,18 @@ impl Bundler {
 
     /// Get the HMR WebSocket URL if in dev mode
     pub fn hmr_url(&self) -> Option<String> {
-        self.hmr_port
-            .map(|port| format!("ws://localhost:{}/hmr", port))
+        self.dev_state.lock().ok().and_then(|dev| {
+            dev.hmr_port
+                .map(|port| format!("ws://localhost:{port}/hmr"))
+        })
     }
 
     /// Check if dev mode is active
     pub fn is_dev_mode(&self) -> bool {
-        self.is_dev_mode
+        self.dev_state
+            .lock()
+            .map(|dev| dev.is_dev_mode)
+            .unwrap_or(false)
     }
 }
 
@@ -289,22 +325,24 @@ impl Bundler {
         let start = Instant::now();
         let warnings = Vec::new();
 
-        let effective_entries: Vec<BundleEntrySpec> = if !config.entries.is_empty() {
-            config.entries.clone()
+        let single_entry;
+        let effective_entries: &[BundleEntrySpec] = if !config.entries.is_empty() {
+            &config.entries
         } else if !config.entry.trim().is_empty() {
-            vec![BundleEntrySpec {
+            single_entry = [BundleEntrySpec {
                 entry: config.entry.clone(),
                 target: "browser".to_string(),
                 output_name: None,
                 hash: false,
-            }]
+            }];
+            &single_entry
         } else {
             return Err(BundlerError::Transform(
                 "BundleConfig requires a non-empty 'entry' or 'entries' list".to_string(),
             ));
         };
 
-        for spec in &effective_entries {
+        for spec in effective_entries {
             validate_entry_target(&spec.target).map_err(BundlerError::Transform)?;
             if let Some(ref name) = spec.output_name {
                 validate_output_name(name).map_err(BundlerError::Transform)?;
@@ -324,7 +362,7 @@ impl Bundler {
         let mut seen_manifest_sources: HashSet<PathBuf> = HashSet::new();
         let mut manifest_entries: BTreeMap<String, ManifestJsonEntry> = BTreeMap::new();
 
-        for spec in &effective_entries {
+        for spec in effective_entries {
             let entry_path = PathBuf::from(&spec.entry);
             let root_dir = project_root_opt.map(Path::to_path_buf).unwrap_or_else(|| {
                 entry_path
@@ -333,9 +371,11 @@ impl Bundler {
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| PathBuf::from("."))
             });
-            let graph = resolver.build_graph(&entry_path)?;
+            let allocator = Allocator::default();
+            let mut graph = resolver.build_graph(&allocator, &entry_path)?;
             let linked = link_module_graph(
-                &graph,
+                &allocator,
+                &mut graph,
                 config.minify,
                 &config.target,
                 config.sourcemap,
@@ -361,11 +401,11 @@ impl Bundler {
                         "Duplicate bundle sourcemap path detected: '{map_rel}'"
                     )));
                 }
-                let map_basename = Path::new(&map_rel)
+                let map_basename: Cow<'_, str> = Path::new(&map_rel)
                     .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| map_rel.clone());
-                final_code.push_str(&format!("\n//# sourceMappingURL={map_basename}\n"));
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or(Cow::Borrowed(&map_rel));
+                let _ = writeln!(final_code, "\n//# sourceMappingURL={map_basename}");
                 planned.push(PlannedOutput {
                     rel_path: map_rel,
                     contents: map_str,

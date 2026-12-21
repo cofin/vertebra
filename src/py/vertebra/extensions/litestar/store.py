@@ -300,9 +300,8 @@ class _MemoryStoreImpl(_AsyncCacheStoreAdapter):
         client_tracking: bool = True,
     ) -> Self:
         """Create a store backed by Valkey with client-side caching."""
-        cfg = ValkeyConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
         return cls(
-            driver=AsyncValkeyDriver(cfg),
+            driver=_resolve_cache_driver(AsyncValkeyDriver, ValkeyConfig, None, config_or_url),
             key_prefix=key_prefix,
             client_tracking=client_tracking,
         )
@@ -316,80 +315,56 @@ class _MemoryStoreImpl(_AsyncCacheStoreAdapter):
         client_tracking: bool = True,
     ) -> Self:
         """Create a store backed by Redis."""
-        cfg = RedisConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
         return cls(
-            driver=AsyncRedisDriver(cfg),
+            driver=_resolve_cache_driver(AsyncRedisDriver, RedisConfig, None, config_or_url),
             key_prefix=key_prefix,
             client_tracking=client_tracking,
         )
 
 
-class _ValkeyStoreImpl(_AsyncCacheStoreAdapter):
+class _DriverStoreImpl[DriverT, ConfigT](_AsyncCacheStoreAdapter):
+    """Shared base for Valkey and Redis Litestar stores backed by AsyncCacheStore."""
+
+    __slots__ = ()
+    _driver_cls: type[DriverT]
+    _config_cls: type[ConfigT]
+
+    def __init__(
+        self,
+        driver: DriverT | None = None,
+        config_or_url: ConfigT | str | None = None,
+        *,
+        key_prefix: str = "vertebra",
+        client_tracking: bool = True,
+        capacity: int = 2048,
+    ) -> None:
+        super().__init__(
+            driver=_resolve_cache_driver(self._driver_cls, self._config_cls, driver, config_or_url),
+            key_prefix=key_prefix,
+            client_tracking=client_tracking,
+            capacity=capacity,
+        )
+
+    @classmethod
+    def from_url(cls, url: str, *, key_prefix: str = "vertebra", client_tracking: bool = True) -> Self:
+        """Create a store from a connection URL."""
+        return cls(config_or_url=url, key_prefix=key_prefix, client_tracking=client_tracking)
+
+
+class _ValkeyStoreImpl(_DriverStoreImpl[AsyncValkeyDriver, ValkeyConfig]):
     """Litestar-compatible Store backed by AsyncCacheStore and native Valkey driver."""
 
     __slots__ = ()
-
-    def __init__(
-        self,
-        driver: AsyncValkeyDriver | None = None,
-        config_or_url: ValkeyConfig | str | None = None,
-        *,
-        key_prefix: str = "vertebra",
-        client_tracking: bool = True,
-        capacity: int = 2048,
-    ) -> None:
-        if driver is not None:
-            resolved_driver = driver
-        elif config_or_url is not None:
-            cfg = ValkeyConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
-            resolved_driver = AsyncValkeyDriver(cfg)
-        else:
-            resolved_driver = AsyncValkeyDriver(ValkeyConfig())
-        super().__init__(
-            driver=resolved_driver,
-            key_prefix=key_prefix,
-            client_tracking=client_tracking,
-            capacity=capacity,
-        )
-
-    @classmethod
-    def from_url(cls, url: str, *, key_prefix: str = "vertebra", client_tracking: bool = True) -> Self:
-        """Create a ValkeyStore from a valkey:// connection URL."""
-        return cls(config_or_url=url, key_prefix=key_prefix, client_tracking=client_tracking)
+    _driver_cls = AsyncValkeyDriver
+    _config_cls = ValkeyConfig
 
 
-class _RedisStoreImpl(_AsyncCacheStoreAdapter):
+class _RedisStoreImpl(_DriverStoreImpl[AsyncRedisDriver, RedisConfig]):
     """Litestar-compatible Store backed by AsyncCacheStore and native Redis driver."""
 
     __slots__ = ()
-
-    def __init__(
-        self,
-        driver: AsyncRedisDriver | None = None,
-        config_or_url: RedisConfig | str | None = None,
-        *,
-        key_prefix: str = "vertebra",
-        client_tracking: bool = True,
-        capacity: int = 2048,
-    ) -> None:
-        if driver is not None:
-            resolved_driver = driver
-        elif config_or_url is not None:
-            cfg = RedisConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
-            resolved_driver = AsyncRedisDriver(cfg)
-        else:
-            resolved_driver = AsyncRedisDriver(RedisConfig())
-        super().__init__(
-            driver=resolved_driver,
-            key_prefix=key_prefix,
-            client_tracking=client_tracking,
-            capacity=capacity,
-        )
-
-    @classmethod
-    def from_url(cls, url: str, *, key_prefix: str = "vertebra", client_tracking: bool = True) -> Self:
-        """Create a RedisStore from a redis:// connection URL."""
-        return cls(config_or_url=url, key_prefix=key_prefix, client_tracking=client_tracking)
+    _driver_cls = AsyncRedisDriver
+    _config_cls = RedisConfig
 
 
 class _ResponseCacheStoreImpl(_MemoryStoreImpl):
@@ -484,6 +459,15 @@ class _ObjectKVStoreImpl:
         return entry
 
 
+def _resolve_cache_driver(driver_cls: type[Any], config_cls: type[Any], driver: Any, config_or_url: Any) -> Any:
+    if driver is not None:
+        return driver
+    if config_or_url is None:
+        return driver_cls(config_cls())
+    cfg = config_cls(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
+    return driver_cls(cfg)
+
+
 def _resolve_object_store(store: AsyncObjectStore | StorageConfig | str | None) -> AsyncObjectStore:
     """Resolve an explicit backend without silently selecting a default."""
     if store is None or store == "":
@@ -509,42 +493,20 @@ if TYPE_CHECKING:
         """Litestar key/value store with persistent, versioned wall-clock expiration."""
 
 
+def _litestar_store_spec(impl_cls: type[Any]) -> HostBindingSpec:
+    return HostBindingSpec(
+        impl_cls=impl_cls, host_module="litestar.stores.base", host_attr="Store", package="litestar", slots=()
+    )
+
+
 __getattr__, __dir__ = make_host_binder(
     __name__,
     {
-        "MemoryStore": HostBindingSpec(
-            impl_cls=_MemoryStoreImpl,
-            host_module="litestar.stores.base",
-            host_attr="Store",
-            package="litestar",
-            slots=(),
-        ),
-        "ValkeyStore": HostBindingSpec(
-            impl_cls=_ValkeyStoreImpl,
-            host_module="litestar.stores.base",
-            host_attr="Store",
-            package="litestar",
-            slots=(),
-        ),
-        "RedisStore": HostBindingSpec(
-            impl_cls=_RedisStoreImpl,
-            host_module="litestar.stores.base",
-            host_attr="Store",
-            package="litestar",
-            slots=(),
-        ),
-        "ObjectKVStore": HostBindingSpec(
-            impl_cls=_ObjectKVStoreImpl,
-            host_module="litestar.stores.base",
-            host_attr="Store",
-            package="litestar",
-            slots=(),
-        ),
-        "ResponseCacheStore": HostBindingSpec(
-            impl_cls=_ResponseCacheStoreImpl,
-            base_name="MemoryStore",
-            slots=(),
-        ),
+        "MemoryStore": _litestar_store_spec(_MemoryStoreImpl),
+        "ValkeyStore": _litestar_store_spec(_ValkeyStoreImpl),
+        "RedisStore": _litestar_store_spec(_RedisStoreImpl),
+        "ObjectKVStore": _litestar_store_spec(_ObjectKVStoreImpl),
+        "ResponseCacheStore": HostBindingSpec(impl_cls=_ResponseCacheStoreImpl, base_name="MemoryStore", slots=()),
     },
     exports=__all__,
 )
