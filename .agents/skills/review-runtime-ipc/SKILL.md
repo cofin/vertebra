@@ -4,7 +4,7 @@ description: Use when reviewing Rust shared-memory rings, futex/ulock handshakes
 ---
 
 <!-- truth: start -->
-- **Ordering**: `SpscRing` cursor publish is `SeqCst` with conditional `SeqCst` wait-word RMW when waiters are positive; MPMC sequence publish is `Release`, and waiter loads and RMWs are `SeqCst` (`RT-03`, `RT-04`).
+- **Ordering**: `SpscRing::publish_cursor` uses `Release` + `fence(SeqCst)` on `x86_64` (`SeqCst` store elsewhere) with conditional `SeqCst` wait-word RMW when waiters > 0; MPMC sequences use `Release`, and waiter loads/RMWs use `SeqCst` (`RT-03`, `RT-04`).
 - **Bounds**: Validate `offset + len <= data_len` and `slot_len <= max_payload` before `from_raw_parts` (`RT-02`).
 - **Slots**: Release every borrowed slot on all exit paths; MPMC capacity uses slot sequence (`RT-05`, `RT-06`).
 - **Layout**: `#[repr(C)]` header, cache-line isolation for cursors and waiters (`RT-07`).

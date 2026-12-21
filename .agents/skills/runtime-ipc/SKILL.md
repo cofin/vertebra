@@ -6,7 +6,7 @@ description: Use when implementing or debugging Rust shared-memory rings, futex/
 <!-- truth: start -->
 - **Crates**: `src/rs/vertebra-core` (`shm.rs`, `buffer.rs`, `bridge/`, `channel/`, `tiered_ring.rs`, `notify.rs`, `broker/{mod,lease,statement_cache,cache}.rs`, `platform/{linux,macos,windows}.rs`), `src/rs/vertebra-storage`, `src/rs/vertebra-db`, `src/rs/vertebra-postgres`.
 - Embedded streams use `ResponseStreamFrame` through `StreamSink` on `BatchBridge`. SHM unary and streaming replies share a 24-byte `VRE2` header. Use `drain_frames_with` to retain flags and the xlarge tier to preserve stream order. `VROV` references an overflow frame.
-- **Memory Ordering**: `SpscRing` cursor publish uses `Ordering::SeqCst` after payload and slot length writes, and runs the `SeqCst` wait-word RMW only when the paired waiter count is positive; MPMC sequence publish uses `Ordering::Release`, and consumer cursor loads use `Ordering::Acquire` (`Ordering::SeqCst` on park re-checks) (`RT-03`).
+- **Memory Ordering**: `SpscRing::publish_cursor` writes `Release` + `fence(SeqCst)` on `x86_64` (`SeqCst` store elsewhere) after slot writes or reads, and callers run the `SeqCst` wait-word RMW only when waiters > 0; MPMC sequences use `Release`, and consumer loads use `Acquire` (`SeqCst` on park re-checks) (`RT-03`).
 - **Waiters**: Wait-word RMW (`wait_read`, `wait_write`, `send_waiters`, `recv_waiters`, `consumer_sleeping`) and wake checks use `Ordering::SeqCst` (`RT-04`).
 - **Bounds & Safety**: Every `unsafe` block includes a `// SAFETY:` justification (`RT-01`) and validates `offset + len <= data_len` and `slot_len <= max_payload` before `std::slice::from_raw_parts` (`RT-02`).
 - **Platform IPC**: macOS `shm_open` names `<= 31` bytes (`/vtb-{pid:x}-{seq:x}-{attempt:x}`), `__ulock_wait` treats `rc >= 0` as success, and Linux `futex` loops handle `EAGAIN` and `EINTR` (`RT-08`).
@@ -42,7 +42,7 @@ Implementation guide for Rust lock-free shared-memory ring buffers (`SpscRing`, 
    - In `MpmcRing` (`channel/`), determine slot readiness via the signed sequence difference `(seq as i64 - tail as i64) >= 0` rather than SPSC bitmasking.
 
 3. **Wait/Wake & Dekker Handshake (`RT-03`, `RT-04`, `RT-08`)**:
-   - Load the wait word (`Ordering::SeqCst`), then set `consumer_sleeping` / increment waiter counters with `Ordering::SeqCst` *before* re-checking ring readiness (`Ordering::SeqCst`) so wakeups cannot slip between check and sleep.
+   - In `park_send` and `park_recv`, load the wait word (`Ordering::SeqCst`), then increment waiter counters with `Ordering::SeqCst` *before* re-checking both cursors (`Ordering::SeqCst`) so wakeups cannot slip between check and sleep. In `prepare_sleep`, store `consumer_sleeping = 1` (`Ordering::SeqCst`), emit `fence(Ordering::SeqCst)`, and re-check ring readiness with `Ordering::Acquire` loads.
    - Clear sleep state via an RAII drop guard (`cancel_sleep`) before clearing `Notifier` readiness.
 
 4. **SHM Lifecycle & Overflow Regions (`RT-09`, `RT-10`)**:

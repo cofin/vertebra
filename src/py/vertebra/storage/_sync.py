@@ -82,7 +82,9 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
     ) -> PutResult:
         """Write any Buffer (bytes, bytearray, memoryview) to the given object key."""
         key = self._key(path)
-        native = self._native or self._require_native()
+        native = self._native
+        if native is None:
+            native = self._require_native()
         payload = data if type(data) is bytes or type(data) is bytearray else self._native_payload(data)
         if (
             content_type is None
@@ -235,7 +237,9 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
     def get(self, path: str, *, expected_sha256: str | None = None) -> bytes:
         """Read full object bytes for the given key."""
         key = self._key(path)
-        native = self._native or self._require_native()
+        native = self._native
+        if native is None:
+            native = self._require_native()
         raw = native.get(key) if expected_sha256 is None else native.get(key, expected_sha256=expected_sha256)
         return raw if type(raw) is bytes else bytes(raw)
 
@@ -303,7 +307,9 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
 
     def get_range(self, path: str, offset: int, length: int, *, expected_sha256: str | None = None) -> bytes:
         """Read a byte slice of length bytes starting at offset, optionally verifying its SHA-256 digest."""
-        native = self._native or self._require_native()
+        native = self._native
+        if native is None:
+            native = self._require_native()
         key = self._key(path)
         if expected_sha256 is None:
             return native.get_range(key, offset, length)

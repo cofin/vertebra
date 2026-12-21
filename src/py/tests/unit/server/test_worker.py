@@ -50,6 +50,7 @@ from vertebra.server.protocols.asgi.ws_bridge import (
 )
 from vertebra.server.responses import _JSON_CONTENT_TYPE_COMPACT
 from vertebra.server.worker import Worker, WorkerStartupError
+from vertebra.server.worker import lifespan as worker_lifespan
 from vertebra.supervisor import _worker as worker_module
 from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.typing import ImproperConfigurationError
@@ -1386,19 +1387,29 @@ def test_worker_threads_sharing_one_app_start_and_stop_it_once(monkeypatch: pyte
             stop_event.set()
         elif not starter_done.is_set():
             both_serving.wait(timeout=5.0)
-            starter_done.wait(timeout=5.0)
+            if not starter_done.wait(timeout=5.0):
+                stop_event.set()
+                msg = "starter worker did not exit within timeout"
+                raise AssertionError(msg)
         return []
+
+    real_enter_lifespan = worker_lifespan._enter_vertebra_lifespan
+
+    def record_starter(
+        target_app: Vertebra,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        owned_loop: bool = False,
+    ) -> Any:
+        starter.append(threading.get_ident())
+        return real_enter_lifespan(target_app, loop=loop, owned_loop=owned_loop)
 
     monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: -1)
     monkeypatch.setattr(worker.runner, "get_batch", fake_get_batch)
+    monkeypatch.setattr(worker_lifespan, "_enter_vertebra_lifespan", record_starter)
 
     app = Vertebra()
-
-    def on_start() -> None:
-        starter.append(threading.get_ident())
-        events.append("startup")
-
-    app.on_startup(on_start)
+    app.on_startup(lambda: events.append("startup"))
     app.on_shutdown(lambda: events.append("shutdown"))
 
     def run_one(index: int) -> None:

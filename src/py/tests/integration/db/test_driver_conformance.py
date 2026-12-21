@@ -17,7 +17,7 @@ import pytest
 from msgspec import structs
 
 import vertebra.db.adapters.datafusion.driver as datafusion_driver_mod
-from vertebra._vertebra import BigQueryError, NotSupportedError, SpannerError
+from vertebra._vertebra import BigQueryError, SpannerError
 from vertebra.db import (
     ArrowCursor,
     AsyncDatabaseDriver,
@@ -604,7 +604,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         placeholder_style="qmark",
         items_ddl=_DB2_ITEMS_DDL,
         types_ddl=_DB2_TYPES_DDL,
-        supports_pipeline=False,
+        supports_pipeline=True,
         native_extension_module="vertebra.db.adapters.db2._native",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_DB2_DSN",),
         container_fixture="vtb_db2_config",
@@ -618,7 +618,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         placeholder_style="qmark",
         items_ddl=_SYBASE_ITEMS_DDL,
         types_ddl=_SYBASE_TYPES_DDL,
-        supports_pipeline=False,
+        supports_pipeline=True,
         native_extension_module="vertebra.db.adapters.sybase._native",
         env_dsn_vars=("VERTEBRA_CONFORMANCE_SYBASE_DSN",),
         container_fixture="vtb_sybase_config",
@@ -644,6 +644,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         placeholder_style="qmark",
         items_ddl=_BIGQUERY_ITEMS_DDL,
         types_ddl=_BIGQUERY_TYPES_DDL,
+        supports_pipeline=True,
         duplicate_or_constraint_sql=(
             "INSERT INTO {table} (id, label, amount) VALUES (?, ?, ?)",
             (1, None, 20),
@@ -662,6 +663,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         placeholder_style="qmark",
         items_ddl=_DATABRICKS_ITEMS_DDL,
         types_ddl=_DATABRICKS_TYPES_DDL,
+        supports_pipeline=True,
         constraint_error_types=(IntegrityError, DatabaseError),
         invalid_sql_error_types=(ProgrammingError, OperationalError),
         native_extension_module="vertebra.db.adapters.databricks._native",
@@ -676,6 +678,7 @@ ENGINE_SPECS: tuple[EngineConformanceSpec, ...] = (
         placeholder_style="at_p",
         items_ddl=_SPANNER_ITEMS_DDL,
         types_ddl=_SPANNER_TYPES_DDL,
+        supports_pipeline=True,
         constraint_error_types=(SpannerError,),
         invalid_sql_error_types=(SpannerError,),
         native_extension_module="vertebra.db.adapters.spanner._native",
@@ -1480,16 +1483,8 @@ def test_sync_arrow_data_plane_roundtrip(
             {"id": 3, "label": "arrow_c", "amount": 33},
         ]
     )
-    if spec.engine == "sybase":
-        with pytest.raises(NotSupportedError):
-            driver.load_from_arrow(items_table, source)
-        driver.execute_many(
-            spec.format_sql(f"INSERT INTO {items_table} (id, label, amount) VALUES (?, ?, ?)"),
-            [(1, "arrow_a", 11), (2, "arrow_b", 22), (3, "arrow_c", 33)],
-        )
-    else:
-        loaded = driver.load_from_arrow(items_table, source)
-        assert loaded == 3
+    loaded = driver.load_from_arrow(items_table, source)
+    assert loaded == 3
 
     with driver.select_to_arrow(
         f"SELECT id, label, amount FROM {items_table} ORDER BY id",
@@ -1502,10 +1497,9 @@ def test_sync_arrow_data_plane_roundtrip(
             {"id": 2, "label": "arrow_b", "amount": 22},
             {"id": 3, "label": "arrow_c", "amount": 33},
         ]
-        if spec.engine != "sybase":
-            driver.execute(f"DELETE FROM {items_table} WHERE 1=1")
-            reloaded = driver.load_from_arrow(items_table, cursor)
-            assert reloaded == 3
+        driver.execute(f"DELETE FROM {items_table} WHERE 1=1")
+        reloaded = driver.load_from_arrow(items_table, cursor)
+        assert reloaded == 3
 
     batches = list(
         driver.stream_arrow_batches(
@@ -1530,16 +1524,8 @@ async def test_async_arrow_data_plane_roundtrip(
             {"id": 3, "label": "arrow_c", "amount": 33},
         ]
     )
-    if spec.engine == "sybase":
-        with pytest.raises(NotSupportedError):
-            await driver.load_from_arrow(items_table, source)
-        await driver.execute_many(
-            spec.format_sql(f"INSERT INTO {items_table} (id, label, amount) VALUES (?, ?, ?)"),
-            [(1, "arrow_a", 11), (2, "arrow_b", 22), (3, "arrow_c", 33)],
-        )
-    else:
-        loaded = await driver.load_from_arrow(items_table, source)
-        assert loaded == 3
+    loaded = await driver.load_from_arrow(items_table, source)
+    assert loaded == 3
 
     with await driver.select_to_arrow(
         f"SELECT id, label, amount FROM {items_table} ORDER BY id",
@@ -1552,10 +1538,9 @@ async def test_async_arrow_data_plane_roundtrip(
             {"id": 2, "label": "arrow_b", "amount": 22},
             {"id": 3, "label": "arrow_c", "amount": 33},
         ]
-        if spec.engine != "sybase":
-            await driver.execute(f"DELETE FROM {items_table} WHERE 1=1")
-            reloaded = await driver.load_from_arrow(items_table, cursor)
-            assert reloaded == 3
+        await driver.execute(f"DELETE FROM {items_table} WHERE 1=1")
+        reloaded = await driver.load_from_arrow(items_table, cursor)
+        assert reloaded == 3
 
     batches = await _collect_async_batches(
         driver.stream_arrow_batches(
@@ -2400,6 +2385,13 @@ def test_valkey_driver_raises_missing_dependency_when_wheel_absent(
             AsyncValkeyDriver()
     finally:
         reset_dependency_cache("vertebra.db.adapters.valkey._native")
+
+
+@pytest.mark.parametrize("spec", ENGINE_SPECS, ids=[spec.engine for spec in ENGINE_SPECS])
+def test_engine_conformance_spec_matches_pipeline_capability(spec: EngineConformanceSpec) -> None:
+    """Every SQL conformance spec matches whether its sync and async drivers expose pipeline()."""
+    assert issubclass(spec.sync_driver_cls, SyncPipelineCapable) is spec.supports_pipeline
+    assert issubclass(spec.async_driver_cls, AsyncPipelineCapable) is spec.supports_pipeline
 
 
 def test_postgres_conformance_spec_and_version_matrix() -> None:

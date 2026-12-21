@@ -11,7 +11,6 @@ use std::any::Any;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-#[cfg(unix)]
 use std::sync::Weak;
 #[cfg(unix)]
 use std::sync::atomic::AtomicI32;
@@ -24,10 +23,8 @@ use pyo3::exceptions::{PyRuntimeError, PyStopIteration};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-#[cfg(unix)]
 use pyo3::types::{PyCFunction, PyDict, PyTuple};
 use pyo3::types::{PyString, PyType, PyWeakref, PyWeakrefMethods, PyWeakrefReference};
-#[cfg(unix)]
 use pyo3::{PyTraverseError, PyVisit};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::task::AbortHandle;
@@ -227,6 +224,13 @@ struct CompletionRing {
 }
 
 impl CompletionRing {
+    fn discard_pending(&self, _py: Python<'_>) {
+        let mut batch = Vec::new();
+        while self.completion.drain_into(&mut batch) {
+            batch.clear();
+        }
+    }
+
     fn signal_fallback(&self) {
         if self.completion.notifier().is_some() {
             return;
@@ -248,10 +252,17 @@ impl CompletionRing {
                     None => None,
                 }
             };
-            if let Some((loop_bound, attr_name)) = target
+            let scheduled = if let Some((loop_bound, attr_name)) = target
                 && let Ok(drainer) = loop_bound.getattr(attr_name)
             {
-                let _ = loop_bound.call_method1("call_soon_threadsafe", (drainer,));
+                loop_bound
+                    .call_method1("call_soon_threadsafe", (drainer,))
+                    .is_ok()
+            } else {
+                false
+            };
+            if !scheduled {
+                self.discard_pending(py);
             }
         });
     }
@@ -270,13 +281,22 @@ pub struct CompletionDrainer {
     registered_fd: AtomicI32,
 }
 
-#[cfg(unix)]
 impl CompletionDrainer {
     fn unregister(&self, py: Python<'_>, loop_obj: &Bound<'_, PyAny>, attr_name: &'static str) {
-        let fd = self.registered_fd.swap(-1, Ordering::AcqRel);
-        if fd >= 0 {
-            let _ = loop_obj.call_method1(intern!(py, "remove_reader"), (fd,));
+        #[cfg(unix)]
+        {
+            let fd = self.registered_fd.swap(-1, Ordering::AcqRel);
+            if fd >= 0 {
+                let _ = loop_obj.call_method1(intern!(py, "remove_reader"), (fd,));
+            }
         }
+        let cleared_wakeup = self
+            .ring
+            .fallback_wakeup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(cleared_wakeup);
         if let Ok(existing) = loop_obj.getattr(attr_name)
             && existing
                 .cast::<CompletionDrainer>()
@@ -284,6 +304,10 @@ impl CompletionDrainer {
         {
             let _ = loop_obj.delattr(attr_name);
         }
+        self.ring.discard_pending(py);
+        let cleared_batch =
+            std::mem::take(&mut *self.batch.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(cleared_batch);
     }
 }
 
@@ -326,7 +350,6 @@ impl CompletionDrainer {
     }
 }
 
-#[cfg(unix)]
 #[pyclass(
     name = "_LoopCloseHook",
     module = "vertebra._vertebra",
@@ -339,7 +362,6 @@ struct LoopCloseHook {
     entries: Mutex<Vec<(&'static str, Py<CompletionDrainer>)>>,
 }
 
-#[cfg(unix)]
 fn call_type_close(
     py: Python<'_>,
     loop_obj: &Bound<'_, PyAny>,
@@ -356,7 +378,6 @@ fn call_type_close(
     cls_close.call(&tuple, kwargs).map(Bound::unbind)
 }
 
-#[cfg(unix)]
 #[pymethods]
 impl LoopCloseHook {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -455,7 +476,6 @@ impl LoopCloseHook {
     }
 }
 
-#[cfg(unix)]
 fn install_loop_close_finalizer(
     py: Python<'_>,
     loop_obj: &Bound<'_, PyAny>,
@@ -479,10 +499,11 @@ fn install_loop_close_finalizer(
                         && let Ok(drainer) = existing.cast::<CompletionDrainer>()
                         && Arc::ptr_eq(&drainer.get().ring, &ring)
                     {
-                        if is_running {
-                            drainer.get().registered_fd.store(-1, Ordering::Release);
-                        } else {
+                        if !is_running {
                             drainer.get().unregister(py, &lp, attr_name);
+                        } else {
+                            #[cfg(unix)]
+                            drainer.get().registered_fd.store(-1, Ordering::Release);
                         }
                     }
                 }
@@ -497,7 +518,6 @@ fn install_loop_close_finalizer(
     }
 }
 
-#[cfg(unix)]
 fn install_loop_close_hook(
     py: Python<'_>,
     loop_obj: &Bound<'_, PyAny>,
@@ -612,6 +632,7 @@ fn ensure_completion_ring(
         },
     )?;
     loop_obj.setattr(&attr, drainer_py.bind(py))?;
+    install_loop_close_hook(py, loop_obj, attr_name, drainer_py);
     Ok(ring)
 }
 
@@ -1672,6 +1693,111 @@ asyncio.run(asyncio.wait_for(main(), 5))
 
             ring.signal_fallback();
             assert!(ring.fallback_wakeup.lock().unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn fallback_drainer_close_discards_pending_future_and_releases_loop() {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            let script = CString::new(concat!(
+                "import gc, weakref\n",
+                "class StubFuture:\n",
+                "    def __init__(self, loop):\n",
+                "        self._loop = loop\n",
+                "class StubProactorLoop:\n",
+                "    def __init__(self):\n",
+                "        self.closed = False\n",
+                "        self.rejected = 0\n",
+                "    def is_running(self):\n",
+                "        return False\n",
+                "    def add_reader(self, fd, cb):\n",
+                "        raise NotImplementedError('no selector')\n",
+                "    def call_soon_threadsafe(self, cb):\n",
+                "        if self.closed:\n",
+                "            self.rejected += 1\n",
+                "            raise RuntimeError('Event loop is closed')\n",
+                "    def close(self):\n",
+                "        self.closed = True\n",
+                "stub_loop = StubProactorLoop()\n",
+                "stub_weak = weakref.ref(stub_loop)\n",
+            ))
+            .unwrap();
+            py.run(&script, Some(&globals), None).unwrap();
+
+            let (ring, late_future) = {
+                let loop_obj = globals.get_item("stub_loop").unwrap().unwrap();
+                let fut_cls = globals.get_item("StubFuture").unwrap().unwrap();
+                let ring =
+                    ensure_completion_ring(py, &loop_obj, "_core_test_proactor_drainer").unwrap();
+                let pending_fut = fut_cls.call1((&loop_obj,)).unwrap().unbind();
+                let late_fut = fut_cls.call1((&loop_obj,)).unwrap().unbind();
+                let _ = ring.completion.push(super::CompletedTask {
+                    future: pending_fut,
+                    produce: Box::new(|py, _| Ok(py.None())),
+                });
+                loop_obj.call_method0("close").unwrap();
+                assert!(!loop_obj.hasattr("_core_test_proactor_drainer").unwrap());
+                assert!(
+                    loop_obj
+                        .getattr("closed")
+                        .unwrap()
+                        .extract::<bool>()
+                        .unwrap()
+                );
+                (ring, late_fut)
+            };
+
+            globals.del_item("stub_loop").unwrap();
+            if ring.completion.push(super::CompletedTask {
+                future: late_future,
+                produce: Box::new(|py, _| Ok(py.None())),
+            }) {
+                ring.signal_fallback();
+            }
+            py.run(&CString::new("gc.collect()").unwrap(), Some(&globals), None)
+                .unwrap();
+            assert!(
+                globals
+                    .get_item("stub_weak")
+                    .unwrap()
+                    .unwrap()
+                    .call0()
+                    .unwrap()
+                    .is_none()
+            );
+            drop(ring);
+
+            let (reject_ring, reject_weak) = {
+                let loop_cls = globals.get_item("StubProactorLoop").unwrap().unwrap();
+                let fut_cls = globals.get_item("StubFuture").unwrap().unwrap();
+                let loop_obj = loop_cls.call0().unwrap();
+                let weak_ref = super::PyWeakrefReference::new(&loop_obj).unwrap().unbind();
+                let ring =
+                    ensure_completion_ring(py, &loop_obj, "_core_test_reject_drainer").unwrap();
+                loop_obj.setattr("closed", true).unwrap();
+                let pending_fut = fut_cls.call1((&loop_obj,)).unwrap().unbind();
+                assert!(ring.fallback_wakeup.lock().unwrap().is_some());
+                assert!(ring.completion.push(super::CompletedTask {
+                    future: pending_fut,
+                    produce: Box::new(|py, _| Ok(py.None())),
+                }));
+                ring.signal_fallback();
+                assert_eq!(
+                    loop_obj
+                        .getattr("rejected")
+                        .unwrap()
+                        .extract::<usize>()
+                        .unwrap(),
+                    1
+                );
+                (ring, weak_ref)
+            };
+            py.run(&CString::new("gc.collect()").unwrap(), Some(&globals), None)
+                .unwrap();
+            assert!(reject_weak.bind(py).call0().unwrap().is_none());
+            drop(reject_ring);
         });
     }
 

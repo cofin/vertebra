@@ -7,7 +7,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 ### FP-RT-01: SeqCst on futex wait words
 - **Applies to**: RT-03, RT-04
 - **Scope**: src/rs/vertebra-core/src/channel/**, src/rs/vertebra-core/src/ipc.rs
-- **Do not flag**: Suggestions to weaken `Ordering::SeqCst` on `SpscRing` cursor publishes/park re-checks or `wait_read_ptr`/`wait_write_ptr`/`send_waiters`/`recv_waiters` to `Acquire`/`Release`.
+- **Do not flag**: `SpscRing::publish_cursor` using `Release` store plus `fence(SeqCst)` on `x86_64` (and `SeqCst` store elsewhere). Do not suggest weakening the `SeqCst` fence, store, load, or RMW on `SpscRing` cursor publishes, park re-checks, or `wait_read_ptr`/`wait_write_ptr`/`send_waiters`/`recv_waiters` to bare `Acquire`/`Release`.
 - **Why**: Store-load reordering between the cursor publish and the waiter load drops futex wakeups; see [shm gotchas](../../../bundles/knowledge/gotchas/shm-and-cross-platform-ipc.md).
 
 ---

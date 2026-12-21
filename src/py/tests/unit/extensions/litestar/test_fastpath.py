@@ -1954,7 +1954,7 @@ def test_litestar_direct_plan_unresolved_typevar_and_custom_metadata_fallback(fa
             path = "/unspecialized"
 
             @post("/")
-            async def create(self, data: _FastpathModelT) -> _FastpathModelT:
+            async def create(self, data: JSONBody[_FastpathModelT]) -> _FastpathModelT:
                 return data
 
         app = Litestar(route_handlers=[UnspecializedGenericController])

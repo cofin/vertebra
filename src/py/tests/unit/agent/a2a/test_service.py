@@ -809,7 +809,7 @@ async def test_publish_event_without_wire_streams_sends_nothing_to_the_hub(a2a_h
     assert a2a_hub.frames() == []
 
 
-async def test_send_message_completes_under_an_eager_task_factory() -> None:
+def test_send_message_completes_under_an_eager_task_factory() -> None:
     """Webhook queueing starts its drainer outside the queue lock, so an eager task factory cannot deadlock it."""
 
     async def execute(
@@ -817,15 +817,13 @@ async def test_send_message_completes_under_an_eager_task_factory() -> None:
     ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
         return TaskStatus(state="completed"), ()
 
-    loop = asyncio.get_running_loop()
-    previous = loop.get_task_factory()
-    loop.set_task_factory(asyncio.eager_task_factory)
-    try:
+    async def run() -> Task:
+        asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
         service = A2AService(executor=execute)
         async with asyncio.timeout(5):
-            task = await service.send_message(a2a_message("eager-1"), a2a_caller("alice"))
-    finally:
-        loop.set_task_factory(previous)
+            return await service.send_message(a2a_message("eager-1"), a2a_caller("alice"))
+
+    task = asyncio.run(run())
     assert task.status.state == "completed"
 
 

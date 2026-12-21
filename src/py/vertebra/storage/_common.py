@@ -588,16 +588,15 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         cls._validate_expected_hex("expected_crc32c", expected_crc32c, 8)
         cls._validate_expected_hex("expected_md5", expected_md5, 32)
 
-    @classmethod
-    def _native_to_meta[MetaT: ObjectMeta](
-        cls, meta_cls: type[MetaT], native_meta: "NativeObjectMeta", *, fallback_etag: bool = False
-    ) -> MetaT:
+    @staticmethod
+    def _native_to_put_result(native_meta: "NativeObjectMeta") -> PutResult:
+        """Convert a native ObjectMeta instance into a PutResult."""
         path, size, last_modified, etag, version, content_type, attributes, sha256, crc32c, md5 = native_meta.fields()
-        return meta_cls(
+        return PutResult(
             path=path,
             size=size,
             last_modified=last_modified,
-            etag=(etag or f"{size:016x}") if fallback_etag else etag,
+            etag=etag or f"{size:016x}",
             version=version,
             content_type=content_type,
             attributes=attributes,
@@ -606,15 +605,22 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             md5=md5,
         )
 
-    @classmethod
-    def _native_to_put_result(cls, native_meta: "NativeObjectMeta") -> PutResult:
-        """Convert a native ObjectMeta instance into a PutResult."""
-        return cls._native_to_meta(PutResult, native_meta, fallback_etag=True)
-
-    @classmethod
-    def _native_to_object_meta(cls, native_meta: "NativeObjectMeta") -> ObjectMeta:
+    @staticmethod
+    def _native_to_object_meta(native_meta: "NativeObjectMeta") -> ObjectMeta:
         """Convert a native ObjectMeta instance into an ObjectMeta."""
-        return cls._native_to_meta(ObjectMeta, native_meta)
+        path, size, last_modified, etag, version, content_type, attributes, sha256, crc32c, md5 = native_meta.fields()
+        return ObjectMeta(
+            path=path,
+            size=size,
+            last_modified=last_modified,
+            etag=etag,
+            version=version,
+            content_type=content_type,
+            attributes=attributes,
+            sha256=sha256,
+            crc32c=crc32c,
+            md5=md5,
+        )
 
     def _presign(self, path: str, *, method: str, expires_in_secs: int, timestamp: int | None) -> str:
         if self._signer is None:

@@ -785,7 +785,8 @@ async def test_async_broker_cross_thread_release_sync_wakes_other_loop() -> None
     assert transport.metrics().active_leases == 0
 
 
-def test_async_broker_weakref_evicts_closed_event_loop() -> None:
+@pytest.mark.parametrize("disable_add_reader", [False, True])
+def test_async_broker_weakref_evicts_closed_event_loop(disable_add_reader: bool) -> None:
     """Verify closed event loops that contended on AsyncBrokerTransport are garbage-collected."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=2000))
 
@@ -810,8 +811,13 @@ def test_async_broker_weakref_evicts_closed_event_loop() -> None:
 
     finalized = threading.Event()
 
+    def _reject_add_reader(*_args: Any) -> None:
+        raise NotImplementedError
+
     def _run_and_close_loop() -> weakref.ref[asyncio.AbstractEventLoop]:
         loop = asyncio.new_event_loop()
+        if disable_add_reader:
+            cast("Any", loop).add_reader = _reject_add_reader
         loop_ref = weakref.ref(loop, lambda _ref: finalized.set())
         try:
             loop.run_until_complete(_contend_once())

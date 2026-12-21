@@ -23,7 +23,7 @@ from vertebra.extensions.litestar.router import (
 )
 
 
-def _load_litestar_primitives() -> tuple[Any, Any, Any, Any, Any]:
+def _load_litestar_primitives() -> tuple[Any, Any, Any, Any, Any, Any]:
     """Load Litestar routing primitives or fallback stubs when optional extra is absent."""
     try:
         mod = importlib.import_module("litestar")
@@ -67,15 +67,22 @@ def _load_litestar_primitives() -> tuple[Any, Any, Any, Any, Any]:
                     for path, method_map in by_path.items()
                 ]
 
-        return LitestarStub, _ControllerStub, make_decorator("GET"), make_decorator("POST"), _FromPathStub
-    return mod.Litestar, mod.Controller, mod.get, mod.post, params_mod.FromPath
+        return (
+            LitestarStub,
+            _ControllerStub,
+            make_decorator("GET"),
+            make_decorator("POST"),
+            _FromPathStub,
+            _FromPathStub,
+        )
+    return mod.Litestar, mod.Controller, mod.get, mod.post, params_mod.FromPath, params_mod.JSONBody
 
 
 if TYPE_CHECKING:
     from litestar import Controller, Litestar, get, post
-    from litestar.params import FromPath
+    from litestar.params import FromPath, JSONBody
 else:
-    Litestar, Controller, get, post, FromPath = _load_litestar_primitives()
+    Litestar, Controller, get, post, FromPath, JSONBody = _load_litestar_primitives()
 
 
 def test_asgi_scope_20_known_keys_no_extras_allocation() -> None:
@@ -314,7 +321,7 @@ def test_extract_routes_for_generic_litestar_controller() -> None:
             return {"item_id": item_id}
 
         @post("/", sync_to_thread=False)
-        def create_item(self, data: _RouterModelT) -> _RouterModelT:
+        def create_item(self, data: JSONBody[_RouterModelT]) -> _RouterModelT:
             return data
 
     class _ConcreteController(_BaseController[dict[str, str]]):

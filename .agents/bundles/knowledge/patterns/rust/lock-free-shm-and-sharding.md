@@ -84,7 +84,7 @@ Wrap every cross-process hot atomic in `CacheLine<T>` ([`buffer.rs`](../../../..
 
 ## `SeqCst` Sleeper/Waker & Dekker `consumer_sleeping` Handshakes
 
-A side that may sleep arms its waiter word (`recv_waiters`/`send_waiters` for futex rings, or `prepare_sleep()` on `SpscRing`/`MpmcRing`/`TieredRingSet` setting `ShmHeader::consumer_sleeping = 1` with `SeqCst` for `eventfd`/pipe-driven rings and `BatchBridge`), re-checks the ring cursor (`cancel_sleep()` if data arrived), and blocks. The producer must publish its payload and cursor first (`TieredRingSet` sets `mark_tier_active(bit)` *before* `write_head` is published so non-small tiers are never skipped by `has_non_small_data()`), and only then test-and-clear the sleeper flag with `SeqCst` (`should_notify_and_clear()` / `send_waiters().load(Ordering::SeqCst)`). `SlotView::release` in [`channel.rs`](../../../../../src/rs/vertebra-core/src/channel/mod.rs):
+A side that may sleep arms its waiter word (`recv_waiters`/`send_waiters` for futex rings, or `prepare_sleep()` on `SpscRing`/`MpmcRing`/`TieredRingSet` setting `ShmHeader::consumer_sleeping = 1` with `SeqCst` for `eventfd`/pipe-driven rings and `BatchBridge`), re-checks the ring cursor (`cancel_sleep()` if data arrived), and blocks. The producer must publish its payload and cursor first (`TieredRingSet` calls `mark_tier_active(bit)` with `SeqCst` *after* `write_head` is published, including on `Err(ChannelError::Sync(_))`, so `clear_tier_if_empty()` never drops a non-small tier), and only then test-and-clear the sleeper flag with `SeqCst` (`should_notify_and_clear()` / `send_waiters().load(Ordering::SeqCst)`). `SlotView::release` in [`channel.rs`](../../../../../src/rs/vertebra-core/src/channel/mod.rs):
 
 ```rust
     pub fn release(&mut self) {
@@ -95,7 +95,7 @@ A side that may sleep arms its waiter word (`recv_waiters`/`send_waiters` for fu
 
         // Advance read head to release the slot
         let next = self.slot_index.wrapping_add(1) & self.ring.mask;
-        self.ring.read_head().store(next, Ordering::SeqCst);
+        SpscRing::publish_cursor(self.ring.read_head(), next);
         if self.ring.send_waiters().load(Ordering::SeqCst) > 0 {
             self.ring.wait_read_ptr().fetch_add(1, Ordering::SeqCst);
             let _ = self.ring.wake_senders(false);
@@ -106,7 +106,7 @@ A side that may sleep arms its waiter word (`recv_waiters`/`send_waiters` for fu
     }
 ```
 
-`SpscRing` caches remote `read_head` and `write_head` snapshots locally (`cached_read_head`, `cached_write_head`, invalidated when `ShmHeader.generation` advances on `reset()`), checks fast-empty (`read_head == write_head`) before attempting `slot_borrowed.compare_exchange` in `try_recv_view`, and drains bursts with `drain_with` using a single `SeqCst` `read_head` commit per batch. In [`Transport::poll_batch`](../../../../../src/rs/vertebra-core/src/transport/mod.rs)[^src-vertebra-core-src-transport-mod-rs], always drop the `RequestSleepGuard` (`cancel_request_sleep()`, setting `consumer_sleeping = 0`) *before* calling `request_notifier.clear()` so a concurrent producer calling `notify_request_if_sleeping()` between wakeup and `clear()` is never swallowed.
+`SpscRing` caches remote `read_head` and `write_head` snapshots locally (`cached_read_head`, `cached_write_head`, invalidated when `ShmHeader.generation` advances on `reset()`), checks fast-empty (`read_head == write_head`) before attempting `slot_borrowed.compare_exchange` in `try_recv_view`, and drains bursts with `drain_with` using a single `SpscRing::publish_cursor` `read_head` commit per batch (`Release` store plus `fence(SeqCst)` on `x86_64` to avoid `xchg` on the cursor during bursts, `SeqCst` store on other architectures). In [`Transport::poll_batch`](../../../../../src/rs/vertebra-core/src/transport/mod.rs)[^src-vertebra-core-src-transport-mod-rs], always drop the `RequestSleepGuard` (`cancel_request_sleep()`, setting `consumer_sleeping = 0`) *before* calling `request_notifier.clear()` so a concurrent producer calling `notify_request_if_sleeping()` between wakeup and `clear()` is never swallowed.
 
 ## Validate SHM-Supplied Lengths & Zero-Copy In-Process Views
 

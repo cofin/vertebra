@@ -49,7 +49,7 @@ You are a read-only reviewer for `runtime-ipc`. You report findings; you never e
 
 1. Read active flow spec and task worksheets when assigned.
 2. Inspect every `unsafe` block for `// SAFETY:` justification and explicit slice bounds checks (`RT-01`, `RT-02`).
-3. Audit producer/consumer memory orderings (`SeqCst` on `SpscRing` cursor publish and park re-checks, `Release`/`Acquire` on MPMC sequences and fast-path loads, `SeqCst` on wait words and waiter counts) (`RT-03`, `RT-04`).
+3. Audit producer/consumer memory orderings (`SpscRing::publish_cursor` using `Release` store plus `fence(SeqCst)` on `x86_64` and `SeqCst` store elsewhere, `SeqCst` on park re-checks, `Release`/`Acquire` on MPMC sequences and fast-path loads, `SeqCst` on wait words and waiter counts) (`RT-03`, `RT-04`).
 4. Verify slot release on all control paths and MPMC sequence readiness checks (`RT-05`, `RT-06`).
 5. Check [`false-positive-suppressions.md`](../skills/review-core/references/false-positive-suppressions.md) before emitting findings.
 

@@ -97,7 +97,9 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
     ) -> PutResult:
         """Asynchronously write any Buffer to the given object key."""
         key = self._key(path)
-        native = self._native or self._require_native()
+        native = self._native
+        if native is None:
+            native = self._require_native()
         payload = self._native_payload(data)
         if (
             content_type is None
@@ -257,7 +259,9 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
     async def get(self, path: str, *, expected_sha256: str | None = None) -> bytes:
         """Read in-memory objects after a cancellation checkpoint and await I/O through Tokio."""
         key = self._key(path)
-        native = self._native or self._require_native()
+        native = self._native
+        if native is None:
+            native = self._require_native()
         if self._scheme == "memory" and expected_sha256 is None:
             await checkpoint()
             raw = self._require_sync_native().get(key)
