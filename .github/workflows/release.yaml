@@ -243,6 +243,11 @@ jobs:
           package-dir: src/rs/vertebra-http
           output-dir: wheelhouse
         env:
+          CIBW_BEFORE_ALL_LINUX: >-
+            ([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)
+            && (command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh)
+            && uv python install 3.12 3.13 3.14 3.14t 3.15 3.15t
+          CIBW_BEFORE_BUILD_LINUX: "python {project}/tools/scripts/build_server_binary.py link-build-python /tmp/cibw-shared-py --repo-root {project}"
           CIBW_REPAIR_WHEEL_COMMAND_LINUX: "python {project}/tools/scripts/build_server_binary.py repair-server-wheel --repo-root {project} -w {dest_dir} {wheel}"
           CIBW_REPAIR_WHEEL_COMMAND_MACOS: "python {project}/tools/scripts/build_server_binary.py repair-server-wheel --repo-root {project} --delocate-archs {delocate_archs} -w {dest_dir} {wheel}"
           CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "python {project}/tools/scripts/build_server_binary.py repair-server-wheel --repo-root {project} -w {dest_dir} {wheel}"

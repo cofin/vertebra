@@ -366,6 +366,11 @@ jobs:
           uv run --no-sync maturin develop --uv
           uv run --no-sync maturin develop --uv -m src/rs/vertebra-sqlite/Cargo.toml
           cargo build --manifest-path src/rs/Cargo.toml -p vertebra-http --bin vertebra-server --features python,tls,compression
+      - name: Check Windows MSVC targets for postgres
+        run: |
+          PY_BIN="$(uv run --no-sync python -c 'import sys; print(sys.executable)' | tr -d '\r')"
+          export PYO3_PYTHON="$PY_BIN"
+          cargo check --manifest-path src/rs/Cargo.toml -p vertebra-db -p vertebra-postgres --all-targets
       - name: Run Windows Rust SHM and HTTP tests
         run: |
           PY_BIN="$(uv run --no-sync python -c 'import sys; print(sys.executable)' | tr -d '\r')"

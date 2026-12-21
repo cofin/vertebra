@@ -208,6 +208,22 @@ class ServerBinaryBuilder:
             raise SystemExit(msg)
         return found_path
 
+    def link_build_python(self, output_dir: Path, *, build_python: Path | None = None) -> Path:
+        """Create an ABI-named symlink in ``output_dir`` pointing to a shared CPython interpreter."""
+        selected_python = self.select_build_python(build_python).resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        link_path = output_dir / self.target.abi_tag
+        tmp_path = output_dir / f".{self.target.abi_tag}.{os.getpid()}.tmp"
+        if tmp_path.is_symlink() or tmp_path.exists():
+            tmp_path.unlink()
+        try:
+            tmp_path.symlink_to(selected_python)
+            tmp_path.replace(link_path)
+        finally:
+            if tmp_path.is_symlink() or tmp_path.exists():
+                tmp_path.unlink()
+        return link_path
+
     def cargo_command(
         self,
         *,
@@ -591,6 +607,11 @@ def main(argv: "Sequence[str] | None" = None) -> int:
         )
     builder = ServerBinaryBuilder(repo_root=args.repo_root, target=target)
 
+    if args.command == "link-build-python":
+        linked = builder.link_build_python(args.output_dir, build_python=args.build_python)
+        sys.stdout.write(f"Linked {linked} -> {linked.resolve()}\n")
+        return 0
+
     if args.command == "build":
         resolved_triple = "" if args.no_target_triple else target.rust_target
         staged = builder.build(
@@ -835,6 +856,18 @@ def _parse_args(argv: "Sequence[str] | None" = None) -> argparse.Namespace:
     """Parse CLI arguments for building and repairing relocatable ``vertebra-server`` binaries."""
     parser = argparse.ArgumentParser(description="Build and package relocatable vertebra-server binaries.")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    link_parser = subparsers.add_parser(
+        "link-build-python",
+        help="Symlink a shared CPython interpreter under output_dir/<abi_tag>",
+    )
+    link_parser.add_argument("output_dir", type=Path)
+    link_parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    link_parser.add_argument("--python-version", default=None)
+    link_parser.add_argument("--free-threaded", action="store_true", default=None)
+    link_parser.add_argument("--platform", default=None)
+    link_parser.add_argument("--rust-target", default=None)
+    link_parser.add_argument("--build-python", type=Path, default=None)
 
     build_parser = subparsers.add_parser("build", help="Compile vertebra-server and stage it into vertebra/bin/")
     build_parser.add_argument("--repo-root", type=Path, default=Path.cwd())

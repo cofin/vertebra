@@ -13,12 +13,11 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 #[cfg(unix)]
 use pyo3::types::{PyWeakrefMethods, PyWeakrefReference};
-#[cfg(unix)]
-use vertebra_db::py_async::db_runtime_handle;
 use vertebra_db::py_async::{
-    TaskAwaitable, WireResult, block_on_db, raw_status, ready_err,
-    spawn_rust_db_task_with_attr_and_cancel,
+    TaskAwaitable, WireResult, block_on_db, raw_status, spawn_rust_db_task_with_attr_and_cancel,
 };
+#[cfg(unix)]
+use vertebra_db::py_async::{db_runtime_handle, ready_err};
 use vertebra_db::py_cursor::{
     BufferedCursorState, build_description_7tuple, impl_async_buffered_cursor_methods,
     impl_sync_buffered_cursor_methods, lock_state as lock_cursor_state, names_to_py_list,
@@ -31,9 +30,10 @@ use crate::async_client::POSTGRES_COMPLETION_DRAINER_ATTR;
 use crate::bind_plan::{order_parameters, plan_for};
 use crate::errors::{PostgresError, instantiate_exc, postgres_error_to_py, resolve_py_exceptions};
 #[cfg(unix)]
-use crate::pool::{LoopReaderSlot, PooledConnection, is_clean_oneshot_query};
+use crate::pool::{LoopReaderSlot, is_clean_oneshot_query};
 use crate::pool::{
-    OneshotCancelToken, PostgresPool, is_lease_clean_idle, return_untouched_oneshot_lease,
+    OneshotCancelToken, PooledConnection, PostgresPool, is_lease_clean_idle,
+    return_untouched_oneshot_lease,
 };
 use crate::python_values::{
     CachedPythonTypes, JsonDecodeMode, extract_parameters, pg_value_to_python,
