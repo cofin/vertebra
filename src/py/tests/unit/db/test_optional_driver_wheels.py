@@ -652,6 +652,8 @@ _SERVER_ONLY_EXTENSION_PREFIX_SENTINELS: tuple[str, ...] = (
 )
 
 _DEFAULT_SERVER_ENTRY_POINTS = (
+    "[vacpack.plugins]\n"
+    "vertebra = vertebra.build.packaging:PackagingPlugin\n\n"
     "[vertebra.agent.host_adapters]\n"
     "litestar = vertebra.extensions.litestar.agent:on_litestar_app_init\n\n"
     "[vertebra.cli.litestar]\n"

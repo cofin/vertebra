@@ -94,6 +94,7 @@ _SERVER_REQUIRED_PREFIXES: tuple[str, ...] = (
 _SERVER_REQUIRED_EXACT_PATHS: tuple[str, ...] = _SERVER_ONLY_EXTENSION_FILES
 _SERVER_REQUIRED_ENTRY_POINT_GROUPS: frozenset[str] = frozenset(
     {
+        "vacpack.plugins",
         "vertebra.agent.host_adapters",
         "vertebra.cli.litestar",
         "vertebra.cli.plugins",

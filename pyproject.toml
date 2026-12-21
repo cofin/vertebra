@@ -133,6 +133,9 @@ mysql = [
 oracle = [
     "vertebra-oracle==0.12.0",
 ]
+pack = [
+    "vacpack>=0.1.1",
+]
 postgres = [
     "vertebra-postgres==0.12.0",
 ]
@@ -238,6 +241,7 @@ test-integrations = [
     "numpy",
     "rloop; sys_platform != 'win32'",
     "uuid-utils",
+    "vacpack>=0.1.1",
     "wasmtime",
     "zstandard",
     "zuvloop; python_version >= '3.14'",

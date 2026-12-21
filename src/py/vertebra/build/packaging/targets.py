@@ -2,8 +2,11 @@
 
 import platform
 import sys
+from typing import Any
 
 import msgspec
+
+from vertebra.utils.module_loader import ensure_module, import_optional
 
 __all__ = (
     "KNOWN_TARGETS",
@@ -14,7 +17,7 @@ __all__ = (
     "BuildTarget",
 )
 
-PBS_RELEASE_TAG: str = "20260301"
+PBS_RELEASE_TAG: str = "20260807"
 PBS_BASE_URL: str = "https://github.com/astral-sh/python-build-standalone/releases/download"
 SIDECAR_STAGING_TARGETS: frozenset[str] = frozenset({"aarch64-apple-darwin", "x86_64-unknown-linux-gnu"})
 
@@ -28,19 +31,21 @@ SUPPORTED_PYTHON_VERSIONS: tuple[str, ...] = (
 )
 
 _PATCH_VERSIONS: dict[str, str] = {
-    "3.12": "3.12.9",
-    "3.13": "3.13.3",
-    "3.14": "3.14.0",
-    "3.14t": "3.14.0",
-    "3.15": "3.15.0",
-    "3.15t": "3.15.0",
+    "3.12": "3.12.13",
+    "3.13": "3.13.15",
+    "3.14": "3.14.7",
+    "3.14t": "3.14.7",
+    "3.15": "3.15.0rc1",
+    "3.15t": "3.15.0rc1",
 }
 
 KNOWN_TARGETS: dict[str, tuple[str, str, str, str]] = {
     "linux-x86_64": ("linux", "x86_64", "gnu", "x86_64-unknown-linux-gnu"),
     "linux-x64": ("linux", "x86_64", "gnu", "x86_64-unknown-linux-gnu"),
+    "linux-amd64": ("linux", "x86_64", "gnu", "x86_64-unknown-linux-gnu"),
     "x86_64-unknown-linux-gnu": ("linux", "x86_64", "gnu", "x86_64-unknown-linux-gnu"),
     "linux-x86_64-musl": ("linux", "x86_64", "musl", "x86_64-unknown-linux-musl"),
+    "linux-x64-musl": ("linux", "x86_64", "musl", "x86_64-unknown-linux-musl"),
     "x86_64-unknown-linux-musl": ("linux", "x86_64", "musl", "x86_64-unknown-linux-musl"),
     "linux-aarch64": ("linux", "aarch64", "gnu", "aarch64-unknown-linux-gnu"),
     "linux-arm64": ("linux", "aarch64", "gnu", "aarch64-unknown-linux-gnu"),
@@ -49,15 +54,22 @@ KNOWN_TARGETS: dict[str, tuple[str, str, str, str]] = {
     "linux-arm64-musl": ("linux", "aarch64", "musl", "aarch64-unknown-linux-musl"),
     "aarch64-unknown-linux-musl": ("linux", "aarch64", "musl", "aarch64-unknown-linux-musl"),
     "darwin-x86_64": ("darwin", "x86_64", "apple", "x86_64-apple-darwin"),
+    "darwin-x64": ("darwin", "x86_64", "apple", "x86_64-apple-darwin"),
     "macos-x86_64": ("darwin", "x86_64", "apple", "x86_64-apple-darwin"),
+    "macos-x64": ("darwin", "x86_64", "apple", "x86_64-apple-darwin"),
     "x86_64-apple-darwin": ("darwin", "x86_64", "apple", "x86_64-apple-darwin"),
     "darwin-aarch64": ("darwin", "aarch64", "apple", "aarch64-apple-darwin"),
     "darwin-arm64": ("darwin", "aarch64", "apple", "aarch64-apple-darwin"),
     "macos-aarch64": ("darwin", "aarch64", "apple", "aarch64-apple-darwin"),
+    "macos-arm64": ("darwin", "aarch64", "apple", "aarch64-apple-darwin"),
     "aarch64-apple-darwin": ("darwin", "aarch64", "apple", "aarch64-apple-darwin"),
     "windows-x86_64": ("windows", "x86_64", "msvc", "x86_64-pc-windows-msvc"),
     "windows-x64": ("windows", "x86_64", "msvc", "x86_64-pc-windows-msvc"),
+    "windows-amd64": ("windows", "x86_64", "msvc", "x86_64-pc-windows-msvc"),
     "x86_64-pc-windows-msvc": ("windows", "x86_64", "msvc", "x86_64-pc-windows-msvc"),
+    "windows-aarch64": ("windows", "aarch64", "msvc", "aarch64-pc-windows-msvc"),
+    "windows-arm64": ("windows", "aarch64", "msvc", "aarch64-pc-windows-msvc"),
+    "aarch64-pc-windows-msvc": ("windows", "aarch64", "msvc", "aarch64-pc-windows-msvc"),
 }
 
 
@@ -75,17 +87,35 @@ class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
         """Return True when targeting a free-threaded Python build (e.g. 3.14t)."""
         return self.python_version.endswith("t")
 
+    def to_vacpack_target(self) -> Any:
+        """Convert this build target into a ``vacpack.TargetSpec``."""
+        vacpack_mod = ensure_module("vacpack", package="vertebra-server[pack]", extra="pack")
+        return vacpack_mod.resolve_target(self.rust_triple)
+
     @property
     def pbs_archive_name(self) -> str:
-        """Return the python-build-standalone .tar.zst archive filename."""
-        full_ver = _PATCH_VERSIONS.get(self.python_version, "3.12.9")
-        variant = "freethreaded+pgo+lto" if self.is_freethreaded else "install_only_stripped"
-        return f"cpython-{full_ver}+{PBS_RELEASE_TAG}-{self.rust_triple}-{variant}.tar.zst"
+        """Return the python-build-standalone archive filename."""
+        vacpack_mod = import_optional("vacpack")
+        if vacpack_mod is not None:
+            pin = vacpack_mod.resolve_pbs_pin(vacpack_mod.resolve_target(self.rust_triple), self.python_version)
+            return str(pin.filename)
+        full_ver = _PATCH_VERSIONS.get(self.python_version, "3.12.13")
+        ft_suffix = "-freethreaded" if self.is_freethreaded else ""
+        return f"cpython-{full_ver}+{PBS_RELEASE_TAG}-{self.rust_triple}{ft_suffix}-install_only_stripped.tar.gz"
 
     @property
     def pbs_url(self) -> str:
         """Return the full download URL for the python-build-standalone archive."""
-        return f"{PBS_BASE_URL}/{PBS_RELEASE_TAG}/{self.pbs_archive_name}"
+        vacpack_mod = import_optional("vacpack")
+        if vacpack_mod is not None:
+            pin = vacpack_mod.resolve_pbs_pin(vacpack_mod.resolve_target(self.rust_triple), self.python_version)
+            return str(pin.url)
+        full_ver = _PATCH_VERSIONS.get(self.python_version, "3.12.13")
+        ft_suffix = "-freethreaded" if self.is_freethreaded else ""
+        return (
+            f"{PBS_BASE_URL}/{PBS_RELEASE_TAG}/"
+            f"cpython-{full_ver}%2B{PBS_RELEASE_TAG}-{self.rust_triple}{ft_suffix}-install_only_stripped.tar.gz"
+        )
 
     @property
     def python_executable(self) -> str:
@@ -153,7 +183,7 @@ class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
         cls._validate_python_version(python_version)
         if not target or target in {"host", "native"}:
             return cls.detect_host(python_version=python_version)
-        entry = KNOWN_TARGETS.get(target)
+        entry = KNOWN_TARGETS.get(target.strip().lower())
         if entry is None:
             msg = f"Unsupported build target specification: {target}"
             raise ValueError(msg)

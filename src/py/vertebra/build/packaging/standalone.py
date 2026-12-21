@@ -90,7 +90,8 @@ _ENTRY_PROBE = (
     "import sys\n\n\n"
     f"{_ZERO_ARGUMENT_PREDICATE}\n\n"
     "app_dir = os.getcwd()\n"
-    'sys.path[:0] = [app_dir, os.path.join(os.path.dirname(app_dir), "site-packages")]\n'
+    'extra_site = os.environ.get("VERTEBRA_PROBE_SITE_PACKAGES") or os.path.join(os.path.dirname(app_dir), "site-packages")\n'
+    "sys.path[:0] = [app_dir, extra_site]\n"
     "target = getattr(importlib.import_module(sys.argv[1]), sys.argv[2])\n"
     "runner = None if inspect.isclass(target) else getattr(target, 'run', None)\n"
     "command = _accepts_zero_positional_args(target) or _accepts_zero_positional_args(runner)\n"
@@ -969,16 +970,209 @@ def _install_wheels(stage: Path, scratch: Path, wheelhouse: Path, requirements: 
     _run_checked(args, "Unable to install pinned offline wheels", env=_clean_env())
 
 
-def _probe_entry_kind(stage: Path, module: str, attribute: str) -> EntryKind:
+def _is_vertebra_repo_root(project_root: Path) -> bool:
+    """Return True when ``project_root`` is Vertebra's own framework source repository."""
+    return (project_root / "src" / "rs" / "vertebra-core").exists() and (
+        project_root / "src" / "py" / "vertebra"
+    ).exists()
+
+
+def _stage_app_tree(
+    project_dir: Path,
+    dest_app_dir: Path,
+    *,
+    include_agent_skills: bool,
+    excluded: set[Path] | None = None,
+    strict_no_symlinks: bool = False,
+) -> bool:
+    """Copy project sources and optional ``.agents/skills`` into ``dest_app_dir``."""
+    project_root = project_dir.resolve()
+    if not project_root.exists():
+        msg = f"Project directory does not exist: {project_root}"
+        raise FileNotFoundError(msg)
+    if include_agent_skills and _is_vertebra_repo_root(project_root):
+        msg = "Refusing to bundle Vertebra repository's own .agents/skills into an application distribution."
+        raise ValueError(msg)
+    dest_app_dir.mkdir(parents=True, exist_ok=True)
+    ignored = excluded or set()
+    patterns = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".pytest_cache", "node_modules", "target")
+
+    def ignore_tree(path: str, names: list[str]) -> set[str]:
+        return set(patterns(path, names)) | {name for name in names if Path(path) / name in ignored}
+
+    for child in sorted(project_root.iterdir()):
+        if child.name in _EXCLUDED_DIRS or child.name.startswith(".") or child in ignored:
+            continue
+        if strict_no_symlinks and child.is_symlink():
+            raise ValueError(f"Sidecar application source contains a symbolic link: {child.name}")
+        dest = dest_app_dir / child.name
+        if child.is_dir():
+            shutil.copytree(child, dest, symlinks=strict_no_symlinks, ignore=ignore_tree)
+        elif child.suffix in {".py", ".toml", ".json", ".lock"}:
+            shutil.copy2(child, dest)
+
+    agent_skills_staged = False
+    if include_agent_skills:
+        skills_src = project_root / ".agents" / "skills"
+        if skills_src.is_dir():
+            if strict_no_symlinks and (skills_src.is_symlink() or not skills_src.resolve().is_relative_to(project_root)):
+                raise ValueError("Sidecar application skills must be stored inside the project")
+            skills_dest = dest_app_dir / ".agents" / "skills"
+            skills_dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(
+                skills_src,
+                skills_dest,
+                symlinks=strict_no_symlinks,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"),
+            )
+            agent_skills_staged = True
+    if strict_no_symlinks:
+        for path in dest_app_dir.rglob("*"):
+            if path.is_symlink():
+                raise ValueError(
+                    f"Sidecar application source contains a symbolic link: {path.relative_to(dest_app_dir)}"
+                )
+    return agent_skills_staged
+
+
+def _relocate_server_binary(
+    server_path: Path,
+    python_lib_dir: Path,
+    target: BuildTarget,
+    *,
+    expected_sha256: str | None = None,
+) -> str | None:
+    """Verify optional SHA-256 and relocate macOS ``libpython`` linkage for a staged ``vertebra-server``."""
+    if expected_sha256 is not None:
+        _require_digest(server_path, expected_sha256, "Vertebra server")
+    if target.os_name != "darwin" or not python_lib_dir.is_dir():
+        return None
+    if shutil.which("otool") is None or shutil.which("install_name_tool") is None:
+        return None
+    with server_path.open("rb") as stream:
+        magic = stream.read(4)
+    if magic not in {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}:
+        return None
+    inspected = _run_checked(["otool", "-L", str(server_path)], "Unable to inspect the Vertebra server executable")
+    dependencies = [line.strip().split(" (", 1)[0] for line in inspected.splitlines()[1:]]
+    python_deps = [(entry, Path(entry).name) for entry in dependencies if Path(entry).name.startswith("libpython")]
+    if not python_deps:
+        return None
+    dependency, library = python_deps[0]
+    if not (python_lib_dir / library).is_file():
+        return None
+    expected = f"@loader_path/../python/lib/{library}"
+    if dependency != expected:
+        _run_checked(
+            ["install_name_tool", "-change", dependency, expected, str(server_path)],
+            "Unable to relocate the Vertebra server to its bundled libpython",
+        )
+        if shutil.which("codesign") is not None:
+            _run_checked(["codesign", "--force", "--sign", "-", str(server_path)], "Unable to sign the relocated server")
+    return library
+
+
+def _render_onefile_bootstrap(
+    entrypoint: str,
+    *,
+    entry_kind: EntryKind,
+    target: BuildTarget,
+    has_app_dir: bool = True,
+    server_binary_rel: str | None = _RUNTIME_SERVER,
+) -> str:
+    """Render the ``__main__.py`` bootstrap for a vacpack-staged Vertebra bundle."""
+    module_name, _, attr_name = entrypoint.partition(":")
+    attribute = attr_name or "app"
+    server_rel = server_binary_rel or ("bin/vertebra-server.exe" if target.os_name == "windows" else _RUNTIME_SERVER)
+    python_rel = "python/python.exe" if target.os_name == "windows" else "python/bin/python3"
+    app_line = '    app_dir = os.path.join(root, "app")\n' if has_app_dir else "    app_dir = root\n"
+    footer = '\n\nif __name__ == "__main__":\n    sys.exit(main())\n'
+    if entry_kind == "server":
+        exec_block = (
+            "    if sys.platform == 'win32':\n"
+            "        import subprocess\n"
+            "        return subprocess.run([server, *sys.argv[1:]], env=env, check=False).returncode\n"
+            "    os.execve(server, [server, *sys.argv[1:]], env)\n"
+        )
+        return (
+            '"""Auto-generated Vertebra onefile server bootstrap."""\n\n'
+            "import os\n"
+            "import sys\n\n\n"
+            "def main() -> int:\n"
+            "    root = os.path.dirname(os.path.abspath(__file__))\n"
+            f"{app_line}"
+            f"    server = os.path.join(root, {server_rel!r})\n"
+            "    if not os.path.isfile(server):\n"
+            '        sys.stderr.write("vertebra-server binary not found\\n")\n'
+            "        return 1\n"
+            '    python_root = os.path.join(root, "python")\n'
+            "    env = os.environ.copy()\n"
+            '    env["PYTHONHOME"] = python_root\n'
+            '    env["PYTHONNOUSERSITE"] = "1"\n'
+            f'    env["VERTEBRA_PYTHON_BIN"] = os.path.join(root, {python_rel!r})\n'
+            '    if sys.platform == "darwin":\n'
+            '        env["DYLD_LIBRARY_PATH"] = os.path.join(python_root, "lib")\n'
+            '    elif sys.platform != "win32":\n'
+            '        env["LD_LIBRARY_PATH"] = os.path.join(python_root, "lib")\n'
+            f'    env["VERTEBRA_APP"] = {f"{module_name}:{attribute}"!r}\n'
+            '    env["VERTEBRA_APP_ROOT"] = app_dir\n'
+            '    env["VERTEBRA_SERVER_BINARY"] = server\n'
+            '    existing_py_path = env.get("PYTHONPATH", "")\n'
+            '    env["PYTHONPATH"] = f"{app_dir}{os.pathsep}{existing_py_path}" if existing_py_path else app_dir\n'
+            "    os.chdir(app_dir)\n"
+            f"{exec_block}"
+            f"{footer}"
+        )
+    return (
+        '"""Auto-generated Vertebra onefile command bootstrap."""\n\n'
+        "import importlib\n"
+        "import inspect\n"
+        "import os\n"
+        "import sys\n\n\n"
+        f"{_ZERO_ARGUMENT_PREDICATE}\n\n"
+        "def main() -> int:\n"
+        "    root = os.path.dirname(os.path.abspath(__file__))\n"
+        f"{app_line}"
+        f"    server = os.path.join(root, {server_rel!r})\n"
+        '    os.environ["VERTEBRA_APP_ROOT"] = app_dir\n'
+        "    if os.path.isfile(server):\n"
+        '        os.environ["VERTEBRA_SERVER_BINARY"] = server\n'
+        "    os.chdir(app_dir)\n"
+        "    if app_dir not in sys.path:\n"
+        "        sys.path.insert(0, app_dir)\n"
+        f"    target = getattr(importlib.import_module({module_name!r}), {attribute!r})\n"
+        "    if _accepts_zero_positional_args(target):\n"
+        "        ret = target()\n"
+        "        return ret if isinstance(ret, int) else 0\n"
+        "    runner = None if inspect.isclass(target) else getattr(target, 'run', None)\n"
+        "    if _accepts_zero_positional_args(runner):\n"
+        "        ret = runner()\n"
+        "        return ret if isinstance(ret, int) else 0\n"
+        '    sys.stderr.write("Entrypoint is not a zero-argument command\\n")\n'
+        "    return 1\n"
+        f"{footer}"
+    )
+
+
+def _probe_entry_kind(
+    stage: Path,
+    module: str,
+    attribute: str,
+    *,
+    python_exe: Path | None = None,
+    site_packages: Path | None = None,
+) -> EntryKind:
     """Import the staged entry once with the staged interpreter and classify it.
 
     The probe runs in ``app/`` of the stage with a clean environment and no arguments, so import side
     effects happen once on the build host.
 
     Args:
-        stage: Sidecar stage root with the application and site-packages installed.
+        stage: Stage root with the application and site-packages installed.
         module: Entry module name.
         attribute: Entry attribute name.
+        python_exe: Optional explicit staged Python executable path.
+        site_packages: Optional explicit staged site-packages directory.
 
     Returns:
         ``command`` when the entry or its ``run`` is a zero-argument callable, else ``server``.
@@ -988,11 +1182,16 @@ def _probe_entry_kind(stage: Path, module: str, attribute: str) -> EntryKind:
     """
     spec = f"{module}:{attribute}"
     hint = "Pass --entry-kind server or --entry-kind command."
+    exe = python_exe or (stage / _RUNTIME_PYTHON)
+    env = _clean_env()
+    if site_packages is not None:
+        env["VERTEBRA_PROBE_SITE_PACKAGES"] = str(site_packages)
+    work_dir = stage / "app" if (stage / "app").is_dir() else stage
     try:
         result = subprocess.run(
-            [str(stage / _RUNTIME_PYTHON), "-I", "-S", "-B", "-c", _ENTRY_PROBE, module, attribute],
-            cwd=stage / "app",
-            env=_clean_env(),
+            [str(exe), "-I", "-S", "-B", "-c", _ENTRY_PROBE, module, attribute],
+            cwd=work_dir,
+            env=env,
             check=False,
             capture_output=True,
             text=True,

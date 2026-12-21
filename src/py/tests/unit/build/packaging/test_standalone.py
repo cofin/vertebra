@@ -171,14 +171,19 @@ def test_build_target_python_315_musl_and_version_validation() -> None:
     assert py315.rust_triple == "x86_64-unknown-linux-musl"
     assert py315.libc == "musl"
     assert py315.is_freethreaded is False
-    assert "cpython-3.15.0+" in py315.pbs_archive_name
+    assert "cpython-3.15." in py315.pbs_archive_name
+    assert py315.to_vacpack_target().target_triple == "x86_64-unknown-linux-musl"
 
     py315t = BuildTarget.resolve("linux-aarch64-musl", python_version="3.15t")
     assert py315t.rust_triple == "aarch64-unknown-linux-musl"
     assert py315t.libc == "musl"
     assert py315t.is_freethreaded is True
-    assert "cpython-3.15.0+" in py315t.pbs_archive_name
-    assert "freethreaded+pgo+lto" in py315t.pbs_archive_name
+    assert "cpython-3.15." in py315t.pbs_archive_name
+    assert "freethreaded" in py315t.pbs_archive_name
+
+    win_arm = BuildTarget.resolve("windows-arm64", python_version="3.13")
+    assert win_arm.rust_triple == "aarch64-pc-windows-msvc"
+    assert win_arm.to_vacpack_target().target_triple == "aarch64-pc-windows-msvc"
 
     with pytest.raises(ValueError, match="Unsupported Python runtime version"):
         BuildTarget.resolve("linux-x86_64", python_version="3.11")
