@@ -9,6 +9,11 @@ on:
         description: Also build macOS x86_64 (Intel) wheels alongside arm64
         type: boolean
         default: false
+      publish_release_tag:
+        description: Optional existing GitHub Release tag (e.g. v0.12.0) to publish directly to PyPI without rebuilding
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -16,6 +21,7 @@ permissions:
 jobs:
   validate_release_manifest:
     name: Validate release manifest
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release_tag == '' }}
     runs-on: ubuntu-slim
     timeout-minutes: 10
     steps:
@@ -735,14 +741,20 @@ jobs:
   approve_release:
     name: Approve release
     needs: [verify_dists]
-    if: github.event_name == 'release'
+    if: >-
+      ${{
+        always() && !cancelled() && (
+          (github.event_name == 'release' && needs.verify_dists.result == 'success') ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != '')
+        )
+      }}
     runs-on: ubuntu-slim
     timeout-minutes: 15
     environment: release
     steps:
       - name: Confirm release approval
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.publish_release_tag }}
         run: echo "Release ${RELEASE_TAG} approved for publishing."
 
   upload_release:
@@ -815,8 +827,14 @@ jobs:
   upload_pypi:
     name: Publish vertebra-${{ matrix.package }} to PyPI
     needs: [verify_dists, approve_release]
-    if: github.event_name == 'release'
-    runs-on: ubuntu-slim
+    if: >-
+      ${{
+        always() && !cancelled() && needs.approve_release.result == 'success' && (
+          (github.event_name == 'release' && needs.verify_dists.result == 'success') ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != '')
+        )
+      }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -845,18 +863,110 @@ jobs:
       name: pypi
       url: https://pypi.org/p/vertebra-${{ matrix.package }}
     permissions:
+      contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v8
+      - if: github.event_name == 'release'
+        uses: actions/download-artifact@v8
         with:
           pattern: cibw-wheels-*
           path: wheels
           merge-multiple: true
 
-      - uses: actions/download-artifact@v8
+      - if: github.event_name == 'release'
+        uses: actions/download-artifact@v8
         with:
           name: cibw-sdist
           path: sdist
+
+      - name: Download and verify GitHub Release assets
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGE: ${{ matrix.package }}
+          RELEASE_TAG: ${{ inputs.publish_release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid publish_release_tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          tag="${RELEASE_TAG#v}"
+          rm -rf release-assets wheels sdist
+          mkdir -p release-assets wheels sdist
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir release-assets \
+            --pattern "vertebra-${tag}-*.tar.gz" \
+            --pattern "vertebra-${tag}-SHA256SUMS.txt"
+          python3 - <<'PY'
+          import fnmatch
+          import hashlib
+          import os
+          import pathlib
+          import shutil
+          import sys
+          import tarfile
+
+          pkg = os.environ["PACKAGE"]
+          tag = os.environ["RELEASE_TAG"].removeprefix("v")
+          assets = pathlib.Path("release-assets")
+          sums_path = assets / f"vertebra-{tag}-SHA256SUMS.txt"
+          if not sums_path.is_file():
+              sys.exit(f"Missing checksum file: {sums_path}")
+
+          expected: dict[str, str] = {}
+          for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+              line = raw_line.strip()
+              if not line:
+                  continue
+              digest, name = line.split(None, 1)
+              expected[name.lstrip("*")] = digest.lower()
+
+          wheel_pat = f"vertebra_{pkg}-*.whl"
+          sdist_pats = (f"vertebra_{pkg}-*.tar.gz", f"vertebra-{pkg}-*.tar.gz")
+          wheel_archives = sorted(assets.glob(f"vertebra-{tag}-wheels-*.tar.gz"))
+          sdist_archive = assets / f"vertebra-{tag}-sdists.tar.gz"
+          if not wheel_archives or not sdist_archive.is_file():
+              sys.exit(f"Missing release tarballs in {assets}")
+
+          extracted: set[str] = set()
+          for archive_path, dest_dir, patterns in [
+              *((p, pathlib.Path("wheels"), (wheel_pat,)) for p in wheel_archives),
+              (sdist_archive, pathlib.Path("sdist"), sdist_pats),
+          ]:
+              with tarfile.open(archive_path, "r:gz") as tf:
+                  for member in tf.getmembers():
+                      if not member.isfile() or "/" in member.name or "\\" in member.name or member.name in {".", ".."}:
+                          continue
+                      if not any(fnmatch.fnmatch(member.name, pat) for pat in patterns):
+                          continue
+                      if member.name not in expected:
+                          sys.exit(f"Archive member missing from SHA256SUMS.txt: {member.name}")
+                      src = tf.extractfile(member)
+                      if src is None:
+                          sys.exit(f"Unable to read archive member: {member.name}")
+                      dest = dest_dir / member.name
+                      hasher = hashlib.sha256()
+                      with src, dest.open("wb") as out:
+                          while chunk := src.read(1024 * 1024):
+                              hasher.update(chunk)
+                              out.write(chunk)
+                      actual = hasher.hexdigest()
+                      if actual != expected[member.name]:
+                          sys.exit(f"SHA-256 mismatch for {member.name}: expected {expected[member.name]}, got {actual}")
+                      extracted.add(member.name)
+
+          expected_pkg = {
+              name
+              for name in expected
+              if fnmatch.fnmatch(name, wheel_pat) or any(fnmatch.fnmatch(name, pat) for pat in sdist_pats)
+          }
+          if not expected_pkg or extracted != expected_pkg:
+              missing = sorted(expected_pkg - extracted)
+              sys.exit(f"Incomplete extraction for vertebra-{pkg}: expected {len(expected_pkg)}, got {len(extracted)}, missing {missing}")
+          shutil.rmtree(assets)
+          PY
 
       - name: Stage package wheels and sdist
         env:

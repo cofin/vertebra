@@ -898,3 +898,22 @@ def test_release_workflow_owns_release_environment_and_linux_server_python_overr
         entry["select"]: entry["config-settings"]["maturin.build-args"] for entry in overrides if "select" in entry
     }
     assert override_map == {f"{abi}-manylinux*": f"--interpreter=/tmp/cibw-shared-py/{abi}" for abi in abis}
+
+    for wf_path in sorted(workflows_dir.glob("*.y*ml")):
+        data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        for job_id, job in data.get("jobs", {}).items():
+            if job.get("runs-on") == "ubuntu-slim":
+                uses = [str(step.get("uses", "")) for step in job.get("steps", [])]
+                assert not any(ref.startswith("pypa/gh-action-pypi-publish@") for ref in uses), (
+                    f"{wf_path.name}:{job_id} uses gh-action-pypi-publish on ubuntu-slim without Docker"
+                )
+
+    upload_pypi = release_wf["jobs"]["upload_pypi"]
+    assert upload_pypi["runs-on"] == "ubuntu-latest"
+    on_block = release_wf.get("on", release_wf.get(True, {}))
+    dispatch_inputs = on_block["workflow_dispatch"]["inputs"]
+    assert dispatch_inputs["publish_release_tag"]["type"] == "string"
+    assert dispatch_inputs["publish_release_tag"]["default"] == ""
+    assert "publish_release_tag" in str(release_wf["jobs"]["approve_release"]["if"])
+    assert "publish_release_tag" in str(upload_pypi["if"])
+    assert release_wf["jobs"]["upload_release"]["if"] == "github.event_name == 'release'"
