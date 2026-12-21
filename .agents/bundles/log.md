@@ -1,7 +1,14 @@
 # Bundle Activity Log
 
+## 2026-12-21
+
+- 2026-12-21 `archive`: stacked-pr-review-cleanup (Stacked PR review, performance, and cleanup plan) - 17 task(s) closed; removed from specs/.
+- 2026-12-21 `learn`: Synced IPC, PyO3 runtime, and database driver knowledge chapters and review skills at `da104da7a` for `SpscRing::publish_cursor` on `x86_64`, post-publish `mark_tier_active` ordering, Windows `Notifier` Win32 Event semantics, fallback-loop `LoopCloseHook` cleanup, 3.15t xdist warning imports, 3.13 `uvloop` eager task factories, and SQL conformance pipeline and Sybase Arrow coverage.
+- 2026-12-21 `sync`: Closed 0 task(s), recorded 1 commit(s), freed 0 claim(s), updated 2 file(s).
+
 ## 2026-12-20
 
+- 2026-12-20 `sync`: Closed 0 task(s), recorded 8 commit(s), freed 1 claim(s), updated 1 file(s).
 - 2026-12-20 `learn`: Synced knowledge chapters, product tech stack, skills, and `AGENTS.md` with PR #627 fixes and caveats at `712f80c60`. Fixed three relocated `repo:` symbol citations, updated `@vertebra/client` export counts to 24, corrected `WireQuery` crate count to 10, removed the nonexistent `guards` Criterion entry, and recorded runtime, driver, broker, cache, extension, agent, WASM, and TypeScript client caveats in owning limitation chapters.
 - 2026-12-20 `spec`: Created stacked-pr-review-cleanup (Stacked PR review, performance, and cleanup plan).
 - 2026-12-20 `archive`: stacked-pr-ci-and-performance-recovery (Stacked PR remediation and performance recovery) - 17 task(s) closed; removed from specs/.
