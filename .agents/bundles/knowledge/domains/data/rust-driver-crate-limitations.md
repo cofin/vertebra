@@ -33,7 +33,7 @@ sources:
     title: Workspace rustls aws_lc_rs feature and pinned dependency manifests
   - id: cargo-lock
     resource: repo:src/rs/Cargo.lock
-    title: Pinned rustls 0.23.49, aws-lc-rs 1.20.0, mongodb 3.10.2, and justybase-db2 versions
+    title: Pinned rustls 0.23.49, aws-lc-rs 1.20.0, mongodb 3.11.0, and justybase-db2 versions
   - id: core-tls
     resource: repo:src/rs/vertebra-core/src/tls.rs::TlsProfile
     title: TlsProfile protocol versions and Strict key exchange group selection
@@ -517,7 +517,7 @@ sources:
   - `DEFAULT_KX_GROUPS` in `rustls-0.23.49/src/crypto/aws_lc_rs/mod.rs` is `[X25519MLKEM768, SECP384R1, X25519, SECP256R1]` and excludes `SECP384R1MLKEM1024` [^cargo-lock].
   - Upstream `NamedGroup::post_quantum_secure(&self)` in `rustls-0.23.49/src/msgs/enums.rs` omits `Self::secp384r1MLKEM1024`, even though `NamedGroup::rank()` in the same file ranks `secp384r1MLKEM1024` at `0` alongside the other post-quantum groups.
   - `SECP384R1MLKEM1024` pairs `SECP384R1` with `MLKEM1024` using `post_quantum_first: false` (`rustls-0.23.49/src/crypto/aws_lc_rs/pq/mod.rs`). Under `Hybrid::fips()` (`rustls-0.23.49/src/crypto/aws_lc_rs/pq/hybrid.rs`), FIPS status checks `classical.fips()` whenever `post_quantum_first` is `false`.
-- **Upstream `mongodb 3.10.2` and `bson 3.1.0`**: `Cargo.lock` pins `mongodb = "=3.10.2"` (`rustls-tls-aws-lc`, `dns-resolver`, `compat-3-3-0`, `bson-3`) and `bson = "=3.1.0"` [^cargo-lock]. `mongodb 3.10.2` constructs `rustls::ClientConfig` internally without protocol or key-exchange hooks, so `tls_profile="strict"` is rejected, and `tls_allow_invalid_hostnames=True` is unsupported under `rustls` [^mongo-config]. BSON limits objects to `16 MiB` and nesting depth to `128`, and BSON `DateTime` truncates Python `datetime` microseconds to milliseconds [^mongo-bson-encode].
+- **Upstream `mongodb 3.11.0` and `bson 3.1.0`**: `Cargo.lock` pins `mongodb = "=3.11.0"` (`rustls-tls-aws-lc`, `dns-resolver`, `compat-3-3-0`, `bson-3`) and `bson = "=3.1.0"` [^cargo-lock]. `mongodb 3.11.0` constructs `rustls::ClientConfig` internally without protocol or key-exchange hooks, so `tls_profile="strict"` is rejected, and `tls_allow_invalid_hostnames=True` is unsupported under `rustls` [^mongo-config]. BSON limits objects to `16 MiB` and nesting depth to `128`, and BSON `DateTime` truncates Python `datetime` microseconds to milliseconds [^mongo-bson-encode].
 - **Upstream `justybase-db2 = "=0.1.0-alpha.3"`**: `vertebra-db2` rejects explicit port `50000` with TLS because upstream `justybase-db2` rewrites `50000` to `50001` under `use_ssl` [^cargo-lock] [^db2-config].
 - **Spanner service limits**: `MAX_MUTATION_CELLS_PER_BATCH = 80_000`, and `SpannerReadWriteTx` sets `max_decoding_message_size(usize::MAX)` on `tonic` [^spanner-client] [^spanner-rw-tx].
 - **BigQuery Storage Write limit**: `MAX_APPEND_ROWS_CHUNK_BYTES = 9 MiB` with `APPEND_ROWS_FRAME_HEADROOM_BYTES = 64 KiB` [^bq-arrow].
@@ -541,7 +541,7 @@ sources:
 - [GCP BigQuery and Spanner Drivers](gcp-bigquery-and-spanner-drivers.md)
 
 [^cargo-toml]: `src/rs/Cargo.toml`: Workspace `rustls` `aws_lc_rs` feature and dependency pins.
-[^cargo-lock]: `src/rs/Cargo.lock`: Pinned `rustls 0.23.49`, `aws-lc-rs 1.20.0`, `mongodb 3.10.2`, `bson 3.1.0`, and `justybase-db2 0.1.0-alpha.3`.
+[^cargo-lock]: `src/rs/Cargo.lock`: Pinned `rustls 0.23.49`, `aws-lc-rs 1.20.0`, `mongodb 3.11.0`, `bson 3.1.0`, and `justybase-db2 0.1.0-alpha.3`.
 [^core-tls]: `src/rs/vertebra-core/src/tls.rs::TlsProfile`: `TlsProfile` protocol versions and `Strict` key exchange groups.
 [^spanner-client]: `src/rs/vertebra-spanner/src/client.rs::validate_spanner_config`: Spanner channel pool, admin endpoint derivation, DDL polling, and `ca_pem` scoping.
 [^spanner-rw-tx]: `src/rs/vertebra-spanner/src/rw_tx.rs::SpannerReadWriteTx`: Spanner read-write transaction channel, precommit retries, and `PartialResultDecoder`.

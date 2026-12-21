@@ -225,7 +225,7 @@ jobs:
           save-cache: false
 
       - name: Build slim core wheels
-        uses: pypa/cibuildwheel@v4.3.5
+        uses: pypa/cibuildwheel@v4.4.0
         with:
           package-dir: .
           output-dir: wheelhouse
@@ -238,7 +238,7 @@ jobs:
             print(module.__file__)"
 
       - name: Build server wheels
-        uses: pypa/cibuildwheel@v4.3.5
+        uses: pypa/cibuildwheel@v4.4.0
         with:
           package-dir: src/rs/vertebra-http
           output-dir: wheelhouse
@@ -448,7 +448,7 @@ jobs:
         run: cargo check --manifest-path src/rs/Cargo.toml -p vertebra-db -p vertebra-postgres --all-targets
 
       - name: Build ${{ matrix.group.p1_name }} wheels
-        uses: pypa/cibuildwheel@v4.3.5
+        uses: pypa/cibuildwheel@v4.4.0
         with:
           package-dir: ${{ matrix.group.p1_path }}
           output-dir: wheelhouse
@@ -460,7 +460,7 @@ jobs:
 
       - name: Build ${{ matrix.group.p2_name }} wheels
         if: matrix.group.p2_name != ''
-        uses: pypa/cibuildwheel@v4.3.5
+        uses: pypa/cibuildwheel@v4.4.0
         with:
           package-dir: ${{ matrix.group.p2_path }}
           output-dir: wheelhouse
@@ -472,7 +472,7 @@ jobs:
 
       - name: Build ${{ matrix.group.p3_name }} wheels
         if: matrix.group.p3_name != ''
-        uses: pypa/cibuildwheel@v4.3.5
+        uses: pypa/cibuildwheel@v4.4.0
         with:
           package-dir: ${{ matrix.group.p3_path }}
           output-dir: wheelhouse
@@ -484,7 +484,7 @@ jobs:
 
       - name: Build ${{ matrix.group.p4_name }} wheels
         if: matrix.group.p4_name != ''
-        uses: pypa/cibuildwheel@v4.3.5
+        uses: pypa/cibuildwheel@v4.4.0
         with:
           package-dir: ${{ matrix.group.p4_path }}
           output-dir: wheelhouse
