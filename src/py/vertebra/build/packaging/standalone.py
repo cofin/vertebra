@@ -387,7 +387,6 @@ def _stage_app_tree(
     *,
     include_agent_skills: bool,
     excluded: set[Path] | None = None,
-    strict_no_symlinks: bool = False,
 ) -> bool:
     """Copy project sources and optional ``.agents/skills`` into ``dest_app_dir``."""
     project_root = project_dir.resolve()
@@ -407,11 +406,9 @@ def _stage_app_tree(
     for child in sorted(project_root.iterdir()):
         if child.name in _EXCLUDED_DIRS or child.name.startswith(".") or child in ignored:
             continue
-        if strict_no_symlinks and child.is_symlink():
-            raise ValueError(f"Sidecar application source contains a symbolic link: {child.name}")
         dest = dest_app_dir / child.name
         if child.is_dir():
-            shutil.copytree(child, dest, symlinks=strict_no_symlinks, ignore=ignore_tree)
+            shutil.copytree(child, dest, symlinks=False, ignore=ignore_tree)
         elif child.suffix in {".py", ".toml", ".json", ".lock"}:
             shutil.copy2(child, dest)
 
@@ -419,25 +416,15 @@ def _stage_app_tree(
     if include_agent_skills:
         skills_src = project_root / ".agents" / "skills"
         if skills_src.is_dir():
-            if strict_no_symlinks and (
-                skills_src.is_symlink() or not skills_src.resolve().is_relative_to(project_root)
-            ):
-                raise ValueError("Sidecar application skills must be stored inside the project")
             skills_dest = dest_app_dir / ".agents" / "skills"
             skills_dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(
                 skills_src,
                 skills_dest,
-                symlinks=strict_no_symlinks,
+                symlinks=False,
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"),
             )
             agent_skills_staged = True
-    if strict_no_symlinks:
-        for path in dest_app_dir.rglob("*"):
-            if path.is_symlink():
-                raise ValueError(
-                    f"Sidecar application source contains a symbolic link: {path.relative_to(dest_app_dir)}"
-                )
     return agent_skills_staged
 
 

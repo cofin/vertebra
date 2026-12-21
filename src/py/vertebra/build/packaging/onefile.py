@@ -305,7 +305,7 @@ class OnefileBuilder:
                 project=project_table,
             )
 
-        python_cfg = self._resolve_python_config(vacpack_mod, vac_target, base_cfg)
+        python_cfg = self._resolve_python_config(vacpack_mod, base_cfg)
         wheels_dir = (
             (cfg.wheelhouse.resolve(),)
             if cfg.wheelhouse is not None
@@ -418,8 +418,7 @@ class OnefileBuilder:
         )
         return pack_cfg, plugin
 
-    def _resolve_python_config(self, vacpack_mod: Any, vac_target: Any, base_cfg: Any) -> Any:
-        _ = vac_target
+    def _resolve_python_config(self, vacpack_mod: Any, base_cfg: Any) -> Any:
         cfg = self._config
         if cfg.runtime_archive is not None:
             return vacpack_mod.PythonConfig(

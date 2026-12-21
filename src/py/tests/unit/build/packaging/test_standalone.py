@@ -1,6 +1,5 @@
 """Unit tests for vertebra.build.packaging targets, StandaloneBuilder, and vtb build CLI flags."""
 
-import hashlib
 import io
 import os
 import subprocess
@@ -890,36 +889,6 @@ def _make_target(
         python_version=python_version,
         rust_triple=triple,
     )
-
-
-def _sha256_bytes(data: bytes) -> str:
-    """Return hex SHA-256 digest of bytes."""
-    return hashlib.sha256(data).hexdigest()
-
-
-def _make_runtime_tar(
-    archive_path: Path,
-    entries: list[tuple[str, bytes | str | None, str]],
-) -> str:
-    """Write a tar archive with explicit member kinds and return its SHA-256 hex digest."""
-    with tarfile.open(archive_path, "w") as tar:
-        for name, content, kind in entries:
-            info = tarfile.TarInfo(name=name)
-            if kind == "dir":
-                info.type = tarfile.DIRTYPE
-                tar.addfile(info)
-            elif kind == "sym":
-                info.type = tarfile.SYMTYPE
-                info.linkname = str(content or "")
-                tar.addfile(info)
-            elif kind == "fifo":
-                info.type = tarfile.FIFOTYPE
-                tar.addfile(info)
-            else:
-                raw = content.encode("utf-8") if isinstance(content, str) else (content or b"")
-                info.size = len(raw)
-                tar.addfile(info, io.BytesIO(raw))
-    return _sha256_bytes(archive_path.read_bytes())
 
 
 def test_standalone_freethreaded_wheel_and_lockfile_detection(tmp_path: Path) -> None:

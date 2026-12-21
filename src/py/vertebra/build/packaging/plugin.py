@@ -78,7 +78,7 @@ class PackagingPlugin:
         self.profile = profile
 
     def configure(self, config: Any) -> Any:
-        """Validate safety guards and ensure ``app`` is on ``python_path`` when staging loose sources."""
+        """Validate packaging safety guards before staging."""
         project = self.project_dir or getattr(config, "project", None)
         if self.include_agent_skills and project is not None and _is_vertebra_repo_root(Path(project).resolve()):
             msg = "Refusing to bundle Vertebra repository's own .agents/skills into an application distribution."
@@ -445,9 +445,9 @@ def _require_digest(path: Path, expected: str, label: str) -> None:
         raise ValueError(f"{label} SHA-256 digest mismatch")
 
 
-def _run_checked(command: list[str], label: str, *, env: dict[str, str] | None = None) -> str:
+def _run_checked(command: list[str], label: str) -> str:
     try:
-        result = subprocess.run(command, check=False, capture_output=True, text=True, env=env)
+        result = subprocess.run(command, check=False, capture_output=True, text=True)
     except OSError as exc:
         raise ValueError(f"{label}: {exc}") from exc
     if result.returncode:

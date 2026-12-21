@@ -33,9 +33,13 @@ def test_tauri_sidecar_filename_uses_canonical_target_triple_across_all_8_target
     )
     assert OnefileBuilder.tauri_sidecar_filename("sample-app", linux) == "sample-app-x86_64-unknown-linux-gnu"
 
-    for name in ("", ".", "..", "../unsafe", "unsafe/name", "C:\\unsafe", "--bad", "nul"):
-        with pytest.raises(ValueError, match=r"basename|project name|reserved"):
-            OnefileBuilder.tauri_sidecar_filename(name, windows_x64)
+
+@pytest.mark.parametrize("name", ["", ".", "..", "../unsafe", "unsafe/name", "C:\\unsafe", "--bad", "nul"])
+def test_tauri_sidecar_filename_rejects_unsafe_project_names(name: str) -> None:
+    """Reject unsafe, traversal, flag-like, and Windows-reserved sidecar project names."""
+    windows_x64 = BuildTarget.resolve("windows-x64")
+    with pytest.raises(ValueError, match=r"basename|project name|reserved"):
+        OnefileBuilder.tauri_sidecar_filename(name, windows_x64)
 
 
 def test_tauri_sidecar_cli_flag_validation(tmp_path: Path) -> None:
