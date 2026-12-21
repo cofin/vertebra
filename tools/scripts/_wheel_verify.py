@@ -142,7 +142,7 @@ def build_dist(repo_root: Path, package_dir: Path, out_dir: Path, *, kind: str) 
 def verify_slim_core_wheel(wheel_path: Path) -> None:
     """Assert slim ``vertebra-core`` ships core data extensions, omits server trees, and pins only core deps."""
     with zipfile.ZipFile(wheel_path) as zf:
-        names = zf.namelist()
+        names = _wheel_file_names(zf)
 
     leaked = sorted(
         name
@@ -190,9 +190,9 @@ def verify_slim_core_wheel(wheel_path: Path) -> None:
 def verify_server_wheel(server_wheel: Path, core_wheel: Path) -> None:
     """Assert ``vertebra-server`` ships server/CLI/JS assets, pins ``vertebra-core``, and does not overlap core."""
     with zipfile.ZipFile(server_wheel) as zf:
-        server_names = zf.namelist()
+        server_names = _wheel_file_names(zf)
     with zipfile.ZipFile(core_wheel) as zf:
-        core_names = zf.namelist()
+        core_names = _wheel_file_names(zf)
 
     missing_prefixes = [
         prefix for prefix in _SERVER_REQUIRED_PREFIXES if not any(name.startswith(prefix) for name in server_names)
@@ -361,7 +361,7 @@ def verify_extension_wheel_contents(
 ) -> None:
     """Assert an optional extension wheel ships only its stub, native binary, and clean linkage."""
     with zipfile.ZipFile(wheel_path) as zf:
-        vtb_entries = sorted(name for name in zf.namelist() if name.startswith("vertebra/"))
+        vtb_entries = sorted(name for name in _wheel_file_names(zf) if name.startswith("vertebra/"))
         if stub_entry not in vtb_entries:
             msg = f"{label} wheel {wheel_path.name} is missing {stub_entry}: {vtb_entries}"
             raise RuntimeError(msg)
@@ -589,7 +589,7 @@ def verify_standalone_extension_wheel(
         raise RuntimeError(msg)
     wheel_path = wheels[-1]
     with zipfile.ZipFile(wheel_path) as zf:
-        names = zf.namelist()
+        names = _wheel_file_names(zf)
     if not any(name.startswith(extension_prefix) and name.endswith(NATIVE_SUFFIXES) for name in names):
         msg = f"No {extension_prefix} native binary found in {wheel_path.name}: {names}"
         raise RuntimeError(msg)
@@ -603,3 +603,8 @@ def verify_standalone_extension_wheel(
         msg = f"Unexpected payload files in {wheel_path.name}: {unexpected}"
         raise RuntimeError(msg)
     return wheel_path
+
+
+def _wheel_file_names(archive: zipfile.ZipFile) -> list[str]:
+    """Return non-directory member names so repacked ZIP directory entries do not trigger false overlaps."""
+    return [name for name in archive.namelist() if not name.endswith("/")]

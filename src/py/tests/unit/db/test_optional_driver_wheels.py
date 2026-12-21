@@ -1022,3 +1022,58 @@ def test_verify_server_wheel_accepts_disjoint_server_and_rejects_defects(
     server_bad = _write_wheel_archive(tmp_path / "vertebra_server-bad.whl", bad_entries)
     with pytest.raises(RuntimeError, match=expected_match):
         verify_server_wheel(server_bad, core_whl)
+
+
+def test_wheel_verifiers_ignore_zip_directory_entries(tmp_path: Path) -> None:
+    """Wheel archive verifiers ignore empty trailing-slash ZIP directory entries added by wheel repair tools."""
+    dir_entries = dict.fromkeys(
+        (
+            "vertebra/",
+            "vertebra/extensions/",
+            "vertebra/extensions/alchemy/",
+            "vertebra/extensions/broker/",
+            "vertebra/extensions/sqlalchemy/",
+            "vertebra/extensions/sqlspec/",
+        ),
+        b"",
+    )
+    core_meta = b"Metadata-Version: 2.4\nName: vertebra-core\nVersion: 0.12.0\nRequires-Dist: msgspec>=0.23.0\n"
+    core_whl = _write_wheel_archive(
+        tmp_path / "vertebra_core-0.12.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+        {**dir_entries, **_base_core_wheel_entries(metadata=core_meta)},
+    )
+    server_whl = _write_wheel_archive(
+        tmp_path / "vertebra_server-0.12.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+        {**dir_entries, **_base_server_wheel_entries(requires=("vertebra-core==0.12.0", "click>=8.1"))},
+    )
+    verify_slim_core_wheel(core_whl)
+    verify_server_wheel(server_whl, core_whl)
+
+    pg_spec = COMPANION_SPECS["postgres"]
+    pg_whl = _write_wheel_archive(
+        tmp_path / "vertebra_postgres-0.12.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+        {
+            "vertebra/": b"",
+            "vertebra/db/": b"",
+            "vertebra/db/adapters/": b"",
+            "vertebra/db/adapters/postgres/": b"",
+            pg_spec.stub_entry: b"",
+            f"{pg_spec.binary_prefix}.cpython-312-x86_64-linux-gnu.so": b"",
+        },
+    )
+    verify_companion_wheel_contents(pg_whl, package="postgres")
+
+    standalone_dir = tmp_path / "sqlite"
+    standalone_dir.mkdir()
+    _write_wheel_archive(
+        standalone_dir / "vertebra_sqlite-0.12.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+        {
+            "vertebra/": b"",
+            "vertebra/db/": b"",
+            "vertebra/db/adapters/": b"",
+            "vertebra/db/adapters/sqlite/": b"",
+            "vertebra/db/adapters/sqlite/_native.pyi": b"",
+            "vertebra/db/adapters/sqlite/_native.cpython-312-x86_64-linux-gnu.so": b"",
+        },
+    )
+    verify_standalone_package("sqlite", repo_root=_REPO_ROOT, wheel_dir=standalone_dir)
