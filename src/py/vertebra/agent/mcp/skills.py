@@ -5,13 +5,16 @@ to load and serve skill packages with SHA-256 integrity verification.
 """
 
 import hashlib
+import io
 import logging
 import math
 import mimetypes
 import os
 import re
 import stat
+import tempfile
 import threading
+import zipfile
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack
 from functools import lru_cache
@@ -30,6 +33,11 @@ from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import import_optional
 
 __all__ = [
+    "SKILL_EXPORT_MAX_ARCHIVE_BYTES",
+    "SKILL_EXPORT_MAX_DESCRIPTION_LEN",
+    "SKILL_EXPORT_MAX_FILES",
+    "SKILL_EXPORT_MAX_NAME_LEN",
+    "SKILL_EXPORT_MAX_SKILL_MD_CHARS",
     "SKILL_FILE_NAME",
     "SKILL_URI_PREFIX",
     "AsyncSkillSource",
@@ -40,7 +48,10 @@ __all__ = [
     "SkillCatalog",
     "SkillFile",
     "SkillIntegrityError",
+    "SkillZipExportEntry",
+    "SkillZipExportResult",
     "SyncSkillSource",
+    "export_skill_zips",
     "parse_skill_frontmatter",
 ]
 
@@ -48,6 +59,16 @@ _logger = logging.getLogger(__name__)
 
 SKILL_URI_PREFIX: str = "skill://"
 SKILL_FILE_NAME: str = "SKILL.md"
+SKILL_EXPORT_MAX_NAME_LEN: int = 64
+SKILL_EXPORT_MAX_DESCRIPTION_LEN: int = 1024
+SKILL_EXPORT_MAX_SKILL_MD_CHARS: int = 500_000
+SKILL_EXPORT_MAX_FILES: int = 100
+SKILL_EXPORT_MAX_ARCHIVE_BYTES: int = 1_048_576
+
+_SKILL_EXPORT_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
+_ZIP_FIXED_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
+_ZIP_FILE_MODE_ATTR = 0o644 << 16
+_EXPORT_SOURCE_MAX_SKILL_MD_BYTES = 2_097_152
 
 type SkillResourceAuthorizer = Callable[[AgentContext, str], bool | Awaitable[bool]]
 
@@ -397,10 +418,12 @@ class FilesystemSkillSource:
         base_paths: Sequence[str | Path],
         max_files_per_skill: int = 128,
         max_bytes_per_skill: int = 2_097_152,
+        exclude_skills: Sequence[str] = (),
     ) -> None:
         self.base_paths = [_resolve_skill_base_path(p) for p in base_paths]
         self.max_files_per_skill = require_positive_int(max_files_per_skill, "max_files_per_skill")
         self.max_bytes_per_skill = require_positive_int(max_bytes_per_skill, "max_bytes_per_skill")
+        self.exclude_skills: frozenset[str] = frozenset(_normalize_exclude_skills(exclude_skills))
 
     def load_skills(self) -> list[Skill]:
         """Scan directories and load skills with verified digests."""
@@ -453,7 +476,7 @@ class FilesystemSkillSource:
         raise SkillAccessError("Skill file path escapes configured root")
 
     def _load_directory(self, skill_dir: Path, root: Path) -> Skill | None:
-        if _has_symlink_ancestor(skill_dir, root):
+        if skill_dir.name in self.exclude_skills or _has_symlink_ancestor(skill_dir, root):
             return None
         skill_md = skill_dir / SKILL_FILE_NAME
         if skill_md.is_symlink():
@@ -464,6 +487,9 @@ class FilesystemSkillSource:
                 return None
             frontmatter, body = parse_skill_frontmatter(raw.decode("utf-8"))
         except (OSError, SkillAccessError, UnicodeError):
+            return None
+        skill_name = str(frontmatter.get("name") or skill_dir.name)
+        if skill_name.strip() in self.exclude_skills:
             return None
         files = {SKILL_FILE_NAME: describe_skill_file(SKILL_FILE_NAME, raw, real_path=str(skill_md))}
         directories: list[str] = []
@@ -503,7 +529,7 @@ class FilesystemSkillSource:
                 break
         raw_fm_title = frontmatter.get("title")
         return Skill(
-            name=str(frontmatter.get("name") or skill_dir.name),
+            name=skill_name,
             description=str(frontmatter.get("description") or ""),
             body=body,
             title=str(raw_fm_title) if raw_fm_title is not None else None,
@@ -537,15 +563,63 @@ class MCPSkillsConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Maximum cumulative byte budget (`2 MiB` default) allowed per skill package."""
     authorize: SkillResourceAuthorizer | None = None
     """Optional per-URI access check for the stateless Skills extension."""
+    exclude_skills: tuple[str, ...] = ()
+    """Directory names or frontmatter skill names excluded from discovery and export."""
 
     def __post_init__(self) -> None:
-        """Validate positive integer file and byte budgets."""
+        """Validate positive integer file and byte budgets and normalize excluded skill names."""
         require_positive_int(self.max_files_per_skill, "MCPSkillsConfig.max_files_per_skill")
         require_positive_int(self.max_bytes_per_skill, "MCPSkillsConfig.max_bytes_per_skill")
+        normalized = _normalize_exclude_skills(self.exclude_skills, field_name="MCPSkillsConfig.exclude_skills")
+        msgspec.structs.force_setattr(self, "exclude_skills", normalized)
 
     def resolved_paths(self) -> tuple[Path, ...]:
         """Return configured skill search paths resolved against ``VERTEBRA_APP_ROOT`` when active."""
         return tuple(_resolve_skill_base_path(p) for p in self.paths)
+
+
+class SkillZipExportEntry(msgspec.Struct, frozen=True, kw_only=True):
+    """Metadata describing one exported skill ZIP archive."""
+
+    name: str
+    """Validated skill slug and archive stem."""
+    path: Path
+    """Filesystem path of the written ``<name>.zip`` archive."""
+    file_count: int
+    """Total number of files archived inside the ZIP bundle."""
+    archive_bytes: int
+    """Compressed archive size in bytes."""
+    sha256: str
+    """Lowercase hexadecimal SHA-256 digest of the archive bytes."""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this export entry into a JSON-compatible dictionary."""
+        return {
+            "name": self.name,
+            "path": str(self.path),
+            "file_count": self.file_count,
+            "archive_bytes": self.archive_bytes,
+            "sha256": self.sha256,
+        }
+
+
+class SkillZipExportResult(msgspec.Struct, frozen=True, kw_only=True):
+    """Summary returned by :func:`export_skill_zips`."""
+
+    output_dir: Path
+    """Directory containing exported ``<name>.zip`` archives."""
+    skills: tuple[SkillZipExportEntry, ...]
+    """Exported archive entries sorted by skill name."""
+    excluded: tuple[str, ...]
+    """Sorted skill or directory names skipped by exclusion rules."""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this export result into a JSON-compatible dictionary."""
+        return {
+            "output_dir": str(self.output_dir),
+            "skills": [entry.to_dict() for entry in self.skills],
+            "excluded": list(self.excluded),
+        }
 
 
 class SkillCatalog:
@@ -564,6 +638,7 @@ class SkillCatalog:
     ) -> None:
         self.telemetry = telemetry if telemetry is not None else AgentTelemetryRecorder()
         self.config = config
+        self._exclude_skills: frozenset[str] = frozenset(config.exclude_skills) if config is not None else frozenset()
         self._sources: list[SyncSkillSource | AsyncSkillSource] = list(sources)
         self.directory_read: bool = (
             directory_read if directory_read is not None else (config.directory_read if config is not None else True)
@@ -587,7 +662,10 @@ class SkillCatalog:
         self._file_sources: dict[int, FilesystemSkillSource] = {}
         if self._sources:
             source_tuple = tuple(self._sources)
-            source_skills, wire_skills, per_source = self._load_from_sources(source_tuple)
+            source_skills, wire_skills, per_source = self._load_from_sources(
+                source_tuple,
+                exclude_skills=self._exclude_skills,
+            )
             self._wire_source_skills = wire_skills
             self._per_source_static = per_source
             self._skill_sources, self._file_sources = self._index_filesystem_sources(source_tuple, per_source)
@@ -641,6 +719,7 @@ class SkillCatalog:
                 base_paths=config.resolved_paths(),
                 max_files_per_skill=config.max_files_per_skill,
                 max_bytes_per_skill=config.max_bytes_per_skill,
+                exclude_skills=config.exclude_skills,
             )
         ]
         sources.extend(
@@ -701,9 +780,10 @@ class SkillCatalog:
         """Reload all configured skill sources and fire listeners strictly when contents changed."""
         with self._lock:
             sources = tuple(self._sources)
+            exclude_skills = self._exclude_skills
         if not sources:
             return False
-        loaded, wire, per_source = self._load_from_sources(sources)
+        loaded, wire, per_source = self._load_from_sources(sources, exclude_skills=exclude_skills)
         skill_sources, file_sources = self._index_filesystem_sources(sources, per_source)
         listeners: list[tuple[Callable[..., Any], CallableShape]] = []
         with self._lock:
@@ -987,6 +1067,7 @@ class SkillCatalog:
             per_source_static = dict(self._per_source_static)
             manual_skills = dict(self._manual_skills)
             manual_wire_skills = dict(self._manual_wire_skills)
+            exclude_skills = self._exclude_skills
         by_name: dict[str, tuple[Skill, AsyncSkillSource | None]] = {}
         wire: dict[str, tuple[Skill, AsyncSkillSource | None]] = {}
         for src in sources:
@@ -995,6 +1076,8 @@ class SkillCatalog:
                 source_skills = await async_src.list_skills(context)
                 seen_in_source: set[str] = set()
                 for skill in source_skills:
+                    if _matched_exclude_name(skill, exclude_skills) is not None:
+                        continue
                     if skill.name in seen_in_source:
                         msg = f"AsyncSkillSource {src!r} returned duplicate skill name {skill.name!r}"
                         raise ImproperConfigurationError(msg)
@@ -1012,6 +1095,8 @@ class SkillCatalog:
                 static_source: AsyncSkillSource | None = src if isinstance(src, FilesystemSkillSource) else None
                 static_skills = per_source_static.get(id(src), ())
                 for skill in static_skills:
+                    if _matched_exclude_name(skill, exclude_skills) is not None:
+                        continue
                     wire_key = skill.resource_path or skill.name
                     if skill.name in by_name:
                         existing_skill = by_name[skill.name][0]
@@ -1055,6 +1140,7 @@ class SkillCatalog:
                 return manual, None
             sources = tuple(self._sources)
             per_source_static = dict(self._per_source_static)
+            exclude_skills = self._exclude_skills
         for src in sources:
             if _is_dynamic_async_source(src):
                 async_src = cast("AsyncSkillSource", src)
@@ -1064,9 +1150,13 @@ class SkillCatalog:
                 if skill.name != skill_name:
                     msg = f"AsyncSkillSource {src!r} returned skill {skill.name!r} for requested name {skill_name!r}"
                     raise ImproperConfigurationError(msg)
+                if _matched_exclude_name(skill, exclude_skills) is not None:
+                    continue
                 return skill, async_src
             for skill in per_source_static.get(id(src), ()):
                 if skill.name == skill_name:
+                    if _matched_exclude_name(skill, exclude_skills) is not None:
+                        continue
                     return skill, src if isinstance(src, FilesystemSkillSource) else None
         return None
 
@@ -1089,6 +1179,8 @@ class SkillCatalog:
     @staticmethod
     def _load_from_sources(
         sources: Sequence[SyncSkillSource | AsyncSkillSource],
+        *,
+        exclude_skills: frozenset[str] = frozenset(),
     ) -> tuple[dict[str, Skill], dict[str, Skill], dict[int, list[Skill]]]:
         loaded: dict[str, Skill] = {}
         wire: dict[str, Skill] = {}
@@ -1098,9 +1190,12 @@ class SkillCatalog:
                 continue
             sync_src = cast("SyncSkillSource", src)
             src_skills = list(sync_src.load_skills())
-            per_source[id(src)] = src_skills
+            filtered_skills: list[Skill] = []
             seen_identities: set[tuple[str, str]] = set()
             for skill in src_skills:
+                if _matched_exclude_name(skill, exclude_skills) is not None:
+                    continue
+                filtered_skills.append(skill)
                 identity = (skill.name, skill.resource_path or skill.name)
                 if identity in seen_identities:
                     msg = f"SyncSkillSource {src!r} returned duplicate skill name {skill.name!r}"
@@ -1117,6 +1212,7 @@ class SkillCatalog:
                         src,
                     )
                 wire.setdefault(skill.resource_path or skill.name, skill)
+            per_source[id(src)] = filtered_skills
         return loaded, wire, per_source
 
     def _notify(self) -> None:
@@ -1359,3 +1455,404 @@ def _read_local_file(raw_path: Path | str, limit: int, *, root: Path | None = No
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise SkillAccessError("Skill resource is not a regular file")
             return stream.read(limit + 1)
+
+
+def export_skill_zips(
+    source: SkillCatalog | SyncSkillSource | AsyncSkillSource | Path | str,
+    output_dir: Path | str,
+    *,
+    exclude_skills: Sequence[str] = (),
+    force: bool = False,
+) -> SkillZipExportResult:
+    """Validate and export skills into reproducible ``<name>.zip`` archives.
+
+    All selected skills are validated and compressed in memory before any archive
+    file is written so bound violations leave ``output_dir`` untouched.
+
+    Args:
+        source: Skill catalog, sync source, or filesystem directory containing skills.
+        output_dir: Destination directory for ``<name>.zip`` archives.
+        exclude_skills: Additional directory or frontmatter skill names to skip.
+        force: Overwrite existing ``<name>.zip`` archives when true.
+
+    Returns:
+        Summary containing exported archive entries and sorted excluded names.
+
+    Raises:
+        TypeError: If ``source`` is an ``AsyncSkillSource`` without ``load_skills`` or unsupported.
+        FileExistsError: If a target archive already exists and ``force`` is false.
+        ValueError: If ``output_dir`` is invalid or any selected skill violates export bounds.
+    """
+    normalized_excludes = frozenset(_normalize_exclude_skills(exclude_skills))
+    target_dir = Path(output_dir)
+    if target_dir.exists() and not target_dir.is_dir():
+        msg = f"Skill export output path is not a directory: {target_dir}"
+        raise ValueError(msg)
+
+    selected_skills, excluded_names, resolved_source_root = _collect_export_skills(source, normalized_excludes)
+    seen_names: set[str] = set()
+    staged: list[tuple[str, Path, int, bytes, str]] = []
+    for skill in sorted(selected_skills, key=lambda item: item.name):
+        archive_bytes, file_count, zip_path = _build_validated_skill_zip(
+            source,
+            skill,
+            target_dir,
+            seen_names=seen_names,
+            force=force,
+            resolved_source_root=resolved_source_root,
+        )
+        sha256 = hashlib.sha256(archive_bytes).hexdigest()
+        staged.append((skill.name, zip_path, file_count, archive_bytes, sha256))
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    entries: list[SkillZipExportEntry] = []
+    for name, zip_path, file_count, archive_bytes, sha256 in staged:
+        _write_file_atomic(zip_path, archive_bytes)
+        entries.append(
+            SkillZipExportEntry(
+                name=name,
+                path=zip_path,
+                file_count=file_count,
+                archive_bytes=len(archive_bytes),
+                sha256=sha256,
+            )
+        )
+    return SkillZipExportResult(
+        output_dir=target_dir,
+        skills=tuple(entries),
+        excluded=tuple(sorted(excluded_names)),
+    )
+
+
+def _normalize_exclude_skills(
+    exclude_skills: Sequence[Any],
+    *,
+    field_name: str = "exclude_skills",
+) -> tuple[str, ...]:
+    if isinstance(exclude_skills, (str, bytes)):
+        msg = f"{field_name} must be a sequence of skill names, not {type(exclude_skills).__name__}"
+        raise TypeError(msg)
+    normalized: list[str] = []
+    for item in exclude_skills:
+        if not isinstance(item, str):
+            msg = f"{field_name} entries must be non-empty strings"
+            raise ValueError(msg)
+        trimmed = item.strip()
+        if not trimmed:
+            msg = f"{field_name} entries must be non-empty strings"
+            raise ValueError(msg)
+        normalized.append(trimmed)
+    return tuple(normalized)
+
+
+def _matched_exclude_name(skill: Skill, exclude_skills: frozenset[str]) -> str | None:
+    if not exclude_skills:
+        return None
+    trimmed_name = skill.name.strip()
+    if trimmed_name in exclude_skills:
+        return trimmed_name
+    if skill.resource_path:
+        leaf = skill.resource_path.rstrip("/").rsplit("/", 1)[-1]
+        if leaf and leaf in exclude_skills:
+            return leaf
+    return None
+
+
+def _collect_export_skills(
+    source: SkillCatalog | SyncSkillSource | AsyncSkillSource | Path | str,
+    exclude_skills: frozenset[str],
+) -> tuple[list[Skill], set[str], Path | None]:
+    excluded_names: set[str] = set()
+    if isinstance(source, (Path, str)):
+        base_path = _resolve_skill_base_path(source)
+        excluded_names.update(_inspect_export_source_dir(base_path, exclude_skills))
+        if not base_path.exists():
+            return [], excluded_names, None
+        fs_source = FilesystemSkillSource(
+            base_paths=(Path(source),),
+            exclude_skills=sorted(exclude_skills),
+        )
+        return fs_source.load_skills(), excluded_names, base_path.resolve()
+
+    if isinstance(source, SkillCatalog):
+        raw_skills: Sequence[Skill] = source.list_wire_skills()
+    elif callable(getattr(source, "load_skills", None)):
+        sync_source = cast("SyncSkillSource", source)
+        raw_skills = sync_source.load_skills()
+    elif isinstance(source, AsyncSkillSource):
+        msg = "Cannot export skills from an AsyncSkillSource without load_skills(); use SkillCatalog or FilesystemSkillSource."
+        raise TypeError(msg)
+    else:
+        msg = f"Expected SkillCatalog, SyncSkillSource, Path, or str; got {type(source).__name__}"
+        raise TypeError(msg)
+
+    selected: list[Skill] = []
+    for skill in raw_skills:
+        matched = _matched_exclude_name(skill, exclude_skills)
+        if matched is not None:
+            excluded_names.add(matched)
+            continue
+        selected.append(skill)
+    return selected, excluded_names, None
+
+
+def _inspect_export_source_dir(base_path: Path, exclude_skills: frozenset[str]) -> set[str]:
+    if base_path.is_symlink():
+        msg = f"Symlink rejected in skill export source path: {base_path}"
+        raise ValueError(msg)
+    if not base_path.exists():
+        return set()
+    if not base_path.is_dir():
+        msg = f"Skill export source path is not a directory: {base_path}"
+        raise ValueError(msg)
+    root = base_path.resolve()
+    excluded_found: set[str] = set()
+    for directory, subdirectories, filenames in os.walk(root, followlinks=False):
+        current = Path(directory)
+        visible_subdirs = sorted(name for name in subdirectories if not name.startswith("."))
+        if current != root and SKILL_FILE_NAME in filenames:
+            skill_md = current / SKILL_FILE_NAME
+            if skill_md.is_symlink():
+                msg = f"Symlink rejected in skill export path: {skill_md}"
+                raise ValueError(msg)
+            try:
+                raw_skill_md = _read_local_file(skill_md, _EXPORT_SOURCE_MAX_SKILL_MD_BYTES, root=root)
+            except (OSError, SkillAccessError) as exc:
+                msg = f"Failed to read {SKILL_FILE_NAME} in {current}: {exc}"
+                raise ValueError(msg) from exc
+            if len(raw_skill_md) > _EXPORT_SOURCE_MAX_SKILL_MD_BYTES:
+                msg = (
+                    f"Skill {current.name!r} {SKILL_FILE_NAME} exceeds maximum readable size of "
+                    f"{_EXPORT_SOURCE_MAX_SKILL_MD_BYTES} bytes."
+                )
+                raise ValueError(msg)
+            try:
+                frontmatter, _ = parse_skill_frontmatter(raw_skill_md.decode("utf-8"))
+            except UnicodeDecodeError as exc:
+                msg = f"Skill {current.name!r} {SKILL_FILE_NAME} is not valid UTF-8: {exc}"
+                raise ValueError(msg) from exc
+            fm_name = str(frontmatter.get("name") or current.name).strip()
+            if fm_name in exclude_skills:
+                excluded_found.add(fm_name)
+                subdirectories.clear()
+                continue
+            for filename in sorted(filenames):
+                if filename.startswith("."):
+                    continue
+                file_path = current / filename
+                if file_path.is_symlink():
+                    msg = f"Symlink rejected in skill export path: {file_path}"
+                    raise ValueError(msg)
+            for name in visible_subdirs:
+                subdir = current / name
+                if subdir.is_symlink():
+                    msg = f"Symlink rejected in skill export path: {subdir}"
+                    raise ValueError(msg)
+                _assert_no_symlinks_under(subdir, root)
+            subdirectories.clear()
+            continue
+
+        next_subdirs: list[str] = []
+        for name in visible_subdirs:
+            subdir = current / name
+            if name in exclude_skills:
+                excluded_found.add(name)
+                continue
+            if subdir.is_symlink():
+                msg = f"Symlink rejected in skill export path: {subdir}"
+                raise ValueError(msg)
+            next_subdirs.append(name)
+        subdirectories[:] = next_subdirs
+    return excluded_found
+
+
+def _assert_no_symlinks_under(start_dir: Path, root: Path) -> None:
+    if _has_symlink_ancestor(start_dir, root):
+        msg = f"Symlink rejected in skill export path: {start_dir}"
+        raise ValueError(msg)
+    for directory, subdirectories, filenames in os.walk(start_dir, followlinks=False):
+        current = Path(directory)
+        visible_subdirs = sorted(name for name in subdirectories if not name.startswith("."))
+        for name in visible_subdirs:
+            subdir = current / name
+            if subdir.is_symlink():
+                msg = f"Symlink rejected in skill export path: {subdir}"
+                raise ValueError(msg)
+        subdirectories[:] = visible_subdirs
+        for filename in sorted(filenames):
+            if filename.startswith("."):
+                continue
+            file_path = current / filename
+            if file_path.is_symlink():
+                msg = f"Symlink rejected in skill export path: {file_path}"
+                raise ValueError(msg)
+
+
+def _export_file_roots(
+    source: SkillCatalog | SyncSkillSource | AsyncSkillSource | Path | str,
+    skill: Skill,
+    skill_file: SkillFile,
+    resolved_source_root: Path | None,
+) -> tuple[Path, ...] | None:
+    if resolved_source_root is not None:
+        return (resolved_source_root,)
+    if isinstance(source, FilesystemSkillSource):
+        return tuple(p.resolve() for p in source.base_paths if not p.is_symlink())
+    if isinstance(source, SkillCatalog):
+        with source._lock:
+            fs_source = source._file_sources.get(id(skill_file)) or source._skill_sources.get(id(skill))
+        if fs_source is not None:
+            return tuple(p.resolve() for p in fs_source.base_paths if not p.is_symlink())
+    return None
+
+
+def _read_export_file_bytes(
+    source: SkillCatalog | SyncSkillSource | AsyncSkillSource | Path | str,
+    skill: Skill,
+    rel_path: str,
+    skill_file: SkillFile,
+    resolved_source_root: Path | None,
+) -> bytes:
+    if skill_file.content_bytes is not None:
+        return skill_file.content_bytes
+    if skill_file.real_path is None:
+        msg = f"Skill {skill.name!r} file {rel_path!r} has no readable content."
+        raise ValueError(msg)
+    candidate = Path(skill_file.real_path)
+    abs_candidate = candidate if candidate.is_absolute() else candidate.absolute()
+    if ".." in abs_candidate.parts:
+        msg = f"Path traversal rejected while exporting skill {skill.name!r} file {rel_path!r}."
+        raise ValueError(msg)
+    if abs_candidate.is_symlink():
+        msg = f"Symlink rejected while exporting skill {skill.name!r} file {rel_path!r}."
+        raise ValueError(msg)
+    read_limit = (
+        max(skill_file.size_bytes, 0)
+        if skill_file.digest
+        else max(skill_file.size_bytes, _EXPORT_SOURCE_MAX_SKILL_MD_BYTES)
+    )
+    roots = _export_file_roots(source, skill, skill_file, resolved_source_root)
+    try:
+        if roots is not None:
+            for root in roots:
+                if abs_candidate.is_relative_to(root) and abs_candidate != root:
+                    return _read_local_file(abs_candidate, read_limit, root=root)
+            msg = f"Skill {skill.name!r} file {rel_path!r} escapes configured root."
+            raise ValueError(msg)
+        return _read_local_file(abs_candidate, read_limit)
+    except (OSError, SkillAccessError) as exc:
+        msg = f"Failed to read skill {skill.name!r} file {rel_path!r}: {exc}"
+        raise ValueError(msg) from exc
+
+
+def _build_validated_skill_zip(
+    source: SkillCatalog | SyncSkillSource | AsyncSkillSource | Path | str,
+    skill: Skill,
+    target_dir: Path,
+    *,
+    seen_names: set[str],
+    force: bool,
+    resolved_source_root: Path | None,
+) -> tuple[bytes, int, Path]:
+    if not skill.manifest_complete:
+        msg = f"Skill {skill.name!r} has an incomplete manifest and cannot be exported."
+        raise ValueError(msg)
+    if len(skill.name) > SKILL_EXPORT_MAX_NAME_LEN or _SKILL_EXPORT_NAME_RE.fullmatch(skill.name) is None:
+        msg = (
+            f"Invalid skill name {skill.name!r}: must match ^[a-z0-9](?:[a-z0-9-]{{0,62}}[a-z0-9])?$ "
+            f"and be at most {SKILL_EXPORT_MAX_NAME_LEN} characters."
+        )
+        raise ValueError(msg)
+    if skill.name in seen_names:
+        msg = f"Duplicate skill name {skill.name!r} encountered during export."
+        raise ValueError(msg)
+    seen_names.add(skill.name)
+
+    zip_path = target_dir / f"{skill.name}.zip"
+    if zip_path.is_dir():
+        msg = f"Skill export target path is a directory: {zip_path}"
+        raise ValueError(msg)
+    if (zip_path.exists() or zip_path.is_symlink()) and not force:
+        msg = f"Skill archive already exists: {zip_path}"
+        raise FileExistsError(msg)
+
+    trimmed_description = skill.description.strip()
+    if not trimmed_description:
+        msg = f"Skill {skill.name!r} must declare a non-empty description."
+        raise ValueError(msg)
+    if len(trimmed_description) > SKILL_EXPORT_MAX_DESCRIPTION_LEN:
+        msg = (
+            f"Skill {skill.name!r} description has {len(trimmed_description)} characters; "
+            f"max allowed is {SKILL_EXPORT_MAX_DESCRIPTION_LEN}."
+        )
+        raise ValueError(msg)
+
+    file_count = len(skill.files)
+    if file_count < 1 or file_count > SKILL_EXPORT_MAX_FILES:
+        msg = f"Skill {skill.name!r} has {file_count} files; export requires 1 to {SKILL_EXPORT_MAX_FILES} files."
+        raise ValueError(msg)
+    if SKILL_FILE_NAME not in skill.files:
+        msg = f"Skill {skill.name!r} is missing required {SKILL_FILE_NAME}."
+        raise ValueError(msg)
+
+    payloads: list[tuple[str, bytes]] = []
+    for rel_path in sorted(skill.files):
+        skill_file = skill.files[rel_path]
+        SkillFile._validate_relative_path(rel_path)
+        if skill_file.path != rel_path:
+            msg = f"Skill {skill.name!r} file path {skill_file.path!r} does not match manifest key {rel_path!r}."
+            raise ValueError(msg)
+        content = _read_export_file_bytes(source, skill, rel_path, skill_file, resolved_source_root)
+        if skill_file.digest:
+            actual_digest = f"sha256:{hashlib.sha256(content).hexdigest()}"
+            if actual_digest != skill_file.digest:
+                msg = (
+                    f"Digest mismatch while exporting skill {skill.name!r} file {rel_path!r}: "
+                    f"expected {skill_file.digest}, got {actual_digest}."
+                )
+                raise ValueError(msg)
+        if rel_path == SKILL_FILE_NAME:
+            try:
+                skill_md_text = content.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                msg = f"Skill {skill.name!r} {SKILL_FILE_NAME} is not valid UTF-8: {exc}"
+                raise ValueError(msg) from exc
+            if len(skill_md_text) > SKILL_EXPORT_MAX_SKILL_MD_CHARS:
+                msg = (
+                    f"Skill {skill.name!r} {SKILL_FILE_NAME} has {len(skill_md_text)} chars; "
+                    f"max allowed is {SKILL_EXPORT_MAX_SKILL_MD_CHARS}."
+                )
+                raise ValueError(msg)
+        payloads.append((rel_path, content))
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for rel_path, content in payloads:
+            info = zipfile.ZipInfo(filename=rel_path, date_time=_ZIP_FIXED_TIMESTAMP)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = _ZIP_FILE_MODE_ATTR
+            archive.writestr(info, content, compress_type=zipfile.ZIP_DEFLATED)
+    archive_bytes = buffer.getvalue()
+    if len(archive_bytes) > SKILL_EXPORT_MAX_ARCHIVE_BYTES:
+        msg = (
+            f"Skill {skill.name!r} archive is {len(archive_bytes)} bytes; "
+            f"max allowed is {SKILL_EXPORT_MAX_ARCHIVE_BYTES} bytes."
+        )
+        raise ValueError(msg)
+    return archive_bytes, file_count, zip_path
+
+
+def _write_file_atomic(target: Path, data: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        tmp_path.chmod(0o644)
+        tmp_path.replace(target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise

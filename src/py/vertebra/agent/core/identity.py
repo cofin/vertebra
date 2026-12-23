@@ -7,7 +7,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeGuard, runtime_checkable
 
 import msgspec
 
@@ -25,10 +25,9 @@ from vertebra.utils.validation import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
-
     from vertebra.agent.core.context import CallerIdentity
-    from vertebra.utils.http_client import SyncHttpRequester
+    from vertebra.agent.mcp.oauth_proxy.verifiers import TokenInfoVerifier
+    from vertebra.utils.http_client import AsyncHttpRequester, SyncHttpRequester
 
 __all__ = [
     "AGENT_PRINCIPAL_PREFIXES",
@@ -36,13 +35,16 @@ __all__ = [
     "IAP_ISSUER",
     "IAP_PUBLIC_KEY_URL",
     "SPIFFE_URI_PREFIX",
+    "AsyncIdentitySource",
     "CallableIdentitySource",
+    "CompositeIdentitySource",
     "IapIdentitySource",
     "IdentityRequest",
     "IdentitySource",
     "JwksIdentitySource",
     "MtlsIdentitySource",
     "ParsedSpiffeId",
+    "TokenInfoIdentitySource",
     "caller_identity_from_principal",
     "extract_bearer_token",
     "extract_principal_identifier",
@@ -90,6 +92,15 @@ class IdentitySource(Protocol):
 
     def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
         """Resolve identity, or return None when the request establishes none."""
+        ...
+
+
+@runtime_checkable
+class AsyncIdentitySource(Protocol):
+    """Application policy resolving a caller asynchronously from trusted request metadata."""
+
+    async def resolve_async(self, request: IdentityRequest) -> "CallerIdentity | None":
+        """Resolve identity asynchronously, or return None when the request establishes none."""
         ...
 
 
@@ -649,10 +660,129 @@ class JwksIdentitySource:
         )
 
 
+class TokenInfoIdentitySource:
+    """Resolve ``CallerIdentity`` from opaque OAuth 2.0 Bearer tokens via ``TokenInfoVerifier``."""
+
+    def __init__(
+        self,
+        verifier: "TokenInfoVerifier | None" = None,
+        *,
+        endpoint: str | None = None,
+        audience: str | Sequence[str] | None = None,
+        issuer: str | None = None,
+        required_scopes: Sequence[str] = (),
+        require_email_verified: bool = False,
+        use_bearer_header: bool = False,
+        ttl_seconds: float = 60.0,
+        max_cache_entries: int = 1024,
+        allow_insecure_localhost: bool = False,
+        client: "AsyncHttpRequester | None" = None,
+        sync_client: "SyncHttpRequester | None" = None,
+        dns_resolver: Callable[[str], Sequence[str]] | None = None,
+        clock: Callable[[], float] = time.time,
+        tenant_claim: str = "tenant_id",
+        roles_claim: str = "roles",
+    ) -> None:
+        self.verifier: TokenInfoVerifier
+        if verifier is not None:
+            self.verifier = verifier
+        else:
+            verifiers_mod = ensure_module(
+                "vertebra.agent.mcp.oauth_proxy.verifiers",
+                package="vertebra-server",
+            )
+            self.verifier = verifiers_mod.TokenInfoVerifier(
+                endpoint=endpoint or verifiers_mod.DEFAULT_GOOGLE_TOKENINFO_ENDPOINT,
+                audience=audience,
+                issuer=issuer,
+                required_scopes=required_scopes,
+                require_email_verified=require_email_verified,
+                use_bearer_header=use_bearer_header,
+                ttl_seconds=ttl_seconds,
+                max_cache_entries=max_cache_entries,
+                allow_insecure_localhost=allow_insecure_localhost,
+                client=client,
+                sync_client=sync_client,
+                dns_resolver=dns_resolver,
+                clock=clock,
+            )
+        self.tenant_claim = tenant_claim
+        self.roles_claim = roles_claim
+
+    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
+        """Synchronously verify an opaque Authorization Bearer token and return a CallerIdentity or None."""
+        token = extract_bearer_token(request.headers)
+        if not token:
+            return None
+        try:
+            principal = self.verifier.verify_token_sync(token)
+        except Exception as exc:
+            logger.warning("TokenInfo bearer verification failed (%s)", type(exc).__name__, exc_info=True)
+            return None
+        return caller_identity_from_principal(
+            principal,
+            tenant_claim=self.tenant_claim,
+            roles_claim=self.roles_claim,
+        )
+
+    async def resolve_async(self, request: IdentityRequest) -> "CallerIdentity | None":
+        """Asynchronously verify an opaque Authorization Bearer token and return a CallerIdentity or None."""
+        token = extract_bearer_token(request.headers)
+        if not token:
+            return None
+        try:
+            principal = await self.verifier.verify_token(token)
+        except Exception as exc:
+            logger.warning("TokenInfo bearer verification failed (%s)", type(exc).__name__, exc_info=True)
+            return None
+        return caller_identity_from_principal(
+            principal,
+            tenant_claim=self.tenant_claim,
+            roles_claim=self.roles_claim,
+        )
+
+
+class CompositeIdentitySource:
+    """Chain multiple identity sources in order, returning the first authenticated caller."""
+
+    def __init__(self, sources: Sequence[IdentitySource]) -> None:
+        copied = tuple(sources)
+        if not copied:
+            msg = "CompositeIdentitySource requires at least one identity source"
+            raise ValueError(msg)
+        self._sources = copied
+
+    @property
+    def sources(self) -> tuple[IdentitySource, ...]:
+        """Return the ordered tuple of configured identity sources."""
+        return self._sources
+
+    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
+        """Resolve identity synchronously across configured sources in order, short-circuiting on authentication."""
+        for source in self._sources:
+            identity = source.resolve(request)
+            if identity is not None and identity.is_authenticated:
+                return identity
+        return None
+
+    async def resolve_async(self, request: IdentityRequest) -> "CallerIdentity | None":
+        """Resolve identity asynchronously across configured sources in order, short-circuiting on authentication."""
+        for source in self._sources:
+            if isinstance(source, AsyncIdentitySource):
+                identity = await source.resolve_async(request)
+            else:
+                identity = await run_sync(source.resolve, request)
+            if identity is not None and identity.is_authenticated:
+                return identity
+        return None
+
+
 async def resolve_caller_identity(
     source: IdentitySource | None,
     headers: Mapping[str, str],
     peer: str | None,
+    *,
+    raw_path: str | None = None,
 ) -> "CallerIdentity | None":
     """Resolve the caller through ``resolve_async`` or a worker thread.
 
@@ -660,17 +790,16 @@ async def resolve_caller_identity(
         source: Application identity source, or ``None`` for anonymous calls.
         headers: Call headers or metadata.
         peer: Client IP address, when known.
+        raw_path: Raw ASCII request target path without consulting Host or forwarded headers.
 
     Returns:
         The resolved identity, or ``None``.
     """
     if source is None:
         return None
-    request = IdentityRequest(headers=headers, peer=peer)
-    resolve_async = getattr(source, "resolve_async", None)
-    if callable(resolve_async):
-        resolve = cast("Callable[[IdentityRequest], Awaitable[CallerIdentity | None]]", resolve_async)
-        return await resolve(request)
+    request = IdentityRequest(headers=headers, peer=peer, raw_path=raw_path)
+    if isinstance(source, AsyncIdentitySource):
+        return await source.resolve_async(request)
     return await run_sync(source.resolve, request)
 
 

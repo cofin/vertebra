@@ -99,6 +99,18 @@ class MCPTask(TypedDict):
     """Current task lifecycle state."""
     pollIntervalMs: NotRequired[int]
     """Minimum time between poll requests in milliseconds."""
+    pollInterval: NotRequired[int]
+    """Minimum time between poll requests in milliseconds on 2025-11-25 peers."""
+    ttl: NotRequired[int | None]
+    """Requested task retention lifetime in milliseconds, or ``None`` for unlimited."""
+    statusMessage: NotRequired[str]
+    """Optional human-readable progress or failure detail."""
+    createdAt: NotRequired[str]
+    """ISO-8601 timestamp when the task was created."""
+    lastUpdatedAt: NotRequired[str]
+    """ISO-8601 timestamp when the task state last changed."""
+    error: NotRequired[dict[str, Any]]
+    """JSON-RPC error payload when the task ended in failure."""
     inputRequests: NotRequired[dict[str, Any]]
     """Outstanding input requests keyed by server-assigned IDs."""
     result: NotRequired[dict[str, Any]]

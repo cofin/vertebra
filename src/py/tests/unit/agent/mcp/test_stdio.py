@@ -7,9 +7,13 @@ from typing import Any
 
 import pytest
 
+from tests.unit._wire import WireRequest, WireResponse, WireServer
+from vertebra.agent.mcp.protocol import CLIENT_CAPABILITIES_META, CLIENT_INFO_META, PROTOCOL_VERSION_META
+from vertebra.agent.mcp.stdio_bridge import PooledBridgeTransport, StaticTokenSource, _StdioRelay
 from vertebra.agent.mcp.transports._mixin import MAX_SERVER_REQUEST_TASKS
 from vertebra.agent.mcp.transports.stdio import StdioMCPTransport
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.http_client import AsyncHttpClient
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 _REENTRANT_STDIO_SERVER = """
 import json, sys
@@ -124,3 +128,184 @@ async def test_stdio_transport_caps_server_requests_and_ignores_post_close_enque
     assert transport._notifications._task is None
     assert transport._notifications._queue.empty()
     assert seen == []
+
+
+@pytest.mark.parametrize(
+    ("method", "negotiated_version", "session_id", "initial_meta", "expected_meta"),
+    [
+        (
+            "initialize",
+            None,
+            None,
+            {
+                PROTOCOL_VERSION_META: "2026-07-28",
+                CLIENT_INFO_META: {"name": "c"},
+                CLIENT_CAPABILITIES_META: {},
+            },
+            None,
+        ),
+        (
+            "initialize",
+            None,
+            None,
+            {PROTOCOL_VERSION_META: "2026-07-28", "custom": "keep"},
+            {"custom": "keep"},
+        ),
+        (
+            "tools/call",
+            "2025-11-25",
+            "sess-2025",
+            {
+                PROTOCOL_VERSION_META: "2026-07-28",
+                CLIENT_INFO_META: {"name": "c"},
+                CLIENT_CAPABILITIES_META: {},
+            },
+            None,
+        ),
+        (
+            "tools/call",
+            None,
+            "sess-active",
+            {PROTOCOL_VERSION_META: "2026-07-28", "custom": "keep"},
+            {"custom": "keep"},
+        ),
+        (
+            "tools/call",
+            "2026-07-28",
+            None,
+            {"custom": "keep"},
+            {
+                PROTOCOL_VERSION_META: "2026-07-28",
+                CLIENT_INFO_META: {"name": "vertebra-bridge"},
+                CLIENT_CAPABILITIES_META: {},
+                "custom": "keep",
+            },
+        ),
+    ],
+)
+def test_stdio_relay_prepare_request_meta_hygiene(
+    method: str,
+    negotiated_version: str | None,
+    session_id: str | None,
+    initial_meta: dict[str, Any],
+    expected_meta: dict[str, Any] | None,
+) -> None:
+    """_prepare_request strips stateless _meta keys on initialize and 2025-* sessions while keeping them on 2026-07-28."""
+
+    async def _noop_transport(_url: str, _headers: dict[str, str], _body: bytes) -> bytes:
+        return b""
+
+    relay = _StdioRelay(
+        url="http://example.test/mcp",
+        token_source=StaticTokenSource("test-token-placeholder"),
+        timeout_s=5.0,
+        max_message_bytes=1_048_576,
+        stdin=None,
+        stdout=None,
+        transport=_noop_transport,
+        reconnect_base_delay_s=0.1,
+    )
+    relay._negotiated_version = negotiated_version
+    relay._active_session_id = session_id
+
+    frame: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": {"name": "echo", "_meta": dict(initial_meta)},
+    }
+    prepared = relay._prepare_request(encode_json_bytes(frame), frame, method)
+    assert prepared is not None
+    payload, _, _ = prepared
+    out_frame = decode_json(payload)
+    out_params = out_frame["params"]
+    if expected_meta is None:
+        assert "_meta" not in out_params
+    else:
+        out_meta = out_params["_meta"]
+        for key, value in expected_meta.items():
+            if key == CLIENT_INFO_META:
+                assert out_meta[key]["name"] == value["name"]
+            else:
+                assert out_meta[key] == value
+
+
+async def test_pooled_bridge_transport_routes_tasks_result_to_long_read_client() -> None:
+    """PooledBridgeTransport uses a lazily created long-read client for tasks/result and closes both on aclose."""
+
+    async def request(req: WireRequest) -> WireResponse:
+        if req.header("mcp-method") == "tasks/result":
+            await asyncio.sleep(0.25)
+        return WireResponse(
+            status=200,
+            headers=(("Content-Type", "application/json"),),
+            chunks=(encode_json_bytes({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}),),
+        )
+
+    async with WireServer(request) as server:
+        transport = PooledBridgeTransport()
+        normal_resp = await transport.request(
+            "POST",
+            f"{server.url}/rpc",
+            {"Content-Type": "application/json", "Mcp-Method": "tools/list"},
+            b"{}",
+            0.1,
+        )
+        assert normal_resp.status == 200
+        initial_client = transport._client
+        initial_long_read = transport._long_read_client
+        assert initial_client is not None
+        assert initial_long_read is None
+
+        long_resp = await transport.request(
+            "POST",
+            f"{server.url}/rpc",
+            {"Content-Type": "application/json", "Mcp-Method": "tasks/result"},
+            b"{}",
+            0.1,
+        )
+        assert long_resp.status == 200
+        assert decode_json(long_resp.body) == {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}
+        active_long_read = transport._long_read_client
+        assert active_long_read is not None
+        assert active_long_read is not initial_client
+
+        client_ref = initial_client
+        long_read_ref = active_long_read
+        await transport.aclose()
+        assert transport._client is None
+        assert transport._long_read_client is None
+        assert client_ref.closed
+        assert long_read_ref.closed
+
+        only_long = PooledBridgeTransport()
+        await only_long.request(
+            "POST",
+            f"{server.url}/rpc",
+            {"Content-Type": "application/json", "Mcp-Method": "tasks/result"},
+            b"{}",
+            0.1,
+        )
+        only_long_ref = only_long._long_read_client
+        assert only_long._client is None
+        assert only_long_ref is not None
+        await only_long.aclose()
+        assert only_long._long_read_client is None
+        assert only_long_ref.closed
+
+        injected = AsyncHttpClient(trust_env=False)
+        try:
+            borrowed = PooledBridgeTransport(client=injected)
+            borrowed_resp = await borrowed.request(
+                "POST",
+                f"{server.url}/rpc",
+                {"Content-Type": "application/json", "Mcp-Method": "tasks/result"},
+                b"{}",
+                5.0,
+            )
+            assert borrowed_resp.status == 200
+            assert borrowed._long_read_client is None
+            await borrowed.aclose()
+            assert not injected.closed
+        finally:
+            injected.close()

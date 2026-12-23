@@ -52,6 +52,7 @@ __all__ = [
     "ToolExposure",
     "ToolResult",
     "ToolSpec",
+    "ToolTaskSupport",
     "coerce_icons",
     "execute_tool_calls",
     "extract_a2ui_resource_uris",
@@ -64,8 +65,10 @@ __all__ = [
 
 
 type ToolExposure = Literal["mcp", "webmcp", "a2a"]
+type ToolTaskSupport = Literal["forbidden", "optional", "required"]
 type ConfirmationPredicate = Callable[..., bool | Awaitable[bool]]
 
+_TASK_SUPPORT_VALUES: frozenset[str] = frozenset({"forbidden", "optional", "required"})
 DEFAULT_TOOL_EXPOSURE: frozenset[ToolExposure] = frozenset({"mcp", "a2a"})
 STRIP_TYPE_NAMES: frozenset[str] = frozenset(
     {
@@ -248,10 +251,15 @@ class ToolSpec(FrozenBaseStruct, frozen=True, kw_only=True):
     """Optional icons advertised alongside this tool descriptor."""
     meta: dict[str, Any] | None = None
     """Optional MCP extension ``_meta`` payload attached to this tool descriptor."""
+    task_support: ToolTaskSupport | None = None
+    """Optional MCP 2025-11-25 task-support mode (`"forbidden"`, `"optional"`, or `"required"`)."""
 
     def __post_init__(self) -> None:
         if self.timeout_seconds is not None:
             require_positive_finite(self.timeout_seconds, "ToolSpec.timeout_seconds")
+        if self.task_support is not None and self.task_support not in _TASK_SUPPORT_VALUES:
+            msg = f"Invalid ToolSpec.task_support {self.task_support!r}; expected one of {sorted(_TASK_SUPPORT_VALUES)}"
+            raise ValueError(msg)
 
 
 def extract_ui_resource_uris(meta: Mapping[str, Any] | None) -> tuple[Any, ...]:
@@ -863,6 +871,7 @@ class Tool:
         guards: Sequence[Any] = (),
         icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
         meta: Mapping[str, Any] | None = None,
+        task_support: ToolTaskSupport | None = None,
         sync_to_thread: bool = False,
         spec: ToolSpec | None = None,
         instance: Any = None,
@@ -915,6 +924,8 @@ class Tool:
                 resolved_spec = msgspec.structs.replace(resolved_spec, meta=dict(meta))
             if skip_summarization and not resolved_spec.skip_summarization:
                 resolved_spec = msgspec.structs.replace(resolved_spec, skip_summarization=True)
+            if task_support is not None:
+                resolved_spec = msgspec.structs.replace(resolved_spec, task_support=task_support)
             self.spec = resolved_spec
             self.name = self.spec.name
             self.title = self.spec.title
@@ -933,6 +944,7 @@ class Tool:
             self.guards = self.spec.guards
             self.icons = self.spec.icons
             self.meta = self.spec.meta
+            self.task_support = self.spec.task_support
             raw_ann = annotations if isinstance(annotations, Mapping) else meta_dict.get("annotations")
             self.annotations: dict[str, Any] = (
                 dict(raw_ann) if isinstance(raw_ann, Mapping) else self.spec.annotations.to_mcp_dict()
@@ -1001,6 +1013,7 @@ class Tool:
         )
         resolved_guards = tuple(guards or meta_dict.get("guards", ()))
         resolved_skip_summarization = bool(skip_summarization or meta_dict.get("skip_summarization", False))
+        resolved_task_support = task_support if task_support is not None else meta_dict.get("task_support")
 
         self.spec = ToolSpec(
             name=resolved_name,
@@ -1016,6 +1029,7 @@ class Tool:
             timeout_seconds=resolved_timeout,
             icons=resolved_icons,
             meta=resolved_meta,
+            task_support=resolved_task_support,
         )
         self.name = self.spec.name
         self.title = self.spec.title
@@ -1035,6 +1049,7 @@ class Tool:
         self.guards = self.spec.guards
         self.icons = self.spec.icons
         self.meta = self.spec.meta
+        self.task_support = self.spec.task_support
 
     @property
     def signature(self) -> inspect.Signature:
@@ -1080,6 +1095,7 @@ class Tool:
         bound.guards = self.guards
         bound.icons = self.icons
         bound.meta = self.meta
+        bound.task_support = self.task_support
         return bound
 
     async def should_confirm(
@@ -1268,6 +1284,7 @@ def tool(
     guards: Sequence[Any] = (),
     icons: Sequence[IconDescriptor | Mapping[str, Any]] | None = None,
     meta: Mapping[str, Any] | None = None,
+    task_support: ToolTaskSupport | None = None,
     sync_to_thread: bool = False,
 ) -> Callable[[Callable[..., Any]], Tool]:
     """Decorator converting a function or method into a Tool descriptor."""
@@ -1287,6 +1304,7 @@ def tool(
             guards=guards,
             icons=icons,
             meta=meta,
+            task_support=task_support,
             sync_to_thread=sync_to_thread,
         )
 

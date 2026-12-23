@@ -13,6 +13,11 @@ from click.testing import CliRunner
 
 import vertebra
 from vertebra import CLIPlugin, InitPlugin, Vertebra, WebSocket, get, http_query, post, websocket
+from vertebra.agent import mcp as vertebra_mcp
+from vertebra.agent.core.schema import tool as mcp_tool
+from vertebra.agent.mcp.models import MCPConfig
+from vertebra.agent.mcp.skills import SkillZipExportEntry, SkillZipExportResult, export_skill_zips
+from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.cli import _build_cli, cli
 from vertebra.cli import inspect_cmd as inspect_cmd_module
 from vertebra.cli.errors import EXIT_CONFIG_ERROR
@@ -688,3 +693,88 @@ def test_schema_output_atomic_write_preserves_existing_file_on_crash(
     assert res.exit_code != 0
     assert out_file.read_text(encoding="utf-8") == '{"previous": true}\n'
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def _build_mcp_schema_app() -> Vertebra:
+    @mcp_tool(name="greet_utf8", description="Say hi — résumé")
+    def greet_utf8() -> str:
+        return "hi"
+
+    plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="schema-bounds-test")), tools=[greet_utf8])
+    return Vertebra(plugins=[plugin])
+
+
+@pytest.mark.parametrize("compact", [False, True], ids=["pretty", "compact"])
+def test_schema_mcp_max_spec_bytes_enforces_utf8_ceiling(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    compact: bool,
+) -> None:
+    """Verify ``vtb schema --type mcp --max-spec-bytes`` enforces UTF-8 byte limits before writing ``--output``."""
+    app_path = _register_module_app(monkeypatch, f"test_inspect_mcp_max_bytes_{compact}", _build_mcp_schema_app())
+    base_args = ["--app", app_path, "schema", "--type", "mcp"]
+    if compact:
+        base_args.append("--compact")
+
+    baseline = runner.invoke(cli, base_args)
+    assert baseline.exit_code == 0, baseline.output
+    rendered = baseline.output.removesuffix("\n")
+    rendered_bytes = len(rendered.encode("utf-8"))
+    assert rendered_bytes > len(rendered)
+
+    ok_file = tmp_path / f"ok_{compact}.json"
+    ok_res = runner.invoke(cli, [*base_args, "--max-spec-bytes", str(rendered_bytes), "--output", str(ok_file)])
+    assert ok_res.exit_code == 0, ok_res.output
+    assert ok_file.read_text(encoding="utf-8") == rendered + "\n"
+
+    missing_out = tmp_path / f"blocked_{compact}.json"
+    fail_res = runner.invoke(
+        cli,
+        [*base_args, "--max-spec-bytes", str(rendered_bytes - 1), "--output", str(missing_out)],
+    )
+    assert fail_res.exit_code != 0
+    assert not missing_out.exists()
+    assert f"{rendered_bytes} bytes" in fail_res.output
+    assert f"{rendered_bytes - 1} bytes" in fail_res.output
+
+    existing_out = tmp_path / f"existing_{compact}.json"
+    existing_out.write_text('{"keep": true}\n', encoding="utf-8")
+    overwrite_fail = runner.invoke(
+        cli,
+        [*base_args, "--max-spec-bytes", str(rendered_bytes - 1), "--output", str(existing_out)],
+    )
+    assert overwrite_fail.exit_code != 0
+    assert existing_out.read_text(encoding="utf-8") == '{"keep": true}\n'
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_message"),
+    [
+        (["--type", "openapi", "--max-spec-bytes", "1000"], "--max-spec-bytes is only supported with --type mcp."),
+        (["--type", "mcp", "--max-spec-bytes", "0"], "--max-spec-bytes must be a positive integer."),
+        (["--type", "mcp", "--max-spec-bytes", "-1"], "--max-spec-bytes must be a positive integer."),
+    ],
+    ids=["openapi-unsupported", "zero-limit", "negative-limit"],
+)
+def test_schema_max_spec_bytes_rejects_invalid_options(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_args: list[str],
+    expected_message: str,
+) -> None:
+    """Verify invalid ``--max-spec-bytes`` usage exits with ``EXIT_CONFIG_ERROR``."""
+    app_path = _register_module_app(monkeypatch, "test_inspect_mcp_max_bytes_invalid", _build_mcp_schema_app())
+    res = runner.invoke(cli, ["--app", app_path, "schema", *extra_args])
+    assert res.exit_code == EXIT_CONFIG_ERROR
+    assert expected_message in res.output
+
+
+def test_mcp_package_exports_skill_zip_symbols() -> None:
+    """Verify ``vertebra.agent.mcp`` exports ``export_skill_zips`` and its result structs."""
+    assert "SkillZipExportEntry" in vertebra_mcp.__all__
+    assert "SkillZipExportResult" in vertebra_mcp.__all__
+    assert "export_skill_zips" in vertebra_mcp.__all__
+    assert vertebra_mcp.SkillZipExportEntry is SkillZipExportEntry
+    assert vertebra_mcp.SkillZipExportResult is SkillZipExportResult
+    assert vertebra_mcp.export_skill_zips is export_skill_zips

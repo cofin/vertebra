@@ -1,20 +1,28 @@
 """Exercise native A2A HTTP wire contracts using official protobuf types."""
 
 import asyncio
+import json
+import time
 from collections.abc import AsyncIterable, Mapping
 from typing import Any, cast
 
+import jwt
 import pytest
 from a2a.types import a2a_pb2 as proto
+from cryptography.hazmat.primitives.asymmetric import ec
 from google.protobuf.json_format import ParseDict
+from jwt.algorithms import ECAlgorithm
 
 from tests.unit.agent._sse import generator_stream
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService, AgentCard
 from vertebra.agent.a2a.models import Message, Task, TaskStatus, TaskStatusUpdateEvent, TextPart
 from vertebra.agent.a2a.service import streaming, v03
+from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, CallerIdentity
+from vertebra.agent.core.identity import IAP_ASSERTION_HEADER, IAP_ISSUER, IapIdentitySource
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework import Vertebra
+from vertebra.framework.security import RequestPathAudience
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -73,6 +81,8 @@ async def test_official_http_operations_keep_the_remote_trace(binding: str, oper
 
 async def test_official_http_contract_and_caller_scope() -> None:
     """Round-trip between official JSON-RPC and REST with the same caller scope."""
+    from a2a.client.card_resolver import parse_agent_card
+
     service = A2AService(A2AConfig(path="/rpc", agent_card_path="/card", agent_card=AgentCard(name="Example")))
     try:
         handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest", v03_path="/v03"))
@@ -83,10 +93,16 @@ async def test_official_http_contract_and_caller_scope() -> None:
         card_document = decode_json(payload)
         assert card_document["skills"] == []
         assert card_document["version"] == "1.0"
-        card = ParseDict(card_document, proto.AgentCard())
-        assert [(item.protocol_binding, item.url) for item in card.supported_interfaces] == [
-            ("JSONRPC", "http://agent.test/rpc"),
-            ("HTTP+JSON", "http://agent.test/rest"),
+        assert card_document["protocolVersion"] == "0.3.0"
+        assert card_document["url"] == "http://agent.test/rpc"
+        assert card_document["preferredTransport"] == "JSONRPC"
+        assert card_document["additionalInterfaces"]
+        card = parse_agent_card(card_document)
+        assert [(item.protocol_binding, item.protocol_version, item.url) for item in card.supported_interfaces] == [
+            ("JSONRPC", "1.0", "http://agent.test/rpc"),
+            ("HTTP+JSON", "1.0", "http://agent.test/rest"),
+            ("JSONRPC", "0.3.0", "http://agent.test/rpc"),
+            ("HTTP+JSON", "0.3.0", "http://agent.test/rest"),
         ]
         assert (await handler.handle_request("GET", "/card", {**headers, "if-none-match": metadata["ETag"]}, b""))[
             0
@@ -95,6 +111,7 @@ async def test_official_http_contract_and_caller_scope() -> None:
             "POST", "/rpc", headers, rpc("SendMessage", message), alice
         )
         assert status == 200 and metadata["Content-Type"] == "application/json" and isinstance(payload, bytes)
+        assert metadata["A2A-Version"] == "1.0"
         response = decode_json(payload)
         assert response["jsonrpc"] == "2.0" and response["id"] == "req"
         task = ParseDict(response["result"], proto.SendMessageResponse()).task
@@ -104,6 +121,7 @@ async def test_official_http_contract_and_caller_scope() -> None:
             "GET", f"/rest/tasks/{task.id}?historyLength=1", headers, b"", alice
         )
         assert status == 200 and metadata["Content-Type"] == "application/a2a+json" and isinstance(payload, bytes)
+        assert metadata["A2A-Version"] == "1.0"
         assert ParseDict(decode_json(payload), proto.Task()).id == task.id
         assert (await handler.handle_request("GET", f"/rest/tasks/{task.id}", headers, b"", bob))[0] == 404
         assert (await handler.handle_request("GET", "/rest/blue/tasks", headers, b"", alice))[0] == 400
@@ -114,23 +132,343 @@ async def test_official_http_contract_and_caller_scope() -> None:
         assert (await handler.handle_request("GET", f"/rest/tasks/{task.id}:subscribe", headers, b"", alice))[0] == 400
         status, metadata, payload = await handler.handle_request("POST", "/rest/tasks/missing:subscribe", headers, b"")
         assert status == 404 and metadata["Content-Type"] == "application/a2a+json" and isinstance(payload, bytes)
+        assert metadata["A2A-Version"] == "1.0"
         assert decode_json(payload)["error"]["details"][0]["reason"] == "TASK_NOT_FOUND"
 
-        status, _, payload = await handler.handle_request("POST", "/rpc", headers, rpc("message/send", message))
-        assert status == 200 and isinstance(payload, bytes) and decode_json(payload)["error"]["code"] == -32601
+        status, metadata, payload = await handler.handle_request("POST", "/rpc", headers, rpc("message/send", message))
+        assert status == 200 and metadata["A2A-Version"] == "1.0" and isinstance(payload, bytes)
+        assert decode_json(payload)["error"]["code"] == -32601
         v03 = {"message": {"role": "user", "messageId": "v03", "parts": [{"kind": "text", "text": "hello"}]}}
-        status, _, payload = await handler.handle_request("POST", "/v03", {}, rpc("message/send", v03))
-        assert status == 200 and isinstance(payload, bytes) and "result" in decode_json(payload)
+        status, metadata, payload = await handler.handle_request("POST", "/v03", {}, rpc("message/send", v03))
+        assert status == 200 and metadata["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        assert "result" in decode_json(payload)
     finally:
         await service.aclose()
 
 
-async def test_v03_path_must_differ_from_the_jsonrpc_path() -> None:
-    """Reject bindings that mount the 0.3 route on the A2A 1.0 JSON-RPC path."""
+async def test_shared_url_serves_v03_and_v10_jsonrpc_and_rest_without_opt_in() -> None:
+    """Serve A2A 0.3.0 and 1.0 concurrently on shared JSON-RPC and HTTP+JSON routes with zero opt-in flag."""
+    from vertebra._vertebra import Request
+    from vertebra.agent.a2a.models import AgentCapabilities
+    from vertebra.agent.core.context import LoweredHeaders
+    from vertebra.server.dispatch.handlers import compile_handler_spec
+    from vertebra.server.routing.paths import RouterTable
+
+    service = A2AService(
+        A2AConfig(
+            path="/rpc",
+            agent_card_path="/card",
+            allow_insecure_webhooks=True,
+            agent_card=AgentCard(name="Dual", capabilities=AgentCapabilities(extended_card=True)),
+            extended_card=AgentCard(name="DualExtended"),
+        )
+    )
+    try:
+        same_path_handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(v03_path="/rpc"))
+        assert ("POST", "/rpc") in same_path_handler.route_bindings()
+
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
+        alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="red", auth_scheme="jwt"))
+        bob = AgentContext(CallerIdentity(user_id="bob", tenant_id="red", auth_scheme="jwt"))
+        v03_headers = {"host": "agent.test", "a2a-version": "0.3"}
+        v03_msg = {"message": {"role": "user", "messageId": "v03-m1", "parts": [{"kind": "text", "text": "hello"}]}}
+        v03_rest_msg = {"request": {"role": "ROLE_USER", "messageId": "v03-r1", "content": [{"text": "hello"}]}}
+        push_cfg = {"url": "http://127.0.0.1:9999/a2a", "token": "test-token-placeholder"}
+
+        status, meta, payload = await handler.handle_request("POST", "/rpc", {}, rpc("message/send", v03_msg), alice)
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        rpc_task_id = decode_json(payload)["result"]["id"]
+
+        status, meta, payload = await handler.handle_request("GET", f"/rest/tasks/{rpc_task_id}", headers, b"", alice)
+        assert status == 200 and meta["A2A-Version"] == "1.0" and isinstance(payload, bytes)
+        assert decode_json(payload)["id"] == rpc_task_id
+        assert (await handler.handle_request("GET", f"/rest/tasks/{rpc_task_id}", headers, b"", bob))[0] == 404
+
+        status, meta, payload = await handler.handle_request(
+            "GET", f"/rest/v1/tasks/{rpc_task_id}?historyLength=1", {}, b"", alice
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        assert decode_json(payload)["id"] == rpc_task_id
+        status, meta, _ = await handler.handle_request("GET", f"/rest/v1/tasks/{rpc_task_id}", v03_headers, b"", bob)
+        assert status == 404 and meta["A2A-Version"] == "0.3"
+
+        status, meta, payload = await handler.handle_request(
+            "POST", "/rpc", v03_headers, rpc("tasks/get", {"id": rpc_task_id}), alice
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        assert decode_json(payload)["result"]["id"] == rpc_task_id
+
+        status, meta, stream = await handler.handle_request(
+            "POST", "/rpc", v03_headers, rpc("message/stream", v03_msg), alice
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(stream, AsyncIterable)
+        rpc_frames = [decode_json(frame.removeprefix(b"data: ").strip()) async for frame in stream]
+        assert rpc_frames and "result" in rpc_frames[0]
+
+        for card_method in ("agent/getAuthenticatedExtendedCard", "agent/authenticatedExtendedCard"):
+            status, meta, payload = await handler.handle_request(
+                "POST", "/rpc", v03_headers, rpc(card_method, {}), alice
+            )
+            assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+            assert decode_json(payload)["result"]["name"] == "DualExtended"
+
+        status, meta, payload = await handler.handle_request(
+            "POST", "/rest/v1/message:send", {}, encode_json_bytes(v03_rest_msg), alice
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        rest_task_id = decode_json(payload)["task"]["id"]
+        status, meta, _ = await handler.handle_request("GET", f"/rest/tasks/{rest_task_id}", headers, b"", alice)
+        assert status == 200 and meta["A2A-Version"] == "1.0"
+        assert (await handler.handle_request("GET", f"/rest/tasks/{rest_task_id}", headers, b"", bob))[0] == 404
+
+        status, meta, stream = await handler.handle_request(
+            "POST", "/rest/v1/message:stream", v03_headers, encode_json_bytes(v03_rest_msg), alice
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(stream, AsyncIterable)
+        rest_frames = [frame async for frame in stream]
+        assert rest_frames
+
+        status, meta, payload = await handler.handle_request("GET", "/rest/v1/card", {}, b"", alice)
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        assert decode_json(payload)["name"] == "DualExtended"
+
+        status, meta, payload = await handler.handle_request(
+            "POST",
+            "/rpc",
+            v03_headers,
+            rpc("tasks/pushNotificationConfig/set", {"taskId": rpc_task_id, "pushNotificationConfig": push_cfg}),
+            alice,
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        rpc_cfg_id = decode_json(payload)["result"]["pushNotificationConfig"]["id"]
+        for method, params in (
+            ("tasks/pushNotificationConfig/get", {"id": rpc_task_id, "pushNotificationConfigId": rpc_cfg_id}),
+            ("tasks/pushNotificationConfig/list", {"id": rpc_task_id}),
+            ("tasks/pushNotificationConfig/delete", {"id": rpc_task_id, "pushNotificationConfigId": rpc_cfg_id}),
+        ):
+            status, meta, payload = await handler.handle_request(
+                "POST", "/rpc", v03_headers, rpc(method, params), alice
+            )
+            assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+            assert "result" in decode_json(payload)
+
+        status, meta, payload = await handler.handle_request(
+            "POST",
+            f"/rest/v1/tasks/{rest_task_id}/pushNotificationConfigs",
+            v03_headers,
+            encode_json_bytes({"config": {"pushNotificationConfig": push_cfg}}),
+            alice,
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        rest_cfg_id = decode_json(payload)["pushNotificationConfig"]["id"]
+        status, meta, payload = await handler.handle_request(
+            "GET", f"/rest/v1/tasks/{rest_task_id}/pushNotificationConfigs", v03_headers, b"", alice
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        assert any(item["pushNotificationConfig"]["id"] == rest_cfg_id for item in decode_json(payload)["configs"])
+        status, meta, payload = await handler.handle_request(
+            "GET", f"/rest/v1/tasks/{rest_task_id}/pushNotificationConfigs/{rest_cfg_id}", v03_headers, b"", alice
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        assert decode_json(payload)["pushNotificationConfig"]["id"] == rest_cfg_id
+        status, meta, payload = await handler.handle_request(
+            "DELETE", f"/rest/v1/tasks/{rest_task_id}/pushNotificationConfigs/{rest_cfg_id}", v03_headers, b"", alice
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and payload == b"{}"
+
+        working_rpc = "task-working-rpc"
+        working_rest = "task-working-rest"
+        alice_scope = A2AService._scoped_owner(alice, "")
+        service.task_store.save(Task(task_id=working_rpc, status=TaskStatus(state="working")), alice_scope)
+        service.task_store.save(Task(task_id=working_rest, status=TaskStatus(state="working")), alice_scope)
+        streaming.publish_event(
+            service, working_rpc, TaskStatusUpdateEvent(task_id=working_rpc, status=TaskStatus(state="working"))
+        )
+        streaming.publish_event(
+            service, working_rest, TaskStatusUpdateEvent(task_id=working_rest, status=TaskStatus(state="working"))
+        )
+        status, meta, stream = await handler.handle_request(
+            "POST", "/rpc", v03_headers, rpc("tasks/resubscribe", {"id": working_rpc}), alice
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(stream, AsyncIterable)
+        assert await anext(aiter(stream))
+        await aclose_quietly(stream)
+        status, meta, payload = await handler.handle_request(
+            "POST", "/rpc", v03_headers, rpc("tasks/cancel", {"id": working_rpc}), alice
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        assert decode_json(payload)["result"]["status"]["state"] == "canceled"
+
+        status, meta, stream = await handler.handle_request(
+            "GET", f"/rest/v1/tasks/{working_rest}:subscribe", v03_headers, b"", alice
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(stream, AsyncIterable)
+        assert await anext(aiter(stream))
+        await aclose_quietly(stream)
+        status, meta, payload = await handler.handle_request(
+            "POST", f"/rest/v1/tasks/{working_rest}:cancel", v03_headers, b"{}", alice
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        assert decode_json(payload)["status"]["state"] == "TASK_STATE_CANCELLED"
+
+        status, meta, payload = await handler.handle_request("POST", "/rpc", {}, rpc("SendMessage", message), alice)
+        assert status == 200 and meta["A2A-Version"] == "1.0" and isinstance(payload, bytes)
+        assert decode_json(payload)["error"]["code"] == -32009
+        status, meta, payload = await handler.handle_request(
+            "POST", "/rest/message:send", {"host": "agent.test"}, encode_json_bytes(message), alice
+        )
+        assert status == 400 and meta["A2A-Version"] == "1.0" and isinstance(payload, bytes)
+        status, meta, payload = await handler.handle_request("POST", "/rpc", {}, rpc("nope/unknown", {}), alice)
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        assert decode_json(payload)["error"]["code"] == -32601
+        status, meta, payload = await handler.handle_request("POST", "/rpc", v03_headers, rpc("SendMessage", message))
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        assert decode_json(payload)["error"]["code"] == -32601
+        status, meta, payload = await handler.handle_request(
+            "POST", "/rpc", {"host": "agent.test", "a2a-version": "0.3, 1.0"}, rpc("message/send", v03_msg), alice
+        )
+        assert status == 200 and isinstance(payload, bytes) and decode_json(payload)["error"]["code"] == -32009
+        dup_headers = LoweredHeaders.from_pairs(
+            [("host", "agent.test"), ("a2a-version", "0.3"), ("a2a-version", "0.3")]
+        )
+        status, meta, payload = await handler.handle_request(
+            "POST", "/rpc", dup_headers, rpc("message/send", v03_msg), alice
+        )
+        assert status == 200 and isinstance(payload, bytes) and decode_json(payload)["error"]["code"] == -32009
+        assert (await handler.handle_request("GET", "/rest/v1/tasks", v03_headers, b"", alice))[0] == 404
+
+        app = Vertebra()
+        handler.mount(app)
+        table = RouterTable()
+        for entry in app.handler_index.values():
+            table.add_route(entry.method, entry.path, app._handlers[entry.handler_id], handler_id=entry.handler_id)
+        reserved_match = table.match_with_params("GET", "/rest/v1/tasks")
+        assert reserved_match is not None
+        reserved_binding, reserved_params = reserved_match
+        reserved_req = Request.from_parts(
+            "GET",
+            "/rest/v1/tasks",
+            b"",
+            handler_id=reserved_binding.handler_id,
+            headers=list(v03_headers.items()),
+            path_params=reserved_params,
+        )
+        reserved_status, _, _ = await compile_handler_spec(reserved_binding.handler).invoker(reserved_req)
+        assert reserved_status == 404
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.parametrize(
+    ("header_name", "version", "path", "expected_version"),
+    [
+        ("a2a-extensions", "1.0", "/rpc", "1.0"),
+        ("x-a2a-extensions", "1.0", "/rpc", "1.0"),
+        ("a2a-extensions", "1.0", "/rest", "1.0"),
+        ("x-a2a-extensions", "1.0", "/rest", "1.0"),
+        ("a2a-extensions", "0.3", "/rpc", "0.3"),
+        ("x-a2a-extensions", "0.3", "/rpc", "0.3"),
+        ("a2a-extensions", "0.3", "/rest/v1", "0.3"),
+        ("x-a2a-extensions", "0.3", "/rest/v1", "0.3"),
+    ],
+)
+async def test_a2a_extensions_echoed_and_allowed_in_cors(
+    header_name: str,
+    version: str,
+    path: str,
+    expected_version: str,
+) -> None:
+    """Read and echo activated extensions across A2A-Extensions and X-A2A-Extensions on JSON, SSE, and CORS."""
+    ext_a = "https://example.test/ext-a"
+    ext_unknown = "https://example.test/ext-unknown"
+    template = proto.AgentCard(
+        name="ExtAgent",
+        capabilities=proto.AgentCapabilities(extensions=[proto.AgentExtension(uri=ext_a)]),
+    )
     service = A2AService(A2AConfig(path="/rpc"))
     try:
-        with pytest.raises(ValueError, match=r"0\.3 path"):
-            A2AHttpHandler(service, bindings=A2ABindingsConfig(v03_path="/rpc"))
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest", card_template=template))
+        req_headers = {"host": "agent.test", "a2a-version": version, header_name: f"{ext_a}, {ext_unknown}"}
+        v03_msg = {"message": {"role": "user", "messageId": "ext-m", "parts": [{"kind": "text", "text": "hi"}]}}
+        v03_rest_msg = {"request": {"role": "ROLE_USER", "messageId": "ext-rm", "content": [{"text": "hi"}]}}
+        if path == "/rpc":
+            unary_body = rpc("SendMessage", message) if version == "1.0" else rpc("message/send", v03_msg)
+            stream_body = rpc("SendStreamingMessage", message) if version == "1.0" else rpc("message/stream", v03_msg)
+            unary_path = stream_path = "/rpc"
+        else:
+            unary_body = encode_json_bytes(message if version == "1.0" else v03_rest_msg)
+            stream_body = unary_body
+            unary_path = f"{path}/message:send"
+            stream_path = f"{path}/message:stream"
+
+        status, meta, payload = await handler.handle_request("POST", unary_path, req_headers, unary_body)
+        assert status == 200 and isinstance(payload, bytes)
+        assert meta["A2A-Version"] == expected_version
+        assert meta["A2A-Extensions"] == ext_a
+        assert meta["X-A2A-Extensions"] == ext_a
+
+        status, meta, stream = await handler.handle_request("POST", stream_path, req_headers, stream_body)
+        assert status == 200 and isinstance(stream, AsyncIterable)
+        assert meta["A2A-Version"] == expected_version
+        assert meta["A2A-Extensions"] == ext_a
+        assert meta["X-A2A-Extensions"] == ext_a
+        async for _ in stream:
+            pass
+
+        status, cors, body = await handler.handle_request(
+            "OPTIONS", "/rpc", {"host": "agent.test", "origin": "http://agent.test"}, b""
+        )
+        assert status == 204 and body == b""
+        assert "X-A2A-Extensions" in cors["Access-Control-Allow-Headers"]
+        assert "A2A-Extensions" in cors["Access-Control-Allow-Headers"]
+        assert cors["Access-Control-Expose-Headers"] == "A2A-Version, A2A-Extensions, X-A2A-Extensions, ETag"
+    finally:
+        await service.aclose()
+
+
+async def test_signed_dual_agent_card_verifies_v10_and_v03() -> None:
+    """Dual Agent Card preserves JWS signatures verifiable under 1.0 and validates as 0.3 AgentCard."""
+    from a2a.client.card_resolver import parse_agent_card
+    from a2a.compat.v0_3 import types as types_v03
+    from a2a.utils.signing import create_agent_card_signer, create_signature_verifier
+    from jwt import PyJWK
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    public_jwk_dict = json.loads(ECAlgorithm.to_jwk(private_key.public_key()))
+    public_jwk_dict["kid"] = "dual-card-key"
+    private_jwk_dict = json.loads(ECAlgorithm.to_jwk(private_key))
+    private_jwk_dict["kid"] = "dual-card-key"
+    signer = create_agent_card_signer(
+        PyJWK.from_dict(private_jwk_dict),
+        protected_header={"alg": "ES256", "kid": "dual-card-key", "jku": None, "typ": "JOSE"},
+    )
+    verifier = create_signature_verifier(
+        lambda _kid, _jku: PyJWK.from_dict(public_jwk_dict),
+        algorithms=["ES256"],
+    )
+    service = A2AService(
+        A2AConfig(
+            base_url="https://agent.example.com",
+            path="/rpc",
+            agent_card_path="/card",
+            agent_card=AgentCard(name="SignedDual", description="Dual signed card"),
+        )
+    )
+    try:
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest", card_signer=signer))
+        status, _, payload = await handler.handle_request("GET", "/card", {"host": "agent.example.com"}, b"")
+        assert status == 200 and isinstance(payload, bytes)
+        doc = decode_json(payload)
+        assert doc["signatures"]
+        assert doc["protocolVersion"] == "0.3.0"
+        assert doc["url"] == "https://agent.example.com/rpc"
+        assert doc["preferredTransport"] == "JSONRPC"
+        assert doc["additionalInterfaces"]
+        v03_card = types_v03.AgentCard.model_validate(doc)
+        assert v03_card.name == "SignedDual"
+        assert v03_card.protocol_version == "0.3.0"
+        parsed = parse_agent_card(dict(doc))
+        verifier(parsed)
     finally:
         await service.aclose()
 
@@ -233,7 +571,17 @@ async def test_native_plugin_dispatches_task_actions_with_trusted_identity() -> 
     try:
         status, card = await mounted.dispatch("GET", "/.well-known/agent-card.json", "alice")
         assert status == 200
-        assert [interface["protocolBinding"] for interface in card["supportedInterfaces"]] == ["JSONRPC", "HTTP+JSON"]
+        assert [
+            (interface["protocolBinding"], interface["protocolVersion"]) for interface in card["supportedInterfaces"]
+        ] == [
+            ("JSONRPC", "1.0"),
+            ("HTTP+JSON", "1.0"),
+            ("JSONRPC", "0.3.0"),
+            ("HTTP+JSON", "0.3.0"),
+        ]
+        assert card["protocolVersion"] == "0.3.0"
+        assert card["preferredTransport"] == "JSONRPC"
+        assert card["additionalInterfaces"]
         status, response = await mounted.dispatch(
             "POST", "/rest/red/message:send", "alice", encode_json_bytes({**message, "futureField": "opaque"})
         )
@@ -714,8 +1062,8 @@ async def test_v03_body_is_decoded_once(monkeypatch: pytest.MonkeyPatch) -> None
         body = encode_json_bytes(
             {"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"taskId": sent["taskId"]}}
         )
-        status, _, response = await handler.handle_request("POST", "/a2a", headers, body)
-        assert status == 200 and isinstance(response, bytes)
+        status, metadata, response = await handler.handle_request("POST", "/a2a", headers, body)
+        assert status == 200 and metadata["A2A-Version"] == "0.3" and isinstance(response, bytes)
         assert decode_json(response)["result"]["taskId"] == sent["taskId"]
         assert decodes.count(body) == 1
     finally:
@@ -1047,8 +1395,18 @@ async def test_dynamic_origin_cards_differ_per_host() -> None:
             )
             assert status == 200 and isinstance(body, bytes)
             urls.append([interface["url"] for interface in decode_json(body)["supportedInterfaces"]])
-        assert urls[0] == ["https://one.test/a2a", "https://one.test/rest"]
-        assert urls[1] == ["https://two.test/a2a", "https://two.test/rest"]
+        assert urls[0] == [
+            "https://one.test/a2a",
+            "https://one.test/rest",
+            "https://one.test/a2a",
+            "https://one.test/rest",
+        ]
+        assert urls[1] == [
+            "https://two.test/a2a",
+            "https://two.test/rest",
+            "https://two.test/a2a",
+            "https://two.test/rest",
+        ]
         assert urls[2] == urls[0]
     finally:
         await service.aclose()
@@ -1403,11 +1761,16 @@ async def test_a2a_enable_rest_toggle_controls_routes_and_card_interfaces(enable
         status, _, payload = await handler.handle_request("GET", "/card", headers, b"")
         assert status == 200 and isinstance(payload, bytes)
         card_document = decode_json(payload)
-        card = ParseDict(card_document, proto.AgentCard())
-        expected_interfaces = [("JSONRPC", "http://agent.test/rpc")]
+        card = ParseDict(card_document, proto.AgentCard(), ignore_unknown_fields=True)
+        expected_interfaces = [("JSONRPC", "1.0", "http://agent.test/rpc")]
         if enable_rest:
-            expected_interfaces.append(("HTTP+JSON", "http://agent.test/rest"))
-        assert [(item.protocol_binding, item.url) for item in card.supported_interfaces] == expected_interfaces
+            expected_interfaces.append(("HTTP+JSON", "1.0", "http://agent.test/rest"))
+        expected_interfaces.append(("JSONRPC", "0.3.0", "http://agent.test/rpc"))
+        if enable_rest:
+            expected_interfaces.append(("HTTP+JSON", "0.3.0", "http://agent.test/rest"))
+        assert [
+            (item.protocol_binding, item.protocol_version, item.url) for item in card.supported_interfaces
+        ] == expected_interfaces
 
         alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="red", auth_scheme="jwt"))
         rpc_status, _, rpc_payload = await handler.handle_request(
@@ -1423,5 +1786,60 @@ async def test_a2a_enable_rest_toggle_controls_routes_and_card_interfaces(enable
         expected_rest_status = 200 if enable_rest else 404
         assert rest_send_status == expected_rest_status
         assert rest_get_status == expected_rest_status
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.parametrize(
+    ("scope_paths", "token_audience", "expect_authenticated"),
+    [
+        ({"raw_path": b"/rpc", "path": "/rpc"}, "https://svc.example.com/rpc", True),
+        ({"raw_path": b"", "path": "/rpc"}, "https://svc.example.com/rpc", True),
+        ({"path": "/rpc"}, "https://svc.example.com/rpc", True),
+        ({"raw_path": b"/rpc/a%20b", "path": "/rpc/a b"}, "https://svc.example.com/rpc/a%20b", True),
+        ({"raw_path": b"/rpc/a%20b", "path": "/rpc/a b"}, "https://svc.example.com/rpc/a b", False),
+        ({"raw_path": b"/rpc", "path": "/rpc"}, "https://svc.example.com/other", False),
+        ({"raw_path": b"", "path": ""}, "https://svc.example.com/rpc", False),
+    ],
+)
+async def test_a2a_request_context_forwards_raw_path_for_iap_audience(
+    scope_paths: dict[str, Any],
+    token_audience: str,
+    expect_authenticated: bool,
+) -> None:
+    """A2AHttpHandler.request_context forwards non-empty raw_path (falling back on empty bytes) to IAP."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    public_jwk = json.loads(ECAlgorithm.to_jwk(key.public_key()))
+    public_jwk["kid"] = "iap-a2a-1"
+    now = int(time.time())
+    token = jwt.encode(
+        {
+            "iss": IAP_ISSUER,
+            "aud": token_audience,
+            "sub": "accounts.google.com:77",
+            "email": "a2a@example.com",
+            "iat": now - 10,
+            "exp": now + 300,
+        },
+        key,
+        algorithm="ES256",
+        headers={"kid": "iap-a2a-1"},
+    )
+    iap_source = IapIdentitySource(
+        audience=RequestPathAudience("https://svc.example.com"),
+        jwks={"keys": [public_jwk]},
+    )
+    service = A2AService(A2AConfig(path="/rpc", agent_card_path="/card", agent_card=AgentCard(name="IapA2A")))
+    try:
+        handler = A2AHttpHandler(service)
+        scope: dict[str, Any] = {"type": "http", "client": ("10.0.0.5", 9000), **scope_paths}
+        ctx = await handler.request_context(scope, {IAP_ASSERTION_HEADER: token}, iap_source)
+        if expect_authenticated:
+            assert ctx.identity.user_id == "accounts.google.com:77"
+            assert ctx.identity.email == "a2a@example.com"
+            assert ctx.identity.auth_scheme == "iap"
+        else:
+            assert ctx.identity.user_id is None
+            assert ctx.identity.auth_scheme == "anonymous"
     finally:
         await service.aclose()

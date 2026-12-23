@@ -126,6 +126,7 @@ from vertebra.agent.mcp.webmcp import (
 
 if TYPE_CHECKING:
     from vertebra.agent.mcp.auth import (
+        OpaqueTokenVerifier,
         extract_missing_scopes,
         format_bearer_challenge,
         insufficient_scope_response,
@@ -161,6 +162,7 @@ if TYPE_CHECKING:
         OIDCProxyConfig,
         PKCEAuthorizationRequest,
         RegisteredOAuthClient,
+        TokenInfoVerifier,
         derive_pkce_challenge,
         generate_pkce_verifier,
         verify_pkce_s256,
@@ -183,6 +185,11 @@ if TYPE_CHECKING:
         create_proxy_server,
     )
     from vertebra.agent.mcp.server import MCPServer
+    from vertebra.agent.mcp.skills import (
+        SkillZipExportEntry,
+        SkillZipExportResult,
+        export_skill_zips,
+    )
     from vertebra.agent.mcp.transforms import (
         ComponentCatalog,
         ComponentTransform,
@@ -291,6 +298,7 @@ __all__ = [
     "OIDCDiscoveryDocument",
     "OIDCProxy",
     "OIDCProxyConfig",
+    "OpaqueTokenVerifier",
     "OpenAPIOperation",
     "OpenAPIParameter",
     "OpenAPISecurityError",
@@ -319,6 +327,8 @@ __all__ = [
     "SkillController",
     "SkillFile",
     "SkillIntegrityError",
+    "SkillZipExportEntry",
+    "SkillZipExportResult",
     "StdioMCPTransport",
     "StdioServerConfig",
     "SyncSkillSource",
@@ -326,6 +336,7 @@ __all__ = [
     "TaskRecord",
     "TaskStateError",
     "TextContent",
+    "TokenInfoVerifier",
     "ToolCallOutput",
     "ToolRegistry",
     "ToolTransform",
@@ -342,6 +353,7 @@ __all__ = [
     "decode_mcp_header_value",
     "derive_pkce_challenge",
     "encode_mcp_header_value",
+    "export_skill_zips",
     "extract_missing_scopes",
     "format_bearer_challenge",
     "generate_pkce_verifier",
@@ -399,6 +411,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "OIDCDiscoveryDocument": ("vertebra.agent.mcp.oauth_proxy", "OIDCDiscoveryDocument"),
     "OIDCProxy": ("vertebra.agent.mcp.oauth_proxy", "OIDCProxy"),
     "OIDCProxyConfig": ("vertebra.agent.mcp.oauth_proxy", "OIDCProxyConfig"),
+    "OpaqueTokenVerifier": ("vertebra.agent.mcp.auth", "OpaqueTokenVerifier"),
     "OpenAPIOperation": ("vertebra.agent.mcp.openapi", "OpenAPIOperation"),
     "OpenAPIParameter": ("vertebra.agent.mcp.openapi", "OpenAPIParameter"),
     "OpenAPISecurityError": ("vertebra.agent.mcp.openapi", "OpenAPISecurityError"),
@@ -413,13 +426,17 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "ResourcesAsTools": ("vertebra.agent.mcp.transforms", "ResourcesAsTools"),
     "ResponseCachingMiddleware": ("vertebra.agent.mcp.middleware", "ResponseCachingMiddleware"),
     "ResponseLimitingMiddleware": ("vertebra.agent.mcp.middleware", "ResponseLimitingMiddleware"),
+    "SkillZipExportEntry": ("vertebra.agent.mcp.skills", "SkillZipExportEntry"),
+    "SkillZipExportResult": ("vertebra.agent.mcp.skills", "SkillZipExportResult"),
     "StdioMCPTransport": ("vertebra.agent.mcp.transports", "StdioMCPTransport"),
     "StdioServerConfig": ("vertebra.agent.mcp.transports", "StdioServerConfig"),
+    "TokenInfoVerifier": ("vertebra.agent.mcp.oauth_proxy", "TokenInfoVerifier"),
     "ToolTransform": ("vertebra.agent.mcp.transforms", "ToolTransform"),
     "build_openapi_tools": ("vertebra.agent.mcp.openapi", "build_openapi_tools"),
     "confirm_tool_call": ("vertebra.agent.mcp.mrtr", "confirm_tool_call"),
     "create_proxy_server": ("vertebra.agent.mcp.proxy", "create_proxy_server"),
     "derive_pkce_challenge": ("vertebra.agent.mcp.oauth_proxy", "derive_pkce_challenge"),
+    "export_skill_zips": ("vertebra.agent.mcp.skills", "export_skill_zips"),
     "extract_missing_scopes": ("vertebra.agent.mcp.auth", "extract_missing_scopes"),
     "format_bearer_challenge": ("vertebra.agent.mcp.auth", "format_bearer_challenge"),
     "generate_pkce_verifier": ("vertebra.agent.mcp.oauth_proxy", "generate_pkce_verifier"),

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron
-from vertebra.agent.a2a.routes import ResolvedIdentitySource
+from vertebra.agent.a2a.routes import ResolvedIdentitySource, _scope_raw_path
 from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, LoweredHeaders, enter_request_task
 from vertebra.agent.core.identity import resolve_caller_identity
@@ -258,16 +258,20 @@ class MCPHttpHandler:
         """
         client = scope.get("client")
         peer = client[0] if client else None
+        raw_path = _scope_raw_path(scope)
         current = AgentContext.current()
         resolved = None
         if current is None and self.bindings.authorization is None and identity_source is not None:
-            resolved = ResolvedIdentitySource(await resolve_caller_identity(identity_source, headers, peer))
+            resolved = ResolvedIdentitySource(
+                await resolve_caller_identity(identity_source, headers, peer, raw_path=raw_path)
+            )
         transport_metadata = {"mcp_http_scheme": scope.get("scheme"), "mcp_http_peer": peer}
         if current is not None:
             return _copy_context(current, metadata={**current.metadata, **transport_metadata})
         return AgentContext.from_headers(
             headers,
             peer=peer,
+            raw_path=raw_path,
             user=scope.get("user"),
             auth=scope.get("auth"),
             identity_source=resolved,
@@ -667,11 +671,19 @@ class AsgiMCPApp:
             resp = MCPHttpResponse(status=status, headers=resp_headers, body=body)
         else:
             body = await self._read_scope_body(scope, receive)
+            peer = self._scope_client_host(scope)
+            raw_path = _scope_raw_path(scope)
             identity_source = None if self.bindings.authorization is not None else self.config.identity_source
+            resolved = (
+                ResolvedIdentitySource(await resolve_caller_identity(identity_source, headers, peer, raw_path=raw_path))
+                if identity_source is not None
+                else None
+            )
             context = AgentContext.from_headers(
                 headers,
-                identity_source=identity_source,
-                peer=self._scope_client_host(scope),
+                identity_source=resolved,
+                peer=peer,
+                raw_path=raw_path,
                 user=self._scope_value(scope, "user"),
                 auth=self._scope_value(scope, "auth"),
             )
@@ -721,10 +733,30 @@ class AsgiMCPApp:
                 raw_body = b""
 
             identity_source = None if self.bindings.authorization is not None else self.config.identity_source
-            context = (
-                AgentContext.from_scope(scope, identity_source=identity_source)
-                if isinstance(scope, Mapping)
-                else AgentContext.from_headers(headers, identity_source=identity_source)
+            url_path = str(getattr(url_obj, "path", None) or "") or None
+            if isinstance(scope, Mapping):
+                client = scope.get("client")
+                peer = str(client[0]) if client else None
+                raw_path = _scope_raw_path(scope) or url_path
+                user = scope.get("user")
+                auth = scope.get("auth")
+            else:
+                peer = None
+                raw_path = url_path
+                user = None
+                auth = None
+            resolved = (
+                ResolvedIdentitySource(await resolve_caller_identity(identity_source, headers, peer, raw_path=raw_path))
+                if identity_source is not None
+                else None
+            )
+            context = AgentContext.from_headers(
+                headers,
+                identity_source=resolved,
+                peer=peer,
+                raw_path=raw_path,
+                user=user,
+                auth=auth,
             )
             resp = await self.handler.dispatch(method, path, headers, raw_body, context, adopt_context=False)
         responses_mod = import_optional("starlette.responses")
@@ -923,7 +955,8 @@ class WsgiMCPApp:
                 else LoweredHeaders.from_pairs((str(k), str(v)) for k, v in dict(raw_headers).items())
             )
             identity_source = None if self.bindings.authorization is not None else self.config.identity_source
-            context = AgentContext.from_headers(headers, identity_source=identity_source)
+            raw_path = AgentContext._decode_raw_path(getattr(request, "raw_path", None)) or (path or None)
+            context = AgentContext.from_headers(headers, identity_source=identity_source, raw_path=raw_path)
             resp = self.handle_http(method, path, headers, bytes(request.body or b""), context=context)
             if resp.stream is not None:
                 return self.iter_stream(_python_stream(resp)), resp.status, resp.headers
@@ -937,7 +970,13 @@ class WsgiMCPApp:
             headers = LoweredHeaders.from_pairs((str(k), str(v)) for k, v in getattr(fl_req, "headers", {}).items())
             raw = bytes(fl_req.get_data() or b"")
             identity_source = None if self.bindings.authorization is not None else self.config.identity_source
-            context = AgentContext.from_wsgi_environ(fl_req.environ, identity_source=identity_source)
+            context = AgentContext.from_headers(
+                headers,
+                identity_source=identity_source,
+                peer=fl_req.environ.get("REMOTE_ADDR"),
+                raw_path=_wsgi_raw_path(fl_req.environ),
+                user=fl_req.environ.get("REMOTE_USER"),
+            )
         else:
             raise MissingDependencyError("flask", install_package="flask")
         resp = self.handle_http(method, path, headers, raw, context=context)
@@ -969,7 +1008,13 @@ class WsgiMCPApp:
         wsgi_in = environ.get("wsgi.input")
         raw = bytes(wsgi_in.read()) if wsgi_in is not None and hasattr(wsgi_in, "read") else b""
         identity_source = None if self.bindings.authorization is not None else self.config.identity_source
-        context = AgentContext.from_wsgi_environ(environ, identity_source=identity_source)
+        context = AgentContext.from_headers(
+            headers,
+            identity_source=identity_source,
+            peer=environ.get("REMOTE_ADDR"),
+            raw_path=_wsgi_raw_path(environ),
+            user=environ.get("REMOTE_USER"),
+        )
         resp = self.handle_http(method, path, headers, raw, context=context)
         status_line = f"{resp.status} OK" if resp.status < 400 else f"{resp.status} ERROR"
         start_response(status_line, list(resp.headers.items()))
@@ -1004,7 +1049,8 @@ class WsgiMCPApp:
                 headers = headers.without("authorization")
             body = bytes(request.body or b"")
             req_id = int(request.request_id)
-            context = AgentContext.from_headers(headers, identity_source=identity_source)
+            raw_path = AgentContext._decode_raw_path(request.raw_path) or (path or None)
+            context = AgentContext.from_headers(headers, identity_source=identity_source, raw_path=raw_path)
         else:
             method = default_method.upper()
             path = resolved_path
@@ -1034,6 +1080,19 @@ class WsgiMCPApp:
 type _HttpResponse = tuple[int, dict[str, str], bytes | StreamBody]
 
 _MANIFEST_HEADERS = (("Cache-Control", "public, max-age=60"),)
+
+
+def _wsgi_raw_path(environ: Mapping[str, Any]) -> str | None:
+    """Extract the request target path without query string from a WSGI environ mapping."""
+    raw_uri = environ.get("RAW_URI")
+    if isinstance(raw_uri, str) and raw_uri:
+        raw_path = raw_uri.split("?", 1)[0]
+        if raw_path:
+            return raw_path
+    script_name = environ.get("SCRIPT_NAME")
+    path_info = environ.get("PATH_INFO")
+    combined = f"{script_name if isinstance(script_name, str) else ''}{path_info if isinstance(path_info, str) else ''}"
+    return combined or None
 
 
 def _extract_tool_spec_scopes(spec: ToolSpec, *, authenticated: bool) -> tuple[str, ...]:

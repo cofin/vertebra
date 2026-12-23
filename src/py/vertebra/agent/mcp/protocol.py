@@ -42,6 +42,7 @@ SESSION_NAME_FIELDS = {
     "resources/subscribe": "uri",
     "resources/unsubscribe": "uri",
     "tasks/get": "taskId",
+    "tasks/result": "taskId",
     "tasks/update": "taskId",
     "tasks/cancel": "taskId",
 }

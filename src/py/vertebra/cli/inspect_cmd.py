@@ -173,6 +173,13 @@ def routes(
     help="Fail when any MCP tool or nested JSON Schema description exceeds character limits (--type mcp only).",
 )
 @click.option(
+    "--max-spec-bytes",
+    "max_spec_bytes",
+    type=int,
+    default=None,
+    help="Fail when the rendered UTF-8 MCP specification exceeds this byte limit (--type mcp only).",
+)
+@click.option(
     "--output",
     "output",
     type=click.Path(dir_okay=False, path_type=Path),
@@ -185,6 +192,7 @@ def schema(
     output_format: str = "json",
     compact: bool = False,
     strict_bounds: bool = False,
+    max_spec_bytes: int | None = None,
     output: Path | None = None,
 ) -> None:
     """Export the application OpenAPI, AsyncAPI, or MCP tool specification."""
@@ -193,6 +201,16 @@ def schema(
     if strict_bounds and normalized_type != "mcp":
         raise CLIError(
             "--strict-bounds is only supported with --type mcp.",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+    if max_spec_bytes is not None and normalized_type != "mcp":
+        raise CLIError(
+            "--max-spec-bytes is only supported with --type mcp.",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+    if max_spec_bytes is not None and max_spec_bytes <= 0:
+        raise CLIError(
+            "--max-spec-bytes must be a positive integer.",
             exit_code=EXIT_CONFIG_ERROR,
         )
     if compact and normalized_format != "json":
@@ -237,6 +255,15 @@ def schema(
             hint="Use --format json or --format yaml.",
             exit_code=EXIT_CONFIG_ERROR,
         )
+
+    if max_spec_bytes is not None:
+        rendered_bytes = len(rendered.encode("utf-8"))
+        if rendered_bytes > max_spec_bytes:
+            msg = (
+                f"Rendered MCP specification is {rendered_bytes} bytes, "
+                f"exceeding --max-spec-bytes limit of {max_spec_bytes} bytes."
+            )
+            raise click.ClickException(msg)
 
     if output is not None:
         write_text_atomic(output, rendered + "\n")

@@ -1831,3 +1831,29 @@ def test_resolve_app_and_run_literal_factory_args_and_no_parent_exec(
     finally:
         sys.modules.pop(mod_name, None)
         sys.modules.pop("vtb_flask_lazy_run_probe_mod", None)
+
+
+def test_vtb_build_help_lists_vacpack_02_options() -> None:
+    """Verify vtb build --help lists all 10 vacpack 0.2.0 options without adding top-level commands."""
+    runner = CliRunner()
+    top_help = runner.invoke(cli, ["--help"])
+    assert top_help.exit_code == 0, top_help.output
+    assert "vacpack" not in top_help.output.lower()
+    assert "prefetch" not in top_help.output.lower()
+
+    build_help = runner.invoke(cli, ["build", "--help"])
+    assert build_help.exit_code == 0, build_help.output
+    for option in (
+        "--compression",
+        "--compression-level",
+        "--python-size",
+        "--min-macos",
+        "--lockfile",
+        "--no-lock",
+        "--extra",
+        "--all-extras",
+        "--group",
+        "--cache-dir",
+    ):
+        assert option in build_help.output
+    assert ".tar.zst" in build_help.output

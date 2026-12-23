@@ -23,6 +23,7 @@ from vertebra.agent.classifiers.types import (
     Classifier,
     ClassifierError,
     ClassifierInputPart,
+    ClassifierTruncationError,
     Question,
     RefusalAnswer,
     Score,
@@ -495,3 +496,102 @@ async def test_llm_classifier_maps_failures_and_refusals_to_refusal_answer(
     assert isinstance(answer, RefusalAnswer)
     assert answer.code == expected_code
     _ = cast("ClassifierError | None", None)
+
+
+@pytest.mark.parametrize("finish_reason", ["MAX_TOKENS", "max_tokens", "length"])
+@pytest.mark.parametrize("raw_output", ['{"label": "bu', ""])
+async def test_llm_classifier_raises_truncation_error_on_token_limit(
+    finish_reason: str,
+    raw_output: str,
+) -> None:
+    """LLMClassifier raises ClassifierTruncationError when truncated output is empty or invalid JSON."""
+    usage = GenAiUsage(input_tokens=50, output_tokens=100, thought_tokens=100)
+    deltas = [
+        ModelDelta(event_type="delta", text=raw_output),
+        ModelDelta(
+            event_type="usage",
+            usage=usage,
+            response_model="mock-llm-trunc",
+            finish_reason=finish_reason,
+        ),
+    ]
+    classifier = LLMClassifier(DummyMockModel([deltas]))
+    questions: dict[str, Question] = {
+        "c": Choice(instructions="Pick", choices=("billing", "support")),
+    }
+
+    with pytest.raises(ClassifierTruncationError) as exc_info:
+        await classifier.classify(input="check", questions=questions)
+
+    exc = exc_info.value
+    assert isinstance(exc, ClassifierError)
+    assert exc.code == "max_tokens"
+    assert exc.finish_reason == finish_reason
+    assert exc.thought_tokens == 100
+    assert exc.usage == usage
+    assert exc.raw_text == raw_output
+    assert exc.model == "mock-llm-trunc"
+
+
+@pytest.mark.parametrize(
+    ("raw_output", "expected_code"),
+    [
+        ("not-json-at-all", "invalid_json"),
+        ("", "empty_response"),
+    ],
+)
+async def test_llm_classifier_preserves_refusal_with_stop_finish_reason(
+    raw_output: str,
+    expected_code: str,
+) -> None:
+    """LLMClassifier keeps RefusalAnswer for non-truncated failures and records thought_tokens and finish_reason."""
+    usage = GenAiUsage(input_tokens=20, output_tokens=5, thought_tokens=12)
+    deltas = [
+        ModelDelta(event_type="delta", text=raw_output),
+        ModelDelta(event_type="usage", usage=usage, response_model="mock-llm-stop", finish_reason="STOP"),
+    ]
+    classifier = LLMClassifier(DummyMockModel([deltas]))
+    questions: dict[str, Question] = {
+        "c": Choice(instructions="Pick", choices=("allow", "block")),
+    }
+
+    response = await classifier.classify(input="check", questions=questions)
+    answer = response.answers["c"]
+    assert isinstance(answer, RefusalAnswer)
+    assert answer.code == expected_code
+    assert response.thought_tokens == 12
+    assert response.finish_reason == "STOP"
+
+
+async def test_llm_classifier_returns_valid_json_even_with_max_tokens_finish_reason() -> None:
+    """LLMClassifier returns a valid ClassifierResponse when JSON parses cleanly despite MAX_TOKENS."""
+    payload = encode_json_bytes(
+        {
+            "answers": {
+                "route": {
+                    "type": "choice",
+                    "choice": "billing",
+                    "probabilities": {"billing": 0.95, "support": 0.05},
+                    "confidence": 0.95,
+                }
+            }
+        }
+    ).decode("utf-8")
+    usage = GenAiUsage(input_tokens=30, output_tokens=40, thought_tokens=15)
+    deltas = [
+        ModelDelta(event_type="delta", text=payload),
+        ModelDelta(event_type="usage", usage=usage, response_model="mock-llm-valid", finish_reason="MAX_TOKENS"),
+    ]
+    classifier = LLMClassifier(DummyMockModel([deltas]))
+    questions: dict[str, Question] = {
+        "route": Choice(instructions="Pick department", choices=("billing", "support")),
+    }
+
+    response = await classifier.classify(input="invoice failed", questions=questions)
+    assert response.thought_tokens == 15
+    assert response.finish_reason == "MAX_TOKENS"
+    assert response.answers["route"] == ChoiceAnswer(
+        choice="billing",
+        probabilities={"billing": 0.95, "support": 0.05},
+        confidence=0.95,
+    )

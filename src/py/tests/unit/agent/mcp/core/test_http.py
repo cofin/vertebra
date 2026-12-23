@@ -29,6 +29,8 @@ from vertebra.agent.mcp import (
     encode_mcp_header_value,
 )
 from vertebra.agent.mcp.auth import MCPAuthPolicy, OAuthServerMetadata
+from vertebra.agent.mcp.context import MCPContext
+from vertebra.agent.mcp.middleware import MCPCallNext, MCPMiddleware
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.protocol import (
     MCP_HTTP_ACCEPT,
@@ -632,3 +634,114 @@ async def test_stateful_post_skips_lazy_sse_when_client_lacks_sampling_and_elici
         assert logging_lazy_calls == 1
     finally:
         await logging_core.aclose()
+
+
+class _RecordingMetadataMiddleware(MCPMiddleware):
+    """Record a snapshot of ``MCPContext.metadata`` per dispatched request."""
+
+    def __init__(self) -> None:
+        self.snapshots: list[tuple[str | None, dict[str, Any]]] = []
+
+    async def on_message(
+        self,
+        context: MCPContext,
+        params: dict[str, Any],
+        call_next: MCPCallNext,
+    ) -> Any:
+        self.snapshots.append((context.method, dict(context.metadata)))
+        return await call_next(context, params)
+
+
+@pytest.mark.parametrize("meta_version", ["2025-06-18", "2026-07-28", "1900-01-01"])
+async def test_session_and_initialize_metadata_not_poisoned_by_meta_protocol_version(
+    meta_version: str,
+) -> None:
+    """_meta protocolVersion is never recorded as mcp_explicit_protocol_version in session mode."""
+    recorder = _RecordingMetadataMiddleware()
+    core = MCPCore(middleware=(recorder,))
+    owner = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+
+    init_default = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": meta_version}},
+                }
+            ),
+        )
+    )
+    assert init_default.status == 200
+    assert decode_json(init_default.body)["result"]["protocolVersion"] == "2025-11-25"
+    init_method, init_meta = recorder.snapshots[-1]
+    assert init_method == "initialize"
+    assert "mcp_explicit_protocol_version" not in init_meta
+
+    init_2025_06 = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18"},
+                }
+            ),
+        )
+    )
+    assert init_2025_06.status == 200
+    sid = init_2025_06.headers["Mcp-Session-Id"]
+
+    no_header_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            headers={"Mcp-Session-Id": sid},
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/list",
+                    "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": meta_version}},
+                }
+            ),
+        )
+    )
+    assert no_header_resp.status == 200
+    assert no_header_resp.headers["MCP-Protocol-Version"] == "2025-06-18"
+    no_header_method, no_header_meta = recorder.snapshots[-1]
+    assert no_header_method == "tools/list"
+    assert no_header_meta["mcp_protocol_version"] == "2025-06-18"
+    assert "mcp_explicit_protocol_version" not in no_header_meta
+
+    with_header_resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            headers={"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"},
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/list",
+                    "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": meta_version}},
+                }
+            ),
+        )
+    )
+    assert with_header_resp.status == 200
+    assert with_header_resp.headers["MCP-Protocol-Version"] == "2025-06-18"
+    header_method, header_meta = recorder.snapshots[-1]
+    assert header_method == "tools/list"
+    assert header_meta["mcp_explicit_protocol_version"] == "2025-06-18"
+    await core.aclose()

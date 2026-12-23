@@ -885,3 +885,266 @@ async def test_post_and_listen_sse_do_not_overwrite_get_last_event_id_and_eof_wi
     ]
     assert events == [(None, "first"), (None, "second")]
     assert recorded_ids == ["complete-1"]
+
+
+@pytest.mark.parametrize(
+    ("task_arg", "meta_arg", "expected_task", "expected_meta"),
+    [
+        (True, None, {}, None),
+        ({"ttl": 5000}, None, {"ttl": 5000}, None),
+        (True, {"trace": "test-trace"}, {}, {"trace": "test-trace"}),
+        (False, None, None, None),
+        (None, None, None, None),
+    ],
+)
+async def test_mcp_client_call_tool_task_parameter(
+    task_arg: bool | dict[str, Any] | None,
+    meta_arg: dict[str, Any] | None,
+    expected_task: dict[str, Any] | None,
+    expected_meta: dict[str, Any] | None,
+) -> None:
+    """call_tool forwards top-level params.task only when task is True or a mapping."""
+    captured: list[dict[str, Any]] = []
+
+    def request(req: WireRequest) -> WireResponse:
+        if req.method == "DELETE":
+            return _json(204)
+        frame = decode_json(req.body)
+        captured.append(frame)
+        if frame["method"] == "initialize":
+            return _json(
+                200,
+                {"jsonrpc": "2.0", "id": frame["id"], "result": {"protocolVersion": "2025-11-25"}},
+                {"Mcp-Session-Id": "sess-task"},
+            )
+        if frame["method"] == "notifications/initialized":
+            return _json(202)
+        return _json(200, {"jsonrpc": "2.0", "id": frame["id"], "result": {"taskId": "task-1", "status": "working"}})
+
+    async with (
+        WireServer(request) as server,
+        MCPStreamableHttpClient(
+            f"{server.url}/rpc",
+            mode="session",
+            bearer_token="test-token-placeholder",
+            enable_get_sse=False,
+        ) as client,
+    ):
+        await client.call_tool("slow", {"x": 1}, meta_arg, task=task_arg)
+
+    call_frame = next(frame for frame in captured if frame["method"] == "tools/call")
+    params = call_frame["params"]
+    assert params["name"] == "slow"
+    assert params["arguments"] == {"x": 1}
+    if expected_task is None:
+        assert "task" not in params
+    else:
+        assert params["task"] == expected_task
+    if expected_meta is None:
+        assert "_meta" not in params
+    else:
+        assert params["_meta"] == expected_meta
+
+
+async def test_mcp_client_get_task_result_uses_long_read_client_and_respects_timeout() -> None:
+    """get_task_result bypasses self.timeout_s via a lazily owned long-read client and honors explicit timeout_s."""
+    seen_headers: list[tuple[str | None, str | None]] = []
+
+    async def request(req: WireRequest) -> WireResponse:
+        if req.method == "DELETE":
+            return _json(204)
+        frame = decode_json(req.body)
+        if frame["method"] == "initialize":
+            return _json(
+                200,
+                {"jsonrpc": "2.0", "id": frame["id"], "result": {"protocolVersion": "2025-11-25"}},
+                {"Mcp-Session-Id": "sess-long"},
+            )
+        if frame["method"] == "notifications/initialized":
+            return _json(202)
+        assert frame["method"] == "tasks/result"
+        assert frame["params"] == {"taskId": "task-long"}
+        seen_headers.append((req.header("mcp-method"), req.header("mcp-name")))
+        await asyncio.sleep(0.25)
+        return _json(
+            200,
+            {"jsonrpc": "2.0", "id": frame["id"], "result": {"content": [{"type": "text", "text": "finished"}]}},
+        )
+
+    async with WireServer(request) as server:
+        client = MCPStreamableHttpClient(
+            f"{server.url}/rpc",
+            mode="session",
+            timeout_s=0.1,
+            bearer_token="test-token-placeholder",
+            enable_get_sse=False,
+        )
+        result = await client.get_task_result("task-long")
+        assert result == {"content": [{"type": "text", "text": "finished"}]}
+        assert seen_headers == [("tasks/result", "task-long")]
+        long_read_ref = client._owned_long_read_client
+        assert long_read_ref is not None
+        assert long_read_ref is not client._owned_client
+        assert not long_read_ref.closed
+
+        longer_result = await client.get_task_result("task-long", timeout_s=1.0)
+        assert longer_result == {"content": [{"type": "text", "text": "finished"}]}
+
+        with pytest.raises(TimeoutError):
+            await client.get_task_result("task-long", timeout_s=0.05)
+
+        await client.aclose()
+        assert client._owned_long_read_client is None
+        assert long_read_ref.closed
+
+
+@pytest.mark.parametrize(
+    ("poll_fields", "expected_sleep"),
+    [
+        ({"pollInterval": 50}, 0.05),
+        ({"pollIntervalMs": 120}, 0.12),
+        ({"pollIntervalMs": 40, "pollInterval": 900}, 0.04),
+        ({"pollInterval": 0}, 0.001),
+        ({}, 0.25),
+    ],
+)
+async def test_mcp_client_poll_task_honors_poll_interval_variants(
+    monkeypatch: pytest.MonkeyPatch,
+    poll_fields: dict[str, Any],
+    expected_sleep: float,
+) -> None:
+    """poll_task reads pollIntervalMs and falls back to 2025-11-25 pollInterval on flat task payloads."""
+    sleep_calls: list[float] = []
+    polls = 0
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    def request(req: WireRequest) -> WireResponse:
+        nonlocal polls
+        if req.method == "DELETE":
+            return _json(204)
+        frame = decode_json(req.body)
+        if frame["method"] == "initialize":
+            return _json(
+                200,
+                {"jsonrpc": "2.0", "id": frame["id"], "result": {"protocolVersion": "2025-11-25"}},
+                {"Mcp-Session-Id": "sess-poll"},
+            )
+        if frame["method"] == "notifications/initialized":
+            return _json(202)
+        polls += 1
+        if polls == 1:
+            return _json(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {"taskId": "task-poll", "status": "working", **poll_fields},
+                },
+            )
+        return _json(
+            200,
+            {
+                "jsonrpc": "2.0",
+                "id": frame["id"],
+                "result": {
+                    "taskId": "task-poll",
+                    "status": "completed",
+                    "ttl": None,
+                    "statusMessage": "done",
+                    "createdAt": "2026-12-22T00:00:00Z",
+                    "lastUpdatedAt": "2026-12-22T00:00:01Z",
+                },
+            },
+        )
+
+    async with (
+        WireServer(request) as server,
+        MCPStreamableHttpClient(
+            f"{server.url}/rpc",
+            mode="session",
+            bearer_token="test-token-placeholder",
+            enable_get_sse=False,
+        ) as client,
+    ):
+        final = await client.poll_task("task-poll")
+
+    assert final["status"] == "completed"
+    assert final["statusMessage"] == "done"
+    assert sleep_calls == [expected_sleep]
+
+
+@pytest.mark.parametrize("mode", ["session", "auto", "stateless"])
+async def test_mcp_client_stateless_meta_hygiene_by_mode(mode: Any) -> None:
+    """Stateless _meta keys are omitted on initialize and 2025-* sessions, and kept on 2026-07-28 requests."""
+    frames: list[dict[str, Any]] = []
+    stateless_keys = {
+        VERSION,
+        "io.modelcontextprotocol/clientInfo",
+        CAPS,
+    }
+
+    def request(req: WireRequest) -> WireResponse:
+        if req.method == "DELETE":
+            return _json(204)
+        frame = decode_json(req.body)
+        frames.append(frame)
+        method = frame["method"]
+        if method == "server/discover":
+            if mode == "auto":
+                return _json(
+                    400,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": frame["id"],
+                        "error": {
+                            "code": -32022,
+                            "message": "Session required",
+                            "data": {"supported": ["2025-11-25"]},
+                        },
+                    },
+                )
+            return _json(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {
+                        "resultType": "complete",
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": {},
+                    },
+                },
+            )
+        if method == "initialize":
+            return _json(
+                200,
+                {"jsonrpc": "2.0", "id": frame["id"], "result": {"protocolVersion": "2025-11-25"}},
+                {"Mcp-Session-Id": "sess-meta"},
+            )
+        if method == "notifications/initialized":
+            return _json(202)
+        return _json(200, {"jsonrpc": "2.0", "id": frame["id"], "result": {"content": []}})
+
+    async with (
+        WireServer(request) as server,
+        MCPStreamableHttpClient(
+            f"{server.url}/rpc",
+            mode=mode,
+            bearer_token="test-token-placeholder",
+            enable_get_sse=False,
+        ) as client,
+    ):
+        await client.call_tool("echo", {"x": 1})
+
+    for frame in frames:
+        meta = frame.get("params", {}).get("_meta", {})
+        if frame["method"] in {"initialize", "notifications/initialized"} or (
+            mode in {"session", "auto"} and frame["method"] == "tools/call"
+        ):
+            assert not (stateless_keys & set(meta))
+        else:
+            assert stateless_keys <= set(meta)

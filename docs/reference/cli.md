@@ -151,7 +151,7 @@ vtb build [OPTIONS]
 | `--standalone` | `flag` | `False` | Assemble a relocatable standalone distribution directory |
 | `--onefile` | `flag` | `False` | Package application into a self-extracting single-file executable via vacpack |
 | `--tauri-sidecar` | `flag` | `False` | Emit a native Tauri sidecar binary using target-triple naming (requires --onefile) |
-| `--archive` | `path` | - | Emit a reproducible .tar.gz runtime archive alongside or instead of a single-file binary |
+| `--archive` | `path` | - | Emit a reproducible .tar.gz or .tar.zst runtime archive alongside or instead of a single-file binary |
 | `--runtime-archive` | `file` | - | Local target Python archive for onefile or Tauri sidecar packaging |
 | `--runtime-sha256` | `text` | - | Pinned SHA-256 checksum of --runtime-archive. |
 | `--wheelhouse` | `directory` | - | Local directory of wheels for offline or air-gapped packaging |
@@ -170,6 +170,16 @@ vtb build [OPTIONS]
 | `--sign-identity` | `text` | - | Signing identity or certificate reference for --sign-mode sign |
 | `--compile-bytecode` | `choice(none | checked-hash | unchecked-hash)` | `"none"` | Bytecode precompilation mode for onefile bundles |
 | `--skip-compat-check` | `flag` | `False` | Skip ELF/Mach-O/PE binary compatibility checks during onefile packaging |
+| `--compression` | `choice(gzip | zstd)` | - | Compression algorithm for onefile payloads and archives (gzip or zstd) |
+| `--compression-level` | `integer` | - | Compression level for onefile payloads (gzip: 1-9, zstd: 1-22) |
+| `--python-size` | `choice(full | standard | minimal)` | - | Python runtime footprint for onefile bundles (full, standard, or minimal) |
+| `--min-macos` | `text` | - | Minimum macOS deployment target version for Mach-O compatibility checks (for example 13.0) |
+| `--lockfile` | `file` | - | Project lockfile (uv.lock or pylock.toml) for locked onefile dependency installation |
+| `--no-lock` | `flag` | `False` | Disable automatic uv.lock or pylock.toml discovery during onefile packaging |
+| `--extra` | `text` | - | Optional project dependency extra to include during onefile packaging (repeatable) |
+| `--all-extras` | `flag` | `False` | Include all optional project dependency extras during onefile packaging |
+| `--group` | `text` | - | PEP 735 dependency group to include during onefile packaging (repeatable) |
+| `--cache-dir` | `directory` | - | Directory for caching downloaded Python runtimes and vacpack launchers |
 
 #### `vtb doctor`
 
@@ -235,6 +245,7 @@ vtb schema [OPTIONS]
 | `--format` | `choice(json | yaml)` | `"json"` | Serialization format for the emitted specification. |
 | `--compact` | `flag` | `False` | Emit compact single-line JSON output (requires --format json). |
 | `--strict-bounds` | `flag` | `False` | Fail when any MCP tool or nested JSON Schema description exceeds character limits (--type mcp only). |
+| `--max-spec-bytes` | `integer` | - | Fail when the rendered UTF-8 MCP specification exceeds this byte limit (--type mcp only). |
 | `--output` | `file` | - | Write the rendered specification to a UTF-8 file instead of stdout. |
 
 #### `vtb shell`
@@ -519,7 +530,8 @@ vtb ai export [OPTIONS] [APP_TARGET]
 | --- | --- | --- | --- |
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
 | `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
-| `--target` | `choice(aistudio)` | `"aistudio"` | Target external AI build platform |
+| `--target` | `choice(aistudio | skills)` | `"aistudio"` | Target external AI build platform |
+| `--exclude-skill` | `text` | - | Skill name to exclude when using --target skills (repeatable). |
 | `--runtime` | `choice(python | web)` | `"web"` | Target Google AI Studio Build runtime (python for Python 3.12+, web for Node 22 + React + Vite) |
 | `--out` | `path` | - | **Required.** Destination directory path or .zip archive path |
 | `--mocks`, `--no-mocks` | `flag` | `True` | Include deterministic JSON Schema-derived tool mock fixtures |

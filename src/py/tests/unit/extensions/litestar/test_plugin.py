@@ -38,7 +38,7 @@ from litestar_mcp import MCPConfig as LitestarMCPConfig
 from tests._support.resp_server import Resp3FakeServer
 from tests._support.resp_server import resp3_server as resp3_server
 from vertebra._vertebra import Request as NativeRequest
-from vertebra.agent.a2a import A2AConfig, FileUriPolicy
+from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AService, AgentCard, FileUriPolicy
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.confirmation import CacheConfirmationStore
 from vertebra.agent.core.context import AgentContext
@@ -66,7 +66,7 @@ from vertebra.extensions.litestar import (
 )
 from vertebra.extensions.litestar.agent import on_litestar_app_init
 from vertebra.extensions.litestar.channels import ChannelsBackend, create_channels_plugin
-from vertebra.extensions.litestar.mcp import create_mcp_plugin
+from vertebra.extensions.litestar.mcp import LitestarA2AMount, create_mcp_plugin
 from vertebra.extensions.litestar.store import RedisStore, ValkeyStore, _RedisStoreImpl, _ValkeyStoreImpl
 from vertebra.server.channels import ChannelBus
 from vertebra.server.loops import EventLoopPool
@@ -74,7 +74,7 @@ from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.responses import _schedule_coros
 from vertebra.server.routing.compiled import get_attached_fastpath
 from vertebra.storage import AsyncObjectStore, LocalConfig, MemoryConfig, StreamingStorageResponse
-from vertebra.typing import ImproperConfigurationError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.concurrency import CancelScope, TaskGroup
 from vertebra.utils.serializers import decode_json, encode_msgpack_bytes
 
@@ -1356,3 +1356,117 @@ def test_litestar_extension_forwards_a2a_file_uri_policy(use_custom_policy: bool
     assert app.state["a2a_file_uri_policy"] == expected_policy
     assert host_writable.file_uri_policy == expected_policy
     assert host_readonly.file_uri_policy is None
+
+
+@pytest.mark.parametrize("case", ["v1-prefix", "dynamic-handler"])
+def test_agent_plugin_rejects_litestar_a2a_v03_collisions(case: str) -> None:
+    """AgentPlugin rejects LitestarA2A /v1 HTTP+JSON prefixes and dynamic handler collisions."""
+
+    class NoopExecutor(AgentExecutor):
+        async def execute(self, context: Any, event_queue: Any) -> None:
+            return None
+
+        async def cancel(self, context: Any, event_queue: Any) -> None:
+            return None
+
+    class DynamicLitestarA2A(LitestarA2A):
+        _dynamic_handlers: list[Any]
+
+    host_path = "/rest" if case == "v1-prefix" else "/host"
+    card = ProtoAgentCard(
+        name="host-agent",
+        description="host",
+        version="1.0",
+        capabilities=ProtoAgentCapabilities(),
+        default_input_modes=["text/plain"],
+        default_output_modes=["text/plain"],
+        supported_interfaces=[
+            ProtoAgentInterface(
+                url=f"https://agents.example.com{host_path}",
+                protocol_binding="JSONRPC",
+                protocol_version="1.0",
+            )
+        ],
+    )
+    if case == "v1-prefix":
+        host: LitestarA2A = LitestarA2A(
+            card,
+            NoopExecutor(),
+            LitestarA2AConfig(path="/rest", agent_card_path="/host-card", enable_http_json=True),
+        )
+        http_json_path = "/rest/v1"
+    else:
+
+        @get("/rest/v1/tasks/{id:str}")
+        async def dynamic_v03_task(id: str) -> dict[str, str]:
+            return {"id": id}
+
+        dynamic_host = DynamicLitestarA2A(
+            card,
+            NoopExecutor(),
+            LitestarA2AConfig(path="/host", agent_card_path="/host-card", enable_http_json=False),
+        )
+        dynamic_host._dynamic_handlers = [dynamic_v03_task]
+        host = dynamic_host
+        http_json_path = "/rest"
+
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            mcp=None,
+            a2a=A2AConfig(
+                path="/rpc",
+                agent_card_path="/card",
+                base_url="https://native.example.test",
+                agent_card=AgentCard(name="Native"),
+            ),
+            a2a_bindings=A2ABindingsConfig(http_json_path=http_json_path),
+        )
+    )
+    with pytest.raises(ValueError, match="A2A route collision:"):
+        Litestar(plugins=[host, plugin])
+
+
+@pytest.mark.parametrize("target", ["agent-plugin", "litestar-mount"])
+def test_a2a_missing_sdk_hints_pin_1_4_1(monkeypatch: pytest.MonkeyPatch, target: str) -> None:
+    """Missing a2a-sdk raises MissingDependencyError pinning a2a-sdk[signing]>=1.4.1."""
+    if target == "agent-plugin":
+        monkeypatch.setitem(sys.modules, "vertebra.agent.a2a.sdk", None)
+        plugin = AgentPlugin(
+            AgentPluginConfig(
+                mcp=None,
+                a2a=A2AConfig(path="/rpc", agent_card_path="/card", agent_card=AgentCard(name="Native")),
+            )
+        )
+        service = A2AService(A2AConfig(path="/rpc", agent_card_path="/card", agent_card=AgentCard(name="Native")))
+        with pytest.raises(MissingDependencyError) as exc_info:
+            plugin._build_a2a_handler(service)
+    else:
+        monkeypatch.setitem(sys.modules, "litestar_mcp.a2a.plugin", None)
+        card = ProtoAgentCard(
+            name="host-agent",
+            description="host",
+            version="1.0",
+            capabilities=ProtoAgentCapabilities(),
+            default_input_modes=["text/plain"],
+            default_output_modes=["text/plain"],
+            supported_interfaces=[
+                ProtoAgentInterface(
+                    url="https://agents.example.com/host-a2a",
+                    protocol_binding="JSONRPC",
+                    protocol_version="1.0",
+                )
+            ],
+        )
+
+        class NoopExecutor(AgentExecutor):
+            async def execute(self, context: Any, event_queue: Any) -> None:
+                return None
+
+            async def cancel(self, context: Any, event_queue: Any) -> None:
+                return None
+
+        mount = LitestarA2AMount(agent_card=card, request_handler=NoopExecutor())
+        with pytest.raises(MissingDependencyError) as exc_info:
+            mount.build_plugin()
+
+    assert "a2a-sdk[signing]>=1.4.1" in exc_info.value.hint

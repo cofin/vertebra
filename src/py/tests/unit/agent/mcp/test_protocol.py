@@ -12,6 +12,7 @@ from vertebra.agent.core.context import (
 from vertebra.agent.core.jsonrpc import (
     INVALID_PARAMS,
     INVALID_REQUEST,
+    METHOD_NOT_FOUND,
 )
 from vertebra.agent.core.schema import Tool, tool
 from vertebra.agent.core.sse import SseFrame
@@ -336,6 +337,99 @@ async def test_mcp_header_and_meta_version_conflict_returns_header_mismatch() ->
     )
     assert resp.status == 400
     assert decode_json(resp.body)["error"]["code"] == HEADER_MISMATCH
+
+
+@pytest.mark.parametrize("meta_version", ["2026-07-28", "1900-01-01"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "initialize_no_header",
+        "initialize_session_header",
+        "tools_list_session_header",
+        "tools_list_existing_session_no_header",
+    ],
+)
+async def test_mcp_ignores_meta_protocol_version_on_initialize_and_session_requests(
+    case: str,
+    meta_version: str,
+) -> None:
+    """Ignore _meta protocolVersion on initialize, 2025-* header requests, and 2025-* session requests."""
+    core = MCPCore()
+    owner = AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="t1"))
+    headers: dict[str, str] = {}
+    method = "initialize"
+    params: dict[str, Any] = {"_meta": {"io.modelcontextprotocol/protocolVersion": meta_version}}
+
+    if case == "initialize_session_header":
+        headers = {"MCP-Protocol-Version": "2025-11-25"}
+    elif case == "tools_list_session_header":
+        method = "tools/list"
+        headers = {"MCP-Protocol-Version": "2025-11-25"}
+    elif case == "tools_list_existing_session_no_header":
+        init_resp = await core.handle(
+            MCPHttpRequest(
+                method="POST",
+                path="/mcp",
+                context=owner,
+                body=encode_json_bytes(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-11-25"},
+                    }
+                ),
+            )
+        )
+        assert init_resp.status == 200
+        method = "tools/list"
+        headers = {"Mcp-Session-Id": init_resp.headers["Mcp-Session-Id"]}
+
+    resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            context=owner,
+            headers=headers,
+            body=encode_json_bytes({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}),
+        )
+    )
+    assert resp.status == 200
+    assert resp.headers["MCP-Protocol-Version"] == "2025-11-25"
+    result = decode_json(resp.body)["result"]
+    if method == "initialize":
+        assert resp.headers["Mcp-Session-Id"]
+        assert result["protocolVersion"] == "2025-11-25"
+    else:
+        assert result["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2025-11-25"
+    await core.aclose()
+
+
+async def test_mcp_stateless_header_on_initialize_still_rejects_method_not_found() -> None:
+    """MCP-Protocol-Version 2026-07-28 on initialize stays stateless and returns HTTP 404 -32601."""
+    core = MCPCore()
+    resp = await core.handle(
+        MCPHttpRequest(
+            method="POST",
+            path="/mcp",
+            headers={
+                "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+                "Mcp-Method": "initialize",
+                "Accept": MCP_HTTP_ACCEPT,
+            },
+            body=encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "initialize",
+                    "params": {"_meta": stateless_request_meta()},
+                }
+            ),
+        )
+    )
+    assert resp.status == 404
+    assert decode_json(resp.body)["error"]["code"] == METHOD_NOT_FOUND
+    await core.aclose()
 
 
 @pytest.mark.parametrize("version", [v for v in SUPPORTED_PROTOCOL_VERSIONS if v != "2025-03-26"])

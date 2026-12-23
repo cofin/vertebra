@@ -217,3 +217,90 @@ async def test_native_a2a_mount_applies_agent_card_route_opt_without_hardcoding_
     finally:
         await default_service.aclose()
         await custom_service.aclose()
+
+
+async def test_a2a_tenant_header_fallback_and_auth_on_v03_rpc_and_rest() -> None:
+    """Apply X-A2A-Tenant fallback and authorize_tenant identically on A2A 0.3 JSON-RPC and REST."""
+    allowed_pairs = {("alice", "red"), ("alice", "green")}
+
+    async def authorize_tenant(ctx: AgentContext, tenant: str) -> bool:
+        return (ctx.identity.user_id, tenant) in allowed_pairs
+
+    service = A2AService(A2AConfig(path="/rpc", agent_card=AgentCard(name="TenantV03")))
+    try:
+        handler = A2AHttpHandler(
+            service,
+            bindings=A2ABindingsConfig(http_json_path="/rest", authorize_tenant=authorize_tenant),
+        )
+        alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="red", auth_scheme="jwt"))
+        v03_headers = {"host": "agent.test", "a2a-version": "0.3"}
+        v03_msg = {"message": {"role": "user", "messageId": "m-v03", "parts": [{"kind": "text", "text": "hello"}]}}
+        v03_rest_msg = {"request": {"role": "ROLE_USER", "messageId": "m-v03-rest", "content": [{"text": "hello"}]}}
+
+        status, meta, payload = await handler.handle_request(
+            "POST",
+            "/rpc",
+            {**v03_headers, "X-A2A-Tenant": "green"},
+            _rpc("message/send", v03_msg),
+            alice,
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        rpc_task_id = decode_json(payload)["result"]["id"]
+
+        status, meta, payload = await handler.handle_request(
+            "GET",
+            f"/rest/v1/tasks/{rpc_task_id}",
+            {**v03_headers, "x-a2a-tenant": "green"},
+            b"",
+            alice,
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        assert decode_json(payload)["id"] == rpc_task_id
+
+        status, meta, _ = await handler.handle_request(
+            "GET",
+            f"/rest/v1/tasks/{rpc_task_id}",
+            {**v03_headers, "x-a2a-tenant": "red"},
+            b"",
+            alice,
+        )
+        assert status == 404 and meta["A2A-Version"] == "0.3"
+
+        status, meta, payload = await handler.handle_request(
+            "POST",
+            "/rpc",
+            {**v03_headers, "X-A2A-Tenant": "blue"},
+            _rpc("message/send", v03_msg),
+            alice,
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        assert decode_json(payload)["error"]["code"] == -32602
+
+        status, meta, payload = await handler.handle_request(
+            "POST",
+            "/rest/v1/message:send",
+            {**v03_headers, "X-A2A-Tenant": "green"},
+            encode_json_bytes(v03_rest_msg),
+            alice,
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+        rest_task_id = decode_json(payload)["task"]["id"]
+        status, meta, _ = await handler.handle_request(
+            "GET",
+            f"/rest/v1/tasks/{rest_task_id}",
+            {**v03_headers, "X-A2A-Tenant": "green"},
+            b"",
+            alice,
+        )
+        assert status == 200 and meta["A2A-Version"] == "0.3"
+
+        status, meta, payload = await handler.handle_request(
+            "POST",
+            "/rest/v1/message:send",
+            {**v03_headers, "X-A2A-Tenant": "blue"},
+            encode_json_bytes(v03_rest_msg),
+            alice,
+        )
+        assert status == 400 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+    finally:
+        await service.aclose()

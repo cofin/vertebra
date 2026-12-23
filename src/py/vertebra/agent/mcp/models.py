@@ -93,6 +93,7 @@ SESSION_ONLY_METHODS: frozenset[str] = frozenset(
         "logging/setLevel",
         "resources/subscribe",
         "resources/unsubscribe",
+        "tasks/result",
     }
 )
 SESSION_CAPACITY_EXHAUSTED: int = -32000
@@ -158,8 +159,8 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
     """Expose progressive `skill://` resource catalogs and discovery tools."""
     tasks_enabled: bool = True
     """Enable task operations when the corresponding wire binding is configured."""
-    session_task_dialect: bool = False
-    """Allow Vertebra's older tasks/get, tasks/list, tasks/cancel, and tasks/update on an established 2025-11-25 session."""
+    session_task_dialect: bool = True
+    """Enable 2025-11-25 tasks/get, tasks/list, tasks/cancel, tasks/update, and tasks/result on an established session."""
     path: str = "/mcp"
     """HTTP path where the Streamable HTTP MCP endpoint is mounted."""
     expose_well_known: bool = True

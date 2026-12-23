@@ -705,7 +705,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             if bindings is not None:
                 raise ValueError("A2A 0.3-only mode cannot also configure A2A 1.0 bindings")
         elif bindings is None:
-            sdk = ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", install_package="a2a-sdk[signing]")
+            sdk = ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1")
             bindings = sdk.A2ABindingsConfig()
         return A2AHttpHandler(service, registry=self.mcp_registry, bindings=bindings)
 

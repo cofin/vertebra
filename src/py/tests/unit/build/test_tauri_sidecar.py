@@ -3,6 +3,7 @@
 import os
 import subprocess
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from click.testing import CliRunner
@@ -63,11 +64,13 @@ def test_tauri_sidecar_cli_flag_validation(tmp_path: Path) -> None:
     assert not (tmp_path / "src-tauri").exists()
 
 
+@pytest.mark.parametrize("compression", ["gzip", "zstd"])
 def test_native_tauri_sidecar_executes_without_host_python_and_is_deterministic(
     tmp_path: Path,
     native_runtime: tuple[Path, Path, BuildTarget],
+    compression: Literal["gzip", "zstd"],
 ) -> None:
-    """Build a unified vacpack Tauri sidecar offline, verify VACPCK01 + signature, and run with PATH=''."""
+    """Build a unified vacpack Tauri sidecar offline, verify VACPCK01 + extract + signature, and run with PATH=''."""
     archive, server, target = native_runtime
     project = tmp_path / "app"
     project.mkdir()
@@ -113,6 +116,8 @@ def test_native_tauri_sidecar_executes_without_host_python_and_is_deterministic(
         _sha256(server),
         "--compile-bytecode",
         "unchecked-hash",
+        "--compression",
+        compression,
     ]
     if target.os_name == "linux":
         args.append("--skip-compat-check")
@@ -127,6 +132,10 @@ def test_native_tauri_sidecar_executes_without_host_python_and_is_deterministic(
     assert meta["payload_size"] > 0
     assert meta["config"].app_name == "demo-desktop"
     assert ONEFILE_MAGIC == b"VACPCK01"
+
+    extracted = tmp_path / "extracted"
+    OnefileBuilder.extract_to(executable, extracted)
+    assert (extracted / "__main__.py").is_file()
 
     sig_report = OnefileBuilder.verify_signature(executable, target)
     if target.os_name == "darwin":

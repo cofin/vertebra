@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import logging
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import (
@@ -16,7 +17,7 @@ from collections.abc import (
 )
 from functools import cache
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 from urllib.parse import parse_qs, unquote
 
 import msgspec
@@ -26,7 +27,13 @@ from vertebra.agent.a2a import models, wire
 from vertebra.agent.a2a.models import AgentCard
 from vertebra.agent.a2a.service import HUB_WIRE, A2AService, HubWireRequest
 from vertebra.agent.core.awaitables import aclose_quietly
-from vertebra.agent.core.context import AgentContext, CallerIdentity, current_agent_context, enter_request_task
+from vertebra.agent.core.context import (
+    AgentContext,
+    CallerIdentity,
+    LoweredHeaders,
+    current_agent_context,
+    enter_request_task,
+)
 from vertebra.agent.core.identity import IdentityRequest, resolve_caller_identity
 from vertebra.agent.core.jsonrpc import JSONRPCException
 from vertebra.agent.core.sse import SseFrame
@@ -42,6 +49,7 @@ if TYPE_CHECKING:
     from starlette.datastructures import QueryParams
 
     from vertebra._vertebra import TopicSubscription
+    from vertebra.agent.a2a._v03_compat import V03CompatDispatcher
     from vertebra.agent.a2a.config import A2AConfig
     from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ACall, A2AEventStream, A2ARequestHandler
     from vertebra.agent.core.identity import IdentitySource
@@ -70,6 +78,7 @@ class A2AHttpHandler:
         self.bindings = bindings
         self.request_handler: A2ARequestHandler | None = None
         self._http_sdk: _HttpSdk | None = None
+        self._v03_compat: V03CompatDispatcher | None = None
         self._rpc_path = self._route_path(self.config.path)
         self._card_path = self._route_path(self.config.agent_card_path)
         self._tenant_header: str | None = (
@@ -104,12 +113,11 @@ class A2AHttpHandler:
         if bindings is not None:
             if bindings.card_signer is not None and not (self.config.base_url or "").strip():
                 raise ValueError("A2A card signing requires a configured public base URL")
-            if self._v03_path == self._rpc_path:
-                raise ValueError("The A2A 0.3 path must differ from the JSON-RPC path")
             self._http_sdk = self._load_http_sdk()
             self.request_handler = self._http_sdk.adapter.A2ARequestHandler(
                 service, bindings, resolve_interfaces=self._interfaces
             )
+            self._v03_compat = self._http_sdk.v03_compat.V03CompatDispatcher(self.request_handler)
 
     def mount(self, app: "Vertebra", *, identity_source: "IdentitySource | None" = None) -> None:
         """Register native discovery, JSON-RPC, HTTP+JSON, explicit 0.3, and ingress gRPC routes."""
@@ -130,6 +138,7 @@ class A2AHttpHandler:
             current = AgentContext.current()
             inline = discovery or (
                 rest is not None
+                and rest[3] == "1.0"
                 and inline_allowed
                 and _OPERATIONS[rest[0]].inline
                 and (current is not None or identity_source is None)
@@ -163,8 +172,16 @@ class A2AHttpHandler:
             get_all = getattr(request.headers, "get_all", None)
             if callable(get_all):
                 versions: Any = get_all("a2a-version")
-                if len(versions) > 1:
-                    headers["a2a-version"] = ", ".join(str(v) for v in versions)
+                if versions and len(versions) > 1:
+                    lowered = LoweredHeaders(headers)
+                    existing = headers.duplicates if isinstance(headers, LoweredHeaders) else frozenset()
+                    lowered.duplicates = existing | {"a2a-version"}
+                    lowered["a2a-version"] = ", ".join(str(v) for v in versions)
+                    headers = lowered
+                for ext_name in ("a2a-extensions", "x-a2a-extensions"):
+                    values: Any = get_all(ext_name)
+                    if values and len(values) > 1:
+                        headers[ext_name] = ", ".join(str(v) for v in values)
             return headers
 
         async def endpoint(request: Request) -> HttpResponse:
@@ -182,6 +199,7 @@ class A2AHttpHandler:
 
         inline_rest = _INLINE_REST if inline_allowed else frozenset()
         handle_rest = self._handle_rest
+        handle_v03_rest = self._handle_v03_rest
 
         def rest_endpoint(
             resolve_rest: Callable[[Mapping[str, str]], _RestRoute | None],
@@ -191,7 +209,7 @@ class A2AHttpHandler:
                 if rest is None:
                     return _NOT_FOUND
                 headers = _extract_headers(request)
-                name, fields, tenant = rest
+                name, fields, tenant, _version = rest
                 context = current_agent_context() if name in inline_rest else None
                 if context is None:
                     context = await resolve(request, headers, request.path, False, rest)
@@ -201,15 +219,36 @@ class A2AHttpHandler:
 
             return operation
 
+        def v03_rest_endpoint(
+            resolve_v03: Callable[[Mapping[str, str]], _RestRoute | None],
+        ) -> Callable[..., Awaitable[HttpResponse]]:
+            async def operation(request: Request) -> HttpResponse:
+                rest = resolve_v03(request.path_params)
+                if rest is None:
+                    return _NOT_FOUND
+                headers = _extract_headers(request)
+                name, fields, _tenant, _version = rest
+                context = await resolve(request, headers, request.path, False, rest)
+                return await handle_v03_rest(name, headers, request.body or b"", request.query or "", fields, context)
+
+            return operation
+
         rest_templates = frozenset(
             (method, self._rest_prefix + tenant + path)
             for method, path in _REST_MOUNTS
             for tenant in ("", "/{tenant}")
             if self._rest_prefix is not None and self.request_handler is not None
         )
+        v03_rest_templates = frozenset(
+            (method, self._rest_prefix + path)
+            for method, path in _REST_V03_MOUNTS
+            if self._rest_prefix is not None and self.request_handler is not None
+        )
         card_opt = dict(self.config.agent_card_route_opt)
         for method, path in self.route_bindings():
-            if (method, path) in rest_templates:
+            if (method, path) in v03_rest_templates:
+                app.route(path, http_method=method)(v03_rest_endpoint(self._rest_v03_resolver(method, path)))
+            elif (method, path) in rest_templates:
                 app.route(path, http_method=method)(rest_endpoint(self._rest_resolver(method, path)))
             elif path == self._card_path and card_opt:
                 app.add_route(Route(method=method, path=path, handler=endpoint, opt=dict(card_opt)))
@@ -230,7 +269,7 @@ class A2AHttpHandler:
             app.publish_discovery_document(document)
         if bindings is not None and bindings.grpc_ingress and self.request_handler is not None:
             grpc_routes = ensure_module(
-                "vertebra.agent.a2a.grpc_routes", package="a2a-sdk", install_package="a2a-sdk[signing]"
+                "vertebra.agent.a2a.grpc_routes", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1"
             )
             grpc_routes.mount_a2a_grpc(
                 app, self.request_handler, identity_source=identity_source, require_auth=bindings.grpc_require_auth
@@ -247,6 +286,8 @@ class A2AHttpHandler:
             for method, path in _REST_MOUNTS:
                 mounts.add((method, self._rest_prefix + path))
                 mounts.add((method, self._rest_prefix + "/{tenant}" + path))
+            for method, path in _REST_V03_MOUNTS:
+                mounts.add((method, self._rest_prefix + path))
         mounts.update(("OPTIONS", path) for _, path in tuple(mounts))
         return tuple(sorted(mounts))
 
@@ -261,11 +302,19 @@ class A2AHttpHandler:
             return current
         client = scope.get("client")
         peer = client[0] if client else None
+        raw_path = _scope_raw_path(scope)
         resolved_source = None
         if identity_source is not None:
-            resolved_source = ResolvedIdentitySource(await resolve_caller_identity(identity_source, headers, peer))
+            resolved_source = ResolvedIdentitySource(
+                await resolve_caller_identity(identity_source, headers, peer, raw_path=raw_path)
+            )
         return AgentContext.from_headers(
-            headers, peer=peer, identity_source=resolved_source, user=scope.get("user"), auth=scope.get("auth")
+            headers,
+            peer=peer,
+            raw_path=raw_path,
+            identity_source=resolved_source,
+            user=scope.get("user"),
+            auth=scope.get("auth"),
         )
 
     def discovery_document(self) -> DiscoveryDocument | None:
@@ -358,6 +407,15 @@ class A2AHttpHandler:
         if bindings is not None and (bindings.grpc_target is not None or bindings.grpc_ingress):
             target = bindings.grpc_target if bindings.grpc_target is not None else origin.partition("://")[2]
             interfaces.append(proto.AgentInterface(url=target, protocol_binding="GRPC", protocol_version="1.0"))
+        interfaces.append(
+            proto.AgentInterface(url=origin + self._rpc_path, protocol_binding="JSONRPC", protocol_version="0.3.0")
+        )
+        if self._rest_prefix is not None:
+            interfaces.append(
+                proto.AgentInterface(
+                    url=origin + self._rest_prefix, protocol_binding="HTTP+JSON", protocol_version="0.3.0"
+                )
+            )
         return tuple(interfaces)
 
     def _refresh_card(self) -> None:
@@ -390,17 +448,48 @@ class A2AHttpHandler:
         if self.request_handler is not None:
             card = self.request_handler.card(headers)
             return (
-                encode_json_bytes(self._card_document(card, self._sdk.json.MessageToDict)) if card is not None else None
+                encode_json_bytes(self._card_document(card, self._sdk.responses.agent_card_to_dict))
+                if card is not None
+                else None
             )
         v03_card = self.service.resolve_agent_card(headers=headers, registry=self.registry)
         return v03_card.to_json_bytes() if v03_card is not None else None
 
+    def _resolve_v03_rest(self, method: str, segments: list[str]) -> "_RestRoute | None":
+        """Resolve a ``/v1/...`` path strictly against A2A 0.3 REST routes."""
+        count = len(segments)
+        if count == 1:
+            name = _REST_V03_SINGLE.get((method, segments[0]))
+            return (name, {}, "", "0.3") if name is not None else None
+        if count < 2 or segments[0] != "tasks":
+            return None
+        task_segment = segments[1]
+        if count == 2:
+            task_id, colon, verb = task_segment.partition(":")
+            name = _REST_V03_TASK.get((method, verb))
+            if name is None or not task_id or (colon and not verb) or ":" in verb:
+                return None
+            return name, {"id": self._unquoted(task_id)}, "", "0.3"
+        if count > 4 or segments[2] != "pushNotificationConfigs" or not task_segment or ":" in task_segment:
+            return None
+        name = _REST_V03_CONFIGS.get((method, count))
+        if name is None:
+            return None
+        if count == 3:
+            return name, {"id": self._unquoted(task_segment)}, "", "0.3"
+        config_id = segments[3]
+        if not config_id:
+            return None
+        return name, {"id": self._unquoted(task_segment), "push_id": self._unquoted(config_id)}, "", "0.3"
+
     def _resolve_rest(self, method: str, path: str) -> "_RestRoute | None":
-        """Return the HTTP+JSON operation name, path fields, and tenant for a normalized path."""
+        """Return the HTTP+JSON operation name, path fields, tenant, and protocol version."""
         lead = self._rest_lead
         if lead is None or not path.startswith(lead):
             return None
         segments = path[len(lead) :].split("/")
+        if segments[0] == "v1":
+            return self._resolve_v03_rest(method, segments[1:])
         tenant = ""
         head = segments[0]
         if head not in _REST_ROOTS:
@@ -412,7 +501,7 @@ class A2AHttpHandler:
         count = len(segments)
         if count == 1:
             name = _REST_SINGLE.get((method, head))
-            return (name, {}, tenant) if name is not None else None
+            return (name, {}, tenant, "1.0") if name is not None else None
         if head != "tasks":
             return None
         task_segment = segments[1]
@@ -421,18 +510,57 @@ class A2AHttpHandler:
             name = _REST_TASK.get((method, verb))
             if name is None or not task_id or (colon and not verb) or ":" in verb:
                 return None
-            return name, {"id": self._unquoted(task_id)}, tenant
+            return name, {"id": self._unquoted(task_id)}, tenant, "1.0"
         if count > 4 or segments[2] != "pushNotificationConfigs" or not task_segment or ":" in task_segment:
             return None
         name = _REST_CONFIGS.get((method, count))
         if name is None:
             return None
         if count == 3:
-            return name, {"taskId": self._unquoted(task_segment)}, tenant
+            return name, {"taskId": self._unquoted(task_segment)}, tenant, "1.0"
         config_id = segments[3]
         if not config_id:
             return None
-        return name, {"taskId": self._unquoted(task_segment), "id": self._unquoted(config_id)}, tenant
+        return name, {"taskId": self._unquoted(task_segment), "id": self._unquoted(config_id)}, tenant, "1.0"
+
+    def _rest_v03_resolver(self, method: str, template: str) -> Callable[[Mapping[str, str]], "_RestRoute | None"]:
+        """Return a resolver reading A2A 0.3 ``/v1/...`` path parameters from router matches."""
+        assert self._rest_lead is not None
+        segments = template[len(self._rest_lead) :].split("/")[1:]
+        count = len(segments)
+        if count == 1:
+            fixed: _RestRoute = (_REST_V03_SINGLE[(method, segments[0])], {}, "", "0.3")
+            return lambda _params: fixed
+        if count == 2:
+            verbs = {
+                (":" + verb if verb else ""): name
+                for (verb_method, verb), name in _REST_V03_TASK.items()
+                if verb_method == method
+            }
+
+            def task(params: Mapping[str, str]) -> _RestRoute | None:
+                segment = params.get("task_segment", "")
+                task_id = segment.partition(":")[0]
+                name = verbs.get(segment[len(task_id) :])
+                if name is None or not task_id:
+                    return None
+                return name, {"id": self._unquoted(task_id)}, "", "0.3"
+
+            return task
+        name = _REST_V03_CONFIGS[(method, count)]
+
+        def configs(params: Mapping[str, str]) -> _RestRoute | None:
+            task_id = params.get("task_id", "")
+            if not task_id or ":" in task_id:
+                return None
+            if count == 3:
+                return name, {"id": self._unquoted(task_id)}, "", "0.3"
+            config_id = params.get("config_id")
+            if not config_id:
+                return None
+            return name, {"id": self._unquoted(task_id), "push_id": self._unquoted(config_id)}, "", "0.3"
+
+        return configs
 
     def _rest_resolver(self, method: str, template: str) -> Callable[[Mapping[str, str]], "_RestRoute | None"]:
         """Return a resolver that reads one HTTP+JSON route's fields from router-matched path parameters.
@@ -450,14 +578,14 @@ class A2AHttpHandler:
         if count == 1:
             name = _REST_SINGLE[(method, segments[-1])]
             if not has_tenant:
-                fixed: _RestRoute = (name, {}, "")
+                fixed: _RestRoute = (name, {}, "", "1.0")
                 return lambda _params: fixed
 
             def single(params: Mapping[str, str]) -> _RestRoute | None:
                 tenant = params.get("tenant")
-                if not tenant:
+                if not tenant or tenant == "v1":
                     return None
-                return name, {}, unquote(tenant) if "%" in tenant else tenant
+                return name, {}, unquote(tenant) if "%" in tenant else tenant, "1.0"
 
             return single
         if count == 2:
@@ -474,10 +602,13 @@ class A2AHttpHandler:
                 if name is None or not task_id:
                     return None
                 tenant = params.get(tenant_key, "")
+                if has_tenant and (not tenant or tenant == "v1"):
+                    return None
                 return (
                     name,
                     {"id": unquote(task_id) if "%" in task_id else task_id},
                     unquote(tenant) if "%" in tenant else tenant,
+                    "1.0",
                 )
 
             return task
@@ -487,13 +618,16 @@ class A2AHttpHandler:
             task_id = params.get("task_id", "")
             if not task_id or ":" in task_id:
                 return None
-            tenant = self._unquoted(params.get(tenant_key, ""))
+            raw_tenant = params.get(tenant_key, "")
+            if has_tenant and (not raw_tenant or raw_tenant == "v1"):
+                return None
+            tenant = self._unquoted(raw_tenant)
             if count == 3:
-                return name, {"taskId": self._unquoted(task_id)}, tenant
+                return name, {"taskId": self._unquoted(task_id)}, tenant, "1.0"
             config_id = params.get("config_id")
             if not config_id:
                 return None
-            return name, {"taskId": self._unquoted(task_id), "id": self._unquoted(config_id)}, tenant
+            return name, {"taskId": self._unquoted(task_id), "id": self._unquoted(config_id)}, tenant, "1.0"
 
         return configs
 
@@ -520,8 +654,10 @@ class A2AHttpHandler:
                     "Access-Control-Allow-Origin": origin or "*",
                     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
                     "Access-Control-Allow-Headers": (
-                        "Content-Type, A2A-Version, A2A-Extensions, If-None-Match, Authorization, Last-Event-ID"
+                        "Content-Type, A2A-Version, A2A-Extensions, X-A2A-Extensions, "
+                        "If-None-Match, Authorization, Last-Event-ID"
                     ),
+                    "Access-Control-Expose-Headers": "A2A-Version, A2A-Extensions, X-A2A-Extensions, ETag",
                     "Vary": "Origin",
                 },
                 b"",
@@ -541,14 +677,18 @@ class A2AHttpHandler:
             if self._match_etag(lower.get("if-none-match"), entry.etag):
                 return 304, metadata, b""
             return 200, {"Content-Type": "application/json", **metadata}, entry.body
-        if method == "POST" and path == self._v03_path:
-            return self._handle_v03(lower, body, context)
         if self.request_handler is None:
+            if method == "POST" and path == self._v03_path:
+                return self._handle_v03(lower, body, context)
             return _NOT_FOUND
+        if method == "POST" and path == self._v03_path and self._v03_path != self._rpc_path:
+            return self._handle_v03_compat_rpc(lower, body, context)
         if method == "POST" and path == self._rpc_path:
             return self._handle_rpc(lower, body, context)
         if rest is not None:
-            name, fields, tenant = rest
+            name, fields, tenant, version = rest
+            if version == "0.3":
+                return self._handle_v03_rest(name, lower, body, query, fields, context)
             return self._handle_rest(name, lower, body, query, fields, tenant, context)
         return _NOT_FOUND
 
@@ -562,7 +702,7 @@ class A2AHttpHandler:
             parsed = decode_json(body)
         except msgspec.DecodeError:
             resp_bytes = await self.service.handle_payload(body, context)
-            return 200, {"Content-Type": "application/json", "A2A-Version": "1.0"}, resp_bytes
+            return 200, {"Content-Type": "application/json", **_V03_VERSION_HEADER}, resp_bytes
 
         method = parsed.get("method") if isinstance(parsed, dict) else None
         if method in _V03_STREAM_METHODS:
@@ -590,25 +730,46 @@ class A2AHttpHandler:
                 return 200, dict(_V03_SSE_HEADERS), _stream_resubscribe_bytes()
 
         resp_bytes = await self.service.handle_decoded(parsed, context)
-        return 200, {"Content-Type": "application/json", "A2A-Version": "1.0"}, resp_bytes
+        return 200, {"Content-Type": "application/json", **_V03_VERSION_HEADER}, resp_bytes
 
     def _header_tenant(self, headers: Mapping[str, str]) -> str:
         if self._tenant_header is None:
             return ""
         return headers.get(self._tenant_header, "").strip()
 
+    @staticmethod
+    def _requested_extensions(headers: Mapping[str, str]) -> frozenset[str]:
+        uris: set[str] = set()
+        for header_name in ("a2a-extensions", "x-a2a-extensions"):
+            raw = headers.get(header_name, "")
+            if raw:
+                uris.update(value.strip() for value in raw.split(",") if value.strip())
+        return frozenset(uris)
+
+    def _extension_response_headers(self, requested: frozenset[str]) -> dict[str, str]:
+        if self.request_handler is None or not requested:
+            return {}
+        activated = self.request_handler.activated_extensions(requested)
+        if not activated:
+            return {}
+        value = ", ".join(activated)
+        return {"A2A-Extensions": value, "X-A2A-Extensions": value}
+
     def _call(
-        self, headers: Mapping[str, str], context: AgentContext | None, transport: str, tenant: str = ""
+        self,
+        headers: Mapping[str, str],
+        context: AgentContext | None,
+        transport: str,
+        tenant: str = "",
+        requested_extensions: frozenset[str] | None = None,
     ) -> "A2ACall":
-        extensions = headers.get("a2a-extensions")
+        requested = self._requested_extensions(headers) if requested_extensions is None else requested_extensions
         call: A2ACall = self._sdk.adapter.A2ACall(
             headers=headers,
             transport=transport,
             context=context or AgentContext.current(),
             tenant=tenant,
-            requested_extensions=frozenset(value.strip() for value in extensions.split(",") if value.strip())
-            if extensions
-            else frozenset(),
+            requested_extensions=requested,
         )
         return call
 
@@ -736,7 +897,7 @@ class A2AHttpHandler:
         if name == "DeleteTaskPushNotificationConfig":
             return b"{}"
         if name == "GetExtendedAgentCard":
-            return encode_json_bytes(self._card_document(result, self._sdk.json.MessageToDict))
+            return encode_json_bytes(self._card_document(result, self._sdk.responses.agent_card_to_dict))
         try:
             match name:
                 case "SendMessage":
@@ -806,6 +967,7 @@ class A2AHttpHandler:
         request_id: str | int | None = None,
         *,
         rpc: bool = False,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> HttpResponse:
         """Run the operation once and encode its result or its primed event stream."""
         sdk = self._sdk
@@ -833,6 +995,7 @@ class A2AHttpHandler:
             payload = self._stream_payload(event)
             return self._event_frame(self._rpc_result(request_id, payload) if rpc else payload)
 
+        sse_headers = {**_SSE_HEADERS, **extra_headers} if extra_headers else dict(_SSE_HEADERS)
         if wire_request is not None and wire_request.stream_id is not None:
             try:
                 hub_body = await self._hub_stream(name, stream, wire_request, request_id, rpc=rpc)
@@ -840,7 +1003,7 @@ class A2AHttpHandler:
                 self.service.close_wire_stream(wire_request.stream_id)
                 raise
             if hub_body is not None:
-                return 200, dict(_SSE_HEADERS), hub_body
+                return 200, sse_headers, hub_body
 
         try:
             first = encode(await anext(stream))
@@ -864,7 +1027,7 @@ class A2AHttpHandler:
             )
             return self._event_frame(encode_json_bytes(payload), "message" if rpc else "error")
 
-        return 200, dict(_SSE_HEADERS), _PrimedStream(stream, first, encode, error_frame)
+        return 200, sse_headers, _PrimedStream(stream, first, encode, error_frame)
 
     async def _hub_stream(
         self,
@@ -926,21 +1089,164 @@ class A2AHttpHandler:
             return None, True, envelope.method, envelope.params
         return identifier, False, envelope.method, envelope.params
 
-    def _decode_rpc_operation(
-        self,
-        headers: Mapping[str, str],
-        name: str,
-        raw_params: Any,
-    ) -> Any:
+    def _assert_v03_version_header(self, headers: Mapping[str, str]) -> None:
         errors = self._sdk.errors
+        if isinstance(headers, LoweredHeaders) and "a2a-version" in headers.duplicates:
+            snippet = headers.get("a2a-version", "")[:_MAX_REFLECTED_VERSION_LENGTH]
+            raise errors.VersionNotSupportedError(
+                f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 0.3"
+            )
+        matching = [value for key, value in headers.items() if key.lower() == "a2a-version"]
+        if len(matching) > 1:
+            snippet = str(matching[0])[:_MAX_REFLECTED_VERSION_LENGTH]
+            raise errors.VersionNotSupportedError(
+                f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 0.3"
+            )
+        raw = matching[0] if matching else ""
+        if not raw.strip():
+            return
+        tokens = [part.strip() for part in raw.split(",")]
+        if not tokens or any(not token or _V03_VERSION.fullmatch(token) is None for token in tokens):
+            bad = next((token for token in tokens if not token or _V03_VERSION.fullmatch(token) is None), raw)
+            snippet = bad[:_MAX_REFLECTED_VERSION_LENGTH]
+            raise errors.VersionNotSupportedError(
+                f"Unsupported A2A version {snippet!r}; this interface supports A2A version 0.3"
+            )
+
+    def _negotiate_rpc_dialect(self, headers: Mapping[str, str], name: str) -> Literal["1.0", "0.3"]:
+        errors = self._sdk.errors
+        if isinstance(headers, LoweredHeaders) and "a2a-version" in headers.duplicates:
+            snippet = headers.get("a2a-version", "")[:_MAX_REFLECTED_VERSION_LENGTH]
+            raise errors.VersionNotSupportedError(
+                f"Unsupported or duplicate A2A-Version header ({snippet!r}); supported A2A versions are 1.0 and 0.3"
+            )
+        matching = [value for key, value in headers.items() if key.lower() == "a2a-version"]
+        if len(matching) > 1:
+            snippet = str(matching[0])[:_MAX_REFLECTED_VERSION_LENGTH]
+            raise errors.VersionNotSupportedError(
+                f"Unsupported or duplicate A2A-Version header ({snippet!r}); supported A2A versions are 1.0 and 0.3"
+            )
+        raw = matching[0] if matching else ""
+        if not raw.strip():
+            if name in self._sdk.v03_compat.V03_RPC_METHODS:
+                return "0.3"
+            if name in _OPERATIONS:
+                raise errors.VersionNotSupportedError(
+                    "Unsupported A2A version '0.3'; this interface supports A2A version 1.0"
+                )
+            return "0.3"
+        tokens = [part.strip() for part in raw.split(",")]
+        if tokens and all(token and _V10_VERSION.fullmatch(token) is not None for token in tokens):
+            return "1.0"
+        if tokens and all(token and _V03_VERSION.fullmatch(token) is not None for token in tokens):
+            return "0.3"
+        bad = next(
+            (
+                token
+                for token in tokens
+                if not token or (_V10_VERSION.fullmatch(token) is None and _V03_VERSION.fullmatch(token) is None)
+            ),
+            raw,
+        )
+        snippet = bad[:_MAX_REFLECTED_VERSION_LENGTH]
+        raise errors.VersionNotSupportedError(
+            f"Unsupported A2A version {snippet!r}; supported A2A versions are 1.0 and 0.3"
+        )
+
+    def _assert_rpc_content_type(self, headers: Mapping[str, str]) -> None:
         if self._content_type(headers) not in {"", "application/json"}:
-            raise errors.ContentTypeNotSupportedError("JSON-RPC requires application/json")
+            raise self._sdk.errors.ContentTypeNotSupportedError("JSON-RPC requires application/json")
+
+    def _decode_rpc_object(self, body: bytes) -> dict[str, Any]:
+        raw_body = decode_json(body)
+        if not isinstance(raw_body, dict):
+            raise self._sdk.errors.InvalidRequestError
+        return raw_body
+
+    def _decode_v10_rpc_operation(self, name: str, raw_params: Any) -> Any:
         operation = _OPERATIONS.get(name)
         if operation is None:
-            raise errors.MethodNotFoundError
+            raise self._sdk.errors.MethodNotFoundError
         if not isinstance(raw_params, (dict, msgspec.Raw)):
-            raise errors.InvalidParamsError
+            raise self._sdk.errors.InvalidParamsError
         return self._decode_params(operation, raw_params)
+
+    async def _handle_v03_compat_rpc(
+        self,
+        headers: Mapping[str, str],
+        body: bytes,
+        context: AgentContext | None,
+    ) -> HttpResponse:
+        assert self._v03_compat is not None
+        sdk = self._sdk
+        errors = sdk.errors
+        request_id: str | int | None = None
+        notification = False
+        requested = self._requested_extensions(headers)
+        ext_headers = self._extension_response_headers(requested)
+        version_headers = {**_V03_VERSION_HEADER, **ext_headers}
+        response_headers = {"Content-Type": "application/json", **version_headers}
+        try:
+            request_id, notification, name, _raw_params = self._rpc_request(headers, body)
+            self._assert_rpc_content_type(headers)
+            self._assert_v03_version_header(headers)
+            raw_body = self._decode_rpc_object(body)
+            return await self._v03_compat.handle_rpc(
+                request_id,
+                notification,
+                name,
+                raw_body,
+                headers,
+                context,
+                self._header_tenant(headers),
+                requested,
+                ext_headers,
+            )
+        except (msgspec.DecodeError, sdk.json.ParseError):
+            error: A2AError = errors.InvalidParamsError("Invalid A2A request fields")
+        except errors.A2AError as exc:
+            error = exc
+        except Exception:
+            _logger.exception("A2A 0.3 JSON-RPC dispatch failed")
+            error = errors.InternalError()
+        if notification:
+            return 204, version_headers, b""
+        if isinstance(error, errors.JSONParseError):
+            return 200, response_headers, _RPC_PARSE_ERROR
+        return 200, response_headers, encode_json_bytes(sdk.responses.build_error_response(request_id, error))
+
+    async def _handle_v03_rest(
+        self,
+        name: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        query: str,
+        fields: Mapping[str, str],
+        context: AgentContext | None,
+    ) -> HttpResponse:
+        assert self._v03_compat is not None
+        requested = self._requested_extensions(headers)
+        ext_headers = self._extension_response_headers(requested)
+        try:
+            self._assert_v03_version_header(headers)
+        except self._sdk.errors.A2AError as exc:
+            payload = self._sdk.rest_errors.build_rest_error_payload(exc)
+            response_headers = {"Content-Type": "application/json", **_V03_VERSION_HEADER, **ext_headers}
+            return cast("int", payload["error"]["code"]), response_headers, encode_json_bytes(payload)
+        query_params = (
+            {key: values[-1] for key, values in parse_qs(query, keep_blank_values=True).items()} if query else {}
+        )
+        return await self._v03_compat.handle_rest(
+            name,
+            headers,
+            body,
+            fields,
+            query_params,
+            context,
+            self._header_tenant(headers),
+            requested,
+            ext_headers,
+        )
 
     async def _handle_rpc(
         self,
@@ -952,17 +1258,34 @@ class A2AHttpHandler:
         errors = sdk.errors
         request_id: str | int | None = None
         notification = False
-        response_headers = {"Content-Type": "application/json", **_VERSION_HEADER}
+        requested = self._requested_extensions(headers)
+        ext_headers = self._extension_response_headers(requested)
+        version_headers = {**_VERSION_HEADER, **ext_headers}
+        response_headers = {"Content-Type": "application/json", **version_headers}
         try:
             request_id, notification, name, raw_params = self._rpc_request(headers, body)
-            params = self._decode_rpc_operation(headers, name, raw_params)
+            self._assert_rpc_content_type(headers)
+            dialect = self._negotiate_rpc_dialect(headers, name)
+            if dialect == "0.3":
+                assert self._v03_compat is not None
+                raw_body = self._decode_rpc_object(body)
+                return await self._v03_compat.handle_rpc(
+                    request_id,
+                    notification,
+                    name,
+                    raw_body,
+                    headers,
+                    context,
+                    self._header_tenant(headers),
+                    requested,
+                    ext_headers,
+                )
+            params = self._decode_v10_rpc_operation(name, raw_params)
             fallback_tenant = "" if params.tenant else self._header_tenant(headers)
-            call = self._call(headers, context, "JSONRPC", fallback_tenant)
-            response = await self._respond(name, params, call, response_headers, request_id, rpc=True)
-            if not notification:
-                return response
-            await aclose_quietly(response[2])
-            return 204, dict(_VERSION_HEADER), b""
+            call = self._call(headers, context, "JSONRPC", fallback_tenant, requested)
+            response = await self._respond(
+                name, params, call, response_headers, request_id, rpc=True, extra_headers=ext_headers
+            )
         except (msgspec.DecodeError, sdk.json.ParseError):
             error: A2AError = errors.InvalidParamsError("Invalid A2A request fields")
         except errors.A2AError as exc:
@@ -970,8 +1293,13 @@ class A2AHttpHandler:
         except Exception:
             _logger.exception("A2A JSON-RPC dispatch failed")
             error = errors.InternalError()
+        else:
+            if not notification:
+                return response
+            await aclose_quietly(response[2])
+            return 204, version_headers, b""
         if notification:
-            return 204, dict(_VERSION_HEADER), b""
+            return 204, version_headers, b""
         if isinstance(error, errors.JSONParseError):
             return 200, response_headers, _RPC_PARSE_ERROR
         return 200, response_headers, encode_json_bytes(sdk.responses.build_error_response(request_id, error))
@@ -988,12 +1316,14 @@ class A2AHttpHandler:
     ) -> HttpResponse:
         sdk = self._sdk
         errors = sdk.errors
-        response_headers = {"Content-Type": "application/a2a+json", **_VERSION_HEADER}
+        requested = self._requested_extensions(headers)
+        ext_headers = self._extension_response_headers(requested)
+        response_headers = {"Content-Type": "application/a2a+json", **_VERSION_HEADER, **ext_headers}
         try:
             params = self._rest_params(_OPERATIONS[name], headers, body, query, fields)
             effective_tenant = tenant or ("" if params.tenant else self._header_tenant(headers))
-            call = self._call(headers, context, "HTTP+JSON", effective_tenant)
-            return await self._respond(name, params, call, response_headers)
+            call = self._call(headers, context, "HTTP+JSON", effective_tenant, requested)
+            return await self._respond(name, params, call, response_headers, extra_headers=ext_headers)
         except (msgspec.DecodeError, sdk.json.ParseError):
             error: A2AError = errors.InvalidParamsError("Invalid A2A request fields")
         except errors.A2AError as exc:
@@ -1009,18 +1339,29 @@ class A2AHttpHandler:
     def _load_http_sdk() -> "_HttpSdk":
         """Resolve the optional SDK once for official HTTP bindings."""
         return _HttpSdk(
-            adapter=ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", install_package="a2a-sdk[signing]"),
-            context=ensure_module("a2a.server.context", package="a2a-sdk", install_package="a2a-sdk[signing]"),
-            proto=ensure_module("a2a.types.a2a_pb2", package="a2a-sdk", install_package="a2a-sdk[signing]"),
-            errors=ensure_module("a2a.utils.errors", package="a2a-sdk", install_package="a2a-sdk[signing]"),
+            adapter=ensure_module(
+                "vertebra.agent.a2a.sdk", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1"
+            ),
+            v03_compat=ensure_module(
+                "vertebra.agent.a2a._v03_compat", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1"
+            ),
+            context=ensure_module("a2a.server.context", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1"),
+            proto=ensure_module("a2a.types.a2a_pb2", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1"),
+            errors=ensure_module("a2a.utils.errors", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1"),
             responses=ensure_module(
-                "a2a.server.request_handlers.response_helpers", package="a2a-sdk", install_package="a2a-sdk[signing]"
+                "a2a.server.request_handlers.response_helpers",
+                package="a2a-sdk",
+                install_package="a2a-sdk[signing]>=1.4.1",
             ),
             rest_errors=ensure_module(
-                "a2a.utils.error_handlers", package="a2a-sdk", install_package="a2a-sdk[signing]"
+                "a2a.utils.error_handlers", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1"
             ),
-            proto_utils=ensure_module("a2a.utils.proto_utils", package="a2a-sdk", install_package="a2a-sdk[signing]"),
-            json=ensure_module("google.protobuf.json_format", package="a2a-sdk", install_package="a2a-sdk[signing]"),
+            proto_utils=ensure_module(
+                "a2a.utils.proto_utils", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1"
+            ),
+            json=ensure_module(
+                "google.protobuf.json_format", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1"
+            ),
         )
 
     @staticmethod
@@ -1045,7 +1386,7 @@ class A2AHttpHandler:
         """Return headers with lowercase keys, reusing a mapping whose keys already are."""
         for key in headers:
             if not key.islower():
-                return {name.lower(): value for name, value in headers.items()}
+                return LoweredHeaders.from_pairs(headers.items())
         return headers
 
     @staticmethod
@@ -1078,9 +1419,9 @@ class A2AHttpHandler:
 
     @staticmethod
     def _card_document(
-        card: "pb.AgentCard", message_to_dict: Callable[["ProtobufMessage"], dict[str, Any]]
+        card: "pb.AgentCard", agent_card_to_dict: Callable[["pb.AgentCard"], dict[str, Any]]
     ) -> dict[str, Any]:
-        payload = message_to_dict(card)
+        payload = agent_card_to_dict(card)
         for key in ("name", "description", "version"):
             payload.setdefault(key, getattr(card, key))
         for key in ("supportedInterfaces", "defaultInputModes", "defaultOutputModes", "skills"):
@@ -1106,6 +1447,16 @@ class A2AHttpHandler:
         return False
 
 
+def _scope_raw_path(scope: Any) -> str | None:
+    """Extract a non-empty wire path from an ASGI/native scope, falling back to ``path``."""
+    has_get = hasattr(scope, "get")
+    decoded = AgentContext._decode_raw_path(scope.get("raw_path") if has_get else None)
+    if decoded:
+        return decoded
+    path = scope.get("path") if has_get else scope["path"]
+    return path if isinstance(path, str) and path else None
+
+
 class ResolvedIdentitySource:
     """IdentitySource wrapper returning a caller identity already resolved for one HTTP request."""
 
@@ -1119,13 +1470,17 @@ class ResolvedIdentitySource:
 
 _logger = logging.getLogger(__name__)
 _VERSION_HEADER = {"A2A-Version": "1.0"}
+_V03_VERSION_HEADER = {"A2A-Version": "0.3"}
+_V10_VERSION = re.compile(r"1\.0(?:\.[0-9]+)?")
+_V03_VERSION = re.compile(r"0\.3(?:\.[0-9]+)?")
+_MAX_REFLECTED_VERSION_LENGTH = 64
 _CARD_VARY = "Host, X-Forwarded-Host, X-Forwarded-Proto, Forwarded"
 _SSE_HEADERS = {"Content-Type": "text/event-stream", "Cache-Control": "no-cache", **_VERSION_HEADER}
 _NOT_FOUND = (404, {"Content-Type": "text/plain"}, b"Not Found")
 _RPC_PARSE_ERROR = b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid JSON payload"}}'
 _CARD_MEMO_SIZE = 64
 
-type _RestRoute = tuple[str, dict[str, str], str]
+type _RestRoute = tuple[str, dict[str, str], str, Literal["1.0", "0.3"]]
 
 
 class _Operation(NamedTuple):
@@ -1138,6 +1493,7 @@ class _Operation(NamedTuple):
 
 class _HttpSdk(NamedTuple):
     adapter: ModuleType
+    v03_compat: ModuleType
     context: ModuleType
     proto: ModuleType
     errors: ModuleType
@@ -1267,8 +1623,36 @@ _V03_SSE_HEADERS = {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
     "Connection": "keep-alive",
-    "A2A-Version": "1.0",
+    **_V03_VERSION_HEADER,
 }
+_REST_V03_SINGLE = {
+    ("POST", "message:send"): "SendMessage",
+    ("POST", "message:stream"): "SendStreamingMessage",
+    ("GET", "card"): "GetExtendedAgentCard",
+}
+_REST_V03_TASK = {
+    ("GET", ""): "GetTask",
+    ("POST", "cancel"): "CancelTask",
+    ("GET", "subscribe"): "SubscribeToTask",
+    ("POST", "subscribe"): "SubscribeToTask",
+}
+_REST_V03_CONFIGS = {
+    ("POST", 3): "CreateTaskPushNotificationConfig",
+    ("GET", 3): "ListTaskPushNotificationConfigs",
+    ("GET", 4): "GetTaskPushNotificationConfig",
+    ("DELETE", 4): "DeleteTaskPushNotificationConfig",
+}
+_REST_V03_MOUNTS = (
+    ("POST", "/v1/message:send"),
+    ("POST", "/v1/message:stream"),
+    ("GET", "/v1/tasks/{task_segment}"),
+    ("POST", "/v1/tasks/{task_segment}"),
+    ("POST", "/v1/tasks/{task_id}/pushNotificationConfigs"),
+    ("GET", "/v1/tasks/{task_id}/pushNotificationConfigs"),
+    ("GET", "/v1/tasks/{task_id}/pushNotificationConfigs/{config_id}"),
+    ("DELETE", "/v1/tasks/{task_id}/pushNotificationConfigs/{config_id}"),
+    ("GET", "/v1/card"),
+)
 _REST_MOUNTS = (
     ("POST", "/message:send"),
     ("POST", "/message:stream"),

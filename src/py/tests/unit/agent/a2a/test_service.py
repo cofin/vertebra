@@ -1315,3 +1315,33 @@ async def test_a2a_recent_events_publish_and_decode_thread_safe() -> None:
                 fut.result()
     finally:
         await service.aclose()
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["agent/getAuthenticatedExtendedCard", "agent/authenticatedExtendedCard"],
+)
+async def test_v03_extended_card_supports_both_method_names(method: str) -> None:
+    """Serve extended card for authenticated callers and return -32000 for anonymous callers."""
+    public_card = sample_a2a_card()
+    extended_card = sample_a2a_card()
+    service = A2AService(config=A2AConfig(agent_card=public_card, extended_card=extended_card))
+    try:
+        payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}
+        auth_bytes = await service.handle_decoded(payload, a2a_caller("alice"))
+        auth_resp = decode_json(auth_bytes)
+        assert auth_resp["id"] == 1
+        assert "error" not in auth_resp
+        assert auth_resp["result"]["name"] == extended_card.name
+
+        anon_bytes = await service.handle_decoded(payload, AgentContext(CallerIdentity()))
+        anon_resp = decode_json(anon_bytes)
+        assert anon_resp["id"] == 1
+        assert anon_resp["error"]["code"] == -32000
+
+        rpc_spans = [
+            span.name for span in service.telemetry.span_exporter.get_spans() if span.name.startswith("a2a.rpc.")
+        ]
+        assert rpc_spans == [f"a2a.rpc.{method}", f"a2a.rpc.{method}"]
+    finally:
+        await service.aclose()

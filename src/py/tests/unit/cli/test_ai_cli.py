@@ -18,6 +18,7 @@ from vertebra.agent.core.schema import tool as mcp_tool
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.mcp.service import MCPCore
+from vertebra.agent.mcp.skills import FilesystemSkillSource, SkillCatalog
 from vertebra.agent.mcp.stdio_bridge import run_stdio_http_bridge
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.services import AgentServices
@@ -843,3 +844,186 @@ def test_ai_install_atomic_write_preserves_existing_config_on_crash(
     assert res.exit_code != 0
     assert cfg_path.read_text(encoding="utf-8") == original
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def _write_test_skill(root: Path, slug: str, description: str) -> None:
+    skill_dir = root / slug
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text(
+        f"---\nname: {slug}\ndescription: {description}\n---\n\n# {slug}\n\nInstructions for {slug}.\n",
+        encoding="utf-8",
+    )
+
+
+def _build_skills_target(kind: str, catalog: SkillCatalog) -> Any:
+    if kind == "catalog":
+        return catalog
+    if kind == "mcp":
+        plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="skills-export-test")))
+        plugin.mcp_service = MCPCore(config=MCPConfig(server_name="skills-export-test"), skill_catalog=catalog)
+        return Vertebra(plugins=[plugin])
+    app = Vertebra()
+    app.state["skill_catalog"] = catalog
+    return app
+
+
+@pytest.mark.parametrize(
+    "source_kind",
+    ["catalog", "mcp", "state"],
+    ids=["direct-catalog", "mcp-core", "app-state"],
+)
+def test_vtb_ai_export_skills_discovery_and_json(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_kind: str,
+) -> None:
+    """Verify ``vtb ai export --target skills`` discovers catalogs across direct, MCP, and app.state targets."""
+    skills_root = tmp_path / "skills"
+    _write_test_skill(skills_root, "alpha-skill", "Alpha helper")
+    _write_test_skill(skills_root, "beta-skill", "Beta helper")
+    _write_test_skill(skills_root, "skip-one", "Excluded one")
+    _write_test_skill(skills_root, "skip-two", "Excluded two")
+    catalog = SkillCatalog(sources=(FilesystemSkillSource([skills_root]),))
+
+    mod_name = f"vertebra_test_ai_export_skills_{source_kind}"
+    mod = ModuleType(mod_name)
+    mod.__dict__["app"] = _build_skills_target(source_kind, catalog)
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    out_dir = tmp_path / "exports"
+    res = runner.invoke(
+        cli,
+        [
+            "ai",
+            "export",
+            f"{mod_name}:app",
+            "--target",
+            "skills",
+            "--out",
+            str(out_dir),
+            "--exclude-skill",
+            "skip-one",
+            "--exclude-skill",
+            "skip-two",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    payload = decode_json(res.output)
+    assert payload["output_dir"] == str(out_dir)
+    assert payload["excluded"] == ["skip-one", "skip-two"]
+    assert [entry["name"] for entry in payload["skills"]] == ["alpha-skill", "beta-skill"]
+    for entry in payload["skills"]:
+        archive_path = Path(entry["path"])
+        assert archive_path.is_file()
+        assert archive_path.parent == out_dir
+        assert archive_path.name == f"{entry['name']}.zip"
+        assert entry["archive_bytes"] == len(archive_path.read_bytes())
+
+    no_force = runner.invoke(
+        cli,
+        [
+            "ai",
+            "export",
+            f"{mod_name}:app",
+            "--target",
+            "skills",
+            "--out",
+            str(out_dir),
+            "--exclude-skill",
+            "skip-one",
+            "--exclude-skill",
+            "skip-two",
+        ],
+    )
+    assert no_force.exit_code != 0
+
+    forced = runner.invoke(
+        cli,
+        [
+            "ai",
+            "export",
+            f"{mod_name}:app",
+            "--target",
+            "skills",
+            "--out",
+            str(out_dir),
+            "--exclude-skill",
+            "skip-one",
+            "--exclude-skill",
+            "skip-two",
+            "--force",
+        ],
+    )
+    assert forced.exit_code == 0, forced.output
+    assert f"Exported 2 skill archive(s) to {out_dir}" in forced.output
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_message"),
+    [
+        (
+            ["--target", "aistudio", "--exclude-skill", "skip-one", "--out", "out"],
+            "--exclude-skill is only supported with --target skills.",
+        ),
+        (
+            ["--target", "skills", "--out", "bundle.zip"],
+            "--target skills writes one <name>.zip per skill into a directory; pass a directory path to --out.",
+        ),
+    ],
+    ids=["exclude-with-aistudio", "zip-out-with-skills"],
+)
+def test_vtb_ai_export_skills_rejects_invalid_flags(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    expected_message: str,
+) -> None:
+    """Verify invalid flag combinations for ``vtb ai export --target skills`` fail with clear usage errors."""
+    skills_root = tmp_path / "skills"
+    _write_test_skill(skills_root, "alpha-skill", "Alpha helper")
+    mod_name = "vertebra_test_ai_export_skills_invalid"
+    mod = ModuleType(mod_name)
+    mod.__dict__["app"] = SkillCatalog(sources=(FilesystemSkillSource([skills_root]),))
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    res = runner.invoke(cli, ["ai", "export", f"{mod_name}:app", *args])
+    assert res.exit_code != 0
+    assert expected_message in res.output
+
+
+def test_vtb_ai_export_skills_errors_without_catalog_or_file_out(
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``vtb ai export --target skills`` reports missing catalogs and non-directory outputs cleanly."""
+    empty_mod = "vertebra_test_ai_export_no_catalog"
+    mod = ModuleType(empty_mod)
+    mod.__dict__["app"] = Vertebra()
+    monkeypatch.setitem(sys.modules, empty_mod, mod)
+
+    missing_res = runner.invoke(
+        cli,
+        ["ai", "export", f"{empty_mod}:app", "--target", "skills", "--out", str(tmp_path / "out")],
+    )
+    assert missing_res.exit_code != 0
+    assert "No MCP SkillCatalog is configured on this application." in missing_res.output
+
+    skills_root = tmp_path / "skills"
+    _write_test_skill(skills_root, "alpha-skill", "Alpha helper")
+    catalog_mod = "vertebra_test_ai_export_file_out"
+    mod_with_catalog = ModuleType(catalog_mod)
+    mod_with_catalog.__dict__["app"] = SkillCatalog(sources=(FilesystemSkillSource([skills_root]),))
+    monkeypatch.setitem(sys.modules, catalog_mod, mod_with_catalog)
+
+    existing_file = tmp_path / "not-a-dir"
+    existing_file.write_text("occupied", encoding="utf-8")
+    file_out_res = runner.invoke(
+        cli,
+        ["ai", "export", f"{catalog_mod}:app", "--target", "skills", "--out", str(existing_file)],
+    )
+    assert file_out_res.exit_code != 0
+    assert "not a directory" in file_out_res.output

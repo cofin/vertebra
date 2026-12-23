@@ -1,9 +1,12 @@
 """Verify Vertebra's official A2A protobuf adapter and interoperable card signatures."""
 
 import asyncio
+import sys
 from collections.abc import Sequence
 from contextlib import aclosing
+from typing import Literal
 
+import a2a.plugins
 import pytest
 from a2a.server.context import ServerCallContext
 from a2a.types import a2a_pb2 as proto
@@ -13,12 +16,17 @@ from a2a.utils.errors import (
     ExtensionSupportRequiredError,
     InvalidParamsError,
     PushNotificationNotSupportedError,
+    TaskNotFoundError,
     UnsupportedOperationError,
     VersionNotSupportedError,
 )
 from a2a.utils.proto_utils import to_stream_response
 from a2a.utils.signing import InvalidSignaturesError, create_signature_verifier
 from google.protobuf.json_format import MessageToDict, ParseDict
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 
 from vertebra.agent.a2a import sdk as sdk_module
 from vertebra.agent.a2a.config import A2AConfig
@@ -35,6 +43,7 @@ from vertebra.agent.a2a.models import (
     TextPart,
 )
 from vertebra.agent.a2a.sdk import (
+    PROTOCOL_VERSION,
     A2ABindingsConfig,
     A2ACall,
     A2ARequestHandler,
@@ -334,3 +343,242 @@ async def test_a2a_extended_card_rejects_conflicting_path_and_param_tenant() -> 
     call = A2ACall(headers={"A2A-Version": "1.0"}, transport="JSONRPC", context=caller, tenant="tenant-a")
     with pytest.raises(a2a_errors.InvalidParamsError, match="Conflicting tenant selectors"):
         await handler.extended_card(call, field_tenant="tenant-b")
+
+
+@pytest.mark.parametrize(
+    ("expected_version", "header_value", "accepted"),
+    [
+        ("1.0", "1.0", True),
+        ("1.0", "1.0.8", True),
+        ("0.3", None, True),
+        ("0.3", "", True),
+        ("0.3", "0.3", True),
+        ("0.3", "0.3.0", True),
+        ("1.0", None, False),
+        ("1.0", "", False),
+        ("1.0", "0.3", False),
+        ("0.3", "1.0", False),
+        ("0.3", "2.0", False),
+    ],
+)
+def test_validate_a2a_version_headers_dual_version(
+    expected_version: Literal["1.0", "0.3"],
+    header_value: str | None,
+    accepted: bool,
+) -> None:
+    """Validate A2A-Version headers against both 1.0 and 0.3 expectations."""
+    headers: dict[str, str] = {} if header_value is None else {"a2a-version": header_value}
+    if accepted:
+        A2ARequestHandler._validate_a2a_version_headers(headers, expected_version=expected_version)
+    else:
+        with pytest.raises(VersionNotSupportedError, match=expected_version):
+            A2ARequestHandler._validate_a2a_version_headers(headers, expected_version=expected_version)
+
+
+def test_validate_a2a_version_headers_v03_duplicate_truncation() -> None:
+    """Truncate reflected duplicate header values to 64 chars for 0.3 validation too."""
+    long_ver = "8" * 100
+    dup = LoweredHeaders.from_pairs([("A2A-Version", "0.3"), ("A2A-Version", long_ver)])
+    with pytest.raises(VersionNotSupportedError) as exc_info:
+        A2ARequestHandler._validate_a2a_version_headers(dup, expected_version="0.3")
+    assert "8" * 64 in str(exc_info.value)
+    assert "8" * 65 not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("raw_protocol_version", "expected"),
+    [
+        ("0.3", "0.3"),
+        ("1.0", "1.0"),
+        (None, "1.0"),
+        ("2.0", "1.0"),
+    ],
+)
+def test_call_from_server_context_reads_protocol_version(
+    raw_protocol_version: str | None,
+    expected: Literal["1.0", "0.3"],
+) -> None:
+    """Extract protocol_version from ServerCallContext state defaulting to 1.0."""
+    state: dict[str, object] = {"headers": {}}
+    if raw_protocol_version is not None:
+        state[PROTOCOL_VERSION] = raw_protocol_version
+    call = A2ARequestHandler._call_from_server_context(ServerCallContext(state=state))
+    assert call.protocol_version == expected
+
+
+@pytest.mark.parametrize(
+    ("protocol_version", "headers", "accepted"),
+    [
+        ("0.3", {}, True),
+        ("0.3", {"a2a-version": "0.3.0"}, True),
+        ("0.3", {"a2a-version": "1.0"}, False),
+        ("1.0", {}, False),
+    ],
+)
+async def test_handler_send_enforces_call_protocol_version(
+    protocol_version: Literal["1.0", "0.3"],
+    headers: dict[str, str],
+    accepted: bool,
+) -> None:
+    """Authorize A2ACall using its declared protocol_version."""
+    async with A2AServiceContext() as service:
+        handler = A2ARequestHandler(service)
+        call = A2ACall(headers=headers, transport="JSONRPC", protocol_version=protocol_version)
+        msg = Message(message_id="dual-ver", role="user", parts=(TextPart(text="hello"),))
+        if accepted:
+            result = await handler.send(call, msg, A2ASendOptions())
+            assert isinstance(result, Task) and result.status.state == "completed"
+        else:
+            with pytest.raises(VersionNotSupportedError):
+                await handler.send(call, msg, A2ASendOptions())
+
+
+def test_activated_extensions_returns_sorted_intersection() -> None:
+    """Return sorted intersection of requested and advertised extension URIs."""
+    options = A2ABindingsConfig(
+        card_template=proto.AgentCard(
+            capabilities=proto.AgentCapabilities(
+                extensions=[
+                    proto.AgentExtension(uri="https://example.test/ext-b"),
+                    proto.AgentExtension(uri=""),
+                    proto.AgentExtension(uri="https://example.test/ext-a"),
+                ],
+            ),
+        ),
+    )
+    service = A2AService()
+    try:
+        handler = A2ARequestHandler(service, options)
+        assert handler.advertised_extensions == frozenset({"https://example.test/ext-a", "https://example.test/ext-b"})
+        assert handler.activated_extensions(
+            frozenset(
+                {
+                    "https://example.test/ext-b",
+                    "https://example.test/unadvertised",
+                    "https://example.test/ext-a",
+                }
+            )
+        ) == ("https://example.test/ext-a", "https://example.test/ext-b")
+        assert handler.activated_extensions(frozenset({"https://example.test/unadvertised"})) == ()
+        assert handler.activated_extensions(frozenset()) == ()
+    finally:
+        service.close()
+
+
+def test_disabled_otel_plugin_does_not_import_otel_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Leave handler.plugins None and avoid importing a2a.plugins.otel when disabled."""
+    monkeypatch.setitem(sys.modules, "a2a.plugins.otel", None)
+    service = A2AService()
+    try:
+        handler = A2ARequestHandler(service)
+        assert handler.plugins is None
+    finally:
+        service.close()
+
+
+def test_enabled_otel_plugin_fails_loud_when_opentelemetry_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raise ImportError immediately during handler init when OpenTelemetry is unavailable."""
+    from a2a.plugins.otel import plugin as otel_plugin_mod
+
+    monkeypatch.setattr(otel_plugin_mod, "_otel_installed", False)
+    service = A2AService()
+    try:
+        with pytest.raises(ImportError, match="OpenTelemetryPlugin requires OpenTelemetry"):
+            A2ARequestHandler(service, A2ABindingsConfig(enable_otel_plugin=True))
+    finally:
+        service.close()
+
+
+async def test_otel_plugin_emits_unary_streaming_and_error_spans_without_global_mutation() -> None:
+    """Emit instance-scoped OpenTelemetryPlugin spans for unary, stream, early close, and errors."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    release = asyncio.Event()
+
+    async def execute(
+        _message: Message, _context_id: str | None, _task_id: str
+    ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        await release.wait()
+        return TaskStatus(state="completed"), ()
+
+    options = A2ABindingsConfig(enable_otel_plugin=True, otel_tracer_provider=provider)
+    async with A2AServiceContext() as service:
+        handler = A2ARequestHandler(service, options)
+        assert handler.plugins is not None
+        assert not a2a.plugins.get_global().has_server_hooks
+
+        unary = await handler.send(
+            _call(),
+            Message(message_id="otel-unary", role="user", parts=(TextPart(text="hello"),)),
+            A2ASendOptions(),
+        )
+        assert isinstance(unary, Task)
+        spans = exporter.get_finished_spans()
+        assert len(spans) == 1
+        assert spans[0].name == "SendMessage"
+        attrs = dict(spans[0].attributes or {})
+        assert attrs["a2a.method.name"] == "SendMessage"
+        assert attrs["a2a.protocol.version"] == "1.0"
+        assert attrs["a2a.task.id"] == unary.task_id
+        assert attrs["a2a.task.state"] == "TASK_STATE_COMPLETED"
+        exporter.clear()
+
+        v03_reply = await handler.send(
+            A2ACall(headers={}, transport="JSONRPC", protocol_version="0.3"),
+            Message(message_id="otel-v03", role="user", parts=(TextPart(text="hello"),)),
+            A2ASendOptions(),
+        )
+        assert isinstance(v03_reply, Task)
+        v03_spans = exporter.get_finished_spans()
+        assert len(v03_spans) == 1
+        assert dict(v03_spans[0].attributes or {})["a2a.protocol.version"] == "0.3"
+        exporter.clear()
+
+        stream = await handler.open_send_stream(
+            _call(),
+            Message(message_id="otel-stream", role="user", parts=(TextPart(text="hello"),)),
+            A2ASendOptions(),
+        )
+        events = [event async for event in stream]
+        assert events
+        assert exporter.get_finished_spans() == ()
+        await stream.aclose()
+        await stream.aclose()
+        stream_spans = exporter.get_finished_spans()
+        assert len(stream_spans) == 1
+        assert stream_spans[0].name == "SendStreamingMessage"
+        assert stream_spans[0].status.status_code is not StatusCode.ERROR
+        assert dict(stream_spans[0].attributes or {})["a2a.task.id"] == events[0].task_id
+        exporter.clear()
+
+        with pytest.raises(TaskNotFoundError):
+            await handler.task(_call(), "missing-task-id")
+        err_spans = exporter.get_finished_spans()
+        assert len(err_spans) == 1
+        assert err_spans[0].name == "GetTask"
+        assert err_spans[0].status.status_code is StatusCode.ERROR
+        assert dict(err_spans[0].attributes or {})["error.type"] == "TASK_NOT_FOUND"
+        exporter.clear()
+
+    gated_service = A2AService(executor=execute)
+    try:
+        gated_handler = A2ARequestHandler(gated_service, options)
+        early_stream = await gated_handler.open_send_stream(
+            _call(),
+            Message(message_id="otel-early-close", role="user", parts=(TextPart(text="hello"),)),
+            A2ASendOptions(),
+        )
+        first = await anext(early_stream)
+        assert isinstance(first, Task)
+        await early_stream.aclose()
+        release.set()
+        early_spans = exporter.get_finished_spans()
+        assert len(early_spans) == 1
+        assert early_spans[0].name == "SendStreamingMessage"
+        assert early_spans[0].status.status_code is not StatusCode.ERROR
+        assert dict(early_spans[0].attributes or {})["a2a.task.id"] == first.task_id
+        assert not a2a.plugins.get_global().has_server_hooks
+    finally:
+        await gated_service.aclose()
+        provider.shutdown()

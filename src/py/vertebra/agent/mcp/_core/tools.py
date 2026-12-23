@@ -22,7 +22,13 @@ from vertebra.agent.core.context import (
 )
 from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.guards import BudgetExceededError, PermissionDeniedError, RateLimitExceededError
-from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
+from vertebra.agent.core.jsonrpc import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    METHOD_NOT_FOUND,
+    JSONRPCError,
+    JSONRPCException,
+)
 from vertebra.agent.core.schema import SchemaBuilder, ToolArgumentError, ToolExposure, ToolSpec
 from vertebra.agent.mcp._core.base import (
     CONFIRMATION_CONTEXT_KEY,
@@ -34,9 +40,11 @@ from vertebra.agent.mcp._core.base import (
     RATE_LIMITED,
     CoreBase,
 )
+from vertebra.agent.mcp._core.tasks import TaskHandlers
 from vertebra.agent.mcp.context import MCPContext
 from vertebra.agent.mcp.models import (
     MCP_PROTOCOL_VERSION,
+    MCP_SESSION_PROTOCOL_VERSION,
     BlobContent,
     ContentBlock,
     EmbeddedResourceContent,
@@ -143,11 +151,19 @@ class ToolHandlers(CoreBase):
         page = paginate_sequence(specs, cursor=cursor, page_size=50)
         supported_ui = self._client_supports_ui(context)
         bindings = self._active_tool_bindings(context)
+        default_version = (
+            MCP_PROTOCOL_VERSION if context.metadata.get("mcp_stateless_mode") else MCP_SESSION_PROTOCOL_VERSION
+        )
+        protocol_version = str(context.metadata.get("mcp_protocol_version", default_version))
+        emit_task_support = protocol_version == MCP_SESSION_PROTOCOL_VERSION
         tool_dicts: list[dict[str, Any]] = []
         for spec in page.items:
             item = self.registry.project_mcp_tool(spec, apps_enabled=supported_ui)
-            if scopes or bindings or spec.icons:
+            needs_task_support = emit_task_support and spec.task_support is not None
+            if scopes or bindings or spec.icons or needs_task_support:
                 item = dict(item)
+            if needs_task_support:
+                item["execution"] = {"taskSupport": spec.task_support}
             if spec.icons and "icons" not in item:
                 item["icons"] = [icon.to_mcp_dict() for icon in spec.icons]
             for scoped in scopes:
@@ -256,6 +272,8 @@ class ToolHandlers(CoreBase):
         *,
         stateless: bool,
         allow_background: bool,
+        params: Mapping[str, Any] | None = None,
+        inline_run: bool = False,
         confirmed: bool = False,
         confirmed_action: str | None = None,
         frozen_meta: Mapping[str, Any] | None = None,
@@ -283,24 +301,68 @@ class ToolHandlers(CoreBase):
                             data={"requiredCapabilities": {"extensions": {task_binding.identifier: {}}}},
                         )
                     )
-        elif (
-            not stateless
-            and self._session_tasks_admitted(caller)
-            and isinstance(meta, dict)
-            and meta.get("io.modelcontextprotocol/task")
-        ):
-            task_caller = self._context_with_continuation(
-                caller,
-                None,
-                confirmed=confirmed,
-                confirmed_action=confirmed_action,
-                meta=frozen_meta,
-            )
-            task = await self.start_tool_task(target_tool, arguments, task_caller)
-            return self._with_meta(
-                "tools/call",
-                {"task": {"taskId": task.task_id, "status": task.status, "pollInterval": task.poll_interval_ms}},
-            )
+        elif not stateless and not inline_run:
+            raw_task_param = params.get("task") if params is not None else None
+            if params is not None and "task" in params and raw_task_param is not None:
+                if not self._session_tasks_admitted(caller) or spec.task_support not in ("optional", "required"):
+                    raise JSONRPCException(
+                        JSONRPCError(
+                            code=METHOD_NOT_FOUND,
+                            message=f"Task execution is not supported for tool '{spec.name}'",
+                        )
+                    )
+                if not isinstance(raw_task_param, Mapping):
+                    raise JSONRPCException(
+                        JSONRPCError(code=INVALID_PARAMS, message="task parameter must be an object")
+                    )
+                raw_ttl = raw_task_param.get("ttl")
+                ttl_ms: int | None = None
+                if raw_ttl is not None:
+                    if not isinstance(raw_ttl, int) or isinstance(raw_ttl, bool) or raw_ttl <= 0:
+                        raise JSONRPCException(
+                            JSONRPCError(code=INVALID_PARAMS, message="task.ttl must be a positive integer")
+                        )
+                    ttl_ms = raw_ttl
+                task_caller = (
+                    self._context_with_continuation(
+                        caller,
+                        None,
+                        confirmed=confirmed,
+                        confirmed_action=confirmed_action,
+                        meta=frozen_meta,
+                    )
+                    if caller is not None
+                    else None
+                )
+                task = await self.start_tool_task(target_tool, arguments, task_caller, ttl_ms=ttl_ms)
+                return self._with_meta("tools/call", {"task": TaskHandlers._task_to_dict(task)}, context=caller)
+
+            if isinstance(meta, Mapping) and meta.get("io.modelcontextprotocol/task"):
+                if spec.task_support == "forbidden":
+                    raise JSONRPCException(
+                        JSONRPCError(
+                            code=METHOD_NOT_FOUND,
+                            message=f"Task execution is forbidden for tool '{spec.name}'",
+                        )
+                    )
+                if self._session_tasks_admitted(caller):
+                    task_caller = self._context_with_continuation(
+                        caller,
+                        None,
+                        confirmed=confirmed,
+                        confirmed_action=confirmed_action,
+                        meta=frozen_meta,
+                    )
+                    task = await self.start_tool_task(target_tool, arguments, task_caller)
+                    return self._with_meta("tools/call", {"task": TaskHandlers._task_to_dict(task)}, context=caller)
+
+            if spec.task_support == "required":
+                raise JSONRPCException(
+                    JSONRPCError(
+                        code=METHOD_NOT_FOUND,
+                        message=f"Tool '{spec.name}' requires task execution",
+                    )
+                )
         return None
 
     async def _handle_tools_call(
@@ -310,6 +372,7 @@ class ToolHandlers(CoreBase):
         *,
         exposure: ToolExposure = "mcp",
         defer_stateless_meta: bool = False,
+        _run_inline: bool = False,
     ) -> dict[str, Any]:
         """Execute a tool invocation with parameter validation and structured outputs.
 
@@ -319,6 +382,8 @@ class ToolHandlers(CoreBase):
             exposure: Surface the tool must be exposed on.
             defer_stateless_meta: Leave a stateless result unstamped because the caller,
                 ``_dispatch_request``, stamps every stateless result with ``_with_meta``.
+            _run_inline: Force inline execution without promoting to a task or rejecting
+                ``task_support="required"`` tools.
 
         Returns:
             The ``tools/call`` result.
@@ -400,6 +465,7 @@ class ToolHandlers(CoreBase):
             if confirmation_continuation is not None:
                 return confirmation_continuation
 
+        inline_run = _run_inline or (caller is not None and bool(caller.metadata.get("_mcp_run_inline")))
         promoted_task = await self._maybe_promote_tool_task(
             target_tool,
             spec,
@@ -409,6 +475,8 @@ class ToolHandlers(CoreBase):
             active_bindings,
             stateless=stateless,
             allow_background=allow_background,
+            params=params,
+            inline_run=inline_run,
             confirmed=confirmed,
             confirmed_action=confirmed_action,
             frozen_meta=frozen_meta,

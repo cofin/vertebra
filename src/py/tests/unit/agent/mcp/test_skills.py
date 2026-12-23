@@ -1,9 +1,12 @@
 """Conformance tests for MCP notifications, resource subscriptions, skills, UI extensions, completions, and cache."""
 
 import base64
+import hashlib
+import random
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from fastapi import FastAPI
@@ -61,7 +64,18 @@ from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.protocol import CLIENT_CAPABILITIES_META, stateless_request_meta
 from vertebra.agent.mcp.routes import build_well_known_mcp_document
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore
-from vertebra.agent.mcp.skills import FilesystemSkillSource, parse_skill_frontmatter
+from vertebra.agent.mcp.skills import (
+    SKILL_EXPORT_MAX_ARCHIVE_BYTES,
+    SKILL_EXPORT_MAX_DESCRIPTION_LEN,
+    SKILL_EXPORT_MAX_FILES,
+    SKILL_EXPORT_MAX_NAME_LEN,
+    SKILL_EXPORT_MAX_SKILL_MD_CHARS,
+    FilesystemSkillSource,
+    SkillZipExportEntry,
+    SkillZipExportResult,
+    export_skill_zips,
+    parse_skill_frontmatter,
+)
 from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.mcp.task_binding import MCP_TASKS_EXTENSION, TasksBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore
@@ -1819,3 +1833,443 @@ async def test_static_filesystem_skill_reads_route_through_rooted_file_and_rejec
         await catalog.read_descriptor(uri, refreshed_desc)
     with pytest.raises(SkillAccessError, match="escapes configured root"):
         await catalog.aread_descriptor(None, uri, refreshed, refreshed_desc, source=None)
+
+
+class _StaticSkillSource:
+    def __init__(self, skills: list[Skill]) -> None:
+        self._skills = skills
+
+    def load_skills(self) -> list[Skill]:
+        return list(self._skills)
+
+
+class _AsyncOnlySkillSource:
+    def __init__(self, skills: list[Skill]) -> None:
+        self._skills = skills
+
+    async def list_skills(self, context: AgentContext | None) -> list[Skill]:
+        del context
+        return list(self._skills)
+
+    async def get_skill(self, context: AgentContext | None, name: str) -> Skill | None:
+        del context
+        for skill in self._skills:
+            if skill.name == name:
+                return skill
+        return None
+
+    async def read_file(self, context: AgentContext | None, skill: Skill, file: SkillFile) -> bytes:
+        del context, skill
+        return file.content_bytes or b""
+
+
+def _write_disk_skill(
+    root: Path,
+    dir_name: str,
+    *,
+    name: str | None = None,
+    description: str = "Valid skill description",
+    body: str = "Instructions.",
+    extra_files: dict[str, bytes | str] | None = None,
+) -> Path:
+    skill_dir = root / dir_name
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    fm_name = dir_name if name is None else name
+    (skill_dir / "SKILL.md").write_text(
+        f"---\nname: {fm_name}\ndescription: {description}\n---\n\n{body}\n",
+        encoding="utf-8",
+    )
+    for rel_path, content in (extra_files or {}).items():
+        file_path = skill_dir / rel_path
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            file_path.write_bytes(content)
+        else:
+            file_path.write_text(content, encoding="utf-8")
+    return skill_dir
+
+
+def _build_valid_skill(
+    name: str = "valid-skill",
+    *,
+    description: str = "Valid skill description",
+    body: str = "Instructions.",
+    extra_files: dict[str, bytes | str | SkillFile] | None = None,
+    resource_path: str | None = None,
+    manifest_complete: bool = True,
+) -> Skill:
+    skill_md = f"---\nname: {name}\ndescription: {description}\n---\n\n{body}\n"
+    built_files: dict[str, SkillFile] = {
+        "SKILL.md": SkillFile.from_content("SKILL.md", skill_md),
+    }
+    for rel_path, item in (extra_files or {}).items():
+        built_files[rel_path] = item if isinstance(item, SkillFile) else SkillFile.from_content(rel_path, item)
+    return Skill(
+        name=name,
+        description=description,
+        body=body,
+        files=built_files,
+        frontmatter={"name": name, "description": description},
+        resource_path=resource_path or name,
+        manifest_complete=manifest_complete,
+    )
+
+
+@pytest.mark.parametrize("bad_entry", ["", "   ", "\t\n"])
+def test_exclude_skills_rejects_blank_entries(tmp_path: Path, bad_entry: str) -> None:
+    """MCPSkillsConfig, FilesystemSkillSource, and export_skill_zips reject blank exclude_skills entries."""
+    with pytest.raises(ValueError, match="non-empty strings"):
+        MCPSkillsConfig(exclude_skills=(bad_entry,))
+    with pytest.raises(ValueError, match="non-empty strings"):
+        FilesystemSkillSource([tmp_path], exclude_skills=(bad_entry,))
+    with pytest.raises(ValueError, match="non-empty strings"):
+        export_skill_zips(tmp_path, tmp_path / "out", exclude_skills=(bad_entry,))
+
+
+def test_exclude_skills_rejects_bare_string(tmp_path: Path) -> None:
+    """Passing a bare string instead of a sequence fails loudly."""
+    with pytest.raises(TypeError, match="sequence of skill names"):
+        FilesystemSkillSource([tmp_path], exclude_skills="alpha")
+    with pytest.raises(TypeError, match="sequence of skill names"):
+        MCPSkillsConfig(exclude_skills=cast("Any", "alpha"))
+
+
+async def test_exclude_skills_filters_filesystem_and_custom_sources_uniformly(tmp_path: Path) -> None:
+    """Exclusions apply by both directory name and frontmatter name across filesystem, sync, and async sources."""
+    skills_root = tmp_path / "skills"
+    _write_disk_skill(skills_root, "keep-dir", name="keep-fs")
+    _write_disk_skill(skills_root, "skip-by-dir", name="renamed-fs")
+    _write_disk_skill(skills_root, "other-dir", name="skip-by-fm")
+
+    sync_source = _StaticSkillSource(
+        [
+            _build_valid_skill("keep-sync", resource_path="group/keep-sync"),
+            _build_valid_skill("skip-sync-fm", resource_path="group/other-sync"),
+            _build_valid_skill("renamed-sync", resource_path="group/skip-sync-dir"),
+        ]
+    )
+    async_source = _AsyncOnlySkillSource(
+        [
+            _build_valid_skill("keep-async", resource_path="team/keep-async"),
+            _build_valid_skill("skip-async-fm", resource_path="team/other-async"),
+            _build_valid_skill("renamed-async", resource_path="team/skip-async-dir"),
+        ]
+    )
+
+    config = MCPSkillsConfig(
+        paths=(skills_root,),
+        sources=(sync_source, async_source),
+        exclude_skills=(
+            "  skip-by-dir  ",
+            "skip-by-fm",
+            "skip-sync-fm",
+            "skip-sync-dir",
+            "skip-async-fm",
+            "skip-async-dir",
+        ),
+    )
+    assert config.exclude_skills == (
+        "skip-by-dir",
+        "skip-by-fm",
+        "skip-sync-fm",
+        "skip-sync-dir",
+        "skip-async-fm",
+        "skip-async-dir",
+    )
+
+    fs_source = FilesystemSkillSource([skills_root], exclude_skills=("skip-by-dir", "skip-by-fm"))
+    assert [s.name for s in fs_source.load_skills()] == ["keep-fs"]
+
+    catalog = SkillCatalog.from_config(config)
+    assert [s.name for s in catalog.list_skills()] == ["keep-fs", "keep-sync"]
+    assert [s.name for s in await catalog.alist_skills()] == ["keep-async", "keep-fs", "keep-sync"]
+    assert await catalog.aget_skill(None, "skip-async-fm") is None
+    assert await catalog.aget_skill(None, "renamed-async") is None
+    assert await catalog.aget_skill(None, "keep-async") is not None
+    catalog.refresh()
+    assert [s.name for s in catalog.list_skills()] == ["keep-fs", "keep-sync"]
+
+
+def test_export_skill_zips_reproducible_overwrite_and_exclude(tmp_path: Path) -> None:
+    """export_skill_zips creates deterministic ZIPs, honors exclusions, and enforces force overwrite."""
+    skills_root = tmp_path / "skills"
+    _write_disk_skill(
+        skills_root,
+        "alpha-skill",
+        description="Alpha helper",
+        extra_files={"notes/guide.txt": "alpha guide", "refs/data.json": '{"ok": true}'},
+    )
+    _write_disk_skill(skills_root, "skip-dir", name="skip-dir-fm")
+    _write_disk_skill(skills_root, "other-dir", name="skip-fm")
+    _write_disk_skill(skills_root, "beta-skill", description="Beta helper")
+
+    out_one = tmp_path / "out_one"
+    out_two = tmp_path / "out_two"
+
+    first = export_skill_zips(
+        skills_root,
+        out_one,
+        exclude_skills=("skip-dir", "skip-fm"),
+    )
+    assert isinstance(first, SkillZipExportResult)
+    assert first.output_dir == out_one
+    assert first.excluded == ("skip-dir", "skip-fm")
+    assert [entry.name for entry in first.skills] == ["alpha-skill", "beta-skill"]
+
+    alpha_entry = first.skills[0]
+    assert isinstance(alpha_entry, SkillZipExportEntry)
+    assert alpha_entry.path == out_one / "alpha-skill.zip"
+    assert alpha_entry.file_count == 3
+    raw_zip = alpha_entry.path.read_bytes()
+    assert alpha_entry.archive_bytes == len(raw_zip)
+    assert alpha_entry.sha256 == hashlib.sha256(raw_zip).hexdigest()
+
+    with zipfile.ZipFile(alpha_entry.path, "r") as zf:
+        assert zf.namelist() == ["SKILL.md", "notes/guide.txt", "refs/data.json"]
+        assert zf.read("notes/guide.txt") == b"alpha guide"
+        for info in zf.infolist():
+            assert info.date_time == (1980, 1, 1, 0, 0, 0)
+            assert info.external_attr == 0o644 << 16
+
+    serialized = first.to_dict()
+    assert serialized["output_dir"] == str(out_one)
+    assert serialized["excluded"] == ["skip-dir", "skip-fm"]
+    assert serialized["skills"][0]["path"] == str(out_one / "alpha-skill.zip")
+
+    second = export_skill_zips(
+        str(skills_root),
+        out_two,
+        exclude_skills=("skip-dir", "skip-fm"),
+    )
+    assert [entry.sha256 for entry in second.skills] == [entry.sha256 for entry in first.skills]
+
+    with pytest.raises(FileExistsError, match="already exists"):
+        export_skill_zips(skills_root, out_one, exclude_skills=("skip-dir", "skip-fm"))
+
+    overwritten = export_skill_zips(
+        skills_root,
+        out_one,
+        exclude_skills=("skip-dir", "skip-fm"),
+        force=True,
+    )
+    assert [entry.sha256 for entry in overwritten.skills] == [entry.sha256 for entry in first.skills]
+
+
+def test_export_skill_zips_source_types_and_output_file_error(tmp_path: Path) -> None:
+    """export_skill_zips supports SkillCatalog and SyncSkillSource and rejects AsyncSkillSource or file output."""
+    skill = _build_valid_skill("alpha", extra_files={"extra.txt": "payload"})
+    catalog = SkillCatalog(skills=(skill,))
+    sync_source = _StaticSkillSource([skill])
+    async_source = _AsyncOnlySkillSource([skill])
+
+    cat_result = export_skill_zips(catalog, tmp_path / "cat_out")
+    sync_result = export_skill_zips(sync_source, tmp_path / "sync_out")
+    assert cat_result.skills[0].sha256 == sync_result.skills[0].sha256
+
+    with pytest.raises(TypeError, match="AsyncSkillSource"):
+        export_skill_zips(async_source, tmp_path / "async_out")
+
+    output_file = tmp_path / "not_a_dir.zip"
+    output_file.write_bytes(b"existing")
+    with pytest.raises(ValueError, match="not a directory"):
+        export_skill_zips(sync_source, output_file)
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "Uppercase",
+        "has_underscore",
+        "-leading-hyphen",
+        "trailing-hyphen-",
+        "a" * (SKILL_EXPORT_MAX_NAME_LEN + 1),
+        "",
+    ],
+)
+def test_export_skill_zips_rejects_invalid_names_all_or_nothing(tmp_path: Path, bad_name: str) -> None:
+    """Invalid skill names abort before writing any archive."""
+    out_dir = tmp_path / "out"
+    source = _StaticSkillSource([_build_valid_skill("aaa-valid"), _build_valid_skill(bad_name)])
+    with pytest.raises(ValueError, match="Invalid skill name"):
+        export_skill_zips(source, out_dir)
+    assert not list(out_dir.glob("*.zip")) if out_dir.exists() else True
+
+
+@pytest.mark.parametrize(
+    "bad_description",
+    [
+        "",
+        "   ",
+        "d" * (SKILL_EXPORT_MAX_DESCRIPTION_LEN + 1),
+    ],
+)
+def test_export_skill_zips_rejects_invalid_descriptions_all_or_nothing(tmp_path: Path, bad_description: str) -> None:
+    """Empty or over-limit descriptions abort before writing any archive."""
+    out_dir = tmp_path / "out"
+    source = _StaticSkillSource(
+        [_build_valid_skill("aaa-valid"), _build_valid_skill("bad-desc", description=bad_description)]
+    )
+    with pytest.raises(ValueError, match="description"):
+        export_skill_zips(source, out_dir)
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "skill_md_too_long",
+        "too_many_files",
+        "archive_too_large",
+        "missing_skill_md",
+        "invalid_utf8_skill_md",
+        "incomplete_manifest",
+        "duplicate_name",
+    ],
+)
+def test_export_skill_zips_rejects_bundle_bounds_all_or_nothing(tmp_path: Path, case: str) -> None:
+    """Bundle size, file count, encoding, manifest, and uniqueness failures write zero archives."""
+    out_dir = tmp_path / "out"
+    valid = _build_valid_skill("aaa-valid")
+    if case == "skill_md_too_long":
+        bad = _build_valid_skill("bad-md", body="x" * (SKILL_EXPORT_MAX_SKILL_MD_CHARS + 1))
+        skills = [valid, bad]
+        pattern = str(SKILL_EXPORT_MAX_SKILL_MD_CHARS)
+    elif case == "too_many_files":
+        extras: dict[str, bytes | str | SkillFile] = {f"f{i}.txt": "ok" for i in range(SKILL_EXPORT_MAX_FILES)}
+        bad = _build_valid_skill("bad-files", extra_files=extras)
+        skills = [valid, bad]
+        pattern = f"1 to {SKILL_EXPORT_MAX_FILES}"
+    elif case == "archive_too_large":
+        blob = random.Random(0).randbytes(SKILL_EXPORT_MAX_ARCHIVE_BYTES + 65_536)
+        bad = _build_valid_skill("bad-size", extra_files={"blob.bin": blob})
+        skills = [valid, bad]
+        pattern = str(SKILL_EXPORT_MAX_ARCHIVE_BYTES)
+    elif case == "missing_skill_md":
+        bad = Skill.build("missing-md", "desc", files={"notes.txt": "hi"})
+        skills = [valid, bad]
+        pattern = "missing required SKILL.md"
+    elif case == "invalid_utf8_skill_md":
+        bad = Skill(
+            name="bad-utf8",
+            description="desc",
+            body="",
+            files={"SKILL.md": SkillFile.from_content("SKILL.md", b"\xff\xfe\x00")},
+        )
+        skills = [valid, bad]
+        pattern = "not valid UTF-8"
+    elif case == "incomplete_manifest":
+        bad = _build_valid_skill("incomplete", manifest_complete=False)
+        skills = [valid, bad]
+        pattern = "incomplete manifest"
+    else:
+        skills = [valid, _build_valid_skill("aaa-valid", resource_path="alt/aaa-valid")]
+        pattern = "Duplicate skill name"
+
+    with pytest.raises(ValueError, match=pattern):
+        export_skill_zips(_StaticSkillSource(skills), out_dir)
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_rel_path",
+    [
+        "../escape.txt",
+        "/abs/escape.txt",
+        "dir\\escape.txt",
+        "dir/../escape.txt",
+    ],
+)
+def test_export_skill_zips_rejects_traversal_paths_all_or_nothing(tmp_path: Path, bad_rel_path: str) -> None:
+    """Path traversal and non-POSIX relative entries abort before writing any archive."""
+    out_dir = tmp_path / "out"
+    digest = f"sha256:{hashlib.sha256(b'x').hexdigest()}"
+    bad_file = SkillFile(path=bad_rel_path, digest=digest, size_bytes=1, content_bytes=b"x")
+    bad_skill = Skill(
+        name="bad-path",
+        description="desc",
+        body="",
+        files={
+            "SKILL.md": SkillFile.from_content("SKILL.md", "---\nname: bad-path\ndescription: desc\n---\n"),
+            bad_rel_path: bad_file,
+        },
+    )
+    with pytest.raises(ValueError):
+        export_skill_zips(_StaticSkillSource([_build_valid_skill("aaa-valid"), bad_skill]), out_dir)
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "symlink_kind",
+    ["source_root", "skill_dir", "skill_md", "companion_file", "nested_companion", "real_path"],
+)
+def test_export_skill_zips_rejects_symlinks_all_or_nothing(tmp_path: Path, symlink_kind: str) -> None:
+    """Symlinked roots, directories, files, and real_path descriptors abort before writing any archive."""
+    skills_root = tmp_path / "skills"
+    out_dir = tmp_path / "out"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "secret.txt"
+    outside_file.write_text("secret", encoding="utf-8")
+
+    _write_disk_skill(skills_root, "aaa-valid")
+
+    if symlink_kind == "source_root":
+        link_root = tmp_path / "skills-link"
+        link_root.symlink_to(skills_root, target_is_directory=True)
+        with pytest.raises(ValueError, match="Symlink"):
+            export_skill_zips(link_root, out_dir)
+    elif symlink_kind == "skill_dir":
+        target_dir = outside / "linked-skill"
+        _write_disk_skill(outside, "linked-skill")
+        (skills_root / "linked-skill").symlink_to(target_dir, target_is_directory=True)
+        with pytest.raises(ValueError, match="Symlink"):
+            export_skill_zips(skills_root, out_dir)
+    elif symlink_kind == "skill_md":
+        bad_dir = skills_root / "bad-md-link"
+        bad_dir.mkdir()
+        (bad_dir / "SKILL.md").symlink_to(outside_file)
+        with pytest.raises(ValueError, match="Symlink"):
+            export_skill_zips(skills_root, out_dir)
+    elif symlink_kind == "companion_file":
+        bad_dir = _write_disk_skill(skills_root, "bad-comp-link")
+        (bad_dir / "notes.txt").symlink_to(outside_file)
+        with pytest.raises(ValueError, match="Symlink"):
+            export_skill_zips(skills_root, out_dir)
+    elif symlink_kind == "nested_companion":
+        bad_dir = _write_disk_skill(skills_root, "bad-nested-link")
+        nested = bad_dir / "refs"
+        nested.mkdir()
+        (nested / "secret.txt").symlink_to(outside_file)
+        with pytest.raises(ValueError, match="Symlink"):
+            export_skill_zips(skills_root, out_dir)
+    else:
+        link_file = tmp_path / "linked.txt"
+        link_file.symlink_to(outside_file)
+        digest = f"sha256:{hashlib.sha256(b'secret').hexdigest()}"
+        bad_skill = Skill(
+            name="bad-real-path",
+            description="desc",
+            body="",
+            files={
+                "SKILL.md": SkillFile.from_content("SKILL.md", "---\nname: bad-real-path\ndescription: desc\n---\n"),
+                "linked.txt": SkillFile(path="linked.txt", digest=digest, size_bytes=6, real_path=str(link_file)),
+            },
+        )
+        with pytest.raises(ValueError, match="Symlink"):
+            export_skill_zips(_StaticSkillSource([_build_valid_skill("aaa-valid"), bad_skill]), out_dir)
+
+    assert not out_dir.exists()
+
+
+def test_export_skill_zips_detects_digest_mismatch_on_disk(tmp_path: Path) -> None:
+    """Modified on-disk skill files fail export digest verification before writing archives."""
+    skills_root = tmp_path / "skills"
+    skill_dir = _write_disk_skill(skills_root, "tampered", extra_files={"notes.txt": "original"})
+    source = FilesystemSkillSource([skills_root])
+    catalog = SkillCatalog(sources=(source,))
+    (skill_dir / "notes.txt").write_text("tampered!", encoding="utf-8")
+
+    out_dir = tmp_path / "out"
+    with pytest.raises(ValueError, match="Digest mismatch"):
+        export_skill_zips(catalog, out_dir)
+    assert not out_dir.exists()

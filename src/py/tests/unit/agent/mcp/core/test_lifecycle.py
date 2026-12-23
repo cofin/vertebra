@@ -34,8 +34,14 @@ from vertebra.agent.mcp import (
 from vertebra.agent.mcp.client import MCP_NAME_FIELDS
 from vertebra.agent.mcp.middleware import MCPCallNext, MCPMiddleware
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
-from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
+from vertebra.agent.mcp.protocol import (
+    MCP_HTTP_ACCEPT,
+    SESSION_NAME_FIELDS,
+    stateless_request_meta,
+)
+from vertebra.agent.mcp.protocol import MCP_NAME_FIELDS as CORE_NAME_FIELDS
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore
+from vertebra.agent.mcp.tasks import MCPTaskConfig, MCPTaskStore
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -74,10 +80,13 @@ async def test_mcp_core_rejects_removed_2024_methods(removed_method: str) -> Non
 
 
 @pytest.mark.parametrize("protocol_version", ["2026-07-28", "2025-11-25", "2025-06-18"])
-async def test_mcp_tasks_result_removed_across_all_protocol_versions(protocol_version: str) -> None:
-    """Verify tasks/result is absent from SESSION_ONLY_METHODS/MCP_NAME_FIELDS and returns -32601 everywhere."""
-    assert "tasks/result" not in SESSION_ONLY_METHODS
+async def test_mcp_tasks_result_rejected_without_bound_2025_11_25_session(protocol_version: str) -> None:
+    """Verify tasks/result is session-only and rejected with -32601 outside a bound 2025-11-25 session."""
+    assert "tasks/result" in SESSION_ONLY_METHODS
+    assert SESSION_NAME_FIELDS["tasks/result"] == "taskId"
+    assert "tasks/result" not in CORE_NAME_FIELDS
     assert "tasks/result" not in MCP_NAME_FIELDS
+    assert MCPConfig().session_task_dialect is True
     core = MCPCore(config=MCPConfig(server_name="test-mcp", server_version="1.2.3"))
     resp = await post_mcp(
         core,
@@ -86,6 +95,134 @@ async def test_mcp_tasks_result_removed_across_all_protocol_versions(protocol_ve
     )
     assert resp.status == (404 if protocol_version == "2026-07-28" else 200)
     assert decode_json(resp.body)["error"]["code"] == METHOD_NOT_FOUND
+
+
+async def test_mcp_tasks_result_routes_on_bound_2025_11_25_session() -> None:
+    """Verify bound 2025-11-25 sessions route tasks/result to _handle_tasks_result."""
+    context = AgentContext(identity=CallerIdentity(user_id="alice"))
+    core = MCPCore(config=MCPConfig(server_name="test-mcp", server_version="1.2.3"))
+    try:
+        init_resp = await core.handle(
+            MCPHttpRequest(
+                method="POST",
+                path="/mcp",
+                context=context,
+                body=encode_json_bytes(
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}
+                ),
+            )
+        )
+        session_id = init_resp.headers["Mcp-Session-Id"]
+        headers = {"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": session_id}
+
+        missing_resp = await core.handle(
+            MCPHttpRequest(
+                method="POST",
+                path="/mcp",
+                context=context,
+                headers=headers,
+                body=encode_json_bytes(
+                    {"jsonrpc": "2.0", "id": 2, "method": "tasks/result", "params": {"taskId": "t1"}}
+                ),
+            )
+        )
+        assert missing_resp.status == 200
+        assert decode_json(missing_resp.body)["error"]["code"] == INVALID_PARAMS
+
+        task = await core.task_store.create("echo", context.identity.owner_key())
+        await core.task_store.complete(task.task_id, {"content": [{"type": "text", "text": "done"}]})
+
+        result_resp = await core.handle(
+            MCPHttpRequest(
+                method="POST",
+                path="/mcp",
+                context=context,
+                headers=headers,
+                body=encode_json_bytes(
+                    {"jsonrpc": "2.0", "id": 3, "method": "tasks/result", "params": {"taskId": task.task_id}}
+                ),
+            )
+        )
+        assert result_resp.status == 200
+        result = decode_json(result_resp.body)["result"]
+        assert result["content"] == [{"type": "text", "text": "done"}]
+        assert result["_meta"]["io.modelcontextprotocol/related-task"] == {"taskId": task.task_id}
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.parametrize(
+    ("protocol_version", "tasks_enabled", "store_enabled", "session_task_dialect", "tools_enabled", "expected"),
+    [
+        ("2025-11-25", True, True, True, True, {"list": {}, "cancel": {}, "requests": {"tools": {"call": {}}}}),
+        ("2025-11-25", True, True, True, False, {"list": {}, "cancel": {}}),
+        ("2025-11-25", False, True, True, True, None),
+        ("2025-11-25", True, False, True, True, None),
+        ("2025-11-25", True, True, False, True, None),
+        ("2025-06-18", True, True, True, True, None),
+        ("2025-03-26", True, True, True, True, None),
+        ("2026-07-28", True, True, True, True, None),
+    ],
+)
+async def test_mcp_tasks_capability_negotiation(
+    protocol_version: str,
+    tasks_enabled: bool,
+    store_enabled: bool,
+    session_task_dialect: bool,
+    tools_enabled: bool,
+    expected: dict[str, Any] | None,
+) -> None:
+    """Advertise top-level capabilities.tasks only for enabled 2025-11-25 sessions."""
+    store = MCPTaskStore(config=MCPTaskConfig(enabled=store_enabled))
+    core = MCPCore(
+        config=MCPConfig(
+            tasks_enabled=tasks_enabled,
+            session_task_dialect=session_task_dialect,
+            tools_enabled=tools_enabled,
+            task_store=store,
+        )
+    )
+    try:
+        if protocol_version == MCP_PROTOCOL_VERSION:
+            resp = await core.handle(
+                MCPHttpRequest(
+                    method="POST",
+                    path="/mcp",
+                    headers={
+                        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+                        "Mcp-Method": "server/discover",
+                        "Accept": MCP_HTTP_ACCEPT,
+                    },
+                    body=encode_json_bytes(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "server/discover",
+                            "params": {"_meta": stateless_request_meta()},
+                        }
+                    ),
+                )
+            )
+        else:
+            resp = await core.handle(
+                MCPHttpRequest(
+                    method="POST",
+                    path="/mcp",
+                    body=encode_json_bytes(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {"protocolVersion": protocol_version},
+                        }
+                    ),
+                )
+            )
+        assert resp.status == 200
+        caps = decode_json(resp.body)["result"]["capabilities"]
+        assert caps.get("tasks") == expected
+    finally:
+        await core.aclose()
 
 
 @pytest.mark.parametrize("entrypoint", ["handle", "handle_payload"])
@@ -325,7 +462,10 @@ async def test_mcp_session_initialize_ping_and_client_capabilities(requested: st
     init_result = decode_json(init_resp.body)["result"]
     assert init_result["protocolVersion"] == expected
     assert init_result["instructions"] == "Be concise."
-    assert "tasks" not in init_result["capabilities"]
+    if expected == MCP_SESSION_PROTOCOL_VERSION:
+        assert init_result["capabilities"]["tasks"] == {"list": {}, "cancel": {}, "requests": {"tools": {"call": {}}}}
+    else:
+        assert "tasks" not in init_result["capabilities"]
     assert "logging" in init_result["capabilities"]
 
     notif_resp = await core.handle(

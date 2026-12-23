@@ -9,7 +9,7 @@ import pytest
 
 from tests._support.http import init_mcp_session, stateless_mcp_request
 from vertebra.agent.core.context import AgentContext
-from vertebra.agent.core.schema import IconDescriptor, Tool
+from vertebra.agent.core.schema import IconDescriptor, Tool, ToolTaskSupport
 from vertebra.agent.mcp import (
     AsgiMCPApp,
     MCPConfig,
@@ -23,6 +23,8 @@ from vertebra.agent.mcp import (
     mcp_tool,
     prompt,
 )
+from vertebra.agent.mcp.registry import ToolRegistry
+from vertebra.agent.mcp.registry.discovery import register_route_handler_into
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework import Vertebra
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -378,3 +380,99 @@ async def test_mcp_server_lifespan_stdio_asgi_and_native_app() -> None:
 
     with pytest.raises(ValueError, match="Unsupported MCP transport"):
         await mcp.run_async(cast("Any", "grpc"))
+
+
+@pytest.mark.parametrize("task_support", ["forbidden", "optional", "required", None])
+def test_mcp_server_tool_forwards_task_support(task_support: ToolTaskSupport | None) -> None:
+    """MCPServer.tool forwards task_support onto the registered ToolSpec."""
+    mcp = MCPServer("task-srv")
+
+    @mcp.tool(task_support=task_support)
+    def run_job(job_id: str) -> str:
+        """Execute a job."""
+        return job_id
+
+    spec = mcp.registry.get_spec("run_job")
+    assert spec is not None
+    assert spec.task_support == task_support
+
+
+def test_mcp_server_bare_tool_defaults_task_support_to_none() -> None:
+    """Bare @mcp.tool registration preserves task_support=None."""
+    mcp = MCPServer("task-bare-srv")
+
+    @mcp.tool
+    def ping() -> str:
+        """Health check."""
+        return "ok"
+
+    spec = mcp.registry.get_spec("ping")
+    assert spec is not None
+    assert spec.task_support is None
+
+
+@pytest.mark.parametrize(
+    ("opt", "decorator_task_support", "expected_name", "expected_task_support"),
+    [
+        ({"mcp_tool": True, "mcp_task_support": "required"}, None, "route_job", "required"),
+        ({"mcp_tool": {"name": "job", "task_support": "optional"}}, None, "job", "optional"),
+        ({}, "forbidden", "route_job", "forbidden"),
+        (
+            {"mcp_tool": {"name": "job", "task_support": "optional"}, "mcp_task_support": "required"},
+            "forbidden",
+            "job",
+            "required",
+        ),
+        (
+            {"mcp_tool": {"name": "job", "task_support": "optional"}, "mcp_task_support": None},
+            "forbidden",
+            "job",
+            "optional",
+        ),
+        ({"mcp_tool": True, "mcp_task_support": None}, "forbidden", "route_job", "forbidden"),
+    ],
+)
+def test_register_route_handler_into_task_support_precedence(
+    opt: dict[str, Any],
+    decorator_task_support: ToolTaskSupport | None,
+    expected_name: str,
+    expected_task_support: ToolTaskSupport | None,
+) -> None:
+    """Route discovery resolves task_support across mcp_task_support, mcp_tool dict, and @mcp_tool."""
+    registry = ToolRegistry()
+
+    def route_job(job_id: str) -> str:
+        """Run a routed job."""
+        return job_id
+
+    handler = (
+        mcp_tool(task_support=decorator_task_support)(route_job) if decorator_task_support is not None else route_job
+    )
+    register_route_handler_into(registry, handler, opt=opt)
+
+    spec = registry.get_spec(expected_name)
+    assert spec is not None
+    assert spec.task_support == expected_task_support
+
+
+@pytest.mark.parametrize("bad_value", ["invalid", ""])
+def test_task_support_rejects_invalid_values(bad_value: str) -> None:
+    """Invalid task_support values fail loudly during MCPServer.tool and route discovery registration."""
+    mcp = MCPServer("task-bad-srv")
+
+    with pytest.raises(ValueError, match="Invalid ToolSpec.task_support"):
+
+        @mcp.tool(task_support=cast("Any", bad_value))
+        def bad_tool() -> str:
+            return "nope"
+
+    def route_bad() -> str:
+        return "nope"
+
+    with pytest.raises(ValueError, match="Invalid ToolSpec.task_support"):
+        register_route_handler_into(ToolRegistry(), route_bad, opt={"mcp_tool": True, "mcp_task_support": bad_value})
+
+    with pytest.raises(ValueError, match="Invalid ToolSpec.task_support"):
+        register_route_handler_into(
+            ToolRegistry(), route_bad, opt={"mcp_tool": {"name": "bad_dict", "task_support": bad_value}}
+        )

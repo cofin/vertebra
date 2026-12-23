@@ -5,7 +5,7 @@ import threading
 from collections import Counter
 from collections.abc import Buffer, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Self
+from typing import Any, Protocol, Self
 from urllib.parse import parse_qs
 
 import jwt
@@ -20,6 +20,8 @@ from tests._support.http import NativeRoutes, stateless_mcp_json
 from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
 from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.core.context import CallerIdentity
+from vertebra.agent.mcp import OpaqueTokenVerifier as ExportedOpaqueTokenVerifier
+from vertebra.agent.mcp import TokenInfoVerifier as ExportedTokenInfoVerifier
 from vertebra.agent.mcp.auth import (
     ENTERPRISE_MANAGED_AUTHORIZATION,
     OAUTH_CLIENT_CREDENTIALS,
@@ -29,10 +31,12 @@ from vertebra.agent.mcp.auth import (
     MCPTokenProvider,
     OAuthClientRegistration,
     OAuthServerMetadata,
+    OpaqueTokenVerifier,
     discover_mcp_oauth_metadata,
 )
 from vertebra.agent.mcp.client import MCPStreamableHttpClient
 from vertebra.agent.mcp.models import MCPConfig, MCPHttpResponse
+from vertebra.agent.mcp.oauth_proxy import TokenInfoVerifier
 from vertebra.agent.mcp.routes import MCPBindingsConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework.security import AuthenticatedPrincipal, JWKSConfig, JWKSVerifier
@@ -842,3 +846,279 @@ def test_mcp_auth_policy_and_token_provider_multithreaded_contention() -> None:
         futures = [pool.submit(_provider_worker, idx) for idx in range(thread_count)]
         assert sum(future.result(timeout=10.0) for future in futures) == thread_count * 20
     assert calls == {}
+
+
+class _CallableOpaqueVerifier(OpaqueTokenVerifier, Protocol):
+    """Test-local protocol for opaque token verifiers accepted by ``MCPAuthPolicy``."""
+
+    async def __call__(self, token: str) -> AuthenticatedPrincipal: ...
+
+
+def _stub_opaque_verifier(
+    principal: AuthenticatedPrincipal,
+    *,
+    endpoint: str = "https://oauth2.googleapis.com/tokeninfo",
+    audiences: tuple[str, ...] | None = None,
+    issuer: str | None = None,
+    use_bearer_header: bool = False,
+) -> _CallableOpaqueVerifier:
+    class _StubOpaqueVerifier:
+        @property
+        def endpoint(self) -> str:
+            return endpoint
+
+        @property
+        def audiences(self) -> tuple[str, ...] | None:
+            return audiences
+
+        @property
+        def issuer(self) -> str | None:
+            return issuer
+
+        @property
+        def use_bearer_header(self) -> bool:
+            return use_bearer_header
+
+        async def verify_token(self, token: str) -> AuthenticatedPrincipal:
+            _ = token
+            return principal
+
+        async def __call__(self, token: str) -> AuthenticatedPrincipal:
+            return await self.verify_token(token)
+
+    return _StubOpaqueVerifier()
+
+
+async def test_mcp_auth_policy_accepts_tokeninfo_and_caches_userinfo_without_exp() -> None:
+    """MCPAuthPolicy accepts TokenInfoVerifier principals and caches Bearer /userinfo without exp."""
+    assert ExportedOpaqueTokenVerifier is OpaqueTokenVerifier
+    assert ExportedTokenInfoVerifier is TokenInfoVerifier
+
+    clock = Clock()
+    metadata = server_metadata()
+    opaque_token = "test-opaque-token-placeholder"
+    client_id = "client-123.apps.googleusercontent.com"
+    calls = 0
+
+    def tokeninfo_handler(request: _Request) -> HttpResponse:
+        nonlocal calls
+        calls += 1
+        assert request.method == "POST"
+        return _reply(
+            200,
+            json={
+                "sub": "user-tokeninfo",
+                "aud": client_id,
+                "scope": "mcp:read",
+                "exp": NOW + 120,
+            },
+        )
+
+    tokeninfo_verifier = TokenInfoVerifier(
+        audience=client_id,
+        client=_Transport(tokeninfo_handler),
+        dns_resolver=lambda _host: ("93.184.216.34",),
+        clock=clock,
+    )
+    assert isinstance(tokeninfo_verifier, OpaqueTokenVerifier)
+    policy = MCPAuthPolicy(
+        resource=RESOURCE,
+        metadata=metadata,
+        verify_access=tokeninfo_verifier,
+        scopes=("mcp:read",),
+        verification_cache_seconds=30.0,
+        clock=clock,
+    )
+    assert policy.verifier is tokeninfo_verifier
+    identity = await policy.authorize(bearer(opaque_token))
+    assert isinstance(identity, CallerIdentity)
+    assert identity.user_id == "user-tokeninfo"
+    assert calls == 1
+
+    userinfo_calls = 0
+
+    def userinfo_handler(request: _Request) -> HttpResponse:
+        nonlocal userinfo_calls
+        userinfo_calls += 1
+        assert request.method == "GET"
+        assert request.headers["authorization"] == f"Bearer {opaque_token}"
+        return _reply(
+            200,
+            json={
+                "sub": "user-userinfo",
+                "aud": RESOURCE,
+                "scope": "mcp:read",
+            },
+        )
+
+    userinfo_verifier = TokenInfoVerifier(
+        "https://openidconnect.googleapis.com/v1/userinfo",
+        use_bearer_header=True,
+        ttl_seconds=0.0,
+        client=_Transport(userinfo_handler),
+        dns_resolver=lambda _host: ("93.184.216.34",),
+        clock=clock,
+    )
+    userinfo_policy = MCPAuthPolicy(
+        resource=RESOURCE,
+        metadata=metadata,
+        verify_access=userinfo_verifier,
+        scopes=("mcp:read",),
+        verification_cache_seconds=30.0,
+        clock=clock,
+    )
+    first = await userinfo_policy.authorize(bearer(opaque_token))
+    assert isinstance(first, CallerIdentity)
+    assert first.user_id == "user-userinfo"
+    assert userinfo_calls == 1
+
+    clock.now += 29.0
+    second = await userinfo_policy.authorize(bearer(opaque_token))
+    assert second == first
+    assert userinfo_calls == 1
+
+    clock.now += 1.0
+    third = await userinfo_policy.authorize(bearer(opaque_token))
+    assert isinstance(third, CallerIdentity)
+    assert userinfo_calls == 2
+
+
+@pytest.mark.parametrize(
+    ("claims", "sub", "audiences", "verifier_issuer", "use_bearer_header", "expected_ok"),
+    [
+        pytest.param(
+            {"iss": "https://wrong.example", "aud": "client-123", "exp": NOW + 60},
+            "user-1",
+            ("client-123",),
+            None,
+            False,
+            False,
+            id="opaque-mismatched-iss-against-policy",
+        ),
+        pytest.param(
+            {"iss": "https://accounts.google.com", "aud": "client-123", "exp": NOW + 60},
+            "user-1",
+            ("client-123",),
+            "https://accounts.google.com",
+            False,
+            True,
+            id="opaque-matching-verifier-issuer",
+        ),
+        pytest.param(
+            {"iss": ISSUER, "aud": "client-123", "exp": NOW + 60},
+            "user-1",
+            ("client-123",),
+            "https://accounts.google.com",
+            False,
+            False,
+            id="opaque-mismatched-verifier-issuer",
+        ),
+        pytest.param(
+            {"aud": "client-123"},
+            "user-1",
+            ("client-123",),
+            None,
+            False,
+            False,
+            id="opaque-missing-exp-without-bearer-header",
+        ),
+        pytest.param(
+            {"aud": "client-123", "exp": None},
+            "user-1",
+            ("client-123",),
+            None,
+            True,
+            False,
+            id="opaque-explicit-none-exp-rejected",
+        ),
+        pytest.param(
+            {"aud": "client-123", "exp": NOW},
+            "user-1",
+            ("client-123",),
+            None,
+            True,
+            False,
+            id="opaque-expired-exp-rejected",
+        ),
+        pytest.param(
+            {"aud": "client-123", "exp": NOW + 60},
+            "   ",
+            ("client-123",),
+            None,
+            False,
+            False,
+            id="opaque-blank-sub-rejected",
+        ),
+        pytest.param(
+            {"azp": RESOURCE, "exp": NOW + 60},
+            "user-1",
+            None,
+            None,
+            False,
+            True,
+            id="opaque-no-verifier-aud-accepts-azp-resource",
+        ),
+        pytest.param(
+            {"aud": "other-client", "exp": NOW + 60},
+            "user-1",
+            None,
+            None,
+            False,
+            False,
+            id="opaque-no-verifier-aud-rejects-wrong-aud",
+        ),
+    ],
+)
+async def test_mcp_auth_policy_opaque_verifier_claim_boundaries(
+    claims: dict[str, Any],
+    sub: str,
+    audiences: tuple[str, ...] | None,
+    verifier_issuer: str | None,
+    use_bearer_header: bool,
+    expected_ok: bool,
+) -> None:
+    """MCPAuthPolicy enforces issuer, audience/azp, expiry, and subject checks on OpaqueTokenVerifier."""
+    principal = AuthenticatedPrincipal(sub=sub, scopes=("mcp:read",), claims=claims)
+    verifier = _stub_opaque_verifier(
+        principal,
+        audiences=audiences,
+        issuer=verifier_issuer,
+        use_bearer_header=use_bearer_header,
+    )
+    policy = MCPAuthPolicy(
+        resource=RESOURCE,
+        metadata=server_metadata(),
+        verify_access=verifier,
+        scopes=("mcp:read",),
+        clock=Clock(),
+    )
+    result = await policy.authorize(bearer("test-opaque-token-placeholder"))
+    if expected_ok:
+        assert isinstance(result, CallerIdentity)
+        assert result.user_id == sub
+    else:
+        assert isinstance(result, MCPHttpResponse)
+        assert result.status == 401
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        pytest.param({"aud": RESOURCE, "exp": NOW + 60}, id="plain-missing-iss"),
+        pytest.param({"iss": ISSUER, "azp": RESOURCE, "exp": NOW + 60}, id="plain-azp-only-aud"),
+        pytest.param({"iss": ISSUER, "aud": RESOURCE}, id="plain-missing-exp"),
+    ],
+)
+async def test_mcp_auth_policy_keeps_strict_checks_for_non_opaque_verifiers(claims: dict[str, Any]) -> None:
+    """Non-opaque verifiers continue to reject missing iss, azp-only aud, and missing exp."""
+    principal = AuthenticatedPrincipal(sub="alice", scopes=("mcp:read",), claims=claims)
+    policy = MCPAuthPolicy(
+        resource=RESOURCE,
+        metadata=server_metadata(),
+        verify_access=lambda _token: principal,
+        scopes=("mcp:read",),
+        clock=Clock(),
+    )
+    result = await policy.authorize(bearer("test-opaque-token-placeholder"))
+    assert isinstance(result, MCPHttpResponse)
+    assert result.status == 401

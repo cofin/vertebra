@@ -41,6 +41,7 @@ _CLASSIFIER_EXPORTS: tuple[str, ...] = (
     "ClassifierInputPart",
     "ClassifierResponse",
     "ClassifierToolGate",
+    "ClassifierTruncationError",
     "GeminiDecisionsClassifier",
     "LLMClassifier",
     "OpenAIDecisionsClassifier",
@@ -303,9 +304,9 @@ def test_classifier_tool_gate_custom_choice_descriptions() -> None:
 
 
 def test_classifiers_package_all_matches_expected_exports() -> None:
-    """``vertebra.agent.classifiers.__all__`` exposes the exact sorted 21-symbol public API."""
+    """``vertebra.agent.classifiers.__all__`` exposes the exact sorted 22-symbol public API."""
     assert tuple(vertebra.agent.classifiers.__all__) == _CLASSIFIER_EXPORTS
-    assert len(vertebra.agent.classifiers.__all__) == 21
+    assert len(vertebra.agent.classifiers.__all__) == 22
 
 
 @pytest.mark.parametrize("symbol_name", _CLASSIFIER_EXPORTS)

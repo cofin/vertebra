@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
 from urllib.parse import quote_plus, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -38,6 +38,7 @@ __all__ = [
     "MCPTokenProvider",
     "OAuthClientRegistration",
     "OAuthServerMetadata",
+    "OpaqueTokenVerifier",
     "discover_mcp_oauth_metadata",
     "extract_missing_scopes",
     "format_bearer_challenge",
@@ -151,6 +152,35 @@ class OAuthServerMetadata(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         )
 
 
+@runtime_checkable
+class OpaqueTokenVerifier(Protocol):
+    """Protocol satisfied by opaque token verifiers such as ``TokenInfoVerifier``."""
+
+    @property
+    def endpoint(self) -> str:
+        """Return the remote token verification endpoint URL."""
+        ...
+
+    @property
+    def audiences(self) -> tuple[str, ...] | None:
+        """Return allowed audience identifiers, or ``None`` when unchecked."""
+        ...
+
+    @property
+    def issuer(self) -> str | None:
+        """Return the required issuer identifier, or ``None`` when unchecked."""
+        ...
+
+    @property
+    def use_bearer_header(self) -> bool:
+        """Return whether requests send ``GET`` with an ``Authorization: Bearer`` header."""
+        ...
+
+    async def verify_token(self, token: str) -> AuthenticatedPrincipal:
+        """Verify an opaque access token and return the resolved principal."""
+        ...
+
+
 class MCPAuthPolicy:
     """Verify inbound access tokens and supply MCP OAuth discovery and step-up challenges.
 
@@ -241,6 +271,11 @@ class MCPAuthPolicy:
     def tool_scopes(self) -> Mapping[str, tuple[str, ...]]:
         """Return immutable per-tool required scopes configured on this policy."""
         return self._tool_scopes
+
+    @property
+    def verifier(self) -> "_VerifyToken":
+        """Return the token verifier configured on this policy."""
+        return self._verify_access
 
     def required_scopes_for_tool(
         self,
@@ -353,7 +388,9 @@ class MCPAuthPolicy:
         identity = caller_identity_from_principal(principal)
         if ttl:
             now = self._clock()
-            self._remember(digest, now + min(ttl, _expiry(principal) - now), now, identity)
+            principal_exp = _expiry(principal)
+            deadline = now + min(ttl, principal_exp - now) if principal_exp > 0.0 else now + ttl
+            self._remember(digest, deadline, now, identity)
         return identity
 
     def invalidate_verification(self, token: str | None = None) -> None:
@@ -954,6 +991,23 @@ async def _verified(
     if not isinstance(principal, AuthenticatedPrincipal):
         raise MCPAuthError("OAuth token verification failed")
     claims = principal.claims
+    verifier_candidate: object = verify
+    if isinstance(verifier_candidate, OpaqueTokenVerifier):
+        if not principal.sub.strip():
+            raise MCPAuthError("OAuth token issuer, audience, expiry, or subject is invalid")
+        claimed_iss = claims.get("iss")
+        if claimed_iss is not None and claimed_iss != (verifier_candidate.issuer or issuer):
+            raise MCPAuthError("OAuth token issuer, audience, expiry, or subject is invalid")
+        if verifier_candidate.audiences is None and (
+            claims.get("aud") not in (audience, [audience], (audience,)) and claims.get("azp") != audience
+        ):
+            raise MCPAuthError("OAuth token issuer, audience, expiry, or subject is invalid")
+        if "exp" in claims:
+            if _expiry(principal) <= clock():
+                raise MCPAuthError("OAuth token issuer, audience, expiry, or subject is invalid")
+        elif not verifier_candidate.use_bearer_header:
+            raise MCPAuthError("OAuth token issuer, audience, expiry, or subject is invalid")
+        return principal
     if (
         claims.get("iss") != issuer
         or claims.get("aud") not in (audience, [audience], (audience,))

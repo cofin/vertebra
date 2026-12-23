@@ -842,6 +842,24 @@ async def test_core_proxy_backend_rpc_dispatches_in_process_without_json_roundtr
     assert reply["content"][0]["text"] == "42"
 
 
+async def test_core_proxy_backend_calls_required_task_tool_inline() -> None:
+    """_CoreProxyBackend.call_tool executes task_support='required' tools inline without mutating caller."""
+    upstream = MCPServer("upstream-tasks")
+
+    @upstream.tool(task_support="required")
+    async def must_task(value: str) -> str:
+        return f"inline:{value}"
+
+    caller = AgentContext(metadata={"caller_tag": "keep"})
+    backend = _CoreProxyBackend(upstream.core, server=upstream)
+    reply = await backend.call_tool("must_task", {"value": "ok"}, caller)
+    assert reply["isError"] is False
+    assert reply["content"][0]["text"] == "inline:ok"
+    assert "task" not in reply
+    assert "_mcp_run_inline" not in caller.metadata
+    await upstream.core.aclose()
+
+
 async def test_core_proxy_normalizes_nested_raw_in_struct_and_snapshots_mounts_on_add_mount() -> None:
     """_CoreProxyBackend normalizes msgspec.Raw nested inside Structs and ProxyDispatcher snapshots mounts."""
 

@@ -1,9 +1,11 @@
 """Programmatic single-file executable and Tauri sidecar builder backed by ``vacpack``."""
 
+import dataclasses
 import re
 import shutil
 import tempfile
 import tomllib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,6 +25,7 @@ __all__ = (
 
 ONEFILE_MAGIC: bytes = b"VACPCK01"
 ONEFILE_TRAILER_SIZE: int = 48
+_ZSTD_MAGIC: bytes = b"\x28\xb5\x2f\xfd"
 
 _TAURI_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _WINDOWS_RESERVED = frozenset(
@@ -58,6 +61,16 @@ class OnefileConfig(msgspec.Struct, frozen=True, gc=False):
     verify_compat: bool = True
     custom_launcher: Path | None = None
     load_pyproject_vacpack: bool = True
+    compression: Literal["gzip", "zstd"] | None = None
+    compression_level: int | None = None
+    python_size: Literal["full", "standard", "minimal"] | None = None
+    lockfile: Path | None = None
+    no_lock: bool = False
+    extras: tuple[str, ...] = ()
+    all_extras: bool = False
+    groups: tuple[str, ...] = ()
+    cache_dir: Path | None = None
+    min_macos_version: str | None = None
 
 
 class OnefileResult(msgspec.Struct, frozen=True, gc=False):
@@ -119,33 +132,13 @@ class OnefileBuilder:
         self.dist_dir = resolved_dist
         self.project_dir = resolved_project
         self.target = resolved_target
-        self._config = OnefileConfig(
+        self._config = msgspec.structs.replace(
+            base_cfg,
             project_dir=resolved_project,
             dist_dir=resolved_dist,
             target=resolved_target,
-            entrypoint=base_cfg.entrypoint,
-            entry_kind=base_cfg.entry_kind,
-            server_binary=base_cfg.server_binary,
-            server_sha256=base_cfg.server_sha256,
-            include_agent_skills=base_cfg.include_agent_skills,
-            profile=base_cfg.profile,
-            tauri_sidecar=base_cfg.tauri_sidecar,
-            runtime_archive=base_cfg.runtime_archive,
-            runtime_sha256=base_cfg.runtime_sha256,
-            wheelhouse=base_cfg.wheelhouse,
-            requirements_lock=base_cfg.requirements_lock,
-            offline=base_cfg.offline,
-            no_pypi=base_cfg.no_pypi,
-            require_hashes=base_cfg.require_hashes,
-            archive=base_cfg.archive,
-            directory=base_cfg.directory,
-            sign_mode=base_cfg.sign_mode,
-            sign_identity=base_cfg.sign_identity,
-            compile_bytecode=base_cfg.compile_bytecode,
-            verify_compat=base_cfg.verify_compat,
-            custom_launcher=base_cfg.custom_launcher,
-            load_pyproject_vacpack=base_cfg.load_pyproject_vacpack,
         )
+        _validate_config(self._config)
 
     @classmethod
     def from_config(cls, config: OnefileConfig) -> "OnefileBuilder":
@@ -182,10 +175,21 @@ class OnefileBuilder:
                     discover_plugins=False,
                     compile_bytecode=cfg.compile_bytecode,
                 )
+                dist_overrides: dict[str, Any] = {}
+                if cfg.compression is not None:
+                    dist_overrides["compression"] = cfg.compression
+                if cfg.compression_level is not None:
+                    dist_overrides["compression_level"] = cfg.compression_level
+                if cfg.cache_dir is not None:
+                    dist_overrides["cache_dir"] = cfg.cache_dir.resolve()
+                if cfg.min_macos_version is not None:
+                    dist_overrides["min_macos_version"] = _parse_macos_version(cfg.min_macos_version)
+                if dist_overrides:
+                    pack_cfg = pack_cfg.with_overrides(**dist_overrides)
                 result = vacpack_mod.Packer(pack_cfg).run()
             else:
                 assert self.project_dir is not None
-                pack_cfg, plugin = self._build_project_pack_config(vacpack_mod, vac_target, sign_cfg, output_path)
+                pack_cfg, plugin = self._build_project_pack_config(vacpack_mod, vac_target, output_path)
                 result = vacpack_mod.Packer(pack_cfg, plugins=[plugin]).run()
         except (vacpack_mod.VacpackError, vacpack_mod.VacpackIntegrityError) as exc:
             raise ValueError(str(exc)) from exc
@@ -248,6 +252,57 @@ class OnefileBuilder:
         }
 
     @classmethod
+    def download(
+        cls,
+        targets: BuildTarget | str | Sequence[BuildTarget | str] | None = None,
+        *,
+        python_version: str = "3.12",
+        python_size: Literal["full", "standard", "minimal"] | None = None,
+        cache_dir: Path | None = None,
+        include_launchers: bool = True,
+        include_python: bool = True,
+        refresh: bool = False,
+    ) -> tuple[Any, ...]:
+        """Prefetch Python runtimes and native launchers for one or more targets into a local cache."""
+        if targets is None:
+            resolved_targets: tuple[BuildTarget, ...] = (BuildTarget.detect_host(python_version=python_version),)
+        elif isinstance(targets, BuildTarget):
+            resolved_targets = (targets,)
+        elif isinstance(targets, str):
+            resolved_targets = (BuildTarget.resolve(targets, python_version=python_version),)
+        else:
+            if not targets:
+                msg = "At least one target is required"
+                raise ValueError(msg)
+            resolved_targets = tuple(
+                item if isinstance(item, BuildTarget) else BuildTarget.resolve(item, python_version=python_version)
+                for item in targets
+            )
+
+        vacpack_mod = cls._load_vacpack()
+        resolved_cache = cache_dir.resolve() if cache_dir is not None else None
+        results: list[Any] = []
+        try:
+            for target in resolved_targets:
+                pack_cfg = vacpack_mod.PackConfig(
+                    name="vertebra-prefetch",
+                    script="__main__.py",
+                    target=vacpack_mod.resolve_target(target.rust_triple),
+                    output=Path("vertebra-prefetch") if include_launchers else None,
+                    python=vacpack_mod.PythonConfig(
+                        version=target.python_version,
+                        size=python_size or "standard",
+                        refresh=refresh,
+                    ),
+                    cache_dir=resolved_cache,
+                    discover_plugins=False,
+                )
+                results.append(vacpack_mod.Packer(pack_cfg).download(include_python=include_python))
+        except (vacpack_mod.VacpackError, vacpack_mod.VacpackIntegrityError) as exc:
+            raise ValueError(str(exc)) from exc
+        return tuple(results)
+
+    @classmethod
     def extract_to(cls, binary_path: Path, destination: Path) -> Path:
         """Verify the ``VACPCK01`` trailer and extract the embedded bundle safely into ``destination``."""
         vacpack_mod = cls._load_vacpack()
@@ -255,8 +310,12 @@ class OnefileBuilder:
         dest_root.mkdir(parents=True, exist_ok=True)
         try:
             with tempfile.TemporaryDirectory(prefix="vertebra-extract-") as tmp:
-                archive_tmp = Path(tmp) / "payload.tar.gz"
-                info = vacpack_mod.TrailerCodec.extract_archive(binary_path, archive_tmp)
+                raw_payload = Path(tmp) / "payload.bin"
+                info = vacpack_mod.TrailerCodec.extract_archive(binary_path, raw_payload)
+                with raw_payload.open("rb") as stream:
+                    magic = stream.read(4)
+                archive_tmp = Path(tmp) / ("payload.tar.zst" if magic == _ZSTD_MAGIC else "payload.tar.gz")
+                raw_payload.replace(archive_tmp)
                 raw_dir = Path(tmp) / "unpacked"
                 vacpack_mod.ArchiveExtractor.extract(archive_tmp, raw_dir)
                 app_root = raw_dir / info.config.app_name
@@ -280,7 +339,6 @@ class OnefileBuilder:
         self,
         vacpack_mod: Any,
         vac_target: Any,
-        sign_cfg: Any,
         output_path: Path | None,
     ) -> tuple[Any, PackagingPlugin]:
         assert self.project_dir is not None
@@ -294,7 +352,6 @@ class OnefileBuilder:
         app_name = _resolve_app_name(project_root, project_table, raw_vacpack if isinstance(raw_vacpack, dict) else {})
         has_build_system = isinstance(pyproject_data.get("build-system"), dict)
 
-        base_cfg: Any = None
         if isinstance(raw_vacpack, dict) and raw_vacpack:
             merged_raw = dict(raw_vacpack)
             if not any(merged_raw.get(key) for key in ("entry_point", "module", "script", "command")):
@@ -304,109 +361,108 @@ class OnefileBuilder:
                 base_dir=project_root,
                 project=project_table,
             )
+        else:
+            base_cfg = vacpack_mod.PackConfig(
+                name=app_name,
+                script="__main__.py",
+                target=vac_target,
+                python=vacpack_mod.PythonConfig(version=self.target.python_version),
+                discover_plugins=False,
+            )
 
-        python_cfg = self._resolve_python_config(vacpack_mod, base_cfg)
-        wheels_dir = (
-            (cfg.wheelhouse.resolve(),)
-            if cfg.wheelhouse is not None
-            else (base_cfg.wheels_dir if base_cfg is not None else ())
+        wheels_dir = (cfg.wheelhouse.resolve(),) if cfg.wheelhouse is not None else base_cfg.wheels_dir
+        requirements = cfg.requirements_lock.resolve() if cfg.requirements_lock is not None else base_cfg.requirements
+        effective_lockfile = (
+            cfg.lockfile.resolve() if cfg.lockfile is not None else (None if cfg.no_lock else base_cfg.lockfile)
         )
-        requirements = (
-            cfg.requirements_lock.resolve()
-            if cfg.requirements_lock is not None
-            else (base_cfg.requirements if base_cfg is not None else None)
-        )
-        packages: tuple[str, ...] = base_cfg.packages if base_cfg is not None else ()
+        packages: tuple[str, ...] = base_cfg.packages
         project_arg: Path | None = project_root if has_build_system else None
-        if not has_build_system and requirements is None and not packages:
+        if (
+            base_cfg.bundle_dir is None
+            and not has_build_system
+            and requirements is None
+            and effective_lockfile is None
+            and not packages
+        ):
             raw_deps = project_table.get("dependencies", [])
             if isinstance(raw_deps, list):
                 packages = tuple(str(dep).strip() for dep in raw_deps if isinstance(dep, str) and dep.strip())
 
+        python_cfg = self._resolve_python_config(base_cfg)
         if (
-            python_cfg.path is None
+            base_cfg.bundle_dir is None
+            and python_cfg.path is None
             and python_cfg.url is None
             and project_arg is None
+            and base_cfg.project is None
+            and base_cfg.wheel is None
             and requirements is None
+            and effective_lockfile is None
             and not packages
         ):
             pin = vacpack_mod.resolve_pbs_pin(vac_target, self.target.python_version)
-            python_cfg = vacpack_mod.PythonConfig(
-                version=self.target.python_version,
-                url=pin.url,
-                sha256=pin.sha256,
-                cache_dir=python_cfg.cache_dir,
-                refresh=python_cfg.refresh,
-            )
+            python_cfg = dataclasses.replace(python_cfg, url=pin.url, sha256=pin.sha256)
 
-        effective_sign = sign_cfg
-        if base_cfg is not None and cfg.sign_mode == "auto" and cfg.sign_identity is None:
-            effective_sign = base_cfg.sign
-        effective_bytecode = (
-            base_cfg.compile_bytecode
-            if base_cfg is not None and cfg.compile_bytecode == "none"
-            else cfg.compile_bytecode
-        )
-        effective_offline = cfg.offline or (bool(base_cfg.offline) if base_cfg is not None else False)
-        effective_no_pypi = cfg.no_pypi or (bool(base_cfg.no_pypi) if base_cfg is not None else False)
-        effective_require_hashes = cfg.require_hashes or (
-            bool(base_cfg.require_hashes) if base_cfg is not None else False
-        )
-        effective_verify_compat = (
-            cfg.verify_compat if not cfg.verify_compat else (base_cfg.verify_compat if base_cfg is not None else True)
-        )
+        sign_updates: dict[str, Any] = {}
+        if cfg.sign_mode != "auto":
+            sign_updates["mode"] = cfg.sign_mode
+        if cfg.sign_identity is not None:
+            sign_updates["identity"] = cfg.sign_identity
+        effective_sign = dataclasses.replace(base_cfg.sign, **sign_updates) if sign_updates else base_cfg.sign
 
-        entry_kwargs: dict[str, Any] = {}
-        if base_cfg is not None and (base_cfg.entry_point or base_cfg.module or base_cfg.command):
-            if base_cfg.entry_point:
-                entry_kwargs["entry_point"] = base_cfg.entry_point
-            elif base_cfg.module:
-                entry_kwargs["module"] = base_cfg.module
-            else:
-                entry_kwargs["command"] = base_cfg.command
-        else:
-            entry_kwargs["script"] = base_cfg.script if (base_cfg is not None and base_cfg.script) else "__main__.py"
-
-        python_path = list(base_cfg.python_path) if base_cfg is not None else []
+        python_path = list(base_cfg.python_path)
         if not has_build_system and "app" not in python_path:
             python_path.append("app")
 
-        pack_cfg = vacpack_mod.PackConfig(
-            name=app_name,
-            **entry_kwargs,
-            target=vac_target,
-            project=project_arg,
-            wheel=base_cfg.wheel if base_cfg is not None else None,
-            requirements=requirements,
-            packages=packages,
-            python=python_cfg,
-            assets=base_cfg.assets if base_cfg is not None else None,
-            runtimes=base_cfg.runtimes if base_cfg is not None else (),
-            directory=cfg.directory or (base_cfg.directory if base_cfg is not None else None),
-            archive=cfg.archive or (base_cfg.archive if base_cfg is not None else None),
-            output=output_path or (base_cfg.output if base_cfg is not None else None),
-            custom_launcher=cfg.custom_launcher or (base_cfg.custom_launcher if base_cfg is not None else None),
-            env_prefix=base_cfg.env_prefix if base_cfg is not None else "",
-            extra_env=base_cfg.extra_env if base_cfg is not None else (),
-            path_prepend=base_cfg.path_prepend if base_cfg is not None else (),
-            working_dir=base_cfg.working_dir if base_cfg is not None else "",
-            python_path=tuple(python_path),
-            sign=effective_sign,
-            verify_compat=effective_verify_compat,
-            tauri_sidecar=cfg.tauri_sidecar or (bool(base_cfg.tauri_sidecar) if base_cfg is not None else False),
-            discover_plugins=False,
-            allow_source=base_cfg.allow_source if base_cfg is not None else False,
-            wheels_dir=wheels_dir,
-            offline=effective_offline,
-            no_pypi=effective_no_pypi,
-            require_hashes=effective_require_hashes,
-            compile_bytecode=effective_bytecode,
-            index_url=base_cfg.index_url if base_cfg is not None else None,
-            extra_index_urls=base_cfg.extra_index_urls if base_cfg is not None else (),
-            wheel_platform=base_cfg.wheel_platform if base_cfg is not None else None,
-            max_glibc=base_cfg.max_glibc if base_cfg is not None else None,
-            target_overrides=base_cfg.target_overrides if base_cfg is not None else (),
-        )
+        overrides: dict[str, Any] = {
+            "name": app_name,
+            "target": vac_target,
+            "requirements": requirements,
+            "packages": packages,
+            "python": python_cfg,
+            "directory": cfg.directory or base_cfg.directory,
+            "archive": cfg.archive or base_cfg.archive,
+            "output": output_path or base_cfg.output,
+            "custom_launcher": cfg.custom_launcher or base_cfg.custom_launcher,
+            "python_path": tuple(python_path),
+            "sign": effective_sign,
+            "verify_compat": False if not cfg.verify_compat else base_cfg.verify_compat,
+            "tauri_sidecar": cfg.tauri_sidecar or bool(base_cfg.tauri_sidecar),
+            "discover_plugins": False,
+            "wheels_dir": wheels_dir,
+            "offline": cfg.offline or bool(base_cfg.offline),
+            "no_pypi": cfg.no_pypi or bool(base_cfg.no_pypi),
+            "require_hashes": cfg.require_hashes or bool(base_cfg.require_hashes),
+            "compile_bytecode": base_cfg.compile_bytecode if cfg.compile_bytecode == "none" else cfg.compile_bytecode,
+        }
+        if base_cfg.bundle_dir is None and (project_arg is not None or base_cfg.project is None):
+            overrides["project"] = project_arg
+        if cfg.lockfile is not None:
+            overrides["lockfile"] = cfg.lockfile.resolve()
+            overrides["no_lock"] = False
+        elif cfg.no_lock:
+            overrides["no_lock"] = True
+            overrides["lockfile"] = None
+        if cfg.extras:
+            overrides["extras"] = cfg.extras
+            overrides["all_extras"] = False
+        elif cfg.all_extras:
+            overrides["all_extras"] = True
+            overrides["extras"] = ()
+        if cfg.groups:
+            overrides["groups"] = cfg.groups
+        if cfg.compression is not None:
+            overrides["compression"] = cfg.compression
+            if cfg.compression_level is None and cfg.compression != base_cfg.compression:
+                overrides["compression_level"] = None
+        if cfg.compression_level is not None:
+            overrides["compression_level"] = cfg.compression_level
+        if cfg.cache_dir is not None:
+            overrides["cache_dir"] = cfg.cache_dir.resolve()
+        if cfg.min_macos_version is not None:
+            overrides["min_macos_version"] = _parse_macos_version(cfg.min_macos_version)
+
+        pack_cfg = base_cfg.with_overrides(**overrides)
         plugin = PackagingPlugin(
             project_dir=project_root,
             entrypoint=cfg.entrypoint,
@@ -418,24 +474,43 @@ class OnefileBuilder:
         )
         return pack_cfg, plugin
 
-    def _resolve_python_config(self, vacpack_mod: Any, base_cfg: Any) -> Any:
+    def _resolve_python_config(self, base_cfg: Any) -> Any:
         cfg = self._config
+        updates: dict[str, Any] = {"version": self.target.python_version}
         if cfg.runtime_archive is not None:
-            return vacpack_mod.PythonConfig(
-                version=self.target.python_version,
-                path=cfg.runtime_archive.resolve(),
-                sha256=cfg.runtime_sha256,
-            )
-        if base_cfg is not None:
-            return vacpack_mod.PythonConfig(
-                version=self.target.python_version,
-                path=base_cfg.python.path,
-                url=base_cfg.python.url,
-                sha256=base_cfg.python.sha256,
-                cache_dir=base_cfg.python.cache_dir,
-                refresh=base_cfg.python.refresh,
-            )
-        return vacpack_mod.PythonConfig(version=self.target.python_version)
+            updates["path"] = cfg.runtime_archive.resolve()
+            updates["sha256"] = cfg.runtime_sha256
+            updates["url"] = None
+        if cfg.python_size is not None:
+            updates["size"] = cfg.python_size
+        return dataclasses.replace(base_cfg.python, **updates)
+
+
+def _validate_config(cfg: OnefileConfig) -> None:
+    if cfg.lockfile is not None and cfg.no_lock:
+        msg = "Cannot combine lockfile and no_lock"
+        raise ValueError(msg)
+    if bool(cfg.extras) and cfg.all_extras:
+        msg = "Cannot combine extras and all_extras"
+        raise ValueError(msg)
+    if cfg.compression_level is not None:
+        if cfg.compression == "gzip":
+            if not 1 <= cfg.compression_level <= 9:
+                msg = "gzip compression_level must be between 1 and 9"
+                raise ValueError(msg)
+        elif not 1 <= cfg.compression_level <= 22:
+            msg = "compression_level must be between 1 and 22"
+            raise ValueError(msg)
+    if cfg.min_macos_version is not None:
+        _parse_macos_version(cfg.min_macos_version)
+
+
+def _parse_macos_version(value: str) -> tuple[int, int]:
+    parts = value.strip().split(".")
+    if len(parts) == 2 and all(part.isascii() and part.isdigit() for part in parts):
+        return (int(parts[0]), int(parts[1]))
+    msg = f"Invalid min_macos_version: {value!r} (expected 'MAJOR.MINOR' such as '13.0')"
+    raise ValueError(msg)
 
 
 def _read_pyproject(project_root: Path) -> dict[str, Any]:

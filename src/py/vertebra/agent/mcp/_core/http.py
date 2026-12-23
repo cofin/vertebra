@@ -250,7 +250,7 @@ class HttpHandlers(CoreBase):
     ) -> None:
         context.metadata["mcp_protocol_version"] = negotiated.version
         context.metadata["mcp_stateless_mode"] = negotiated.stateless
-        explicit_version = header_version or meta_version
+        explicit_version = header_version if not negotiated.stateless else (header_version or meta_version)
         if explicit_version is not None:
             context.metadata["mcp_explicit_protocol_version"] = explicit_version
         if not negotiated.stateless and request_meta is not None:

@@ -59,7 +59,7 @@ _SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "static", "tauri", "back
     "--archive",
     type=click.Path(path_type=Path),
     default=None,
-    help="Emit a reproducible .tar.gz runtime archive alongside or instead of a single-file binary",
+    help="Emit a reproducible .tar.gz or .tar.zst runtime archive alongside or instead of a single-file binary",
 )
 @click.option(
     "--runtime-archive",
@@ -156,6 +156,63 @@ _SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "static", "tauri", "back
     default=False,
     help="Skip ELF/Mach-O/PE binary compatibility checks during onefile packaging",
 )
+@click.option(
+    "--compression",
+    type=click.Choice(["gzip", "zstd"]),
+    default=None,
+    help="Compression algorithm for onefile payloads and archives (gzip or zstd)",
+)
+@click.option(
+    "--compression-level",
+    type=int,
+    default=None,
+    help="Compression level for onefile payloads (gzip: 1-9, zstd: 1-22)",
+)
+@click.option(
+    "--python-size",
+    type=click.Choice(["full", "standard", "minimal"]),
+    default=None,
+    help="Python runtime footprint for onefile bundles (full, standard, or minimal)",
+)
+@click.option(
+    "--min-macos",
+    default=None,
+    help="Minimum macOS deployment target version for Mach-O compatibility checks (for example 13.0)",
+)
+@click.option(
+    "--lockfile",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Project lockfile (uv.lock or pylock.toml) for locked onefile dependency installation",
+)
+@click.option(
+    "--no-lock",
+    is_flag=True,
+    default=False,
+    help="Disable automatic uv.lock or pylock.toml discovery during onefile packaging",
+)
+@click.option(
+    "--extra",
+    multiple=True,
+    help="Optional project dependency extra to include during onefile packaging (repeatable)",
+)
+@click.option(
+    "--all-extras",
+    is_flag=True,
+    default=False,
+    help="Include all optional project dependency extras during onefile packaging",
+)
+@click.option(
+    "--group",
+    multiple=True,
+    help="PEP 735 dependency group to include during onefile packaging (repeatable)",
+)
+@click.option(
+    "--cache-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Directory for caching downloaded Python runtimes and vacpack launchers",
+)
 def build(
     target: str,
     entry: str | None,
@@ -184,6 +241,16 @@ def build(
     sign_identity: str | None,
     compile_bytecode: Literal["none", "checked-hash", "unchecked-hash"],
     skip_compat_check: bool,
+    compression: Literal["gzip", "zstd"] | None,
+    compression_level: int | None,
+    python_size: Literal["full", "standard", "minimal"] | None,
+    min_macos: str | None,
+    lockfile: Path | None,
+    no_lock: bool,
+    extra: tuple[str, ...],
+    all_extras: bool,
+    group: tuple[str, ...],
+    cache_dir: Path | None,
 ) -> None:
     """Build Vertebra application assets, standalone distributions, or onefile binaries."""
     resolved_project = project_dir.resolve()
@@ -191,6 +258,19 @@ def build(
 
     if entry_kind is not None and not (onefile or tauri_sidecar):
         raise click.ClickException("--entry-kind requires --onefile or --tauri-sidecar")
+    _validate_onefile_cli_options(
+        packaging_onefile=packaging_onefile,
+        compression=compression,
+        compression_level=compression_level,
+        python_size=python_size,
+        min_macos=min_macos,
+        lockfile=lockfile,
+        no_lock=no_lock,
+        extra=extra,
+        all_extras=all_extras,
+        group=group,
+        cache_dir=cache_dir,
+    )
     if target in {"static", "tauri"} and (standalone or packaging_onefile):
         raise CLIError(
             "--target static and --target tauri cannot be combined with --standalone, --onefile, --tauri-sidecar, or --archive"
@@ -208,7 +288,6 @@ def build(
         platform_spec = None if target in _SCOPE_TARGETS else target
         try:
             resolved_target = BuildTarget.resolve(platform_spec, python_version=python_version)
-            _warn_freethreaded_sdist_packages(resolved_project, resolved_target)
             output_path = _resolve_onefile_output(
                 resolved_project,
                 resolved_target,
@@ -243,10 +322,22 @@ def build(
                 sign_identity=sign_identity,
                 compile_bytecode=compile_bytecode,
                 verify_compat=not skip_compat_check,
+                compression=compression,
+                compression_level=compression_level,
+                python_size=python_size,
+                lockfile=lockfile,
+                no_lock=no_lock,
+                extras=tuple(extra),
+                all_extras=all_extras,
+                groups=tuple(group),
+                cache_dir=cache_dir,
+                min_macos_version=min_macos,
             )
+            builder = OnefileBuilder.from_config(cfg)
+            _warn_freethreaded_sdist_packages(resolved_project, resolved_target)
             label = "Building native Tauri sidecar…" if tauri_sidecar else "Building onefile distribution…"
             with console.status(label):
-                result = OnefileBuilder.from_config(cfg).pack(output_path)
+                result = builder.pack(output_path)
         except MissingDependencyError as exc:
             raise click.ClickException(
                 f"{exc}. Install packaging support with: uv add 'vertebra-server[pack]'"
@@ -341,6 +432,33 @@ def build(
             dist_dir=dist_dir,
         )
         console.success(f"Backend build complete -> {staged}")
+
+
+def _validate_onefile_cli_options(
+    *,
+    packaging_onefile: bool,
+    compression: Literal["gzip", "zstd"] | None,
+    compression_level: int | None,
+    python_size: Literal["full", "standard", "minimal"] | None,
+    min_macos: str | None,
+    lockfile: Path | None,
+    no_lock: bool,
+    extra: tuple[str, ...],
+    all_extras: bool,
+    group: tuple[str, ...],
+    cache_dir: Path | None,
+) -> None:
+    has_onefile_option = (
+        any(
+            value is not None for value in (compression, compression_level, python_size, min_macos, lockfile, cache_dir)
+        )
+        or no_lock
+        or bool(extra)
+        or all_extras
+        or bool(group)
+    )
+    if has_onefile_option and not packaging_onefile:
+        raise click.ClickException("Onefile packaging options require --onefile, --tauri-sidecar, or --archive")
 
 
 def _resolve_onefile_output(

@@ -16,10 +16,12 @@ from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.guards import GuardChain, GuardProtocol
 from vertebra.agent.core.schema import (
+    _TASK_SUPPORT_VALUES,
     ConfirmationPredicate,
     IconDescriptor,
     SchemaBuilder,
     Tool,
+    ToolTaskSupport,
     coerce_icons,
     strip_docstring_sections,
 )
@@ -63,6 +65,7 @@ def mcp_tool(
     meta: Mapping[str, Any] | None = None,
     ui_resource_uri: str | None = None,
     ui_visibility: Sequence[str] | None = None,
+    task_support: ToolTaskSupport | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator marking a route handler or function as an explicit MCP tool without wrapping its type.
 
@@ -79,10 +82,14 @@ def mcp_tool(
         meta: Optional extension ``_meta`` payload attached to the tool specification.
         ui_resource_uri: Optional SEP-1865 ``ui://`` resource URI merged into ``_meta['ui']['resourceUri']``.
         ui_visibility: Optional sequence of SEP-1865 visibility targets (`'model'`, `'app'`).
+        task_support: Optional MCP 2025-11-25 task-support mode (`'forbidden'`, `'optional'`, or `'required'`).
     """
     validated_timeout = (
         require_positive_finite(timeout_seconds, "timeout_seconds") if timeout_seconds is not None else None
     )
+    if task_support is not None and task_support not in _TASK_SUPPORT_VALUES:
+        msg = f"Invalid task_support value {task_support!r}; expected one of {sorted(_TASK_SUPPORT_VALUES)}"
+        raise ValueError(msg)
     resolved_name = name.strip() if isinstance(name, str) and name.strip() else None
     normalized_icons = coerce_icons(icons)
     validated_visibility: list[str] | None = None
@@ -123,6 +130,7 @@ def mcp_tool(
             "webmcp": webmcp,
             "icons": normalized_icons,
             "meta": final_meta,
+            "task_support": task_support,
         }
         return fn
 

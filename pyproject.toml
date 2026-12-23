@@ -134,7 +134,7 @@ oracle = [
     "vertebra-oracle==0.12.0",
 ]
 pack = [
-    "vacpack>=0.1.1",
+    "vacpack>=0.2.0",
 ]
 postgres = [
     "vertebra-postgres==0.12.0",
@@ -171,7 +171,7 @@ test-core = [
     "pytest-databases",
     "pytest-xdist",
     "pyyaml",
-    "vacpack>=0.1.1",
+    "vacpack>=0.2.0",
 ]
 test-frameworks = [
     "django",
@@ -208,7 +208,7 @@ test-data = [
     "pydantic",
 ]
 test-protocols = [
-    "a2a-sdk[signing]",
+    "a2a-sdk[signing]>=1.4.1",
     "cryptography",
     "grpcio",
     "grpcio-health-checking",

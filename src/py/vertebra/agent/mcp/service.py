@@ -9,6 +9,7 @@ and completions with OpenTelemetry observability.
 import asyncio
 import itertools
 import threading
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -244,6 +245,7 @@ class MCPCore(
         self._task_runs: dict[str, tuple[asyncio.Task[None], AgentContext]] = {}
         self._dispatch_runs: dict[str, asyncio.Task[Any]] = {}
         self._task_contexts: dict[str, AgentContext] = {}
+        self._cancelled_task_ids: OrderedDict[str, str] = OrderedDict()
         self._ephemeral_continuation: MRTRManager | None = None
         self._server_request_counter = itertools.count(1)
         self._pending_server_requests_lock = threading.Lock()
@@ -380,6 +382,7 @@ class MCPCore(
             run.cancel()
             self._task_runs.pop(task_id, None)
         self._task_contexts.clear()
+        self._cancelled_task_ids.clear()
         self.task_store.remove_status_listener(self._on_task_status_changed)
         with self._listen_registrations_lock:
             listen_registrations = tuple(self._listen_registrations.values())
@@ -501,12 +504,22 @@ class MCPCore(
             reset_agent_context(token)
 
     async def handle_tool_call(
-        self, params: Any = None, context: Any = None, *, exposure: ToolExposure = "mcp"
+        self,
+        params: Any = None,
+        context: Any = None,
+        *,
+        exposure: ToolExposure = "mcp",
+        _run_inline: bool = False,
     ) -> dict[str, Any]:
         """Execute a tool invocation with parameter validation and structured outputs."""
         effective_params, cleanup = self._prepare_a2ui_tool_call(params, context, exposure=exposure)
         try:
-            return await self._handle_tools_call(effective_params, context=context, exposure=exposure)
+            return await self._handle_tools_call(
+                effective_params,
+                context=context,
+                exposure=exposure,
+                _run_inline=_run_inline,
+            )
         finally:
             if cleanup is not None:
                 cleanup()
@@ -759,6 +772,8 @@ class MCPCore(
         tool: Tool,
         arguments: dict[str, Any],
         context: AgentContext | None,
+        *,
+        ttl_ms: int | None = None,
     ) -> TaskRecord:
         """Schedule a tool that the calling operation has already authorized."""
         owner_id = self.caller_owner(context)
@@ -767,8 +782,14 @@ class MCPCore(
         task = await self.task_store.create(
             tool_name=tool.name,
             owner_id=owner_id,
+            ttl_ms=ttl_ms,
             notification_session=session_id if isinstance(session_id, str) else None,
         )
+        if task.task_id in self._cancelled_task_ids or task.is_terminal:
+            reason = self._cancelled_task_ids.pop(task.task_id, "Task cancelled by client")
+            task_context.cancellation_token.cancel(reason)
+            cancelled, _ = await self.task_store.cancel_if_active(task.task_id, owner_id, reason)
+            return cancelled
         if task_context.metadata.get("mcp_stateless_mode"):
             task_context.metadata["mcp.task_id"] = task.task_id
         if self.task_store.queue_service is not None:
@@ -783,14 +804,23 @@ class MCPCore(
                 )
             except BaseException:
                 self._task_contexts.pop(task.task_id, None)
+                self._cancelled_task_ids.pop(task.task_id, None)
                 await self.task_store.fail(
                     task.task_id, {"code": INTERNAL_ERROR, "message": "Task could not be scheduled"}
                 )
                 raise
+            if task.task_id in self._cancelled_task_ids:
+                reason = self._cancelled_task_ids.pop(task.task_id)
+                task_context.cancellation_token.cancel(reason)
         else:
             background = asyncio.create_task(self._run_task_tool(task.task_id, tool, arguments, task_context))
             self._task_runs[task.task_id] = (background, task_context)
-            background.add_done_callback(lambda _: self._task_runs.pop(task.task_id, None))
+
+            def _cleanup_task_run(_: asyncio.Task[None]) -> None:
+                self._task_runs.pop(task.task_id, None)
+                self._cancelled_task_ids.pop(task.task_id, None)
+
+            background.add_done_callback(_cleanup_task_run)
         return task
 
     def cancel_task_execution(self, task_id: str, reason: str | None = None) -> None:
@@ -804,6 +834,12 @@ class MCPCore(
             run, context = running
             context.cancellation_token.cancel(detail)
             run.cancel()
+        if queued is None and running is None:
+            self._cancelled_task_ids[task_id] = detail
+            self._cancelled_task_ids.move_to_end(task_id)
+            max_entries = max(1024, self.task_store.config.max_tasks * 2)
+            while len(self._cancelled_task_ids) > max_entries:
+                self._cancelled_task_ids.popitem(last=False)
 
     def caller_owner(self, context: Any) -> str | None:
         """Return the owner isolation key for ``context``, or ``None`` when anonymous."""
@@ -882,6 +918,11 @@ class MCPCore(
         supported_ui = self._client_supports_ui(context)
         supported_a2ui = self._client_supports_a2ui(context)
         bindings = self._active_tool_bindings(context)
+        default_version = (
+            MCP_PROTOCOL_VERSION if context.metadata.get("mcp_stateless_mode") else MCP_SESSION_PROTOCOL_VERSION
+        )
+        protocol_version = str(context.metadata.get("mcp_protocol_version", default_version))
+        emit_task_support = protocol_version == MCP_SESSION_PROTOCOL_VERSION
         tool_dicts: list[dict[str, Any]] = []
         for spec in page.items:
             item = (
@@ -889,8 +930,11 @@ class MCPCore(
                 if supported_a2ui
                 else self.registry.project_mcp_tool(spec, apps_enabled=supported_ui)
             )
-            if scopes or bindings or spec.icons:
+            needs_task_support = emit_task_support and spec.task_support is not None
+            if scopes or bindings or spec.icons or needs_task_support:
                 item = dict(item)
+            if needs_task_support:
+                item["execution"] = {"taskSupport": spec.task_support}
             if spec.icons and "icons" not in item:
                 item["icons"] = [icon.to_mcp_dict() for icon in spec.icons]
             for scoped in scopes:

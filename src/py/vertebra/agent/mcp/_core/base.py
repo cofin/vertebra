@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     import asyncio
     import itertools
     import threading
+    from collections import OrderedDict
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from vertebra.agent.confirmation import AsyncConfirmationGate
@@ -128,6 +129,7 @@ class CoreBase:
     _task_runs: "dict[str, tuple[asyncio.Task[None], AgentContext]]"
     _dispatch_runs: "dict[str, asyncio.Task[Any]]"
     _task_contexts: "dict[str, AgentContext]"
+    _cancelled_task_ids: "OrderedDict[str, str]"
     _ephemeral_continuation: "MRTRManager | None"
     _owned_continuation_cache: "AsyncCacheStore | None"
     _server_request_counter: "itertools.count[int]"
@@ -185,6 +187,8 @@ class CoreBase:
             tool: "Tool",
             arguments: dict[str, Any],
             context: "AgentContext | None",
+            *,
+            ttl_ms: int | None = None,
         ) -> "TaskRecord": ...
 
         def cancel_task_execution(self, task_id: str, reason: str | None = None) -> None: ...
@@ -481,6 +485,10 @@ class CoreBase:
         ) -> dict[str, Any]: ...
 
         async def _handle_tasks_get(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]: ...
+
+        async def _handle_tasks_result(
+            self, params: dict[str, Any] | None, context: "AgentContext"
+        ) -> dict[str, Any]: ...
 
         async def _handle_tasks_update(
             self, params: dict[str, Any] | None, context: "AgentContext"

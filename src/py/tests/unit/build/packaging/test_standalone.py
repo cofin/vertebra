@@ -144,11 +144,12 @@ def test_cli_build_standalone_onefile_and_target_flags(tmp_path: Path) -> None:
     (app_dir / "__init__.py").write_text('"""Service package."""\n')
     (project_dir / "app.py").write_text('"""Default application entrypoint."""\napp = object()\n')
 
-    linux_target = BuildTarget.resolve("linux-x86_64", python_version="3.12")
-    runtime_tar = _write_stub_runtime_archive(tmp_path / "runtime.tar.gz", linux_target)
+    host_target = BuildTarget.detect_host(python_version="3.12")
+    runtime_tar = _write_stub_runtime_archive(tmp_path / "runtime.tar.gz", host_target)
+    exe_suffix = ".exe" if host_target.os_name == "windows" else ""
 
     runner = CliRunner()
-    output_bin = tmp_path / "out" / "cli-service"
+    output_bin = tmp_path / "out" / f"cli-service{exe_suffix}"
     result = runner.invoke(
         build_command,
         [
@@ -160,7 +161,7 @@ def test_cli_build_standalone_onefile_and_target_flags(tmp_path: Path) -> None:
             "--runtime-archive",
             str(runtime_tar),
             "--target",
-            "linux-x86_64",
+            host_target.rust_triple,
             "--sign-mode",
             "none",
             "--output",
@@ -182,7 +183,7 @@ def test_cli_build_standalone_onefile_and_target_flags(tmp_path: Path) -> None:
     assert pgo_rejected.exit_code != 0
     assert "No such option" in pgo_rejected.output and "--pgo" in pgo_rejected.output
 
-    root_out = tmp_path / "out_root" / "cli-service"
+    root_out = tmp_path / "out_root" / f"cli-service{exe_suffix}"
     root_result = runner.invoke(
         cli,
         [
@@ -195,7 +196,7 @@ def test_cli_build_standalone_onefile_and_target_flags(tmp_path: Path) -> None:
             "--runtime-archive",
             str(runtime_tar),
             "--target",
-            "linux-x86_64",
+            host_target.rust_triple,
             "--sign-mode",
             "none",
             "--output",
@@ -233,6 +234,33 @@ def test_build_target_python_315_musl_and_version_validation() -> None:
 
     with pytest.raises(ValueError, match="Unsupported Python runtime version"):
         BuildTarget.detect_host(python_version="2.7")
+
+
+@pytest.mark.parametrize(
+    ("alias", "expected_os", "expected_arch", "expected_libc", "expected_triple"),
+    [
+        ("linux-amd64-musl", "linux", "x86_64", "musl", "x86_64-unknown-linux-musl"),
+        ("  Linux-AMD64-Musl  ", "linux", "x86_64", "musl", "x86_64-unknown-linux-musl"),
+        ("macos-amd64", "darwin", "x86_64", "apple", "x86_64-apple-darwin"),
+        ("  MacOS-AMD64  ", "darwin", "x86_64", "apple", "x86_64-apple-darwin"),
+        ("darwin-amd64", "darwin", "x86_64", "apple", "x86_64-apple-darwin"),
+        ("  DARWIN-AMD64  ", "darwin", "x86_64", "apple", "x86_64-apple-darwin"),
+    ],
+)
+def test_build_target_vacpack_020_aliases(
+    alias: str,
+    expected_os: str,
+    expected_arch: str,
+    expected_libc: str,
+    expected_triple: str,
+) -> None:
+    """Verify vacpack 0.2.0 target aliases normalize whitespace and case and resolve coordinates."""
+    target = BuildTarget.resolve(alias, python_version="3.12")
+    assert target.os_name == expected_os
+    assert target.arch == expected_arch
+    assert target.libc == expected_libc
+    assert target.rust_triple == expected_triple
+    assert target.to_vacpack_target().target_triple == expected_triple
 
 
 def test_standalone_and_cli_server_binary_staging(tmp_path: Path) -> None:

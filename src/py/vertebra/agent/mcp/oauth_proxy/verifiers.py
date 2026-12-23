@@ -1,21 +1,27 @@
 """Remote token introspection and client-side PKCE token acquisition."""
 
 import hmac
+import inspect
+import ipaddress
 import logging
 import math
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import urlencode, urlsplit
 
 import msgspec
 
+from vertebra._vertebra import SyncHttpClient
+from vertebra.agent.core.validation import is_disallowed_ip, parse_literal_ip, resolve_os_host_ips
 from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.oauth_proxy.models import (
     _BEARER_TOKEN_RE,
     _DCR_AUTH_METHODS,
+    _FORBIDDEN_HOST_SUFFIXES,
     PKCE_METHOD_S256,
     OAuthTokenSet,
     PKCEAuthorizationRequest,
@@ -48,10 +54,16 @@ from vertebra.utils.validation import contains_control_or_whitespace, validate_s
 if TYPE_CHECKING:
     import asyncio
 
-    from vertebra.utils.http_client import AsyncHttpRequester
+    from vertebra.utils.http_client import AsyncHttpRequester, SyncHttpRequester
 
-__all__ = ("IntrospectionTokenVerifier", "OAuthPKCETokenProvider")
+__all__ = (
+    "DEFAULT_GOOGLE_TOKENINFO_ENDPOINT",
+    "IntrospectionTokenVerifier",
+    "OAuthPKCETokenProvider",
+    "TokenInfoVerifier",
+)
 
+DEFAULT_GOOGLE_TOKENINFO_ENDPOINT: Final[str] = "https://oauth2.googleapis.com/tokeninfo"
 _logger = logging.getLogger(__name__)
 
 
@@ -629,3 +641,382 @@ class OAuthPKCETokenProvider:
             refresh_token=refresh_token,
             scopes=scopes,
         )
+
+
+def _parse_tokeninfo_number(raw: Any, *, label: str) -> float:
+    if isinstance(raw, bool):
+        raise MCPAuthError(f"Verified token has invalid {label} claim")
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+    elif isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            raise MCPAuthError(f"Verified token has invalid {label} claim")
+        try:
+            value = float(stripped)
+        except ValueError:
+            raise MCPAuthError(f"Verified token has invalid {label} claim") from None
+    else:
+        raise MCPAuthError(f"Verified token has invalid {label} claim")
+    if not math.isfinite(value) or value <= 0:
+        raise MCPAuthError(f"Verified token has invalid {label} claim")
+    return value
+
+
+class TokenInfoVerifier:
+    """Opaque OAuth 2.0 token verifier for ``/tokeninfo`` and Bearer ``/userinfo`` endpoints.
+
+    Results are cached under the SHA-256 digest of the raw token in a bounded LRU map
+    protected by a lock for free-threaded Python safety; raw tokens never appear in
+    query strings, cache keys, logs, or ``__repr__``.
+    """
+
+    __slots__ = (
+        "_allow_insecure_localhost",
+        "_audiences",
+        "_cache",
+        "_client",
+        "_clock",
+        "_dns_resolver",
+        "_endpoint",
+        "_issuer",
+        "_lock",
+        "_max_cache_entries",
+        "_native_public_client",
+        "_native_public_sync_client",
+        "_require_email_verified",
+        "_required_scopes",
+        "_sync_client",
+        "_ttl_seconds",
+        "_use_bearer_header",
+        "_uses_native_client",
+        "_uses_native_sync_client",
+    )
+
+    def __init__(
+        self,
+        endpoint: str = DEFAULT_GOOGLE_TOKENINFO_ENDPOINT,
+        *,
+        audience: str | Sequence[str] | None = None,
+        issuer: str | None = None,
+        required_scopes: Sequence[str] = (),
+        require_email_verified: bool = False,
+        use_bearer_header: bool = False,
+        ttl_seconds: float = 60.0,
+        max_cache_entries: int = 1024,
+        allow_insecure_localhost: bool = False,
+        client: "AsyncHttpRequester | None" = None,
+        sync_client: "SyncHttpRequester | None" = None,
+        dns_resolver: _DnsResolver | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        _validate_endpoint_url(
+            endpoint,
+            allow_insecure_localhost=allow_insecure_localhost,
+            label="TokenInfoVerifier.endpoint",
+        )
+        if isinstance(ttl_seconds, bool) or not math.isfinite(ttl_seconds) or not 0.0 <= ttl_seconds <= 300.0:
+            raise MCPAuthError("TokenInfoVerifier.ttl_seconds must be between 0 and 300 seconds")
+        if isinstance(max_cache_entries, bool) or max_cache_entries < 1:
+            raise MCPAuthError("TokenInfoVerifier.max_cache_entries must be positive")
+        if issuer is not None and (not issuer.strip() or contains_control_or_whitespace(issuer)):
+            raise MCPAuthError("TokenInfoVerifier.issuer must be a valid non-empty string")
+        audiences: tuple[str, ...] | None = None
+        if audience is not None:
+            try:
+                audiences = validate_strict_audiences(audience, label="TokenInfoVerifier.audience")
+            except ValueError as exc:
+                raise MCPAuthError(str(exc)) from None
+        if isinstance(sync_client, SyncHttpClient) and sync_client.follow_redirects:
+            raise MCPAuthError("OAuth tokeninfo verifier requires an HTTP client that does not follow redirects")
+
+        self._endpoint = endpoint
+        self._audiences = audiences
+        self._issuer = issuer
+        self._required_scopes = _normalize_scopes(tuple(required_scopes))
+        self._require_email_verified = require_email_verified
+        self._use_bearer_header = use_bearer_header
+        self._ttl_seconds = float(ttl_seconds)
+        self._max_cache_entries = max_cache_entries
+        self._allow_insecure_localhost = allow_insecure_localhost
+        self._client, self._uses_native_client = _build_requester(
+            client,
+            allow_insecure_localhost=allow_insecure_localhost,
+        )
+        self._native_public_client = client is None and self._uses_native_client and not allow_insecure_localhost
+        self._sync_client: SyncHttpRequester | None = sync_client
+        self._uses_native_sync_client = isinstance(sync_client, SyncHttpClient)
+        self._native_public_sync_client = False
+        self._dns_resolver = dns_resolver
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._cache: OrderedDict[bytes, tuple[float, AuthenticatedPrincipal]] = OrderedDict()
+
+    @property
+    def endpoint(self) -> str:
+        """Return the configured ``/tokeninfo`` or ``/userinfo`` endpoint URL."""
+        return self._endpoint
+
+    @property
+    def audiences(self) -> tuple[str, ...] | None:
+        """Return the allowed audience identifiers, or ``None`` when unchecked."""
+        return self._audiences
+
+    @property
+    def issuer(self) -> str | None:
+        """Return the required issuer identifier, or ``None`` when unchecked."""
+        return self._issuer
+
+    @property
+    def use_bearer_header(self) -> bool:
+        """Return whether requests send ``GET`` with an ``Authorization: Bearer`` header."""
+        return self._use_bearer_header
+
+    @property
+    def ttl_seconds(self) -> float:
+        """Return the upper bound cache lifetime in seconds."""
+        return self._ttl_seconds
+
+    def __repr__(self) -> str:
+        """Render verifier summary without exposing token material."""
+        return (
+            f"TokenInfoVerifier(endpoint={self._endpoint!r}, "
+            f"audiences={self._audiences!r}, "
+            f"use_bearer_header={self._use_bearer_header!r}, "
+            f"ttl_seconds={self._ttl_seconds!r})"
+        )
+
+    async def __call__(self, token: str) -> AuthenticatedPrincipal:
+        """Verify ``token`` asynchronously for ``MCPAuthPolicy`` compatibility."""
+        return await self.verify_token(token)
+
+    async def verify_token(self, token: str) -> AuthenticatedPrincipal:
+        """Verify an opaque access token asynchronously and return an ``AuthenticatedPrincipal``.
+
+        Raises:
+            MCPAuthError: When the token is malformed, fails SSRF checks, fails transport,
+                or violates subject, audience, issuer, expiry, email, or scope requirements.
+        """
+        digest = self._validate_and_hash_token(token)
+        if (cached := self._lookup_cache(digest, self._clock())) is not None:
+            return cached
+
+        await _assert_safe_remote_url(
+            self._endpoint,
+            allow_insecure_localhost=self._allow_insecure_localhost,
+            dns_resolver=self._dns_resolver,
+            enforce_os_dns=self._uses_native_client,
+            native_public_client=self._native_public_client,
+            label="tokeninfo_endpoint",
+        )
+        method, headers, body = self._build_request(token)
+        try:
+            response = await self._client.request(method, self._endpoint, headers=headers, body=body)
+        except Exception:
+            _logger.debug("OAuth tokeninfo request failed", exc_info=True)
+            raise MCPAuthError("Token verification request failed") from None
+        return self._validate_document(response, digest)
+
+    def verify_token_sync(self, token: str) -> AuthenticatedPrincipal:
+        """Verify an opaque access token synchronously and return an ``AuthenticatedPrincipal``.
+
+        Raises:
+            MCPAuthError: When the token is malformed, fails SSRF checks, fails transport,
+                or violates subject, audience, issuer, expiry, email, or scope requirements.
+        """
+        digest = self._validate_and_hash_token(token)
+        if (cached := self._lookup_cache(digest, self._clock())) is not None:
+            return cached
+
+        sync_client = self._sync_client
+        if sync_client is None:
+            uses_native = True
+            native_public = not self._allow_insecure_localhost
+        else:
+            uses_native = self._uses_native_sync_client
+            native_public = self._native_public_sync_client
+        self._assert_safe_remote_url_sync(
+            enforce_os_dns=uses_native,
+            native_public_client=native_public,
+        )
+        if sync_client is None:
+            sync_client = self._ensure_sync_client()
+        method, headers, body = self._build_request(token)
+        try:
+            response = sync_client.request(method, self._endpoint, headers=headers, body=body)
+        except Exception:
+            _logger.debug("OAuth tokeninfo request failed", exc_info=True)
+            raise MCPAuthError("Token verification request failed") from None
+        return self._validate_document(response, digest)
+
+    def invalidate(self, token: str | None = None) -> None:
+        """Evict one cached token by SHA-256 digest, or clear all cached entries."""
+        with self._lock:
+            if token is None:
+                self._cache.clear()
+            else:
+                self._cache.pop(_sha256_digest(token), None)
+
+    def _validate_and_hash_token(self, token: str) -> bytes:
+        if not token or contains_control_or_whitespace(token):
+            raise MCPAuthError("Invalid bearer token for verification")
+        return _sha256_digest(token)
+
+    def _lookup_cache(self, digest: bytes, now: float) -> AuthenticatedPrincipal | None:
+        if self._ttl_seconds <= 0:
+            return None
+        with self._lock:
+            cached = self._cache.get(digest)
+            if cached is None:
+                return None
+            if cached[0] > now:
+                self._cache.move_to_end(digest)
+                return cached[1]
+            del self._cache[digest]
+            return None
+
+    def _build_request(self, token: str) -> tuple[str, dict[str, str], bytes | None]:
+        if self._use_bearer_header:
+            return (
+                "GET",
+                {"Accept": "application/json", "Authorization": f"Bearer {token}"},
+                None,
+            )
+        return (
+            "POST",
+            {"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+            urlencode({"access_token": token}).encode("utf-8"),
+        )
+
+    def _ensure_sync_client(self) -> "SyncHttpRequester":
+        with self._lock:
+            if self._sync_client is None:
+                policy: Literal["public", "private"] = "private" if self._allow_insecure_localhost else "public"
+                self._sync_client = SyncHttpClient(follow_redirects=False, address_policy=policy)
+                self._uses_native_sync_client = True
+                self._native_public_sync_client = not self._allow_insecure_localhost
+            return self._sync_client
+
+    def _assert_safe_remote_url_sync(
+        self,
+        *,
+        enforce_os_dns: bool,
+        native_public_client: bool,
+    ) -> str:
+        label = "tokeninfo_endpoint"
+        validated = _validate_endpoint_url(
+            self._endpoint,
+            allow_insecure_localhost=self._allow_insecure_localhost,
+            label=label,
+        )
+        host = (urlsplit(validated).hostname or "").lower()
+        if host == "localhost":
+            if self._allow_insecure_localhost:
+                return validated
+            raise MCPAuthError(f"{label} targets a disallowed localhost address")
+        if any(host.endswith(suffix) for suffix in _FORBIDDEN_HOST_SUFFIXES):
+            raise MCPAuthError(f"{label} targets a disallowed local or internal host")
+        literal_ip = parse_literal_ip(host)
+        if literal_ip is not None:
+            if is_disallowed_ip(literal_ip, allow_loopback=self._allow_insecure_localhost):
+                raise MCPAuthError(f"{label} targets a disallowed private or non-global IP address")
+            return validated
+
+        if self._dns_resolver is not None:
+            try:
+                raw_ips = self._dns_resolver(host)
+            except Exception:
+                _logger.debug("DNS resolution failed for OAuth tokeninfo endpoint", exc_info=True)
+                raise MCPAuthError(f"{label} DNS resolution failed") from None
+            if inspect.isawaitable(raw_ips):
+                if inspect.iscoroutine(raw_ips):
+                    raw_ips.close()
+                raise MCPAuthError(f"{label} DNS resolver must be synchronous for verify_token_sync")
+            resolved_ips = tuple(raw_ips)
+        elif native_public_client:
+            return validated
+        elif enforce_os_dns:
+            try:
+                resolved_ips = resolve_os_host_ips(host)
+            except OSError:
+                raise MCPAuthError(f"{label} DNS resolution failed") from None
+        else:
+            return validated
+
+        if not resolved_ips:
+            raise MCPAuthError(f"{label} resolved to no IP addresses")
+        for raw_ip in resolved_ips:
+            try:
+                parsed_ip = ipaddress.ip_address(raw_ip)
+            except ValueError:
+                raise MCPAuthError(f"{label} resolved to an invalid IP address") from None
+            if is_disallowed_ip(parsed_ip, allow_loopback=self._allow_insecure_localhost):
+                raise MCPAuthError(f"{label} resolved to a disallowed private or non-global IP address")
+        return validated
+
+    def _validate_document(self, response: Any, digest: bytes) -> AuthenticatedPrincipal:
+        if response.status != 200:
+            raise MCPAuthError("Token verification endpoint returned an invalid status")
+        try:
+            document = decode_json(response.content)
+        except msgspec.DecodeError:
+            raise MCPAuthError("Token verification response is not valid JSON") from None
+        if not isinstance(document, Mapping):
+            raise MCPAuthError("Token verification response must be a JSON object")
+
+        raw_sub = document.get("sub")
+        if not isinstance(raw_sub, str) or not raw_sub.strip():
+            raise MCPAuthError("Verified token lacks a valid subject")
+        sub = raw_sub.strip()
+
+        if self._audiences is not None:
+            aud_match = _matches_audiences(document.get("aud"), self._audiences)
+            azp_match = not aud_match and _matches_audiences(document.get("azp"), self._audiences)
+            if not aud_match and not azp_match:
+                raise MCPAuthError("Verified token audience does not match")
+
+        if self._issuer is not None and document.get("iss") != self._issuer:
+            raise MCPAuthError("Verified token issuer does not match")
+
+        now = self._clock()
+        normalized_claims = dict(document)
+        expires_at: float | None = None
+        raw_exp = document.get("exp")
+        raw_expires_in = document.get("expires_in")
+        if raw_exp is not None:
+            expires_at = _parse_tokeninfo_number(raw_exp, label="exp")
+        elif raw_expires_in is not None:
+            expires_in = _parse_tokeninfo_number(raw_expires_in, label="expires_in")
+            expires_at = now + expires_in
+            normalized_claims["exp"] = int(expires_at)
+        elif not self._use_bearer_header:
+            raise MCPAuthError("Verified token lacks expiry claim")
+        if expires_at is not None and expires_at <= now:
+            raise MCPAuthError("Verified token is expired")
+
+        if self._require_email_verified:
+            email_verified = document.get("email_verified")
+            is_verified = email_verified is True or (
+                isinstance(email_verified, str) and email_verified.lower() == "true"
+            )
+            if not is_verified:
+                raise MCPAuthError("Verified token email is not verified")
+
+        scopes = _parse_scope_field(document.get("scope"))
+        if self._required_scopes and not set(self._required_scopes).issubset(scopes):
+            raise MCPAuthError("Verified token lacks required scopes")
+
+        principal = AuthenticatedPrincipal(sub=sub, scopes=scopes, claims=normalized_claims)
+        if self._ttl_seconds > 0:
+            effective_ttl = min(self._ttl_seconds, expires_at - now) if expires_at is not None else self._ttl_seconds
+            if effective_ttl > 0:
+                with self._lock:
+                    self._cache.pop(digest, None)
+                    if len(self._cache) >= self._max_cache_entries:
+                        expired_keys = [key for key, (entry_exp, _) in self._cache.items() if entry_exp <= now]
+                        for key in expired_keys:
+                            del self._cache[key]
+                        while len(self._cache) >= self._max_cache_entries:
+                            self._cache.popitem(last=False)
+                    self._cache[digest] = (now + effective_ttl, principal)
+        return principal

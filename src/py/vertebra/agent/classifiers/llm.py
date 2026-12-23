@@ -15,6 +15,7 @@ from vertebra.agent.classifiers.types import (
     ClassifierInput,
     ClassifierInputPart,
     ClassifierResponse,
+    ClassifierTruncationError,
     Question,
     RefusalAnswer,
     validate_questions,
@@ -27,6 +28,8 @@ if TYPE_CHECKING:
     from vertebra.telemetry.genai import GenAiUsage
 
 __all__ = ("LLMClassifier",)
+
+_TRUNCATION_FINISH_REASONS: frozenset[str] = frozenset({"max_tokens", "length"})
 
 _DEFAULT_SYSTEM_INSTRUCTION: str = (
     "You are a structured classification engine. Evaluate the input against each named question and "
@@ -82,9 +85,10 @@ class LLMClassifier(AsyncClassifierMixin):
         text_parts: list[str] = []
         usage: GenAiUsage | None = None
         response_model: str | None = None
+        finish_reason: str | None = None
 
         def _collect(delta: ModelDelta) -> None:
-            nonlocal usage, response_model
+            nonlocal usage, response_model, finish_reason
             if delta.raw_started:
                 return
             if delta.event_type == "delta" and delta.text:
@@ -93,6 +97,8 @@ class LLMClassifier(AsyncClassifierMixin):
                 usage = delta.usage
             if delta.response_model is not None:
                 response_model = delta.response_model
+            if delta.finish_reason:
+                finish_reason = delta.finish_reason
 
         start_batches: Callable[..., AsyncIterator[Sequence[ModelDelta]]] | None = getattr(
             self.provider, "stream_chat_batches", None
@@ -114,22 +120,55 @@ class LLMClassifier(AsyncClassifierMixin):
             await aclose_quietly(stream)
 
         resolved_model = response_model or self.model or getattr(self.provider, "model", None)
+        thought_tokens = usage.thought_tokens if usage is not None else 0
+        truncated_reason = (
+            finish_reason
+            if finish_reason is not None and finish_reason.strip().lower() in _TRUNCATION_FINISH_REASONS
+            else None
+        )
         raw_text = "".join(text_parts).strip()
         if not raw_text:
+            if truncated_reason is not None:
+                msg = (
+                    f"Classifier output truncated ({truncated_reason}) with empty response "
+                    f"(thought_tokens={thought_tokens})"
+                )
+                raise ClassifierTruncationError(
+                    msg,
+                    finish_reason=truncated_reason,
+                    thought_tokens=thought_tokens,
+                    usage=usage,
+                    raw_text=raw_text,
+                    model=resolved_model,
+                )
             return ClassifierResponse(
                 answers=_refuse_all(questions, reason="Model returned an empty response", code="empty_response"),
                 model=resolved_model,
                 usage=usage,
+                thought_tokens=thought_tokens,
+                finish_reason=finish_reason,
             )
 
         cleaned = _strip_markdown_fence(raw_text)
         try:
             decoded = decode_json(cleaned)
-        except (msgspec.DecodeError, ValueError, TypeError):
+        except (msgspec.DecodeError, ValueError, TypeError) as exc:
+            if truncated_reason is not None:
+                msg = f"Classifier JSON output truncated ({truncated_reason}; thought_tokens={thought_tokens})"
+                raise ClassifierTruncationError(
+                    msg,
+                    finish_reason=truncated_reason,
+                    thought_tokens=thought_tokens,
+                    usage=usage,
+                    raw_text=raw_text,
+                    model=resolved_model,
+                ) from exc
             return ClassifierResponse(
                 answers=_refuse_all(questions, reason="Model returned invalid JSON", code="invalid_json"),
                 model=resolved_model,
                 usage=usage,
+                thought_tokens=thought_tokens,
+                finish_reason=finish_reason,
             )
 
         if not isinstance(decoded, Mapping):
@@ -137,6 +176,8 @@ class LLMClassifier(AsyncClassifierMixin):
                 answers=_refuse_all(questions, reason="Model JSON root must be an object", code="invalid_response"),
                 model=resolved_model,
                 usage=usage,
+                thought_tokens=thought_tokens,
+                finish_reason=finish_reason,
             )
 
         raw_response = dict(decoded)
@@ -149,6 +190,8 @@ class LLMClassifier(AsyncClassifierMixin):
                 model=resolved_model,
                 usage=usage,
                 raw_response=raw_response,
+                thought_tokens=thought_tokens,
+                finish_reason=finish_reason,
             )
 
         decoded_answers = {
@@ -159,6 +202,8 @@ class LLMClassifier(AsyncClassifierMixin):
             model=resolved_model,
             usage=usage,
             raw_response=raw_response,
+            thought_tokens=thought_tokens,
+            finish_reason=finish_reason,
         )
 
     @staticmethod

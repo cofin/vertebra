@@ -21,6 +21,8 @@ __all__ = ("PackagingPlugin",)
 
 _STAGE_MANIFESTS: tuple[str, str] = ("manifest.json", "build-manifest.json")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
+_ELF_MAGIC: bytes = b"\x7fELF"
+_ELF_NEEDED_LIBPYTHON = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[(libpython[^\]]+\.so[^\]]*)\]")
 _RUNTIME_SERVER = "bin/vertebra-server"
 _ENTRY_PROBE = (
     "import importlib\n"
@@ -183,14 +185,16 @@ class PackagingPlugin:
         excluded: set[Path] = {staging_dir.resolve()}
         config = getattr(ctx, "config", None)
         if config is not None:
-            for attr in ("output", "archive", "directory", "requirements"):
+            for attr in ("output", "archive", "directory", "requirements", "lockfile", "cache_dir"):
                 value = getattr(config, attr, None)
                 if value is not None:
                     excluded.add(Path(value).resolve())
             python_cfg = getattr(config, "python", None)
-            python_path = getattr(python_cfg, "path", None) if python_cfg is not None else None
-            if python_path is not None:
-                excluded.add(Path(python_path).resolve())
+            if python_cfg is not None:
+                for attr in ("path", "cache_dir"):
+                    value = getattr(python_cfg, attr, None)
+                    if value is not None:
+                        excluded.add(Path(value).resolve())
             for wheel_dir in getattr(config, "wheels_dir", ()) or ():
                 excluded.add(Path(wheel_dir).resolve())
         if self.server_binary is not None:
@@ -268,10 +272,14 @@ def _relocate_server_binary(
     *,
     expected_sha256: str | None = None,
 ) -> str | None:
-    """Verify optional SHA-256 and relocate macOS ``libpython`` linkage for a staged ``vertebra-server``."""
+    """Verify optional SHA-256 and validate or relocate bundled ``libpython`` linkage for ``vertebra-server``."""
     if expected_sha256 is not None:
         _require_digest(server_path, expected_sha256, "Vertebra server")
-    if target.os_name != "darwin" or not python_lib_dir.is_dir():
+    if not python_lib_dir.parent.is_dir():
+        return None
+    if target.os_name == "linux":
+        return _verify_linux_server_libpython(server_path, python_lib_dir)
+    if target.os_name != "darwin":
         return None
     if shutil.which("otool") is None or shutil.which("install_name_tool") is None:
         return None
@@ -286,7 +294,11 @@ def _relocate_server_binary(
         return None
     dependency, library = python_deps[0]
     if not (python_lib_dir / library).is_file():
-        return None
+        msg = (
+            f"Bundled vertebra-server links {library}, which is missing from {python_lib_dir}; "
+            "retain libpython when using python_size='minimal'"
+        )
+        raise ValueError(msg)
     expected = f"@loader_path/../python/lib/{library}"
     if dependency != expected:
         _run_checked(
@@ -297,6 +309,26 @@ def _relocate_server_binary(
             _run_checked(
                 ["codesign", "--force", "--sign", "-", str(server_path)], "Unable to sign the relocated server"
             )
+    return library
+
+
+def _verify_linux_server_libpython(server_path: Path, python_lib_dir: Path) -> str | None:
+    """Verify a bundled ELF ``vertebra-server`` has any linked ``libpython`` present in ``python_lib_dir``."""
+    with server_path.open("rb") as stream:
+        magic = stream.read(4)
+    if magic != _ELF_MAGIC or shutil.which("readelf") is None:
+        return None
+    inspected = _run_checked(["readelf", "-d", str(server_path)], "Unable to inspect the Vertebra server executable")
+    match = _ELF_NEEDED_LIBPYTHON.search(inspected)
+    if match is None:
+        return None
+    library = match.group(1)
+    if not (python_lib_dir / library).is_file():
+        msg = (
+            f"Bundled vertebra-server links {library}, which is missing from {python_lib_dir}; "
+            "retain libpython when using python_size='minimal'"
+        )
+        raise ValueError(msg)
     return library
 
 

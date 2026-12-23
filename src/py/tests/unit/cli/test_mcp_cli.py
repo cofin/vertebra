@@ -33,6 +33,7 @@ from vertebra.agent.mcp.models import (
     ResourceEntry,
     TextContent,
 )
+from vertebra.agent.mcp.oauth_proxy import TokenInfoVerifier
 from vertebra.agent.mcp.routes import MCPBindingsConfig
 from vertebra.agent.mcp.server import MCPServer
 from vertebra.agent.mcp.server_card import MCPServerCard
@@ -1391,6 +1392,93 @@ def test_validate_mcp_readiness_detects_oauth_ui_a2ui_identity_and_annotation_is
     assert "oauth.resource_mismatch" in error_codes
     assert "oauth.invalid_authorization_server" in error_codes
     assert "oauth.unknown_tool_scope" in warning_codes
+
+
+@pytest.mark.parametrize(
+    ("verifier_kind", "expected_errors", "expected_warnings"),
+    [
+        pytest.param("valid", set(), set(), id="https-with-explicit-audience"),
+        pytest.param("missing_audience", set(), {"oauth.tokeninfo_missing_audience"}, id="missing-audience-warning"),
+        pytest.param("issuer_mismatch", {"oauth.verifier_issuer_mismatch"}, set(), id="issuer-mismatch-error"),
+        pytest.param("non_https_remote", {"oauth.non_https_endpoint"}, set(), id="non-https-remote-endpoint-error"),
+        pytest.param("non_https_localhost", {"oauth.non_https_endpoint"}, set(), id="non-https-localhost-error"),
+    ],
+)
+def test_validate_mcp_readiness_opaque_token_verifier_diagnostics(
+    verifier_kind: str,
+    expected_errors: set[str],
+    expected_warnings: set[str],
+) -> None:
+    """validate_mcp_readiness flags misconfigured OpaqueTokenVerifier instances and passes valid configs."""
+    core = MCPCore(config=MCPConfig(server_name="opaque-app", server_version="1.0.0", path="/mcp"))
+    metadata = OAuthServerMetadata(
+        issuer="https://accounts.google.com",
+        token_endpoint="https://oauth2.googleapis.com/token",
+        grant_types=("authorization_code",),
+        auth_methods=("client_secret_post",),
+    )
+
+    class _NonHttpsOpaqueVerifier:
+        @property
+        def endpoint(self) -> str:
+            return "http://insecure.example.com/tokeninfo"
+
+        @property
+        def audiences(self) -> tuple[str, ...] | None:
+            return ("client-123.apps.googleusercontent.com",)
+
+        @property
+        def issuer(self) -> str | None:
+            return "https://accounts.google.com"
+
+        @property
+        def use_bearer_header(self) -> bool:
+            return False
+
+        async def verify_token(self, token: str) -> AuthenticatedPrincipal:
+            return AuthenticatedPrincipal(sub=token, scopes=(), claims={})
+
+        async def __call__(self, token: str) -> AuthenticatedPrincipal:
+            return await self.verify_token(token)
+
+    verifier: Any
+    if verifier_kind == "valid":
+        verifier = TokenInfoVerifier(
+            endpoint="https://oauth2.googleapis.com/tokeninfo",
+            audience="client-123.apps.googleusercontent.com",
+            issuer="https://accounts.google.com",
+        )
+    elif verifier_kind == "missing_audience":
+        verifier = TokenInfoVerifier(
+            endpoint="https://oauth2.googleapis.com/tokeninfo",
+            audience=None,
+            issuer="https://accounts.google.com",
+        )
+    elif verifier_kind == "issuer_mismatch":
+        verifier = TokenInfoVerifier(
+            endpoint="https://oauth2.googleapis.com/tokeninfo",
+            audience="client-123.apps.googleusercontent.com",
+            issuer="https://other.example.com",
+        )
+    elif verifier_kind == "non_https_remote":
+        verifier = _NonHttpsOpaqueVerifier()
+    else:
+        verifier = TokenInfoVerifier(
+            endpoint="http://localhost:8080/tokeninfo",
+            audience="client-123.apps.googleusercontent.com",
+            issuer="https://accounts.google.com",
+            allow_insecure_localhost=True,
+        )
+
+    policy = MCPAuthPolicy(
+        resource="https://api.example.com/mcp",
+        metadata=metadata,
+        verify_access=verifier,
+    )
+    report = validate_mcp_readiness(core, bindings=MCPBindingsConfig(authorization=policy))
+    assert {finding.code for finding in report.errors} == expected_errors
+    assert {finding.code for finding in report.warnings} == expected_warnings
+    assert report.ok is (not expected_errors)
 
 
 def test_vtb_doctor_mcp_validate_pass_strict_and_fail(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

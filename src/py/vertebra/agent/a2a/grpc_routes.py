@@ -48,7 +48,7 @@ class CallMetadata(msgspec.Struct, frozen=True):
     traceparent: str
     """The W3C ``traceparent`` value, or ``""``."""
     extensions: tuple[str, ...]
-    """Every ``a2a-extensions`` value in arrival order."""
+    """Every ``a2a-extensions`` and ``x-a2a-extensions`` value in arrival order."""
 
 
 def call_metadata(pairs: Iterable[tuple[str, str | bytes]]) -> CallMetadata:
@@ -68,7 +68,7 @@ def call_metadata(pairs: Iterable[tuple[str, str | bytes]]) -> CallMetadata:
             continue
         if key == "a2a-version":
             versions.append(value)
-        elif key == "a2a-extensions":
+        elif key in ("a2a-extensions", "x-a2a-extensions"):
             extensions.append(value)
         headers[key] = value if key not in headers else ""
     return CallMetadata(
@@ -152,9 +152,9 @@ def mount_a2a_grpc(
 
 
 _ERROR_DOMAIN = "a2a-protocol.org"
-_status_pb2 = ensure_module("google.rpc.status_pb2", package="a2a-sdk", install_package="a2a-sdk[signing]")
+_status_pb2 = ensure_module("google.rpc.status_pb2", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1")
 _error_details_pb2 = ensure_module(
-    "google.rpc.error_details_pb2", package="a2a-sdk", install_package="a2a-sdk[signing]"
+    "google.rpc.error_details_pb2", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1"
 )
 _STREAM_CLOSE_POLL_SECONDS = 0.5
 _STATUS_CODES: dict[type[A2AError], GrpcStatus] = {

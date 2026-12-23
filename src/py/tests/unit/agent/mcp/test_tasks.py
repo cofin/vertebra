@@ -13,7 +13,7 @@ from tests._support.http import CountingCacheStore, YieldingCacheStore
 from tests.async_helpers import sleep_forever
 from tests.unit.agent._sse import python_stream
 from vertebra.agent.core.context import AgentContext, CallerIdentity
-from vertebra.agent.core.jsonrpc import JSONRPCError, JSONRPCException
+from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig, MCPHttpRequest
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
@@ -355,7 +355,11 @@ async def test_session_task_dialect_requires_an_explicit_configured_session(sess
                 ),
             )
         )
-        assert "tasks" not in decode_json(initialized.body)["result"]["capabilities"]
+        capabilities = decode_json(initialized.body)["result"]["capabilities"]
+        if session_tasks:
+            assert capabilities["tasks"] == {"list": {}, "cancel": {}, "requests": {"tools": {"call": {}}}}
+        else:
+            assert "tasks" not in capabilities
         body = encode_json_bytes({"jsonrpc": "2.0", "id": 2, "method": "tasks/get", "params": {"taskId": task.task_id}})
         explicit_version = {"MCP-Protocol-Version": "2025-11-25"}
         unbound = await core.handle(MCPHttpRequest(context=ALICE, headers=explicit_version, body=body))
@@ -369,12 +373,16 @@ async def test_session_task_dialect_requires_an_explicit_configured_session(sess
         )
         decoded = decode_json(bound.body)
         if session_tasks:
-            assert decoded["result"]["task"]["taskId"] == task.task_id
+            assert decoded["result"]["taskId"] == task.task_id
+            assert "task" not in decoded["result"]
             assert "resultType" not in decoded["result"]
         else:
             assert decoded["error"]["code"] == -32601
         raw = await core.handle_payload(body, context=ALICE)
-        assert raw is not None and decode_json(raw)["result"]["task"]["taskId"] == task.task_id
+        assert raw is not None
+        raw_decoded = decode_json(raw)
+        assert raw_decoded["result"]["taskId"] == task.task_id
+        assert "task" not in raw_decoded["result"]
         _, stateless = await request(core, "tasks/get", {"taskId": task.task_id})
         assert stateless["result"]["taskId"] == task.task_id
         assert "task" not in stateless["result"]
@@ -681,7 +689,9 @@ async def test_core_task_transitions_notify_subscribers_without_tasks_binding() 
         await core.task_store.require_input(t_update.task_id, {"q": {"message": "confirm"}})
         await core._handle_tasks_update({"taskId": t_update.task_id, "inputs": {"q": "yes"}}, ALICE)
         await core._handle_tasks_cancel({"taskId": t_cancel.task_id, "reason": "stop"}, ALICE)
-        await core._handle_tasks_cancel({"taskId": t_cancel.task_id, "reason": "repeat"}, ALICE)
+        with pytest.raises(JSONRPCException) as cancel_exc:
+            await core._handle_tasks_cancel({"taskId": t_cancel.task_id, "reason": "repeat"}, ALICE)
+        assert cancel_exc.value.error.code == INVALID_PARAMS
         await core.task_store.complete(t_cancel.task_id, {"content": []})
         await core.task_store.fail(t_cancel.task_id, {"code": -32000, "message": "late"})
         await core._execute_queued_tool_task(t_missing.task_id, "no_such_tool", {}, owner_id=owner)
@@ -697,7 +707,7 @@ async def test_core_task_transitions_notify_subscribers_without_tasks_binding() 
             (t_ok.task_id, "completed"),
             (t_rpc.task_id, "failed"),
             (t_arg.task_id, "failed"),
-            (t_boom.task_id, "completed"),
+            (t_boom.task_id, "failed"),
             (t_update.task_id, "input_required"),
             (t_update.task_id, "working"),
             (t_cancel.task_id, "cancelled"),
@@ -771,3 +781,133 @@ async def test_caller_supplied_task_store_listener_lifecycle_and_error_isolation
 
     assert core._on_task_status_changed not in store._status_listeners
     assert store._status_listeners == (_raising_listener, _recording_listener)
+
+
+async def test_2025_11_25_session_task_lifecycle_end_to_end() -> None:
+    """Exercise initialize -> tools/list -> tools/call(params.task) -> tasks/get -> tasks/result."""
+    core = MCPCore(MCPConfig())
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    @tool(name="long_job", task_support="required")
+    async def long_job(label: str) -> str:
+        started.set()
+        await release.wait()
+        return f"finished:{label}"
+
+    core.registry.register_tool(long_job)
+    try:
+        init_resp = await core.handle(
+            MCPHttpRequest(
+                context=ALICE,
+                body=encode_json_bytes(
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}
+                ),
+            )
+        )
+        assert init_resp.status == 200
+        session_headers = {
+            "MCP-Protocol-Version": "2025-11-25",
+            "Mcp-Session-Id": init_resp.headers["Mcp-Session-Id"],
+        }
+
+        list_resp = await core.handle(
+            MCPHttpRequest(
+                context=ALICE,
+                headers=session_headers,
+                body=encode_json_bytes({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            )
+        )
+        listed_tools = decode_json(list_resp.body)["result"]["tools"]
+        job_entry = next(item for item in listed_tools if item["name"] == "long_job")
+        assert job_entry["execution"] == {"taskSupport": "required"}
+
+        call_resp = await core.handle(
+            MCPHttpRequest(
+                context=ALICE,
+                headers=session_headers,
+                body=encode_json_bytes(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "long_job", "arguments": {"label": "r1"}, "task": {"ttl": 30_000}},
+                    }
+                ),
+            )
+        )
+        call_task = decode_json(call_resp.body)["result"]["task"]
+        task_id = call_task["taskId"]
+        assert call_task["ttl"] == 30_000
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        get_resp = await core.handle(
+            MCPHttpRequest(
+                context=ALICE,
+                headers=session_headers,
+                body=encode_json_bytes(
+                    {"jsonrpc": "2.0", "id": 4, "method": "tasks/get", "params": {"taskId": task_id}}
+                ),
+            )
+        )
+        task_view = decode_json(get_resp.body)["result"]
+        assert task_view["taskId"] == task_id
+        assert task_view["status"] == "working"
+        assert "task" not in task_view
+
+        result_future = asyncio.create_task(
+            core.handle(
+                MCPHttpRequest(
+                    context=ALICE,
+                    headers=session_headers,
+                    body=encode_json_bytes(
+                        {"jsonrpc": "2.0", "id": 5, "method": "tasks/result", "params": {"taskId": task_id}}
+                    ),
+                )
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not result_future.done()
+        release.set()
+        result_resp = await asyncio.wait_for(result_future, timeout=2.0)
+        result_payload = decode_json(result_resp.body)["result"]
+        assert result_payload["content"][0]["text"] == "finished:r1"
+        assert result_payload["_meta"]["io.modelcontextprotocol/related-task"] == {"taskId": task_id}
+    finally:
+        release.set()
+        await core.aclose()
+
+
+async def test_start_tool_task_cancel_before_attach_race(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip spawning the tool body when cancel_task_execution wins before create returns."""
+    core = MCPCore(MCPConfig())
+    executed: list[str] = []
+
+    @tool(name="raced_tool", task_support="optional")
+    async def raced_tool() -> str:
+        executed.append("ran")
+        return "should-not-run"
+
+    core.registry.register_tool(raced_tool)
+    registered_tool = core.registry.get_tool("raced_tool")
+    assert registered_tool is not None
+
+    original_create = core.task_store.create
+
+    async def _create_and_cancel(*args: Any, **kwargs: Any) -> TaskRecord:
+        created = await original_create(*args, **kwargs)
+        core.cancel_task_execution(created.task_id, "cancelled-before-attach")
+        return created
+
+    monkeypatch.setattr(core.task_store, "create", _create_and_cancel)
+    try:
+        task = await core.start_tool_task(registered_tool, {}, ALICE, ttl_ms=12_000)
+        await asyncio.sleep(0.05)
+        assert task.status == "cancelled"
+        assert task.status_message == "cancelled-before-attach"
+        assert task.ttl_ms == 12_000
+        assert executed == []
+        assert task.task_id not in core._task_runs
+        assert task.task_id not in core._cancelled_task_ids
+    finally:
+        await core.aclose()
