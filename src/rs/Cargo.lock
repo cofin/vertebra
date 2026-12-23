@@ -7926,7 +7926,6 @@ name = "vertebra-spanner"
 version = "0.13.0"
 dependencies = [
  "arrow-array",
- "arrow-ipc",
  "arrow-schema",
  "base64 0.22.1",
  "bytes",

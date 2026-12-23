@@ -19,9 +19,6 @@ use vertebra_db::civil::{civil_from_days, format_iso_date};
 
 use crate::client::SpannerError;
 
-/// Default initial byte capacity (`64 KiB`) when opening a Spanner `VTBARROW` stream writer.
-pub const DEFAULT_SPANNER_ARROW_SHM_CAPACITY: usize = 64 * 1024;
-
 /// Conservative per-commit mutated cell cap (`20,000` cells) keeping commits safely within
 /// Spanner's `80,000` mutation limit even when tables maintain multiple secondary indexes.
 pub const DEFAULT_SPANNER_ARROW_MAX_CELLS_PER_COMMIT: usize = 20_000;

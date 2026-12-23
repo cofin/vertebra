@@ -22,11 +22,6 @@ impl BatchLimit {
     pub const fn new(max: usize) -> Self {
         Self { max }
     }
-
-    #[inline]
-    pub const fn batch_size(&self) -> usize {
-        self.max
-    }
 }
 
 impl Default for BatchLimit {
@@ -39,12 +34,6 @@ impl From<usize> for BatchLimit {
     fn from(max: usize) -> Self {
         Self { max }
     }
-}
-
-/// Encodes an HTTP method as a single byte tag for compact storage.
-#[inline]
-pub fn method_tag(method: &hyper::Method) -> u8 {
-    vertebra_core::transport::method_tag_from_str(method.as_str())
 }
 
 /// Encodes an HTTP version as a single byte tag matching `TransportNode::http_version()`.

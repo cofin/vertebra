@@ -18,14 +18,9 @@ pub mod flags {
     pub const OK: u32 = 1 << 4;
     /// Response contains an error.
     pub const ERROR: u32 = 1 << 5;
-    /// Multi-frame streaming response active.
-    pub const STREAMING: u32 = 1 << 6;
-    /// Terminal frame of a stream or unary response.
-    pub const FINAL: u32 = 1 << 7;
-    /// Initial response headers carried in this frame.
-    pub const HEADERS_SENT: u32 = 1 << 8;
-    /// Frame carries HTTP/2 or gRPC trailing headers.
-    pub const TRAILERS: u32 = 1 << 9;
+    // Bits 1 << 6 and 1 << 7 belong to `CompressionCodec` when `COMPRESSED` is set (previously
+    // duplicated by retired `STREAMING` and `FINAL`); bits 1 << 8 and 1 << 9 were retired with
+    // `HEADERS_SENT` and `TRAILERS`. Keep higher flag bit positions stable.
     /// Batch or response payload lives in an out-of-line named SHM overflow region.
     pub const SHM_OVERFLOW: u32 = 1 << 10;
     /// Request arrived over TLS (HTTPS, WSS, or HTTP/3); carried per request in `TransportNode::request_flags`.

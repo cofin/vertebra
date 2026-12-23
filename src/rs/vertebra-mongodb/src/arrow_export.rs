@@ -324,43 +324,6 @@ impl StreamingArrowExporter {
     }
 }
 
-/// Convert owned [`bson::Document`] slices and explicit [`ArrowFieldSpec`]s into a single
-/// [`RecordBatch`], returning `RecordBatch::new_empty(schema)` when `docs` is empty.
-pub fn documents_to_record_batch(
-    docs: &[Document],
-    specs: &[ArrowFieldSpec],
-) -> Result<RecordBatch, MongoError> {
-    if specs.is_empty() {
-        return Err(MongoError::config(
-            "documents_to_record_batch requires at least one ArrowFieldSpec",
-        ));
-    }
-    let schema = Arc::new(arrow_schema_for(specs));
-    if docs.is_empty() {
-        return Ok(RecordBatch::new_empty(schema));
-    }
-
-    let mut builders: Vec<ColumnBuilder> = specs
-        .iter()
-        .map(|spec| ColumnBuilder::new(&spec.data_type, docs.len()))
-        .collect();
-
-    for doc in docs {
-        let raw = RawDocumentBuf::try_from(doc).map_err(MongoError::from)?;
-        for (spec, builder) in specs.iter().zip(builders.iter_mut()) {
-            let value = lookup_dotted_raw_field(raw.as_ref(), &spec.path)?;
-            builder.append_raw_value(&spec.column_name, value)?;
-        }
-    }
-
-    let columns: Vec<ArrayRef> = builders
-        .iter_mut()
-        .map(ColumnBuilder::finish_array)
-        .collect();
-    RecordBatch::try_new(schema, columns)
-        .map_err(|err| MongoError::data(format!("failed to construct Arrow RecordBatch: {err}")))
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -526,10 +489,6 @@ mod tests {
         .unwrap();
 
         let expected_schema = arrow_schema_for(&specs);
-        let empty_batch = documents_to_record_batch(&[], &specs).unwrap();
-        assert_eq!(empty_batch.num_rows(), 0);
-        assert_eq!(empty_batch.schema().fields(), expected_schema.fields());
-
         let exporter = StreamingArrowExporter::new(specs).unwrap();
         let part = exporter.finish().unwrap();
         assert_eq!(part.2, 0);
@@ -580,13 +539,17 @@ mod tests {
     fn test_coercion_errors() {
         let i32_spec = parse_schema_specs(&[("x".to_string(), "int32".to_string())]).unwrap();
         let overflow_doc = doc! { "x": i64::from(i32::MAX) + 1 };
-        let err = documents_to_record_batch(&[overflow_doc], &i32_spec)
+        let err = StreamingArrowExporter::new(i32_spec)
+            .unwrap()
+            .push_document(&overflow_doc)
             .expect_err("Int64 overflow into Int32 must fail");
         assert!(matches!(err, MongoError::Data { .. }));
 
         let f64_spec = parse_schema_specs(&[("x".to_string(), "float64".to_string())]).unwrap();
         let bad_float = doc! { "x": "not-a-number" };
-        let err = documents_to_record_batch(&[bad_float], &f64_spec)
+        let err = StreamingArrowExporter::new(f64_spec)
+            .unwrap()
+            .push_document(&bad_float)
             .expect_err("string in Float64 must fail");
         assert!(matches!(err, MongoError::Data { .. }));
     }
@@ -594,10 +557,13 @@ mod tests {
     #[test]
     fn test_json_column_uses_relaxed_extjson() {
         let specs = parse_schema_specs(&[("payload".to_string(), "json".to_string())]).unwrap();
-        let docs = vec![doc! { "payload": { "n": 5i64 } }];
+        let docs = [doc! { "payload": { "n": 5i64 } }];
 
-        let batch = documents_to_record_batch(&docs, &specs).unwrap();
-        let col = batch
+        let mut doc_exporter = StreamingArrowExporter::new(specs.clone()).unwrap();
+        doc_exporter.push_document(&docs[0]).unwrap();
+        let doc_part = doc_exporter.finish().unwrap();
+        let (_doc_schema, doc_batches) = read_batches_from_shm(&doc_part);
+        let col = doc_batches[0]
             .column(0)
             .as_any()
             .downcast_ref::<StringArray>()
@@ -669,16 +635,25 @@ mod tests {
     fn test_float64_rejects_lossy_int64_beyond_2_pow_53() {
         let specs = parse_schema_specs(&[("metric".to_string(), "float64".to_string())]).unwrap();
 
-        let exact_docs = vec![
+        let exact_docs = [
             doc! { "metric": (1_i64 << 53) },
             doc! { "metric": -(1_i64 << 53) },
         ];
-        let batch = documents_to_record_batch(&exact_docs, &specs).expect("exact ±2^53 succeeds");
-        assert_eq!(batch.num_rows(), 2);
+        let mut exporter = StreamingArrowExporter::new(specs.clone()).unwrap();
+        for exact_doc in &exact_docs {
+            exporter
+                .push_document(exact_doc)
+                .expect("exact ±2^53 succeeds");
+        }
+        let part = exporter.finish().expect("exact ±2^53 finish succeeds");
+        let (_schema, batches) = read_batches_from_shm(&part);
+        assert_eq!(batches[0].num_rows(), 2);
 
         for lossy in [i64::MAX, i64::MIN, (1_i64 << 53) + 1, -(1_i64 << 53) - 1] {
-            let docs = vec![doc! { "metric": lossy }];
-            let err = documents_to_record_batch(&docs, &specs)
+            let lossy_doc = doc! { "metric": lossy };
+            let err = StreamingArrowExporter::new(specs.clone())
+                .unwrap()
+                .push_document(&lossy_doc)
                 .expect_err("lossy Int64->Float64 must fail for Bson");
             assert!(matches!(err, MongoError::Data { .. }));
 

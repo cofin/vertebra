@@ -105,12 +105,6 @@ pub fn build_decrby_args(key: &[u8], amount: i64) -> Vec<Vec<u8>> {
     ]
 }
 
-/// Build `HSET <key> <field> <value> ...`.
-#[must_use]
-pub fn build_hset_args(key: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<Vec<u8>> {
-    build_hset_cmd(key, pairs)
-}
-
 /// Build `HGET <key> <field>`.
 #[must_use]
 pub fn build_hget_args(key: &[u8], field: &[u8]) -> Vec<Vec<u8>> {
@@ -133,26 +127,6 @@ pub fn build_hdel_args(key: &[u8], fields: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, R
     cmd.push(key.to_vec());
     cmd.extend(fields.iter().cloned());
     Ok(cmd)
-}
-
-/// Build Valkey 9.0 hash-field expiration (`HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`).
-pub fn build_hash_expire_args(
-    cmd_name: &str,
-    key: &[u8],
-    ttl_val: i64,
-    condition: Option<&str>,
-    fields: &[Vec<u8>],
-) -> Result<Vec<Vec<u8>>, RespError> {
-    build_hash_expire_cmd(cmd_name, key, ttl_val, condition, fields)
-}
-
-/// Build Valkey 9.0 hash-field TTL query/persist (`HTTL`, `HPTTL`, `HPERSIST`).
-pub fn build_hash_field_query_args(
-    cmd_name: &str,
-    key: &[u8],
-    fields: &[Vec<u8>],
-) -> Result<Vec<Vec<u8>>, RespError> {
-    build_hash_field_query_cmd(cmd_name, key, fields)
 }
 
 // --- Shared engine executors ---
@@ -512,7 +486,7 @@ pub async fn exec_hset(
     key: Vec<u8>,
     pairs: Vec<(Vec<u8>, Vec<u8>)>,
 ) -> Result<i64, RespError> {
-    let cmd = build_hset_args(&key, &pairs);
+    let cmd = build_hset_cmd(&key, &pairs);
     exec_single_key_i64(engine, &key, cmd, "HSET").await
 }
 
@@ -557,7 +531,7 @@ pub async fn exec_hash_expire(
     fields: Vec<Vec<u8>>,
     condition: Option<String>,
 ) -> Result<Vec<i64>, RespError> {
-    let cmd = build_hash_expire_args(cmd_name, &key, ttl_val, condition.as_deref(), &fields)?;
+    let cmd = build_hash_expire_cmd(cmd_name, &key, ttl_val, condition.as_deref(), &fields)?;
     let key_refs = [key.as_slice()];
     let resp = engine.execute_command_routed(cmd, &key_refs, false).await?;
     decode_int_list(resp)
@@ -571,7 +545,7 @@ pub async fn exec_hash_field_query(
     fields: Vec<Vec<u8>>,
     read_only: bool,
 ) -> Result<Vec<i64>, RespError> {
-    let cmd = build_hash_field_query_args(cmd_name, &key, &fields)?;
+    let cmd = build_hash_field_query_cmd(cmd_name, &key, &fields)?;
     let key_refs = [key.as_slice()];
     let resp = engine
         .execute_command_routed(cmd, &key_refs, read_only)
@@ -1684,7 +1658,7 @@ mod tests {
             vec![b"DECRBY".to_vec(), b"cnt".to_vec(), b"3".to_vec()]
         );
         assert_eq!(
-            build_hset_args(b"h", &[(b"f1".to_vec(), b"v1".to_vec())]),
+            build_hset_cmd(b"h", &[(b"f1".to_vec(), b"v1".to_vec())]),
             vec![
                 b"HSET".to_vec(),
                 b"h".to_vec(),
@@ -1711,7 +1685,7 @@ mod tests {
         );
         assert!(build_hdel_args(b"h", &[]).is_err());
         assert_eq!(
-            build_hash_expire_args("HEXPIRE", b"h", 30, Some("NX"), &[b"f1".to_vec()]).unwrap(),
+            build_hash_expire_cmd("HEXPIRE", b"h", 30, Some("NX"), &[b"f1".to_vec()]).unwrap(),
             vec![
                 b"HEXPIRE".to_vec(),
                 b"h".to_vec(),
@@ -1723,7 +1697,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            build_hash_field_query_args("HTTL", b"h", &[b"f1".to_vec()]).unwrap(),
+            build_hash_field_query_cmd("HTTL", b"h", &[b"f1".to_vec()]).unwrap(),
             vec![
                 b"HTTL".to_vec(),
                 b"h".to_vec(),
