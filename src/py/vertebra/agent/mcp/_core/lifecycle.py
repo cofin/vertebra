@@ -140,6 +140,16 @@ class LifecycleHandlers(CoreBase):
         if self.config.logging:
             capabilities["logging"] = {}
         capabilities["completions"] = {}
+        if (
+            protocol_version == MCP_SESSION_PROTOCOL_VERSION
+            and self.config.tasks_enabled
+            and self.task_store.config.enabled
+            and self.config.session_task_dialect
+        ):
+            tasks_cap: dict[str, Any] = {"list": {}, "cancel": {}}
+            if self.config.tools_enabled:
+                tasks_cap["requests"] = {"tools": {"call": {}}}
+            capabilities["tasks"] = tasks_cap
 
         extensions = self._bindings.advertised_capabilities(protocol_version)
         if self._apps_binding is not None:
@@ -217,22 +227,35 @@ class LifecycleHandlers(CoreBase):
         req_id: Any = None,
     ) -> NegotiatedProtocol | MCPHttpResponse:
         """Validate protocol version headers and metadata and resolve stateless vs session mode."""
-        if header_version is not None and meta_version is not None and header_version != meta_version:
+        if header_version is not None and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
+            return self._unsupported_version_response(header_version, req_id=req_id)
+
+        ignore_meta_version = (
+            frame_method == "initialize"
+            or header_version in SESSION_PROTOCOL_VERSIONS
+            or (header_version is None and session_id is not None)
+            or session_version in SESSION_PROTOCOL_VERSIONS
+        )
+        effective_meta_version = None if ignore_meta_version else meta_version
+
+        if (
+            header_version is not None
+            and effective_meta_version is not None
+            and header_version != effective_meta_version
+        ):
             return self._jsonrpc_http_error(
                 status=400,
                 code=HEADER_MISMATCH,
                 message=(
                     f"Header MCP-Protocol-Version '{header_version}' "
-                    f"does not match _meta protocolVersion '{meta_version}'"
+                    f"does not match _meta protocolVersion '{effective_meta_version}'"
                 ),
                 req_id=req_id,
             )
-        if header_version is not None and header_version not in SUPPORTED_PROTOCOL_VERSIONS:
-            return self._unsupported_version_response(header_version, req_id=req_id)
-        if meta_version is not None and meta_version not in SUPPORTED_PROTOCOL_VERSIONS:
-            return self._unsupported_version_response(meta_version, req_id=req_id)
+        if effective_meta_version is not None and effective_meta_version not in SUPPORTED_PROTOCOL_VERSIONS:
+            return self._unsupported_version_response(effective_meta_version, req_id=req_id)
 
-        explicit_version = header_version or meta_version
+        explicit_version = header_version or effective_meta_version
         if explicit_version == MCP_PROTOCOL_VERSION:
             return NegotiatedProtocol(version=MCP_PROTOCOL_VERSION, stateless=True)
         if explicit_version is not None:
@@ -692,6 +715,7 @@ class LifecycleHandlers(CoreBase):
         self.router.register("skills/read_file", self._handle_skills_read_file)
         self.router.register("resources/directory/read", self._handle_resources_directory_read)
         self.router.register("tasks/get", self._handle_tasks_get)
+        self.router.register("tasks/result", self._handle_tasks_result)
         self.router.register("tasks/update", self._handle_tasks_update)
         self.router.register("tasks/cancel", self._handle_tasks_cancel)
         self.router.register("tasks/list", self._handle_tasks_list)

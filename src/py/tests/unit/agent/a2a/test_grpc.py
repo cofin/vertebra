@@ -1,8 +1,11 @@
 """Run the official gRPC stub against the Vertebra request handler over a real socket."""
 
 import asyncio
+import importlib.util
+import tomllib
 from collections.abc import Callable
 from contextlib import aclosing
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,12 +16,16 @@ from a2a.types.a2a_pb2_grpc import A2AServiceStub
 
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.grpc import register_a2a_grpc
+from vertebra.agent.a2a.grpc_routes import call_context, call_metadata
 from vertebra.agent.a2a.models import Artifact, Message, TaskStatus
 from vertebra.agent.a2a.sdk import A2ARequestHandler
 from vertebra.agent.a2a.service import A2AService
+from vertebra.agent.a2a.signing import create_a2a_card_signer
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import CallableIdentitySource, IdentityRequest
 from vertebra.telemetry.otel import TraceContext
+from vertebra.typing import MissingDependencyError
+from vertebra.utils import module_loader
 from vertebra.utils.concurrency import TaskGroup
 
 
@@ -229,16 +236,101 @@ async def test_mount_registers_every_service_method(native_grpc: Any) -> None:
             "",
             ("urn:a", "urn:b"),
         ),
+        (
+            [
+                ("a2a-extensions", "https://ext.a"),
+                ("x-a2a-extensions", "https://ext.b"),
+                ("x-a2a-extensions", "https://ext.c"),
+                ("x-a2a-extensions-bin", b"\x00"),
+                ("x-a2a-extensions", b"\x01"),
+            ],
+            {"a2a-extensions": "https://ext.a", "x-a2a-extensions": ""},
+            "",
+            ("https://ext.a", "https://ext.b", "https://ext.c"),
+        ),
     ],
 )
 def test_call_metadata_matches_grpcio_builder_rules(
     pairs: list[tuple[str, Any]], headers: dict[str, str], version: str, extensions: tuple[str, ...]
 ) -> None:
     """Duplicate keys and versions become ``""``; extensions are collected; binary values are skipped."""
-    from vertebra.agent.a2a.grpc_routes import call_metadata
-
     metadata = call_metadata(pairs)
     assert (metadata.headers, metadata.version, metadata.extensions) == (headers, version, extensions)
+
+
+@pytest.mark.parametrize(
+    ("pairs", "expected"),
+    [
+        (
+            [("a2a-extensions", "https://ext.a"), ("x-a2a-extensions", "https://ext.b, https://ext.c")],
+            {"https://ext.a", "https://ext.b", "https://ext.c"},
+        ),
+        (
+            [
+                ("a2a-extensions", "https://ext.a"),
+                ("x-a2a-extensions", "https://ext.b"),
+                ("x-a2a-extensions-bin", b"\x00"),
+                ("x-a2a-extensions", b"\x01"),
+            ],
+            {"https://ext.a", "https://ext.b"},
+        ),
+    ],
+)
+def test_call_context_collects_legacy_and_current_extensions(
+    pairs: list[tuple[str, str | bytes]], expected: set[str]
+) -> None:
+    """Both ``a2a-extensions`` and ``x-a2a-extensions`` populate ``requested_extensions``."""
+
+    async def load_context() -> AgentContext:
+        return AgentContext(identity=CallerIdentity(user_id="alice", tenant_id="stock", auth_scheme="connection"))
+
+    context = call_context(call_metadata(pairs), load_context)
+    assert context.requested_extensions == expected
+
+
+def test_create_a2a_card_signer_hint_pins_a2a_sdk_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing ``a2a.utils.signing`` raises a hint pinning ``a2a-sdk[signing]>=1.4.1``."""
+    original_import_optional = module_loader.import_optional
+
+    def hide_signing(module_name: str) -> Any | None:
+        if module_name == "a2a.utils.signing":
+            return None
+        return original_import_optional(module_name)
+
+    monkeypatch.setattr(module_loader, "import_optional", hide_signing)
+    with pytest.raises(MissingDependencyError) as exc_info:
+        create_a2a_card_signer(b"test-token-placeholder", algorithm="HS256", key_id="k1")
+    assert "a2a-sdk[signing]>=1.4.1" in exc_info.value.hint
+
+
+@pytest.mark.parametrize("missing_module", ["google.rpc.status_pb2", "google.rpc.error_details_pb2"])
+def test_grpc_routes_protobuf_hint_pins_a2a_sdk_floor(monkeypatch: pytest.MonkeyPatch, missing_module: str) -> None:
+    """Missing A2A gRPC protobuf modules raise a hint pinning ``a2a-sdk[signing]>=1.4.1``."""
+    original_import_optional = module_loader.import_optional
+
+    def hide_module(module_name: str) -> Any | None:
+        if module_name == missing_module:
+            return None
+        return original_import_optional(module_name)
+
+    monkeypatch.setattr(module_loader, "import_optional", hide_module)
+    module_path = Path(__file__).resolve().parents[4] / "vertebra" / "agent" / "a2a" / "grpc_routes.py"
+    spec = importlib.util.spec_from_file_location("_a2a_grpc_routes_probe", module_path)
+    assert spec is not None and spec.loader is not None
+    probe = importlib.util.module_from_spec(spec)
+    with pytest.raises(MissingDependencyError) as exc_info:
+        spec.loader.exec_module(probe)
+    assert "a2a-sdk[signing]>=1.4.1" in exc_info.value.hint
+
+
+def test_pyproject_pins_a2a_sdk_signing_floor() -> None:
+    """``test-protocols`` requires ``a2a-sdk[signing]>=1.4.1`` without git pins."""
+    pyproject_path = Path(__file__).resolve().parents[6] / "pyproject.toml"
+    with pyproject_path.open("rb") as handle:
+        manifest = tomllib.load(handle)
+    test_protocols = manifest["dependency-groups"]["test-protocols"]
+    assert "a2a-sdk[signing]>=1.4.1" in test_protocols
+    assert not any("git+" in dep for dep in test_protocols)
 
 
 async def test_native_send_message_and_get_task_share_identity_scope(native_grpc: Any) -> None:

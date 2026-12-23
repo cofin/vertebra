@@ -13,6 +13,7 @@ from vertebra.agent.core.schema import (
     extract_ui_resource_uris,
     validate_tool_descriptions,
 )
+from vertebra.agent.mcp.auth import OpaqueTokenVerifier
 from vertebra.agent.mcp.models import UI_MIME_TYPE
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.utils.validation import contains_control_or_whitespace, validate_https_url
@@ -309,6 +310,38 @@ def _validate_oauth_metadata(
                     subject=f"authorization.metadata.{attr}",
                     findings=findings,
                 )
+
+    verifier = getattr(policy, "verifier", None)
+    if isinstance(verifier, OpaqueTokenVerifier):
+        _check_https_url(
+            verifier.endpoint,
+            code="oauth.non_https_endpoint",
+            subject="authorization.verifier.endpoint",
+            findings=findings,
+        )
+        if verifier.audiences is None:
+            findings.append(
+                MCPValidationFinding(
+                    code="oauth.tokeninfo_missing_audience",
+                    severity="warning",
+                    subject="authorization.verifier.audiences",
+                    message="Opaque token verifier does not declare an explicit audience restriction.",
+                    hint="Pass audience=... to TokenInfoVerifier to reject tokens minted for other clients.",
+                )
+            )
+        metadata_issuer = getattr(metadata, "issuer", None) if metadata is not None else None
+        if verifier.issuer is not None and metadata_issuer and verifier.issuer != metadata_issuer:
+            findings.append(
+                MCPValidationFinding(
+                    code="oauth.verifier_issuer_mismatch",
+                    severity="error",
+                    subject="authorization.verifier.issuer",
+                    message=(
+                        f"Opaque token verifier issuer {verifier.issuer!r} does not match "
+                        f"metadata issuer {metadata_issuer!r}."
+                    ),
+                )
+            )
 
     docs_getter = getattr(policy, "metadata_documents", None)
     docs = docs_getter() if callable(docs_getter) else {}

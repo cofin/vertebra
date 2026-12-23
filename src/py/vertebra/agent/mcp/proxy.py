@@ -130,7 +130,7 @@ class _CoreProxyBackend:
         arguments: dict[str, Any],
         context: AgentContext | None,
     ) -> Any:
-        return await self._rpc("tools/call", {"name": name, "arguments": arguments}, context)
+        return await self._rpc("tools/call", {"name": name, "arguments": arguments}, context, run_inline=True)
 
     async def list_resources(self, context: AgentContext | None) -> list[dict[str, Any]]:
         if not self._core.config.resources_enabled:
@@ -202,9 +202,13 @@ class _CoreProxyBackend:
         method: str,
         params: dict[str, Any],
         context: AgentContext | None,
+        *,
+        run_inline: bool = False,
     ) -> dict[str, Any]:
         req_id = f"px-{secrets.token_hex(6)}"
         fwd_ctx = _fork_upstream_context(context)
+        if run_inline:
+            fwd_ctx.metadata["_mcp_run_inline"] = True
         isolated_params = self._normalize_json(params)
         req = JSONRPCRequest(id=req_id, method=method, params=isolated_params, has_id=True)
         token = bind_agent_context(fwd_ctx)
@@ -542,6 +546,7 @@ class ProxyDispatcher:
         *,
         exposure: ToolExposure = "mcp",
         defer_stateless_meta: bool = False,
+        _run_inline: bool = False,
     ) -> dict[str, Any]:
         """Dispatch ``tools/call`` locally when registered, otherwise forward to matching upstream proxy."""
         if not (type(params) is dict or isinstance(params, Mapping)) or "name" not in params:
@@ -555,6 +560,7 @@ class ProxyDispatcher:
                 context=context,
                 exposure=exposure,
                 defer_stateless_meta=defer_stateless_meta,
+                _run_inline=_run_inline,
             )
 
         raw_args = params.get("arguments", {})

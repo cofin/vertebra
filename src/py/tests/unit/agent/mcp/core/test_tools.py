@@ -28,9 +28,10 @@ from vertebra.agent.core.guards import (
 )
 from vertebra.agent.core.jsonrpc import (
     INVALID_PARAMS,
+    METHOD_NOT_FOUND,
     JSONRPCException,
 )
-from vertebra.agent.core.schema import SchemaBuilder, Tool, tool
+from vertebra.agent.core.schema import SchemaBuilder, Tool, ToolTaskSupport, tool
 from vertebra.agent.mcp import (
     CONFIRMATION_CONTEXT_KEY,
     CONFIRMATION_REQUIRED,
@@ -61,9 +62,10 @@ from vertebra.agent.mcp import (
 )
 from vertebra.agent.mcp._core.base import CONFIRMED_ACTION_CONTEXT_KEY
 from vertebra.agent.mcp.client import MCPStreamableHttpClient
-from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
+from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCP_SESSION_PROTOCOL_VERSION
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.skills_binding import SkillsBinding
+from vertebra.agent.mcp.tasks import MCPTaskConfig, MCPTaskStore
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta, TurnRequest
 from vertebra.cache import AsyncCacheStore
@@ -1717,3 +1719,274 @@ async def test_mcp_tool_di_bindings_cached_and_invalidated_on_provider_change(
     assert third["content"][0]["text"] == "hello, rebuilt"
     assert resolve_calls == 2
     await core.aclose()
+
+
+@pytest.mark.parametrize(
+    ("protocol_version", "stateless", "expect_execution"),
+    [
+        (MCP_SESSION_PROTOCOL_VERSION, False, True),
+        (MCP_PROTOCOL_VERSION, True, False),
+        (MCP_PROTOCOL_VERSION, False, False),
+        ("2025-06-18", False, False),
+        ("2025-03-26", False, False),
+    ],
+)
+async def test_tools_list_execution_task_support_by_protocol_version(
+    protocol_version: str,
+    stateless: bool,
+    expect_execution: bool,
+) -> None:
+    """Emit execution.taskSupport only on 2025-11-25 without mutating cached projections."""
+    core = MCPCore(MCPConfig())
+    task_modes: dict[str, ToolTaskSupport | None] = {
+        "plain_tool": None,
+        "forbidden_tool": "forbidden",
+        "optional_tool": "optional",
+        "required_tool": "required",
+    }
+    for name, mode in task_modes.items():
+
+        def _make_fn(tool_name: str) -> Any:
+            def _fn() -> str:
+                return tool_name
+
+            return _fn
+
+        core.registry.register_tool(tool(name=name, task_support=mode)(_make_fn(name)))
+
+    cached_before = {
+        name: core.registry.project_mcp_tool(spec, apps_enabled=False)
+        for name in task_modes
+        if (spec := core.registry.get_spec(name)) is not None
+    }
+    for cached in cached_before.values():
+        assert "execution" not in cached
+
+    context = AgentContext(
+        metadata={
+            "mcp_protocol_version": protocol_version,
+            "mcp_stateless_mode": stateless,
+        }
+    )
+    try:
+        raw = await core.handle_payload(
+            encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            context=context,
+        )
+        assert raw is not None
+        listing = decode_json(raw)["result"]
+        by_name = {item["name"]: item for item in listing["tools"]}
+        for name, mode in task_modes.items():
+            if expect_execution and mode is not None:
+                assert by_name[name]["execution"] == {"taskSupport": mode}
+            else:
+                assert "execution" not in by_name[name]
+        for name in task_modes:
+            spec = core.registry.get_spec(name)
+            assert spec is not None
+            assert "execution" not in core.registry.project_mcp_tool(spec, apps_enabled=False)
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.parametrize(
+    "task_request",
+    [
+        {"task": {"ttl": 5_000}},
+        {"_meta": {"io.modelcontextprotocol/task": True}},
+    ],
+    ids=["params-task", "legacy-meta"],
+)
+async def test_tools_call_task_promotion_preserves_meta_when_context_is_none(
+    task_request: dict[str, Any],
+) -> None:
+    """Promoting a tool task with context=None preserves frozen request _meta for the task execution."""
+    core = MCPCore(MCPConfig())
+    observed: list[Any] = []
+
+    @tool(name="meta_task", task_support="optional")
+    async def meta_task(context: AgentContext) -> str:
+        observed.append(context.meta)
+        return str(context.meta["trace"]) if context.meta is not None else "missing"
+
+    core.registry.register_tool(meta_task)
+    base_meta = dict(task_request.get("_meta", {}))
+    params: dict[str, Any] = {
+        "name": "meta_task",
+        "arguments": {},
+        "_meta": {**base_meta, "trace": "anon-trace"},
+    }
+    if "task" in task_request:
+        params["task"] = task_request["task"]
+    try:
+        res = await core.handle_tool_call(params, context=None)
+        task_id = res["task"]["taskId"]
+        completed = await core.task_store.wait_for_result(task_id, owner_id=None, timeout_s=2)
+        assert completed.status == "completed"
+        assert completed.result is not None
+        assert completed.result["content"][0]["text"] == "anon-trace"
+        assert len(observed) == 1
+        assert isinstance(observed[0], FrozenDict)
+        assert observed[0]["trace"] == "anon-trace"
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.parametrize(
+    ("task_support", "expect_task_ok"),
+    [
+        (None, False),
+        ("forbidden", False),
+        ("optional", True),
+        ("required", True),
+    ],
+)
+async def test_tools_call_params_task_support_matrix(
+    task_support: ToolTaskSupport | None,
+    expect_task_ok: bool,
+) -> None:
+    """Enforce params.task eligibility, max_ttl_ms clamping, and METHOD_NOT_FOUND rules."""
+    store = MCPTaskStore(config=MCPTaskConfig(default_ttl_ms=5_000, max_ttl_ms=10_000))
+    core = MCPCore(MCPConfig(), task_store=store)
+    executions: list[str] = []
+
+    @tool(name="work", task_support=task_support)
+    async def work(label: str) -> str:
+        executions.append(label)
+        return f"done:{label}"
+
+    core.registry.register_tool(work)
+    caller = AgentContext(identity=CallerIdentity(tenant_id="t1", user_id="alice"))
+    try:
+        if expect_task_ok:
+            res = await core.handle_tool_call(
+                {"name": "work", "arguments": {"label": "ok"}, "task": {"ttl": 5_000}},
+                context=caller,
+            )
+            assert res["task"]["ttl"] == 5_000
+            done = await core.task_store.wait_for_result(res["task"]["taskId"], owner_id="t1:alice", timeout_s=2)
+            assert done.status == "completed"
+
+            clamped = await core.handle_tool_call(
+                {"name": "work", "arguments": {"label": "cap"}, "task": {"ttl": 999_999}},
+                context=caller,
+            )
+            assert clamped["task"]["ttl"] == 10_000
+            await core.task_store.wait_for_result(clamped["task"]["taskId"], owner_id="t1:alice", timeout_s=2)
+        else:
+            with pytest.raises(JSONRPCException) as exc_info:
+                await core.handle_tool_call(
+                    {"name": "work", "arguments": {"label": "no"}, "task": {"ttl": 5_000}},
+                    context=caller,
+                )
+            assert exc_info.value.error.code == METHOD_NOT_FOUND
+            assert executions == []
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.parametrize(
+    "bad_task",
+    [
+        "invalid",
+        ["ttl"],
+        123,
+        False,
+        {"ttl": 0},
+        {"ttl": -1},
+        {"ttl": True},
+        {"ttl": "10"},
+    ],
+)
+async def test_tools_call_params_task_rejects_invalid_payload(bad_task: Any) -> None:
+    """Reject non-object params.task and non-positive or non-int task.ttl with INVALID_PARAMS."""
+    core = MCPCore(MCPConfig())
+
+    @tool(name="opt_work", task_support="optional")
+    async def opt_work() -> str:
+        return "ok"
+
+    core.registry.register_tool(opt_work)
+    caller = AgentContext(identity=CallerIdentity(tenant_id="t1", user_id="alice"))
+    try:
+        with pytest.raises(JSONRPCException) as exc_info:
+            await core.handle_tool_call({"name": "opt_work", "arguments": {}, "task": bad_task}, context=caller)
+        assert exc_info.value.error.code == INVALID_PARAMS
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.parametrize(
+    ("params", "run_inline", "metadata_inline", "expect_code"),
+    [
+        ({"name": "req_work", "arguments": {}}, False, False, METHOD_NOT_FOUND),
+        ({"name": "req_work", "arguments": {}, "task": None}, False, False, METHOD_NOT_FOUND),
+        ({"name": "req_work", "arguments": {}}, True, False, None),
+        ({"name": "req_work", "arguments": {}}, False, True, None),
+        ({"name": "req_work", "arguments": {}, "task": {"ttl": 5_000}}, True, False, None),
+    ],
+)
+async def test_tools_call_required_task_and_inline_bypass(
+    params: dict[str, Any],
+    run_inline: bool,
+    metadata_inline: bool,
+    expect_code: int | None,
+) -> None:
+    """Require params.task for task_support='required' unless running inline."""
+    core = MCPCore(MCPConfig())
+
+    @tool(name="req_work", task_support="required")
+    async def req_work() -> str:
+        return "inline-ok"
+
+    core.registry.register_tool(req_work)
+    caller = AgentContext(
+        identity=CallerIdentity(tenant_id="t1", user_id="alice"),
+        metadata={"_mcp_run_inline": True} if metadata_inline else {},
+    )
+    try:
+        if expect_code is not None:
+            with pytest.raises(JSONRPCException) as exc_info:
+                await core.handle_tool_call(params, context=caller, _run_inline=run_inline)
+            assert exc_info.value.error.code == expect_code
+        else:
+            res = await core.handle_tool_call(params, context=caller, _run_inline=run_inline)
+            assert res["content"][0]["text"] == "inline-ok"
+            assert "task" not in res
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.parametrize(
+    ("task_support", "expect_code"),
+    [
+        ("forbidden", METHOD_NOT_FOUND),
+        (None, None),
+    ],
+)
+async def test_tools_call_legacy_task_meta_respects_forbidden(
+    task_support: ToolTaskSupport | None,
+    expect_code: int | None,
+) -> None:
+    """Reject legacy task _meta on forbidden tools while keeping unannotated tools working."""
+    core = MCPCore(MCPConfig())
+
+    @tool(name="legacy_work", task_support=task_support)
+    async def legacy_work() -> str:
+        return "legacy-ok"
+
+    core.registry.register_tool(legacy_work)
+    caller = AgentContext(identity=CallerIdentity(tenant_id="t1", user_id="alice"))
+    params = {"name": "legacy_work", "arguments": {}, "_meta": {"io.modelcontextprotocol/task": True}}
+    try:
+        if expect_code is not None:
+            with pytest.raises(JSONRPCException) as exc_info:
+                await core.handle_tool_call(params, context=caller)
+            assert exc_info.value.error.code == expect_code
+        else:
+            res = await core.handle_tool_call(params, context=caller)
+            assert res["task"]["taskId"]
+            done = await core.task_store.wait_for_result(res["task"]["taskId"], owner_id="t1:alice", timeout_s=2)
+            assert done.status == "completed"
+    finally:
+        await core.aclose()

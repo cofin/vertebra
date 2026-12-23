@@ -1,5 +1,16 @@
 # Bundle Activity Log
 
+## 2026-12-23
+
+- 2026-12-23 `archive`: vacpack-0-2-and-gemini-enterprise-agent (Vacpack 0.2 Upgrade and Enterprise Agent Protocol Parity) — 27 task(s) closed; removed from specs/
+- 2026-12-23 `sync`: Closed 0 task(s), recorded 3 commit(s), freed 0 claim(s), updated 4 file(s).
+- 2026-12-23 `review`: Independently reviewed `vacpack-0-2-and-gemini-enterprise-agent` (`d0225e041`) across 10 reviewers and 6 targeted rechecks; resolved all Critical and Important findings in `ff41021a5` (`TokenInfoVerifier` string `exp` normalization and sync SSRF initialization, `TokenInfoIdentitySource` fail-closed `endpoint=""` and verifier-kwarg guard, `ToolHandlers` consolidation, `MCPStreamableHttpClient.get_task_result` timeout validation, async `tasks/result` dispatch in `_StdioRelay`, aligned `skills.py` directory pruning and undigested file limit, A2A 0.3 notifications/`id: null`/tenant precedence/synchronous `aclosing` teardown/duplicate header preservation, and `vacpack` `0.2.0` `zstd` `1..19` bounds, `.tar.zst` inference, and `download(include_launchers=False)`). Verified with `make lint-all`, `make docs`, and `6,066` unit tests.
+- 2026-12-23 `sync`: Closed 0 task(s), recorded 24 commit(s), freed 0 claim(s), updated 4 file(s).
+
+## 2026-12-22
+
+- 2026-12-22 `plan`: Planned and approved `vacpack-0-2-and-gemini-enterprise-agent` at revision 1 (3 chapters, 27 tasks: `ch02-mcp-oauth-skills-and-classifier` 16, `ch03-a2a-dual-version-and-bridge` 7, `ch01-vacpack-0-2-upgrade` 4 in `empirical_dependent` waiting on `vacpack>=0.2.0` PyPI publish) atop `b229bfc38` after independent spec review; stamped `status: stable` and `plan_commit: b229bfc38`.
+
 ## 2026-12-21
 
 - 2026-12-21 `archive`: stacked-pr-review-cleanup (Stacked PR review, performance, and cleanup plan) - 17 task(s) closed; removed from specs/.

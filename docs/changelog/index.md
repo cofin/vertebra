@@ -2,7 +2,7 @@
 
 All notable changes to Vertebra are documented on this page.
 
-## Unreleased
+## 0.13.0
 
 ### Added
 
@@ -30,6 +30,11 @@ All notable changes to Vertebra are documented on this page.
 - Added `MCPTaskStore.add_status_listener` and `remove_status_listener`, wired into `MCPCore` to call `SubscriptionHandlers.notify_task_updated` on created and committed task records (`subscriptions/listen` accepts `taskIds` only when no polling-only `TasksBinding` is registered). Added `KVACPSessionIndex(max_sessions=4096)` with bounded oldest-first pruning (up to `min(len(unique_ids), max(64, overflow * 8))` probes per insert), `WorkflowEngine(max_live_states=1024)`, `QueueEventLog.aclose()`, and Rust-only `vertebra_storage::signing::clear_rsa_key_cache()` with a 15-minute key cache TTL ([#627](https://github.com/cofin/vertebra/pull/627)).
 - Added host, platform, architecture, Python version, `rustc` version, and build profile fields to `BaselineRecord` in `tools.benchmarks.baseline`. Also added optional `manifest.json` supplemental inventories, `--allow-unbaselined`, and `-dirty` commit suffixes in `get_git_commit` ([#627](https://github.com/cofin/vertebra/pull/627)).
 - Added `__iter__` and `__next__` declarations on `SyncBigQueryCursor`, `SyncMSSQLCursor`, `SyncMySQLCursor`, and `SyncPostgresCursor` stubs, and aligned `SyncMSSQLCursor.__exit__` and `SyncSybaseCursor.__exit__` to return `bool` ([#627](https://github.com/cofin/vertebra/pull/627)).
+- Upgraded onefile and Tauri sidecar packaging to `vacpack>=0.2.0` (`OnefileConfig`, `OnefileBuilder.download(...)`, `PackConfig.with_overrides` forwarding, `.tar.zst` and `.tar.gz` extraction in `OnefileBuilder.extract_to`, `linux-amd64-musl`/`macos-amd64`/`darwin-amd64` target aliases, `PackagingPlugin` `libpython` verification, and 10 `vtb build` flags including `--compression`, `--compression-level`, `--python-size`, `--min-macos`, `--lockfile`, `--no-lock`, `--extra`, `--all-extras`, `--group`, and `--cache-dir`).
+- Added MCP `2025-11-25` protocol negotiation and Tasks support (`ToolSpec.task_support`, `params.task`, `tasks/result`, cancel-before-attach race protection in `MCPCore.start_tool_task`, inline proxied calls, and long-read `tasks/result` handling in `MCPStreamableHttpClient` and `run_stdio_http_bridge`).
+- Added opaque OAuth 2.0 `TokenInfoVerifier`, `TokenInfoIdentitySource`, ordered `CompositeIdentitySource`, and `raw_path` forwarding in `resolve_caller_identity` and `request_context` for `RequestPathAudience` on MCP and A2A mounts.
+- Added `MCPSkillsConfig.exclude_skills`, bounded `export_skill_zips` (`vtb ai export --target skills`), `vtb schema --type mcp --max-spec-bytes`, and `ClassifierTruncationError` with `thought_tokens` and `finish_reason` on `ClassifierResponse` and `LLMClassifier`.
+- Added shared-URL dual-version A2A `0.3.0` and `1.0` serving on JSON-RPC and HTTP+JSON routes (`A2AHttpHandler`, `V03CompatDispatcher`, `A2ABindingsConfig` `OpenTelemetryPlugin` wiring, dual Agent Cards, `A2A-Extensions` and `X-A2A-Extensions` headers, and Litestar dual-route mounting), raised the `a2a-sdk[signing]` floor to `>=1.4.1`, and added outbound `0.3.0`/`1.0` auto-detection with HTTP+JSON `0.3.0` support in `A2AClient` and `a2a_to_tools`.
 
 ### Removed
 

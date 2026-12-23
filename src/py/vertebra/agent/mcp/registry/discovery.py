@@ -114,6 +114,11 @@ def register_route_handler_into(registry: "ToolRegistry", handler: Any, *, opt: 
         resolved_title = options.get("mcp_title") or opt_tool_dict.get("title") or meta_dict.get("title") or ""
         raw_tool_meta = options.get("mcp_meta") or opt_tool_dict.get("meta") or meta_dict.get("meta")
         resolved_tool_meta = dict(raw_tool_meta) if isinstance(raw_tool_meta, Mapping) else None
+        resolved_task_support = options.get("mcp_task_support")
+        if resolved_task_support is None:
+            resolved_task_support = opt_tool_dict.get("task_support")
+        if resolved_task_support is None:
+            resolved_task_support = meta_dict.get("task_support")
         registry.register_tool(
             Tool(
                 fn,
@@ -125,6 +130,7 @@ def register_route_handler_into(registry: "ToolRegistry", handler: Any, *, opt: 
                 webmcp=resolved_webmcp,
                 annotations=merged_annotations,
                 meta=resolved_tool_meta,
+                task_support=resolved_task_support,
             )
         )
 

@@ -260,3 +260,34 @@ def test_registry_annotation_precedence_config_toggle_and_recursive_routers() ->
         "destructiveHint": False,
         "idempotentHint": True,
     }
+
+
+def test_mcp_tool_task_support_metadata_validation_and_etag() -> None:
+    """@mcp_tool validates task_support eagerly and ToolRegistry.etag tracks task_support changes."""
+
+    @mcp_tool(name="long_job", task_support="optional")
+    def long_job(payload: str) -> str:
+        return payload
+
+    long_job_any: Any = long_job
+    assert long_job_any._mcp_tool_meta["task_support"] == "optional"
+
+    invalid_mode: Any = "bad"
+    with pytest.raises(ValueError, match="task_support"):
+        mcp_tool(name="bad_job", task_support=invalid_mode)
+
+    def sample(payload: str) -> str:
+        return payload
+
+    reg = ToolRegistry()
+    reg.register_tool(tool(name="job", task_support=None)(sample))
+    etag_none = reg.etag()
+
+    reg.register_tool(tool(name="job", task_support="optional")(sample))
+    etag_optional = reg.etag()
+    assert etag_optional != etag_none
+
+    reg.register_tool(tool(name="job", task_support="required")(sample))
+    etag_required = reg.etag()
+    assert etag_required != etag_optional
+    assert etag_required != etag_none

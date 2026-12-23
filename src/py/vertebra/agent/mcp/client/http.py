@@ -94,6 +94,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         "_mode",
         "_on_notification",
         "_owned_client",
+        "_owned_long_read_client",
         "_progress_handler",
         "_server_capabilities",
         "_session_mode",
@@ -172,6 +173,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         self.session_id = session_id if self._session_mode else None
         self._client = client
         self._owned_client: AsyncHttpClient | None = None
+        self._owned_long_read_client: AsyncHttpClient | None = None
         self._allowed_hosts = tuple(allowed_hosts) if allowed_hosts is not None else ()
         self._allow_private_addresses = bool(allow_private_addresses)
         self._client_info = (
@@ -246,8 +248,13 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
             await self._end_session()
         finally:
             owned, self._owned_client = self._owned_client, None
-            if owned is not None:
-                owned.close()
+            owned_long_read, self._owned_long_read_client = self._owned_long_read_client, None
+            try:
+                if owned is not None:
+                    owned.close()
+            finally:
+                if owned_long_read is not None:
+                    owned_long_read.close()
 
     async def start_get_sse_listener(self) -> None:
         """Open the background ``GET`` SSE notification and server-request listener for an active session."""
@@ -284,11 +291,21 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         _meta: dict[str, Any] | None = None,
         *,
         input_schema: Mapping[str, Any] | None = None,
+        task: bool | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Execute a named remote tool."""
+        """Execute a named remote tool, optionally requesting asynchronous task creation."""
         if input_schema is not None:
             self._tool_headers[name] = compile_mcp_parameter_headers(input_schema)
-        return await super().call_tool(name, arguments, _meta)
+        if task is None or task is False:
+            return await super().call_tool(name, arguments, _meta)
+        params: dict[str, Any] = {
+            "name": name,
+            "arguments": arguments or {},
+            "task": {} if task is True else dict(task),
+        }
+        if _meta is not None:
+            params["_meta"] = dict(_meta)
+        return await self.call("tools/call", params)
 
     async def subscriptions_listen(
         self,
@@ -416,6 +433,25 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         """Get the structured state of an MCP task."""
         return self._task_record(await self.call("tasks/get", {"taskId": task_id}))
 
+    async def get_task_result(self, task_id: str, *, timeout_s: float | None = None) -> dict[str, Any]:
+        """Await the terminal result of an MCP task via ``tasks/result``."""
+        validated_timeout = require_positive_finite(timeout_s, "timeout_s") if timeout_s is not None else None
+        params = {"taskId": task_id}
+        if validated_timeout is not None:
+            async with fail_after(validated_timeout):
+                async with fail_after(min(self.timeout_s, validated_timeout)):
+                    await self._prepare()
+                return await self._call_ready(
+                    "tasks/result",
+                    params,
+                    None,
+                    False,
+                    use_long_read=validated_timeout > self.timeout_s,
+                )
+        async with fail_after(self.timeout_s):
+            await self._prepare()
+        return await self._call_ready("tasks/result", params, None, False, use_long_read=True)
+
     async def update_task(self, task_id: str, input_responses: dict[str, Any]) -> dict[str, Any]:
         """Submit task input and return the server acknowledgement."""
         if self._mode == "auto" and not self._connected:
@@ -443,8 +479,12 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
                     if outstanding:
                         await self.update_task(task_id, await self._resolve_inputs(outstanding, dict(task)))
                         submitted.update(outstanding)
-                interval = task.get("pollIntervalMs")
-                await asyncio.sleep(max(0.001, interval / 1000) if type(interval) is int and interval >= 0 else 0.25)
+                raw_interval = task.get("pollIntervalMs")
+                if raw_interval is None:
+                    raw_interval = task.get("pollInterval")
+                await asyncio.sleep(
+                    max(0.001, raw_interval / 1000) if type(raw_interval) is int and raw_interval >= 0 else 0.25
+                )
 
     async def _transport_rpc(
         self,
@@ -524,6 +564,19 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
             )
         return self._owned_client
 
+    def _long_read_http_client(self) -> AsyncHttpClient:
+        """Return the injected client or a lazily created owned client for long-read responses."""
+        if self._client is not None:
+            return self._client
+        if self._owned_long_read_client is None:
+            self._owned_long_read_client = AsyncHttpClient(
+                connect_timeout_s=self.timeout_s,
+                read_timeout_s=86_400.0,
+                follow_redirects=False,
+                address_policy="any" if self._allow_private_addresses else "public",
+            )
+        return self._owned_long_read_client
+
     async def _invoke_transport(self, method: str, headers: dict[str, str], body: bytes) -> Any:
         assert self.transport is not None
         if self._transport_accepts_method:
@@ -541,6 +594,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         req_id: str | int | None,
         *,
         handshake: bool = False,
+        use_long_read: bool = False,
     ) -> tuple[dict[str, Any], str | None]:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params}
         if req_id is not None:
@@ -548,7 +602,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         version = None if handshake else self.protocol_version
         token = await self._current_bearer_token()
         headers = mcp_request_headers(payload, protocol_version=version, session_id=self.session_id, bearer_token=token)
-        if not self._session_mode:
+        if not self._session_mode and not handshake and self.protocol_version == MCP_PROTOCOL_VERSION:
             if "_meta" in params and not isinstance(params["_meta"], dict):
                 raise ValueError("MCP request metadata must be an object")
             meta = stateless_request_meta(
@@ -571,7 +625,8 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
             status, response_headers, content = raw if isinstance(raw, tuple) else (200, {}, raw)
             result = await self._read(content, status, response_headers, req_id)
             return result, _header(response_headers, "mcp-session-id")
-        return await self._request_stream(self._http_client(), headers, body, req_id)
+        http_client = self._long_read_http_client() if use_long_read else self._http_client()
+        return await self._request_stream(http_client, headers, body, req_id)
 
     def _wire_headers(self, protocol_headers: dict[str, str]) -> dict[str, str]:
         names = {key.lower() for key in protocol_headers}
@@ -865,6 +920,8 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         base: dict[str, Any],
         req_id: str | int | None,
         drive_inputs: bool,
+        *,
+        use_long_read: bool = False,
     ) -> dict[str, Any]:
         params = base
         refreshed_schema = False
@@ -873,7 +930,10 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
             sent_session_id = self.session_id
             try:
                 result, _ = await self._exchange(
-                    method, params, req_id if attempt == 0 and req_id is not None else secrets.token_hex(8)
+                    method,
+                    params,
+                    req_id if attempt == 0 and req_id is not None else secrets.token_hex(8),
+                    use_long_read=use_long_read,
                 )
             except MCPClientError as error:
                 if (
@@ -886,13 +946,13 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
                     reinitialized_session = True
                     async with self._start_lock:
                         await self._reinitialize_session(sent_session_id)
-                    result, _ = await self._exchange(method, params, secrets.token_hex(8))
+                    result, _ = await self._exchange(method, params, secrets.token_hex(8), use_long_read=use_long_read)
                 elif (
                     not self._session_mode and method == "tools/call" and error.code == -32020 and not refreshed_schema
                 ):
                     refreshed_schema = True
                     await self._refresh_tool(base.get("name"))
-                    result, _ = await self._exchange(method, params, secrets.token_hex(8))
+                    result, _ = await self._exchange(method, params, secrets.token_hex(8), use_long_read=use_long_read)
                 else:
                     raise
             kind = result.get("resultType", "complete")

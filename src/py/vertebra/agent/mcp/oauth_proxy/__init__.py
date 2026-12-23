@@ -14,9 +14,15 @@ from vertebra.agent.mcp.oauth_proxy.models import (
 )
 from vertebra.agent.mcp.oauth_proxy.oidc import OIDCProxy
 from vertebra.agent.mcp.oauth_proxy.proxy import OAuthProxy
-from vertebra.agent.mcp.oauth_proxy.verifiers import IntrospectionTokenVerifier, OAuthPKCETokenProvider
+from vertebra.agent.mcp.oauth_proxy.verifiers import (
+    DEFAULT_GOOGLE_TOKENINFO_ENDPOINT,
+    IntrospectionTokenVerifier,
+    OAuthPKCETokenProvider,
+    TokenInfoVerifier,
+)
 
 __all__ = (
+    "DEFAULT_GOOGLE_TOKENINFO_ENDPOINT",
     "PKCE_METHOD_S256",
     "IntrospectionTokenVerifier",
     "OAuthPKCETokenProvider",
@@ -28,6 +34,7 @@ __all__ = (
     "OIDCProxyConfig",
     "PKCEAuthorizationRequest",
     "RegisteredOAuthClient",
+    "TokenInfoVerifier",
     "derive_pkce_challenge",
     "generate_pkce_verifier",
     "verify_pkce_s256",

@@ -1,13 +1,19 @@
 """Unit tests for Vertebra litestar-mcp integration."""
 
+import asyncio
 import hashlib
+import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import jwt
 import litestar_mcp
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
+from jwt.algorithms import ECAlgorithm
 from litestar import Litestar, get
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.testing import TestClient
@@ -16,6 +22,9 @@ from litestar_mcp import MCPSkillsConfig as LitestarMCPSkillsConfig
 from litestar_queues import QueuePlugin, WorkerConfig
 
 from tests.async_helpers import sleep_forever
+from vertebra.agent.core.context import AgentContext, CallerIdentity
+from vertebra.agent.core.identity import IAP_ASSERTION_HEADER, IAP_ISSUER, IapIdentitySource
+from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.extensions.litestar.mcp import (
@@ -27,6 +36,7 @@ from vertebra.extensions.litestar.mcp import (
 )
 from vertebra.extensions.litestar.queues import DITaskDependencyProvider, create_shm_queue_config
 from vertebra.framework.di import DIRegistry
+from vertebra.framework.security import RequestPathAudience
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
@@ -435,34 +445,61 @@ def test_same_path_discovery_uses_filtered_upstream_catalog() -> None:
 
 
 def test_litestar_mounts_configured_native_a2a_json_rpc_rest_and_streaming() -> None:
-    """Exercise the shared Vertebra A2A binding on the Litestar HTTP stack."""
+    """Exercise dual-version 0.3.0/1.0 A2A bindings, signing, streaming, and extensions on Litestar."""
+    from a2a.client.card_resolver import parse_agent_card
     from a2a.types import a2a_pb2 as wire
     from a2a.utils.signing import create_signature_verifier
-    from google.protobuf.json_format import ParseDict
 
     from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, AgentCard
     from vertebra.agent.a2a.signing import create_a2a_card_signer
 
+    class TokenIdentity:
+        def resolve(self, request: Any) -> CallerIdentity | None:
+            if request.headers.get("authorization") == "Bearer test-token-placeholder":
+                return CallerIdentity(user_id="litestar-tester", auth_scheme="jwt")
+            return None
+
     key = b"A Litestar fixture signing key with sufficient length"
+    ext_a = "https://ext.example.test/a"
+    ext_b = "https://ext.example.test/b"
     agent = AgentPlugin(
         AgentPluginConfig(
+            identity_source=TokenIdentity(),
             mcp=None,
             a2a=A2AConfig(
                 path="/agent-rpc",
                 agent_card_path="/agent-discovery",
                 base_url="https://native.example.test",
                 agent_card=AgentCard(name="Native"),
+                extended_card=AgentCard(name="Native Extended"),
             ),
             a2a_bindings=A2ABindingsConfig(
-                http_json_path="/agent-rest", card_signer=create_a2a_card_signer(key, algorithm="HS256", key_id="test")
+                http_json_path="/agent-rest",
+                card_template=wire.AgentCard(
+                    capabilities=wire.AgentCapabilities(
+                        extensions=[wire.AgentExtension(uri=ext_a), wire.AgentExtension(uri=ext_b)]
+                    )
+                ),
+                card_signer=create_a2a_card_signer(key, algorithm="HS256", key_id="test"),
             ),
         )
     )
-    with TestClient(app=Litestar(plugins=[agent])) as client:
+    app = Litestar(plugins=[agent])
+    with TestClient(app=app) as client:
         card = client.get("/agent-discovery", headers={"Forwarded": "host=spoofed.example.test;proto=https"})
         assert card.status_code == 200
-        assert [item["protocolBinding"] for item in card.json()["supportedInterfaces"]] == ["JSONRPC", "HTTP+JSON"]
-        signed = ParseDict(card.json(), wire.AgentCard())
+        card_json = card.json()
+        assert [(item["protocolBinding"], item["protocolVersion"]) for item in card_json["supportedInterfaces"]] == [
+            ("JSONRPC", "1.0"),
+            ("HTTP+JSON", "1.0"),
+            ("JSONRPC", "0.3.0"),
+            ("HTTP+JSON", "0.3.0"),
+        ]
+        assert card_json["protocolVersion"] == "0.3.0"
+        assert card_json["url"] == "https://native.example.test/agent-rpc"
+        assert card_json["preferredTransport"] == "JSONRPC"
+        assert card_json["additionalInterfaces"]
+        signed = parse_agent_card(dict(card_json))
         assert signed.supported_interfaces[0].url == "https://native.example.test/agent-rpc"
         create_signature_verifier(lambda *_: key, ["HS256"])(signed)
         assert client.get("/agent-discovery", headers={"If-None-Match": card.headers["ETag"]}).status_code == 304
@@ -490,6 +527,127 @@ def test_litestar_mounts_configured_native_a2a_json_rpc_rest_and_streaming() -> 
             decode_json(line.removeprefix("data: ")) for line in stream.text.splitlines() if line.startswith("data: ")
         ]
         assert frames[-1]["result"]["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED"
+
+        v03_msg = {"message": {"role": "user", "messageId": "v03-rpc", "parts": [{"kind": "text", "text": "hi"}]}}
+        v03_rpc = client.post(
+            "/agent-rpc",
+            json={"jsonrpc": "2.0", "id": 4, "method": "message/send", "params": v03_msg},
+        )
+        assert v03_rpc.status_code == 200
+        assert v03_rpc.headers["A2A-Version"] == "0.3"
+        v03_ext_absent = client.post(
+            "/agent-rpc",
+            json={"jsonrpc": "2.0", "id": 5, "method": "agent/getAuthenticatedExtendedCard"},
+            headers={"Authorization": "Bearer test-token-placeholder"},
+        )
+        assert v03_ext_absent.status_code == 200
+        assert v03_ext_absent.headers["A2A-Version"] == "0.3"
+        assert v03_ext_absent.json()["result"]["name"] == "Native Extended"
+        v03_ext_explicit = client.post(
+            "/agent-rpc",
+            json={"jsonrpc": "2.0", "id": 6, "method": "agent/getAuthenticatedExtendedCard"},
+            headers={"A2A-Version": "0.3", "Authorization": "Bearer test-token-placeholder"},
+        )
+        assert v03_ext_explicit.status_code == 200
+        assert v03_ext_explicit.headers["A2A-Version"] == "0.3"
+        assert v03_ext_explicit.json()["result"]["name"] == "Native Extended"
+
+        v03_headers = {"A2A-Version": "0.3"}
+        v03_rest_msg = {"request": {"role": "ROLE_USER", "messageId": "v03-rest", "content": [{"text": "hello"}]}}
+        v03_sent = client.post("/agent-rest/v1/message:send", json=v03_rest_msg, headers=v03_headers)
+        assert v03_sent.status_code == 200
+        assert v03_sent.headers["A2A-Version"] == "0.3"
+        v03_task_id = v03_sent.json()["task"]["id"]
+        v03_get = client.get(f"/agent-rest/v1/tasks/{v03_task_id}", headers=v03_headers)
+        assert v03_get.status_code == 200
+        assert v03_get.headers["A2A-Version"] == "0.3"
+        assert v03_get.json()["id"] == v03_task_id
+        v03_stream = client.post(
+            "/agent-rest/v1/message:stream",
+            json={"request": {**v03_rest_msg["request"], "messageId": "v03-stream"}},
+            headers=v03_headers,
+        )
+        assert v03_stream.status_code == 200
+        assert v03_stream.headers["A2A-Version"] == "0.3"
+        assert v03_stream.headers["Content-Type"].startswith("text/event-stream")
+        v03_frames = [
+            decode_json(line.removeprefix("data: "))
+            for line in v03_stream.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert v03_frames
+        assert v03_frames[-1]["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED"
+        v03_card = client.get(
+            "/agent-rest/v1/card",
+            headers={**v03_headers, "Authorization": "Bearer test-token-placeholder"},
+        )
+        assert v03_card.status_code == 200
+        assert v03_card.headers["A2A-Version"] == "0.3"
+        assert v03_card.json()["name"] == "Native Extended"
+        assert v03_card.json()["protocolVersion"] == "0.3.0"
+
+        ext_resp = client.post(
+            "/agent-rpc",
+            json={"jsonrpc": "2.0", "id": 7, "method": "SendMessage", "params": message},
+            headers=[("A2A-Version", "1.0"), ("X-A2A-Extensions", ext_b), ("X-A2A-Extensions", ext_a)],
+        )
+        assert ext_resp.status_code == 200
+        assert ext_resp.headers["A2A-Extensions"] == f"{ext_a}, {ext_b}"
+        assert ext_resp.headers["X-A2A-Extensions"] == f"{ext_a}, {ext_b}"
+
+        raw_body = json.dumps({"jsonrpc": "2.0", "id": 8, "method": "SendMessage", "params": message}).encode()
+
+        async def call_raw(raw_headers: list[tuple[bytes, bytes]]) -> tuple[int, dict[str, str], bytes]:
+            sent: list[dict[str, Any]] = []
+            delivered = False
+
+            async def receive() -> dict[str, Any]:
+                nonlocal delivered
+                if delivered:
+                    return {"type": "http.disconnect"}
+                delivered = True
+                return {"type": "http.request", "body": raw_body, "more_body": False}
+
+            async def send(event: dict[str, Any]) -> None:
+                sent.append(event)
+
+            scope: dict[str, Any] = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "https",
+                "path": "/agent-rpc",
+                "raw_path": b"/agent-rpc",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json"), *raw_headers],
+                "server": ("native.example.test", 443),
+            }
+            await cast("Any", app)(scope, receive, send)
+            start = next(event for event in sent if event["type"] == "http.response.start")
+            body = b"".join(event.get("body", b"") for event in sent if event["type"] == "http.response.body")
+            resp_headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in start["headers"]}
+            return int(start["status"]), resp_headers, body
+
+        dup_ext_status, dup_ext_headers, _ = asyncio.run(
+            call_raw(
+                [
+                    (b"a2a-version", b"1.0"),
+                    (b"x-a2a-extensions", ext_b.encode()),
+                    (b"x-a2a-extensions", ext_a.encode()),
+                ]
+            )
+        )
+        assert dup_ext_status == 200
+        assert dup_ext_headers["a2a-extensions"] == f"{ext_a}, {ext_b}"
+        assert dup_ext_headers["x-a2a-extensions"] == f"{ext_a}, {ext_b}"
+
+        dup_ver_status, _, dup_ver_body = asyncio.run(call_raw([(b"a2a-version", b"0.3"), (b"a2a-version", b"1.0")]))
+        assert dup_ver_status == 200
+        dup_ver_error = decode_json(dup_ver_body)["error"]
+        assert dup_ver_error["code"] == -32009
+        assert dup_ver_error["data"][0]["reason"] == "VERSION_NOT_SUPPORTED"
+
         canceled = client.post(f"/agent-rest/tasks/{task_id}:cancel", headers=headers)
         assert canceled.status_code == 400
         assert canceled.json()["error"]["details"][0]["reason"] == "TASK_NOT_CANCELABLE"
@@ -509,6 +667,50 @@ def test_litestar_mounts_configured_native_a2a_json_rpc_rest_and_streaming() -> 
         stopped = client.post(f"/agent-rest/tasks/{active_id}:cancel", headers=headers)
         assert stopped.status_code == 200
         assert stopped.json()["status"]["state"] == "TASK_STATE_CANCELED"
+
+
+@pytest.mark.parametrize(
+    ("conflict_path", "http_method"),
+    [
+        ("/rest/v1/message:send", "POST"),
+        ("/rest/v1/tasks/{id:str}", "GET"),
+        ("/rest/v1/card", "GET"),
+    ],
+    ids=["v1-message-send", "v1-tasks-renamed-param", "v1-card"],
+)
+def test_litestar_a2a_rejects_v03_rest_route_collisions(
+    conflict_path: str, http_method: Literal["GET", "POST"]
+) -> None:
+    """Placeholder-normalized collision checks reject user routes overlapping A2A 0.3 /v1 paths."""
+    from litestar import route
+
+    from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, AgentCard
+
+    if "{id:str}" in conflict_path:
+
+        @route(conflict_path, http_method=http_method)
+        async def conflict(id: str) -> dict[str, str]:
+            return {"id": id}
+    else:
+
+        @route(conflict_path, http_method=http_method)
+        async def conflict() -> dict[str, str]:
+            return {"ok": "true"}
+
+    agent = AgentPlugin(
+        AgentPluginConfig(
+            mcp=None,
+            a2a=A2AConfig(
+                path="/rpc",
+                agent_card_path="/card",
+                base_url="https://native.example.test",
+                agent_card=AgentCard(name="Native"),
+            ),
+            a2a_bindings=A2ABindingsConfig(http_json_path="/rest"),
+        )
+    )
+    with pytest.raises(ValueError, match="A2A route collision:"):
+        Litestar(route_handlers=[conflict], plugins=[agent])
 
 
 def test_explicit_litestar_a2a_mount_accepts_sdk_handler_and_keeps_guards(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -688,3 +890,103 @@ def test_create_mcp_plugin_rejects_config_and_task_executor_together() -> None:
             config=LitestarMCPConfig(name="Explicit Config MCP", tasks=False),
             task_executor="in_process",
         )
+
+
+@pytest.mark.parametrize("empty_raw_path", [False, True])
+def test_litestar_mcp_and_a2a_forward_raw_path_for_iap_audience(empty_raw_path: bool) -> None:
+    """Litestar-mounted MCP and A2A endpoints forward raw_path (falling back on empty bytes) to IAP."""
+    from vertebra.agent.a2a import A2AConfig, AgentCard
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    public_jwk = json.loads(ECAlgorithm.to_jwk(key.public_key()))
+    public_jwk["kid"] = "iap-litestar-1"
+    now = int(time.time())
+
+    def _token(aud: str) -> str:
+        return jwt.encode(
+            {
+                "iss": IAP_ISSUER,
+                "aud": aud,
+                "sub": "accounts.google.com:77",
+                "email": "litestar@example.com",
+                "iat": now - 10,
+                "exp": now + 300,
+            },
+            key,
+            algorithm="ES256",
+            headers={"kid": "iap-litestar-1"},
+        )
+
+    iap_source = IapIdentitySource(
+        audience=RequestPathAudience("https://svc.example.com"),
+        jwks={"keys": [public_jwk]},
+    )
+    plugin = AgentPlugin(
+        AgentPluginConfig(
+            identity_source=iap_source,
+            mcp=MCPConfig(path="/mcp", trust_proxy_identity=True, identity_source=iap_source),
+            a2a=A2AConfig(path="/rpc", agent_card_path="/card", agent_card=AgentCard(name="IapLitestar")),
+        )
+    )
+
+    @tool(name="whoami")
+    def whoami(context: AgentContext) -> str:
+        return f"{context.identity.user_id}|{context.identity.auth_scheme}"
+
+    assert plugin.mcp_service is not None
+    plugin.mcp_service.registry.register_tool(whoami)
+
+    app = Litestar(plugins=[plugin])
+    target_app: Any = app
+    if empty_raw_path:
+
+        async def _blank_raw_path(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            patched = {**scope, "raw_path": b""} if scope.get("type") == "http" else scope
+            await app(cast("Any", patched), receive, send)
+
+        target_app = _blank_raw_path
+
+    mcp_call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}}
+    with TestClient(app=target_app) as client:
+        ok_mcp = client.post(
+            "/mcp",
+            json=mcp_call,
+            headers={
+                "mcp-protocol-version": "2025-11-25",
+                IAP_ASSERTION_HEADER: _token("https://svc.example.com/mcp"),
+            },
+        )
+        assert ok_mcp.status_code == 200
+        assert ok_mcp.json()["result"]["content"][0]["text"] == "accounts.google.com:77|iap"
+
+        bad_mcp = client.post(
+            "/mcp",
+            json=mcp_call,
+            headers={
+                "mcp-protocol-version": "2025-11-25",
+                IAP_ASSERTION_HEADER: _token("https://svc.example.com/other"),
+            },
+        )
+        assert bad_mcp.status_code == 200
+        assert bad_mcp.json()["result"]["content"][0]["text"] == "None|anonymous"
+
+        a2a_headers = {"A2A-Version": "1.0", IAP_ASSERTION_HEADER: _token("https://svc.example.com/rpc")}
+        bad_a2a_headers = {"A2A-Version": "1.0", IAP_ASSERTION_HEADER: _token("https://svc.example.com/other")}
+        send_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "SendMessage",
+            "params": {"message": {"role": "ROLE_USER", "messageId": "m-iap", "parts": [{"text": "hello"}]}},
+        }
+        created = client.post("/rpc", json=send_payload, headers=a2a_headers)
+        assert created.status_code == 200
+        task_id = created.json()["result"]["task"]["id"]
+
+        get_payload = {"jsonrpc": "2.0", "id": 2, "method": "GetTask", "params": {"id": task_id}}
+        ok_get = client.post("/rpc", json=get_payload, headers=a2a_headers)
+        assert ok_get.status_code == 200
+        assert ok_get.json()["result"]["id"] == task_id
+
+        bad_get = client.post("/rpc", json=get_payload, headers=bad_a2a_headers)
+        assert bad_get.status_code == 200
+        assert "error" in bad_get.json()

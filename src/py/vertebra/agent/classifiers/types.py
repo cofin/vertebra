@@ -20,6 +20,7 @@ __all__ = (
     "ClassifierInput",
     "ClassifierInputPart",
     "ClassifierResponse",
+    "ClassifierTruncationError",
     "Question",
     "RefusalAnswer",
     "Score",
@@ -45,6 +46,28 @@ class ClassifierError(VertebraError):
         self.status_code = status_code
         self.code = code
         self.provider = provider
+
+
+class ClassifierTruncationError(ClassifierError):
+    """Error raised when a classifier response is truncated by token limits."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        finish_reason: str,
+        thought_tokens: int = 0,
+        usage: GenAiUsage | None = None,
+        raw_text: str = "",
+        model: str | None = None,
+        code: str = "max_tokens",
+    ) -> None:
+        super().__init__(message, code=code)
+        self.finish_reason = finish_reason
+        self.thought_tokens = thought_tokens
+        self.usage = usage
+        self.raw_text = raw_text
+        self.model = model
 
 
 class ClassifierInputPart(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -255,6 +278,10 @@ class ClassifierResponse(msgspec.Struct, frozen=True, kw_only=True):
     """Token consumption metrics for the classification call."""
     raw_response: dict[str, Any] | None = None
     """Optional decoded raw payload from the underlying backend."""
+    thought_tokens: int = 0
+    """Reasoning token count reported by the classifier backend."""
+    finish_reason: str | None = None
+    """Provider terminal finish reason reported for the classification call."""
 
 
 def validate_questions(

@@ -171,7 +171,7 @@ def test_packaging_plugin_ignores_non_vertebra_python_versions(tmp_path: Path) -
 
 
 def test_packaging_plugin_excludes_src_tauri_and_in_project_outputs(tmp_path: Path) -> None:
-    """PackagingPlugin excludes src-tauri/ and any configured in-project output/archive/directory paths."""
+    """PackagingPlugin excludes src-tauri/ and configured in-project outputs, lockfile, and cache dirs."""
     project = tmp_path / "tauri_app"
     project.mkdir()
     (project / "app.py").write_text("def main() -> int:\n    return 0\n", encoding="utf-8")
@@ -185,6 +185,14 @@ def test_packaging_plugin_excludes_src_tauri_and_in_project_outputs(tmp_path: Pa
     in_project_dir = project / "staged-out"
     in_project_dir.mkdir()
     (in_project_dir / "old.txt").write_text("stale", encoding="utf-8")
+    in_project_lockfile = project / "uv.lock"
+    in_project_lockfile.write_text("version = 1\n", encoding="utf-8")
+    in_project_cache = project / ".vacpack-cache"
+    in_project_cache.mkdir()
+    (in_project_cache / "entry.bin").write_bytes(b"cached")
+    in_project_py_cache = project / ".python-cache"
+    in_project_py_cache.mkdir()
+    (in_project_py_cache / "python.tar.gz").write_bytes(b"py-cached")
 
     staging = tmp_path / "staging"
     target = TargetSpec.resolve("linux-x64")
@@ -192,10 +200,12 @@ def test_packaging_plugin_excludes_src_tauri_and_in_project_outputs(tmp_path: Pa
         name="tauri-app",
         script="__main__.py",
         target=target,
-        python=PythonConfig(version="3.12"),
+        python=PythonConfig(version="3.12", cache_dir=in_project_py_cache),
         output=in_project_output,
         archive=in_project_archive,
         directory=in_project_dir,
+        lockfile=in_project_lockfile,
+        cache_dir=in_project_cache,
     )
     ctx = PackContext(config=cfg, target=target, work_dir=tmp_path, staging_dir=staging)
 
@@ -206,3 +216,102 @@ def test_packaging_plugin_excludes_src_tauri_and_in_project_outputs(tmp_path: Pa
     assert not (staging / "app" / "custom-bin").exists()
     assert not (staging / "app" / "bundle.tar.gz").exists()
     assert not (staging / "app" / "staged-out").exists()
+    assert not (staging / "app" / "uv.lock").exists()
+    assert not (staging / "app" / ".vacpack-cache").exists()
+    assert not (staging / "app" / ".python-cache").exists()
+
+
+@pytest.mark.parametrize(
+    ("target_alias", "server_bytes", "tool_name", "tool_output", "lib_name"),
+    [
+        (
+            "darwin-arm64",
+            b"\xcf\xfa\xed\xfe" + b"\x00" * 32,
+            "otool",
+            "server:\n\t/opt/homebrew/lib/libpython3.12.dylib (compatibility version 3.12.0)\n",
+            "libpython3.12.dylib",
+        ),
+        (
+            "linux-x86_64",
+            b"\x7fELF" + b"\x00" * 32,
+            "readelf",
+            " 0x0000000000000001 (NEEDED)             Shared library: [libpython3.12.so.1.0]\n",
+            "libpython3.12.so.1.0",
+        ),
+    ],
+)
+@pytest.mark.parametrize("lib_state", ["present", "missing_file", "missing_lib_dir"])
+def test_packaging_plugin_minimal_libpython_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_alias: str,
+    server_bytes: bytes,
+    tool_name: str,
+    tool_output: str,
+    lib_name: str,
+    lib_state: str,
+) -> None:
+    """With python_size='minimal', staging retains linked libpython or raises ValueError when absent."""
+    server_bin = tmp_path / "vertebra-server"
+    server_bin.write_bytes(server_bytes)
+    staging = tmp_path / "staging"
+    python_dir = staging / "python"
+    python_dir.mkdir(parents=True)
+    if lib_state in {"present", "missing_file"}:
+        lib_dir = python_dir / "lib"
+        lib_dir.mkdir(parents=True)
+        if lib_state == "present":
+            (lib_dir / lib_name).write_bytes(b"libpython")
+
+    def _fake_run(cmd: list[str], label: str) -> str:
+        _ = label
+        if cmd[0] == tool_name:
+            return tool_output
+        return ""
+
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(plugin_mod, "_run_checked", _fake_run)
+
+    target = TargetSpec.resolve("darwin-arm64" if target_alias == "darwin-arm64" else "linux-x64")
+    cfg = PackConfig(
+        name="demo",
+        script="__main__.py",
+        target=target,
+        python=PythonConfig(version="3.12", size="minimal"),
+    )
+    ctx = PackContext(config=cfg, target=target, work_dir=tmp_path, staging_dir=staging)
+    plugin = PackagingPlugin(server_binary=server_bin)
+
+    if lib_state == "present":
+        plugin.after_stage(ctx)
+        assert (staging / "bin" / "vertebra-server").is_file()
+    else:
+        with pytest.raises(ValueError, match=f"links {lib_name}, which is missing from"):
+            plugin.after_stage(ctx)
+
+
+def test_packaging_plugin_ignores_non_native_server_stub_on_linux(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shell-script server stubs on Linux skip ELF readelf inspection without raising."""
+    server_bin = tmp_path / "vertebra-server"
+    server_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+    staging = tmp_path / "staging"
+    (staging / "python").mkdir(parents=True)
+
+    def _unexpected_run(cmd: list[str], label: str) -> str:
+        raise AssertionError(f"Unexpected command {cmd} ({label})")
+
+    monkeypatch.setattr(plugin_mod, "_run_checked", _unexpected_run)
+
+    target = TargetSpec.resolve("linux-x64")
+    cfg = PackConfig(
+        name="demo",
+        script="__main__.py",
+        target=target,
+        python=PythonConfig(version="3.12", size="minimal"),
+    )
+    ctx = PackContext(config=cfg, target=target, work_dir=tmp_path, staging_dir=staging)
+    PackagingPlugin(server_binary=server_bin).after_stage(ctx)
+    assert (staging / "bin" / "vertebra-server").is_file()

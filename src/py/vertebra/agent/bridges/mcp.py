@@ -474,8 +474,10 @@ def _http_transport(url: str | None, get_client: Callable[[], AsyncHttpRequester
 
 
 def _official_codec() -> tuple[Any, Any]:
-    sdk = ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", install_package="a2a-sdk[signing]")
-    json_format = ensure_module("google.protobuf.json_format", package="a2a-sdk", install_package="a2a-sdk[signing]")
+    sdk = ensure_module("vertebra.agent.a2a.sdk", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1")
+    json_format = ensure_module(
+        "google.protobuf.json_format", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1"
+    )
     return sdk, json_format
 
 

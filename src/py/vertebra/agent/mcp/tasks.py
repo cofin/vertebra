@@ -287,18 +287,26 @@ class MCPTaskStore:
         self,
         task_id: str,
         owner_id: str | None = None,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = 30.0,
+        *,
+        stop_on_input_required: bool = True,
     ) -> TaskRecord:
-        """Wait until a task reaches a terminal state or requires input."""
-        validated_timeout = require_positive_finite(timeout_s, "timeout_s")
-        delay = _FIRST_POLL_S
-        async with fail_after(validated_timeout):
+        """Wait until a task reaches a terminal state or optionally requires input."""
+
+        async def _wait() -> TaskRecord:
+            delay = _FIRST_POLL_S
             while True:
                 task = await self.get(task_id, owner_id)
-                if task.is_terminal or task.status == "input_required":
+                if task.is_terminal or (stop_on_input_required and task.status == "input_required"):
                     return task
                 await self._wait_for_change(task, delay)
                 delay = min(delay * 2, max(_FIRST_POLL_S, task.poll_interval_ms / 1000))
+
+        if timeout_s is None:
+            return await _wait()
+        validated_timeout = require_positive_finite(timeout_s, "timeout_s")
+        async with fail_after(validated_timeout):
+            return await _wait()
 
     async def wait_for_input(self, task_id: str, owner_id: str | None, *, timeout_s: float = 30.0) -> dict[str, Any]:
         """Wait for the outstanding input round to clear, or fail if the task ends."""
@@ -435,7 +443,13 @@ class MCPTaskStore:
             ),
         )
 
-    async def fail(self, task_id: str, error: dict[str, Any]) -> TaskRecord:
+    async def fail(
+        self,
+        task_id: str,
+        error: dict[str, Any],
+        *,
+        result: dict[str, Any] | None = None,
+    ) -> TaskRecord:
         """Commit a JSON-RPC failure unless the task already reached a terminal state."""
         return await self._transition(
             task_id,
@@ -447,7 +461,7 @@ class MCPTaskStore:
                     "status": "failed",
                     "status_message": str(error.get("message") or "Task execution failed"),
                     "input_requests": None,
-                    "result": None,
+                    "result": _clone_json(result) if result is not None else None,
                     "error": _clone_json(error),
                 }
             ),

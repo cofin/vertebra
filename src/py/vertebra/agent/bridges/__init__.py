@@ -11,6 +11,7 @@ from vertebra.agent.lazy import agent_lazy_exports
 if TYPE_CHECKING:
     from vertebra.agent.bridges.a2a import (
         A2AAgentBridge,
+        A2AClient,
         DiscoveredA2ATools,
         a2a_to_tools,
         agent_to_a2a,
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "A2AAgentBridge",
+    "A2AClient",
     "DiscoveredA2ATools",
     "MCPToolBridge",
     "a2a_card_to_mcp_tools",
@@ -45,6 +47,7 @@ __all__ = [
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "A2AAgentBridge": ("vertebra.agent.bridges.a2a", "A2AAgentBridge"),
+    "A2AClient": ("vertebra.agent.bridges.a2a", "A2AClient"),
     "DiscoveredA2ATools": ("vertebra.agent.bridges.a2a", "DiscoveredA2ATools"),
     "MCPToolBridge": ("vertebra.agent.bridges.mcp", "MCPToolBridge"),
     "a2a_card_to_mcp_tools": ("vertebra.agent.bridges.mcp", "a2a_card_to_mcp_tools"),

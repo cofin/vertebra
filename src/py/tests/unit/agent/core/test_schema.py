@@ -425,3 +425,57 @@ async def test_tool_call_and_should_confirm_avoid_per_call_reflection(monkeypatc
         assert await repeat.should_confirm({"text": "a", "count": 10}, agent_ctx) is True
         assert await repeat.call({"text": "x", "count": 3}, context=agent_ctx) == "xxx"
     assert sig_calls == 0
+
+
+@pytest.mark.parametrize("task_support", ["forbidden", "optional", "required", None])
+def test_tool_task_support_valid_and_descriptor_bound(task_support: Any) -> None:
+    """ToolSpec, Tool, @tool, and bound Tool descriptors preserve valid task_support values."""
+    spec = ToolSpec(name="compute", task_support=task_support)
+    assert spec.task_support == task_support
+
+    def compute(value: int) -> int:
+        return value
+
+    direct = Tool(compute, name="compute", task_support=task_support)
+    assert direct.task_support == task_support
+    assert direct.spec.task_support == task_support
+
+    from_spec = Tool(compute, spec=ToolSpec(name="compute", task_support="forbidden"), task_support=task_support)
+    expected_from_spec = "forbidden" if task_support is None else task_support
+    assert from_spec.task_support == expected_from_spec
+    assert from_spec.spec.task_support == expected_from_spec
+
+    def meta_compute(value: int) -> int:
+        return value
+
+    meta_target: Any = meta_compute
+    meta_target._mcp_tool_meta = {"task_support": task_support}
+    from_meta = Tool(meta_compute, name="meta_compute")
+    assert from_meta.task_support == task_support
+    assert from_meta.spec.task_support == task_support
+
+    class Worker:
+        @tool(name="run", task_support=task_support)
+        def run(self, value: int) -> int:
+            return value
+
+    assert Worker.run.task_support == task_support
+    bound = Worker().run
+    assert bound.task_support == task_support
+    assert bound.spec.task_support == task_support
+
+
+@pytest.mark.parametrize("invalid_value", ["always", "", "OPTIONAL"])
+def test_tool_task_support_rejects_invalid_values(invalid_value: Any) -> None:
+    """ToolSpec and Tool reject unsupported task_support strings with ValueError."""
+    with pytest.raises(ValueError, match="task_support"):
+        ToolSpec(name="compute", task_support=invalid_value)
+
+    def compute(value: int) -> int:
+        return value
+
+    with pytest.raises(ValueError, match="task_support"):
+        Tool(compute, name="compute", task_support=invalid_value)
+
+    with pytest.raises(ValueError, match="task_support"):
+        Tool(compute, spec=ToolSpec(name="compute"), task_support=invalid_value)

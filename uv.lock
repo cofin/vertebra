@@ -4988,38 +4988,44 @@ wheels = [
 
 [[package]]
 name = "vacpack"
-version = "0.1.1"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/9e/99/33597eec1d5f0806aa2ce1d1e8e8e4dbbaa697e271f06cf44400867a322a/vacpack-0.1.1.tar.gz", hash = "sha256:de031cf036c6470328fbaf43769c80642479bc8580d2942adc361566e9b0a1ca", size = 8640441, upload-time = "2026-12-21T13:05:53.874Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/91/60/cb1f2eb6ac893f6c6c6d57c3d3c72722c56cb599e01bcf8b6cdfee1733ff/vacpack-0.2.0.tar.gz", hash = "sha256:343ce9075a0f783355b845d18714185fe56e35ef5b2b46821cb7669f3c06b5dc", size = 162440, upload-time = "2026-12-22T16:05:53.86Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/78/b9/0fead419671cdbb33a7079c829b894ed78330258a4287f113fbccfe5be6a/vacpack-0.1.1-py3-none-any.whl", hash = "sha256:532014b7cdd4d4e96f8c32e41d9b7e3a89cbbfe87bb40cb69e16ba8dd1f3febc", size = 8643504, upload-time = "2026-12-21T13:05:51.531Z" },
+    { url = "https://files.pythonhosted.org/packages/c3/2c/fb41bc83df7721a63fba5418596e9c58cf79595045700168326be101ab69/vacpack-0.2.0-py3-none-any.whl", hash = "sha256:d8e6e0ea8ca14b6e70b1ba85a1d6affc0ebf9de16e9e11859bbba1cdf82471b0", size = 130231, upload-time = "2026-12-22T16:05:43.425Z" },
+    { url = "https://files.pythonhosted.org/packages/20/89/3788493832b8e727c2dd6e4422f35a7b5a0df7ec4653a959ea377e3c00a7/vacpack-0.2.0-py3-none-macosx_13_0_arm64.whl", hash = "sha256:dfdee3a60a8a1274867b14fc2dbdfbe79830a01ffc2291b7eb015a83e6c3b9c1", size = 1099073, upload-time = "2026-12-22T16:05:44.943Z" },
+    { url = "https://files.pythonhosted.org/packages/34/b9/e0fe1c01d9a5fa2aa329726096cd8c10dae47158ecbb12b30d8d8923e582/vacpack-0.2.0-py3-none-macosx_13_0_x86_64.whl", hash = "sha256:b564269b2d8782ff2b5627ba4c8b557e00269fb8669762f250bb221198986787", size = 1181816, upload-time = "2026-12-22T16:05:46.608Z" },
+    { url = "https://files.pythonhosted.org/packages/94/25/5be3aa634c52f9a063101ca77e45781c0849c698bec7efc4ee58f9a77ec2/vacpack-0.2.0-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.musllinux_1_1_aarch64.whl", hash = "sha256:2b402dd3e462a0932322f918b27ac215e2ce294957168ba9728e8cfb1badd2fe", size = 1093781, upload-time = "2026-12-22T16:05:48.046Z" },
+    { url = "https://files.pythonhosted.org/packages/43/6e/7da25d34e32bbfc74bc054addd66903cd2336aa02695b6ed58238b66e98b/vacpack-0.2.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.musllinux_1_1_x86_64.whl", hash = "sha256:68df5cb5517e415ca84268c4bc51094fd74fe7c0d3f857c01f0b7875f87173f9", size = 1198220, upload-time = "2026-12-22T16:05:49.696Z" },
+    { url = "https://files.pythonhosted.org/packages/a8/2b/bf9c01391b9ad87af87fbacdfa78c3813e43168a47dbf4500ef83502b234/vacpack-0.2.0-py3-none-win_amd64.whl", hash = "sha256:0b0934c1f4bbc6b681393d79b21812845f1e94ebb0ae721f568373046c7a9d00", size = 1309284, upload-time = "2026-12-22T16:05:51.016Z" },
+    { url = "https://files.pythonhosted.org/packages/0e/07/65a93ed95898970d2160b612f7e0b50d6891e0aa856d6a605203a53b4162/vacpack-0.2.0-py3-none-win_arm64.whl", hash = "sha256:9385adc12f71e1046d6f201628a88bfb4200f004f22389bfbeb01334b7d86506", size = 1184110, upload-time = "2026-12-22T16:05:52.528Z" },
 ]
 
 [[package]]
 name = "vertebra-bigquery"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-bigquery" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-bundler"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-bundler" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-core"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "." }
 dependencies = [
     { name = "msgspec" },
@@ -5347,7 +5353,7 @@ test-protocols = [
 [package.metadata]
 requires-dist = [
     { name = "msgspec", specifier = ">=0.23.0" },
-    { name = "vacpack", marker = "extra == 'pack'", specifier = ">=0.1.1" },
+    { name = "vacpack", marker = "extra == 'pack'", specifier = ">=0.2.0" },
     { name = "vertebra-bigquery", marker = "extra == 'bigquery'", editable = "src/rs/vertebra-bigquery" },
     { name = "vertebra-bundler", marker = "extra == 'bundler'", editable = "src/rs/vertebra-bundler" },
     { name = "vertebra-databricks", marker = "extra == 'databricks'", editable = "src/rs/vertebra-databricks" },
@@ -5423,7 +5429,7 @@ build = [
     { name = "maturin" },
 ]
 dev = [
-    { name = "a2a-sdk", extras = ["signing"] },
+    { name = "a2a-sdk", extras = ["signing"], specifier = ">=1.4.1" },
     { name = "advanced-alchemy", specifier = ">=1.13.0b5" },
     { name = "aiosqlite" },
     { name = "alembic" },
@@ -5478,7 +5484,7 @@ dev = [
     { name = "uuid-utils" },
     { name = "uvicorn" },
     { name = "uvloop", marker = "sys_platform != 'win32'" },
-    { name = "vacpack", specifier = ">=0.1.1" },
+    { name = "vacpack", specifier = ">=0.2.0" },
     { name = "wasmtime" },
     { name = "webauthn" },
     { name = "websockets" },
@@ -5507,7 +5513,7 @@ postgres-bench = [
     { name = "psycopg", extras = ["binary", "pool"] },
 ]
 test = [
-    { name = "a2a-sdk", extras = ["signing"] },
+    { name = "a2a-sdk", extras = ["signing"], specifier = ">=1.4.1" },
     { name = "advanced-alchemy", specifier = ">=1.13.0b5" },
     { name = "aiosqlite" },
     { name = "alembic" },
@@ -5549,7 +5555,7 @@ test = [
     { name = "starlette" },
     { name = "uvicorn" },
     { name = "uvloop", marker = "sys_platform != 'win32'" },
-    { name = "vacpack", specifier = ">=0.1.1" },
+    { name = "vacpack", specifier = ">=0.2.0" },
     { name = "webauthn" },
     { name = "websockets" },
     { name = "winloop", marker = "sys_platform == 'win32'" },
@@ -5562,7 +5568,7 @@ test-core = [
     { name = "pytest-databases" },
     { name = "pytest-xdist" },
     { name = "pyyaml" },
-    { name = "vacpack", specifier = ">=0.1.1" },
+    { name = "vacpack", specifier = ">=0.2.0" },
 ]
 test-data = [
     { name = "attrs" },
@@ -5615,7 +5621,7 @@ test-loops = [
     { name = "winloop", marker = "sys_platform == 'win32'" },
 ]
 test-protocols = [
-    { name = "a2a-sdk", extras = ["signing"] },
+    { name = "a2a-sdk", extras = ["signing"], specifier = ">=1.4.1" },
     { name = "cryptography" },
     { name = "grpcio" },
     { name = "grpcio-health-checking" },
@@ -5629,106 +5635,106 @@ test-protocols = [
 
 [[package]]
 name = "vertebra-databricks"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-databricks" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-db2"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-db2" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-duckdb"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-duckdb" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-mongodb"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-mongodb" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-mssql"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-mssql" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-mysql"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-mysql" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-oracle"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-oracle" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-postgres"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-postgres" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-redis"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-redis" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-server"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-http" }
 dependencies = [
     { name = "click" },
@@ -5738,81 +5744,81 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "click", specifier = ">=8.1" },
-    { name = "vacpack", marker = "extra == 'pack'", specifier = ">=0.1.1" },
-    { name = "vertebra-bigquery", marker = "extra == 'bigquery'", specifier = "==0.12.0" },
-    { name = "vertebra-bundler", marker = "extra == 'bundler'", specifier = "==0.12.0" },
-    { name = "vertebra-core", specifier = "==0.12.0" },
-    { name = "vertebra-databricks", marker = "extra == 'databricks'", specifier = "==0.12.0" },
-    { name = "vertebra-db2", marker = "extra == 'db2'", specifier = "==0.12.0" },
-    { name = "vertebra-duckdb", marker = "extra == 'duckdb'", specifier = "==0.12.0" },
-    { name = "vertebra-mongodb", marker = "extra == 'mongodb'", specifier = "==0.12.0" },
-    { name = "vertebra-mssql", marker = "extra == 'mssql'", specifier = "==0.12.0" },
-    { name = "vertebra-mysql", marker = "extra == 'mysql'", specifier = "==0.12.0" },
-    { name = "vertebra-oracle", marker = "extra == 'oracle'", specifier = "==0.12.0" },
-    { name = "vertebra-postgres", marker = "extra == 'postgres'", specifier = "==0.12.0" },
-    { name = "vertebra-redis", marker = "extra == 'redis'", specifier = "==0.12.0" },
-    { name = "vertebra-spanner", marker = "extra == 'spanner'", specifier = "==0.12.0" },
-    { name = "vertebra-sqlite", marker = "extra == 'sqlite'", specifier = "==0.12.0" },
-    { name = "vertebra-storage", marker = "extra == 'storage'", specifier = "==0.12.0" },
-    { name = "vertebra-sybase", marker = "extra == 'sybase'", specifier = "==0.12.0" },
-    { name = "vertebra-valkey", marker = "extra == 'valkey'", specifier = "==0.12.0" },
+    { name = "vacpack", marker = "extra == 'pack'", specifier = ">=0.2.0" },
+    { name = "vertebra-bigquery", marker = "extra == 'bigquery'", specifier = "==0.13.0" },
+    { name = "vertebra-bundler", marker = "extra == 'bundler'", specifier = "==0.13.0" },
+    { name = "vertebra-core", specifier = "==0.13.0" },
+    { name = "vertebra-databricks", marker = "extra == 'databricks'", specifier = "==0.13.0" },
+    { name = "vertebra-db2", marker = "extra == 'db2'", specifier = "==0.13.0" },
+    { name = "vertebra-duckdb", marker = "extra == 'duckdb'", specifier = "==0.13.0" },
+    { name = "vertebra-mongodb", marker = "extra == 'mongodb'", specifier = "==0.13.0" },
+    { name = "vertebra-mssql", marker = "extra == 'mssql'", specifier = "==0.13.0" },
+    { name = "vertebra-mysql", marker = "extra == 'mysql'", specifier = "==0.13.0" },
+    { name = "vertebra-oracle", marker = "extra == 'oracle'", specifier = "==0.13.0" },
+    { name = "vertebra-postgres", marker = "extra == 'postgres'", specifier = "==0.13.0" },
+    { name = "vertebra-redis", marker = "extra == 'redis'", specifier = "==0.13.0" },
+    { name = "vertebra-spanner", marker = "extra == 'spanner'", specifier = "==0.13.0" },
+    { name = "vertebra-sqlite", marker = "extra == 'sqlite'", specifier = "==0.13.0" },
+    { name = "vertebra-storage", marker = "extra == 'storage'", specifier = "==0.13.0" },
+    { name = "vertebra-sybase", marker = "extra == 'sybase'", specifier = "==0.13.0" },
+    { name = "vertebra-valkey", marker = "extra == 'valkey'", specifier = "==0.13.0" },
 ]
 provides-extras = ["bigquery", "bundler", "databricks", "db2", "duckdb", "mongodb", "mssql", "mysql", "oracle", "pack", "postgres", "redis", "spanner", "sqlite", "storage", "sybase", "valkey"]
 
 [[package]]
 name = "vertebra-spanner"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-spanner" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-sqlite"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-sqlite" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-storage"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-storage" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-sybase"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-sybase" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "vertebra-valkey"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "src/rs/vertebra-valkey" }
 dependencies = [
     { name = "vertebra-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "vertebra-core", specifier = "==0.12.0" }]
+requires-dist = [{ name = "vertebra-core", specifier = "==0.13.0" }]
 
 [[package]]
 name = "wasmtime"

@@ -3,13 +3,18 @@
 import asyncio
 import logging
 import sys
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 import pytest
 
+from tests.unit._wire import WireRequest, WireResponse, WireServer
+from vertebra.agent.mcp.protocol import CLIENT_CAPABILITIES_META, CLIENT_INFO_META, PROTOCOL_VERSION_META
+from vertebra.agent.mcp.stdio_bridge import BridgeResponse, PooledBridgeTransport, StaticTokenSource, _StdioRelay
 from vertebra.agent.mcp.transports._mixin import MAX_SERVER_REQUEST_TASKS
 from vertebra.agent.mcp.transports.stdio import StdioMCPTransport
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.http_client import AsyncHttpClient, HttpClientError
+from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 _REENTRANT_STDIO_SERVER = """
 import json, sys
@@ -124,3 +129,383 @@ async def test_stdio_transport_caps_server_requests_and_ignores_post_close_enque
     assert transport._notifications._task is None
     assert transport._notifications._queue.empty()
     assert seen == []
+
+
+@pytest.mark.parametrize(
+    ("method", "negotiated_version", "session_id", "initial_meta", "expected_meta"),
+    [
+        (
+            "initialize",
+            None,
+            None,
+            {
+                PROTOCOL_VERSION_META: "2026-07-28",
+                CLIENT_INFO_META: {"name": "c"},
+                CLIENT_CAPABILITIES_META: {},
+            },
+            None,
+        ),
+        (
+            "initialize",
+            None,
+            None,
+            {PROTOCOL_VERSION_META: "2026-07-28", "custom": "keep"},
+            {"custom": "keep"},
+        ),
+        (
+            "tools/call",
+            "2025-11-25",
+            "sess-2025",
+            {
+                PROTOCOL_VERSION_META: "2026-07-28",
+                CLIENT_INFO_META: {"name": "c"},
+                CLIENT_CAPABILITIES_META: {},
+            },
+            None,
+        ),
+        (
+            "tools/call",
+            None,
+            "sess-active",
+            {PROTOCOL_VERSION_META: "2026-07-28", "custom": "keep"},
+            {"custom": "keep"},
+        ),
+        (
+            "tools/call",
+            "2026-07-28",
+            None,
+            {"custom": "keep"},
+            {
+                PROTOCOL_VERSION_META: "2026-07-28",
+                CLIENT_INFO_META: {"name": "vertebra-bridge"},
+                CLIENT_CAPABILITIES_META: {},
+                "custom": "keep",
+            },
+        ),
+    ],
+)
+def test_stdio_relay_prepare_request_meta_hygiene(
+    method: str,
+    negotiated_version: str | None,
+    session_id: str | None,
+    initial_meta: dict[str, Any],
+    expected_meta: dict[str, Any] | None,
+) -> None:
+    """_prepare_request strips stateless _meta keys on initialize and 2025-* sessions while keeping them on 2026-07-28."""
+
+    async def _noop_transport(_url: str, _headers: dict[str, str], _body: bytes) -> bytes:
+        return b""
+
+    relay = _StdioRelay(
+        url="http://example.test/mcp",
+        token_source=StaticTokenSource("test-token-placeholder"),
+        timeout_s=5.0,
+        max_message_bytes=1_048_576,
+        stdin=None,
+        stdout=None,
+        transport=_noop_transport,
+        reconnect_base_delay_s=0.1,
+    )
+    relay._negotiated_version = negotiated_version
+    relay._active_session_id = session_id
+
+    frame: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": {"name": "echo", "_meta": dict(initial_meta)},
+    }
+    prepared = relay._prepare_request(encode_json_bytes(frame), frame, method)
+    assert prepared is not None
+    payload, _, _ = prepared
+    out_frame = decode_json(payload)
+    out_params = out_frame["params"]
+    if expected_meta is None:
+        assert "_meta" not in out_params
+    else:
+        out_meta = out_params["_meta"]
+        for key, value in expected_meta.items():
+            if key == CLIENT_INFO_META:
+                assert out_meta[key]["name"] == value["name"]
+            else:
+                assert out_meta[key] == value
+
+
+async def test_pooled_bridge_transport_routes_tasks_result_to_long_read_client() -> None:
+    """PooledBridgeTransport uses a lazily created long-read client for tasks/result and closes both on aclose."""
+
+    async def request(_req: WireRequest) -> WireResponse:
+        return WireResponse(
+            status=200,
+            headers=(("Content-Type", "application/json"),),
+            chunks=(encode_json_bytes({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}),),
+        )
+
+    async with WireServer(request) as server:
+        transport = PooledBridgeTransport()
+        initial_client: AsyncHttpClient | None = None
+        active_long_read: AsyncHttpClient | None = None
+        try:
+            normal_resp = await transport.request(
+                "POST",
+                f"{server.url}/rpc",
+                {"Content-Type": "application/json", "Mcp-Method": "tools/list"},
+                b"{}",
+                5.0,
+            )
+            assert normal_resp.status == 200
+            initial_client = transport._client
+            assert initial_client is not None
+            initial_long_read = transport._long_read_client
+            assert initial_long_read is None
+
+            long_resp = await transport.request(
+                "POST",
+                f"{server.url}/rpc",
+                {"Content-Type": "application/json", "Mcp-Method": "tasks/result"},
+                b"{}",
+                5.0,
+            )
+            assert long_resp.status == 200
+            assert decode_json(long_resp.body) == {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}
+            active_long_read = transport._long_read_client
+            assert active_long_read is not None
+            assert active_long_read is not initial_client
+        finally:
+            await transport.aclose()
+
+        assert transport._client is None
+        assert transport._long_read_client is None
+        assert initial_client.closed
+        assert active_long_read.closed
+
+        only_long = PooledBridgeTransport()
+        only_long_ref: AsyncHttpClient | None = None
+        try:
+            await only_long.request(
+                "POST",
+                f"{server.url}/rpc",
+                {"Content-Type": "application/json", "Mcp-Method": "tasks/result"},
+                b"{}",
+                5.0,
+            )
+            only_long_ref = only_long._long_read_client
+            assert only_long._client is None
+            assert only_long_ref is not None
+        finally:
+            await only_long.aclose()
+        assert only_long._long_read_client is None
+        assert only_long_ref.closed
+
+        injected = AsyncHttpClient(trust_env=False)
+        try:
+            borrowed = PooledBridgeTransport(client=injected)
+            borrowed_resp = await borrowed.request(
+                "POST",
+                f"{server.url}/rpc",
+                {"Content-Type": "application/json", "Mcp-Method": "tasks/result"},
+                b"{}",
+                5.0,
+            )
+            assert borrowed_resp.status == 200
+            assert borrowed._long_read_client is None
+            await borrowed.aclose()
+            assert not injected.closed
+        finally:
+            injected.close()
+
+
+async def test_stdio_relay_tasks_result_does_not_block_stdin_and_handles_transport_errors() -> None:
+    """In-flight tasks/result runs asynchronously so subsequent requests, errors, and EOF teardown stay responsive."""
+    init_done = asyncio.Event()
+    result_started = asyncio.Event()
+    result_done = asyncio.Event()
+    cancel_done = asyncio.Event()
+    error_done = asyncio.Event()
+    release_result = asyncio.Event()
+    deleted = asyncio.Event()
+    emitted: list[dict[str, Any]] = []
+
+    class _FakeTransport:
+        async def request(
+            self,
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes,
+            timeout_s: float,
+        ) -> BridgeResponse:
+            _ = url, headers, timeout_s
+            if method == "GET":
+                return BridgeResponse(status=405, headers={})
+            if method == "DELETE":
+                deleted.set()
+                return BridgeResponse(status=204, headers={})
+            frame = decode_json(body)
+            rpc_method = frame.get("method")
+            req_id = frame.get("id")
+            if rpc_method == "initialize":
+                return BridgeResponse(
+                    status=200,
+                    headers={"Content-Type": "application/json", "Mcp-Session-Id": "sess-relay"},
+                    body=encode_json_bytes(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"protocolVersion": "2025-11-25", "capabilities": {}},
+                        }
+                    ),
+                )
+            if rpc_method == "tasks/result":
+                task_id = frame["params"]["taskId"]
+                if task_id == "task-error":
+                    raise HttpClientError("connection reset")
+                result_started.set()
+                await release_result.wait()
+                return BridgeResponse(
+                    status=200,
+                    headers={"Content-Type": "application/json"},
+                    body=encode_json_bytes(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"content": [{"type": "text", "text": "completed"}]},
+                        }
+                    ),
+                )
+            if rpc_method == "tasks/cancel":
+                assert result_started.is_set()
+                return BridgeResponse(
+                    status=200,
+                    headers={"Content-Type": "application/json"},
+                    body=encode_json_bytes({"jsonrpc": "2.0", "id": req_id, "result": {"status": "cancelled"}}),
+                )
+            return BridgeResponse(status=202, headers={})
+
+    async def _stdout(raw: bytes) -> None:
+        frame = decode_json(raw)
+        emitted.append(frame)
+        if frame.get("id") == 1:
+            init_done.set()
+        elif frame.get("id") == 2:
+            result_done.set()
+        elif frame.get("id") == 3:
+            cancel_done.set()
+        elif frame.get("id") == 4:
+            error_done.set()
+
+    async def _stdin() -> AsyncIterator[bytes]:
+        yield encode_json_bytes(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25"},
+            }
+        )
+        await asyncio.wait_for(init_done.wait(), timeout=2.0)
+        yield encode_json_bytes(
+            {"jsonrpc": "2.0", "id": 2, "method": "tasks/result", "params": {"taskId": "task-block"}}
+        )
+        await asyncio.wait_for(result_started.wait(), timeout=2.0)
+        yield encode_json_bytes(
+            {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": {"taskId": "task-block"}}
+        )
+        await asyncio.wait_for(cancel_done.wait(), timeout=2.0)
+        assert not any(frame.get("id") == 2 for frame in emitted)
+        yield encode_json_bytes(
+            {"jsonrpc": "2.0", "id": 4, "method": "tasks/result", "params": {"taskId": "task-error"}}
+        )
+        release_result.set()
+        await asyncio.wait_for(asyncio.gather(result_done.wait(), error_done.wait()), timeout=2.0)
+
+    relay = _StdioRelay(
+        url="http://example.test/mcp",
+        token_source=StaticTokenSource("test-token-placeholder"),
+        timeout_s=5.0,
+        max_message_bytes=1_048_576,
+        stdin=_stdin(),
+        stdout=_stdout,
+        transport=_FakeTransport(),
+        reconnect_base_delay_s=0.1,
+    )
+    assert await asyncio.wait_for(relay.run(), timeout=2.0) == 0
+    by_id = {frame["id"]: frame for frame in emitted}
+    assert by_id[3]["result"] == {"status": "cancelled"}
+    assert by_id[2]["result"] == {"content": [{"type": "text", "text": "completed"}]}
+    assert by_id[4]["error"]["code"] == -32603
+    assert "HttpClientError" in by_id[4]["error"]["message"]
+    assert deleted.is_set()
+    assert relay._active_posts == {}
+
+    eof_started = asyncio.Event()
+    eof_release = asyncio.Event()
+    eof_deleted = asyncio.Event()
+
+    class _BlockingResultTransport:
+        async def request(
+            self,
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes,
+            timeout_s: float,
+        ) -> BridgeResponse:
+            _ = url, headers, timeout_s
+            if method == "GET":
+                return BridgeResponse(status=405, headers={})
+            if method == "DELETE":
+                eof_deleted.set()
+                return BridgeResponse(status=204, headers={})
+            frame = decode_json(body)
+            if frame.get("method") == "initialize":
+                return BridgeResponse(
+                    status=200,
+                    headers={"Content-Type": "application/json", "Mcp-Session-Id": "sess-eof"},
+                    body=encode_json_bytes(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": frame["id"],
+                            "result": {"protocolVersion": "2025-11-25", "capabilities": {}},
+                        }
+                    ),
+                )
+            eof_started.set()
+            await eof_release.wait()
+            return BridgeResponse(status=200, headers={"Content-Type": "application/json"}, body=b"{}")
+
+    eof_init = asyncio.Event()
+
+    async def _eof_stdout(raw: bytes) -> None:
+        if decode_json(raw).get("id") == 1:
+            eof_init.set()
+
+    async def _eof_stdin() -> AsyncIterator[bytes]:
+        yield encode_json_bytes(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25"},
+            }
+        )
+        await asyncio.wait_for(eof_init.wait(), timeout=2.0)
+        yield encode_json_bytes({"jsonrpc": "2.0", "id": 9, "method": "tasks/result", "params": {"taskId": "task-eof"}})
+        await asyncio.wait_for(eof_started.wait(), timeout=2.0)
+
+    eof_relay = _StdioRelay(
+        url="http://example.test/mcp",
+        token_source=StaticTokenSource("test-token-placeholder"),
+        timeout_s=5.0,
+        max_message_bytes=1_048_576,
+        stdin=_eof_stdin(),
+        stdout=_eof_stdout,
+        transport=_BlockingResultTransport(),
+        reconnect_base_delay_s=0.1,
+    )
+    try:
+        assert await asyncio.wait_for(eof_relay.run(), timeout=2.0) == 0
+        assert eof_deleted.is_set()
+        assert eof_relay._active_posts == {}
+    finally:
+        eof_release.set()

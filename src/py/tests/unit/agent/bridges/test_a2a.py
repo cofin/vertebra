@@ -1,10 +1,11 @@
 """Exercise outbound A2A skills against official generated wire types."""
 
 import sys
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import AsyncGenerator, Mapping
+from typing import Any, Literal, cast
 
 import pytest
+from a2a.compat.v0_3 import a2a_v0_3_pb2 as proto_v03
 from a2a.types import a2a_pb2 as proto
 from google.protobuf.json_format import MessageToDict, ParseDict
 
@@ -22,11 +23,12 @@ from vertebra.agent.a2a.models import (
     Message,
     Task,
     TaskStatus,
+    TextPart,
 )
 from vertebra.agent.a2a.policy import DisallowedAction, FileUriPolicy, FileUriPolicyError
 from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.agents import Agent
-from vertebra.agent.bridges import DiscoveredA2ATools, a2a_to_tools, agent_to_a2a, mcp_service_to_a2a
+from vertebra.agent.bridges import A2AClient, DiscoveredA2ATools, a2a_to_tools, agent_to_a2a, mcp_service_to_a2a
 from vertebra.agent.bridges.a2a import A2AAgentBridge
 from vertebra.agent.bridges.mcp import MCPToolBridge, a2a_card_to_mcp_tools
 from vertebra.agent.core.context import AgentContext
@@ -580,3 +582,502 @@ async def test_a2a_to_tools_sets_http_client_address_policy_public_by_default(
         {"follow_redirects": False, "address_policy": "public"},
         {"follow_redirects": False, "address_policy": "private"},
     ]
+
+
+class _FakeHttpStream:
+    def __init__(
+        self,
+        *,
+        status: int = 200,
+        content_type: str = "text/event-stream; charset=utf-8",
+        batches: list[list[tuple[str | None, str]]] | None = None,
+        body: bytes = b"",
+    ) -> None:
+        self.status = status
+        self._headers = {"content-type": content_type}
+        self._batches = list(batches or [])
+        self._body = body
+        self.closed = False
+
+    def header(self, name: str, default: str | None = None) -> str | None:
+        return self._headers.get(name.lower(), default)
+
+    async def next_events(self) -> list[tuple[str | None, str]] | None:
+        if not self._batches:
+            return None
+        return self._batches.pop(0)
+
+    async def read(self) -> bytes:
+        return self._body
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeStreamingClient:
+    def __init__(self, stream: _FakeHttpStream) -> None:
+        self._stream = stream
+        self.calls: list[tuple[str, str, dict[str, str], bytes]] = []
+        self.closed = False
+
+    async def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | None = None,
+        timeout_s: float | None = None,
+    ) -> _FakeHttpStream:
+        _ = timeout_s
+        self.calls.append((method, url, dict(headers or {}), body or b""))
+        return self._stream
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    ("target_kind", "dialect_opt", "binding_opt", "expected_dialect", "expected_binding", "expected_endpoint"),
+    [
+        ("card_v10", "auto", "auto", "1.0", "JSONRPC", "https://agent.example.com/a2a"),
+        ("card_v03_rpc", "auto", "auto", "0.3", "JSONRPC", "https://agent.example.com/v03/rpc"),
+        ("card_v03_rest", "auto", "auto", "0.3", "HTTP+JSON", "https://agent.example.com/v03"),
+        ("dual_card", "auto", "auto", "1.0", "JSONRPC", "https://agent.example.com/v1"),
+        ("dual_card", "0.3", "auto", "0.3", "JSONRPC", "https://agent.example.com/v03/rpc"),
+        ("dual_card", "0.3", "HTTP+JSON", "0.3", "HTTP+JSON", "https://agent.example.com/v03"),
+        ("raw_v03_rest", "auto", "auto", "0.3", "HTTP+JSON", "https://agent.example.com"),
+        ("raw_v03_rest", "auto", "JSONRPC", "0.3", "JSONRPC", "https://agent.example.com/rpc"),
+        ("raw_v03_empty_supported", "auto", "auto", "0.3", "HTTP+JSON", "https://agent.example.com"),
+        ("url_str", "auto", "auto", "1.0", "JSONRPC", "https://agent.example.com/url"),
+    ],
+)
+async def test_a2a_client_auto_detects_dialect_binding_and_version_header(
+    target_kind: str,
+    dialect_opt: Literal["auto", "1.0", "0.3"],
+    binding_opt: Literal["auto", "JSONRPC", "HTTP+JSON"],
+    expected_dialect: Literal["1.0", "0.3"],
+    expected_binding: Literal["JSONRPC", "HTTP+JSON"],
+    expected_endpoint: str,
+) -> None:
+    """A2AClient resolves dialect, binding, endpoint, and A2A-Version header across card shapes."""
+    target: AgentCard | dict[str, Any] | str
+    if target_kind == "card_v10":
+        target = AgentCard(
+            name="V10",
+            supported_interfaces=(
+                AgentInterface(url="https://agent.example.com/a2a", protocol_binding="JSONRPC", protocol_version="1.0"),
+            ),
+        )
+    elif target_kind == "card_v03_rpc":
+        target = AgentCard(
+            name="V03Rpc",
+            supported_interfaces=(
+                AgentInterface(
+                    url="https://agent.example.com/v03/rpc", protocol_binding="JSONRPC", protocol_version="0.3.0"
+                ),
+            ),
+        )
+    elif target_kind == "card_v03_rest":
+        target = AgentCard(
+            name="V03Rest",
+            supported_interfaces=(
+                AgentInterface(
+                    url="https://agent.example.com/v03", protocol_binding="HTTP+JSON", protocol_version="0.3.0"
+                ),
+            ),
+        )
+    elif target_kind == "dual_card":
+        target = AgentCard(
+            name="Dual",
+            supported_interfaces=(
+                AgentInterface(url="https://agent.example.com/v1", protocol_binding="JSONRPC", protocol_version="1.0"),
+                AgentInterface(
+                    url="https://agent.example.com/v03/rpc", protocol_binding="JSONRPC", protocol_version="0.3.0"
+                ),
+                AgentInterface(
+                    url="https://agent.example.com/v03", protocol_binding="HTTP+JSON", protocol_version="0.3.0"
+                ),
+            ),
+        )
+    elif target_kind == "raw_v03_rest":
+        target = {
+            "name": "EnterpriseAgent",
+            "protocolVersion": "0.3.0",
+            "url": "https://agent.example.com",
+            "preferredTransport": "HTTP+JSON",
+            "additionalInterfaces": [{"url": "https://agent.example.com/rpc", "transport": "JSONRPC"}],
+            "skills": [{"id": "search", "name": "Search"}],
+        }
+    elif target_kind == "raw_v03_empty_supported":
+        target = {
+            "name": "EnterpriseAgent",
+            "protocolVersion": "0.3.0",
+            "url": "https://agent.example.com",
+            "preferredTransport": "HTTP+JSON",
+            "supportedInterfaces": [],
+        }
+    else:
+        target = "https://agent.example.com/url"
+
+    captured_headers: list[dict[str, str]] = []
+
+    def handler(_method: str, _url: str, headers: list[tuple[str, str]], body: bytes) -> HttpResponse:
+        captured_headers.append({k.lower(): v for k, v in headers})
+        if expected_binding == "HTTP+JSON":
+            return HttpResponse(200, content=encode_json_bytes({"task": {"id": "t-1"}}))
+        req_id = decode_json(body)["id"]
+        return HttpResponse(200, content=encode_json_bytes({"jsonrpc": "2.0", "id": req_id, "result": {"id": "t-1"}}))
+
+    client = A2AClient(
+        target,
+        dialect=dialect_opt,
+        protocol_binding=binding_opt,
+        client=StubRequester(handler),
+    )
+    assert client.dialect == expected_dialect
+    assert client.protocol_binding == expected_binding
+    assert client.endpoint == expected_endpoint
+
+    result = await client.send_message(Message(message_id="m-1", role="user", parts=(TextPart(text="hello"),)))
+    assert result == {"id": "t-1"}
+    assert captured_headers[0]["a2a-version"] == expected_dialect
+
+
+@pytest.mark.parametrize("envelope_key", ["task", "message", "msg"])
+async def test_a2a_client_v03_rest_send_message_protojson_and_policy(envelope_key: str) -> None:
+    """HTTP+JSON 0.3.0 send_message emits ProtoJSON payloads, mirrors extensions, unwraps envelopes, and sanitizes URIs."""
+    policy = FileUriPolicy.allow_prefixes(
+        "https://cdn.example.com/public/",
+        disallowed_action=DisallowedAction.PLACEHOLDER,
+    )
+    seen: list[tuple[str, str, dict[str, str], bytes]] = []
+
+    def handler(method: str, url: str, headers: list[tuple[str, str]], body: bytes) -> HttpResponse:
+        seen.append((method, url, {k.lower(): v for k, v in headers}, body))
+        return HttpResponse(
+            200,
+            content=encode_json_bytes(
+                {
+                    envelope_key: {
+                        "id": "v03-resp",
+                        "content": [
+                            {"file": {"fileWithUri": "https://cdn.example.com/public/out.pdf"}},
+                            {"file": {"fileWithUri": "file:///etc/passwd"}},
+                        ],
+                    }
+                }
+            ),
+        )
+
+    card = {
+        "name": "EnterpriseAgent",
+        "protocolVersion": "0.3.0",
+        "url": "https://agent.example.com/",
+        "preferredTransport": "HTTP+JSON",
+    }
+    client = A2AClient(
+        card,
+        headers={"A2A-Extensions": "urn:ext:alpha", "Authorization": "Bearer test-token-placeholder"},
+        client=StubRequester(handler),
+        file_uri_policy=policy,
+    )
+    msg = Message(
+        message_id="msg-v03",
+        role="user",
+        context_id="ctx-1",
+        task_id="task-1",
+        extensions=("urn:ext:alpha",),
+        reference_task_ids=("ref-ignored",),
+        parts=(
+            TextPart(text="hello"),
+            DataPart(data={"query": "status"}),
+            FilePart(
+                file=FileContent(
+                    uri="https://cdn.example.com/public/doc.pdf",
+                    mime_type="application/pdf",
+                    filename="doc.pdf",
+                )
+            ),
+            FilePart(file=FileContent(uri="file:///etc/shadow")),
+            FilePart(file=FileContent(data="YWJj", mime_type="text/plain", filename="note.txt")),
+        ),
+    )
+
+    result = await client.send_message(msg)
+    assert len(seen) == 1
+    method, url, req_headers, req_body = seen[0]
+    assert method == "POST"
+    assert url == "https://agent.example.com/v1/message:send"
+    assert req_headers["a2a-version"] == "0.3"
+    assert req_headers["x-a2a-extensions"] == "urn:ext:alpha"
+    assert req_headers["content-type"] == "application/json"
+    assert req_headers["accept"] == "application/json"
+
+    sent_body = decode_json(req_body)
+    assert "referenceTaskIds" not in sent_body["message"]
+    assert sent_body["message"]["role"] == "ROLE_USER"
+    assert sent_body["message"]["contextId"] == "ctx-1"
+    assert sent_body["message"]["taskId"] == "task-1"
+    assert sent_body["message"]["extensions"] == ["urn:ext:alpha"]
+    assert sent_body["message"]["content"] == [
+        {"text": "hello"},
+        {"data": {"data": {"query": "status"}}},
+        {
+            "file": {
+                "fileWithUri": "https://cdn.example.com/public/doc.pdf",
+                "mimeType": "application/pdf",
+                "name": "doc.pdf",
+            }
+        },
+        {"text": "[File URI blocked by policy]"},
+        {"file": {"fileWithBytes": "YWJj", "mimeType": "text/plain", "name": "note.txt"}},
+    ]
+    parsed = ParseDict(sent_body, proto_v03.SendMessageRequest())
+    assert parsed.request.message_id == "msg-v03"
+
+    assert result["id"] == "v03-resp"
+    assert result["content"][0]["file"]["fileWithUri"] == "https://cdn.example.com/public/out.pdf"
+    assert result["content"][1]["file"]["fileWithUri"] == "[File URI blocked by policy]"
+
+
+async def test_a2a_client_v03_jsonrpc_headers_and_omits_null_context_id() -> None:
+    """JSON-RPC 0.3 sends A2A-Version, mirrors X-A2A-Extensions, and omits null contextId."""
+    seen: list[tuple[dict[str, str], bytes]] = []
+
+    def handler(_method: str, _url: str, headers: list[tuple[str, str]], body: bytes) -> HttpResponse:
+        seen.append(({k.lower(): v for k, v in headers}, body))
+        req_id = decode_json(body)["id"]
+        return HttpResponse(200, content=encode_json_bytes({"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}}))
+
+    client = A2AClient(
+        AgentCard(
+            name="V03Rpc",
+            supported_interfaces=(
+                AgentInterface(
+                    url="https://agent.example.com/rpc", protocol_binding="JSONRPC", protocol_version="0.3.0"
+                ),
+            ),
+        ),
+        headers={"A2A-Extensions": "urn:ext:rpc"},
+        client=StubRequester(handler),
+    )
+    res = await client.send_message(Message(message_id="m-rpc", role="user", parts=(TextPart(text="ping"),)))
+    assert res == {"ok": True}
+    assert seen[0][0]["a2a-version"] == "0.3"
+    assert seen[0][0]["x-a2a-extensions"] == "urn:ext:rpc"
+    params = decode_json(seen[0][1])["params"]
+    assert "contextId" not in params
+
+
+async def test_a2a_client_v10_rest_uses_tenant_path_and_a2a_content_type() -> None:
+    """HTTP+JSON 1.0 uses /{tenant}/message:send and application/a2a+json."""
+    seen: list[tuple[str, dict[str, str]]] = []
+
+    def handler(_method: str, url: str, headers: list[tuple[str, str]], _body: bytes) -> HttpResponse:
+        seen.append((url, {k.lower(): v for k, v in headers}))
+        return HttpResponse(200, content=encode_json_bytes({"task": {"id": "v10-t1"}}))
+
+    client = A2AClient(
+        AgentCard(
+            name="V10Rest",
+            supported_interfaces=(
+                AgentInterface(
+                    url="https://agent.example.com/a2a",
+                    protocol_binding="HTTP+JSON",
+                    protocol_version="1.0",
+                    tenant="acme/prod",
+                ),
+            ),
+        ),
+        client=StubRequester(handler),
+    )
+    res = await client.send_message(Message(message_id="m-v10", role="user", parts=(TextPart(text="hi"),)))
+    assert res == {"id": "v10-t1"}
+    assert seen[0][0] == "https://agent.example.com/a2a/acme%2Fprod/message:send"
+    assert seen[0][1]["content-type"] == "application/a2a+json"
+    assert seen[0][1]["a2a-version"] == "1.0"
+
+
+async def test_a2a_client_v03_rest_stream_yields_sanitized_events_and_closes() -> None:
+    """HTTP+JSON 0.3.0 stream_message parses SSE batches, sanitizes URIs, and closes stream in finally."""
+    policy = FileUriPolicy.allow_prefixes(
+        "https://cdn.example.com/public/",
+        disallowed_action=DisallowedAction.PLACEHOLDER,
+    )
+    batches: list[list[tuple[str | None, str]]] = [
+        [
+            ("message", '{"task": {"id": "t-1"}}'),
+            ("message", '{"statusUpdate": {"taskId": "t-1", "status": {"state": "TASK_STATE_WORKING"}}}'),
+        ],
+        [
+            (
+                "message",
+                '{"artifactUpdate": {"artifact": {"parts": [{"file": {"fileWithUri": "file:///etc/passwd"}}]}}, "extra": "ok"}',
+            ),
+            ("message", ""),
+        ],
+    ]
+    fake_stream = _FakeHttpStream(batches=batches)
+    streaming_client = _FakeStreamingClient(fake_stream)
+    card = {
+        "name": "EnterpriseAgent",
+        "protocolVersion": "0.3.0",
+        "url": "https://agent.example.com",
+        "preferredTransport": "HTTP+JSON",
+    }
+    client = A2AClient(
+        card,
+        headers={"A2A-Extensions": "urn:ext:stream"},
+        client=cast("Any", streaming_client),
+        file_uri_policy=policy,
+    )
+
+    events = [
+        event
+        async for event in client.stream_message(Message(message_id="s-1", role="user", parts=(TextPart(text="go"),)))
+    ]
+    assert len(events) == 3
+    assert events[0] == {"task": {"id": "t-1"}}
+    assert events[1]["statusUpdate"]["taskId"] == "t-1"
+    assert events[2]["artifactUpdate"]["artifact"]["parts"][0]["file"]["fileWithUri"] == "[File URI blocked by policy]"
+    assert fake_stream.closed is True
+    assert streaming_client.closed is False
+
+    method, url, headers, body = streaming_client.calls[0]
+    assert method == "POST"
+    assert url == "https://agent.example.com/v1/message:stream"
+    assert headers["A2A-Version"] == "0.3"
+    assert headers["X-A2A-Extensions"] == "urn:ext:stream"
+    assert headers["Accept"] == "text/event-stream"
+    assert decode_json(body)["message"]["role"] == "ROLE_USER"
+
+    early_stream = _FakeHttpStream(
+        batches=[
+            [("message", '{"task": {"id": "t-a"}}')],
+            [("message", '{"task": {"id": "t-b"}}')],
+        ]
+    )
+    early_client = A2AClient(card, client=cast("Any", _FakeStreamingClient(early_stream)))
+    gen = cast(
+        "AsyncGenerator[dict[str, Any], None]",
+        early_client.stream_message(Message(message_id="s-2", role="user", parts=(TextPart(text="stop"),))),
+    )
+    try:
+        first = await anext(gen)
+        assert first == {"task": {"id": "t-a"}}
+    finally:
+        await gen.aclose()
+    assert early_stream.closed is True
+
+
+@pytest.mark.parametrize(
+    ("status", "content_type", "body", "match"),
+    [
+        (400, "application/json", b'{"error":"bad request"}', "400"),
+        (200, "application/json", b'{"task":{"id":"t-1"}}', "200"),
+    ],
+)
+async def test_a2a_client_stream_errors_close_stream(
+    status: int,
+    content_type: str,
+    body: bytes,
+    match: str,
+) -> None:
+    """Non-2xx or non-SSE responses on /v1/message:stream close the stream and raise ValueError with status."""
+    fake_stream = _FakeHttpStream(status=status, content_type=content_type, body=body)
+    client = A2AClient(
+        {
+            "name": "EnterpriseAgent",
+            "protocolVersion": "0.3.0",
+            "url": "https://agent.example.com",
+            "preferredTransport": "HTTP+JSON",
+        },
+        client=cast("Any", _FakeStreamingClient(fake_stream)),
+    )
+    with pytest.raises(ValueError, match=match):
+        async for _ in client.stream_message(Message(message_id="s-err", role="user", parts=(TextPart(text="x"),))):
+            pass
+    assert fake_stream.closed is True
+
+
+async def test_a2a_client_stream_requires_streaming_client() -> None:
+    """stream_message raises TypeError when given an AsyncHttpRequester without stream()."""
+    client = A2AClient(
+        "https://agent.example.com/a2a",
+        client=StubRequester(lambda _method, _url, _headers, _body: HttpResponse(200, content=b"{}")),
+    )
+    with pytest.raises(TypeError, match="stream\\(\\)"):
+        async for _ in client.stream_message(Message(message_id="s-no", role="user", parts=(TextPart(text="x"),))):
+            pass
+
+
+async def test_a2a_to_tools_raw_v03_rest_card_and_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """a2a_to_tools projects raw 0.3.0 HTTP+JSON card skills, sends A2A-Version 0.3, and closes owned clients."""
+    closed_count = 0
+    seen_calls: list[tuple[str, str, dict[str, str], dict[str, Any]]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.content = encode_json_bytes(payload)
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class _SpyClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str] | None = None,
+            body: bytes | None = None,
+            timeout_s: float | None = None,
+        ) -> _FakeResp:
+            _ = timeout_s
+            seen_calls.append((method, url, dict(headers or {}), decode_json(body or b"{}")))
+            return _FakeResp({"task": {"id": "skill-task-1"}})
+
+        def close(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    monkeypatch.setattr(a2a_bridge_mod, "AsyncHttpClient", _SpyClient)
+
+    raw_card = {
+        "name": "EnterpriseAgent",
+        "protocolVersion": "0.3.0",
+        "url": "https://agent.example.com",
+        "preferredTransport": "HTTP+JSON",
+        "skills": [{"id": "lookup_doc", "name": "Lookup Doc", "description": "Fetch docs"}],
+    }
+    async with a2a_to_tools(raw_card, prefix="ent") as tools:
+        assert [t.name for t in tools] == ["ent_lookup_doc"]
+        result = await tools[0].invoke({"prompt": "Find policy"})
+        assert result == {"id": "skill-task-1"}
+
+    assert closed_count == 1
+    assert len(seen_calls) == 1
+    method, url, headers, body = seen_calls[0]
+    assert method == "POST"
+    assert url == "https://agent.example.com/v1/message:send"
+    assert headers["A2A-Version"] == "0.3"
+    assert body["message"]["role"] == "ROLE_USER"
+    assert body["message"]["content"] == [{"text": "Find policy"}]
+
+
+def test_a2a_client_validation_errors() -> None:
+    """A2AClient rejects private endpoints by default, unknown options, and invalid target types."""
+    with pytest.raises(ValueError, match="public hostname"):
+        A2AClient("http://localhost:8080/a2a")
+    private_client = A2AClient("http://localhost:8080/a2a", allow_private_endpoints=True)
+    assert private_client.endpoint == "http://localhost:8080/a2a"
+    with pytest.raises(ValueError, match="dialect"):
+        A2AClient("https://agent.example.com/a2a", dialect=cast("Any", "2.0"))
+    with pytest.raises(ValueError, match="protocol binding"):
+        A2AClient("https://agent.example.com/a2a", protocol_binding=cast("Any", "GRPC"))
+    with pytest.raises(TypeError, match="Expected AgentCard"):
+        A2AClient(cast("Any", 12345))

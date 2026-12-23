@@ -323,9 +323,11 @@ async def handle_extended_card(
     service: "A2AService",
     params: dict[str, Any] | None = None,
     context: AgentContext | None = None,
+    *,
+    method: str = "agent/authenticatedExtendedCard",
 ) -> dict[str, Any]:
-    """Serialize the extended AgentCard for the A2A 0.3 ``agent/authenticatedExtendedCard`` JSON-RPC route."""
-    with service.telemetry.span_rpc("a2a", "agent/authenticatedExtendedCard", params=params):
+    """Serialize the extended AgentCard for A2A 0.3 ``agent/authenticatedExtendedCard`` and ``agent/getAuthenticatedExtendedCard`` JSON-RPC routes."""
+    with service.telemetry.span_rpc("a2a", method, params=params):
         headers = context.metadata.get("headers") if context is not None else None
         return service.get_extended_agent_card(
             context, headers=headers if isinstance(headers, Mapping) else None

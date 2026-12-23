@@ -5,6 +5,8 @@ from pathlib import Path
 import click
 
 from vertebra.agent.aistudio.exporter import AIStudioRuntime, export_aistudio_app
+from vertebra.agent.mcp.skills import SkillCatalog, export_skill_zips
+from vertebra.cli.ai._helpers import _state_attr, find_mcp_target
 from vertebra.cli.plugin_registry import (
     VertebraEnv,
     app_options,
@@ -21,10 +23,17 @@ __all__ = ("export",)
 @app_options
 @click.option(
     "--target",
-    type=click.Choice(["aistudio"], case_sensitive=False),
+    type=click.Choice(["aistudio", "skills"], case_sensitive=False),
     default="aistudio",
     show_default=True,
     help="Target external AI build platform",
+)
+@click.option(
+    "--exclude-skill",
+    "exclude_skills",
+    multiple=True,
+    default=(),
+    help="Skill name to exclude when using --target skills (repeatable).",
 )
 @click.option(
     "--runtime",
@@ -75,6 +84,7 @@ def export(
     ctx: click.Context,
     app_target: str | None,
     target: str,
+    exclude_skills: tuple[str, ...],
     runtime: str,
     output_path: Path,
     include_mocks: bool,
@@ -89,9 +99,36 @@ def export(
         raise click.UsageError(msg)
 
     normalized_target = target.strip().lower()
-    if normalized_target != "aistudio":
-        msg = f"Unsupported export target {target!r}; expected 'aistudio'."
+    if normalized_target not in {"aistudio", "skills"}:
+        msg = f"Unsupported export target {target!r}; expected 'aistudio' or 'skills'."
         raise click.UsageError(msg)
+    if exclude_skills and normalized_target != "skills":
+        msg = "--exclude-skill is only supported with --target skills."
+        raise click.UsageError(msg)
+
+    if normalized_target == "skills":
+        if output_path.suffix.lower() == ".zip":
+            msg = "--target skills writes one <name>.zip per skill into a directory; pass a directory path to --out."
+            raise click.UsageError(msg)
+        env = VertebraEnv.from_env(app_target) if app_target is not None else resolve_command_env(ctx)
+        catalog = _resolve_skill_catalog(env.app)
+        if catalog is None:
+            msg = "No MCP SkillCatalog is configured on this application."
+            raise click.ClickException(msg)
+        try:
+            skill_result = export_skill_zips(
+                catalog,
+                output_path,
+                exclude_skills=exclude_skills,
+                force=force,
+            )
+        except (FileExistsError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        if as_json:
+            click.echo(format_json(skill_result.to_dict()))
+            return
+        click.echo(f"Exported {len(skill_result.skills)} skill archive(s) to {skill_result.output_dir}")
+        return
 
     env = VertebraEnv.from_env(app_target) if app_target is not None else resolve_command_env(ctx)
     resolved_runtime = _coerce_runtime(runtime)
@@ -117,6 +154,18 @@ def export(
         f"Exported AI Studio ({result.runtime}) {result.format} to {result.output_path} "
         f"({len(result.files)} files, {result.tool_count} tools)"
     )
+
+
+def _resolve_skill_catalog(app: object) -> SkillCatalog | None:
+    if isinstance(app, SkillCatalog):
+        return app
+    target = find_mcp_target(app)
+    if target is not None and target[0].skill_catalog is not None:
+        return target[0].skill_catalog
+    candidate = _state_attr(app, "skill_catalog")
+    if isinstance(candidate, SkillCatalog):
+        return candidate
+    return None
 
 
 def _coerce_runtime(raw: str) -> AIStudioRuntime:

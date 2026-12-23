@@ -4,13 +4,13 @@ build-backend = "maturin"
 
 [project]
 name = "vertebra-sybase"
-version = "0.12.0"
+version = "0.13.0"
 description = "Standalone pure-Rust SAP ASE / Sybase (TDS 5.0) driver, DB-API 2.0, SQLAlchemy, and SQLSpec client — zero Open Client or FreeTDS."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 authors = [{ name = "Vertebra Contributors" }]
-dependencies = ["vertebra-core==0.12.0"]
+dependencies = ["vertebra-core==0.13.0"]
 keywords = [
     "sybase",
     "sap-ase",

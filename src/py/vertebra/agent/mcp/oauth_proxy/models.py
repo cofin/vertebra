@@ -70,6 +70,8 @@ __all__ = (
     "_validate_client_redirect_uri",
     "_validate_endpoint_url",
     "_validate_redirect_uri",
+    "_validate_remote_url_host",
+    "_validate_resolved_ips",
     "derive_pkce_challenge",
     "generate_pkce_verifier",
     "verify_pkce_s256",
@@ -505,6 +507,40 @@ def _validate_endpoint_url(url: str, *, allow_insecure_localhost: bool, label: s
         raise MCPAuthError(f"Invalid OAuth URL for {label}") from None
 
 
+def _validate_remote_url_host(url: str, *, allow_insecure_localhost: bool, label: str) -> tuple[str, str | None]:
+    validated = _validate_endpoint_url(url, allow_insecure_localhost=allow_insecure_localhost, label=label)
+    host = (urlsplit(validated).hostname or "").lower()
+    if host == "localhost":
+        if allow_insecure_localhost:
+            return validated, None
+        raise MCPAuthError(f"{label} targets a disallowed localhost address")
+    if any(host.endswith(suffix) for suffix in _FORBIDDEN_HOST_SUFFIXES):
+        raise MCPAuthError(f"{label} targets a disallowed local or internal host")
+    literal_ip = parse_literal_ip(host)
+    if literal_ip is not None:
+        if is_disallowed_ip(literal_ip, allow_loopback=allow_insecure_localhost):
+            raise MCPAuthError(f"{label} targets a disallowed private or non-global IP address")
+        return validated, None
+    return validated, host
+
+
+def _validate_resolved_ips(
+    resolved_ips: Sequence[str],
+    *,
+    allow_insecure_localhost: bool,
+    label: str,
+) -> None:
+    if not resolved_ips:
+        raise MCPAuthError(f"{label} resolved to no IP addresses")
+    for raw_ip in resolved_ips:
+        try:
+            parsed_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            raise MCPAuthError(f"{label} resolved to an invalid IP address") from None
+        if is_disallowed_ip(parsed_ip, allow_loopback=allow_insecure_localhost):
+            raise MCPAuthError(f"{label} resolved to a disallowed private or non-global IP address")
+
+
 async def _assert_safe_remote_url(
     url: str,
     *,
@@ -514,18 +550,12 @@ async def _assert_safe_remote_url(
     native_public_client: bool = False,
     label: str,
 ) -> str:
-    validated = _validate_endpoint_url(url, allow_insecure_localhost=allow_insecure_localhost, label=label)
-    host = (urlsplit(validated).hostname or "").lower()
-    if host == "localhost":
-        if allow_insecure_localhost:
-            return validated
-        raise MCPAuthError(f"{label} targets a disallowed localhost address")
-    if any(host.endswith(suffix) for suffix in _FORBIDDEN_HOST_SUFFIXES):
-        raise MCPAuthError(f"{label} targets a disallowed local or internal host")
-    literal_ip = parse_literal_ip(host)
-    if literal_ip is not None:
-        if is_disallowed_ip(literal_ip, allow_loopback=allow_insecure_localhost):
-            raise MCPAuthError(f"{label} targets a disallowed private or non-global IP address")
+    validated, host = _validate_remote_url_host(
+        url,
+        allow_insecure_localhost=allow_insecure_localhost,
+        label=label,
+    )
+    if host is None:
         return validated
 
     if dns_resolver is not None:
@@ -545,15 +575,11 @@ async def _assert_safe_remote_url(
     else:
         return validated
 
-    if not resolved_ips:
-        raise MCPAuthError(f"{label} resolved to no IP addresses")
-    for raw_ip in resolved_ips:
-        try:
-            parsed_ip = ipaddress.ip_address(raw_ip)
-        except ValueError:
-            raise MCPAuthError(f"{label} resolved to an invalid IP address") from None
-        if is_disallowed_ip(parsed_ip, allow_loopback=allow_insecure_localhost):
-            raise MCPAuthError(f"{label} resolved to a disallowed private or non-global IP address")
+    _validate_resolved_ips(
+        resolved_ips,
+        allow_insecure_localhost=allow_insecure_localhost,
+        label=label,
+    )
     return validated
 
 

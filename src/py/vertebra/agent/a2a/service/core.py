@@ -786,9 +786,11 @@ class A2AService(StreamHostMixin):
         self,
         params: dict[str, Any] | None = None,
         context: AgentContext | None = None,
+        *,
+        method: str = "agent/authenticatedExtendedCard",
     ) -> dict[str, Any]:
-        """Serialize the extended AgentCard for the A2A 0.3 ``agent/authenticatedExtendedCard`` JSON-RPC route."""
-        return await v03.handle_extended_card(self, params, context)
+        """Serialize the extended AgentCard for A2A 0.3 extended-card JSON-RPC routes."""
+        return await v03.handle_extended_card(self, params, context, method=method)
 
     def _register_routes(self) -> None:
         self.router.register("message/send", self.handle_message_send)
@@ -802,6 +804,10 @@ class A2AService(StreamHostMixin):
         self.router.register("tasks/pushNotificationConfig/list", self.handle_push_list)
         self.router.register("tasks/pushNotificationConfig/delete", self.handle_push_delete)
         self.router.register("agent/authenticatedExtendedCard", self.handle_extended_card)
+        self.router.register(
+            "agent/getAuthenticatedExtendedCard",
+            functools.partial(self.handle_extended_card, method="agent/getAuthenticatedExtendedCard"),
+        )
 
     async def _cancel_task(self, task_id: str, owner_id: str) -> Task:
         updated = await self._store(

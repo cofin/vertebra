@@ -201,6 +201,7 @@ def _tool_digest_bytes(spec: ToolSpec) -> bytes:
         "exposure": sorted(spec.exposure),
         "requires_confirmation": spec.requires_confirmation,
         "meta": spec.meta,
+        "task_support": spec.task_support,
     }
     return encode_json_bytes(spec_payload)
 

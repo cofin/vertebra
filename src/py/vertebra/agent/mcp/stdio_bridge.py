@@ -21,6 +21,8 @@ from vertebra.agent.core.validation import require_positive_finite, require_posi
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCP_SESSION_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSIONS
 from vertebra.agent.mcp.protocol import (
+    CLIENT_CAPABILITIES_META,
+    CLIENT_INFO_META,
     PROTOCOL_VERSION_META,
     MCPParameterHeaders,
     compile_mcp_parameter_headers,
@@ -149,6 +151,7 @@ class PooledBridgeTransport:
         if client is not None and getattr(client, "follow_redirects", False):
             raise ValueError("MCP bridge requires an HTTP client that does not follow redirects")
         self._client = client
+        self._long_read_client: AsyncHttpClient | None = None
         self._owns_client = client is None
 
     async def request(
@@ -160,7 +163,8 @@ class PooledBridgeTransport:
         timeout_s: float,
     ) -> BridgeResponse:
         """Execute an HTTP request on the pooled client and stream SSE responses as bytes."""
-        client = self._http_client(timeout_s)
+        use_long_read = self._owns_client and _header_ci(headers, "mcp-method") == "tasks/result"
+        client = self._long_read_http_client(timeout_s) if use_long_read else self._http_client(timeout_s)
         upper_method = method.upper()
         response = await client.stream(
             upper_method, url, headers=dict(headers), body=body if upper_method == "POST" else None
@@ -176,11 +180,17 @@ class PooledBridgeTransport:
         return BridgeResponse(status=status, headers=resp_headers, body=resp_bytes)
 
     async def aclose(self) -> None:
-        """Close the client this transport created; an injected client stays open."""
-        if not self._owns_client or self._client is None:
+        """Close the clients this transport created; an injected client stays open."""
+        if not self._owns_client:
             return
         client, self._client = self._client, None
-        client.close()
+        long_read, self._long_read_client = self._long_read_client, None
+        try:
+            if client is not None:
+                client.close()
+        finally:
+            if long_read is not None:
+                long_read.close()
 
     def _http_client(self, timeout_s: float) -> AsyncHttpClient:
         if self._client is None:
@@ -188,6 +198,13 @@ class PooledBridgeTransport:
                 connect_timeout_s=timeout_s, read_timeout_s=timeout_s, follow_redirects=False
             )
         return self._client
+
+    def _long_read_http_client(self, timeout_s: float) -> AsyncHttpClient:
+        if self._long_read_client is None:
+            self._long_read_client = AsyncHttpClient(
+                connect_timeout_s=timeout_s, read_timeout_s=86_400.0, follow_redirects=False
+            )
+        return self._long_read_client
 
 
 def run_stdio_http_bridge(
@@ -545,7 +562,22 @@ class _StdioRelay:
             req_protocol_version = None
         else:
             req_protocol_version = self._negotiated_version or MCP_PROTOCOL_VERSION
-        if frame is not None and method_name and req_protocol_version == MCP_PROTOCOL_VERSION:
+        is_session_or_init = (
+            method_name == "initialize"
+            or self._active_session_id is not None
+            or (self._negotiated_version or "").startswith("2025-")
+        )
+        if frame is not None and method_name and is_session_or_init:
+            params = frame.get("params")
+            if isinstance(params, dict) and isinstance(meta := params.get("_meta"), dict):
+                stateless_keys = (PROTOCOL_VERSION_META, CLIENT_INFO_META, CLIENT_CAPABILITIES_META)
+                if any(key in meta for key in stateless_keys):
+                    for key in stateless_keys:
+                        meta.pop(key, None)
+                    if not meta:
+                        params.pop("_meta", None)
+                    payload = encode_json_bytes(frame)
+        elif frame is not None and method_name and req_protocol_version == MCP_PROTOCOL_VERSION:
             params = frame.setdefault("params", {})
             if isinstance(params, dict):
                 if method_name == "notifications/cancelled":
@@ -621,6 +653,43 @@ class _StdioRelay:
         else:
             await self._emit_rpc_response(resp.body, method_name, req_id)
 
+    async def _relay_async_post(
+        self,
+        payload: bytes,
+        frame: dict[str, Any] | None,
+        req_protocol_version: str | None,
+        extra_headers: dict[str, str],
+        method_name: str,
+        req_id: str | int,
+        scope: CancelScope,
+        session_tg: TaskGroup,
+    ) -> None:
+        try:
+            async with scope:
+                if scope.cancel_called:
+                    return
+                resp = await self._send_with_auth_retry(
+                    method="POST",
+                    payload=payload,
+                    frame=frame,
+                    protocol_version=req_protocol_version,
+                    extra_headers=extra_headers,
+                )
+                if resp.status == 401:
+                    await self._emit_line(
+                        self._build_jsonrpc_error_frame(req_id, -32001, "Bridge authentication failed (HTTP 401)")
+                    )
+                    return
+                await self._dispatch_response(resp, method_name, req_id, session_tg)
+        except ValueError:
+            await self._emit_line(self._build_jsonrpc_error_frame(req_id, -32600, "Invalid MCP SSE response"))
+        except _TRANSPORT_ERRORS as exc:
+            await self._emit_line(
+                self._build_jsonrpc_error_frame(req_id, -32603, f"MCP request failed: {type(exc).__name__}")
+            )
+        finally:
+            self._active_posts.pop(req_id, None)
+
     async def _handle_input_line(self, raw_text: str, session_tg: TaskGroup) -> None:
         stripped = raw_text.strip()
         if not stripped:
@@ -650,6 +719,27 @@ class _StdioRelay:
         if prepared is None:
             return
         payload, req_protocol_version, extra_headers = prepared
+
+        if (
+            method_name == "tasks/result"
+            and isinstance(req_id, (str, int))
+            and not isinstance(req_id, bool)
+            and req_id not in self._active_posts
+        ):
+            scope = CancelScope()
+            self._active_posts[req_id] = scope
+            session_tg.start_soon(
+                self._relay_async_post,
+                payload,
+                frame,
+                req_protocol_version,
+                extra_headers,
+                method_name,
+                req_id,
+                scope,
+                session_tg,
+            )
+            return
 
         resp = await self._send_with_auth_retry(
             method="POST",

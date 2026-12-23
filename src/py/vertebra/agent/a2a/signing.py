@@ -33,7 +33,7 @@ def create_a2a_card_signer(
     """Create a detached JWS signer using the official A2A card canonicalizer."""
     if not key or not key_id or not algorithm or algorithm.lower() == "none":
         raise ValueError("A2A card signing requires a key, key identifier, and signing algorithm")
-    signing = ensure_module("a2a.utils.signing", package="a2a-sdk", install_package="a2a-sdk[signing]")
+    signing = ensure_module("a2a.utils.signing", package="a2a-sdk", install_package="a2a-sdk[signing]>=1.4.1")
     signer: Callable[[ProtobufAgentCard], ProtobufAgentCard] = signing.create_agent_card_signer(
         key, {"alg": algorithm, "kid": key_id, "typ": "JOSE", **({"jku": jwks_url} if jwks_url else {})}
     )

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "vertebra-duckdb"
-version = "0.12.0"
+version = "0.13.0"
 description = "Standalone native Rust DuckDB driver for Python — embedded DuckDB 2.0 with sync/async, DB-API 2.0, built-in SQLAlchemy dialect, SQLSpec, and zero-copy Arrow IPC."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -24,7 +24,7 @@ keywords = [
     "free-threaded",
     "vertebra",
 ]
-dependencies = ["vertebra-core==0.12.0"]
+dependencies = ["vertebra-core==0.13.0"]
 classifiers = [
     "Intended Audience :: Developers",
     "Operating System :: MacOS",

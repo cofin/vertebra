@@ -11,6 +11,7 @@ import tempfile
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 import msgspec
 
@@ -84,6 +85,7 @@ class BenchResult(msgspec.Struct, frozen=True, gc=False):
     cold_seconds: float
     warm_seconds_median: float
     warm_seconds_min: float
+    compression: str
 
 
 def _stub_executable(directory: Path) -> Path:
@@ -143,9 +145,9 @@ def _tree_bytes(stage: Path) -> int:
     return sum(path.stat().st_size for path in stage.rglob("*") if path.is_file())
 
 
-def _launch(executable: Path, cache: Path) -> float:
+def _launch(executable: Path, cache: Path, *, env_prefix: str = "SIDECAR") -> float:
     """Run the sidecar once and return its wall time."""
-    env = {**os.environ, "XDG_CACHE_HOME": str(cache), "VACPACK_CACHE_DIR": str(cache)}
+    env = {**os.environ, "XDG_CACHE_HOME": str(cache), f"{env_prefix}_RUNTIME_HOME": str(cache)}
     start = time.perf_counter()
     result = subprocess.run([str(executable)], env=env, capture_output=True, check=False)
     elapsed = time.perf_counter() - start
@@ -160,16 +162,30 @@ def run_bench(
     files: int,
     size_bytes: int,
     runs: int,
+    compression: Literal["gzip", "zstd"] = "zstd",
+    compression_level: int | None = None,
+    cache_dir: Path | None = None,
 ) -> BenchResult:
     """Assemble a synthetic vacpack sidecar and measure archive, assemble, cold, and warm launch times."""
     vacpack_mod = ensure_module("vacpack", package="vertebra-server[pack]", extra="pack")
     target = BuildTarget.detect_host()
     vac_target = target.to_vacpack_target()
     stage = synthetic_stage(workdir, target, files=files, size_bytes=size_bytes)
-    bundler = vacpack_mod.OnefileBundler(vac_target)
-    archive_path = workdir / "sidecar.tar.gz"
+    bundler = vacpack_mod.OnefileBundler(vac_target, launcher_cache_dir=cache_dir)
+    archive_name = "sidecar.tar.zst" if compression == "zstd" else "sidecar.tar.gz"
+    archive_path = workdir / archive_name
     start = time.perf_counter()
-    bundler.archive(stage, archive_path, root_name="sidecar", target=vac_target)
+    if compression_level is None:
+        bundler.archive(stage, archive_path, root_name="sidecar", target=vac_target, compression=compression)
+    else:
+        bundler.archive(
+            stage,
+            archive_path,
+            root_name="sidecar",
+            target=vac_target,
+            compression=compression,
+            compression_level=compression_level,
+        )
     archive_seconds = time.perf_counter() - start
 
     launch_cfg = vacpack_mod.LaunchConfig(
@@ -184,8 +200,8 @@ def run_bench(
     assemble_seconds = time.perf_counter() - start
 
     cache = workdir / "cache"
-    cold = _launch(executable, cache)
-    warm = [_launch(executable, cache) for _ in range(runs)]
+    cold = _launch(executable, cache, env_prefix=launch_cfg.env_prefix)
+    warm = [_launch(executable, cache, env_prefix=launch_cfg.env_prefix) for _ in range(runs)]
     return BenchResult(
         files=files,
         tree_bytes=_tree_bytes(stage),
@@ -196,6 +212,7 @@ def run_bench(
         cold_seconds=round(cold, 4),
         warm_seconds_median=round(statistics.median(warm), 4),
         warm_seconds_min=round(min(warm), 4),
+        compression=compression,
     )
 
 
@@ -206,6 +223,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--size-mb", type=float, default=78.0)
     parser.add_argument("--runs", type=int, default=10)
     parser.add_argument("--workdir", type=Path, default=None)
+    parser.add_argument("--compression", choices=("gzip", "zstd"), default="zstd")
+    parser.add_argument("--compression-level", type=int, default=None)
+    parser.add_argument("--cache-dir", type=Path, default=None)
     args = parser.parse_args(argv)
     if shutil.which("cc") is None:
         sys.stderr.write("sidecar_startup_bench requires cc on PATH\n")
@@ -217,6 +237,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             files=args.files,
             size_bytes=size_bytes,
             runs=args.runs,
+            compression=args.compression,
+            compression_level=args.compression_level,
+            cache_dir=args.cache_dir,
         )
     sys.stdout.write(format_json(result) + "\n")
     return 0

@@ -18,6 +18,7 @@ from vertebra.agent.core.schema import (
     Tool,
     ToolAnnotations,
     ToolExposure,
+    ToolTaskSupport,
     coerce_icons,
     strip_docstring_sections,
 )
@@ -201,6 +202,7 @@ class MCPServer:
         sync_to_thread: bool | None = None,
         tags: Collection[str] | None = None,
         enabled: bool = True,
+        task_support: ToolTaskSupport | None = None,
     ) -> Callable[[F], F]: ...
 
     def tool(
@@ -224,6 +226,7 @@ class MCPServer:
         sync_to_thread: bool | None = None,
         tags: Collection[str] | None = None,
         enabled: bool = True,
+        task_support: ToolTaskSupport | None = None,
     ) -> Any:
         """Register a function as an MCP tool and return the original function unmodified."""
         surface_template = _resolve_surface_template(ui) if ui is not None else None
@@ -261,6 +264,7 @@ class MCPServer:
                 icons=resolved_icons,
                 meta=resolved_meta,
                 sync_to_thread=effective_sync,
+                task_support=task_support,
             )
             if surface_template is not None:
                 self._register_surface_resources(
@@ -948,6 +952,7 @@ class _ComposableMCPCore(MCPCore):
         *,
         exposure: ToolExposure = "mcp",
         defer_stateless_meta: bool = False,
+        _run_inline: bool = False,
     ) -> dict[str, Any]:
         if self._proxy_dispatcher is not None:
             return cast(
@@ -958,6 +963,7 @@ class _ComposableMCPCore(MCPCore):
                     context,
                     exposure=exposure,
                     defer_stateless_meta=defer_stateless_meta,
+                    _run_inline=_run_inline,
                 ),
             )
         return await super()._handle_tools_call(
@@ -965,6 +971,7 @@ class _ComposableMCPCore(MCPCore):
             context=context,
             exposure=exposure,
             defer_stateless_meta=defer_stateless_meta,
+            _run_inline=_run_inline,
         )
 
     async def _handle_resources_list(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
@@ -1009,12 +1016,14 @@ class _ComposableMCPCore(MCPCore):
         *,
         exposure: ToolExposure = "mcp",
         defer_stateless_meta: bool = False,
+        _run_inline: bool = False,
     ) -> dict[str, Any]:
         return await super()._handle_tools_call(
             params,
             context=context,
             exposure=exposure,
             defer_stateless_meta=defer_stateless_meta,
+            _run_inline=_run_inline,
         )
 
     async def _local_resources_list(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:

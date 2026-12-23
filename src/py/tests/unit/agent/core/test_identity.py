@@ -2,6 +2,8 @@
 
 import ipaddress
 import json
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 from typing import Any, cast
@@ -27,18 +29,23 @@ from vertebra.agent.core.guards import (
 from vertebra.agent.core.identity import (
     IAP_ASSERTION_HEADER,
     IAP_ISSUER,
+    AsyncIdentitySource,
     CallableIdentitySource,
+    CompositeIdentitySource,
     IapIdentitySource,
     IdentityRequest,
     JwksIdentitySource,
     MtlsIdentitySource,
+    TokenInfoIdentitySource,
     extract_principal_identifier,
     is_agent_caller,
     is_agent_principal,
     is_spiffe_uri,
     parse_spiffe_uri,
+    resolve_caller_identity,
 )
-from vertebra.framework.security import JWKSConfig, JWKSVerifier
+from vertebra.agent.mcp.oauth_proxy.verifiers import DEFAULT_GOOGLE_TOKENINFO_ENDPOINT, TokenInfoVerifier
+from vertebra.framework.security import JWKSConfig, JWKSVerifier, RequestPathAudience
 from vertebra.utils.serializers import encode_json_bytes
 
 
@@ -493,3 +500,325 @@ def test_mtls_and_iap_identity_sources_cache_networks_and_jwks(monkeypatch: pyte
         assert caller is not None
         assert caller.user_id == "user-1"
     assert from_dict_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("raw_path", "expect_authenticated"),
+    [
+        ("/mcp/team-a", True),
+        ("/mcp/team-b", False),
+        (None, False),
+    ],
+)
+async def test_resolve_caller_identity_forwards_raw_path_and_iap_request_path_audience(
+    raw_path: str | None,
+    expect_authenticated: bool,
+) -> None:
+    """resolve_caller_identity returns None for anonymous calls and forwards raw_path into IdentityRequest."""
+    assert await resolve_caller_identity(None, {}, None, raw_path=raw_path) is None
+
+    seen_requests: list[IdentityRequest] = []
+
+    def recording_resolver(request: IdentityRequest) -> CallerIdentity | None:
+        seen_requests.append(request)
+        return CallerIdentity(user_id="recorded")
+
+    recorded = await resolve_caller_identity(
+        CallableIdentitySource(resolver=recording_resolver),
+        LoweredHeaders.from_pairs([("x-test", "1"), ("x-test", "2")], lowered=True),
+        "10.0.0.9",
+        raw_path=raw_path,
+    )
+    assert recorded is not None
+    assert recorded.user_id == "recorded"
+    assert len(seen_requests) == 1
+    assert seen_requests[0].raw_path == raw_path
+    assert seen_requests[0].peer == "10.0.0.9"
+    assert isinstance(seen_requests[0].headers, LoweredHeaders)
+    assert "x-test" in seen_requests[0].headers.duplicates
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    public_jwk = json.loads(ECAlgorithm.to_jwk(key.public_key()))
+    public_jwk["kid"] = "iap-raw-path-1"
+    now = int(time.time())
+    token = jwt.encode(
+        {
+            "iss": IAP_ISSUER,
+            "aud": "https://svc.example.com/mcp/team-a",
+            "sub": "accounts.google.com:77",
+            "email": "team-a@example.com",
+            "iat": now - 10,
+            "exp": now + 300,
+        },
+        key,
+        algorithm="ES256",
+        headers={"kid": "iap-raw-path-1"},
+    )
+    iap_source = IapIdentitySource(
+        audience=RequestPathAudience("https://svc.example.com"),
+        jwks={"keys": [public_jwk]},
+    )
+    resolved = await resolve_caller_identity(
+        iap_source,
+        {IAP_ASSERTION_HEADER: token},
+        "10.0.0.1",
+        raw_path=raw_path,
+    )
+    if expect_authenticated:
+        assert resolved is not None
+        assert resolved.user_id == "accounts.google.com:77"
+        assert resolved.email == "team-a@example.com"
+        assert resolved.auth_scheme == "iap"
+    else:
+        assert resolved is None
+
+
+def test_tokeninfo_identity_source_constructor_defaults_and_verifier_passthrough() -> None:
+    """TokenInfoIdentitySource defaults to Google's tokeninfo endpoint or keeps an explicit verifier."""
+    default_source = TokenInfoIdentitySource()
+    assert default_source.verifier.endpoint == DEFAULT_GOOGLE_TOKENINFO_ENDPOINT
+    assert isinstance(default_source, AsyncIdentitySource)
+
+    explicit_verifier = TokenInfoVerifier(
+        endpoint="https://auth.example.com/tokeninfo",
+        client=StubRequester(lambda *_: HttpResponse(401, content=b"{}")),
+        sync_client=SyncStubRequester(lambda *_: HttpResponse(401, content=b"{}")),
+    )
+    wrapped = TokenInfoIdentitySource(explicit_verifier, tenant_claim="org_id", roles_claim="groups")
+    assert wrapped.verifier is explicit_verifier
+    assert wrapped.tenant_claim == "org_id"
+    assert wrapped.roles_claim == "groups"
+
+
+def test_tokeninfo_identity_source_rejects_empty_endpoint() -> None:
+    """TokenInfoIdentitySource passes an empty endpoint through so TokenInfoVerifier fails closed."""
+    with pytest.raises(ValueError, match="Invalid OAuth URL"):
+        TokenInfoIdentitySource(endpoint="")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"endpoint": "https://auth.example.com/tokeninfo"}, id="endpoint"),
+        pytest.param({"endpoint": None}, id="endpoint-none"),
+        pytest.param({"audience": "client-aud"}, id="audience"),
+        pytest.param({"issuer": "https://issuer.example.com"}, id="issuer"),
+        pytest.param({"required_scopes": ()}, id="required-scopes"),
+        pytest.param({"require_email_verified": False}, id="require-email-verified"),
+        pytest.param({"use_bearer_header": False}, id="use-bearer-header"),
+        pytest.param({"ttl_seconds": 60.0}, id="ttl-seconds"),
+        pytest.param({"max_cache_entries": 1024}, id="max-cache-entries"),
+        pytest.param({"allow_insecure_localhost": False}, id="allow-insecure-localhost"),
+        pytest.param({"client": StubRequester(lambda *_: HttpResponse(401, content=b"{}"))}, id="client"),
+        pytest.param({"sync_client": SyncStubRequester(lambda *_: HttpResponse(401, content=b"{}"))}, id="sync-client"),
+        pytest.param({"dns_resolver": lambda _host: ("93.184.216.34",)}, id="dns-resolver"),
+        pytest.param({"clock": time.time}, id="clock"),
+    ],
+)
+def test_tokeninfo_identity_source_rejects_verifier_with_verifier_kwargs(kwargs: dict[str, Any]) -> None:
+    """TokenInfoIdentitySource rejects combining an explicit verifier with verifier-construction kwargs."""
+    explicit_verifier = TokenInfoVerifier(
+        endpoint="https://auth.example.com/tokeninfo",
+        client=StubRequester(lambda *_: HttpResponse(401, content=b"{}")),
+        sync_client=SyncStubRequester(lambda *_: HttpResponse(401, content=b"{}")),
+    )
+    with pytest.raises(ValueError, match="either verifier or verifier options"):
+        TokenInfoIdentitySource(explicit_verifier, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("headers", "status", "payload", "expected_authenticated"),
+    [
+        (
+            {"Authorization": "Bearer test-opaque-token-placeholder"},
+            200,
+            {
+                "sub": "oauth-user-1",
+                "email": "oauth@example.com",
+                "org_id": "tenant-omega",
+                "groups": ["admin", "ops"],
+                "scope": "mcp:read mcp:write",
+                "aud": "https://api.example.com",
+                "exp": 4_102_444_800,
+            },
+            True,
+        ),
+        ({}, 200, {"sub": "ignored", "exp": 4_102_444_800}, False),
+        ({"Authorization": "Basic dXNlcjpwYXNz"}, 200, {"sub": "ignored", "exp": 4_102_444_800}, False),
+        ({"Authorization": "Bearer    "}, 200, {"sub": "ignored", "exp": 4_102_444_800}, False),
+        (
+            {"Authorization": "Bearer test-opaque-token-placeholder"},
+            401,
+            {"error": "invalid_token"},
+            False,
+        ),
+        (
+            {"Authorization": "Bearer test-opaque-token-placeholder"},
+            200,
+            {"sub": "oauth-user-1", "aud": "https://other.example.com", "exp": 4_102_444_800},
+            False,
+        ),
+    ],
+)
+async def test_tokeninfo_identity_source_sync_and_async_resolution(
+    headers: dict[str, str],
+    status: int,
+    payload: dict[str, Any],
+    expected_authenticated: bool,
+) -> None:
+    """TokenInfoIdentitySource resolves valid opaque Bearer tokens and fails closed on missing or invalid tokens."""
+    body = encode_json_bytes(payload)
+    async_client = StubRequester(lambda *_: HttpResponse(status, content=body))
+    sync_client = SyncStubRequester(lambda *_: HttpResponse(status, content=body))
+    source = TokenInfoIdentitySource(
+        endpoint="https://auth.example.com/tokeninfo",
+        audience="https://api.example.com",
+        client=async_client,
+        sync_client=sync_client,
+        tenant_claim="org_id",
+        roles_claim="groups",
+    )
+    request = IdentityRequest(headers=headers, peer="10.0.0.5", raw_path="/mcp")
+
+    sync_identity = source.resolve(request)
+    async_identity = await source.resolve_async(request)
+    dispatched_identity = await resolve_caller_identity(source, headers, "10.0.0.5", raw_path="/mcp")
+
+    for identity in (sync_identity, async_identity, dispatched_identity):
+        if expected_authenticated:
+            assert identity is not None
+            assert identity.user_id == "oauth-user-1"
+            assert identity.email == "oauth@example.com"
+            assert identity.tenant_id == "tenant-omega"
+            assert identity.roles == ("admin", "ops")
+            assert identity.scopes == ("mcp:read", "mcp:write")
+            assert identity.auth_scheme == "jwt"
+        else:
+            assert identity is None
+
+
+@pytest.mark.parametrize(
+    "import_statement",
+    [
+        "import vertebra.agent.core.identity, vertebra.agent.mcp.auth, vertebra.agent.mcp.oauth_proxy.verifiers",
+        "import vertebra.agent.mcp.auth, vertebra.agent.core.identity, vertebra.agent.mcp.oauth_proxy.verifiers",
+        "from vertebra.agent.core.identity import TokenInfoIdentitySource; TokenInfoIdentitySource()",
+    ],
+)
+def test_tokeninfo_identity_source_has_no_circular_imports(import_statement: str) -> None:
+    """Fresh Python interpreters import identity, mcp.auth, and verifiers in any order without circular imports."""
+    completed = subprocess.run(
+        [sys.executable, "-c", import_statement],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_composite_identity_source_rejects_empty_and_copies_sources() -> None:
+    """CompositeIdentitySource requires at least one source and stores an immutable tuple copy."""
+    with pytest.raises(ValueError, match="at least one identity source"):
+        CompositeIdentitySource([])
+
+    first = CallableIdentitySource(resolver=lambda _: None)
+    second = CallableIdentitySource(resolver=lambda _: None)
+    mutable_sources = [first, second]
+    composite = CompositeIdentitySource(mutable_sources)
+    mutable_sources.clear()
+    assert composite.sources == (first, second)
+    assert isinstance(composite, AsyncIdentitySource)
+
+
+@pytest.mark.parametrize(
+    ("first_result", "second_mode", "third_called", "expected_user"),
+    [
+        (CallerIdentity(user_id="iap-user", auth_scheme="iap"), "tokeninfo_valid", False, "iap-user"),
+        (None, "tokeninfo_valid", False, "tokeninfo-user"),
+        (CallerIdentity(), "tokeninfo_valid", False, "tokeninfo-user"),
+        (None, "tokeninfo_invalid", True, "fallback-user"),
+        (CallerIdentity(), "none", True, None),
+    ],
+)
+async def test_composite_identity_source_ordering_skip_and_short_circuit(
+    first_result: CallerIdentity | None,
+    second_mode: str,
+    third_called: bool,
+    expected_user: str | None,
+) -> None:
+    """CompositeIdentitySource skips None or unauthenticated results and short-circuits on the first valid caller."""
+    sync_calls: list[str] = []
+    async_calls: list[str] = []
+
+    def first_sync(_: IdentityRequest) -> CallerIdentity | None:
+        sync_calls.append("first")
+        return first_result
+
+    def first_async(_: IdentityRequest) -> CallerIdentity | None:
+        async_calls.append("first")
+        return first_result
+
+    def make_tokeninfo(calls: list[str]) -> TokenInfoIdentitySource:
+        if second_mode == "tokeninfo_valid":
+            status = 200
+            body = encode_json_bytes({"sub": "tokeninfo-user", "email": "tok@example.com", "exp": 4_102_444_800})
+        else:
+            status = 401
+            body = encode_json_bytes({"error": "invalid_token"})
+
+        def async_handler(*_: Any) -> HttpResponse:
+            calls.append("second")
+            return HttpResponse(status, content=body)
+
+        def sync_handler(*_: Any) -> HttpResponse:
+            calls.append("second")
+            return HttpResponse(status, content=body)
+
+        return TokenInfoIdentitySource(
+            endpoint="https://auth.example.com/tokeninfo",
+            client=StubRequester(async_handler),
+            sync_client=SyncStubRequester(sync_handler),
+        )
+
+    def make_second(calls: list[str]) -> Any:
+        if second_mode == "none":
+
+            def return_none(_: IdentityRequest) -> CallerIdentity | None:
+                calls.append("second")
+                return None
+
+            return CallableIdentitySource(resolver=return_none)
+        return make_tokeninfo(calls)
+
+    def third_resolver(calls: list[str]) -> CallableIdentitySource:
+        def resolve(_: IdentityRequest) -> CallerIdentity | None:
+            calls.append("third")
+            return CallerIdentity(user_id="fallback-user") if expected_user == "fallback-user" else None
+
+        return CallableIdentitySource(resolver=resolve)
+
+    headers = {"Authorization": "Bearer test-opaque-token-placeholder"}
+    request = IdentityRequest(headers=headers, peer="10.0.0.2", raw_path="/mcp")
+
+    sync_composite = CompositeIdentitySource(
+        [CallableIdentitySource(resolver=first_sync), make_second(sync_calls), third_resolver(sync_calls)]
+    )
+    async_composite = CompositeIdentitySource(
+        [CallableIdentitySource(resolver=first_async), make_second(async_calls), third_resolver(async_calls)]
+    )
+
+    sync_resolved = sync_composite.resolve(request)
+    async_resolved = await resolve_caller_identity(async_composite, headers, "10.0.0.2", raw_path="/mcp")
+
+    for resolved, calls in ((sync_resolved, sync_calls), (async_resolved, async_calls)):
+        if expected_user is None:
+            assert resolved is None
+        else:
+            assert resolved is not None
+            assert resolved.user_id == expected_user
+        assert ("third" in calls) is third_called
+        if first_result is not None and first_result.is_authenticated:
+            assert calls == ["first"]
+        else:
+            assert calls[0] == "first"
+            assert calls[1] == "second"

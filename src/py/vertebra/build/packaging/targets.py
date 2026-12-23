@@ -44,6 +44,7 @@ KNOWN_TARGETS: dict[str, tuple[str, str, str, str]] = {
     "x86_64-unknown-linux-gnu": ("linux", "x86_64", "gnu", "x86_64-unknown-linux-gnu"),
     "linux-x86_64-musl": ("linux", "x86_64", "musl", "x86_64-unknown-linux-musl"),
     "linux-x64-musl": ("linux", "x86_64", "musl", "x86_64-unknown-linux-musl"),
+    "linux-amd64-musl": ("linux", "x86_64", "musl", "x86_64-unknown-linux-musl"),
     "x86_64-unknown-linux-musl": ("linux", "x86_64", "musl", "x86_64-unknown-linux-musl"),
     "linux-aarch64": ("linux", "aarch64", "gnu", "aarch64-unknown-linux-gnu"),
     "linux-arm64": ("linux", "aarch64", "gnu", "aarch64-unknown-linux-gnu"),
@@ -53,8 +54,10 @@ KNOWN_TARGETS: dict[str, tuple[str, str, str, str]] = {
     "aarch64-unknown-linux-musl": ("linux", "aarch64", "musl", "aarch64-unknown-linux-musl"),
     "darwin-x86_64": ("darwin", "x86_64", "apple", "x86_64-apple-darwin"),
     "darwin-x64": ("darwin", "x86_64", "apple", "x86_64-apple-darwin"),
+    "darwin-amd64": ("darwin", "x86_64", "apple", "x86_64-apple-darwin"),
     "macos-x86_64": ("darwin", "x86_64", "apple", "x86_64-apple-darwin"),
     "macos-x64": ("darwin", "x86_64", "apple", "x86_64-apple-darwin"),
+    "macos-amd64": ("darwin", "x86_64", "apple", "x86_64-apple-darwin"),
     "x86_64-apple-darwin": ("darwin", "x86_64", "apple", "x86_64-apple-darwin"),
     "darwin-aarch64": ("darwin", "aarch64", "apple", "aarch64-apple-darwin"),
     "darwin-arm64": ("darwin", "aarch64", "apple", "aarch64-apple-darwin"),
@@ -72,7 +75,12 @@ KNOWN_TARGETS: dict[str, tuple[str, str, str, str]] = {
 
 
 class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
-    """Resolved platform triple and python-build-standalone release coordinates."""
+    """Resolved platform triple and python-build-standalone release coordinates.
+
+    On macOS targets, ``vacpack`` 0.2.0 defaults to a macOS 13.0 compatibility
+    floor, configurable per build via ``OnefileConfig.min_macos_version`` and
+    ``vtb build --min-macos``.
+    """
 
     os_name: str
     arch: str
@@ -86,7 +94,12 @@ class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
         return self.python_version.endswith("t")
 
     def to_vacpack_target(self) -> Any:
-        """Convert this build target into a ``vacpack.TargetSpec``."""
+        """Convert this build target into a ``vacpack.TargetSpec``.
+
+        macOS target specs default to a macOS 13.0 compatibility floor under
+        ``vacpack`` 0.2.0, configurable per build via
+        ``OnefileConfig.min_macos_version`` and ``vtb build --min-macos``.
+        """
         vacpack_mod = ensure_module("vacpack", package="vertebra-server[pack]", extra="pack")
         return vacpack_mod.resolve_target(self.rust_triple)
 

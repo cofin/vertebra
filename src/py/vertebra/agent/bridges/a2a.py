@@ -7,11 +7,13 @@ an MCPCore, Agent, or AgentGroup as an A2A 1.0 AgentCard and executable A2AServi
 import ipaddress
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal, Self, cast
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
+
+import msgspec
 
 from vertebra.agent.a2a.config import A2AConfig
 from vertebra.agent.a2a.models import (
@@ -29,12 +31,12 @@ from vertebra.agent.a2a.models import (
     TaskStatus,
     TextPart,
 )
-from vertebra.agent.a2a.policy import FileUriPolicy
+from vertebra.agent.a2a.policy import DisallowedAction, FileUriPolicy, FileUriPolicyError
 from vertebra.agent.a2a.service import A2AService, serialize_struct
 from vertebra.agent.a2a.tasks import A2ATaskStore
 from vertebra.agent.a2a.wire import SendMessageParams, message_to_wire
 from vertebra.agent.agents import Agent, AgentGroup
-from vertebra.agent.core.awaitables import aclose_quietly, maybe_await
+from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.service import MCPCore
@@ -48,18 +50,312 @@ from vertebra.utils.validation import contains_control_or_whitespace
 
 __all__ = [
     "A2AAgentBridge",
+    "A2AClient",
     "DiscoveredA2ATools",
     "a2a_to_tools",
     "agent_to_a2a",
     "mcp_service_to_a2a",
 ]
 
+type A2ADialect = Literal["1.0", "0.3"]
+type A2ADialectOption = Literal["auto", "1.0", "0.3"]
+type A2AProtocolBinding = Literal["JSONRPC", "HTTP+JSON"]
+type A2AProtocolBindingOption = Literal["auto", "JSONRPC", "HTTP+JSON"]
+
 _A2A_VERSIONS: dict[str, re.Pattern[str]] = {
     "1.0": re.compile(r"1\.0(?:\.[0-9]+)?"),
     "0.3": re.compile(r"0\.3(?:\.[0-9]+)?"),
 }
+_VALID_DIALECT_OPTIONS: tuple[str, ...] = ("auto", "1.0", "0.3")
+_VALID_BINDING_OPTIONS: tuple[str, ...] = ("auto", "JSONRPC", "HTTP+JSON")
+_SUPPORTED_BINDINGS: tuple[str, ...] = ("JSONRPC", "HTTP+JSON")
+_V03_URI_KEYS: frozenset[str] = frozenset({"fileWithUri", "file_with_uri"})
 _NON_SLUG_RE: re.Pattern[str] = re.compile(r"[^a-zA-Z0-9]+")
 _NUMERIC_HOST_RE: re.Pattern[str] = re.compile(r"(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:\.(?:0[xX][0-9a-fA-F]+|[0-9]+)){0,3}")
+
+
+class _CandidateInterface(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    url: str
+    protocol_binding: str
+    protocol_version: str
+    tenant: str = ""
+    from_supported_interfaces: bool = False
+
+
+class _ResolvedTarget(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    endpoint: str | None
+    dialect: A2ADialect
+    protocol_binding: A2AProtocolBinding
+    tenant: str
+    skills: tuple[tuple[str, str, str], ...] = ()
+    card_name: str = ""
+    card_description: str = ""
+    is_url: bool = False
+
+
+class A2AClient:
+    """Pure-Vertebra outbound A2A client supporting 0.3/1.0 JSON-RPC and HTTP+JSON transports."""
+
+    def __init__(
+        self,
+        target: AgentCard | Mapping[str, Any] | str,
+        *,
+        endpoint: str | None = None,
+        dialect: A2ADialectOption = "auto",
+        protocol_binding: A2AProtocolBindingOption = "auto",
+        tenant: str = "",
+        headers: Mapping[str, str] | None = None,
+        client: AsyncHttpClient | AsyncHttpRequester | None = None,
+        transport: Callable[[dict[str, Any], dict[str, str]], Any] | None = None,
+        file_uri_policy: FileUriPolicy | None = None,
+        allow_private_endpoints: bool = False,
+    ) -> None:
+        resolved = _resolve_remote_target(
+            target,
+            endpoint=endpoint,
+            dialect=dialect,
+            protocol_binding=protocol_binding,
+            tenant=tenant,
+            allow_private_endpoints=allow_private_endpoints,
+        )
+        self._init_from_resolved(
+            resolved,
+            headers=headers,
+            client=client,
+            transport=transport,
+            file_uri_policy=file_uri_policy,
+            allow_private_endpoints=allow_private_endpoints,
+        )
+
+    @classmethod
+    def _from_resolved(
+        cls,
+        resolved: _ResolvedTarget,
+        *,
+        headers: Mapping[str, str] | None = None,
+        client: AsyncHttpClient | AsyncHttpRequester | None = None,
+        transport: Any | None = None,
+        file_uri_policy: FileUriPolicy | None = None,
+        allow_private_endpoints: bool = False,
+    ) -> Self:
+        instance = cls.__new__(cls)
+        instance._init_from_resolved(
+            resolved,
+            headers=headers,
+            client=client,
+            transport=transport,
+            file_uri_policy=file_uri_policy,
+            allow_private_endpoints=allow_private_endpoints,
+        )
+        return instance
+
+    def _init_from_resolved(
+        self,
+        resolved: _ResolvedTarget,
+        *,
+        headers: Mapping[str, str] | None,
+        client: AsyncHttpClient | AsyncHttpRequester | None,
+        transport: Any | None,
+        file_uri_policy: FileUriPolicy | None,
+        allow_private_endpoints: bool,
+    ) -> None:
+        if transport is not None and not callable(transport) and not callable(getattr(transport, "send_message", None)):
+            raise TypeError("A2AClient transport must be callable or provide send_message()")
+        if resolved.endpoint is None and transport is None:
+            raise ValueError("An absolute http(s):// A2A endpoint URL is required")
+        self._endpoint: str = resolved.endpoint or ""
+        self._dialect: A2ADialect = resolved.dialect
+        self._protocol_binding: A2AProtocolBinding = resolved.protocol_binding
+        self._tenant: str = resolved.tenant
+        self._headers: dict[str, str] = dict(headers) if headers is not None else {}
+        self._client: AsyncHttpClient | AsyncHttpRequester | None = client
+        self._owned_client: AsyncHttpClient | None = None
+        self._transport: Any | None = transport
+        self._policy: FileUriPolicy = file_uri_policy if file_uri_policy is not None else FileUriPolicy()
+        self._allow_private_endpoints: bool = allow_private_endpoints
+
+    @property
+    def endpoint(self) -> str:
+        """Resolved remote endpoint URL."""
+        return self._endpoint
+
+    @property
+    def dialect(self) -> A2ADialect:
+        """Resolved A2A protocol dialect."""
+        return self._dialect
+
+    @property
+    def protocol_binding(self) -> A2AProtocolBinding:
+        """Resolved A2A transport binding."""
+        return self._protocol_binding
+
+    @property
+    def tenant(self) -> str:
+        """Resolved tenant identifier."""
+        return self._tenant
+
+    def _get_client(self) -> AsyncHttpClient | AsyncHttpRequester:
+        if self._client is not None:
+            return self._client
+        if self._owned_client is None:
+            self._owned_client = AsyncHttpClient(
+                follow_redirects=False,
+                address_policy="private" if self._allow_private_endpoints else "public",
+            )
+        return self._owned_client
+
+    def _build_request(
+        self,
+        message: Message,
+        *,
+        context: AgentContext | None,
+        stream: bool,
+    ) -> tuple[str, dict[str, str], dict[str, Any], str]:
+        if self._protocol_binding == "HTTP+JSON":
+            base = self._endpoint.rstrip("/")
+            if self._dialect == "0.3":
+                suffix = "/v1/message:stream" if stream else "/v1/message:send"
+                url = f"{base}{suffix}"
+                payload = _encode_v03_rest_send_body(message)
+                req_headers = _build_outbound_headers(self._headers, "0.3", context)
+            else:
+                tenant_seg = f"/{quote(self._tenant, safe='')}" if self._tenant else ""
+                suffix = "/message:stream" if stream else "/message:send"
+                url = f"{base}{tenant_seg}{suffix}"
+                wire_msg = message_to_wire(message)
+                payload = cast(
+                    "dict[str, Any]", to_json_builtins(SendMessageParams(tenant=self._tenant, message=wire_msg))
+                )
+                req_headers = _build_outbound_headers(self._headers, "1.0", context)
+            return url, req_headers, payload, ""
+
+        request_id = str(uuid4())
+        if self._dialect == "1.0":
+            wire_msg = message_to_wire(message)
+            params = cast("dict[str, Any]", to_json_builtins(SendMessageParams(tenant=self._tenant, message=wire_msg)))
+            method = "SendStreamingMessage" if stream else "SendMessage"
+            req_headers = _build_outbound_headers(self._headers, "1.0", context)
+        else:
+            params = _v03_jsonrpc_params(message)
+            method = "message/stream" if stream else "message/send"
+            req_headers = _build_outbound_headers(self._headers, "0.3", context, rpc_params=params)
+        payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        return self._endpoint, req_headers, payload, request_id
+
+    def _http_headers(self, req_headers: dict[str, str], *, stream: bool) -> dict[str, str]:
+        if self._protocol_binding == "HTTP+JSON" and self._dialect == "1.0":
+            content_type = "application/a2a+json"
+            accept = "text/event-stream" if stream else "application/a2a+json, application/json"
+        else:
+            content_type = "application/json"
+            accept = "text/event-stream" if stream else "application/json"
+        return {"Content-Type": content_type, "Accept": accept, **req_headers}
+
+    async def send_message(self, message: Message, *, context: AgentContext | None = None) -> Any:
+        """Send a unary A2A message and return the sanitized task, message, or response payload."""
+        sanitized_message = self._policy.sanitize_message(message)
+        send_message_method = getattr(self._transport, "send_message", None) if self._transport is not None else None
+        if callable(send_message_method):
+            result = await maybe_await(send_message_method(sanitized_message))
+            if isinstance(result, Task):
+                return _sanitize_a2a_value(self._policy, serialize_struct(self._policy.sanitize_task(result)))
+            if isinstance(result, Message):
+                return _sanitize_a2a_value(self._policy, serialize_struct(self._policy.sanitize_message(result)))
+            return _sanitize_a2a_value(self._policy, result)
+
+        url, req_headers, payload, request_id = self._build_request(sanitized_message, context=context, stream=False)
+        if self._transport is not None:
+            response = cast("dict[str, Any]", await maybe_await(self._transport(payload, req_headers)))
+        else:
+            if not url:
+                raise ValueError("An absolute http(s):// A2A endpoint URL is required")
+            _validate_a2a_endpoint_url(url, allow_private_endpoints=self._allow_private_endpoints)
+            raw_response = await self._get_client().request(
+                "POST",
+                url,
+                headers=self._http_headers(req_headers, stream=False),
+                body=encode_json_bytes(payload),
+            )
+            raw_response.raise_for_status()
+            envelope = decode_json(raw_response.content)
+            if not isinstance(envelope, dict):
+                kind = "HTTP+JSON" if self._protocol_binding == "HTTP+JSON" else "JSON-RPC"
+                raise ValueError(f"Invalid A2A {kind} response")
+            response = envelope
+
+        if self._protocol_binding == "HTTP+JSON":
+            return _sanitize_a2a_value(self._policy, _unwrap_rest_response(response))
+        if self._dialect == "1.0":
+            return _sanitize_a2a_value(self._policy, _unwrap_v10_response(response, request_id))
+        raw = {"error": response["error"]} if "error" in response else response.get("result", response)
+        return _sanitize_a2a_value(self._policy, raw)
+
+    async def stream_message(
+        self,
+        message: Message,
+        *,
+        context: AgentContext | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Send a streaming A2A message and yield sanitized SSE event dictionaries."""
+        http_client = self._get_client()
+        stream_method = getattr(http_client, "stream", None)
+        if not callable(stream_method):
+            raise TypeError("Streaming A2A requests require an AsyncHttpClient supporting stream()")
+        sanitized_message = self._policy.sanitize_message(message)
+        url, req_headers, payload, _ = self._build_request(sanitized_message, context=context, stream=True)
+        if not url:
+            raise ValueError("An absolute http(s):// A2A endpoint URL is required for streaming")
+        _validate_a2a_endpoint_url(url, allow_private_endpoints=self._allow_private_endpoints)
+        stream = await cast("Callable[..., Awaitable[Any]]", stream_method)(
+            "POST",
+            url,
+            headers=self._http_headers(req_headers, stream=True),
+            body=encode_json_bytes(payload),
+        )
+        try:
+            content_type = (stream.header("content-type") or "").split(";", 1)[0].strip().lower()
+            if stream.status >= 400:
+                raw_error = await stream.read()
+                detail = raw_error.decode("utf-8", errors="replace").strip()
+                msg = f"A2A streaming request failed with HTTP {stream.status}"
+                if detail:
+                    msg = f"{msg}: {detail}"
+                raise ValueError(msg)
+            if content_type != "text/event-stream":
+                raw_body = await stream.read()
+                detail = raw_body.decode("utf-8", errors="replace").strip()
+                msg = f"A2A streaming request returned non-SSE content type {content_type!r} (HTTP {stream.status})"
+                if detail:
+                    msg = f"{msg}: {detail}"
+                raise ValueError(msg)
+            while True:
+                events = await stream.next_events()
+                if events is None:
+                    break
+                for _event_name, data in events:
+                    if not data or not data.strip():
+                        continue
+                    decoded = decode_json(data)
+                    sanitized = _sanitize_a2a_value(self._policy, decoded)
+                    if isinstance(sanitized, Mapping):
+                        yield dict(sanitized)
+                    else:
+                        yield {"data": sanitized}
+        finally:
+            stream.close()
+
+    async def aclose(self) -> None:
+        """Close the HTTP client created internally by this client, if any."""
+        active, self._owned_client = self._owned_client, None
+        if active is not None:
+            active.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        _ = exc_info
+        await self.aclose()
 
 
 class DiscoveredA2ATools(list[Tool]):
@@ -458,148 +754,43 @@ def agent_to_a2a(
 
 
 def a2a_to_tools(
-    target: AgentCard | str,
+    target: AgentCard | Mapping[str, Any] | str,
     *,
     transport: Any | None = None,
     client: AsyncHttpRequester | None = None,
     file_uri_policy: FileUriPolicy | None = None,
     prefix: str | None = None,
     endpoint: str | None = None,
-    dialect: Literal["1.0", "0.3"] = "1.0",
+    dialect: A2ADialectOption = "auto",
+    protocol_binding: A2AProtocolBindingOption = "auto",
     tenant: str = "",
     headers: Mapping[str, str] | None = None,
     name: str | None = None,
     description: str | None = None,
     allow_private_endpoints: bool = False,
 ) -> DiscoveredA2ATools:
-    """Project a remote A2A ``AgentCard`` or endpoint URL into callable Vertebra ``Tool`` objects."""
-    if dialect not in ("1.0", "0.3"):
-        raise ValueError("Unknown A2A bridge dialect")
+    """Project a remote A2A ``AgentCard``, card mapping, or endpoint URL into callable Vertebra ``Tool`` objects."""
     policy = file_uri_policy if file_uri_policy is not None else FileUriPolicy()
-    extra_headers = dict(headers) if headers is not None else {}
+    resolved = _resolve_remote_target(
+        target,
+        endpoint=endpoint,
+        dialect=dialect,
+        protocol_binding=protocol_binding,
+        tenant=tenant,
+        allow_private_endpoints=allow_private_endpoints,
+    )
+    tool_entries = _build_tool_entries(resolved, prefix=prefix, name=name, description=description)
+    a2a_client = A2AClient._from_resolved(
+        resolved,
+        headers=headers,
+        client=client,
+        transport=transport,
+        file_uri_policy=policy,
+        allow_private_endpoints=allow_private_endpoints,
+    )
 
-    resolved_endpoint: str | None = None
-    resolved_tenant = tenant
-    tool_entries: list[tuple[str, str, str, str | None]] = []
-
-    raw_target = cast("object", target)
-    if isinstance(raw_target, str):
-        _validate_a2a_endpoint_url(raw_target, allow_private_endpoints=allow_private_endpoints)
-        if endpoint is not None:
-            _validate_a2a_endpoint_url(endpoint, allow_private_endpoints=allow_private_endpoints)
-        resolved_endpoint = endpoint or raw_target
-        base_name = name or "a2a_agent"
-        tool_name = f"{prefix}_{base_name}" if prefix else base_name
-        tool_desc = description or f"Invoke remote A2A agent at {resolved_endpoint}"
-        tool_entries.append((tool_name, name or base_name, tool_desc, None))
-    elif isinstance(raw_target, AgentCard):
-        if endpoint is not None:
-            _validate_a2a_endpoint_url(endpoint, allow_private_endpoints=allow_private_endpoints)
-        interface = _select_a2a_interface(raw_target, endpoint, dialect, tenant)
-        resolved_endpoint = endpoint or (interface.url if interface is not None else None)
-        if resolved_endpoint is not None:
-            _validate_a2a_endpoint_url(resolved_endpoint, allow_private_endpoints=allow_private_endpoints)
-        if interface is not None and not resolved_tenant and interface.tenant:
-            resolved_tenant = interface.tenant
-        if raw_target.skills:
-            for skill in raw_target.skills:
-                skill_tool_name = f"{prefix}_{skill.id}" if prefix else skill.id
-                skill_title = skill.name or skill_tool_name
-                skill_desc = skill.description or description or skill.name or f"A2A skill {skill.id}"
-                tool_entries.append((skill_tool_name, skill_title, skill_desc, skill.id))
-        else:
-            base_name = name or _slugify_agent_name(raw_target.name)
-            tool_name = f"{prefix}_{base_name}" if prefix else base_name
-            tool_desc = (
-                description
-                or raw_target.description
-                or raw_target.name
-                or f"Invoke remote A2A agent '{raw_target.name}'"
-            )
-            tool_entries.append((tool_name, raw_target.name or tool_name, tool_desc, None))
-    else:
-        msg = f"Expected AgentCard or endpoint URL string, got {type(target).__name__}"
-        raise TypeError(msg)
-
-    owned_client: AsyncHttpClient | None = None
-
-    def _get_client() -> AsyncHttpRequester:
-        nonlocal owned_client
-        if client is not None:
-            return client
-        if owned_client is None:
-            owned_client = AsyncHttpClient(
-                follow_redirects=False,
-                address_policy="private" if allow_private_endpoints else "public",
-            )
-        return owned_client
-
-    async def _close_owned_client() -> None:
-        nonlocal owned_client
-        active, owned_client = owned_client, None
-        if active is not None:
-            await aclose_quietly(active)
-
-    send_message_method = getattr(transport, "send_message", None) if transport is not None else None
-    send_fn: Callable[[Message, AgentContext | None], Awaitable[Any]]
-
-    if callable(send_message_method):
-
-        async def _send_interactions(message: Message, context: AgentContext | None) -> Any:
-            _ = context
-            result = await maybe_await(send_message_method(message))
-            if isinstance(result, Task):
-                return policy.sanitize_value(serialize_struct(policy.sanitize_task(result)))
-            if isinstance(result, Message):
-                return policy.sanitize_value(serialize_struct(policy.sanitize_message(result)))
-            return policy.sanitize_value(result)
-
-        send_fn = _send_interactions
-    else:
-        post: Callable[[dict[str, Any], dict[str, str]], Awaitable[dict[str, Any]]]
-        if transport is not None:
-            if not callable(transport):
-                msg = "a2a_to_tools transport must be callable or provide send_message()"
-                raise TypeError(msg)
-
-            async def _callable_post(payload: dict[str, Any], req_headers: dict[str, str]) -> dict[str, Any]:
-                return cast("dict[str, Any]", await maybe_await(transport(payload, req_headers)))
-
-            post = _callable_post
-        else:
-            post = _http_json_transport(
-                resolved_endpoint,
-                _get_client,
-                allow_private_endpoints=allow_private_endpoints,
-            )
-
-        if dialect == "1.0":
-
-            async def _send_v10(message: Message, context: AgentContext | None) -> Any:
-                request_id = str(uuid4())
-                wire_msg = message_to_wire(message)
-                params = to_json_builtins(SendMessageParams(tenant=resolved_tenant, message=wire_msg))
-                req_headers = {**extra_headers, "A2A-Version": "1.0", **_trace_headers_a2a(context)}
-                response = await post(
-                    {"jsonrpc": "2.0", "id": request_id, "method": "SendMessage", "params": params},
-                    req_headers,
-                )
-                return policy.sanitize_value(_unwrap_v10_response(response, request_id))
-
-            send_fn = _send_v10
-        else:
-
-            async def _send_v03(message: Message, context: AgentContext | None) -> Any:
-                params = {"message": serialize_struct(message), "contextId": message.context_id}
-                req_headers = {**extra_headers, **_trace_headers_a2a(context, params)}
-                response = await post(
-                    {"jsonrpc": "2.0", "id": str(uuid4()), "method": "message/send", "params": params},
-                    req_headers,
-                )
-                raw = {"error": response["error"]} if "error" in response else response.get("result", response)
-                return policy.sanitize_value(raw)
-
-            send_fn = _send_v03
+    async def _send_fn(message: Message, context: AgentContext | None) -> Any:
+        return await a2a_client.send_message(message, context=context)
 
     return DiscoveredA2ATools(
         [
@@ -609,11 +800,11 @@ def a2a_to_tools(
                 description=entry_desc,
                 skill_id=skill_id,
                 policy=policy,
-                send_fn=send_fn,
+                send_fn=_send_fn,
             )
             for entry_name, entry_title, entry_desc, skill_id in tool_entries
         ],
-        close_fn=_close_owned_client,
+        close_fn=a2a_client.aclose,
     )
 
 
@@ -739,24 +930,356 @@ def _slugify_agent_name(name: str) -> str:
     return slug or "a2a_agent"
 
 
-def _select_a2a_interface(
-    card: AgentCard,
+def _extract_card_candidates(
+    card: AgentCard | Mapping[str, Any],
+) -> tuple[list[_CandidateInterface], bool, str]:
+    candidates: list[_CandidateInterface] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    has_supported_interfaces = False
+    preferred_transport = "JSONRPC"
+
+    def _add(
+        url: str,
+        protocol_binding: str,
+        protocol_version: str,
+        tenant: str = "",
+        *,
+        from_supported_interfaces: bool = False,
+    ) -> None:
+        key = (url, protocol_binding, protocol_version, tenant)
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append(
+            _CandidateInterface(
+                url=url,
+                protocol_binding=protocol_binding,
+                protocol_version=protocol_version,
+                tenant=tenant,
+                from_supported_interfaces=from_supported_interfaces,
+            )
+        )
+
+    if isinstance(card, AgentCard):
+        for iface in card.supported_interfaces:
+            if not iface.url:
+                continue
+            has_supported_interfaces = True
+            _add(
+                iface.url,
+                iface.protocol_binding,
+                iface.protocol_version,
+                iface.tenant or "",
+                from_supported_interfaces=True,
+            )
+        return candidates, has_supported_interfaces, preferred_transport
+
+    raw_supported = card.get("supportedInterfaces")
+    if isinstance(raw_supported, Sequence) and not isinstance(raw_supported, (str, bytes, bytearray)):
+        for entry in raw_supported:
+            if not isinstance(entry, Mapping):
+                continue
+            entry_url = entry.get("url")
+            if not isinstance(entry_url, str) or not entry_url:
+                continue
+            has_supported_interfaces = True
+            raw_binding = entry.get("protocolBinding") or entry.get("transport") or "JSONRPC"
+            raw_version = entry.get("protocolVersion") or "1.0"
+            entry_tenant = entry.get("tenant")
+            _add(
+                entry_url,
+                str(raw_binding),
+                str(raw_version),
+                str(entry_tenant) if isinstance(entry_tenant, str) else "",
+                from_supported_interfaces=True,
+            )
+
+    top_version_raw = card.get("protocolVersion")
+    top_version = str(top_version_raw) if isinstance(top_version_raw, str) and top_version_raw else "0.3.0"
+    top_transport_raw = card.get("preferredTransport")
+    if isinstance(top_transport_raw, str) and top_transport_raw:
+        preferred_transport = top_transport_raw
+    top_url = card.get("url")
+    if isinstance(top_url, str) and top_url:
+        _add(top_url, preferred_transport, top_version)
+
+    raw_additional = card.get("additionalInterfaces")
+    if isinstance(raw_additional, Sequence) and not isinstance(raw_additional, (str, bytes, bytearray)):
+        for entry in raw_additional:
+            if not isinstance(entry, Mapping):
+                continue
+            entry_url = entry.get("url")
+            if not isinstance(entry_url, str) or not entry_url:
+                continue
+            entry_transport_raw = entry.get("transport") or entry.get("protocolBinding") or "JSONRPC"
+            entry_version_raw = entry.get("protocolVersion")
+            entry_version = (
+                str(entry_version_raw) if isinstance(entry_version_raw, str) and entry_version_raw else top_version
+            )
+            entry_tenant = entry.get("tenant")
+            _add(
+                entry_url,
+                str(entry_transport_raw),
+                entry_version,
+                str(entry_tenant) if isinstance(entry_tenant, str) else "",
+            )
+
+    return candidates, has_supported_interfaces, preferred_transport
+
+
+def _extract_raw_skills(card: Mapping[str, Any]) -> tuple[tuple[str, str, str], ...]:
+    raw_skills = card.get("skills")
+    if not isinstance(raw_skills, Sequence) or isinstance(raw_skills, (str, bytes, bytearray)):
+        return ()
+    skills: list[tuple[str, str, str]] = []
+    for item in raw_skills:
+        if isinstance(item, AgentSkill):
+            skills.append((item.id, item.name or item.id, item.description or ""))
+        elif isinstance(item, Mapping):
+            raw_id = item.get("id")
+            if not isinstance(raw_id, str) or not raw_id:
+                continue
+            raw_name = item.get("name")
+            skill_name = str(raw_name) if isinstance(raw_name, str) and raw_name else raw_id
+            raw_desc = item.get("description")
+            skill_desc = str(raw_desc) if isinstance(raw_desc, str) else ""
+            skills.append((raw_id, skill_name, skill_desc))
+    return tuple(skills)
+
+
+def _resolve_remote_target(
+    target: AgentCard | Mapping[str, Any] | str,
+    *,
     endpoint: str | None,
-    dialect: Literal["1.0", "0.3"],
+    dialect: A2ADialectOption,
+    protocol_binding: A2AProtocolBindingOption,
     tenant: str,
-) -> AgentInterface | None:
-    return next(
-        (
-            iface
-            for iface in card.supported_interfaces
-            if iface.url
-            and iface.protocol_binding == "JSONRPC"
-            and _A2A_VERSIONS[dialect].fullmatch(iface.protocol_version) is not None
-            and (endpoint is None or iface.url == endpoint)
-            and (not tenant or not iface.tenant or iface.tenant == tenant)
-        ),
-        None,
+    allow_private_endpoints: bool,
+) -> _ResolvedTarget:
+    if dialect not in _VALID_DIALECT_OPTIONS:
+        raise ValueError("Unknown A2A bridge dialect")
+    if protocol_binding not in _VALID_BINDING_OPTIONS:
+        raise ValueError("Unknown A2A protocol binding")
+
+    raw_target = cast("object", target)
+    if isinstance(raw_target, str):
+        _validate_a2a_endpoint_url(raw_target, allow_private_endpoints=allow_private_endpoints)
+        if endpoint is not None:
+            _validate_a2a_endpoint_url(endpoint, allow_private_endpoints=allow_private_endpoints)
+        resolved_dialect: A2ADialect = "1.0" if dialect == "auto" else dialect
+        resolved_binding: A2AProtocolBinding = "JSONRPC" if protocol_binding == "auto" else protocol_binding
+        return _ResolvedTarget(
+            endpoint=endpoint or raw_target,
+            dialect=resolved_dialect,
+            protocol_binding=resolved_binding,
+            tenant=tenant,
+            is_url=True,
+        )
+
+    if not isinstance(raw_target, (AgentCard, Mapping)):
+        msg = f"Expected AgentCard, card mapping, or endpoint URL string, got {type(target).__name__}"
+        raise TypeError(msg)
+
+    if endpoint is not None:
+        _validate_a2a_endpoint_url(endpoint, allow_private_endpoints=allow_private_endpoints)
+
+    candidates, has_supported_interfaces, preferred_transport = _extract_card_candidates(raw_target)
+    filtered = [
+        candidate
+        for candidate in candidates
+        if candidate.protocol_binding in _SUPPORTED_BINDINGS
+        and (endpoint is None or candidate.url == endpoint)
+        and (not tenant or not candidate.tenant or candidate.tenant == tenant)
+        and (dialect == "auto" or _A2A_VERSIONS[dialect].fullmatch(candidate.protocol_version) is not None)
+        and protocol_binding in ("auto", candidate.protocol_binding)
+    ]
+
+    if dialect != "auto":
+        chosen_dialect: A2ADialect = dialect
+    elif any(_A2A_VERSIONS["1.0"].fullmatch(c.protocol_version) is not None for c in filtered):
+        chosen_dialect = "1.0"
+    elif any(_A2A_VERSIONS["0.3"].fullmatch(c.protocol_version) is not None for c in filtered):
+        chosen_dialect = "0.3"
+    else:
+        chosen_dialect = "1.0"
+
+    dialect_matches = [c for c in filtered if _A2A_VERSIONS[chosen_dialect].fullmatch(c.protocol_version) is not None]
+    if protocol_binding != "auto":
+        selected = next((c for c in dialect_matches if c.protocol_binding == protocol_binding), None)
+    elif chosen_dialect == "0.3" and not has_supported_interfaces and preferred_transport == "HTTP+JSON":
+        selected = next(
+            (c for c in dialect_matches if c.protocol_binding == "HTTP+JSON"),
+            dialect_matches[0] if dialect_matches else None,
+        )
+    else:
+        selected = next(
+            (c for c in dialect_matches if c.protocol_binding == "JSONRPC"),
+            dialect_matches[0] if dialect_matches else None,
+        )
+
+    if protocol_binding != "auto":
+        chosen_binding: A2AProtocolBinding = protocol_binding
+    elif selected is not None:
+        chosen_binding = cast("A2AProtocolBinding", selected.protocol_binding)
+    else:
+        chosen_binding = "JSONRPC"
+
+    resolved_endpoint = endpoint or (selected.url if selected is not None else None)
+    if resolved_endpoint is not None:
+        _validate_a2a_endpoint_url(resolved_endpoint, allow_private_endpoints=allow_private_endpoints)
+    resolved_tenant = tenant or (selected.tenant if selected is not None else "")
+
+    if isinstance(raw_target, AgentCard):
+        skills = tuple((skill.id, skill.name or skill.id, skill.description or "") for skill in raw_target.skills)
+        card_name = raw_target.name
+        card_description = raw_target.description
+    else:
+        skills = _extract_raw_skills(raw_target)
+        card_name = str(raw_target.get("name") or "")
+        card_description = str(raw_target.get("description") or "")
+
+    return _ResolvedTarget(
+        endpoint=resolved_endpoint,
+        dialect=chosen_dialect,
+        protocol_binding=chosen_binding,
+        tenant=resolved_tenant,
+        skills=skills,
+        card_name=card_name,
+        card_description=card_description,
     )
+
+
+def _build_tool_entries(
+    resolved: _ResolvedTarget,
+    *,
+    prefix: str | None,
+    name: str | None,
+    description: str | None,
+) -> list[tuple[str, str, str, str | None]]:
+    if resolved.is_url:
+        base_name = name or "a2a_agent"
+        tool_name = f"{prefix}_{base_name}" if prefix else base_name
+        tool_desc = description or f"Invoke remote A2A agent at {resolved.endpoint}"
+        return [(tool_name, name or base_name, tool_desc, None)]
+    if resolved.skills:
+        return [
+            (
+                f"{prefix}_{skill_id}" if prefix else skill_id,
+                skill_name or (f"{prefix}_{skill_id}" if prefix else skill_id),
+                skill_desc or description or skill_name or f"A2A skill {skill_id}",
+                skill_id,
+            )
+            for skill_id, skill_name, skill_desc in resolved.skills
+        ]
+    base_name = name or _slugify_agent_name(resolved.card_name)
+    tool_name = f"{prefix}_{base_name}" if prefix else base_name
+    tool_desc = (
+        description
+        or resolved.card_description
+        or resolved.card_name
+        or f"Invoke remote A2A agent '{resolved.card_name}'"
+    )
+    return [(tool_name, resolved.card_name or tool_name, tool_desc, None)]
+
+
+def _build_outbound_headers(
+    extra_headers: Mapping[str, str],
+    dialect: A2ADialect,
+    context: AgentContext | None,
+    *,
+    rpc_params: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    headers = dict(extra_headers)
+    headers["A2A-Version"] = dialect
+    headers.update(_trace_headers_a2a(context, rpc_params))
+    if dialect == "0.3":
+        ext_value = next((value for key, value in headers.items() if key.lower() == "a2a-extensions"), None)
+        if ext_value is not None and not any(key.lower() == "x-a2a-extensions" for key in headers):
+            headers["X-A2A-Extensions"] = ext_value
+    return headers
+
+
+def _v03_jsonrpc_params(message: Message) -> dict[str, Any]:
+    params: dict[str, Any] = {"message": serialize_struct(message)}
+    if message.context_id is not None:
+        params["contextId"] = message.context_id
+    return params
+
+
+def _encode_v03_rest_part(part: Part) -> dict[str, Any]:
+    if isinstance(part, TextPart):
+        encoded: dict[str, Any] = {"text": part.text}
+    elif isinstance(part, DataPart):
+        encoded = {"data": {"data": to_json_builtins(part.data)}}
+    else:
+        file_payload: dict[str, Any] = {}
+        if part.file.uri:
+            file_payload["fileWithUri"] = part.file.uri
+        elif part.file.data is not None:
+            file_payload["fileWithBytes"] = part.file.data
+        mime_type = part.file.mime_type or part.media_type
+        if mime_type:
+            file_payload["mimeType"] = mime_type
+        file_name = part.file.filename or part.filename
+        if file_name:
+            file_payload["name"] = file_name
+        encoded = {"file": file_payload}
+    if part.metadata:
+        encoded["metadata"] = to_json_builtins(part.metadata)
+    return encoded
+
+
+def _encode_v03_rest_send_body(message: Message) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "messageId": message.message_id,
+        "role": "ROLE_USER" if message.role == "user" else "ROLE_AGENT",
+        "content": [_encode_v03_rest_part(part) for part in message.parts],
+    }
+    if message.context_id:
+        body["contextId"] = message.context_id
+    if message.task_id:
+        body["taskId"] = message.task_id
+    if message.metadata:
+        body["metadata"] = to_json_builtins(message.metadata)
+    if message.extensions:
+        body["extensions"] = list(message.extensions)
+    return {"message": body}
+
+
+def _sanitize_a2a_value(policy: FileUriPolicy, value: Any) -> Any:
+    return _sanitize_v03_uri_keys(policy, policy.sanitize_value(value))
+
+
+def _sanitize_v03_uri_keys(policy: FileUriPolicy, value: Any) -> Any:
+    if isinstance(value, Mapping):
+        out: dict[Any, Any] = {}
+        for key, item in value.items():
+            if key in _V03_URI_KEYS and isinstance(item, str):
+                allowed, reason = policy.check_uri(item)
+                if not allowed:
+                    if policy.disallowed_action == DisallowedAction.REJECT:
+                        raise FileUriPolicyError(reason or "Disallowed file URI")
+                    if policy.disallowed_action == DisallowedAction.DROP:
+                        continue
+                    out[key] = policy.placeholder_text
+                    continue
+            out[key] = _sanitize_v03_uri_keys(policy, item)
+        return out
+    if isinstance(value, list):
+        return [_sanitize_v03_uri_keys(policy, item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_v03_uri_keys(policy, item) for item in value)
+    return value
+
+
+def _unwrap_rest_response(response: Any) -> dict[str, Any]:
+    if not isinstance(response, Mapping):
+        raise ValueError("Invalid A2A HTTP+JSON response")
+    for key in ("task", "message", "msg"):
+        value = response.get(key)
+        if isinstance(value, Mapping):
+            return dict(value)
+    return dict(response)
 
 
 def _trace_headers_a2a(context: AgentContext | None, params: dict[str, Any] | None = None) -> dict[str, str]:
@@ -767,32 +1290,6 @@ def _trace_headers_a2a(context: AgentContext | None, params: dict[str, Any] | No
     if trace is not None:
         inject_w3c_trace_context(trace, headers=headers, rpc_params=params)
     return headers
-
-
-def _http_json_transport(
-    url: str | None,
-    get_client: Callable[[], AsyncHttpRequester],
-    *,
-    allow_private_endpoints: bool = False,
-) -> Callable[[dict[str, Any], dict[str, str]], Awaitable[dict[str, Any]]]:
-    if url is None:
-        raise ValueError("An absolute HTTP JSON-RPC endpoint is required for the A2A bridge")
-    _validate_a2a_endpoint_url(url, allow_private_endpoints=allow_private_endpoints)
-
-    async def _request(payload: dict[str, Any], req_headers: dict[str, str]) -> dict[str, Any]:
-        response = await get_client().request(
-            "POST",
-            url,
-            headers={"Content-Type": "application/json", "Accept": "application/json", **req_headers},
-            body=encode_json_bytes(payload),
-        )
-        response.raise_for_status()
-        envelope = decode_json(response.content)
-        if not isinstance(envelope, dict):
-            raise ValueError("Invalid A2A JSON-RPC response")
-        return envelope
-
-    return _request
 
 
 def _unwrap_v10_response(response: Any, request_id: str) -> Any:

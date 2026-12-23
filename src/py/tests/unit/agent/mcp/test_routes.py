@@ -2,14 +2,19 @@
 
 import asyncio
 import io
+import json
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from types import SimpleNamespace
 from typing import Any, cast
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 from django.http import StreamingHttpResponse
 from fastapi import FastAPI
 from flask import Flask
+from jwt.algorithms import ECAlgorithm
 from litestar import Litestar
 from litestar.response import Stream as LitestarStream
 from litestar.routes import HTTPRoute
@@ -33,7 +38,14 @@ from vertebra.agent.core.context import (
 from vertebra.agent.core.guards import (
     RequireRoles,
 )
-from vertebra.agent.core.identity import CallableIdentitySource, MtlsIdentitySource
+from vertebra.agent.core.identity import (
+    IAP_ASSERTION_HEADER,
+    IAP_ISSUER,
+    CallableIdentitySource,
+    IapIdentitySource,
+    IdentityRequest,
+    MtlsIdentitySource,
+)
 from vertebra.agent.core.schema import tool
 from vertebra.agent.core.sse import SseByteStream, SseFrame
 from vertebra.agent.core.sse_hub import HubStreamBroker
@@ -54,7 +66,7 @@ from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_djan
 from vertebra.extensions.fastapi.mcp import mount_mcp_routes as mount_fastapi_mcp
 from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
 from vertebra.framework import Vertebra
-from vertebra.framework.security import AuthenticatedPrincipal
+from vertebra.framework.security import AuthenticatedPrincipal, RequestPathAudience
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.utils.concurrency import TaskGroup, run_sync
 from vertebra.utils.module_loader import MissingDependencyError
@@ -959,5 +971,300 @@ async def test_mcp_http_handler_enforces_tool_scopes_on_json_escaped_tools_call(
         resp = await handler.dispatch("POST", "/mcp", headers, escaped_body, ctx)
         assert resp.status == 403
         assert b"sensitive" not in resp.body
+    finally:
+        await core.aclose()
+
+
+def _sign_iap_assertion(audience: str, *, origin: str = "https://svc.example.com") -> tuple[IapIdentitySource, str]:
+    key = ec.generate_private_key(ec.SECP256R1())
+    public_jwk = json.loads(ECAlgorithm.to_jwk(key.public_key()))
+    public_jwk["kid"] = "iap-route-1"
+    now = int(time.time())
+    token = jwt.encode(
+        {
+            "iss": IAP_ISSUER,
+            "aud": audience,
+            "sub": "accounts.google.com:77",
+            "email": "team@example.com",
+            "iat": now - 10,
+            "exp": now + 300,
+        },
+        key,
+        algorithm="ES256",
+        headers={"kid": "iap-route-1"},
+    )
+    source = IapIdentitySource(
+        audience=RequestPathAudience(origin),
+        jwks={"keys": [public_jwk]},
+    )
+    return source, token
+
+
+async def _call_asgi_mcp(app: AsgiMCPApp, scope: dict[str, Any], body: bytes) -> dict[str, Any]:
+    messages: list[dict[str, Any]] = []
+    sent_body = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent_body
+        if sent_body:
+            return {"type": "http.disconnect"}
+        sent_body = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        messages.append(message)
+
+    await app(scope, receive, send)
+    payload = b"".join(msg.get("body", b"") for msg in messages if msg.get("type") == "http.response.body")
+    return cast("dict[str, Any]", decode_json(payload))
+
+
+@pytest.mark.parametrize(
+    "surface",
+    [
+        "native_handler",
+        "asgi_raw_path",
+        "asgi_empty_raw_path",
+        "starlette_raw_path",
+        "starlette_empty_raw_path",
+        "wsgi_raw_uri",
+        "wsgi_script_path_info",
+        "flask_environ",
+        "flask_request_obj",
+        "wsgi_native_request",
+    ],
+)
+@pytest.mark.parametrize("matching_audience", [True, False])
+async def test_mcp_routes_forward_raw_path_for_iap_request_path_audience(
+    surface: str,
+    matching_audience: bool,
+) -> None:
+    """Native, ASGI, Starlette, WSGI, and Flask MCP mounts forward wire raw_path to RequestPathAudience."""
+    expected_path = "/sub/mcp" if surface == "wsgi_script_path_info" else "/mcp"
+    audience = f"https://svc.example.com{expected_path}" if matching_audience else "https://svc.example.com/other"
+    iap_source, token = _sign_iap_assertion(audience)
+    core = MCPCore(config=MCPConfig(trust_proxy_identity=True, identity_source=iap_source))
+
+    @tool(name="whoami")
+    def whoami(context: AgentContext) -> str:
+        return f"{context.identity.user_id}|{context.identity.auth_scheme}"
+
+    core.registry.register_tool(whoami)
+    body = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}})
+    req_headers = {
+        IAP_ASSERTION_HEADER: token,
+        "content-type": "application/json",
+        "mcp-protocol-version": "2025-11-25",
+    }
+    asgi_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in req_headers.items()]
+    expected_identity = "accounts.google.com:77|iap" if matching_audience else "None|anonymous"
+    try:
+        if surface == "native_handler":
+            handler = MCPHttpHandler(core)
+            scope: dict[str, Any] = {
+                "type": "http",
+                "method": "POST",
+                "path": expected_path,
+                "raw_path": expected_path.encode("ascii"),
+                "headers": asgi_headers,
+                "client": ("10.0.0.1", 1234),
+            }
+            ctx = await handler.request_context(scope, req_headers, iap_source)
+            resp = await handler.dispatch("POST", expected_path, req_headers, body, ctx)
+            decoded = cast("dict[str, Any]", decode_json(resp.body))
+        elif surface in ("asgi_raw_path", "asgi_empty_raw_path"):
+            asgi_app = AsgiMCPApp(core)
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": expected_path,
+                "raw_path": b"" if surface == "asgi_empty_raw_path" else expected_path.encode("ascii"),
+                "headers": asgi_headers,
+                "client": ("10.0.0.1", 1234),
+            }
+            decoded = await _call_asgi_mcp(asgi_app, scope, body)
+        elif surface in ("starlette_raw_path", "starlette_empty_raw_path"):
+            asgi_app = AsgiMCPApp(core)
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": expected_path,
+                "raw_path": b"" if surface == "starlette_empty_raw_path" else expected_path.encode("ascii"),
+                "headers": asgi_headers,
+                "client": ("10.0.0.1", 1234),
+                "scheme": "https",
+                "server": ("svc.example.com", 443),
+                "query_string": b"",
+            }
+            sent_body = False
+
+            async def receive() -> dict[str, Any]:
+                nonlocal sent_body
+                if sent_body:
+                    return {"type": "http.disconnect"}
+                sent_body = True
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            st_resp = await asgi_app.handle_starlette_request(StarletteRequest(scope, receive))
+            decoded = cast("dict[str, Any]", decode_json(bytes(st_resp.body)))
+        elif surface in ("wsgi_raw_uri", "wsgi_script_path_info"):
+            wsgi_app = WsgiMCPApp(core)
+            environ: dict[str, Any] = {
+                "REQUEST_METHOD": "POST",
+                "CONTENT_TYPE": "application/json",
+                "HTTP_MCP_PROTOCOL_VERSION": "2025-11-25",
+                "REMOTE_ADDR": "10.0.0.1",
+                "wsgi.input": io.BytesIO(body),
+                f"HTTP_{IAP_ASSERTION_HEADER.upper().replace('-', '_')}": token,
+            }
+            if surface == "wsgi_raw_uri":
+                environ["PATH_INFO"] = "/ignored"
+                environ["RAW_URI"] = f"{expected_path}?ignored=1"
+            else:
+                environ["SCRIPT_NAME"] = "/sub"
+                environ["PATH_INFO"] = "/mcp"
+            chunks = await run_sync(lambda: list(wsgi_app(environ, lambda *_: None)))
+            decoded = cast("dict[str, Any]", decode_json(b"".join(chunks)))
+        elif surface == "flask_environ":
+            wsgi_app = WsgiMCPApp(core)
+            flask_app = Flask(__name__)
+
+            def _flask_call() -> bytes:
+                with flask_app.test_request_context(
+                    expected_path,
+                    method="POST",
+                    data=body,
+                    headers=req_headers,
+                ):
+                    result = wsgi_app.handle_flask_view()
+                    assert isinstance(result, tuple)
+                    return bytes(result[0])
+
+            decoded = cast("dict[str, Any]", decode_json(await run_sync(_flask_call)))
+        elif surface == "flask_request_obj":
+            wsgi_app = WsgiMCPApp(core)
+            fake_request = SimpleNamespace(
+                method="POST",
+                path=expected_path,
+                raw_path=expected_path.encode("ascii"),
+                headers=req_headers,
+                body=body,
+            )
+            result = await run_sync(lambda: wsgi_app.handle_flask_view(fake_request))
+            assert isinstance(result, tuple)
+            decoded = cast("dict[str, Any]", decode_json(bytes(result[0])))
+        else:
+            native_req = NativeRequest.from_parts(
+                "POST",
+                expected_path,
+                body=body,
+                headers=list(req_headers.items()),
+            )
+            native_resp = await run_sync(lambda: WsgiMCPApp(core).handle_vertebra_request(native_req))
+            decoded = cast("dict[str, Any]", decode_json(bytes(native_resp.body)))
+
+        assert decoded["result"]["content"][0]["text"] == expected_identity
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.parametrize("surface", ["asgi", "starlette"])
+async def test_asgi_mcp_awaits_async_identity_source_with_raw_path(surface: str) -> None:
+    """AsgiMCPApp and handle_starlette_request await async identity sources and pass raw_path."""
+    seen: list[IdentityRequest] = []
+
+    class _AsyncSource:
+        async def resolve_async(self, request: IdentityRequest) -> CallerIdentity | None:
+            seen.append(request)
+            await asyncio.sleep(0)
+            return CallerIdentity(user_id=f"async:{request.raw_path}", auth_scheme="jwt")
+
+        def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
+            raise AssertionError("ASGI path must use resolve_async")
+
+    core = MCPCore(config=MCPConfig(trust_proxy_identity=True, identity_source=_AsyncSource()))
+
+    @tool(name="whoami")
+    def whoami(context: AgentContext) -> str:
+        return f"{context.identity.user_id}|{context.identity.auth_scheme}"
+
+    core.registry.register_tool(whoami)
+    asgi_app = AsgiMCPApp(core)
+    body = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}})
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp/a b",
+        "raw_path": b"/mcp/a%20b",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"mcp-protocol-version", b"2025-11-25"),
+        ],
+        "client": ("10.0.0.2", 4321),
+        "scheme": "https",
+        "server": ("svc.example.com", 443),
+        "query_string": b"",
+    }
+    try:
+        if surface == "asgi":
+            decoded = await _call_asgi_mcp(asgi_app, scope, body)
+        else:
+            sent_body = False
+
+            async def receive() -> dict[str, Any]:
+                nonlocal sent_body
+                if sent_body:
+                    return {"type": "http.disconnect"}
+                sent_body = True
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            st_resp = await asgi_app.handle_starlette_request(StarletteRequest(scope, receive))
+            decoded = cast("dict[str, Any]", decode_json(bytes(st_resp.body)))
+
+        assert len(seen) == 1
+        assert seen[0].raw_path == "/mcp/a%20b"
+        assert decoded["result"]["content"][0]["text"] == "async:/mcp/a%20b|jwt"
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.parametrize(
+    ("token_audience", "expect_authenticated"),
+    [
+        ("https://svc.example.com/mcp/a%20b", True),
+        ("https://svc.example.com/mcp/a b", False),
+    ],
+)
+async def test_asgi_mcp_preserves_percent_encoded_raw_path(
+    token_audience: str,
+    expect_authenticated: bool,
+) -> None:
+    """Percent-encoded raw_path bytes are forwarded verbatim without double-decoding."""
+    iap_source, token = _sign_iap_assertion(token_audience)
+    core = MCPCore(config=MCPConfig(trust_proxy_identity=True, identity_source=iap_source))
+
+    @tool(name="whoami")
+    def whoami(context: AgentContext) -> str:
+        return f"{context.identity.user_id}|{context.identity.auth_scheme}"
+
+    core.registry.register_tool(whoami)
+    asgi_app = AsgiMCPApp(core)
+    body = encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "whoami"}})
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp/a b",
+        "raw_path": b"/mcp/a%20b",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"mcp-protocol-version", b"2025-11-25"),
+            (IAP_ASSERTION_HEADER.encode("latin-1"), token.encode("latin-1")),
+        ],
+        "client": ("10.0.0.3", 5555),
+    }
+    try:
+        decoded = await _call_asgi_mcp(asgi_app, scope, body)
+        expected = "accounts.google.com:77|iap" if expect_authenticated else "None|anonymous"
+        assert decoded["result"]["content"][0]["text"] == expected
     finally:
         await core.aclose()

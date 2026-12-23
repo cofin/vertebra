@@ -66,7 +66,7 @@ Bodies above 256 KiB (`STREAM_THRESHOLD_BYTES`) stream from disk in frames of up
 
 ## Package a Tauri sidecar
 
-Install the `pack` extra (`uv add 'vertebra-server[pack]'` or `pip install 'vertebra-server[pack]'`) to build native Tauri sidecar executables backed by `vacpack`. Because `vacpack` bundles prebuilt static Go launchers for all supported platforms, building a Tauri sidecar requires no Rust toolchain or Cargo dependency prefetch on the packaging host.
+Install the `pack` extra (`uv add 'vertebra-server[pack]'` or `pip install 'vertebra-server[pack]'`) to build native Tauri sidecar executables backed by `vacpack` (`>=0.2.0`). Platform wheels bundle the host's prebuilt static Go launcher, so building a Tauri sidecar requires no Rust toolchain or Cargo dependency prefetch on the packaging host. For offline or cross-target sidecar builds, prefetch target Python runtimes and launchers with `OnefileBuilder.download(...)` and pass `--cache-dir <dir>` to `vtb build`.
 
 For online builds on a connected host:
 

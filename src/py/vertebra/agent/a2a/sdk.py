@@ -7,7 +7,7 @@ import contextvars
 import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 from a2a.server.context import ServerCallContext
@@ -31,6 +31,7 @@ from vertebra.agent.a2a.service import (
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "AGENT_CONTEXT_LOADER",
+    "PROTOCOL_VERSION",
     "TRANSPORT",
     "A2ABindingsConfig",
     "A2ACall",
@@ -45,11 +47,13 @@ __all__ = (
     "A2ARequestHandler",
     "WireEvent",
     "build_agent_card",
+    "parse_a2a_version_header",
     "serialize_push_event",
 )
 
 AGENT_CONTEXT = "vertebra.agent_context"
 AGENT_CONTEXT_LOADER = "vertebra.agent_context_loader"
+PROTOCOL_VERSION = "vertebra.a2a_protocol_version"
 TRANSPORT = "vertebra.a2a_transport"
 
 type TaskEvent = models.Task | models.TaskStatusUpdateEvent | models.TaskArtifactUpdateEvent
@@ -73,6 +77,10 @@ class A2ABindingsConfig(msgspec.Struct, frozen=True, kw_only=True):
     card_template: proto.AgentCard | None = None
     card_signer: Callable[[proto.AgentCard], proto.AgentCard] | None = None
     authorize_tenant: TenantAuthorizer | None = None
+    enable_otel_plugin: bool = False
+    """Instantiate an instance-scoped ``a2a.plugins.otel.OpenTelemetryPlugin`` wrapped in ``a2a.plugins.manager.sequential``."""
+    otel_tracer_provider: Any | None = None
+    """Optional OpenTelemetry ``TracerProvider`` forwarded to ``OpenTelemetryPlugin`` when enabled."""
 
 
 class A2ACall(msgspec.Struct, frozen=True, kw_only=True):
@@ -84,6 +92,52 @@ class A2ACall(msgspec.Struct, frozen=True, kw_only=True):
     load_context: Callable[[], Awaitable[AgentContext]] | None = None
     tenant: str = ""
     requested_extensions: frozenset[str] = frozenset()
+    protocol_version: Literal["1.0", "0.3"] = "1.0"
+
+
+class _StreamPluginHook:
+    """Dispatches stream events and final close notifications to an instance-scoped plugin manager."""
+
+    __slots__ = ("_context", "_method", "_plugins", "_request", "_response_cls")
+
+    def __init__(
+        self,
+        plugins: Any,
+        method: str,
+        request: Any,
+        context: ServerCallContext,
+        response_cls: Any,
+    ) -> None:
+        self._plugins = plugins
+        self._method = method
+        self._request = request
+        self._context = context
+        self._response_cls = response_cls
+
+    async def next_event[T](self, call: Callable[[], Awaitable[T]]) -> T:
+        return cast("T", await self._plugins.wrap_server_call(self._request, call))
+
+    async def emit(self, event: models.Message | models.A2ATaskEvent) -> None:
+        await self._plugins.after_handler_run(
+            self._response_cls(
+                self._method,
+                event_or_message_to_wire(event),
+                self._context,
+                is_stream_event=True,
+                is_final=False,
+            )
+        )
+
+    async def finish(self, error: BaseException | None) -> None:
+        await self._plugins.after_handler_run(
+            self._response_cls(
+                self._method,
+                None,
+                self._context,
+                error=error,
+                is_final=True,
+            )
+        )
 
 
 class A2AEventStream(AsyncIterator[models.Message | models.A2ATaskEvent]):
@@ -94,7 +148,7 @@ class A2AEventStream(AsyncIterator[models.Message | models.A2ATaskEvent]):
     in `finally`.
     """
 
-    __slots__ = ("_closed", "_context", "_failure", "_finished", "_first", "_source", "_span")
+    __slots__ = ("_closed", "_context", "_failure", "_finished", "_first", "_plugin_hook", "_source", "_span")
 
     def __init__(
         self,
@@ -102,11 +156,14 @@ class A2AEventStream(AsyncIterator[models.Message | models.A2ATaskEvent]):
         span: AbstractContextManager[Any],
         first: models.Message | models.A2ATaskEvent,
         source: AsyncGenerator[models.A2ATaskEvent] | None,
+        *,
+        plugin_hook: _StreamPluginHook | None = None,
     ) -> None:
         self._context = context
         self._span = span
         self._first: models.Message | models.A2ATaskEvent | None = first
         self._source = source
+        self._plugin_hook = plugin_hook
         self._closed = False
         self._finished = False
         self._failure: BaseException | None = None
@@ -124,6 +181,8 @@ class A2AEventStream(AsyncIterator[models.Message | models.A2ATaskEvent]):
         first = self._first
         if first is not None:
             self._first = None
+            if self._plugin_hook is not None:
+                await self._plugin_hook.emit(first)
             return first
         source = self._source
         if source is None or self._closed:
@@ -131,13 +190,19 @@ class A2AEventStream(AsyncIterator[models.Message | models.A2ATaskEvent]):
             raise StopAsyncIteration
         try:
             with _service_errors():
-                return await anext(source)
+                if self._plugin_hook is not None:
+                    event = await self._plugin_hook.next_event(lambda: anext(source))
+                else:
+                    event = await anext(source)
         except StopAsyncIteration:
             self._finished = True
             raise
         except BaseException as exc:
             self._failure = exc
             raise
+        if self._plugin_hook is not None:
+            await self._plugin_hook.emit(event)
+        return event
 
     async def aclose(self) -> None:
         """Close the service generator, then exit the span with the stream's failure, if any."""
@@ -151,12 +216,16 @@ class A2AEventStream(AsyncIterator[models.Message | models.A2ATaskEvent]):
             if self._source is not None:
                 await self._source.aclose()
         finally:
-            self._context.run(
-                self._span.__exit__,
-                type(failure) if failure is not None else None,
-                failure,
-                failure.__traceback__ if failure is not None else None,
-            )
+            try:
+                if self._plugin_hook is not None:
+                    await self._plugin_hook.finish(self._failure)
+            finally:
+                self._context.run(
+                    self._span.__exit__,
+                    type(failure) if failure is not None else None,
+                    failure,
+                    failure.__traceback__ if failure is not None else None,
+                )
 
 
 class A2ARequestHandler(RequestHandler):
@@ -180,6 +249,32 @@ class A2ARequestHandler(RequestHandler):
         self._resolve_interfaces = resolve_interfaces
         self._capabilities = _effective_capabilities(service, self.options)
         self._required_extensions = frozenset(ext.uri for ext in self._capabilities.extensions if ext.required)
+        self._advertised_extensions: frozenset[str] = frozenset(
+            ext.uri for ext in self._capabilities.extensions if ext.uri
+        )
+        self._plugins: Any | None = None
+        self._server_request_cls: Any = None
+        self._server_response_cls: Any = None
+        if self.options.enable_otel_plugin:
+            otel_mod = ensure_module(
+                "a2a.plugins.otel",
+                package="a2a-sdk",
+                install_package="a2a-sdk[signing]>=1.4.1",
+            )
+            manager_mod = ensure_module(
+                "a2a.plugins.manager",
+                package="a2a-sdk",
+                install_package="a2a-sdk[signing]>=1.4.1",
+            )
+            types_mod = ensure_module(
+                "a2a.plugins.types",
+                package="a2a-sdk",
+                install_package="a2a-sdk[signing]>=1.4.1",
+            )
+            plugin = otel_mod.OpenTelemetryPlugin(tracer_provider=self.options.otel_tracer_provider)
+            self._server_request_cls = types_mod.ServerRequest
+            self._server_response_cls = types_mod.ServerResponse
+            self._plugins = manager_mod.sequential(plugin)
         template = self.options.card_template
         local_card = service.config.agent_card
         input_modes: Sequence[str] = tuple(template.default_input_modes) if template is not None else ()
@@ -187,6 +282,22 @@ class A2ARequestHandler(RequestHandler):
             input_modes = local_card.default_input_modes
         self._input_modes = frozenset(self._media_type(mode) for mode in _media_types(input_modes))
         service.push_dispatcher.event_serializer = serialize_push_event
+
+    @property
+    def advertised_extensions(self) -> frozenset[str]:
+        """Extension URIs advertised by this handler's effective capabilities."""
+        return self._advertised_extensions
+
+    @property
+    def plugins(self) -> Any | None:
+        """Instance-scoped plugin manager when ``enable_otel_plugin`` is enabled, else ``None``."""
+        return self._plugins
+
+    def activated_extensions(self, requested: frozenset[str]) -> tuple[str, ...]:
+        """Return sorted extension URIs both requested by the caller and advertised by this handler."""
+        if not requested or not self._advertised_extensions:
+            return ()
+        return tuple(sorted(requested & self._advertised_extensions))
 
     def card(self, headers: Mapping[str, str], *, extended: models.AgentCard | None = None) -> proto.AgentCard | None:
         """Return the official public or authorized extended card for configured interfaces."""
@@ -202,7 +313,8 @@ class A2ARequestHandler(RequestHandler):
         field_tenant: str = "",
     ) -> models.Task | models.Message:
         """Start or continue a task, or return a standalone reply, for the authorized caller."""
-        with self._observe_rpc("SendMessage", call):
+
+        async def run() -> models.Task | models.Message:
             caller, tenant = await self._authorize(call, field_tenant)
             self._accept(message, options)
             with _service_errors():
@@ -210,6 +322,16 @@ class A2ARequestHandler(RequestHandler):
                 if reply is not None:
                     return reply
                 return await self.service.send_message(message, caller, tenant=tenant, options=options)
+
+        with self._observe_rpc("SendMessage", call):
+            return await self._run_with_plugins(
+                "send_message",
+                call,
+                field_tenant,
+                lambda: proto.SendMessageRequest(message=message_to_wire(message), tenant=call.tenant or field_tenant),
+                event_or_message_to_wire,
+                run,
+            )
 
     async def open_send_stream(
         self,
@@ -233,7 +355,16 @@ class A2ARequestHandler(RequestHandler):
                     self.service.send_streaming_message(message, caller, tenant=tenant, options=options)
                 )
 
-        return await self._open_stream("SendStreamingMessage", call, setup)
+        return await self._open_stream(
+            "SendStreamingMessage",
+            call,
+            setup,
+            plugin_method="send_message_streaming",
+            field_tenant=field_tenant,
+            build_payload=lambda: proto.SendMessageRequest(
+                message=message_to_wire(message), tenant=call.tenant or field_tenant
+            ),
+        )
 
     async def open_task_stream(self, call: A2ACall, task_id: str, *, field_tenant: str = "") -> A2AEventStream:
         """Subscribe to a caller-owned task; the first event is its snapshot."""
@@ -244,16 +375,34 @@ class A2ARequestHandler(RequestHandler):
             with _service_errors():
                 return await self._first_event(self.service.subscribe_to_task(task_id, caller, tenant=tenant))
 
-        return await self._open_stream("SubscribeToTask", call, setup)
+        return await self._open_stream(
+            "SubscribeToTask",
+            call,
+            setup,
+            plugin_method="subscribe",
+            field_tenant=field_tenant,
+            build_payload=lambda: proto.SubscribeToTaskRequest(id=task_id, tenant=call.tenant or field_tenant),
+        )
 
     async def task(
         self, call: A2ACall, task_id: str, *, history_length: int | None = None, field_tenant: str = ""
     ) -> models.Task:
         """Fetch a caller-owned task with the requested history."""
-        with self._observe_rpc("GetTask", call):
+
+        async def run() -> models.Task:
             caller, tenant = await self._authorize(call, field_tenant)
             with _service_errors():
                 return self.service.get_task(task_id, caller, tenant=tenant, history_length=history_length)
+
+        with self._observe_rpc("GetTask", call):
+            return await self._run_with_plugins(
+                "get_task",
+                call,
+                field_tenant,
+                lambda: proto.GetTaskRequest(id=task_id, tenant=call.tenant or field_tenant),
+                _task_to_wire,
+                run,
+            )
 
     async def tasks(
         self,
@@ -269,7 +418,8 @@ class A2ARequestHandler(RequestHandler):
         field_tenant: str = "",
     ) -> models.A2ATaskPage:
         """List the caller's tasks newest first and return a server-issued page."""
-        with self._observe_rpc("ListTasks", call):
+
+        async def run() -> models.A2ATaskPage:
             caller, tenant = await self._authorize(call, field_tenant)
             with _service_errors():
                 return self.service.list_tasks(
@@ -284,12 +434,33 @@ class A2ARequestHandler(RequestHandler):
                     status_timestamp_after=status_timestamp_after,
                 )
 
+        with self._observe_rpc("ListTasks", call):
+            return await self._run_with_plugins(
+                "list_tasks",
+                call,
+                field_tenant,
+                lambda: proto.ListTasksRequest(tenant=call.tenant or field_tenant),
+                None,
+                run,
+            )
+
     async def cancel(self, call: A2ACall, task_id: str, *, field_tenant: str = "") -> models.Task:
         """Cancel a caller-owned task and return its persisted terminal state."""
-        with self._observe_rpc("CancelTask", call):
+
+        async def run() -> models.Task:
             caller, tenant = await self._authorize(call, field_tenant)
             with _service_errors():
                 return await self.service.cancel_task(task_id, caller, tenant=tenant)
+
+        with self._observe_rpc("CancelTask", call):
+            return await self._run_with_plugins(
+                "cancel_task",
+                call,
+                field_tenant,
+                lambda: proto.CancelTaskRequest(id=task_id, tenant=call.tenant or field_tenant),
+                _task_to_wire,
+                run,
+            )
 
     async def create_push_config(
         self,
@@ -301,7 +472,8 @@ class A2ARequestHandler(RequestHandler):
         field_tenant: str = "",
     ) -> models.TaskPushNotificationConfig:
         """Register webhook delivery for a caller-owned task."""
-        with self._observe_rpc("CreateTaskPushNotificationConfig", call):
+
+        async def run() -> models.TaskPushNotificationConfig:
             caller, tenant = await self._authorize(call, field_tenant)
             self._require_push()
             with _service_errors():
@@ -309,21 +481,47 @@ class A2ARequestHandler(RequestHandler):
                     task_id, config, caller, tenant=tenant, config_id=config_id
                 )
 
+        with self._observe_rpc("CreateTaskPushNotificationConfig", call):
+            return await self._run_with_plugins(
+                "create_task_push_notification_config",
+                call,
+                field_tenant,
+                lambda: proto.TaskPushNotificationConfig(
+                    task_id=task_id, id=config_id or config.id or "", tenant=call.tenant or field_tenant
+                ),
+                lambda result: push_to_wire(result, call.tenant or field_tenant),
+                run,
+            )
+
     async def push_config(
         self, call: A2ACall, task_id: str, config_id: str, *, field_tenant: str = ""
     ) -> models.TaskPushNotificationConfig:
         """Return one webhook configuration of a caller-owned task without its credentials."""
-        with self._observe_rpc("GetTaskPushNotificationConfig", call):
+
+        async def run() -> models.TaskPushNotificationConfig:
             caller, tenant = await self._authorize(call, field_tenant)
             self._require_push()
             with _service_errors():
                 return self.service.get_push_notification_config(task_id, config_id, caller, tenant=tenant)
 
+        with self._observe_rpc("GetTaskPushNotificationConfig", call):
+            return await self._run_with_plugins(
+                "get_task_push_notification_config",
+                call,
+                field_tenant,
+                lambda: proto.GetTaskPushNotificationConfigRequest(
+                    task_id=task_id, id=config_id, tenant=call.tenant or field_tenant
+                ),
+                lambda result: push_to_wire(result, call.tenant or field_tenant),
+                run,
+            )
+
     async def push_configs(
         self, call: A2ACall, task_id: str, *, page_size: int, page_token: str | None, field_tenant: str = ""
     ) -> models.A2APushConfigPage:
         """Page the webhook configurations of a caller-owned task."""
-        with self._observe_rpc("ListTaskPushNotificationConfigs", call):
+
+        async def run() -> models.A2APushConfigPage:
             caller, tenant = await self._authorize(call, field_tenant)
             self._require_push()
             with _service_errors():
@@ -331,17 +529,43 @@ class A2ARequestHandler(RequestHandler):
                     task_id, caller, tenant=tenant, page_size=page_size, page_token=page_token
                 )
 
+        with self._observe_rpc("ListTaskPushNotificationConfigs", call):
+            return await self._run_with_plugins(
+                "list_task_push_notification_configs",
+                call,
+                field_tenant,
+                lambda: proto.ListTaskPushNotificationConfigsRequest(
+                    task_id=task_id, tenant=call.tenant or field_tenant
+                ),
+                None,
+                run,
+            )
+
     async def delete_push_config(self, call: A2ACall, task_id: str, config_id: str, *, field_tenant: str = "") -> None:
         """Remove a webhook configuration from a caller-owned task."""
-        with self._observe_rpc("DeleteTaskPushNotificationConfig", call):
+
+        async def run() -> None:
             caller, tenant = await self._authorize(call, field_tenant)
             self._require_push()
             with _service_errors():
                 self.service.delete_push_notification_config(task_id, config_id, caller, tenant=tenant)
 
+        with self._observe_rpc("DeleteTaskPushNotificationConfig", call):
+            await self._run_with_plugins(
+                "delete_task_push_notification_config",
+                call,
+                field_tenant,
+                lambda: proto.DeleteTaskPushNotificationConfigRequest(
+                    task_id=task_id, id=config_id, tenant=call.tenant or field_tenant
+                ),
+                None,
+                run,
+            )
+
     async def extended_card(self, call: A2ACall, *, field_tenant: str = "") -> proto.AgentCard:
         """Return the signed extended card after the service authorizes the caller."""
-        with self._observe_rpc("GetExtendedAgentCard", call):
+
+        async def run() -> proto.AgentCard:
             caller, _ = await self._authorize(call, field_tenant)
             if not self._capabilities.extended_agent_card:
                 raise errors.UnsupportedOperationError("An extended A2A Agent Card is unavailable")
@@ -351,6 +575,16 @@ class A2ARequestHandler(RequestHandler):
             if result is None:
                 raise errors.ExtendedAgentCardNotConfiguredError
             return result
+
+        with self._observe_rpc("GetExtendedAgentCard", call):
+            return await self._run_with_plugins(
+                "get_extended_agent_card",
+                call,
+                field_tenant,
+                lambda: proto.GetExtendedAgentCardRequest(tenant=call.tenant or field_tenant),
+                lambda result: result,
+                run,
+            )
 
     async def on_message_send(
         self, params: proto.SendMessageRequest, context: ServerCallContext
@@ -509,9 +743,54 @@ class A2ARequestHandler(RequestHandler):
     def _observe_rpc(self, operation: str, call: A2ACall) -> AbstractContextManager["TraceContext"]:
         return self.service.telemetry.span_rpc("a2a", operation, headers=call.headers)
 
+    def _server_request(
+        self,
+        method: str,
+        payload: Any,
+        call: A2ACall,
+        field_tenant: str,
+    ) -> tuple[Any, ServerCallContext]:
+        otel_headers = {key.lower(): value for key, value in call.headers.items()}
+        otel_headers.setdefault("a2a-version", call.protocol_version)
+        server_ctx = ServerCallContext(
+            state={"headers": otel_headers},
+            tenant=call.tenant or field_tenant,
+            requested_extensions=set(call.requested_extensions),
+        )
+        request = self._server_request_cls(method, payload, server_ctx, self.card(call.headers))
+        return request, server_ctx
+
+    async def _run_with_plugins[T](
+        self,
+        plugin_method: str,
+        call: A2ACall,
+        field_tenant: str,
+        build_payload: Callable[[], Any] | None,
+        to_wire: Callable[[T], Any] | None,
+        operation: Callable[[], Awaitable[T]],
+    ) -> T:
+        plugins = self._plugins
+        if plugins is None or not plugins.has_server_hooks:
+            return await operation()
+        payload = build_payload() if build_payload is not None else None
+        request, server_ctx = self._server_request(plugin_method, payload, call, field_tenant)
+        await plugins.before_handler_run(request)
+        try:
+            result = cast("T", await plugins.wrap_server_call(request, operation))
+            wire_payload = to_wire(result) if to_wire is not None else None
+        except BaseException as exc:
+            await plugins.after_handler_run(
+                self._server_response_cls(plugin_method, None, server_ctx, error=exc, is_final=True)
+            )
+            raise
+        await plugins.after_handler_run(
+            self._server_response_cls(plugin_method, wire_payload, server_ctx, is_final=True)
+        )
+        return result
+
     async def _authorize(self, call: A2ACall, field_tenant: str) -> tuple[AgentContext | None, str]:
         """Check version, extensions, and tenant; return the caller context, or None for an anonymous call."""
-        self._validate_a2a_version_headers(call.headers)
+        self._validate_a2a_version_headers(call.headers, expected_version=call.protocol_version)
         missing = self._required_extensions - call.requested_extensions if self._required_extensions else None
         if missing:
             raise errors.ExtensionSupportRequiredError(data={"requiredExtensions": sorted(missing)})
@@ -554,20 +833,53 @@ class A2ARequestHandler(RequestHandler):
         if options.push_notification_config is not None:
             self._require_push()
 
-    async def _open_stream(self, operation: str, call: A2ACall, setup: "_StreamSetup") -> A2AEventStream:
+    async def _open_stream(
+        self,
+        operation: str,
+        call: A2ACall,
+        setup: "_StreamSetup",
+        *,
+        plugin_method: str,
+        field_tenant: str,
+        build_payload: Callable[[], Any] | None,
+    ) -> A2AEventStream:
         context = contextvars.copy_context()
         span = self._observe_rpc(operation, call)
+        plugins = self._plugins
+        active_plugins = plugins if plugins is not None and plugins.has_server_hooks else None
 
-        async def enter() -> tuple[models.Message | models.A2ATaskEvent, AsyncGenerator[models.A2ATaskEvent] | None]:
+        async def enter() -> tuple[
+            models.Message | models.A2ATaskEvent,
+            AsyncGenerator[models.A2ATaskEvent] | None,
+            _StreamPluginHook | None,
+        ]:
             span.__enter__()
             try:
-                return await setup()
+                if active_plugins is not None:
+                    payload = build_payload() if build_payload is not None else None
+                    server_request, server_ctx = self._server_request(plugin_method, payload, call, field_tenant)
+                    await active_plugins.before_handler_run(server_request)
+                    try:
+                        first, source = await active_plugins.wrap_server_call(server_request, setup)
+                    except BaseException as exc:
+                        await active_plugins.after_handler_run(
+                            self._server_response_cls(plugin_method, None, server_ctx, error=exc, is_final=True)
+                        )
+                        raise
+                    hook: _StreamPluginHook | None = _StreamPluginHook(
+                        active_plugins, plugin_method, server_request, server_ctx, self._server_response_cls
+                    )
+                else:
+                    first, source = await setup()
+                    hook = None
             except BaseException as exc:
                 span.__exit__(type(exc), exc, exc.__traceback__)
                 raise
+            else:
+                return first, source, hook
 
-        first, source = await asyncio.get_running_loop().create_task(enter(), context=context)
-        return A2AEventStream(context, span, first, source)
+        first, source, plugin_hook = await asyncio.get_running_loop().create_task(enter(), context=context)
+        return A2AEventStream(context, span, first, source, plugin_hook=plugin_hook)
 
     @staticmethod
     async def _first_event(
@@ -580,29 +892,16 @@ class A2ARequestHandler(RequestHandler):
             raise
 
     @staticmethod
-    def _validate_a2a_version_headers(headers: Mapping[str, str]) -> None:
+    def _validate_a2a_version_headers(
+        headers: Mapping[str, str],
+        *,
+        expected_version: Literal["1.0", "0.3"] = "1.0",
+    ) -> None:
         """Validate every ``A2A-Version`` header token and truncate reflected unsupported values."""
-        if isinstance(headers, LoweredHeaders) and "a2a-version" in headers.duplicates:
-            raw_dup = headers.get("a2a-version", "")
-            snippet = raw_dup[:_MAX_REFLECTED_VERSION_LENGTH]
+        resolved = parse_a2a_version_header(headers, allowed=(expected_version,))
+        if resolved is None and expected_version != "0.3":
             raise errors.VersionNotSupportedError(
-                f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 1.0"
-            )
-        matching = [value for key, value in headers.items() if key.lower() == "a2a-version"]
-        if len(matching) > 1:
-            snippet = str(matching[0])[:_MAX_REFLECTED_VERSION_LENGTH]
-            raise errors.VersionNotSupportedError(
-                f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 1.0"
-            )
-        raw = matching[0] if matching else "0.3"
-        if raw in _ACCEPTED_VERSIONS:
-            return
-        tokens = [part.strip() for part in raw.split(",")]
-        if not tokens or any(not token or _VERSION.fullmatch(token) is None for token in tokens):
-            bad = next((token for token in tokens if not token or _VERSION.fullmatch(token) is None), raw)
-            snippet = bad[:_MAX_REFLECTED_VERSION_LENGTH]
-            raise errors.VersionNotSupportedError(
-                f"Unsupported A2A version {snippet!r}; this interface supports A2A version 1.0"
+                f"Unsupported A2A version '0.3'; this interface supports A2A version {expected_version}"
             )
 
     @staticmethod
@@ -680,6 +979,8 @@ class A2ARequestHandler(RequestHandler):
     def _call_from_server_context(context: ServerCallContext) -> A2ACall:
         state = context.state
         identity = state.get(AGENT_CONTEXT)
+        raw_ver = state.get(PROTOCOL_VERSION, "1.0")
+        protocol_version: Literal["1.0", "0.3"] = "0.3" if raw_ver == "0.3" else "1.0"
         return A2ACall(
             headers=state.get("headers", {}),
             transport=str(state.get(TRANSPORT, "")),
@@ -687,6 +988,7 @@ class A2ARequestHandler(RequestHandler):
             load_context=state.get(AGENT_CONTEXT_LOADER),
             tenant=context.tenant or "",
             requested_extensions=frozenset(context.requested_extensions),
+            protocol_version=protocol_version,
         )
 
 
@@ -803,6 +1105,57 @@ def push_to_wire(config: models.TaskPushNotificationConfig, tenant: str) -> prot
     return result
 
 
+def parse_a2a_version_header(
+    headers: Mapping[str, str],
+    *,
+    allowed: tuple[Literal["1.0", "0.3"], ...] = ("1.0",),
+) -> Literal["1.0", "0.3"] | None:
+    """Validate and classify the ``A2A-Version`` header across allowed protocol versions.
+
+    Returns ``None`` when the header is absent or blank so callers apply their own default.
+    """
+    support_msg = (
+        f"this interface supports A2A version {allowed[0]}"
+        if len(allowed) == 1
+        else f"supported A2A versions are {' and '.join(allowed)}"
+    )
+    if isinstance(headers, LoweredHeaders) and "a2a-version" in headers.duplicates:
+        snippet = headers.get("a2a-version", "")[:_MAX_REFLECTED_VERSION_LENGTH]
+        raise errors.VersionNotSupportedError(
+            f"Unsupported or duplicate A2A-Version header ({snippet!r}); {support_msg}"
+        )
+    matching = [value for key, value in headers.items() if key.lower() == "a2a-version"]
+    if len(matching) > 1:
+        snippet = str(matching[0])[:_MAX_REFLECTED_VERSION_LENGTH]
+        raise errors.VersionNotSupportedError(
+            f"Unsupported or duplicate A2A-Version header ({snippet!r}); {support_msg}"
+        )
+    raw = matching[0] if matching else ""
+    if not raw.strip():
+        return None
+    if len(allowed) == 1:
+        version = allowed[0]
+        if raw in (_ACCEPTED_V03_VERSIONS if version == "0.3" else _ACCEPTED_VERSIONS):
+            return version
+    elif raw in _ACCEPTED_VERSIONS:
+        return "1.0"
+    elif raw in _ACCEPTED_V03_VERSIONS:
+        return "0.3"
+    tokens = [part.strip() for part in raw.split(",")]
+    if tokens:
+        for version in allowed:
+            pattern = _V03_VERSION if version == "0.3" else _VERSION
+            if all(token and pattern.fullmatch(token) is not None for token in tokens):
+                return version
+    patterns = tuple(_V03_VERSION if version == "0.3" else _VERSION for version in allowed)
+    bad = next(
+        (token for token in tokens if not token or all(pattern.fullmatch(token) is None for pattern in patterns)),
+        raw,
+    )
+    snippet = bad[:_MAX_REFLECTED_VERSION_LENGTH]
+    raise errors.VersionNotSupportedError(f"Unsupported A2A version {snippet!r}; {support_msg}")
+
+
 def event_or_message_to_wire(event: models.Message | models.A2ATaskEvent) -> WireEvent:
     """Convert a Vertebra A2A message or task event into its protobuf wire form."""
     return message_to_wire(event) if isinstance(event, models.Message) else event_to_wire(event)
@@ -810,7 +1163,9 @@ def event_or_message_to_wire(event: models.Message | models.A2ATaskEvent) -> Wir
 
 _ANONYMOUS = CallerIdentity()
 _ACCEPTED_VERSIONS = frozenset(("1.0", "1.0.0", "1.0.1"))
+_ACCEPTED_V03_VERSIONS = frozenset(("0.3", "0.3.0"))
 _VERSION = re.compile(r"1\.0(?:\.[0-9]+)?")
+_V03_VERSION = re.compile(r"0\.3(?:\.[0-9]+)?")
 _MAX_REFLECTED_VERSION_LENGTH = 64
 _STATES: dict[models.TaskState, proto.TaskState] = {
     "submitted": proto.TASK_STATE_SUBMITTED,

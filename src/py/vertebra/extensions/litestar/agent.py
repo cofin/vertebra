@@ -2,13 +2,14 @@
 
 import contextlib
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
+from vertebra.agent.a2a.routes import _REST_MOUNTS, _REST_V03_MOUNTS
 from vertebra.agent.bots.router import BotRouter
 from vertebra.agent.bots.types import BotAdapter
 from vertebra.agent.core.awaitables import aclose_quietly
-from vertebra.agent.core.context import LoweredHeaders
+from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.validation import match_allowed_host, origin_allowed
 from vertebra.agent.plugin import AgentPlugin, register_host_adapter
 from vertebra.agent.services import AgentServices
@@ -30,6 +31,20 @@ if TYPE_CHECKING:
     from vertebra.server.discovery import DiscoveryDocument
 
 __all__ = ("on_litestar_app_init",)
+
+
+def _scope_with_path(request: "LitestarRequest[Any, Any, Any]") -> Mapping[str, Any]:
+    """Return ``request.scope`` with a non-empty ``path`` fallback when ``raw_path`` and ``path`` are empty."""
+    scope = cast("Mapping[str, Any]", request.scope)
+    if AgentContext._decode_raw_path(scope.get("raw_path")):
+        return scope
+    path = scope.get("path")
+    if isinstance(path, str) and path:
+        return scope
+    url_path = getattr(getattr(request, "url", None), "path", None)
+    if isinstance(url_path, str) and url_path:
+        return {**scope, "path": url_path}
+    return scope
 
 
 def on_litestar_app_init(plugin: AgentPlugin, app_config: Any) -> Any:
@@ -235,7 +250,7 @@ def _mount_litestar_routes(plugin: AgentPlugin, route_handlers: list[Any], *, ap
                     and origin_allowed(raw_headers.get("origin"), raw_headers.get("host"), srv.config.allowed_origins)
                 ):
                     context = await handler.request_context(
-                        request.scope, headers, srv.config.identity_source or plugin.config.identity_source
+                        _scope_with_path(request), headers, srv.config.identity_source or plugin.config.identity_source
                     )
                     if (
                         handler.bindings.authorization is not None
@@ -409,6 +424,11 @@ def _make_litestar_bot_handler(
     return _litestar_bot_webhook
 
 
+def _normalize_route_shape(path: str) -> str:
+    """Normalize path-parameter placeholders for route collision checks."""
+    return re.sub(r"\{[^{}]+\}", "{}", path)
+
+
 def _mount_litestar_a2a(plugin: AgentPlugin, litestar: Any, app_config: Any) -> None:
     """Mount A2A endpoints and agent card routes on a Litestar ``AppConfig``."""
     service = plugin.a2a_service
@@ -438,31 +458,42 @@ def _mount_litestar_a2a(plugin: AgentPlugin, litestar: Any, app_config: Any) -> 
                 if hasattr(target, "file_uri_policy") and getattr(target, "file_uri_policy", None) is None:
                     with contextlib.suppress(AttributeError, TypeError):
                         target.file_uri_policy = policy
-        occupied.update((normalized_path(config.path), normalized_path(config.agent_card_path)))
-        if (
-            config.enable_http_json
-            and handler.bindings is not None
-            and handler.bindings.http_json_path
-            and normalized_path(handler.bindings.http_json_path) == normalized_path(config.path)
-        ):
-            raise ValueError(f"Multiple A2A HTTP+JSON bindings claim {config.path}")
-    collisions = occupied.intersection(route_methods)
+        host_path = normalized_path(config.path)
+        occupied.update((host_path, normalized_path(config.agent_card_path)))
+        occupied.update(route_paths(getattr(host_plugin, "_dynamic_handlers", ()) or ()))
+        if config.enable_http_json:
+            host_prefix = host_path.rstrip("/")
+            occupied.update(f"{host_prefix}{subpath}" for _, subpath in _REST_MOUNTS)
+            occupied.update(f"{host_prefix}/{{tenant}}{subpath}" for _, subpath in _REST_MOUNTS)
+            occupied.update(f"{host_prefix}{subpath}" for _, subpath in _REST_V03_MOUNTS)
+            if (
+                handler.bindings is not None
+                and handler.bindings.http_json_path
+                and normalized_path(handler.bindings.http_json_path) == host_path
+            ):
+                raise ValueError(f"Multiple A2A HTTP+JSON bindings claim {config.path}")
+    occupied_shapes = {_normalize_route_shape(path) for path in occupied}
+    collisions = sorted(path for path in route_methods if _normalize_route_shape(path) in occupied_shapes)
     if collisions:
-        raise ValueError(f"A2A route collision: {', '.join(sorted(collisions))}")
+        raise ValueError(f"A2A route collision: {', '.join(collisions)}")
     plugin.a2a_http_handler = handler
     service.require_python_streams()
     response_module = ensure_module("litestar.response", package="litestar")
     background = ensure_module("litestar.background_tasks", package="litestar")
 
     async def endpoint(request: "LitestarRequest[Any, Any, Any]") -> "LitestarResponse[bytes] | Any":
-        path = request.scope["path"]
+        scope = _scope_with_path(request)
+        path = str(scope.get("path", "") or getattr(getattr(request, "url", None), "path", ""))
         pairs = list(request.headers.items())
         if request.scope.get("scheme") == "https" and not any(name.lower() == "x-forwarded-proto" for name, _ in pairs):
             pairs.append(("x-forwarded-proto", "https"))
         headers = LoweredHeaders.from_pairs(pairs)
+        for ext_key in ("a2a-extensions", "x-a2a-extensions"):
+            if ext_key in headers.duplicates:
+                headers[ext_key] = ", ".join(value for name, value in pairs if name.lower() == ext_key)
         context = None
         if request.method != "OPTIONS" and normalized_path(path) != card_path:
-            context = await handler.request_context(request.scope, headers, plugin.config.identity_source)
+            context = await handler.request_context(scope, headers, plugin.config.identity_source)
         status, response_headers, payload = await handler.dispatch(
             request.method, path, headers, await request.body(), context, query=request.url.query
         )
