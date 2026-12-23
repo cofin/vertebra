@@ -36,7 +36,7 @@ uv add "vertebra-server[postgres,storage]"
 uv add "vertebra-server[bundler]"
 ```
 
-You do not need `vertebra-server` to use the database drivers or object storage. Every driver runs independently in scripts, workers, or other web frameworks through DB-API 2.0, SQLAlchemy, or SQLSpec.
+You do not need `vertebra-server` to use the database drivers or object storage. Every database driver and `vertebra-storage` runs on its own in scripts, workers, or other web frameworks, and the SQL drivers also work through DB-API 2.0, SQLAlchemy, or SQLSpec.
 
 ### Standalone Database Drivers and Object Storage
 

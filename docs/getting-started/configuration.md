@@ -146,4 +146,4 @@ Control request queueing and overload shedding:
 On Linux, `vtb run`, `vtb dev`, and shared-memory ring sizing read cgroup v2 limits (`/sys/fs/cgroup/cpu.max` and `/sys/fs/cgroup/memory.max`) at startup:
 
 - **CPU sizing**: `vtb run` and `vtb dev` default `VERTEBRA_THREADS` from cgroup v2 CPU quota rather than cgroup v1 (`cpu.cfs_quota_us`). Starting `vertebra-server` directly without `VERTEBRA_THREADS` relies on Rust's `std::thread::available_parallelism()`, which also inspects cgroup v1 CPU quotas on Linux.
-- **Shared memory**: `RingPairConfig` checks available `/dev/shm` space and cgroup v2 `memory.max` before allocating rings (it does not read cgroup v1 `memory.limit_in_bytes`).
+- **Shared memory**: `RingPairConfig` checks available `/dev/shm` space and cgroup v2 `memory.max` before allocating rings (it does not read cgroup v1 `memory.limit_in_bytes`). It switches to a compact ring profile when `/dev/shm` lacks headroom or cgroup v2 `memory.max` is 1 GiB or less.
