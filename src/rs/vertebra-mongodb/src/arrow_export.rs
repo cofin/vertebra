@@ -620,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn test_raw_documents_to_shm_arrow() {
+    fn test_streaming_arrow_exporter_doc_and_raw_parity() {
         let specs = parse_schema_specs(&[
             ("k".to_string(), "utf8".to_string()),
             ("v".to_string(), "int64".to_string()),

@@ -1061,10 +1061,20 @@ def test_approved_return_url_and_del_control_char_rejection() -> None:
         APIKeyState(key_id="AAAAAAAAAAAAAAAA", subject_id="svc\x7f1", digest=b"\x01" * 32)
     with pytest.raises(ImproperConfigurationError):
         LocalAccessTokenIssuer(KeyRing(_PEPPER), issuer="vertebra\x7f", audience="api")
-    with pytest.raises(ImproperConfigurationError):
-        LocalAuthConfig(reauthentication_ttl=timedelta(0))
-    with pytest.raises(ImproperConfigurationError):
-        LocalAuthConfig(reauthentication_ttl=timedelta(minutes=6))
+
+
+@pytest.mark.parametrize(
+    "invalid_ttl",
+    [
+        pytest.param(timedelta(seconds=-1), id="negative"),
+        pytest.param(timedelta(0), id="zero"),
+        pytest.param(timedelta(minutes=6), id="above_max"),
+    ],
+)
+def test_local_auth_config_rejects_invalid_reauthentication_ttl(invalid_ttl: timedelta) -> None:
+    """LocalAuthConfig rejects non-positive and above-limit reauthentication TTL values."""
+    with pytest.raises(ImproperConfigurationError, match="reauthentication_ttl"):
+        LocalAuthConfig(reauthentication_ttl=invalid_ttl)
 
 
 async def test_buffered_api_key_usage_prunes_expired_and_caps_last_written() -> None:

@@ -467,7 +467,15 @@ class LocalAccessTokenIssuer:
             if not is_strict_claim_text(value):
                 msg = f"LocalAccessTokenIssuer.{label} must be non-empty whitespace-free text"
                 raise ImproperConfigurationError(msg)
-        _validate_access_token_lifetime(lifetime)
+        if (
+            type(lifetime) is not timedelta
+            or lifetime.microseconds != 0
+            or not timedelta(seconds=_MIN_TOKEN_LIFETIME_SECONDS)
+            <= lifetime
+            <= timedelta(seconds=_MAX_TOKEN_LIFETIME_SECONDS)
+        ):
+            msg = "Local access token lifetime must be whole seconds between 30s and 1h"
+            raise ImproperConfigurationError(msg)
         self._key_ring = key_ring
         self._issuer = issuer
         self._audience = audience
@@ -1218,18 +1226,6 @@ class _ParsedScryptHash(msgspec.Struct, frozen=True, gc=False):
     p: int
     salt: bytes
     digest: bytes
-
-
-def _validate_access_token_lifetime(lifetime: timedelta) -> None:
-    if (
-        type(lifetime) is not timedelta
-        or lifetime.microseconds != 0
-        or not timedelta(seconds=_MIN_TOKEN_LIFETIME_SECONDS)
-        <= lifetime
-        <= timedelta(seconds=_MAX_TOKEN_LIFETIME_SECONDS)
-    ):
-        msg = "Local access token lifetime must be whole seconds between 30s and 1h"
-        raise ImproperConfigurationError(msg)
 
 
 def _validate_security_epoch(value: int) -> None:

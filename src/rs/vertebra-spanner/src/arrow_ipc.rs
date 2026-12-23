@@ -1,5 +1,5 @@
-//! Shared-memory `VTBARROW` Arrow IPC segment naming, framing, and direct Arrow-to-Mutation
-//! columnar encoders for `vertebra-spanner`.
+//! `VTBARROW` and Arrow IPC decoding and direct Arrow-to-Mutation columnar encoders for
+//! `vertebra-spanner`.
 
 use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,

@@ -7775,7 +7775,6 @@ name = "vertebra-mysql"
 version = "0.13.0"
 dependencies = [
  "arrow-array",
- "arrow-ipc",
  "arrow-schema",
  "bytes",
  "mysql_async",

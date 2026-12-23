@@ -309,20 +309,12 @@ class _AdapterLifecycleMixin:
         raise VertebraImproperConfigurationError(msg)
 
     def _build_replica_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
-        """Build declarative replica ``derive_pool`` overrides using ``_parse_replica_endpoint``."""
-        return self._build_endpoint_replica_overrides(spec_input, self._parse_replica_endpoint)
-
-    def _build_endpoint_replica_overrides(
-        self,
-        spec_input: str | bool | Mapping[str, Any],
-        parse_endpoint: Callable[[str], dict[str, Any]],
-    ) -> dict[str, Any]:
-        """Build replica `derive_pool` overrides from explicit string endpoints or override mappings."""
+        """Build replica ``derive_pool`` overrides from explicit string endpoints or override mappings."""
         if isinstance(spec_input, bool):
             msg = f"{type(self).__name__} requires explicit replica endpoints or overrides"
             raise VertebraImproperConfigurationError(msg)
         if isinstance(spec_input, str):
-            return parse_endpoint(spec_input)
+            return self._parse_replica_endpoint(spec_input)
         return self._build_mapping_replica_overrides(spec_input)
 
     @staticmethod

@@ -479,25 +479,6 @@ fn infer_result_set_schema(
     (Arc::new(Schema::new(fields)), kinds)
 }
 
-fn for_each_result_batch(
-    schema: &Arc<Schema>,
-    kinds: &[ArrowColKind],
-    rows: &[Vec<DecodedCell>],
-    batch_size: usize,
-    mut emit: impl FnMut(&RecordBatch) -> Result<(), MySQLError>,
-) -> Result<(), MySQLError> {
-    let chunk_len = batch_size.max(1);
-    if rows.is_empty() {
-        let batch = build_record_batch(schema, kinds, &[])?;
-        return emit(&batch);
-    }
-    for chunk in rows.chunks(chunk_len) {
-        let batch = build_record_batch(schema, kinds, chunk)?;
-        emit(&batch)?;
-    }
-    Ok(())
-}
-
 /// Encode a decoded MySQL result set into a single `VTBARROW` POSIX shared-memory segment.
 pub fn encode_result_set_to_shm(
     columns: &[(String, u8)],
@@ -509,9 +490,15 @@ pub fn encode_result_set_to_shm(
     let mut writer =
         ShmArrowBatchWriter::create(&shm_name, DEFAULT_MYSQL_ARROW_SHM_CAPACITY, schema.as_ref())
             .map_err(MySQLError::protocol)?;
-    for_each_result_batch(&schema, &kinds, rows, batch_size, |batch| {
-        writer.write(batch).map_err(MySQLError::protocol)
-    })?;
+    if rows.is_empty() {
+        let batch = build_record_batch(&schema, &kinds, &[])?;
+        writer.write(&batch).map_err(MySQLError::protocol)?;
+    } else {
+        for chunk in rows.chunks(batch_size.max(1)) {
+            let batch = build_record_batch(&schema, &kinds, chunk)?;
+            writer.write(&batch).map_err(MySQLError::protocol)?;
+        }
+    }
     writer.finish_unregistered().map_err(MySQLError::protocol)
 }
 

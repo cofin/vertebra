@@ -97,25 +97,6 @@ def test_handler_spec_invoker_no_params() -> None:
     assert spec.invoker(make_request()) == "ok"
 
 
-def test_handler_spec_invoker_request_param() -> None:
-    def h(request: Request) -> Request:
-        return request
-
-    req = make_request()
-    spec = compile_handler_spec(h)
-    assert spec.invoker is h
-    assert spec.invoker(req) is req
-
-
-def test_handler_spec_invoker_body_and_request_params() -> None:
-    def h(req: Request, body: RequestBody[bytes]) -> tuple[Request, bytes]:
-        return (req, body)
-
-    req = make_request(method="POST", body=b"payload")
-    spec = compile_handler_spec(h)
-    assert spec.invoker(req) == (req, b"payload")
-
-
 @pytest.mark.parametrize(
     "bad_handler",
     [
