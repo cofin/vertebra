@@ -163,13 +163,21 @@ def test_dev_tty_access_log_defaults(
     ids=["verbose", "explicit-level-and-format"],
 )
 def test_dev_configures_parent_logging(
-    runner: CliRunner, dev_launch: dict[str, Any], args: list[str], expected: dict[str, Any]
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_launch: dict[str, Any],
+    args: list[str],
+    expected: dict[str, Any],
 ) -> None:
     """Verify ``vtb dev`` forwards the effective level, format, and ``--verbose`` traceback settings."""
+    monkeypatch.delenv("VERTEBRA_TRACEBACKS_SHOW_LOCALS", raising=False)
+
     result = runner.invoke(cli, ["dev", "sample_app:app", "--no-banner", *args])
 
     assert result.exit_code == 0, result.output
     assert dev_launch["logging"] == expected
+    expected_env = "1" if expected["tracebacks_show_locals"] else None
+    assert dev_launch["env"].get("VERTEBRA_TRACEBACKS_SHOW_LOCALS") == expected_env
 
 
 def test_dev_with_workers_preflight_rejects_app_without_queue_before_supervisor(
