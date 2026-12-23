@@ -90,6 +90,18 @@ jobs:
             make bench-run
           fi
 
+      - name: Record Environment
+        run: |
+          mkdir -p tools/benchmarks/results
+          {
+            echo "=== Python ==="
+            uv run --no-sync python --version || python3 --version
+            echo "=== CPU ==="
+            lscpu
+            echo "=== Memory ==="
+            free -h
+          } > tools/benchmarks/results/environment.txt
+
       - name: Upload Results
         uses: actions/upload-artifact@v7
         with:

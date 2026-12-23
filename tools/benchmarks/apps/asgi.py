@@ -1,8 +1,8 @@
 """Standardized ASGI test application for benchmarks.
 
 This pure ASGI application provides baseline performance measurements.
-All responses are pre-computed to minimize application-level overhead,
-isolating the server's HTTP handling performance.
+Static routes return pre-computed bytes to isolate HTTP handling, while
+``/json`` encodes a structured payload on every request.
 
 Endpoints:
     /hello    - 12-byte JSON response {"hello":"world"}
@@ -20,6 +20,8 @@ import asyncio
 from collections.abc import Callable, Coroutine
 from typing import Any
 
+import msgspec
+
 ASGIScope = dict[str, Any]
 ASGIReceive = Callable[[], Coroutine[Any, Any, dict[str, Any]]]
 ASGISend = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
@@ -30,13 +32,9 @@ BODY_1K = b"0" * 1024
 BODY_10K = b"0" * 10240
 BODY_100K = b"0" * 102400
 
-JSON_RESPONSE = (
-    b'{"users":['
-    + b",".join(
-        [b'{"id":%d,"name":"User %d","email":"user%d@example.com","active":true}' % (i, i, i) for i in range(10)]
-    )
-    + b"]}"
-)
+JSON_PAYLOAD: dict[str, list[dict[str, int | str | bool]]] = {
+    "users": [{"id": i, "name": f"User {i}", "email": f"user{i}@example.com", "active": True} for i in range(10)]
+}
 
 
 async def send_response(send: ASGISend, body: bytes, content_type: str, status: int = 200) -> None:
@@ -80,19 +78,24 @@ async def handle_io10(_receive: ASGIReceive, send: ASGISend) -> None:
     await send_response(send, b"ok", "text/plain")
 
 
+async def handle_json(_receive: ASGIReceive, send: ASGISend) -> None:
+    """Encode and return the JSON user payload on each request."""
+    await send_response(send, msgspec.json.encode(JSON_PAYLOAD), "application/json")
+
+
 STATIC_ROUTES: dict[str, tuple[bytes, str]] = {
     "/hello": (HELLO_BODY, "application/json"),
     "/plaintext": (PLAINTEXT_BODY, "text/plain"),
     "/b1k": (BODY_1K, "text/plain"),
     "/b10k": (BODY_10K, "text/plain"),
     "/b100k": (BODY_100K, "text/plain"),
-    "/json": (JSON_RESPONSE, "application/json"),
     "/health": (b"ok", "text/plain"),
 }
 
 DYNAMIC_ROUTES: dict[str, Callable[[ASGIReceive, ASGISend], Coroutine[Any, Any, None]]] = {
     "/echo": handle_echo,
     "/io10": handle_io10,
+    "/json": handle_json,
 }
 
 
