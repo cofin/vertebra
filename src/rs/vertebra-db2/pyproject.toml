@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-db2"
 version = "0.13.0"
-description = "Standalone pure-Rust IBM Db2 LUW (DRDA) driver, pool, DB-API 2.0, SQLAlchemy, and SQLSpec client — zero IBM CLI or ODBC driver."
+description = "Standalone IBM Db2 LUW (DRDA) driver, pool, DB-API 2.0, SQLAlchemy, and SQLSpec client for Python with no IBM CLI or ODBC driver."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

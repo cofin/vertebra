@@ -1,6 +1,6 @@
 # vertebra-valkey
 
-Standalone pure-Rust Valkey 8.0+ / 9.0+ client for Python with GIL-free sync and async RESP3 execution, Cluster and Sentinel routing, hash-field expiration, Memorystore IAM auth, Pub/Sub, Streams, and distributed caching without `valkey-py` or any web server runtime.
+Standalone Valkey 8.0+ / 9.0+ client for Python with GIL-free sync and async RESP3 execution, Cluster and Sentinel routing, hash-field expiration, Memorystore IAM auth, Pub/Sub, Streams, and distributed caching without `valkey-py` or any web server runtime.
 
 ## Installation
 
@@ -14,7 +14,7 @@ uv add vertebra-valkey
 pip install vertebra-valkey
 ```
 
-Installing `vertebra-valkey` pulls in only three packages: `vertebra-valkey`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, CLI dependencies (`click`, `rich`, `pyyaml`, `anyio`), C client libraries, or `valkey-py`.
+Installing `vertebra-valkey` pulls in only three packages: `vertebra-valkey`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, `click`, C client libraries, or `valkey-py`.
 
 When pairing Valkey with the Vertebra HTTP/gRPC server runtime, task queues, or WebSocket channel backends, install:
 
@@ -24,7 +24,7 @@ uv add "vertebra-server[valkey]"
 
 ## Features
 
-- **Valkey-native pure-Rust RESP3 client**: Defaults to `valkey://` / `valkeys://` URL schemes, `HELLO 3`, `CLIENT TRACKING` client-side caching (`enable_client_side_caching=True`, `enable_client_tracking=True`), and `CLIENT CAPA redirect` negotiation out of the box.
+- **Valkey-native RESP3 client**: Defaults to `valkey://` / `valkeys://` URL schemes, `HELLO 3`, `CLIENT TRACKING` client-side caching (`enable_client_side_caching=True`, `enable_client_tracking=True`), and `CLIENT CAPA redirect` negotiation out of the box.
 - **Valkey 9.0 hash-field expiration**: First-class driver and pipeline methods for per-field hash TTLs (`hexpire`, `hpexpire`, `hexpireat`, `hpexpireat`, `httl`, `hpttl`, `hpersist`).
 - **Standalone, Sentinel, and Cluster topologies**: Supports `topology="standalone"`, `topology="sentinel"` (`discover_sentinel_master()`, Sentinel ACL auth), and `topology="cluster"` with CRC16-XMODEM `hash_slot()` routing and `MOVED` / `ASK` redirection handling.
 - **Pipelining, Pub/Sub, and Streams**: Supports typed batched and atomic (`MULTI` / `EXEC`) pipelines (`pipeline(atomic=...)` and `execute_pipeline()`), Lua scripting (`eval_script()`), Pub/Sub (`publish()`, `spublish()`, `subscribe()`, `psubscribe()`, `ssubscribe()`, `notification_source()`), and Valkey Streams (`XADD`, `XREADGROUP`, `XACK`, `XAUTOCLAIM`).

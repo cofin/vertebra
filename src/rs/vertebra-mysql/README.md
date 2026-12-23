@@ -1,6 +1,6 @@
 # vertebra-mysql
 
-Standalone native Rust MySQL 8.4/9 and MariaDB driver for Python with GIL-free sync and async execution, Arrow IPC streaming, PEP 249 DB-API 2.0, SQLAlchemy dialects, and SQLSpec adapters — with no `libmysqlclient` or web server required.
+Standalone MySQL 8.4/9 and MariaDB driver for Python with GIL-free sync and async execution, Arrow IPC streaming, PEP 249 DB-API 2.0, SQLAlchemy dialects, and SQLSpec adapters, with no `libmysqlclient` or web server required.
 
 ## Installation
 
@@ -14,7 +14,7 @@ Or with pip:
 pip install vertebra-mysql
 ```
 
-`vertebra-mysql` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total — no web framework, no HTTP server, no `click`/`rich`/`anyio`/`pyyaml`, and no `libmysqlclient` system library).
+`vertebra-mysql` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total, with no web framework, HTTP server, `click`, or `libmysqlclient` system library).
 
 If you also use the Vertebra HTTP server, install the paired extra:
 
@@ -26,7 +26,7 @@ Install optional third-party integrations directly as needed (`uv add sqlalchemy
 
 ## Features
 
-- Native Rust MySQL 8.4/9 and MariaDB binary wire protocol client with server-side prepared statements and zero `libmysqlclient` dependency.
+- Native MySQL 8.4/9 and MariaDB binary wire protocol client with server-side prepared statements and zero `libmysqlclient` dependency.
 - GIL-free synchronous (`SyncMySQLDriver`) and asynchronous (`AsyncMySQLDriver`) drivers safe on free-threaded Python 3.14t/3.15t.
 - Statement pipelining (`driver.pipeline()`), out-of-band `KILL QUERY` cancellation, and change stream support (`SyncMySQLChangeStreamSource`, `AsyncMySQLChangeStreamSource`).
 - Cloud IAM token authentication via `AWSRDSIAMTokenProvider`, `AzureEntraTokenProvider`, and Google Cloud SQL (IAM on `:3306` or zero-sidecar `:3307` mTLS dialer), with lazy `effective_ssl_ca` resolution (auto-supplying the AWS RDS root CA bundle for remote AWS RDS IAM targets) and custom root CA support via `ssl_ca` on `MySQLConfig` or `ca_pem`/`ssl_ca` in DB-API `connect_args`.

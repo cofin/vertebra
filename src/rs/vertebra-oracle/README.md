@@ -1,6 +1,6 @@
 # vertebra-oracle
 
-Standalone pure-Rust Oracle 26ai Thin driver (TNS/TTC), connection pool, PEP 249 DB-API 2.0, SQLAlchemy, and SQLSpec client for Python, requiring zero Oracle Instant Client libraries and no web server.
+Standalone Oracle 26ai Thin driver (TNS/TTC), connection pool, PEP 249 DB-API 2.0, SQLAlchemy, and SQLSpec client for Python, requiring zero Oracle Instant Client libraries and no web server.
 
 ## Installation
 
@@ -11,7 +11,7 @@ uv add vertebra-oracle
 pip install vertebra-oracle
 ```
 
-Installing `vertebra-oracle` pulls only `vertebra-oracle`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, `rich`, `anyio`, `pyyaml`, or `libclntsh` / Oracle Instant Client C libraries.
+Installing `vertebra-oracle` pulls only `vertebra-oracle`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or `libclntsh` / Oracle Instant Client C libraries.
 
 For optional integrations, install the packages you use directly alongside `vertebra-oracle`:
 
@@ -20,7 +20,7 @@ For optional integrations, install the packages you use directly alongside `vert
 
 ## Features
 
-- Pure-Rust Oracle Thin (TNS/TTC) wire protocol with zero Oracle Instant Client (`libclntsh`) dependency.
+- Native Oracle Thin (TNS/TTC) wire protocol with zero Oracle Instant Client (`libclntsh`) dependency.
 - Synchronous (`SyncOracleDriver`, `SyncOraclePool`) and asynchronous (`AsyncOracleDriver`, `AsyncOraclePool`) drivers with DRCP (`cclass`, `purity`, `connection_tag`), RAC/Data Guard `(ADDRESS_LIST=...)` topology (`OracleTopologyConfig`), and zero-RTT TTC session tracing (`client_identifier`, `module`, `action`, `ecid`).
 - Autonomous Database Cloud Wallet mTLS (`.zip` bytes or directory via `wallet_zip` / `wallet_path`), Secure External Password Store (SEPS `cwallet.sso` / `ewallet.p12` with `externalauth=True`), and IAM/OAuth2 bearer token authentication (`auth_mode="token"`).
 - Oracle 26ai `VECTOR` embeddings (`FLOAT32`, `FLOAT64`, `INT8`, `BINARY`), binary `OSON` JSON, `TxEventQ` and Advanced Queuing (AQ) notifications (`OracleNotifyConfig`), and zero-copy Arrow IPC streaming (`select_to_arrow`, `stream_arrow_batches`, `load_from_arrow`).

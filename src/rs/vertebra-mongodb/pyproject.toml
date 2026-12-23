@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-mongodb"
 version = "0.13.0"
-description = "Standalone pure-Rust MongoDB and wire-compatible document database client for Python — sync and async drivers, typed BSON codecs, Arrow export, and change streams."
+description = "Standalone MongoDB and wire-compatible document database client for Python: sync and async drivers, typed BSON codecs, Arrow export, and change streams."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

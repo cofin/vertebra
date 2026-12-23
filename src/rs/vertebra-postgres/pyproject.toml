@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-postgres"
 version = "0.13.0"
-description = "Standalone native Rust PostgreSQL driver for Python — sync, async, DB-API 2.0, SQLAlchemy, SQLSpec, and Arrow IPC without libpq."
+description = "Standalone PostgreSQL driver for Python: sync, async, DB-API 2.0, SQLAlchemy, SQLSpec, and Arrow IPC without libpq."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

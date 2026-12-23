@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-sqlite"
 version = "0.13.0"
-description = "Standalone native Rust SQLite driver for Python — bundled SQLite with WAL, FTS5, JSONB, sync/async, DB-API 2.0, SQLAlchemy, SQLSpec, and Arrow IPC."
+description = "Standalone SQLite driver for Python: bundled SQLite with WAL, FTS5, JSONB, sync/async, DB-API 2.0, SQLAlchemy, SQLSpec, and Arrow IPC."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

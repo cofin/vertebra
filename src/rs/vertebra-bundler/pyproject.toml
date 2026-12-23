@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-bundler"
 version = "0.13.0"
-description = "Standalone Rust Oxc JavaScript/TypeScript/JSX bundler, CSS minifier, asset precompressor, file watcher, and QuickJS SSR engine for Python."
+description = "Optional Oxc JavaScript/TypeScript/JSX bundler, CSS minifier, asset precompressor, file watcher, and QuickJS SSR engine for Python."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

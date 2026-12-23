@@ -1,6 +1,6 @@
 # vertebra-bigquery
 
-Standalone native Rust Google BigQuery client for Python with GIL-free sync and async execution, Arrow Storage Read/Write streams, PEP 249 DB-API 2.0, SQLAlchemy 2.1, and SQLSpec support without the `google-cloud-bigquery` SDK or any web server runtime.
+Standalone Google BigQuery client for Python with GIL-free sync and async execution, Arrow Storage Read/Write streams, PEP 249 DB-API 2.0, SQLAlchemy 2.1, and SQLSpec support without the `google-cloud-bigquery` SDK or any web server runtime.
 
 ## Installation
 
@@ -14,7 +14,7 @@ uv add vertebra-bigquery
 pip install vertebra-bigquery
 ```
 
-Installing `vertebra-bigquery` pulls in only three packages: `vertebra-bigquery`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, CLI dependencies (`click`, `rich`, `pyyaml`, `anyio`), or Google Python SDKs.
+Installing `vertebra-bigquery` pulls in only three packages: `vertebra-bigquery`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, `click`, or Google Python SDKs.
 
 When pairing BigQuery with the Vertebra HTTP/gRPC server runtime, install:
 
@@ -26,7 +26,7 @@ For optional integrations, install third-party libraries directly alongside `ver
 
 ## Features
 
-- **Jobs API v2 and Storage Read/Write v1 in Rust**: Executes GoogleSQL queries over REST v2 (`jobs.query`, `jobs.insert` dry runs, multi-statement session transactions), streams parallel `ReadRows` batches (`LZ4_FRAME` / `ZSTD` Arrow IPC) into shared-memory `ArrowCursor` handles, and bulk-appends Arrow C Data Interface or IPC payloads through Storage Write API streams (`_default`, `COMMITTED`, `PENDING`, `BUFFERED`).
+- **Jobs API v2 and Storage Read/Write v1**: Executes GoogleSQL queries over REST v2 (`jobs.query`, `jobs.insert` dry runs, multi-statement session transactions), streams parallel `ReadRows` batches (`LZ4_FRAME` / `ZSTD` Arrow IPC) into shared-memory `ArrowCursor` handles, and bulk-appends Arrow C Data Interface or IPC payloads through Storage Write API streams (`_default`, `COMMITTED`, `PENDING`, `BUFFERED`).
 - **Native GCP authentication**: Resolves Application Default Credentials (ADC), GCE/GKE metadata tokens, service account JSON (`credentials_path` or `service_account_key`), keyless service account impersonation (`impersonate_service_account`), static access tokens, `gcloud` CLI fallback (`use_gcloud_cli=True`), and shared `SyncGcpTokenCache` / `AsyncGcpTokenCache` instances.
 - **Strict typed decoding**: Validates `TIMESTAMP` bounds and rejects malformed scalar cells (booleans, integers, floats, base64 bytes, and out-of-range timestamps) instead of coercing silently.
 - **FinOps controls and Object Tables**: Supports `dry_run()` byte and USD cost estimates (`BigQueryDryRunResult`), `maximum_bytes_billed` caps, `INTERACTIVE` and `BATCH` job priority, sanitized job labels, GCS `EXPORT DATA`, and Object Tables (`ObjectTableConfig`, `ObjectRef`).

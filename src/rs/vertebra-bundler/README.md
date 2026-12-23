@@ -1,6 +1,6 @@
 # vertebra-bundler
 
-Standalone Rust frontend asset bundler, CSS minifier, asset precompressor, `.d.ts` declaration emitter, file watcher, npm installer, and QuickJS SSR/test runtime for Python, powered by Oxc and QuickJS (`rquickjs`).
+Optional frontend asset bundler, CSS minifier, asset precompressor, `.d.ts` declaration emitter, file watcher, npm installer, and QuickJS SSR/test runtime for Python, powered by Oxc and QuickJS (`rquickjs`).
 
 `vertebra-bundler` pulls only `vertebra-core` and `msgspec`, with no Node.js runtime or web server required.
 
@@ -29,7 +29,7 @@ pip install "vertebra-server[bundler]"
 
 - Oxc-powered JavaScript, TypeScript, and JSX/TSX parser, transformer, module linker, and source-map generator releasing the GIL during builds.
 - Multi-entry builds for browser bundles, dedicated Web Workers, and root-scoped service workers via `BundleEntrySpec`.
-- Native Rust CSS minification (`minify_css`), parallel zstd/brotli/gzip static asset precompression (`precompress_assets`), and Oxc isolated `.d.ts` emission (`TypeDeclarationGenerator`).
+- Native CSS minification (`minify_css`), parallel zstd/brotli/gzip static asset precompression (`precompress_assets`), and Oxc isolated `.d.ts` emission (`TypeDeclarationGenerator`).
 - Debounced native filesystem watching (`SourceWatcher`) for rebuild and HMR loops.
 - Pooled in-process QuickJS runtimes for server-side rendering (`SSRPool`) with atomic generation reload and parallel JS/TS test execution (`run_js_tests`).
 - Native npm semver resolution, SHA-512 SRI verification, tarball extraction, and lockfile inspection (`install_npm_packages`, `read_js_lockfile`).
