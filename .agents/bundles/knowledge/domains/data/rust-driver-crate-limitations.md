@@ -15,6 +15,9 @@ generated:
   by: agent:executor
   at: "2026-12-15T14:50:00Z"
 verified:
+  - by: agent:bb-executor
+    at: "2026-12-23T17:12:00Z"
+    commit: "8bfee76b0"
   - by: agent:executor
     at: "2026-12-20T20:55:00Z"
     commit: "712f80c60"
@@ -48,7 +51,7 @@ sources:
     title: Spanner statement classification and DML-only executemany check
   - id: spanner-arrow
     resource: repo:src/rs/vertebra-spanner/src/arrow_ipc.rs::SpannerColumnEncoder
-    title: Spanner Arrow SHM defaults, batch cell limit, and unsupported Arrow types
+    title: Spanner Arrow batch cell limit and unsupported Arrow types
   - id: spanner-codec
     resource: repo:src/rs/vertebra-spanner/src/codec.rs::SpannerTypeCode
     title: Spanner type decoding, Spangres placeholder rewriting, and value widening
@@ -484,7 +487,7 @@ sources:
   - `vertebra-postgres` rejects `tls_profile="strict"` with `sslmode="disable"` or `"prefer"` unless using Cloud SQL or AlloyDB connectors, enforces `sslmode="disable"` and no TLS options on Unix sockets, defaults `parse_postgres_broker_dsn` `sslmode` to `"verify-full"`, enforces `channel_binding='require'` against unbindable certificates, passes `ca_pem` only for `VerifyCa`/`VerifyFull`, requires `client_encoding="UTF8"`, and restricts cloud admin endpoints to `https://` or loopback `http://` [^pg-config] [^pg-lib] [^pg-tls] [^pg-material].
   - `vertebra-sybase` requires both `client_cert_pem` and `client_key_pem` for mTLS, rejects `Disable` and `Prefer` under `TlsProfile::Strict`, and keeps `allow_plaintext_login = false` by default [^sybase-tls] [^sybase-config].
 - **Default pools, timeouts, and backpressure**:
-  - `vertebra-spanner`: `pool_size = 4` HTTP/2 gRPC channels, `DEFAULT_DDL_TIMEOUT = 600 s`, DDL poll backoff `100 ms` to `5 s`, `MAX_PRECOMMIT_RETRY_ATTEMPTS = 3`, `DEFAULT_SPANNER_ARROW_SHM_CAPACITY = 64 KiB`, `DEFAULT_SPANNER_ARROW_MAX_CELLS_PER_COMMIT = 20_000`, DML-only `executemany`, and `ca_pem` rejected on `googleapis.com` and `http://` endpoints [^spanner-client] [^spanner-rw-tx] [^spanner-cursor] [^spanner-arrow].
+  - `vertebra-spanner`: `pool_size = 4` HTTP/2 gRPC channels, `DEFAULT_DDL_TIMEOUT = 600 s`, DDL poll backoff `100 ms` to `5 s`, `MAX_PRECOMMIT_RETRY_ATTEMPTS = 3`, `DEFAULT_SPANNER_ARROW_MAX_CELLS_PER_COMMIT = 20_000`, DML-only `executemany`, and `ca_pem` rejected on `googleapis.com` and `http://` endpoints [^spanner-client] [^spanner-rw-tx] [^spanner-cursor] [^spanner-arrow].
   - `vertebra-bigquery`: REST `pool_size = 4`, `connect_timeout = 10 s`, `timeout = 120 s`, initial SHM capacity `64 KiB`, zero-row batches skipped, and sequential `run_executemany_jobs` [^bq-client] [^bq-arrow] [^bq-cursor].
   - `vertebra-databricks`: `DEFAULT_WAIT_TIMEOUT_SECS = 30`, poll backoff `100 ms` to `2000 ms`, `CANCEL_TIMEOUT = 5 s`, `PRESIGNED_PREFETCH_CONCURRENCY = 4`, `MAX_PRESIGNED_REDIRECTS = 5`, `DEFAULT_THRIFT_FETCH_ROWS = 10_000`, `DEFAULT_CALLBACK_CACHE_TTL = 60 s`, `DEFAULT_CALLBACK_EXPIRY_MARGIN = 10 s` (single `401` retry when refreshable), `DEFAULT_SHM_INITIAL_CAPACITY = 64 KiB`, `DEFAULT_MAX_DECOMPRESSED_CHUNK_BYTES = 512 MiB` (`/vtb-dbx-`), expired presigned chunk refresh (`rest_results.rs::get_chunk`), and one-shot fallback disabling `LZ4_FRAME` or falling back from `EXTERNAL_LINKS` to `INLINE` when `byte_limit <= MAX_INLINE_BYTES` [^dbx-rest-models] [^dbx-rest-client] [^dbx-rest-results] [^dbx-download] [^dbx-thrift-client] [^dbx-token] [^dbx-arrow].
   - `vertebra-valkey`: defaults `host = "127.0.0.1"`, `port = 6379`, `db = 0`, `tls_profile = "compatible"`, `pool_min_size = 1`, `pool_max_size = 16`, `connect_timeout_ms = 5000`, `command_timeout_ms = 5000`, `max_redirections = 8`, `client_tracking_capacity = 4096`, `protocol_resp3 = true`, `enable_capa_redirect = true`, `verify_sentinel_role = true`, and `drain_messages` default `max_messages = 1024` [^valkey-config] [^valkey-pubsub].
@@ -546,7 +549,7 @@ sources:
 [^spanner-client]: `src/rs/vertebra-spanner/src/client.rs::validate_spanner_config`: Spanner channel pool, admin endpoint derivation, DDL polling, and `ca_pem` scoping.
 [^spanner-rw-tx]: `src/rs/vertebra-spanner/src/rw_tx.rs::SpannerReadWriteTx`: Spanner read-write transaction channel, precommit retries, and `PartialResultDecoder`.
 [^spanner-cursor]: `src/rs/vertebra-spanner/src/cursor.rs::classify_statement_uncached`: Spanner statement classification and DML-only `executemany`.
-[^spanner-arrow]: `src/rs/vertebra-spanner/src/arrow_ipc.rs::SpannerColumnEncoder`: Spanner Arrow SHM defaults, cell cap, and rejected types.
+[^spanner-arrow]: `src/rs/vertebra-spanner/src/arrow_ipc.rs::SpannerColumnEncoder`: Spanner Arrow cell cap and rejected types.
 [^spanner-codec]: `src/rs/vertebra-spanner/src/codec.rs::SpannerTypeCode`: Spanner type decoding, Spangres placeholder rewriting, and value widening.
 [^spanner-errors]: `src/rs/vertebra-spanner/src/errors.rs::SpannerError`: Spanner gRPC code and transient error classification.
 [^bq-client]: `src/rs/vertebra-bigquery/src/client.rs::collect_query_response_pages`: BigQuery REST pool, gRPC caching, polling loop, `ca_pem` scope, and append retry limits.

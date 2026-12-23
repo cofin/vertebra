@@ -16,8 +16,8 @@ generated:
   at: "2026-11-07T03:55:00Z"
 verified:
   - by: agent:bb-executor
-    at: "2026-12-23T14:40:00Z"
-    commit: "94b291168"
+    at: "2026-12-23T17:12:00Z"
+    commit: "8bfee76b0"
   - by: agent:flow-executor
     at: "2026-12-06T19:35:00Z"
     commit: 5f5ca22b
@@ -203,7 +203,7 @@ sources:
 | [`rw_tx.rs`](../../../../../src/rs/vertebra-spanner/src/rw_tx.rs)[^src-vertebra-spanner-src-rw-tx-rs] | `SpannerReadWriteTx` managing `BeginTransaction` (`multiplexed_session_previous_transaction_id`, `transaction_tag`), `TransactionSelector::Id` + monotonic 1-based `seqno`, leader routing, highest-`seq_num` `MultiplexedSessionPrecommitToken` tracking, `Commit` (`MultiplexedSessionRetry` replay), `Rollback`, and lazy `Begin` deferral until first statement. `driver.run_in_transaction(fn)` retries `SpannerAbortedError` honoring server `retry_delay_ms` and `previous_transaction_id`, while `with driver.transaction():` / `async with driver.transaction():` runs a single-attempt interactive scope. `grpc_channel()` honors `ca_pem` via `tonic::transport::ClientTlsConfig::ca_certificate`. |
 | [`client.rs`](../../../../../src/rs/vertebra-spanner/src/client.rs)[^src-vertebra-spanner-src-client-rs] | Multiplexed sessions (`CreateSession`), `ExecuteStreamingSql`, `ExecuteBatchDml`, inline-`BeginTransaction` single-shot `Commit`, `BatchWrite` (`MAX_MUTATION_CELLS_PER_BATCH = 80_000`), `PartitionQuery` (`SpannerCore.is_partitioned_query_fallback_error` on `code in {3, 7, 9, 12, 14}`), REST `DatabaseAdmin` `update_database_ddl` (`admin_endpoint`, `DEFAULT_DDL_TIMEOUT = 600s`, applying `ca_pem` and `TlsProfile::Strict` on `admin_http_client`), and `ca_pem` Omni TLS for non-`*.googleapis.com` HTTPS endpoints. Upstream gap (`Refs #486`): pinned [`google-cloud-spanner = "=0.34.8-preview"`](../../../../../src/rs/Cargo.toml)[^src-rs-cargo-toml] (`Spanner::builder()` / `omni::TlsConfig`) and `tonic 0.14` (`ClientTlsConfig`) expose no custom `rustls::ClientConfig` hook, so strict PQ/TLS 1.3 profile wiring applies to REST `DatabaseAdmin` fallback while gRPC channels validate HTTPS endpoints and use pinned upstream TLS defaults. |
 | [`cursor.rs`](../../../../../src/rs/vertebra-spanner/src/cursor.rs)[^src-vertebra-spanner-src-cursor-rs] | Cursor state, `lazy_begin` routing, and `statement_kind` (`skip_cte_prefix`) classifying `WITH ... INSERT/UPDATE/DELETE` CTE DML as `StatementKind::Dml`. |
-| [`arrow_ipc.rs`](../../../../../src/rs/vertebra-spanner/src/arrow_ipc.rs)[^src-vertebra-spanner-src-arrow-ipc-rs] | Decodes Arrow IPC and `VTBARROW` slices (`decode_arrow_ipc_to_ffi_input`), defines `SpannerMutationMode`, `DEFAULT_SPANNER_ARROW_MAX_CELLS_PER_COMMIT = 20_000`, and `DEFAULT_SPANNER_ARROW_SHM_CAPACITY = 64 KiB`, and encodes Arrow batches directly into Spanner mutations (`SpannerColumnEncoder`, `bind_spanner_batch_encoders`, `build_spanner_mutation_row`). |
+| [`arrow_ipc.rs`](../../../../../src/rs/vertebra-spanner/src/arrow_ipc.rs)[^src-vertebra-spanner-src-arrow-ipc-rs] | Decodes Arrow IPC and `VTBARROW` slices (`decode_arrow_ipc_to_ffi_input`), defines `SpannerMutationMode` and `DEFAULT_SPANNER_ARROW_MAX_CELLS_PER_COMMIT = 20_000`, and encodes Arrow batches directly into Spanner mutations (`SpannerColumnEncoder`, `bind_spanner_batch_encoders`, `build_spanner_mutation_row`). |
 | [`codec.rs`](../../../../../src/rs/vertebra-spanner/src/codec.rs)[^src-vertebra-spanner-src-codec-rs] | `SpannerDialect` (`GoogleSql`, `Spangres`), `SpannerMutation` / `SpannerMutationGroup`, `SpannerStaleness` timestamp bounds, and char-aware `rewrite_spangres_placeholders`. |
 | [`errors.rs`](../../../../../src/rs/vertebra-spanner/src/errors.rs)[^src-vertebra-spanner-src-errors-rs] | `PyOnceLock` lookup of `GoogleCloudAuthError`, `SpannerError`, and `SpannerAbortedError` (`code == 10` -> `sqlstate = "40001"`, `is_transient = True`). |
 
