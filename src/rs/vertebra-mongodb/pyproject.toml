@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "vertebra-mongodb"
-version = "0.12.0"
+version = "0.13.0"
 description = "Standalone pure-Rust MongoDB and wire-compatible document database client for Python — sync and async drivers, typed BSON codecs, Arrow export, and change streams."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -24,7 +24,7 @@ keywords = [
     "free-threaded",
     "vertebra",
 ]
-dependencies = ["vertebra-core==0.12.0"]
+dependencies = ["vertebra-core==0.13.0"]
 classifiers = [
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
