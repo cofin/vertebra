@@ -137,7 +137,7 @@ Vertebra bundles `@vertebra/client` inside the Python wheel, so you do not need 
   ```html
   <script type="module" src="/__vertebra/client/index.js"></script>
   ```
-- **Type checking & local bundling**: Manage JS packages in `[tool.vtb.js]` inside `pyproject.toml` and link client types into your workspace:
+- **Type checking & local bundling**: Manage JS packages in `[tool.vertebra.js]` inside `pyproject.toml` and link client types into your workspace:
   ```bash
   vtb js install
   ```

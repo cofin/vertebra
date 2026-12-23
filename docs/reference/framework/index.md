@@ -6,5 +6,5 @@ Core primitives in `vertebra.framework` for dependency injection, OpenAPI and As
 | --- | --- |
 | **[Dependency Injection, OpenAPI & AsyncAPI](di-and-openapi.md)** | Declare scoped providers, resolve dependencies without per-request reflection, and publish OpenAPI and AsyncAPI documents. |
 | **[Live State & Procedures](live-state.md)** | Sync server state to clients through live state rooms and ticket-authenticated mounts, and expose typed RPC procedures. |
-| **[Static Files & Single-Page Apps](static-files.md)** | Serve static assets and single-page apps through the Rust offload path with precompressed sidecars and SPA fallback. |
+| **[Static Files & Single-Page Apps](static-files.md)** | Serve static assets and single-page apps through the native offload path with precompressed sidecars and SPA fallback. |
 | **[Email & Stores](email-and-stores.md)** | Send email through `EmailService` and register named key-value stores. |

@@ -12,9 +12,7 @@ Command-line interface (`vtb`) for running Vertebra applications, hot-reload dev
 vtb [OPTIONS] COMMAND [ARGS]...
 ```
 
-Vertebra: High-performance polyglot application backbone.
-
-Python-first architecture with Rust IPC primitives.
+HTTP/gRPC server, web framework, database drivers, object storage, and asset bundler for Python.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |

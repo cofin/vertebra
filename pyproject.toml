@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-core"
 version = "0.13.0"
-description = "Slim Rust core runtime for Vertebra — shared IPC, cloud auth, HTTP client, and standalone database and storage base for Python."
+description = "Core runtime for Vertebra: shared IPC, cloud auth, HTTP client, and standalone database and storage base for Python."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

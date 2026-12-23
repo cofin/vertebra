@@ -1,6 +1,6 @@
 # Build Orchestration & Packaging
 
-`BuildOrchestrator` coordinates Rust extension builds, TypeScript codegen, and frontend bundling from `pyproject.toml`. The packaging builders produce relocatable directories and self-extracting binaries.
+`BuildOrchestrator` coordinates TypeScript codegen, import maps, and frontend bundling from `pyproject.toml`. The packaging builders produce relocatable directories and self-extracting binaries.
 
 ## Build Configuration & Orchestration
 

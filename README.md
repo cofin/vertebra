@@ -4,7 +4,7 @@
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/cofin/vertebra/main/docs/assets/banner-inline-light.svg">
     <img alt="Vertebra" src="https://raw.githubusercontent.com/cofin/vertebra/main/docs/assets/banner-inline-light.svg" width="520">
   </picture>
-  <p><strong>Rust-powered HTTP/gRPC server, native database drivers, object storage, and frontend bundler for Python.</strong></p>
+  <p><strong>HTTP and gRPC server, standalone database drivers, object storage, and frontend bundler for Python.</strong></p>
   <p>
     <a href="https://cofin.github.io/vertebra/">Documentation</a> ·
     <a href="https://cofin.github.io/vertebra/getting-started/quickstart/">Quickstart</a> ·
@@ -13,44 +13,45 @@
   </p>
 </div>
 
-Vertebra is a modular Rust runtime for Python 3.12–3.15 (including free-threaded `3.14t`/`3.15t`) split into focused packages so you install only what your workload uses:
+Vertebra supports Python 3.12 to 3.15, including free-threaded builds (`3.14t` and `3.15t`). Use `vertebra-server` for web apps, or install any database driver or object storage package independently without the server.
 
-| Package | Dependencies | What it provides |
+| Package | Dependencies | What it includes |
 | --- | --- | --- |
-| **`vertebra-server`** | `vertebra-core`, `click` | Native Rust HTTP/1.1, HTTP/2, HTTP/3, TLS, WebSocket, SSE, and gRPC/gRPC-Web server binary, `Vertebra` web framework, ASGI/WSGI/RSGI hosting (Litestar, FastAPI, Starlette, Flask, Django), agent runtime (MCP, A2A, ACP), `vertebra.build`, and the `vtb` CLI. |
-| **`vertebra-core`** | `msgspec` | Slim shared Rust runtime (`vertebra._vertebra` IPC, outbound HTTP client, cloud IAM/token caches, Arrow cursors), standalone PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), cloud database dialers, framework-free SQLAlchemy 2.x dialects and SQLSpec/Advanced Alchemy adapters, and the Python `vertebra.storage` facade. No HTTP server or CLI. |
-| **Standalone companions** | `vertebra-core` | Direct-install native Rust extensions for 14 databases/caches (`vertebra-postgres`, `vertebra-sqlite`, `vertebra-mysql`, `vertebra-oracle`, `vertebra-mssql`, `vertebra-duckdb`, `vertebra-databricks`, `vertebra-db2`, `vertebra-mongodb`, `vertebra-sybase`, `vertebra-bigquery`, `vertebra-spanner`, `vertebra-redis`, `vertebra-valkey`), multi-cloud object storage (`vertebra-storage`), and Oxc/QuickJS asset bundling (`vertebra-bundler`). |
+| **`vertebra-server`** | `vertebra-core`, `click` | HTTP/1.1, HTTP/2, HTTP/3, TLS, WebSocket, SSE, and gRPC server, `Vertebra` framework, ASGI/WSGI/RSGI hosting, MCP/A2A/ACP agent runtime, `vertebra.build`, and the `vtb` CLI. |
+| **`vertebra-core`** | `msgspec` | Shared runtime, outbound HTTP client, cloud IAM token caches, DB-API 2.0, cloud database dialers, SQLAlchemy dialects, SQLSpec and Advanced Alchemy adapters, and `vertebra.storage` APIs. No server or CLI. |
+| **Companion packages** | `vertebra-core` | 14 standalone database and cache packages covering 15 engines (no system C client libraries), `vertebra-storage` for object storage, and `vertebra-bundler` for asset bundling and QuickJS SSR. |
 
 ## Install
 
-### Web Server, Framework, and CLI
+### Server, Framework, and CLI
 
 ```bash
 uv add vertebra-server
-pip install vertebra-server
 ```
 
-Add native companion packages as extras on `vertebra-server`:
+Add database drivers, object storage, or the frontend bundler as extras when pairing them with the server:
 
 ```bash
 uv add "vertebra-server[postgres,storage]"
+uv add "vertebra-server[bundler]"
 ```
 
-### Standalone Database Drivers, Object Storage, or Bundler
+You do not need `vertebra-server` to use the database drivers or object storage. Every driver runs independently in scripts, workers, or other web frameworks through DB-API 2.0, SQLAlchemy, or SQLSpec.
 
-Every companion package installs standalone with only `vertebra-core` (`msgspec`) and requires no web server, CLI, or system C client library:
+### Standalone Database Drivers and Object Storage
+
+Each database driver and `vertebra-storage` installs on its own with only `vertebra-core` (`msgspec`), with no web server, CLI, or system C client library:
 
 ```bash
 uv add vertebra-postgres
 uv add vertebra-storage
-uv add vertebra-bundler
 ```
 
-The same 16 companion packages are also available as extras on `vertebra-core` (for example `uv add "vertebra-core[sqlite,storage]"`). Both `vertebra-core` and `vertebra-server` also declare a `pack` extra (`vacpack>=0.2.0`) for standalone single-file packaging, and `vertebra-core` declares `server`. Install other third-party libraries such as `sqlalchemy`, `sqlspec`, `pyarrow`, `litestar`, `fastapi`, or `uvloop` directly alongside Vertebra.
+The 16 companion packages (including `bundler`, which is kept separate so API-only servers stay slim) are also available as extras on `vertebra-core` (for example `uv add "vertebra-core[sqlite,storage]"`). Both `vertebra-core` and `vertebra-server` also declare `pack` (`vacpack>=0.2.0`) for standalone single-file packaging, and `vertebra-core` declares `server`. Install other third-party libraries such as `sqlalchemy`, `sqlspec`, `pyarrow`, `litestar`, `fastapi`, or `uvloop` directly.
 
 ## Run a Server
 
-Serve a `Vertebra` app or an existing ASGI, WSGI, or RSGI app (Litestar, FastAPI, Starlette, Flask, Django) with `vertebra-server`:
+Serve a `Vertebra` app or an existing ASGI, WSGI, or RSGI app (Litestar, FastAPI, Starlette, Flask, or Django):
 
 ```bash
 vtb run myapp:app --host 0.0.0.0 --port 8000 --workers 4
@@ -60,7 +61,7 @@ vtb run litestar_app:app --mount /admin=django_app:application --workers 4
 
 ## Standalone Data and Storage
 
-Use `vertebra-core` with standalone companion packages directly from scripts, workers, or data pipelines. This example requires `vertebra-sqlite` and `vertebra-storage` (for example `uv add vertebra-sqlite vertebra-storage` or `uv add "vertebra-core[sqlite,storage]"`):
+Use `vertebra-core` with standalone companions in scripts, workers, or data pipelines without installing `vertebra-server`. This example requires `vertebra-sqlite` and `vertebra-storage` (`uv add vertebra-sqlite vertebra-storage` or `uv add "vertebra-core[sqlite,storage]"`):
 
 ```python
 from vertebra.db import dbapi

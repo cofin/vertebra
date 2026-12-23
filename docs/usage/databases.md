@@ -189,7 +189,7 @@ app = Vertebra(route_handlers=[list_orders], plugins=[SQLSpecPlugin(db_config)])
 | `select_raw_json_value(sql)` | One JSON document. SQL `NULL` becomes JSON `null`. No rows raises SQLSpec's `NotFoundError`. |
 | `execute(sql, json_decode_mode="raw")` | A result with `msgspec.Raw` for JSON cells. Drivers without JSON type metadata can only recognize JSON objects and arrays in text. |
 
-Use `response_status` on wire responses to select a non-default HTTP status. Pass a mapping for a SQL parameter of the same name. PostgreSQL, SQLite and DuckDB can encode the rows in Rust. Other adapters encode the SQLSpec result in Python.
+Use `response_status` on wire responses to select a non-default HTTP status. Pass a mapping for a SQL parameter of the same name. PostgreSQL, SQLite, and DuckDB can encode rows in the native driver. Other adapters encode the SQLSpec result in Python.
 
 Use `select(sql, schema_type=Order)` with a `msgspec.Struct` when you need Python objects. Direct construction assumes trusted column values. Validate external input separately. A struct constructor does not enforce field annotations.
 
