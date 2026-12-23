@@ -19,7 +19,7 @@ uv add fastembed
 | `VertexEmbedder` | `gemini-embedding-001` (768 dims) | Vertex AI HTTP/2 REST | None |
 | `GeminiEmbedder` | `gemini-embedding-001` (768 dims) | Gemini HTTP/2 gRPC (API key or ADC) | None |
 | `DatabaseEmbedder` | `gemini-embedding-001` (768 dims) | BigQuery, Spanner, PostgreSQL/AlloyDB, or Oracle SQL | Matching DB extra |
-| `StaticEmbedder` | `potion-base-8M` (512 dims) | Memory-mapped static token lookup | None |
+| `StaticEmbedder` | `potion-base-8M` (256 dims) | In-memory static token lookup | None |
 | `GemmaEmbedder` | `embeddinggemma-2-270m` (768 dims) | Local broker (`int8`, `q4`, `bf16`, `fp32`) | `fastembed` |
 | `FastEmbedder` | `BAAI/bge-small-en-v1.5` (384 dims) | Local broker (ONNX Runtime) | `fastembed` |
 | `RemoteEmbedder` | `gemini-embedding-001` (768 dims) | Remote HTTP/2 gRPC `BatchEmbed` | None |

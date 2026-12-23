@@ -1,6 +1,6 @@
 # vertebra-db2
 
-Standalone pure-Rust IBM Db2 LUW (DRDA) driver, connection pool, PEP 249 DB-API 2.0, SQLAlchemy, and SQLSpec client for Python, requiring zero IBM CLI/ODBC (`libdb2` / `clidriver`) libraries and no web server.
+Standalone IBM Db2 LUW (DRDA) driver, connection pool, PEP 249 DB-API 2.0, SQLAlchemy, and SQLSpec client for Python, requiring zero IBM CLI/ODBC (`libdb2` / `clidriver`) libraries and no web server.
 
 ## Installation
 
@@ -11,7 +11,7 @@ uv add vertebra-db2
 pip install vertebra-db2
 ```
 
-Installing `vertebra-db2` pulls only `vertebra-db2`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, `rich`, `anyio`, `pyyaml`, or IBM `clidriver` / `libdb2` C libraries.
+Installing `vertebra-db2` pulls only `vertebra-db2`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or IBM `clidriver` / `libdb2` C libraries.
 
 For optional integrations, install the packages you use directly alongside `vertebra-db2`:
 
@@ -20,7 +20,7 @@ For optional integrations, install the packages you use directly alongside `vert
 
 ## Features
 
-- Pure-Rust DRDA wire protocol for IBM Db2 LUW 11.5 and 12.1 with zero IBM CLI/ODBC (`clidriver` / `libdb2`) native library dependency.
+- Native DRDA wire protocol for IBM Db2 LUW 11.5 and 12.1 with zero IBM CLI/ODBC (`clidriver` / `libdb2`) native library dependency.
 - Synchronous (`SyncDB2Driver`, `SyncDB2Pool`) and asynchronous (`AsyncDB2Driver`, `AsyncDB2Pool`) drivers, bounded connection pools, transactional pipelines, and out-of-band `INTRDBRQS` query cancellation.
 - Exact Arrow `Decimal128(p, s)` preservation in zero-copy streaming `VTBARROW` shared-memory Arrow IPC export (`select_to_arrow`, `stream_arrow_batches`, `load_from_arrow`) and progressive LOB streaming (`stream_lob`).
 - TLS transport (`db2s://`, `tls_enabled=True`, `security="ssl"` / `"kerberos+ssl"`, `tls_profile="compatible"`) with mandatory server certificate verification and custom CA bundles via `ca_pem` / `ssl_ca`, DRDA password mechanisms (`USRIDPWD`, `USRENCPWD`, `EUSRIDPWD`), fail-closed Kerberos/GSSAPI token authentication (`krb_token` / `token_provider`), and `DBRPC v2` cross-worker shared-memory broker leasing.

@@ -19,7 +19,7 @@ Crossing into Python or waking a worker once per HTTP request adds overhead unde
 
 Before forwarding a request to Python, `vertebra-http` handles common edge work in Rust without touching the Python GIL:
 
-- **Health & Agent Discovery**: Serves `/health`, `/.well-known/agent-card.json`, and `/.well-known/mcp.json` directly from Rust memory.
+- **Health & Agent Discovery**: Serves `/healthz`, `/readyz`, `/livez`, `/__vertebra/health`, `/.well-known/agent-card.json`, and `/.well-known/mcp.json` directly from Rust memory.
 - **CORS & Security Headers**: Answers `OPTIONS` preflight requests and attaches `Access-Control-Allow-*` headers in Rust.
 - **Response Compression**: Compresses outbound bodies with `zstd`, Brotli, or `gzip` based on `Accept-Encoding`.
 - **Static Files & Multipart**: Serves static assets with `ETag`, `Cache-Control`, and path-traversal checks, and parses `multipart/form-data` uploads in Rust.

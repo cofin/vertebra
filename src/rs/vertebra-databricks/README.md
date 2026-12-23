@@ -1,6 +1,6 @@
 # vertebra-databricks
 
-Standalone native Rust Databricks SQL client for Python combining Statement Execution REST v2.0 and HiveServer2 Thrift transports with GIL-free sync and async execution, Arrow Cloud Fetch streaming, PEP 249 DB-API 2.0, SQLAlchemy 2.1, and SQLSpec without ODBC or `databricks-sql-connector`.
+Standalone Databricks SQL client for Python combining Statement Execution REST v2.0 and HiveServer2 Thrift transports with GIL-free sync and async execution, Arrow Cloud Fetch streaming, PEP 249 DB-API 2.0, SQLAlchemy 2.1, and SQLSpec without ODBC or `databricks-sql-connector`.
 
 ## Installation
 
@@ -14,7 +14,7 @@ uv add vertebra-databricks
 pip install vertebra-databricks
 ```
 
-Installing `vertebra-databricks` pulls in only three packages: `vertebra-databricks`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, CLI dependencies (`click`, `rich`, `pyyaml`, `anyio`), ODBC drivers, or vendor Python SDKs.
+Installing `vertebra-databricks` pulls in only three packages: `vertebra-databricks`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, `click`, ODBC drivers, or vendor Python SDKs.
 
 When pairing Databricks SQL with the Vertebra HTTP/gRPC server runtime, install:
 
@@ -26,7 +26,7 @@ For optional integrations, install third-party libraries directly alongside `ver
 
 ## Features
 
-- **Hybrid REST v2.0 and HiveServer2 Thrift in Rust**: Routes SQL warehouses through Statement Execution REST API v2.0 (`EXTERNAL_LINKS` with `ARROW_STREAM` + `LZ4_FRAME`, plus `INLINE` `JSON_ARRAY`) and interactive clusters through a clean-room HiveServer2 Thrift (`TBinaryProtocol`) HTTP client supporting `TSparkParameter` bindings and Cloud Fetch links.
+- **Hybrid REST v2.0 and HiveServer2 Thrift**: Routes SQL warehouses through Statement Execution REST API v2.0 (`EXTERNAL_LINKS` with `ARROW_STREAM` + `LZ4_FRAME`, plus `INLINE` `JSON_ARRAY`) and interactive clusters through a clean-room HiveServer2 Thrift (`TBinaryProtocol`) HTTP client supporting `TSparkParameter` bindings and Cloud Fetch links.
 - **Flexible authentication**: Supports personal access tokens (`pat`), OAuth 2.0 M2M service principal client credentials (`oauth-m2m` via `/oidc/v1/token`), environment variables (`env`), `.databrickscfg` INI profiles (`config-file`), explicit CLI token providers (`cli`: Databricks CLI U2M, `az`, `gcloud`), and custom `DatabricksTokenProvider` callbacks.
 - **Workspace mTLS, strict TLS 1.3, and origin-isolated downloads**: Accepts mutual-TLS client identities (`client_cert_pem` and `client_key_pem`), custom CA bundles (`ca_pem`), and `tls_profile="strict"` (TLS 1.3 over `https://`), while fetching S3/ADLS/GCS presigned result chunks through a separate unauthenticated 4-way concurrent downloader that never forwards workspace `Authorization` headers or client TLS identities to storage origins or redirect targets.
 - **Zero-copy Arrow streaming and bulk ingestion**: Streams `EXTERNAL_LINKS` and Cloud Fetch chunks into shared-memory `ArrowCursor` handles via `select_to_arrow()`, and bulk-loads Arrow tables via `load_from_arrow()` (staged Parquet `COPY INTO` or batched parameterized `INSERT INTO`).

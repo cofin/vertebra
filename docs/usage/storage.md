@@ -41,7 +41,7 @@ Output: `b'hello world'`.
     poetry add "vertebra-core[storage]"
     ```
 
-Add the arrow extra (`vertebra-core[storage,arrow]`) if you use the Arrow IPC or Parquet methods.
+Install `pyarrow` alongside `vertebra-core[storage]` if you use the Arrow IPC or Parquet methods.
 
 ## Choose an explicit backend
 
@@ -239,7 +239,7 @@ Closing the writer commits the object and populates its result attribute. Callin
 
 ## Arrow IPC and Parquet batches
 
-With the arrow extra installed, both sync and async stores read and write Arrow IPC and Parquet streams:
+With `pyarrow` installed, both sync and async stores read and write Arrow IPC and Parquet streams:
 
 ```python
 import asyncio

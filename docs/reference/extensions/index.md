@@ -4,7 +4,7 @@
 
 | Page | Responsibility |
 | --- | --- |
-| **[Litestar Integration](litestar.md)** | Mount Litestar apps on Vertebra, replace `litestar run`, and compile static routes into the Rust router. |
+| **[Litestar Integration](litestar.md)** | Mount Litestar apps on Vertebra, replace `litestar run`, and compile static routes into the native router. |
 | **[SQLSpec Integration](sqlspec.md)** | Register SQLSpec adapter configs backed by Vertebra drivers, proxy configs, session providers, and object-store Arrow streaming. |
 | **[SQLAlchemy, Advanced Alchemy & Django](sqlalchemy.md)** | Share broker-backed connection pools with SQLAlchemy, store Advanced Alchemy file attachments, and cache through Alchemy regions or Django. |
 | **[Oracle APEX Gateway & Island Bridge](apex.md)** | Reverse-proxy ORDS and APEX sessions, verify session state, and hydrate TypeScript UI islands. |

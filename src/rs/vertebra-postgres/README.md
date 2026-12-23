@@ -1,6 +1,6 @@
 # vertebra-postgres
 
-Standalone native Rust PostgreSQL Protocol 3.0 driver for Python with GIL-free sync and async execution, Arrow IPC streaming, PEP 249 DB-API 2.0, SQLAlchemy dialects, and SQLSpec adapters — with no `libpq` or web server required.
+Standalone PostgreSQL Protocol 3.0 driver for Python with GIL-free sync and async execution, Arrow IPC streaming, PEP 249 DB-API 2.0, SQLAlchemy dialects, and SQLSpec adapters, with no `libpq` or web server required.
 
 ## Installation
 
@@ -14,7 +14,7 @@ Or with pip:
 pip install vertebra-postgres
 ```
 
-`vertebra-postgres` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total — no web framework, no HTTP server, no `click`/`rich`/`anyio`/`pyyaml`, and no `libpq` system library).
+`vertebra-postgres` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total, with no web framework, HTTP server, `click`, or `libpq` system library).
 
 If you also use the Vertebra HTTP server, install the paired extra:
 
@@ -26,7 +26,7 @@ Install optional third-party integrations directly as needed (`uv add sqlalchemy
 
 ## Features
 
-- Native Rust PostgreSQL Protocol 3.0 client and connection pool with zero `libpq` dependency.
+- Native PostgreSQL Protocol 3.0 client and connection pool with zero `libpq` dependency.
 - GIL-free synchronous (`SyncPostgreSQLDriver`) and asynchronous (`AsyncPostgreSQLDriver`) drivers safe on free-threaded Python 3.14t/3.15t.
 - Single round-trip statement `pipeline()`, binary `COPY` streaming, `pgvector`, `JSONB`, and `LISTEN/NOTIFY`.
 - Logical replication change streams via `AsyncPostgresChangeStreamSource`.

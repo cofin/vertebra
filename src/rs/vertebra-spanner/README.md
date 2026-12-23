@@ -1,6 +1,6 @@
 # vertebra-spanner
 
-Standalone native Rust Google Cloud Spanner client for Python supporting both GoogleSQL and PostgreSQL-dialect (Spangres) databases with GIL-free sync and async execution, Data Boost Arrow reads, PEP 249 DB-API 2.0, SQLAlchemy 2.1, and SQLSpec without `google-cloud-spanner` or any web server runtime.
+Standalone Google Cloud Spanner client for Python supporting both GoogleSQL and PostgreSQL-dialect (Spangres) databases with GIL-free sync and async execution, Data Boost Arrow reads, PEP 249 DB-API 2.0, SQLAlchemy 2.1, and SQLSpec without `google-cloud-spanner` or any web server runtime.
 
 ## Installation
 
@@ -14,7 +14,7 @@ uv add vertebra-spanner
 pip install vertebra-spanner
 ```
 
-Installing `vertebra-spanner` pulls in only three packages: `vertebra-spanner`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, CLI dependencies (`click`, `rich`, `pyyaml`, `anyio`), or Google Python SDKs.
+Installing `vertebra-spanner` pulls in only three packages: `vertebra-spanner`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, `click`, or Google Python SDKs.
 
 When pairing Cloud Spanner with the Vertebra HTTP/gRPC server runtime, install:
 
@@ -26,7 +26,7 @@ For optional integrations, install third-party libraries directly alongside `ver
 
 ## Features
 
-- **GoogleSQL and Spangres over native Rust gRPC**: Built on the official `google-cloud-spanner` Rust client with multiplexed sessions, pooled HTTP/2 channels, leader-aware routing (`route_to_leader_enabled`), fine-grained access control (`database_role`), and both `spanner://` (GoogleSQL) and `spangres://` (PostgreSQL dialect) URL schemes.
+- **GoogleSQL and Spangres over native gRPC**: Supports multiplexed sessions, pooled HTTP/2 channels, leader-aware routing (`route_to_leader_enabled`), fine-grained access control (`database_role`), and both `spanner://` (GoogleSQL) and `spangres://` (PostgreSQL dialect) URL schemes.
 - **Snapshots and read-write transactions**: Supports lock-free `ReadOnly` snapshots (`snapshot()` with `StalenessBound.strong()`, `exact_staleness()`, `max_staleness()`, and `read_timestamp()`), interactive `ReadWrite` transactions (`transaction()`, `begin()`/`commit()`/`rollback()`), and `run_in_transaction()` with automatic wound-wait retry on `SpannerAbortedError`.
 - **Mutations, BatchWrite, and DML**: Provides typed `Mutation` builders (`insert`, `update`, `insert_or_update`, `replace`, `delete`), atomic `apply_mutations()`, streaming `batch_write()` over `MutationGroup`, `execute_batch_dml()`, Partitioned DML (`execute_partitioned_dml()`), and schema DDL via `update_ddl()`.
 - **Partitioned queries and Data Boost Arrow**: Streams parallel `PartitionQuery` results with Data Boost (`data_boost_enabled=True`) into shared-memory `ArrowCursor` handles via `select_to_arrow()`, and bulk-loads Arrow inputs into mutations with `load_from_arrow()`.

@@ -1,6 +1,6 @@
 # vertebra-sqlite
 
-Standalone native Rust SQLite driver for Python with bundled SQLite 3.45+, GIL-free sync and async execution, Arrow IPC streaming, PEP 249 DB-API 2.0, SQLAlchemy dialects, and SQLSpec adapters — with no system `libsqlite3` or web server required.
+Standalone SQLite driver for Python with bundled SQLite 3.45+, GIL-free sync and async execution, Arrow IPC streaming, PEP 249 DB-API 2.0, SQLAlchemy dialects, and SQLSpec adapters, with no system `libsqlite3` or web server required.
 
 ## Installation
 
@@ -14,7 +14,7 @@ Or with pip:
 pip install vertebra-sqlite
 ```
 
-`vertebra-sqlite` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total — no web framework, no HTTP server, no `click`/`rich`/`anyio`/`pyyaml`, and no system SQLite shared library).
+`vertebra-sqlite` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total, with no web framework, HTTP server, `click`, or system SQLite shared library).
 
 If you also use the Vertebra HTTP server, install the paired extra:
 

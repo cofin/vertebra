@@ -22,7 +22,8 @@ By default (`--topology auto`), Vertebra picks a worker mode from `--workers` an
 | `VERTEBRA_PORT` | `"8000"` | Port for HTTP/1.1, HTTP/2, and optional HTTP/3. |
 | `VERTEBRA_TOPOLOGY` | `"auto"` | Worker mode: `auto`, `embedded`, or `shm`. |
 | `VERTEBRA_WORKERS` | `"0"` (`embedded`) / `"1"` (`shm`) | Worker count (`0` runs in-process). |
-| `VERTEBRA_THREADS` | CPU quota | HTTP worker threads (respects container CPU limits). |
+| `VERTEBRA_THREADS` | CPU quota | Runtime thread count (`thread_count`). On standard GIL `embedded` and multi-worker `shm`, Tokio `worker_threads` is clamped separately unless `VERTEBRA_TOKIO_THREADS` is set. On single-worker free-threaded `embedded`, it scales `worker_threads` up to available CPUs. |
+| `VERTEBRA_TOKIO_THREADS` | Topology-dependent | Explicit Tokio `worker_threads` count. When unset, defaults to 1 to 2 threads on standard GIL `embedded`, `clamp(cpus - workers, 1, 4)` on multi-worker `shm`, and `max(1, cpus / (2 * workers))` for multi-worker `embedded` (`SO_REUSEPORT`). |
 | `VERTEBRA_LOG_LEVEL` | `"info"` | Log level (`trace`, `debug`, `info`, `warning`, `error`, `critical`). |
 | `VERTEBRA_LOG_FORMAT` | `"auto"` | Log output format: `auto`, `plain`, `json`, or `pretty`. |
 | `VERTEBRA_ACCESS_LOG` | TTY only | Set to `"1"` or `"0"`, a format name (`tty`, `json`, `common`, `combined`), or a custom pattern. |
@@ -71,7 +72,7 @@ Pass `--tls-cert` and `--tls-key` (or set `VERTEBRA_TLS_CERT` and `VERTEBRA_TLS_
 | Profile | Protocol versions | Key exchange groups |
 | --- | --- | --- |
 | `compatible` (default) | TLS 1.2 and TLS 1.3 | `X25519MLKEM768`, `secp384r1`, `X25519`, `secp256r1` |
-| `strict` | TLS 1.3 only | `X25519MLKEM768`, then `secp384r1` |
+| `strict` | TLS 1.3 only | `X25519MLKEM768`, `SECP384R1MLKEM1024`, then `secp384r1` |
 
 Select the profile with `--tls-profile` or `VERTEBRA_TLS_PROFILE`. The flag wins over the environment variable, and names are case-insensitive:
 
@@ -83,7 +84,7 @@ vtb run app:app \
 ```
 
 - **Listeners**: The profile applies to the HTTP/1.1 and HTTP/2 listener and to the HTTP/3 listener when `VERTEBRA_HTTP3` is on, with or without client certificate verification.
-- **Clients**: With `strict`, a client needs TLS 1.3 and at least one of the two listed groups. Clients limited to TLS 1.2, or to `X25519` or `secp256r1` key exchange, cannot connect.
+- **Clients**: With `strict`, a client needs TLS 1.3 and at least one of the three listed groups. Clients limited to TLS 1.2, or to `X25519` or `secp256r1` key exchange, cannot connect.
 - **Startup checks**: An unknown profile name, or `strict` without both a certificate and a key, stops startup with an error. The server does not fall back to `compatible`.
 - **Litestar**: `litestar run` accepts the same `--tls-profile` flag alongside `--ssl-certfile` and `--ssl-keyfile`.
 
@@ -95,10 +96,17 @@ Database and cache clients take the same `tls_profile` option (`compatible` defa
 | --- | --- | --- |
 | **PostgreSQL** | Supported | `sslmode` of `require`, `verify-ca`, or `verify-full`, or a Cloud SQL or AlloyDB connector. |
 | **SQL Server** | Supported | `encryption="strict"`, where TLS starts before the TDS handshake, or a Cloud SQL connector endpoint. |
+| **Sybase** | Supported | `tls_mode` of `require`, `verify-ca`, or `verify-full`, or a `sybases://` URL. |
 | **Redis** | Supported | A `rediss://` URL. |
 | **Valkey** | Supported | A `valkeys://` URL. |
+| **Object storage & outbound HTTP** | Supported | `https://` endpoint (`allow_http=False`). |
+| **BigQuery** | Partial | `https://` on both endpoints. REST v2 enforces `strict`; Storage Read/Write gRPC uses upstream TLS defaults. |
+| **Spanner** | Partial | `https://` on both endpoints. `DatabaseAdmin` REST enforces `strict`; gRPC data and admin paths use upstream TLS defaults. |
+| **Databricks** | Partial | `https://` workspace URL. Sets minimum TLS 1.3 on the workspace HTTP client without restricting key-exchange groups. |
 | **MySQL / MariaDB** | Rejected | - |
 | **Oracle** | Rejected | - |
+| **IBM Db2** | Rejected | - |
+| **MongoDB** | Rejected | - |
 
 ```python
 from vertebra.db.adapters.mssql import MSSQLConfig
@@ -113,11 +121,11 @@ mssql = MSSQLConfig(host="sql.internal", encryption="strict", tls_profile="stric
 cache = ValkeyConfig(url="valkeys://cache.internal:6380/0", tls_profile="strict")
 ```
 
-- **URL parameter**: PostgreSQL, SQL Server, Redis, and Valkey URLs accept `tls_profile=strict`. When a URL and a config field both set the option, `strict` applies if either one asks for it.
-- **Plaintext modes**: `strict` together with a setting that can send plaintext is a configuration error. That covers PostgreSQL `sslmode` values `disable`, `allow`, and `prefer`, Unix sockets, `redis://` and `valkey://` URLs, and SQL Server encryption modes other than `strict`.
-- **Rejected drivers**: MySQL, MariaDB, and Oracle raise a configuration error for `strict`. Their wire drivers set up TLS themselves and offer no protocol version or key exchange group selection.
-- **Server support**: With `strict`, the database or cache must offer TLS 1.3 and one of the two groups, or the handshake fails. The client does not fall back to `compatible`.
-- **Not covered**: BigQuery, Spanner, object storage, and cloud API calls keep their library TLS settings.
+- **URL parameter**: PostgreSQL, SQL Server, Sybase, Redis, and Valkey URLs accept `tls_profile=strict`. When a URL and a config field both set the option, `strict` applies if either one asks for it.
+- **Plaintext modes**: `strict` together with a setting that can send plaintext is a configuration error. That covers PostgreSQL `sslmode` values `disable`, `allow`, and `prefer`, Unix sockets, `redis://` and `valkey://` URLs, SQL Server encryption modes other than `strict`, Sybase `tls_mode` values other than `require`, `verify-ca`, or `verify-full`, and cleartext `http://` endpoints on object storage, outbound HTTP, BigQuery, Spanner, and Databricks.
+- **Rejected drivers**: MySQL, MariaDB, Oracle, IBM Db2, and MongoDB raise a configuration error for `strict`. Their wire drivers set up TLS themselves and offer no protocol version or key exchange group selection.
+- **Server support**: With `strict`, the database or cache must offer TLS 1.3 and one of the three groups, or the handshake fails. The client does not fall back to `compatible`.
+- **Partial coverage**: BigQuery Storage Read/Write gRPC and Spanner data-plane and `DatabaseAdmin` gRPC keep their upstream crate TLS settings. Databricks enforces a TLS 1.3 minimum on its workspace HTTP client without restricting key-exchange groups.
 
 ## Backpressure & Circuit Breaker
 
@@ -125,9 +133,9 @@ Control request queueing and overload shedding:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `VERTEBRA_BP_MAX_IN_FLIGHT` | `1024` | Max active requests before new ones queue. |
-| `VERTEBRA_BP_MAX_QUEUE_DEPTH` | `1024` | Max queued requests before returning `503 Service Unavailable`. |
-| `VERTEBRA_BP_MAX_QUEUE_TIME_MS` | `100` | Max queue wait time in milliseconds before returning `503`. |
+| `VERTEBRA_BP_MAX_IN_FLIGHT` | `4096` | Max active requests before new ones queue. |
+| `VERTEBRA_BP_MAX_QUEUE_DEPTH` | `4096` | Max queued requests before returning `503 Service Unavailable`. |
+| `VERTEBRA_BP_MAX_QUEUE_TIME_MS` | `5000` | Max queue wait time in milliseconds before returning `503`. |
 | `VERTEBRA_BP_CB_FAILURE_RATE` | `0.5` | Error rate (`0.0`–`1.0`) that trips the circuit breaker (`429`). |
 | `VERTEBRA_BP_CB_MIN_SAMPLES` | `20` | Minimum completed requests before evaluating the error rate. |
 | `VERTEBRA_BP_CB_WINDOW_MS` | `10000` | Window duration in milliseconds before testing recovery. |
@@ -135,7 +143,7 @@ Control request queueing and overload shedding:
 
 ## Container CPU & Memory Limits
 
-On Linux, Vertebra reads cgroup v2 and cgroup v1 limits at startup:
+On Linux, `vtb run`, `vtb dev`, and shared-memory ring sizing read cgroup v2 limits (`/sys/fs/cgroup/cpu.max` and `/sys/fs/cgroup/memory.max`) at startup:
 
-- **CPU sizing**: Defaults `VERTEBRA_THREADS` to the container's CPU quota rather than the host core count.
-- **Shared memory**: Checks available `/dev/shm` space before allocating rings and falls back cleanly when container `/dev/shm` is small (such as Docker's default 64 MiB).
+- **CPU sizing**: `vtb run` and `vtb dev` default `VERTEBRA_THREADS` from cgroup v2 CPU quota rather than cgroup v1 (`cpu.cfs_quota_us`). Starting `vertebra-server` directly without `VERTEBRA_THREADS` relies on Rust's `std::thread::available_parallelism()`, which also inspects cgroup v1 CPU quotas on Linux.
+- **Shared memory**: `RingPairConfig` checks available `/dev/shm` space and cgroup v2 `memory.max` before allocating rings (it does not read cgroup v1 `memory.limit_in_bytes`). It switches to a compact ring profile when `/dev/shm` lacks headroom or cgroup v2 `memory.max` is 1 GiB or less.

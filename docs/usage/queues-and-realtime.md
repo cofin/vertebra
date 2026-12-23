@@ -19,7 +19,7 @@ Vertebra includes distributed task queues, cron scheduling, WebSocket delta stat
 Database backends build their queue store automatically from the configured driver or URL, raising `MissingDependencyError` when the matching extra is not installed. Redis and Valkey backends support both async and sync producers.
 
 !!! note "Spanner wakeups and TTL cleanup"
-    Spanner lacks a push notification channel, so workers wake via adaptive polling (`poll_interval_seconds`), which shortens automatically when delayed jobs are due soon. Expired rows are reclaimed asynchronously by Spanner's background TTL compaction; set `cleanup_on_ack=True` to delete acknowledged rows right away.
+    Spanner lacks a push notification channel, so workers wake via adaptive polling (`poll_interval_seconds`), which shortens automatically when delayed jobs are due soon. Expired rows are reclaimed asynchronously by Spanner's background TTL compaction. `SpannerQueueBackend`, `SyncSpannerQueueStore`, and `AsyncSpannerQueueStore` already default to `cleanup_on_ack=True` to delete acknowledged rows right away (pass `cleanup_on_ack=False` directly on those classes to retain them for TTL compaction; `QueueBackendSettings` and `QueueConfig` do not expose `cleanup_on_ack`). The separate SQLSpec `SpannerEventQueueStore` defaults `cleanup_on_ack` to `False`.
 
 Install the extra for your chosen backend:
 

@@ -45,7 +45,7 @@ All SQL and analytical drivers pair a configuration struct with sync and async d
 - **Typed rows and scalars**: Query methods decode rows directly into a target `schema_type` model and propagate schema or payload decode errors directly. Single-row queries raise `NotFoundError` when zero rows match; scalar queries return None for a single SQL NULL.
 - **Transactions, cancellation, and Arrow**: Use `driver.transaction()` as a context manager, cancel running queries with `cancel()`, and move bulk data with Arrow streaming methods.
 - **Capability protocols**: Use `isinstance` with runtime-checkable protocols on `vertebra.db` (such as `SyncPipelineCapable` and `AsyncPipelineCapable`) to detect optional features like pipelining, notifications, change streams, queue stores, and embedding pushdown.
-- **TLS profile**: PostgreSQL, SQL Server, Redis, and Valkey connections accept `tls_profile="strict"` (TLS 1.3 with `X25519MLKEM768` or `secp384r1`); MySQL/MariaDB and Oracle reject `strict`. See [Database and Cache Clients](../getting-started/configuration.md#database-and-cache-clients).
+- **TLS profile**: PostgreSQL, SQL Server, Sybase, Redis, and Valkey connections accept `tls_profile="strict"` (TLS 1.3 with `X25519MLKEM768`, `SECP384R1MLKEM1024`, or `secp384r1`). BigQuery, Spanner, and Databricks have partial `strict` support, and MySQL/MariaDB, Oracle, IBM Db2, and MongoDB reject `strict`. See [Database and Cache Clients](../getting-started/configuration.md#database-and-cache-clients).
 
 ```python
 from vertebra.db import (
@@ -189,7 +189,7 @@ app = Vertebra(route_handlers=[list_orders], plugins=[SQLSpecPlugin(db_config)])
 | `select_raw_json_value(sql)` | One JSON document. SQL `NULL` becomes JSON `null`. No rows raises SQLSpec's `NotFoundError`. |
 | `execute(sql, json_decode_mode="raw")` | A result with `msgspec.Raw` for JSON cells. Drivers without JSON type metadata can only recognize JSON objects and arrays in text. |
 
-Use `response_status` on wire responses to select a non-default HTTP status. Pass a mapping for a SQL parameter of the same name. PostgreSQL, SQLite and DuckDB can encode the rows in Rust. Other adapters encode the SQLSpec result in Python.
+Use `response_status` on wire responses to select a non-default HTTP status. Pass a mapping for a SQL parameter of the same name. PostgreSQL, SQLite, and DuckDB can encode rows in the native driver. Other adapters encode the SQLSpec result in Python.
 
 Use `select(sql, schema_type=Order)` with a `msgspec.Struct` when you need Python objects. Direct construction assumes trusted column values. Validate external input separately. A struct constructor does not enforce field annotations.
 
@@ -419,7 +419,7 @@ class UserRow(msgspec.Struct):
 
 config = SQLiteConfig(
     path="app.db",
-    wal=True,
+    wal_mode=True,
     busy_timeout_ms=5000,
     max_readers=4,
 )

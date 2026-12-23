@@ -1,4 +1,4 @@
-"""Vertebra — Python-first application backbone with Rust IPC primitives.
+"""HTTP/gRPC server, web framework, database drivers, object storage, and asset bundler for Python.
 
 Example::
 

@@ -1,18 +1,20 @@
 """Standardized WSGI test application for benchmarks.
 
-Pure WSGI application with pre-computed responses, matching the same
-endpoints as the ASGI benchmark app.
+Pure WSGI application matching the ASGI benchmark endpoints. Static routes
+return pre-computed bytes, while ``/json`` encodes its payload per request.
 """
 
 import time
 from typing import Any
+
+import msgspec
 
 from tools.benchmarks.apps.asgi import (
     BODY_1K,
     BODY_10K,
     BODY_100K,
     HELLO_BODY,
-    JSON_RESPONSE,
+    JSON_PAYLOAD,
     PLAINTEXT_BODY,
 )
 
@@ -24,7 +26,6 @@ _STATIC: dict[str, tuple[bytes, str]] = {
     "/b1k": (BODY_1K, "text/plain"),
     "/b10k": (BODY_10K, "text/plain"),
     "/b100k": (BODY_100K, "text/plain"),
-    "/json": (JSON_RESPONSE, "application/json"),
     "/health": (b"ok", "text/plain"),
 }
 
@@ -36,6 +37,9 @@ def app(environ: dict[str, Any], start_response: StartResponse) -> list[bytes]:
     if path in _STATIC:
         body, ct = _STATIC[path]
         return _respond(start_response, body, ct)
+
+    if path == "/json":
+        return _respond(start_response, msgspec.json.encode(JSON_PAYLOAD), "application/json")
 
     if path == "/echo":
         content_length = int(environ.get("CONTENT_LENGTH") or 0)

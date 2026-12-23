@@ -310,6 +310,7 @@ Rows marked `(merged)` fold legacy modules into one target module or package.
 - Fixed storage, bundler, and packaging edge cases: restored the 30-second IAM `signBlob` timeout, stopped bounded multipart uploads on first error, rejected Windows backslashes and NTFS reparse points, verified onefile archives in one open, skipped ambient TypeScript declarations in `vertebra-bundler`, and capped `SSRPool` cache size at 16 MiB ([#627](https://github.com/cofin/vertebra/pull/627)).
 - Fixed PostgreSQL driver per-context session snapshots, CDC spill-key ordering, `InitializedConnections` and security `weakref.finalize` lock re-entrancy, `LameDuckController.track_coro` cleanup on unstarted coroutines, Windows SSR shutdown signals, and `BrokerHost` sanitized error logging. Static Oracle access and bearer tokens now bypass `ORACLE_TOKEN_CACHES` ([#627](https://github.com/cofin/vertebra/pull/627)).
 - Fixed Django `ChannelLayer` waiter-safe pruning, Litestar `to_fastpath_tuple()` struct routing, `GrpcServiceRegistry` direct-driven calls when `asyncio.current_task()` is `None`, `OAuthProxy` concurrent refresh claims, `WASMPluginHost` epoch-ticker shutdown, and JSON-escaped frame inspection in ACP proxy, MCP routes, and `GeminiLiveBridge` ([#627](https://github.com/cofin/vertebra/pull/627)).
+- Forwarded `VERTEBRA_TRACEBACKS_SHOW_LOCALS=1` when running `vtb dev --verbose` so frame locals appear in pretty tracebacks.
 
 ## 0.12.0
 

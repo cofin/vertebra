@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-storage"
 version = "0.13.0"
-description = "Standalone Rust multi-cloud object storage client (S3, GCS, Azure Blob, R2, OCI, HTTP, local, memory) for Python."
+description = "Standalone multi-cloud object storage client (S3, GCS, Azure Blob, R2, OCI, HTTP, local, memory) for Python."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

@@ -85,14 +85,16 @@ app.register(greeting)
 
 ## Worker Lanes & Task Runners
 
-To keep CPU-heavy or blocking I/O work from stalling fast routes, Vertebra isolates execution into four lanes:
+For incoming HTTP batches, `partition_batch` routes each request into a dispatch group:
 
-| Lane | Purpose | How It Runs |
+| Group | Purpose | How It Runs |
 | --- | --- | --- |
-| `fast` | Sync, non-blocking handlers such as cached lookups | Directly on the worker poll thread |
-| `async` | Async handlers, SSE streams, and WebSockets | Managed event-loop pool |
-| `cpu` | Compute-heavy handlers and background CPU tasks | Bounded CPU worker pool |
-| `blocking` | Sync file or network I/O and WSGI apps | Dedicated thread pool |
+| `sync_native` | Synchronous native handlers without thread offload | Inline on the worker thread |
+| `sync_thread` | Synchronous native handlers with `sync_to_thread=True` | Worker thread pool |
+| `async_native` | Asynchronous native coroutine handlers | Managed event-loop pool |
+| `discovery` | Root app discovery documents (`GET`, `HEAD`, or preflight `OPTIONS`) | Served directly from registered discovery metadata |
+| `mounts` | Mounted ASGI, RSGI, and WSGI sub-applications | Delegated per mount prefix to its protocol runner |
+| `unmatched` | Requests matching no compiled route, discovery path, or mount | Handled as unmatched (`404`) |
 
 For background queue workers, configure `QueuePlugin` on your `Vertebra` app (or pass a `QueueService` target directly). Workers process configured `io`, `cpu`, and `agent` lanes until shutdown:
 
@@ -101,7 +103,7 @@ vtb run app:app --worker-only --queues io,cpu,agent --concurrency 8 \
   --host 0.0.0.0 --port 8080
 ```
 
-With `--worker-only`, Vertebra skips the HTTP ingress server and serves health probes (`/healthz`, `/readyz`, `/startupz`) alongside the queue worker. If an app startup hook, ASGI lifespan, or RSGI init hook fails at startup, the worker exits with code 78 instead of serving broken mounts.
+With `--worker-only`, Vertebra skips the HTTP ingress server and serves health probes (`/healthz`, `/readyz`) alongside the queue worker. If an app startup hook, ASGI lifespan, or RSGI init hook fails at startup, the worker exits with code 78 instead of serving broken mounts.
 
 ## Multi-Protocol Adapters
 

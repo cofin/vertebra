@@ -13,7 +13,7 @@ from tools.benchmarks.apps.asgi import (
     BODY_10K,
     BODY_100K,
     HELLO_BODY,
-    JSON_RESPONSE,
+    JSON_PAYLOAD,
     PLAINTEXT_BODY,
 )
 from tools.benchmarks.apps.asgi import (
@@ -52,8 +52,8 @@ def b100k() -> bytes:
 
 
 @native_app.get("/json")
-def json_response() -> bytes:
-    return JSON_RESPONSE
+def json_response() -> dict[str, list[dict[str, int | str | bool]]]:
+    return JSON_PAYLOAD
 
 
 @native_app.get("/health")
