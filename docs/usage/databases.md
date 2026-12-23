@@ -45,7 +45,7 @@ All SQL and analytical drivers pair a configuration struct with sync and async d
 - **Typed rows and scalars**: Query methods decode rows directly into a target `schema_type` model and propagate schema or payload decode errors directly. Single-row queries raise `NotFoundError` when zero rows match; scalar queries return None for a single SQL NULL.
 - **Transactions, cancellation, and Arrow**: Use `driver.transaction()` as a context manager, cancel running queries with `cancel()`, and move bulk data with Arrow streaming methods.
 - **Capability protocols**: Use `isinstance` with runtime-checkable protocols on `vertebra.db` (such as `SyncPipelineCapable` and `AsyncPipelineCapable`) to detect optional features like pipelining, notifications, change streams, queue stores, and embedding pushdown.
-- **TLS profile**: PostgreSQL, SQL Server, Redis, and Valkey connections accept `tls_profile="strict"` (TLS 1.3 with `X25519MLKEM768` or `secp384r1`); MySQL/MariaDB and Oracle reject `strict`. See [Database and Cache Clients](../getting-started/configuration.md#database-and-cache-clients).
+- **TLS profile**: PostgreSQL, SQL Server, Sybase, Redis, and Valkey connections accept `tls_profile="strict"` (TLS 1.3 with `X25519MLKEM768`, `SECP384R1MLKEM1024`, or `secp384r1`). BigQuery, Spanner, and Databricks have partial `strict` support, and MySQL/MariaDB, Oracle, IBM Db2, and MongoDB reject `strict`. See [Database and Cache Clients](../getting-started/configuration.md#database-and-cache-clients).
 
 ```python
 from vertebra.db import (
@@ -419,7 +419,7 @@ class UserRow(msgspec.Struct):
 
 config = SQLiteConfig(
     path="app.db",
-    wal=True,
+    wal_mode=True,
     busy_timeout_ms=5000,
     max_readers=4,
 )

@@ -64,18 +64,18 @@ Pass `swap_memory_response_cache=True` to replace Litestar's default response ca
 
 ### Litestar Ecosystem Plugins
 
-Install optional Litestar ecosystem bridges as separate extras under `vertebra.extensions.litestar`:
+Install the matching optional third-party packages directly alongside `vertebra.extensions.litestar` (Vertebra does not declare extras for them):
 
-| Plugin | Module | Extra | Purpose |
+| Plugin | Module | Package | Purpose |
 | --- | --- | --- | --- |
-| **Queues** | `vertebra.extensions.litestar.queues` | `queues` | Background queue backends over database queue stores, shared memory, SQLSpec, and DI container providers. |
-| **Security** | `vertebra.extensions.litestar.security` | `security` | Native JWT validation, trusted mTLS/XFCC ingress identity, and rate-limiting guards. |
-| **Autowire** | `vertebra.extensions.litestar.autowire` | `autowire` | Controller discovery wired ahead of route compilation. |
-| **Email** | `vertebra.extensions.litestar.email` | `email` | Amazon SES backend with native SigV4 signing and no botocore dependency. |
-| **MCP** | `vertebra.extensions.litestar.mcp` | `mcp` | Object-store skill loading, cached well-known agent cards, and accelerated JSON-RPC framing. |
-| **Vite** | `vertebra.extensions.litestar.vite` | `vite` | Vite plugin integration resolving bundled TypeScript client assets. |
-| **AsyncAPI** | `vertebra.extensions.litestar.asyncapi` | `asyncapi` | Schema documentation for background tasks and WebSocket channels. |
-| **HTMX** | `vertebra.extensions.litestar.htmx` | `htmx` | HTMX response headers, partials, and push-URL helpers. |
+| **Queues** | `vertebra.extensions.litestar.queues` | `litestar-queues` | Background queue backends over database queue stores, shared memory, SQLSpec, and DI container providers. |
+| **Security** | `vertebra.extensions.litestar.security` | `litestar-security` | Native JWT validation, trusted mTLS/XFCC ingress identity, and rate-limiting guards. |
+| **Autowire** | `vertebra.extensions.litestar.autowire` | `litestar-autowire` | Controller discovery wired ahead of route compilation. |
+| **Email** | `vertebra.extensions.litestar.email` | `litestar-email` | Amazon SES backend with native SigV4 signing and no botocore dependency. |
+| **MCP** | `vertebra.extensions.litestar.mcp` | `litestar-mcp` (plus `a2a-sdk[signing]` for A2A) | Object-store skill loading, cached well-known agent cards, and accelerated JSON-RPC framing. |
+| **Vite** | `vertebra.extensions.litestar.vite` | `litestar-vite` | Vite plugin integration resolving bundled TypeScript client assets. |
+| **AsyncAPI** | `vertebra.extensions.litestar.asyncapi` | `litestar-asyncapi` | Schema documentation for background tasks and WebSocket channels. |
+| **HTMX** | `vertebra.extensions.litestar.htmx` | `litestar-htmx` | HTMX response headers, partials, and push-URL helpers. |
 
 Register `VertebraPlugin` alongside any of these optional plugins:
 
@@ -212,7 +212,7 @@ For SQLAlchemy, Alembic, or Advanced Alchemy integration, install the framework 
 - **URL schemes and pooling**: Registers sync (`+vertebra`, `+vtb`) and async (`+vertebra_async`, `+vtb_async`) dialect schemes across PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, Spangres, Db2, Sybase, and Databricks over [`vertebra.db.dbapi`](../reference/db/core.md).
   - Relational file and TCP URLs default to queue pooling; in-memory SQLite uses static pooling; BigQuery, Spanner, and Spangres default to null pooling.
   - Append `?broker=true` to use the default registered shared-memory broker (raises `ImproperConfigurationError` if unregistered), or `?shm_broker=true` for null pooling.
-- **Caching**: `create_cache_config` wires Advanced Alchemy and SQLAlchemy compiled/result caches over shared memory, Valkey, Redis, cloud or local object storage, or in-memory backends with no extra dependencies. Pass `use_dogpile=True` (with the `dogpile` extra) if you need dogpile cache plugins.
+- **Caching**: `create_cache_config` wires Advanced Alchemy and SQLAlchemy compiled/result caches over shared memory, Valkey, Redis, cloud or local object storage, or in-memory backends with no extra dependencies.
 - **Column types**: `Vector` columns (with engine-specific variants for PostgreSQL, Oracle, and Spanner) support cosine, L2, L1, and inner-product distance queries. `StructuredJSON` maps to JSONB on PostgreSQL, CockroachDB, Spangres, and SQLite, NVARCHAR(MAX) on SQL Server, and JSON on Oracle.
 - **File attachments**: `ObjectStoreBackend` integrates with Advanced Alchemy file attachment model fields.
 - **Alembic migrations**: Registers DuckDB, BigQuery, Spanner, Spangres, Db2, Sybase, and Databricks migration implementations, batches online Spanner and Spangres DDL via update-DDL calls (emitting per-statement SQL in offline mode), supports autogenerate for vector and JSON columns, and adds vector index and view operations.
@@ -228,7 +228,7 @@ from vertebra.extensions.alchemy import (
 )
 from vertebra.storage import SyncObjectStore
 
-cache_cfg, cache_mgr = create_cache_config("shm:///vtb-app-cache")
+cache_cfg = create_cache_config("shm:///vtb-app-cache")
 alchemy_config = create_async_alchemy_config(
     connection_string="sqlite+vtb_async:///:memory:",
     cache_config=cache_cfg,
@@ -300,7 +300,7 @@ app = Vertebra(
 
 ### `vtb db` CLI & `SQLAlchemyStore`
 
-`AlchemyPlugin` registers the `vtb db` Click command group (also discoverable via the `vertebra.cli` entry-point group), exposing all 19 Advanced Alchemy database commands (`branches`, `check`, `downgrade`, `drop-all`, `dump-data`, `edit`, `ensure-version`, `heads`, `history`, `init`, `list-templates`, `make-migrations`, `merge`, `shell`, `show`, `show-config`, `show-current-revision`, `stamp`, and `upgrade`) against the app's configured `AlchemyPlugin` or `--config` / `ALCHEMY_CONFIG`:
+`AlchemyPlugin` registers the `vtb db` Click command group (also registered under the `vertebra.cli.plugins` entry-point group and mounted when an app loads `AlchemyPlugin`), exposing all 19 Advanced Alchemy database commands (`branches`, `check`, `downgrade`, `drop-all`, `dump-data`, `edit`, `ensure-version`, `heads`, `history`, `init`, `list-templates`, `make-migrations`, `merge`, `shell`, `show`, `show-config`, `show-current-revision`, `stamp`, and `upgrade`) against the app's configured `AlchemyPlugin` or `--config` / `ALCHEMY_CONFIG`:
 
 ```bash
 vtb --app app:app db upgrade
@@ -486,7 +486,7 @@ Extend Oracle APEX applications incrementally with `vertebra.extensions.apex` an
 ![Shared-memory connection broker](../assets/diagrams/shm-broker-light.svg#only-light)
 ![Shared-memory connection broker](../assets/diagrams/shm-broker-dark.svg#only-dark)
 
-- **Attaching workers**: Register `BrokerPlugin(BrokerConfig(...))` on `Vertebra(plugins=[...])` (alongside `ZPagesPlugin` when exposing `/brokerz` metrics); workers attach by shared-memory name or over an authenticated Unix domain socket using `VERTEBRA_BROKER_SECRET`.
+- **Attaching workers**: Register `BrokerPlugin(BrokerConfig(...))` on `Vertebra(plugins=[...])` (alongside `ZPagesPlugin` when exposing `/brokerz` metrics); workers attach by shared-memory name or over an authenticated Unix domain socket using `BrokerConfig.attach_secret` (Vertebra does not read this secret from an environment variable automatically).
 - **Supervision and recovery**: `vtb run` creates the broker and hands it to every worker it starts; nothing else needs to run. If a worker crashes or a check-in fails, the broker quarantines the slot, rolls back the server transaction, disposes the dirty connection, and raises `LeaseQuarantinedError`. Inspect pool health on the `/brokerz` diagnostics page.
 - **SQLAlchemy and Advanced Alchemy**: Pass `SyncBrokerPool` (or its async variant) and `broker_creator` to engine creation, or pass a transport to your Advanced Alchemy config factory.
 

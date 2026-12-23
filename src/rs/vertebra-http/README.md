@@ -22,8 +22,9 @@ Available companion extras:
 
 - **Databases and caches**: `postgres`, `mysql`, `sqlite`, `oracle`, `mssql`, `duckdb`, `databricks`, `db2`, `mongodb`, `sybase`, `bigquery`, `spanner`, `redis`, `valkey`.
 - **Storage and frontend**: `storage`, `bundler`.
+- **Packaging**: `pack` (`vacpack>=0.2.0`, for standalone single-file executables).
 
-Install third-party frameworks or libraries directly alongside `vertebra-server` (for example `uv add vertebra-server litestar sqlalchemy pyarrow uvloop`). Vertebra does not declare extras for third-party packages.
+Install other third-party frameworks or libraries directly alongside `vertebra-server` (for example `uv add vertebra-server litestar sqlalchemy pyarrow uvloop`).
 
 ## Quickstart
 

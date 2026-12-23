@@ -6,11 +6,11 @@
 
 In `--topology shm`, the parent Rust process allocates a shared-memory region backed by `memfd_create`, `/dev/shm`, or POSIX `shm_open`. A shared header records the layout version and generation counter so workers can validate the mapping on startup.
 
-Producer and consumer indices live on separate 128-byte cache lines to avoid false sharing across CPU cores:
+Producer and consumer indices live on separate cache lines (128 bytes on macOS `aarch64` and 64 bytes elsewhere in `ShmHeader` and ring buffers; 128 bytes on `aarch64` and 64 bytes elsewhere in bridge and broker `layout.rs`) to avoid false sharing across CPU cores:
 
 - **`SpscRing`**: Single-producer, single-consumer ring buffer pairing each Python worker process with the Rust server.
 - **`MpmcRing`**: Multi-producer, multi-consumer ring buffer for work-stealing request queues.
-- **`TieredRingSet`**: Size-tiered response pools (`tiny`, `small`, `medium`, `large`, plus `/tmp/vtb-*` overflow files for multi-megabyte bodies) so small JSON responses do not queue behind large downloads.
+- **`TieredRingSet`**: Size-tiered response pools (`small`, `medium`, `large`, `xlarge`, plus `/tmp/vtb-*` overflow files for multi-megabyte bodies) so small JSON responses do not queue behind large downloads.
 
 ## Adaptive Worker Wakeups
 

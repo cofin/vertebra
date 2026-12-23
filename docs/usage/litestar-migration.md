@@ -30,20 +30,24 @@ vtb convert src/app --dry-run --json --strict
 
 Diagnostics fall into three severity tiers:
 
-- **Info (`VTB101`–`VTB103`)**: Safe conversions with subtle runtime differences,
-  such as `@post` (`201` -> `200`), `@delete` (`204` -> `200`), or registering
-  `SessionPlugin(config)` for `ServerSideSessionConfig`.
-- **Warning (`VTB201`–`VTB212`)**: Dynamic or partially convertible constructs
-  requiring manual inspection, including non-literal `Provide(use_cache=...)`,
-  ambiguous `Parameter(...)`, `lifespan=`, `static_files_config=`, `logging_config=`,
-  `before_request`/`after_request`/`after_response`, `State` attribute access,
+- **Info (`VTB101`–`VTB104`)**: Safe conversions with subtle runtime differences,
+  such as `@post` (`201` -> `200`), `@delete` (`204` -> `200`), registering
+  `SessionPlugin(config)` for `ServerSideSessionConfig`, and converting
+  `after_response` to Vertebra middleware (which runs before socket flush rather
+  than post-send).
+- **Warning (`VTB201`–`VTB205`, `VTB207`–`VTB212`, `VTB301`, `VTB302`, `VTB304`, `VTB309`)**:
+  Dynamic or partially convertible constructs requiring manual inspection or wiring,
+  including non-literal `Provide(use_cache=...)`, ambiguous `Parameter(...)`,
+  `lifespan=`, `static_files_config=`, `logging_config=`, `State` attribute access,
   unannotated reserved parameter names, `status_codes`, response subclasses,
-  channel backends, and unmapped imports.
-- **Unconvertible (`VTB301`–`VTB309`, `VTB000`)**: Constructs with no automatic
-  rewrite, such as `dto=`/`return_dto=`, Jinja/Mako/MiniJinja template engines,
-  `response_cache_config=`, custom `request_class=`/`response_class=`, ASGI
-  middleware classes, WebSocket decorators, Litestar JWT classes, `UploadFile`,
-  `BackgroundTask`/`BackgroundTasks`, or syntax errors.
+  channel backends, unmapped or wildcard imports, custom or dynamic
+  `dto=`/`return_dto=`, template engines, custom `request_class=`/`response_class=`,
+  and `Template(background=...)` (`VTB309`).
+- **Unconvertible (`VTB000`, `VTB001`, `VTB305`–`VTB309`)**: Constructs with no
+  automatic rewrite or parse failures, including source syntax errors (`VTB000`),
+  converted output failing syntax verification (`VTB001`), ASGI middleware classes,
+  WebSocket decorators or handlers, Litestar security or JWT classes, `UploadFile`,
+  and `litestar.background_tasks` imports (`VTB309`).
 
 ## Core Application and Routing Equivalence
 
@@ -219,6 +223,7 @@ from vertebra.framework.sessions import (
     Session,
     SessionPlugin,
 )
+from vertebra.framework.stores import MemoryStore, StoresPlugin
 from vertebra.extensions.sqlalchemy import SQLAlchemyStore
 from vertebra.extensions.sqlspec import SQLSpecStore
 
@@ -241,7 +246,10 @@ app = Vertebra(
     proxy_headers_config=ProxyHeadersConfig(trusted_hosts=("127.0.0.1",)),
     allowed_hosts_config=AllowedHostsConfig(allowed_hosts=("app.example.com",)),
     request_logging_config=RequestLoggingConfig(exclude_paths=("/health",)),
-    plugins=[SessionPlugin(session_config)],
+    plugins=[
+        StoresPlugin({"sessions": MemoryStore()}),
+        SessionPlugin(session_config),
+    ],
 )
 ```
 
@@ -259,7 +267,7 @@ Litestar's `Store` adapters with standalone `SQLSpecStore` (from
 | `litestar-queues` / `litestar-saq` | `QueuePlugin`, `@task`, `BackgroundResponse`, `vtb queues` CLI | `vertebra.framework.queues` |
 | `litestar-email` | `EmailPlugin` | `vertebra.framework.email` |
 | `litestar-htmx` | `HTMXPlugin`, `HTMXRequest`, `HTMXResponse` | `vertebra.framework.frontend.htmx` |
-| `litestar-vite` | `VitePlugin`, `InertiaPlugin`, `FragmentEngine`, `vite_fragment` | `vertebra.framework.{vite,inertia,fragments}` |
+| `litestar-vite` | `VitePlugin`, `InertiaPlugin`, `FragmentEngine`, `vite_fragment` | `vertebra.framework.frontend.{vite,inertia,fragments}` |
 | `litestar-autowire` | `AutowirePlugin` | `vertebra.framework.autowire` |
 | `litestar-mcp` / A2A | `AgentPlugin`, `MCPCore`, `A2AService`, `vtb ai` CLI | `vertebra.agent` |
 | `litestar.channels` | `ChannelsPlugin` | `vertebra.framework.realtime.channels` |

@@ -46,7 +46,7 @@ uv add vertebra-storage
 uv add vertebra-bundler
 ```
 
-The same 16 companion packages are also available as extras on `vertebra-core` (for example `uv add "vertebra-core[sqlite,storage]"`). Install third-party libraries such as `sqlalchemy`, `sqlspec`, `pyarrow`, `litestar`, `fastapi`, or `uvloop` directly alongside Vertebra — Vertebra declares no extras for third-party packages.
+The same 16 companion packages are also available as extras on `vertebra-core` (for example `uv add "vertebra-core[sqlite,storage]"`). Both `vertebra-core` and `vertebra-server` also declare a `pack` extra (`vacpack>=0.2.0`) for standalone single-file packaging, and `vertebra-core` declares `server`. Install other third-party libraries such as `sqlalchemy`, `sqlspec`, `pyarrow`, `litestar`, `fastapi`, or `uvloop` directly alongside Vertebra.
 
 ## Run a Server
 
@@ -60,7 +60,7 @@ vtb run litestar_app:app --mount /admin=django_app:application --workers 4
 
 ## Standalone Data and Storage
 
-Use `vertebra-core` with any standalone companion package directly from scripts, workers, or data pipelines:
+Use `vertebra-core` with standalone companion packages directly from scripts, workers, or data pipelines. This example requires `vertebra-sqlite` and `vertebra-storage` (for example `uv add vertebra-sqlite vertebra-storage` or `uv add "vertebra-core[sqlite,storage]"`):
 
 ```python
 from vertebra.db import dbapi

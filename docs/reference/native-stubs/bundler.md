@@ -1,6 +1,6 @@
 # Bundler & QuickJS SSR
 
-`vertebra.build._native` wraps the `vertebra-bundler` crate: Oxc and Rolldown asset bundling, a pooled QuickJS runtime for
+`vertebra.build._native` wraps the `vertebra-bundler` crate: Oxc asset bundling, a pooled QuickJS runtime for
 server-side rendering, and isolated `.d.ts` declaration generation. Applications reach these through
 [Inertia, HTMX & SSR](../inertia.md) and [Build, Wasm & Supervisor](../build-and-wasm/index.md).
 

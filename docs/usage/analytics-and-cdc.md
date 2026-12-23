@@ -39,6 +39,7 @@ Adapter behavior by engine:
 
 - **PostgreSQL**: SQLSpec PostgreSQL adapters expose `apply_tenant_predicate()`, which prepares the session setting with native positional binds and returns the filter. Errors from the setter propagate unchanged.
 - **Oracle**: Session context helpers validate the namespace and setting name, emitting `DBMS_SESSION.SET_IDENTIFIER` for USERENV, `DBMS_SESSION.SET_CONTEXT` for custom namespaces, or a call to your trusted package procedure. Oracle drivers clear the context before returning a connection to the pool and evict the session if reset fails. Custom namespaces require a trusted package bound via CREATE CONTEXT; see the [Oracle DBMS_SESSION documentation](https://docs.oracle.com/en/database/oracle/oracle-database/26/arpls/DBMS_SESSION.html).
+- **SQL Server**: SQLSpec SQL Server adapters (`MSSQLSyncDriver` and `MSSQLAsyncDriver`) expose `apply_tenant_predicate()`, binding session context via `sys.sp_set_session_context` and returning the tenant predicate SQL.
 - **BigQuery and Spanner**: Reject configured tenant predicates on initialization; ordinary sessions without tenant predicates behave normally.
 - **Other SQLSpec adapters**: Raise `NotSupportedError` for tenant predicates.
 
@@ -109,6 +110,6 @@ engine.register_arrow_table("orders", arrow_cursor)
 
 Key capabilities:
 
-- **Arrow cursors**: Expose a memoryview, column names, Python row lists, and the Arrow PyCapsule interface so Polars, DuckDB, and DataFusion read data directly with zero extra Arrow dependencies. Wrap existing IPC bytes with `ArrowCursor.from_ipc_bytes()`. Converting to Polars requires the polars extra, and PyArrow table conversion requires the arrow extra. Exiting the cursor context manager releases shared memory, and calls after release raise an error.
+- **Arrow cursors**: Expose a memoryview, column names, Python row lists, and the Arrow PyCapsule interface so Polars, DuckDB, and DataFusion read data directly with zero extra Arrow dependencies. Wrap existing IPC bytes with `ArrowCursor.from_ipc_bytes()`. Converting to Polars requires the `polars` package, and PyArrow table conversion requires the `pyarrow` package. Exiting the cursor context manager releases shared memory, and calls after release raise an error.
 - **DuckDB secrets**: `DuckDBSecretConfig` accepts static dictionaries or dynamic provider callables (including GCS bearer token providers) for S3, GCS, R2, Azure, HTTP, bearer, and Iceberg secrets. Dynamic providers require `persistent=False` and a positive `refresh_interval_seconds`. When httpfs returns HTTP 401 or 403, the driver invalidates the provider and re-raises without retrying the failed statement so the next query rotates the secret automatically.
 - **Vector columns**: Convert vector batches into an Arrow cursor with `batch.to_arrow_shm()` or embed a text column directly with `embedder.embed_arrow()`.

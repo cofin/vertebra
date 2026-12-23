@@ -76,5 +76,5 @@
   <text x="430.0" y="484.6" text-anchor="middle" class="sans sub" fill="#475569">S3, GCS, Azure, R2, OCI, local</text>
   <rect x="574" y="452" width="250" height="44" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25"/>
   <text x="699.0" y="471.4" text-anchor="middle" class="sans title" fill="#0f172a">Bundler &amp; SSR</text>
-  <text x="699.0" y="484.6" text-anchor="middle" class="sans sub" fill="#475569">Oxc / Rolldown &amp; QuickJS pool</text>
+  <text x="699.0" y="484.6" text-anchor="middle" class="sans sub" fill="#475569">Oxc &amp; QuickJS pool</text>
 </svg>

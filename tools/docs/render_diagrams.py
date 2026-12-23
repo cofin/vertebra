@@ -429,7 +429,7 @@ def render_runtime_architecture(p: DiagramPalette) -> str:
     )
     lines.extend(_card(36, 452, 250, 44, "Databases & Arrow", "SQL, cache & Arrow IPC", p))
     lines.extend(_card(305, 452, 250, 44, "Object Storage", "S3, GCS, Azure, R2, OCI, local", p))
-    lines.extend(_card(574, 452, 250, 44, "Bundler & SSR", "Oxc / Rolldown & QuickJS pool", p))
+    lines.extend(_card(574, 452, 250, 44, "Bundler & SSR", "Oxc & QuickJS pool", p))
 
     lines.append("</svg>")
     return "\n".join(lines) + "\n"

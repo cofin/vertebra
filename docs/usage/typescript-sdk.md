@@ -99,7 +99,7 @@ if (typeof add === "function") {
 ## CSRF Protection
 
 Import `@vertebra/client/csrf` (also re-exported from `@vertebra/client`) for
-origin-checked CSRF header injection matching `CSRFConfig` defaults
+origin-checked CSRF header injection matching `CsrfConfig` defaults
 (`vtb_csrf` cookie, `x-csrf-token` header). `@vertebra/client/htmx` injects the
 token automatically on non-safe requests, and `vtb js generate-types` emits
 matching CSRF constants in `routes.ts` alongside typed WebSocket/SSE helpers in
