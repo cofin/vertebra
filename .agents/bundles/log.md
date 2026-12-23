@@ -2,6 +2,9 @@
 
 ## 2026-12-23
 
+- 2026-12-23 `archive`: dead-code-and-config-cleanup (Dead Code and Dead Configuration Cleanup) — 16 task(s) closed; removed from specs/
+- 2026-12-23 `sync`: Closed 0 task(s), recorded 16 commit(s), freed 0 claim(s), updated 3 file(s).
+- 2026-12-23 `review`: Independently reviewed `dead-code-and-config-cleanup` (`f899b4bf0`) across 9 reviewers and 1 targeted recheck; 0 Critical findings, relocated deleted RESP stream/zset and `SET`/`SCAN` command-builder assertions onto live `streams.rs` and `client.rs` helpers (`8fb760709`), updated `domains/index.md` PGO phrasing, and verified with `make dev`, `make lint-all`, `make docs`, `cargo test` across all 8 touched crates, and `19,322` Python unit tests.
 - 2026-12-23 `archive`: vacpack-0-2-and-gemini-enterprise-agent (Vacpack 0.2 Upgrade and Enterprise Agent Protocol Parity) — 27 task(s) closed; removed from specs/
 - 2026-12-23 `sync`: Closed 0 task(s), recorded 3 commit(s), freed 0 claim(s), updated 4 file(s).
 - 2026-12-23 `review`: Independently reviewed `vacpack-0-2-and-gemini-enterprise-agent` (`d0225e041`) across 10 reviewers and 6 targeted rechecks; resolved all Critical and Important findings in `ff41021a5` (`TokenInfoVerifier` string `exp` normalization and sync SSRF initialization, `TokenInfoIdentitySource` fail-closed `endpoint=""` and verifier-kwarg guard, `ToolHandlers` consolidation, `MCPStreamableHttpClient.get_task_result` timeout validation, async `tasks/result` dispatch in `_StdioRelay`, aligned `skills.py` directory pruning and undigested file limit, A2A 0.3 notifications/`id: null`/tenant precedence/synchronous `aclosing` teardown/duplicate header preservation, and `vacpack` `0.2.0` `zstd` `1..19` bounds, `.tar.zst` inference, and `download(include_launchers=False)`). Verified with `make lint-all`, `make docs`, and `6,066` unit tests.
