@@ -106,7 +106,7 @@ class SSRFrame(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class SSRConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Configuration for SSR execution backends, circuit breaking, and static site prerendering."""
+    """Configuration for SSR execution backends and circuit breaking."""
 
     mode: Literal["native", "sidecar", "stdio"] = "native"
     """Execution backend mode: embedded QuickJS (``native``), HTTP ``sidecar``, or NDJSON ``stdio``."""
@@ -114,8 +114,6 @@ class SSRConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Path to the SSR entry module or bundle."""
     bundle_path: str | None = None
     """Optional alias for the compiled SSR bundle path."""
-    sidecar_url: str = "http://127.0.0.1:13714/render"
-    """HTTP render endpoint URL when communicating with a sidecar process."""
     sidecar_port: int = 13714
     """TCP port bound by the HTTP sidecar process."""
     sidecar_command: tuple[str, ...] = ()
@@ -126,8 +124,6 @@ class SSRConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Per-render timeout in milliseconds for embedded QuickJS execution."""
     timeout: float = 2.0
     """Per-render timeout in seconds for IPC and sidecar transports."""
-    prerender_routes: tuple[str, ...] = ()
-    """Static route paths pre-rendered at build time."""
     fallback_to_csr: bool = True
     """Fall back to client-side rendering instead of raising when SSR fails or the circuit is open."""
     circuit_breaker_enabled: bool = True

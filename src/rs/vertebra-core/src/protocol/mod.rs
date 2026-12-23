@@ -32,14 +32,6 @@ pub mod flags {
     pub const TLS: u32 = 1 << 11;
 }
 
-/// Response flags for IPC messages.
-pub mod response_flags {
-    pub use super::flags::{COMPRESSED, ERROR, FINAL, HEADERS_SENT, NONE, OK, STREAMING, TRAILERS};
-    pub const STREAM_START: u32 = STREAMING | HEADERS_SENT;
-    pub const STREAM_CHUNK: u32 = STREAMING;
-    pub const STREAM_END: u32 = STREAMING | FINAL;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

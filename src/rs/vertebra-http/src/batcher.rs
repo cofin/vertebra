@@ -41,31 +41,6 @@ impl From<usize> for BatchLimit {
     }
 }
 
-/// Compact representation of HTTP method and version tags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RequestTags {
-    pub method_tag: u8,
-    pub http_version_tag: u8,
-}
-
-impl RequestTags {
-    #[inline]
-    pub const fn new(method_tag: u8, http_version_tag: u8) -> Self {
-        Self {
-            method_tag,
-            http_version_tag,
-        }
-    }
-
-    #[inline]
-    pub fn from_parts(method: &hyper::Method, version: hyper::Version) -> Self {
-        Self {
-            method_tag: method_tag(method),
-            http_version_tag: http_version_tag(version),
-        }
-    }
-}
-
 /// Encodes an HTTP method as a single byte tag for compact storage.
 #[inline]
 pub fn method_tag(method: &hyper::Method) -> u8 {

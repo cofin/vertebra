@@ -104,8 +104,6 @@ class _AdapterLifecycleMixin:
         "connector_retry_delay",
         "connector_retry_max_delay",
     )
-    _derive_has_retry_keys: ClassVar[bool] = False
-    _derive_drop_connection_keys: ClassVar[tuple[str, ...]] = ()
     _POOL_MODE_UNKNOWN: ClassVar[int] = 0
     _POOL_MODE_GET_CONNECTION: ClassVar[int] = 1
     _POOL_MODE_LEASE: ClassVar[int] = 2
@@ -313,39 +311,6 @@ class _AdapterLifecycleMixin:
     def _build_replica_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
         """Build declarative replica ``derive_pool`` overrides using ``_parse_replica_endpoint``."""
         return self._build_endpoint_replica_overrides(spec_input, self._parse_replica_endpoint)
-
-    def _derive_declarative_pool(self, overrides: Mapping[str, Any]) -> Any:
-        """Clone this adapter declaratively using class-level retry and drop-key settings."""
-        merged_features = self._merge_derived_features(self, overrides)
-        merged_conn = dict(self.connection_config)
-        for drop_key in self._derive_drop_connection_keys:
-            merged_conn.pop(drop_key, None)
-        explicit_conn: dict[str, Any] = {}
-        override_conn = overrides.get("connection_config")
-        if isinstance(override_conn, Mapping):
-            explicit_conn.update(override_conn)
-        conn_overrides = overrides.get("connection_config_overrides")
-        if isinstance(conn_overrides, Mapping):
-            explicit_conn.update(conn_overrides)
-        explicit_conn.update({key: value for key, value in overrides.items() if key not in self._DERIVE_META_KEYS})
-        if any(alias in explicit_conn for alias in self._URL_ALIAS_KEYS):
-            for alias in self._URL_ALIAS_KEYS:
-                merged_conn.pop(alias, None)
-        merged_conn.update(explicit_conn)
-        if self._derive_has_retry_keys:
-            self._reconcile_derived_retry_keys(
-                self,
-                merged_conn,
-                explicit_conn=explicit_conn,
-                merged_features=merged_features,
-                feature_overrides=overrides.get("driver_features_overrides"),
-            )
-        return self._clone_derived_adapter(
-            self,
-            overrides,
-            connection_config=merged_conn,
-            driver_features=merged_features,
-        )
 
     def _build_endpoint_replica_overrides(
         self,

@@ -799,7 +799,7 @@ async def test_e2e_local_auth_mfa_jwt_revocation_outage_and_api_key_restrictions
     token_issuer = LocalAccessTokenIssuer(key_ring, issuer=_ISSUER, audience=_AUDIENCE)
     revocation_store = _ToggleableRevocationStore(MemoryAccessTokenRevocationStore())
     local_auth = LocalAuthService(
-        LocalAuthConfig(issuer=_ISSUER, audience=_AUDIENCE),
+        LocalAuthConfig(),
         accounts=account_store,
         credentials=account_store,
         hasher=hasher,

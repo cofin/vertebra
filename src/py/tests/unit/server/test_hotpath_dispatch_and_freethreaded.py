@@ -418,19 +418,14 @@ def test_compile_handler_spec_specializes_simple_extractors() -> None:
 
     req_spec = compile_handler_spec(request_handler)
     assert req_spec.invoker is request_handler
-    assert req_spec.arg_resolver is not None
-    assert req_spec.arg_resolver(req) == (req,)
+    assert req_spec.invoker(req) is req
 
     body_spec = compile_handler_spec(body_handler)
     assert body_spec.invoker(req) == b"abc"
     assert body_spec.invoker(empty_req) == b""
-    assert body_spec.arg_resolver is not None
-    assert body_spec.arg_resolver(req) == (b"abc",)
 
     multi_spec = compile_handler_spec(multi_handler)
     assert multi_spec.invoker(req) == ("POST", "/echo", b"abc", 7)
-    assert multi_spec.arg_resolver is not None
-    assert multi_spec.arg_resolver(req) == (req, b"abc", 7)
 
     with pytest.raises(DIRegistrationError):
         compile_handler_spec(lambda body: body)

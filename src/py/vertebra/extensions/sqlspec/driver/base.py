@@ -910,20 +910,6 @@ class BaseSyncDriver(SyncProjection):
         return single_row(rows, optional=optional) if one else rows
 
     @staticmethod
-    def _merge_statement_config(
-        base: StatementConfig,
-        override: StatementConfig | None = None,
-        **updates: Any,
-    ) -> StatementConfig:
-        """Return a merged `StatementConfig` via non-mutating `.replace(...)` while respecting caller overrides."""
-        if override is not None and not updates:
-            return override
-        target = override if override is not None else base
-        if not updates:
-            return target
-        return target.replace(**updates)
-
-    @staticmethod
     def _build_statement_config(
         dialect: str,
         execution_style: ParameterStyle | None = None,

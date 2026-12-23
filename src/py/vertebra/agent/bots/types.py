@@ -1,4 +1,4 @@
-"""Unified chat bot message, interaction, configuration, and protocol contracts."""
+"""Unified chat bot message, interaction, and protocol contracts."""
 
 import asyncio
 from collections.abc import Mapping
@@ -8,7 +8,6 @@ from urllib.parse import quote, unquote
 import msgspec
 
 from vertebra.agent.core.context import CallerIdentity
-from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.typing import VertebraError
 
 if TYPE_CHECKING:
@@ -19,7 +18,6 @@ __all__ = (
     "BotActionKind",
     "BotActionStyle",
     "BotAdapter",
-    "BotConfig",
     "BotError",
     "BotInteraction",
     "BotMessage",
@@ -73,28 +71,6 @@ class BotActionButton(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             raise ValueError("BotActionButton.action_id must not be blank")
         if not self.label.strip():
             raise ValueError("BotActionButton.label must not be blank")
-
-
-class BotConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Shared webhook, verification, and transport settings for chat bot adapters."""
-
-    platform: BotPlatform
-    """Target chat platform identifier."""
-    webhook_path: str
-    """HTTP webhook mount path beginning with a forward slash."""
-    verify_signatures: bool = True
-    """Whether inbound webhook requests require cryptographic verification."""
-    request_timeout_s: float = 15.0
-    """Outbound HTTP request timeout in seconds."""
-    max_body_bytes: int = 1_048_576
-    """Maximum permitted inbound webhook payload size in bytes."""
-
-    def __post_init__(self) -> None:
-        """Validate webhook path prefix, positive finite timeout, and payload size limit."""
-        if not self.webhook_path.startswith("/"):
-            raise ValueError("BotConfig.webhook_path must start with '/'")
-        require_positive_finite(self.request_timeout_s, "BotConfig.request_timeout_s")
-        require_positive_int(self.max_body_bytes, "BotConfig.max_body_bytes")
 
 
 class BotVerificationStatus(msgspec.Struct, frozen=True, gc=False, kw_only=True):

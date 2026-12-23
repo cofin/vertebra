@@ -925,7 +925,6 @@ def test_response_spec_construction_immutability_and_normalization() -> None:
     assert positional.media_type is None
     assert positional.examples is None
     assert positional.headers is None
-    assert positional.generate_examples is False
 
     with pytest.raises(AttributeError):
         cast("Any", positional).description = "Mutated"
@@ -933,7 +932,7 @@ def test_response_spec_construction_immutability_and_normalization() -> None:
     seq_examples: Any = [{"detail": "missing"}]
     map_examples: Any = MappingProxyType({"not_found": {"value": {"detail": "missing"}}})
     map_headers: Any = OrderedDict([("X-Trace-Id", {"schema": {"type": "string"}})])
-    with_seq = ResponseSpec(ErrorBody, examples=seq_examples, headers=map_headers, generate_examples=True)
+    with_seq = ResponseSpec(ErrorBody, examples=seq_examples, headers=map_headers)
     with_map = ResponseSpec(ErrorBody, examples=map_examples)
     with_text = ResponseSpec(ErrorBody, examples=cast("Any", "raw-example"))
 
@@ -941,7 +940,6 @@ def test_response_spec_construction_immutability_and_normalization() -> None:
     assert isinstance(with_seq.examples, tuple)
     assert with_seq.headers == {"X-Trace-Id": {"schema": {"type": "string"}}}
     assert type(with_seq.headers) is dict
-    assert with_seq.generate_examples is True
     assert with_map.examples == {"not_found": {"value": {"detail": "missing"}}}
     assert type(with_map.examples) is dict
     raw_text_example: Any = with_text.examples

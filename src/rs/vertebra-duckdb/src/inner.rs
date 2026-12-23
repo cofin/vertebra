@@ -1250,20 +1250,6 @@ impl DuckDBInner {
         outcome
     }
 
-    pub fn run_on_pool<T, F>(
-        &self,
-        is_read_only_query: bool,
-        cancel_flag: &Arc<AtomicBool>,
-        f: F,
-    ) -> Result<T, DuckDBClientError>
-    where
-        T: Send + 'static,
-        F: FnOnce(&mut Connection) -> Result<T, DuckDBClientError> + Send + 'static,
-    {
-        self.ensure_open()?;
-        self.run_with_worker(is_read_only_query, !is_read_only_query, cancel_flag, f)
-    }
-
     /// Return the cached facts for `sql`, scanning the text only on a cache miss.
     pub fn statement_facts(&self, sql: &str) -> StatementFacts {
         {
@@ -1637,31 +1623,6 @@ impl DuckDBInner {
                 )
             },
         )
-    }
-
-    pub fn query_arrow_shm(
-        &self,
-        sql: String,
-        params: BoundParams,
-        batch_size: usize,
-        cancel_flag: &Arc<AtomicBool>,
-    ) -> Result<ShmArrowPayload, DuckDBClientError> {
-        match self.query_arrow_payload(sql, params, batch_size, 0, cancel_flag)? {
-            ArrowResultPayload::Shm {
-                shm_name,
-                byte_len,
-                row_count,
-                region,
-            } => Ok(ShmArrowPayload {
-                shm_name,
-                byte_len,
-                row_count,
-                region,
-            }),
-            ArrowResultPayload::Inline { .. } => Err(DuckDBClientError::ShmArrow(
-                "Expected shared-memory VTBARROW payload".to_string(),
-            )),
-        }
     }
 
     pub fn stream_arrow_shm_batches(
@@ -2843,23 +2804,34 @@ mod tests {
         )
         .unwrap();
 
-        let payload = pool
-            .query_arrow_shm(
+        let (shm_name, byte_len, row_count, region) = match pool
+            .query_arrow_payload(
                 "SELECT id, name, val FROM metrics ORDER BY id".to_string(),
                 BoundParams::Empty,
                 2,
+                0,
                 &flag,
             )
-            .expect("query_arrow_shm should succeed");
-        assert_eq!(payload.row_count, 3);
-        assert!(payload.byte_len > 0);
+            .expect("query_arrow_payload should succeed")
+        {
+            ArrowResultPayload::Shm {
+                shm_name,
+                byte_len,
+                row_count,
+                region,
+            } => (shm_name, byte_len, row_count, region),
+            ArrowResultPayload::Inline { .. } => {
+                panic!("expected shared-memory VTBARROW payload for threshold_rows = 0")
+            }
+        };
+        assert_eq!(row_count, 3);
+        assert!(byte_len > 0);
 
-        assert!(payload.shm_name.len() <= 31);
-        let full_region_len = payload.region.len();
-        assert!(full_region_len >= ShmArrowFrameHeader::SIZE + payload.byte_len);
-        // SAFETY: `payload.region` maps `full_region_len` readable bytes immobilized by `Arc`.
-        let full_slice =
-            unsafe { std::slice::from_raw_parts(payload.region.as_ptr(), full_region_len) };
+        assert!(shm_name.len() <= 31);
+        let full_region_len = region.len();
+        assert!(full_region_len >= ShmArrowFrameHeader::SIZE + byte_len);
+        // SAFETY: `region` maps `full_region_len` readable bytes immobilized by `Arc`.
+        let full_slice = unsafe { std::slice::from_raw_parts(region.as_ptr(), full_region_len) };
         assert_eq!(&full_slice[..8], b"VTBARROW");
 
         let loaded = pool

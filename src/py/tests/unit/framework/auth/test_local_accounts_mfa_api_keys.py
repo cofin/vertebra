@@ -549,7 +549,7 @@ async def test_local_access_token_issuer_bearer_resolver_and_local_auth_service(
 
     upgraded_hasher = _fast_scrypt(n=2048)
     auth_service = LocalAuthService(
-        LocalAuthConfig(issuer="https://auth.example.com", audience="api"),
+        LocalAuthConfig(),
         accounts=store,
         credentials=store,
         hasher=upgraded_hasher,
@@ -1060,7 +1060,11 @@ def test_approved_return_url_and_del_control_char_rejection() -> None:
     with pytest.raises(ValueError):
         APIKeyState(key_id="AAAAAAAAAAAAAAAA", subject_id="svc\x7f1", digest=b"\x01" * 32)
     with pytest.raises(ImproperConfigurationError):
-        LocalAuthConfig(issuer="vertebra\x7f")
+        LocalAccessTokenIssuer(KeyRing(_PEPPER), issuer="vertebra\x7f", audience="api")
+    with pytest.raises(ImproperConfigurationError):
+        LocalAuthConfig(reauthentication_ttl=timedelta(0))
+    with pytest.raises(ImproperConfigurationError):
+        LocalAuthConfig(reauthentication_ttl=timedelta(minutes=6))
 
 
 async def test_buffered_api_key_usage_prunes_expired_and_caps_last_written() -> None:

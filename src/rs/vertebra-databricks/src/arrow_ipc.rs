@@ -6,7 +6,6 @@ use std::sync::Arc;
 use arrow_ipc::writer::StreamWriter;
 use arrow_ipc::{MessageHeader, convert::try_fb_to_schema, root_as_message};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use bytes::Bytes;
 use lz4_flex::frame::FrameDecoder;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::{
@@ -468,18 +467,6 @@ impl DatabricksArrowShmStream {
     }
 }
 
-/// Write a slice of uncompressed Arrow IPC streams into one unregistered `VTBARROW` SHM region.
-pub fn write_arrow_streams_to_shm(
-    fallback_columns: &[DatabricksColumnSchema],
-    ipc_streams: &[Bytes],
-) -> Result<(String, usize, usize, Arc<ShmRegion>), DatabricksError> {
-    let mut stream = DatabricksArrowShmStream::new(fallback_columns)?;
-    for chunk in ipc_streams {
-        stream.append_ipc_stream(chunk, None)?;
-    }
-    stream.finish()
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Write as _};
@@ -624,8 +611,10 @@ mod tests {
             },
         ];
 
-        let (_name, byte_len, total_rows, region) =
-            write_arrow_streams_to_shm(&cols, &[]).expect("empty shm");
+        let (_name, byte_len, total_rows, region) = DatabricksArrowShmStream::new(&cols)
+            .expect("empty builder")
+            .finish()
+            .expect("empty shm");
         assert_eq!(total_rows, 0);
         let payload = read_region_ipc(&region, byte_len);
         let reader = StreamReader::try_new(Cursor::new(payload), None).expect("empty reader");

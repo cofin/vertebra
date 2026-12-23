@@ -36,7 +36,6 @@ if TYPE_CHECKING:
     )
     from vertebra.db.adapters.postgres.notify import (
         AsyncPostgresNotificationSource,
-        PostgresNotifyConfig,
         SyncPostgresNotificationSource,
     )
     from vertebra.db.adapters.postgres.options import (
@@ -130,7 +129,6 @@ __all__ = (
     "PostgresEmbeddingPushdown",
     "PostgresErrorInfo",
     "PostgresJsonValue",
-    "PostgresNotifyConfig",
     "PostgresPipelineOperation",
     "PostgresPipelineOutcome",
     "PostgresPipelineParameters",
@@ -226,7 +224,6 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "PostgresErrorInfo": ("vertebra.db.adapters.postgres.types", "PostgresErrorInfo"),
     "PostgresJsonValue": ("vertebra.db.adapters.postgres.types", "PostgresJsonValue"),
     "AsyncPostgresNotificationDriver": ("vertebra.db.adapters.postgres.events", "AsyncPostgresNotificationDriver"),
-    "PostgresNotifyConfig": ("vertebra.db.adapters.postgres.notify", "PostgresNotifyConfig"),
     "PostgresPipelineOperation": ("vertebra.db.adapters.postgres.types", "PostgresPipelineOperation"),
     "PostgresPipelineOutcome": ("vertebra.db.adapters.postgres.types", "PostgresPipelineOutcome"),
     "PostgresPipelineParameters": ("vertebra.db.adapters.postgres.pipeline", "PostgresPipelineParameters"),

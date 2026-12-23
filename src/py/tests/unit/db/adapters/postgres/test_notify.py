@@ -57,7 +57,6 @@ from vertebra.db.adapters.postgres.events import (
 )
 from vertebra.db.adapters.postgres.notify import (
     AsyncPostgresNotificationSource,
-    PostgresNotifyConfig,
     SyncPostgresNotificationSource,
 )
 from vertebra.db.adapters.postgres.types import PostgresReplicationRecord
@@ -1051,11 +1050,7 @@ def test_notification_source_end_to_end_publish_subscribe_reuse_and_reconnect() 
             concrete_port = NativeNotificationDriverPort(cfg)
             port: AsyncPostgresNotificationDriver = concrete_port
             try:
-                async with AsyncPostgresNotificationSource(
-                    port,
-                    PostgresNotifyConfig(channel="default_events"),
-                    reconnect=True,
-                ) as source:
+                async with AsyncPostgresNotificationSource(port, reconnect=True) as source:
                     assert isinstance(source, AsyncNotificationSource)
                     assert source.subscribed_channels == []
                     assert source.change_feed is None
@@ -1360,15 +1355,12 @@ def test_notification_source_pooler_mode_and_direct_dsn_validation(
     ],
 )
 def test_notification_source_channel_bounds_are_atomic_without_io(bad_channel: str) -> None:
-    """Reject malformed and >63-UTF-8-byte channels across config, publish, subscribe, and unsubscribe with zero I/O."""
-    with pytest.raises(ValueError, match="channel"):
-        PostgresNotifyConfig(channel=bad_channel)
+    """Reject malformed and >63-UTF-8-byte channels across SQL builder, publish, subscribe, and unsubscribe with zero I/O."""
     with pytest.raises(ValueError, match="channel"):
         AsyncPostgresNotificationSource.build_notify_sql(bad_channel, "payload")
 
     max_channel = "a" * 63
     assert len(max_channel.encode("utf-8")) == 63
-    assert PostgresNotifyConfig(channel=max_channel).channel == max_channel
 
     with _running_pg_server() as srv:
 
@@ -1754,15 +1746,6 @@ def test_postgres_notify_sql_builders(payload: str | bytes, transactional: bool)
         "SELECT pg_notify($1, $2)",
         ("orders", "'quoted'"),
     )
-
-
-@pytest.mark.parametrize("field", ["channel", "spill_table", "replication_slot_name", "publication_name"])
-@pytest.mark.parametrize("invalid", ["bad; DROP TABLE orders", "bad.name", "", "has space"])
-def test_postgres_notify_config_rejects_invalid_identifiers(field: str, invalid: str) -> None:
-    """PostgreSQL configuration accepts single SQL identifiers only."""
-    kwargs: dict[str, Any] = {field: invalid}
-    with pytest.raises(ValueError, match=field):
-        PostgresNotifyConfig(**kwargs)
 
 
 @pytest.mark.parametrize("driver_type", [SyncPostgreSQLDriver, AsyncPostgreSQLDriver])

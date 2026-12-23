@@ -117,7 +117,6 @@ class ResponseSpec(msgspec.Struct, frozen=True):
     media_type: str | None = None
     examples: tuple[Any, ...] | dict[str, Any] | None = None
     headers: dict[str, Any] | None = None
-    generate_examples: bool = False
 
     def __post_init__(self) -> None:
         """Validate ``media_type`` and normalize ``examples`` and ``headers`` containers."""

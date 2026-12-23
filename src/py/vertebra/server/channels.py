@@ -444,18 +444,6 @@ class ChannelBus:
             with contextlib.suppress(asyncio.QueueFull):
                 queue.put_nowait(item)
 
-    def _deliver_to_queue(
-        self,
-        queue: asyncio.Queue[tuple[str, bytes] | None],
-        item: tuple[str, bytes] | None,
-        running_loop: asyncio.AbstractEventLoop | None,
-    ) -> None:
-        with self._lock:
-            if queue not in self._queues:
-                return
-            owner_loop = self._queues[queue]
-        self._deliver_to_owner(queue, owner_loop, item, running_loop)
-
     def _deliver_to_owner(
         self,
         queue: asyncio.Queue[tuple[str, bytes] | None],

@@ -2,8 +2,6 @@
 //! `mysql_native_password` authentication scrambles, RSA OAEP encryption, and SQL placeholder
 //! normalization.
 
-use pyo3::prelude::*;
-use pyo3::types::PyBytes;
 use rsa::pkcs8::DecodePublicKey;
 use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
 use sha1::Sha1;
@@ -317,40 +315,6 @@ pub fn decrypt_caching_sha2_rsa(
         decrypted.truncate(nul_pos);
     }
     Ok(decrypted)
-}
-
-/// Python-exposed helper for computing the 32-byte `caching_sha2_password` scramble.
-#[pyfunction]
-pub fn compute_caching_sha2_scramble<'py>(
-    py: Python<'py>,
-    password: &[u8],
-    nonce: &[u8],
-) -> PyResult<Bound<'py, PyBytes>> {
-    let out = compute_caching_sha2_scramble_bytes(password, nonce)?;
-    Ok(PyBytes::new(py, &out))
-}
-
-/// Python-exposed helper for computing the 20-byte `mysql_native_password` scramble.
-#[pyfunction]
-pub fn compute_mysql_native_scramble<'py>(
-    py: Python<'py>,
-    password: &[u8],
-    nonce: &[u8],
-) -> PyResult<Bound<'py, PyBytes>> {
-    let out = compute_mysql_native_scramble_bytes(password, nonce)?;
-    Ok(PyBytes::new(py, &out))
-}
-
-/// Python-exposed helper for encrypting a password with the server's RSA public key (`caching_sha2_password` full auth).
-#[pyfunction]
-pub fn encrypt_caching_sha2_rsa_password<'py>(
-    py: Python<'py>,
-    password: &[u8],
-    nonce: &[u8],
-    public_key_pem: &str,
-) -> PyResult<Bound<'py, PyBytes>> {
-    let encrypted = encrypt_caching_sha2_rsa(password, nonce, public_key_pem)?;
-    Ok(PyBytes::new(py, &encrypted))
 }
 
 /// Placeholder style detected in a SQL query string.

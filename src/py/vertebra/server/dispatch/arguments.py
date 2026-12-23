@@ -35,13 +35,15 @@ if TYPE_CHECKING:
     from vertebra.server.dispatch.handlers import _CompiledHandlerPlan
 
 __all__ = (
+    "_ParamExtractor",
     "_SeedBuilder",
     "_assemble_async_args",
+    "_assemble_sync_fast_args",
     "_bind_guard_param_readers",
+    "_bind_param_extractor",
     "_bind_request_seed_builder",
     "_build_default_route_registry",
     "_build_no_di_flat_invoker",
-    "_build_sync_arg_resolver",
     "_can_solve_subgraph_sync_fast",
     "_compile_handler_param_plans",
     "_resolve_sync_fast_di_arg",
@@ -755,148 +757,6 @@ def _compile_handler_param_plans(
         has_async_di,
         has_gen_di,
     )
-
-
-def _build_sync_arg_resolver(plan: "_CompiledHandlerPlan") -> Callable[[Any], tuple[Any, ...]] | None:
-    """Build a pre-compiled positional argument resolver for synchronous DI/parameter routes."""
-    if plan.has_async_di or plan.has_gen_di:
-        return None
-    extract = _bind_param_extractor(plan.compiled_params, plan.path_extractor)
-    registry = plan.route_registry
-    app_ctx = plan.bound_app_ctx
-    compiled_plans = plan.compiled_plans
-    req_idx = plan.req_scope_index
-    handler_idx = plan.handler_scope_index
-    seed_req = plan.seed_request
-    bound_route = plan.bound_route
-    seed_route = plan.seed_route
-
-    if (not plan.has_di_params and not plan.has_di_context_param) or registry is None:
-
-        def _resolve_non_di(
-            request: Request,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
-            _extract: _ParamExtractor = extract,
-            _app_ctx: DIContext | None = app_ctx,
-        ) -> tuple[Any, ...]:
-            return tuple(_assemble_sync_args(_plans, request, _extract(request), _app_ctx))
-
-        return _name_invoker(_resolve_non_di, "_resolve_sync_args")
-
-    if plan.can_use_sync_fast:
-        build_seeds = _bind_request_seed_builder(seed_req, bound_route, seed_route)
-
-        def _resolve_fast(
-            request: Request,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
-            _extract: _ParamExtractor = extract,
-            _reg: DIRegistry = registry,
-            _app_ctx: DIContext | None = app_ctx,
-            _req_idx: int | None = req_idx,
-            _h_idx: int | None = handler_idx,
-            _build_seeds: _SeedBuilder = build_seeds,
-        ) -> tuple[Any, ...]:
-            return tuple(
-                _assemble_sync_fast_args(
-                    _plans, request, _extract(request), _reg, _app_ctx, _build_seeds(request), _req_idx, _h_idx
-                )
-            )
-
-        return _name_invoker(_resolve_fast, "_resolve_sync_args")
-
-    return _build_scoped_sync_arg_resolver(plan, extract, registry)
-
-
-def _build_scoped_sync_arg_resolver(
-    plan: "_CompiledHandlerPlan",
-    extract: _ParamExtractor,
-    registry: DIRegistry,
-) -> Callable[[Any], tuple[Any, ...]]:
-    """Build a scoped DI argument resolver specialized by (has_req_scope, has_handler_scope)."""
-    compiled_plans = plan.compiled_plans
-    app_ctx = plan.bound_app_ctx
-    req_idx = plan.req_scope_index
-    handler_idx = plan.handler_scope_index
-    build_seeds = _bind_request_seed_builder(plan.seed_request, plan.bound_route, plan.seed_route)
-
-    if plan.has_req_scope and req_idx is not None:
-        if plan.has_handler_scope and handler_idx is not None:
-
-            def _resolve_req_handler(
-                request: Request,
-                _plans: tuple[_ParamPlan, ...] = compiled_plans,
-                _extract: _ParamExtractor = extract,
-                _reg: DIRegistry = registry,
-                _app_ctx: DIContext | None = app_ctx,
-                _req_idx: int = req_idx,
-                _h_idx: int = handler_idx,
-                _build_seeds: _SeedBuilder = build_seeds,
-            ) -> tuple[Any, ...]:
-                validated = _extract(request)
-                with (
-                    DIContext._create_fast(
-                        _reg,
-                        "request",
-                        _req_idx,
-                        parent=_app_ctx,
-                        seeds=_build_seeds(request),
-                        request_params=validated,
-                    ) as req_ctx,
-                    DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx,
-                ):
-                    return tuple(_assemble_sync_args(_plans, request, validated, handler_ctx))
-
-            return _name_invoker(_resolve_req_handler, "_resolve_sync_args")
-
-        def _resolve_req_only(
-            request: Request,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
-            _extract: _ParamExtractor = extract,
-            _reg: DIRegistry = registry,
-            _app_ctx: DIContext | None = app_ctx,
-            _req_idx: int = req_idx,
-            _build_seeds: _SeedBuilder = build_seeds,
-        ) -> tuple[Any, ...]:
-            validated = _extract(request)
-            with DIContext._create_fast(
-                _reg,
-                "request",
-                _req_idx,
-                parent=_app_ctx,
-                seeds=_build_seeds(request),
-                request_params=validated,
-            ) as req_ctx:
-                return tuple(_assemble_sync_args(_plans, request, validated, req_ctx))
-
-        return _name_invoker(_resolve_req_only, "_resolve_sync_args")
-
-    if plan.has_handler_scope and handler_idx is not None:
-
-        def _resolve_handler_only(
-            request: Request,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
-            _extract: _ParamExtractor = extract,
-            _reg: DIRegistry = registry,
-            _app_ctx: DIContext | None = app_ctx,
-            _h_idx: int = handler_idx,
-        ) -> tuple[Any, ...]:
-            validated = _extract(request)
-            with DIContext._create_fast(
-                _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
-            ) as handler_ctx:
-                return tuple(_assemble_sync_args(_plans, request, validated, handler_ctx))
-
-        return _name_invoker(_resolve_handler_only, "_resolve_sync_args")
-
-    def _resolve_unscoped(
-        request: Request,
-        _plans: tuple[_ParamPlan, ...] = compiled_plans,
-        _extract: _ParamExtractor = extract,
-        _app_ctx: DIContext | None = app_ctx,
-    ) -> tuple[Any, ...]:
-        return tuple(_assemble_sync_args(_plans, request, _extract(request), _app_ctx))
-
-    return _name_invoker(_resolve_unscoped, "_resolve_sync_args")
 
 
 def _build_no_di_flat_invoker(plan: "_CompiledHandlerPlan", invoker_name: str) -> Callable[[Any], Any]:

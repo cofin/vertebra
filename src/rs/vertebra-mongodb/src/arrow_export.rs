@@ -361,32 +361,6 @@ pub fn documents_to_record_batch(
         .map_err(|err| MongoError::data(format!("failed to construct Arrow RecordBatch: {err}")))
 }
 
-/// Materialize owned [`bson::Document`] slices into an unregistered `VTBARROW` shared-memory region.
-pub fn documents_to_shm_arrow(
-    docs: &[Document],
-    specs: &[ArrowFieldSpec],
-) -> Result<ShmArrowBatchPart, MongoError> {
-    let mut exporter = StreamingArrowExporter::new(specs.to_vec())?;
-    for doc in docs {
-        exporter.push_document(doc)?;
-    }
-    exporter.finish()
-}
-
-/// Stream raw BSON document byte buffers through [`StreamingArrowExporter`] into an unregistered
-/// `VTBARROW` shared-memory region without decoding unprojected fields.
-pub fn raw_documents_to_shm_arrow(
-    raw_docs: &[Vec<u8>],
-    specs: &[ArrowFieldSpec],
-) -> Result<ShmArrowBatchPart, MongoError> {
-    let mut exporter = StreamingArrowExporter::new(specs.to_vec())?;
-    for bytes in raw_docs {
-        let raw_doc = RawDocument::from_bytes(bytes).map_err(MongoError::from)?;
-        exporter.push_raw_document(raw_doc)?;
-    }
-    exporter.finish()
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -630,8 +604,12 @@ mod tests {
             .unwrap();
         assert_eq!(col.value(0), r#"{"n":5}"#);
 
-        let raw_bytes = vec![docs[0].to_vec().unwrap()];
-        let part = raw_documents_to_shm_arrow(&raw_bytes, &specs).unwrap();
+        let raw_bytes = [docs[0].to_vec().unwrap()];
+        let mut exporter = StreamingArrowExporter::new(specs).unwrap();
+        exporter
+            .push_raw_document(RawDocument::from_bytes(&raw_bytes[0]).unwrap())
+            .unwrap();
+        let part = exporter.finish().unwrap();
         let (_schema, batches) = read_batches_from_shm(&part);
         let raw_col = batches[0]
             .column(0)
@@ -654,8 +632,19 @@ mod tests {
         ];
         let raw_docs: Vec<Vec<u8>> = docs.iter().map(|d| d.to_vec().unwrap()).collect();
 
-        let from_docs = documents_to_shm_arrow(&docs, &specs).unwrap();
-        let from_raw = raw_documents_to_shm_arrow(&raw_docs, &specs).unwrap();
+        let mut doc_exporter = StreamingArrowExporter::new(specs.clone()).unwrap();
+        for doc in &docs {
+            doc_exporter.push_document(doc).unwrap();
+        }
+        let from_docs = doc_exporter.finish().unwrap();
+
+        let mut raw_exporter = StreamingArrowExporter::new(specs).unwrap();
+        for bytes in &raw_docs {
+            raw_exporter
+                .push_raw_document(RawDocument::from_bytes(bytes).unwrap())
+                .unwrap();
+        }
+        let from_raw = raw_exporter.finish().unwrap();
 
         let (schema_d, batches_d) = read_batches_from_shm(&from_docs);
         let (schema_r, batches_r) = read_batches_from_shm(&from_raw);

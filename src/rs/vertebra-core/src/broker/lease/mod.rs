@@ -735,23 +735,6 @@ impl ShmLeaseTable {
     }
 
     #[cfg(any(unix, windows))]
-    pub fn open_or_create_with_config(
-        name: &str,
-        pool_size: u32,
-        max_overflow: u32,
-        stmt_capacity: u32,
-        max_partitions: u32,
-    ) -> Result<(Self, ShmStatementCache, bool), BrokerError> {
-        Self::open_or_create_with_partitions(
-            name,
-            pool_size,
-            max_overflow,
-            stmt_capacity,
-            max_partitions,
-        )
-    }
-
-    #[cfg(any(unix, windows))]
     pub fn open_or_create_with_statements(
         name: &str,
         pool_size: u32,

@@ -88,7 +88,6 @@ from vertebra.server.worker import runtime as worker_runtime
 from vertebra.server.worker.runtime import (
     _log_ws_future_error,
     _WorkerRuntime,
-    resolve_colocated_queue_service,
     setup_worker_runtime,
     shutdown_worker_runtime,
     start_runtime_mounts,
@@ -381,15 +380,6 @@ class Worker:
     def _loop_telemetry_interval() -> float:
         """Return `VERTEBRA_LOOP_TELEMETRY_INTERVAL` in seconds, or `1.0` when unset or not a positive finite number."""
         return worker_runtime._loop_telemetry_interval()
-
-    def _resolve_colocated_queue_service(
-        self,
-        *,
-        lifespan_states: Mapping[str, Mapping[str, Any]],
-        resolved_mounts: Sequence[tuple[str, Any, str]] | None = None,
-    ) -> "QueueService | None":
-        """Resolve QueueService for co-located worker lanes from explicit arg, mounts, lifespan state, app, or VERTEBRA_APP."""
-        return resolve_colocated_queue_service(self, lifespan_states=lifespan_states, resolved_mounts=resolved_mounts)
 
     def _should_stop(self, batches_processed: int) -> bool:
         self._process_pending_sigterm()

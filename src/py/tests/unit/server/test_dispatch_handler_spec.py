@@ -89,34 +89,31 @@ from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
 
 
-def test_handler_spec_arg_resolver_no_params() -> None:
-    def h() -> None:
-        pass
+def test_handler_spec_invoker_no_params() -> None:
+    def h() -> str:
+        return "ok"
 
     spec = compile_handler_spec(h)
-    assert spec.arg_resolver is not None
-    assert spec.arg_resolver(make_request()) == ()
+    assert spec.invoker(make_request()) == "ok"
 
 
-def test_handler_spec_arg_resolver_request_param() -> None:
-    def h(request: Request) -> None:
-        pass
+def test_handler_spec_invoker_request_param() -> None:
+    def h(request: Request) -> Request:
+        return request
 
     req = make_request()
     spec = compile_handler_spec(h)
     assert spec.invoker is h
-    assert spec.arg_resolver is not None
-    assert spec.arg_resolver(req) == (req,)
+    assert spec.invoker(req) is req
 
 
-def test_handler_spec_arg_resolver_body_and_request_params() -> None:
-    def h(req: Request, body: RequestBody[bytes]) -> None:
-        pass
+def test_handler_spec_invoker_body_and_request_params() -> None:
+    def h(req: Request, body: RequestBody[bytes]) -> tuple[Request, bytes]:
+        return (req, body)
 
     req = make_request(method="POST", body=b"payload")
     spec = compile_handler_spec(h)
-    assert spec.arg_resolver is not None
-    assert spec.arg_resolver(req) == (req, b"payload")
+    assert spec.invoker(req) == (req, b"payload")
 
 
 @pytest.mark.parametrize(
@@ -1122,7 +1119,6 @@ def test_flagged_route_records_response_status_before_request_scope_exit(
     )
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/")
-    assert compiled[hid].arg_resolver is None
     (response,) = dispatch_collect(partition_batch([make_request(handler_id=hid)], compiled, []))
     assert response.status == expected
     assert probe.observed == [(expected, None)]
@@ -1219,7 +1215,6 @@ def test_uncached_route_keeps_unwrapped_handler_spec_invoker(is_async: bool) -> 
     assert not hasattr(registered_handler, "__vertebra_response_cache__")
     assert uncached_spec.invoker.__name__ == bare_spec.invoker.__name__
     assert uncached_spec.is_async is is_async
-    assert uncached_spec.arg_resolver is not None
 
     cached_app = Vertebra()
     cached_app.get("/cached", cache=True)(async_plain if is_async else sync_plain)
@@ -1227,7 +1222,6 @@ def test_uncached_route_keeps_unwrapped_handler_spec_invoker(is_async: bool) -> 
     expected_name = "_invoke_cached_async" if is_async else "_invoke_cached_sync"
     assert cached_spec.invoker.__name__ == expected_name
     assert cached_spec.is_async is is_async
-    assert cached_spec.arg_resolver is None
 
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
