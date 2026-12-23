@@ -420,3 +420,140 @@ fn stream_field_value_to_py(py: Python<'_>, val: &RespValue) -> PyResult<Py<PyAn
         None => Ok(py.None()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stream_and_zset_builders() {
+        assert_eq!(
+            build_xgroup_create(b"s", "g", "$", true),
+            vec![
+                b"XGROUP".to_vec(),
+                b"CREATE".to_vec(),
+                b"s".to_vec(),
+                b"g".to_vec(),
+                b"$".to_vec(),
+                b"MKSTREAM".to_vec(),
+            ]
+        );
+        assert_eq!(
+            build_xadd(
+                b"s",
+                &[(b"f".to_vec(), b"v".to_vec())],
+                "*",
+                Some(10),
+                true,
+                false
+            )
+            .unwrap(),
+            vec![
+                b"XADD".to_vec(),
+                b"s".to_vec(),
+                b"MAXLEN".to_vec(),
+                b"~".to_vec(),
+                b"10".to_vec(),
+                b"*".to_vec(),
+                b"f".to_vec(),
+                b"v".to_vec(),
+            ]
+        );
+        assert_eq!(
+            build_xreadgroup(
+                "g",
+                "c",
+                &[(b"s".to_vec(), ">".to_string())],
+                Some(5),
+                Some(100),
+                false,
+            )
+            .unwrap(),
+            vec![
+                b"XREADGROUP".to_vec(),
+                b"GROUP".to_vec(),
+                b"g".to_vec(),
+                b"c".to_vec(),
+                b"COUNT".to_vec(),
+                b"5".to_vec(),
+                b"BLOCK".to_vec(),
+                b"100".to_vec(),
+                b"STREAMS".to_vec(),
+                b"s".to_vec(),
+                b">".to_vec(),
+            ]
+        );
+        assert_eq!(
+            build_xack(b"s", "g", &["1-0".to_string()]).unwrap(),
+            vec![
+                b"XACK".to_vec(),
+                b"s".to_vec(),
+                b"g".to_vec(),
+                b"1-0".to_vec(),
+            ]
+        );
+        assert_eq!(
+            build_xautoclaim(b"s", "g", "c", 500, "0-0", Some(2), false),
+            vec![
+                b"XAUTOCLAIM".to_vec(),
+                b"s".to_vec(),
+                b"g".to_vec(),
+                b"c".to_vec(),
+                b"500".to_vec(),
+                b"0-0".to_vec(),
+                b"COUNT".to_vec(),
+                b"2".to_vec(),
+            ]
+        );
+        assert_eq!(
+            build_xrange(b"s", "-", "+", Some(3)),
+            vec![
+                b"XRANGE".to_vec(),
+                b"s".to_vec(),
+                b"-".to_vec(),
+                b"+".to_vec(),
+                b"COUNT".to_vec(),
+                b"3".to_vec(),
+            ]
+        );
+        assert_eq!(
+            build_xdel(b"s", &["1-0".to_string()]).unwrap(),
+            vec![b"XDEL".to_vec(), b"s".to_vec(), b"1-0".to_vec()]
+        );
+        assert_eq!(
+            build_zadd(
+                b"z",
+                &[(b"m".to_vec(), 1.5)],
+                false,
+                false,
+                false,
+                false,
+                false
+            )
+            .unwrap(),
+            vec![
+                b"ZADD".to_vec(),
+                b"z".to_vec(),
+                b"1.5".to_vec(),
+                b"m".to_vec(),
+            ]
+        );
+        assert_eq!(
+            build_zrangebyscore(b"z", "0", "10", true, Some(1), Some(2)),
+            vec![
+                b"ZRANGEBYSCORE".to_vec(),
+                b"z".to_vec(),
+                b"0".to_vec(),
+                b"10".to_vec(),
+                b"WITHSCORES".to_vec(),
+                b"LIMIT".to_vec(),
+                b"1".to_vec(),
+                b"2".to_vec(),
+            ]
+        );
+        assert_eq!(
+            build_zrem(b"z", &[b"m".to_vec()]),
+            vec![b"ZREM".to_vec(), b"z".to_vec(), b"m".to_vec()]
+        );
+    }
+}

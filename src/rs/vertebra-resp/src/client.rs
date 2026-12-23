@@ -6726,4 +6726,30 @@ mod tests {
             s2.abort();
         }
     }
+
+    #[test]
+    fn test_build_set_and_scan_cmd() {
+        assert_eq!(
+            build_set_cmd(b"k1", b"v1", None, Some(60), true, false).unwrap(),
+            vec![
+                b"SET".to_vec(),
+                b"k1".to_vec(),
+                b"v1".to_vec(),
+                b"EX".to_vec(),
+                b"60".to_vec(),
+                b"NX".to_vec(),
+            ]
+        );
+        assert_eq!(
+            build_scan_cmd(0, Some("user:*"), Some(50)),
+            vec![
+                b"SCAN".to_vec(),
+                b"0".to_vec(),
+                b"MATCH".to_vec(),
+                b"user:*".to_vec(),
+                b"COUNT".to_vec(),
+                b"50".to_vec(),
+            ]
+        );
+    }
 }
