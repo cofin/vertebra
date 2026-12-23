@@ -1,14 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none" role="img" aria-label="Vertebra">
   <title>Vertebra</title>
-  <path d="M128 26L168 54L128 82L88 54Z" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M88 54L36 40" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M168 54L220 40" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M128 100L164 128L128 156L92 128Z" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M92 128L44 114" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M164 128L212 114" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M128 174L160 202L128 230L96 202Z" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M96 202L54 188" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M160 202L202 188" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M128 82V100" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M128 156V174" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <g stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M24 30 128 90 232 30 206 95 Q203 102 196 106 L128 145 60 106 Q53 102 50 95 Z"/>
+    <path d="M76 60 128 30 180 60"/>
+    <path d="M128 90 V225"/>
+    <path d="M72 151 92 201 Q94 206 100 209 L128 225 156 209 Q162 206 164 201 L184 151"/>
+  </g>
 </svg>
