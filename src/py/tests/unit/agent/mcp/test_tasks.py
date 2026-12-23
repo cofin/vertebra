@@ -1,6 +1,7 @@
 """Verify the pinned MCP Tasks extension through negotiated native requests."""
 
 import asyncio
+import contextlib
 import threading
 import time
 from collections.abc import Mapping
@@ -866,10 +867,17 @@ async def test_2025_11_25_session_task_lifecycle_end_to_end() -> None:
                 )
             )
         )
-        await asyncio.sleep(0.05)
-        assert not result_future.done()
-        release.set()
-        result_resp = await asyncio.wait_for(result_future, timeout=2.0)
+        try:
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not result_future.done()
+            release.set()
+            result_resp = await asyncio.wait_for(result_future, timeout=2.0)
+        finally:
+            if not result_future.done():
+                result_future.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await result_future
         result_payload = decode_json(result_resp.body)["result"]
         assert result_payload["content"][0]["text"] == "finished:r1"
         assert result_payload["_meta"]["io.modelcontextprotocol/related-task"] == {"taskId": task_id}
@@ -902,7 +910,8 @@ async def test_start_tool_task_cancel_before_attach_race(monkeypatch: pytest.Mon
     monkeypatch.setattr(core.task_store, "create", _create_and_cancel)
     try:
         task = await core.start_tool_task(registered_tool, {}, ALICE, ttl_ms=12_000)
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
         assert task.status == "cancelled"
         assert task.status_message == "cancelled-before-attach"
         assert task.ttl_ms == 12_000

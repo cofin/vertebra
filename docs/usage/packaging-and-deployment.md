@@ -42,7 +42,7 @@ vtb build --onefile --compression zstd --compression-level 3 --python-size minim
 
 Common packaging flags:
 
-- `--compression gzip|zstd` and `--compression-level <int>`: select payload and archive compression (`gzip`: `1`-`9`, `zstd`: `1`-`22`).
+- `--compression gzip|zstd` and `--compression-level <int>`: select payload and archive compression (`gzip`: `1`-`9`, `zstd`: `1`-`19`).
 - `--python-size full|standard|minimal`: select the Python runtime footprint for onefile bundles.
 - `--min-macos <major.minor>`: set the minimum macOS deployment target version for Mach-O compatibility checks (for example `13.0`).
 - `--lockfile <path>` and `--no-lock`: select an explicit `uv.lock` or `pylock.toml` lockfile, or disable automatic lockfile discovery.

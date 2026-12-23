@@ -435,18 +435,21 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
 
     async def get_task_result(self, task_id: str, *, timeout_s: float | None = None) -> dict[str, Any]:
         """Await the terminal result of an MCP task via ``tasks/result``."""
-        async with fail_after(self.timeout_s):
-            await self._prepare()
+        validated_timeout = require_positive_finite(timeout_s, "timeout_s") if timeout_s is not None else None
         params = {"taskId": task_id}
-        if timeout_s is not None:
-            async with fail_after(timeout_s):
+        if validated_timeout is not None:
+            async with fail_after(validated_timeout):
+                async with fail_after(min(self.timeout_s, validated_timeout)):
+                    await self._prepare()
                 return await self._call_ready(
                     "tasks/result",
                     params,
                     None,
                     False,
-                    use_long_read=timeout_s > self.timeout_s,
+                    use_long_read=validated_timeout > self.timeout_s,
                 )
+        async with fail_after(self.timeout_s):
+            await self._prepare()
         return await self._call_ready("tasks/result", params, None, False, use_long_read=True)
 
     async def update_task(self, task_id: str, input_responses: dict[str, Any]) -> dict[str, Any]:

@@ -1,6 +1,7 @@
 """Unit tests for MCPCore task promotion, cancellation, ownership, and MCPTaskStore bounds."""
 
 import asyncio
+import contextlib
 from typing import Any
 
 import pytest
@@ -10,7 +11,7 @@ from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
 )
-from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCException
+from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND
 from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp import (
     MCPCore,
@@ -18,6 +19,7 @@ from vertebra.agent.mcp import (
     TaskLookupError,
 )
 from vertebra.agent.mcp.models import TextContent, ToolCallOutput
+from vertebra.agent.mcp.tasks import TaskRecord
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -151,9 +153,9 @@ async def test_mcp_task_cancel_stops_execution() -> None:
     assert decode_json(second_cancel)["error"]["code"] == INVALID_PARAMS
 
 
-@pytest.mark.parametrize("method", ["tasks/get", "tasks/update", "tasks/cancel"])
+@pytest.mark.parametrize("method", ["tasks/get", "tasks/update", "tasks/cancel", "tasks/result"])
 async def test_mcp_task_anonymous_requests_rejected(method: str) -> None:
-    """Anonymous callers cannot inspect, update, or cancel a bound promoted task."""
+    """Anonymous callers cannot inspect, update, cancel, or await a bound promoted task."""
     core = MCPCore()
     started = asyncio.Event()
     gate = asyncio.Event()
@@ -166,29 +168,66 @@ async def test_mcp_task_anonymous_requests_rejected(method: str) -> None:
 
     core.registry.register_tool(waiting)
     owner = AgentContext(identity=CallerIdentity(user_id="ana"))
-    promoted = await core.handle_payload(
-        encode_json_bytes(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "waiting", "_meta": {"io.modelcontextprotocol/task": True}},
-            }
-        ),
-        context=owner,
-    )
-    assert promoted is not None
-    task_id = decode_json(promoted)["result"]["task"]["taskId"]
-    async with asyncio.timeout(2):
-        await started.wait()
     try:
+        promoted = await core.handle_payload(
+            encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "waiting", "_meta": {"io.modelcontextprotocol/task": True}},
+                }
+            ),
+            context=owner,
+        )
+        assert promoted is not None
+        task_id = decode_json(promoted)["result"]["task"]["taskId"]
+        async with asyncio.timeout(2):
+            await started.wait()
         anonymous = await core.handle_payload(
             encode_json_bytes({"jsonrpc": "2.0", "id": 4, "method": method, "params": {"taskId": task_id}})
         )
         assert anonymous is not None
-        assert decode_json(anonymous)["error"]["code"] == -32602
+        assert decode_json(anonymous)["error"]["code"] == INVALID_PARAMS
     finally:
         gate.set()
+        await core.aclose()
+
+
+@pytest.mark.parametrize(
+    "other_identity",
+    [
+        CallerIdentity(tenant_id="tenant-1", user_id="mallory"),
+        CallerIdentity(tenant_id="tenant-2", user_id="ana"),
+    ],
+    ids=["other-user", "other-tenant"],
+)
+async def test_mcp_task_result_rejects_cross_owner_immediately(other_identity: CallerIdentity) -> None:
+    """tasks/result immediately rejects another user or tenant with INVALID_PARAMS without waiting."""
+    core = MCPCore()
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    @tool(name="blocked_job")
+    async def blocked_job() -> str:
+        started.set()
+        await gate.wait()
+        return "done"
+
+    core.registry.register_tool(blocked_job)
+    owner = AgentContext(identity=CallerIdentity(tenant_id="tenant-1", user_id="ana"))
+    other = AgentContext(identity=other_identity)
+    try:
+        task = await core.start_tool_task(blocked_job, {}, owner)
+        async with asyncio.timeout(2):
+            await started.wait()
+        async with asyncio.timeout(1):
+            rejected = await rpc_payload(core, "tasks/result", {"taskId": task.task_id}, context=other)
+        assert rejected["error"]["code"] == INVALID_PARAMS
+        assert not gate.is_set()
+    finally:
+        gate.set()
+        await core.aclose()
 
 
 async def test_mcp_promoted_task_inherits_bound_identity() -> None:
@@ -299,33 +338,40 @@ async def test_mcp_tasks_cancel_rejects_terminal_status(terminal: str) -> None:
 
 
 async def test_mcp_tasks_result_blocks_until_completion_and_attaches_related_task_meta() -> None:
-    """_handle_tasks_result waits for terminal completion and stamps io.modelcontextprotocol/related-task."""
+    """tasks/result waits for terminal completion and stamps io.modelcontextprotocol/related-task."""
     core = MCPCore()
     owner = AgentContext(identity=CallerIdentity(user_id="ana"))
     owner_id = core.caller_owner(owner)
-    task = await core.task_store.create("job", owner_id)
+    try:
+        task = await core.task_store.create("job", owner_id)
+        waiter = asyncio.create_task(rpc_payload(core, "tasks/result", {"taskId": task.task_id}, context=owner))
+        try:
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not waiter.done()
+            await core.task_store.complete(
+                task.task_id,
+                {"content": [{"type": "text", "text": "done"}], "_meta": {"custom": "value"}},
+            )
+            response = await asyncio.wait_for(waiter, timeout=2.0)
+        finally:
+            if not waiter.done():
+                waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await waiter
 
-    async def finish_later() -> None:
-        await asyncio.sleep(0.02)
-        await core.task_store.complete(
-            task.task_id,
-            {"content": [{"type": "text", "text": "done"}], "_meta": {"custom": "value"}},
-        )
+        result = response["result"]
+        assert result["content"] == [{"type": "text", "text": "done"}]
+        assert result["_meta"]["custom"] == "value"
+        assert result["_meta"]["io.modelcontextprotocol/related-task"] == {"taskId": task.task_id}
+        stored = await core.task_store.get(task.task_id, owner_id)
+        assert stored.result is not None
+        assert "io.modelcontextprotocol/related-task" not in stored.result.get("_meta", {})
 
-    waiter = asyncio.create_task(core._handle_tasks_result({"taskId": task.task_id}, owner))
-    finisher = asyncio.create_task(finish_later())
-    result = await asyncio.wait_for(waiter, timeout=2.0)
-    await finisher
-    assert result["content"] == [{"type": "text", "text": "done"}]
-    assert result["_meta"]["custom"] == "value"
-    assert result["_meta"]["io.modelcontextprotocol/related-task"] == {"taskId": task.task_id}
-    stored = await core.task_store.get(task.task_id, owner_id)
-    assert stored.result is not None
-    assert "io.modelcontextprotocol/related-task" not in stored.result.get("_meta", {})
-
-    with pytest.raises(JSONRPCException) as missing_exc:
-        await core._handle_tasks_result({"taskId": "task_missing"}, owner)
-    assert missing_exc.value.error.code == INVALID_PARAMS
+        missing = await rpc_payload(core, "tasks/result", {"taskId": "task_missing"}, context=owner)
+        assert missing["error"]["code"] == INVALID_PARAMS
+    finally:
+        await core.aclose()
 
 
 @pytest.mark.parametrize(
@@ -341,24 +387,27 @@ async def test_mcp_tasks_result_raises_for_protocol_failure_and_cancellation(
     expected_code: int,
     expected_message: str,
 ) -> None:
-    """_handle_tasks_result raises JSONRPCException on protocol errors without result and cancellations."""
+    """tasks/result returns JSON-RPC errors on protocol errors without result and cancellations."""
     core = MCPCore()
     owner = AgentContext(identity=CallerIdentity(user_id="ana"))
     owner_id = core.caller_owner(owner)
-    task = await core.task_store.create("job", owner_id)
-    if mode == "protocol_error":
-        await core.task_store.fail(task.task_id, {"code": INVALID_PARAMS, "message": "bad args", "data": {"k": 1}})
-    elif mode == "protocol_error_missing_code":
-        await core.task_store.fail(task.task_id, {})
-    else:
-        await core.task_store.cancel(task.task_id, owner_id, "stopped by user")
+    try:
+        task = await core.task_store.create("job", owner_id)
+        if mode == "protocol_error":
+            await core.task_store.fail(task.task_id, {"code": INVALID_PARAMS, "message": "bad args", "data": {"k": 1}})
+        elif mode == "protocol_error_missing_code":
+            await core.task_store.fail(task.task_id, {})
+        else:
+            await core.task_store.cancel(task.task_id, owner_id, "stopped by user")
 
-    with pytest.raises(JSONRPCException) as exc_info:
-        await core._handle_tasks_result({"taskId": task.task_id}, owner)
-    assert exc_info.value.error.code == expected_code
-    assert exc_info.value.error.message == expected_message
-    if mode == "protocol_error":
-        assert exc_info.value.error.data == {"k": 1}
+        response = await rpc_payload(core, "tasks/result", {"taskId": task.task_id}, context=owner)
+        error = response["error"]
+        assert error["code"] == expected_code
+        assert error["message"] == expected_message
+        if mode == "protocol_error":
+            assert error["data"] == {"k": 1}
+    finally:
+        await core.aclose()
 
 
 @pytest.mark.parametrize(
@@ -383,7 +432,6 @@ async def test_mcp_run_task_tool_is_error_mapping(
         metadata={"mcp_stateless_mode": stateless_mode},
     )
     owner_id = core.caller_owner(owner)
-    task = await core.task_store.create("flaky", owner_id)
 
     @tool(name="flaky")
     async def flaky() -> ToolCallOutput:
@@ -391,21 +439,29 @@ async def test_mcp_run_task_tool_is_error_mapping(
             raise RuntimeError("boom")
         return ToolCallOutput(content=(TextContent(text="domain error"),), isError=True)
 
-    await core._run_task_tool(task.task_id, flaky, {}, owner)
-    record = await core.task_store.get(task.task_id, owner_id)
-    assert record.status == expected_status
-    assert record.result is not None
-    assert record.result["isError"] is True
-    assert record.result["content"][0]["text"] == expected_text
-    if expected_status == "failed":
-        assert record.error == {"code": INTERNAL_ERROR, "message": expected_text}
-    else:
-        assert record.error is None
+    try:
+        task = await core.start_tool_task(flaky, {}, owner)
+        await core.task_store.wait_for_result(task.task_id, owner_id=owner_id, timeout_s=2.0)
+        record = await core.task_store.get(task.task_id, owner_id)
+        assert record.status == expected_status
+        assert record.result is not None
+        assert record.result["isError"] is True
+        assert record.result["content"][0]["text"] == expected_text
+        if expected_status == "failed":
+            assert record.error == {"code": INTERNAL_ERROR, "message": expected_text}
+        else:
+            assert record.error is None
 
-    output = await core._handle_tasks_result({"taskId": task.task_id}, owner)
-    assert output["isError"] is True
-    assert output["content"][0]["text"] == expected_text
-    assert output["_meta"]["io.modelcontextprotocol/related-task"] == {"taskId": task.task_id}
+        rpc_response = await rpc_payload(core, "tasks/result", {"taskId": task.task_id}, context=owner)
+        if stateless_mode:
+            assert rpc_response["error"]["code"] == METHOD_NOT_FOUND
+        else:
+            output = rpc_response["result"]
+            assert output["isError"] is True
+            assert output["content"][0]["text"] == expected_text
+            assert output["_meta"]["io.modelcontextprotocol/related-task"] == {"taskId": task.task_id}
+    finally:
+        await core.aclose()
 
 
 async def test_mcp_task_store_wait_for_result_skips_input_required_and_supports_no_timeout() -> None:
@@ -417,18 +473,24 @@ async def test_mcp_task_store_wait_for_result_skips_input_required_and_supports_
     stopped = await store.wait_for_result(task.task_id, "alice", timeout_s=1.0, stop_on_input_required=True)
     assert stopped.status == "input_required"
 
-    async def complete_after_resume() -> None:
-        await asyncio.sleep(0.02)
-        await store.submit_input(task.task_id, "alice", {"code": "1234"})
-        await asyncio.sleep(0.02)
-        await store.complete(task.task_id, {"content": [{"type": "text", "text": "finished"}]})
-
     waiter = asyncio.create_task(
         store.wait_for_result(task.task_id, "alice", timeout_s=None, stop_on_input_required=False)
     )
-    completer = asyncio.create_task(complete_after_resume())
-    final = await asyncio.wait_for(waiter, timeout=2.0)
-    await completer
+    try:
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        await store.submit_input(task.task_id, "alice", {"code": "1234"})
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        await store.complete(task.task_id, {"content": [{"type": "text", "text": "finished"}]})
+        final = await asyncio.wait_for(waiter, timeout=2.0)
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiter
     assert final.status == "completed"
     assert final.result == {"content": [{"type": "text", "text": "finished"}]}
 
@@ -441,12 +503,14 @@ async def test_mcp_task_store_wait_for_result_skips_input_required_and_supports_
 
 
 @pytest.mark.parametrize("cancel_mode", ["store_cancelled", "token_cancelled"])
-async def test_mcp_run_task_tool_skips_when_already_cancelled(cancel_mode: str) -> None:
-    """_run_task_tool skips invoking the tool when the stored task or token is already cancelled."""
+async def test_mcp_run_task_tool_skips_when_already_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_mode: str,
+) -> None:
+    """start_tool_task skips invoking the tool when the stored task or execution token is cancelled."""
     core = MCPCore()
     owner = AgentContext(identity=CallerIdentity(user_id="ana"))
     owner_id = core.caller_owner(owner)
-    task = await core.task_store.create("guarded", owner_id)
     called = False
 
     @tool(name="guarded")
@@ -456,14 +520,27 @@ async def test_mcp_run_task_tool_skips_when_already_cancelled(cancel_mode: str) 
         return "ran"
 
     if cancel_mode == "store_cancelled":
-        await core.task_store.cancel(task.task_id, owner_id, "pre-cancelled")
-    else:
-        owner.cancellation_token.cancel("pre-cancelled")
+        original_create = core.task_store.create
 
-    await core._run_task_tool(task.task_id, guarded, {}, owner)
-    assert called is False
-    record = await core.task_store.get(task.task_id, owner_id)
-    assert record.status == ("cancelled" if cancel_mode == "store_cancelled" else "working")
+        async def _create_cancelled(*args: Any, **kwargs: Any) -> TaskRecord:
+            created = await original_create(*args, **kwargs)
+            return await core.task_store.cancel(created.task_id, owner_id, "pre-cancelled")
+
+        monkeypatch.setattr(core.task_store, "create", _create_cancelled)
+    else:
+        forked = owner.fork()
+        forked.cancellation_token.cancel("pre-cancelled")
+        monkeypatch.setattr(owner, "fork", lambda: forked)
+
+    try:
+        task = await core.start_tool_task(guarded, {}, owner)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert called is False
+        record = await core.task_store.get(task.task_id, owner_id)
+        assert record.status == ("cancelled" if cancel_mode == "store_cancelled" else "working")
+    finally:
+        await core.aclose()
 
 
 async def test_mcp_task_store_fail_stores_optional_result() -> None:

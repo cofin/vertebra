@@ -584,8 +584,46 @@ def test_tokeninfo_identity_source_constructor_defaults_and_verifier_passthrough
         client=StubRequester(lambda *_: HttpResponse(401, content=b"{}")),
         sync_client=SyncStubRequester(lambda *_: HttpResponse(401, content=b"{}")),
     )
-    wrapped = TokenInfoIdentitySource(explicit_verifier)
+    wrapped = TokenInfoIdentitySource(explicit_verifier, tenant_claim="org_id", roles_claim="groups")
     assert wrapped.verifier is explicit_verifier
+    assert wrapped.tenant_claim == "org_id"
+    assert wrapped.roles_claim == "groups"
+
+
+def test_tokeninfo_identity_source_rejects_empty_endpoint() -> None:
+    """TokenInfoIdentitySource passes an empty endpoint through so TokenInfoVerifier fails closed."""
+    with pytest.raises(ValueError, match="Invalid OAuth URL"):
+        TokenInfoIdentitySource(endpoint="")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"endpoint": "https://auth.example.com/tokeninfo"}, id="endpoint"),
+        pytest.param({"endpoint": None}, id="endpoint-none"),
+        pytest.param({"audience": "client-aud"}, id="audience"),
+        pytest.param({"issuer": "https://issuer.example.com"}, id="issuer"),
+        pytest.param({"required_scopes": ()}, id="required-scopes"),
+        pytest.param({"require_email_verified": False}, id="require-email-verified"),
+        pytest.param({"use_bearer_header": False}, id="use-bearer-header"),
+        pytest.param({"ttl_seconds": 60.0}, id="ttl-seconds"),
+        pytest.param({"max_cache_entries": 1024}, id="max-cache-entries"),
+        pytest.param({"allow_insecure_localhost": False}, id="allow-insecure-localhost"),
+        pytest.param({"client": StubRequester(lambda *_: HttpResponse(401, content=b"{}"))}, id="client"),
+        pytest.param({"sync_client": SyncStubRequester(lambda *_: HttpResponse(401, content=b"{}"))}, id="sync-client"),
+        pytest.param({"dns_resolver": lambda _host: ("93.184.216.34",)}, id="dns-resolver"),
+        pytest.param({"clock": time.time}, id="clock"),
+    ],
+)
+def test_tokeninfo_identity_source_rejects_verifier_with_verifier_kwargs(kwargs: dict[str, Any]) -> None:
+    """TokenInfoIdentitySource rejects combining an explicit verifier with verifier-construction kwargs."""
+    explicit_verifier = TokenInfoVerifier(
+        endpoint="https://auth.example.com/tokeninfo",
+        client=StubRequester(lambda *_: HttpResponse(401, content=b"{}")),
+        sync_client=SyncStubRequester(lambda *_: HttpResponse(401, content=b"{}")),
+    )
+    with pytest.raises(ValueError, match="either verifier or verifier options"):
+        TokenInfoIdentitySource(explicit_verifier, **kwargs)
 
 
 @pytest.mark.parametrize(

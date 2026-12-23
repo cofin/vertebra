@@ -138,8 +138,12 @@ class ToolHandlers(CoreBase):
                 result = await projection if inspect.isawaitable(projection) else projection
         return result
 
+    def _client_supports_a2ui(self, context: AgentContext) -> bool:
+        del context
+        return False
+
     async def _handle_tools_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
-        """List registered tools with JSON-RPC cursor pagination and visibility filtering."""
+        """List registered tools with cursor pagination, visibility filtering, and per-peer UI/A2UI metadata."""
         cursor = params.get("cursor") if params is not None else None
         specs = self.registry.list_specs(exposure="mcp")
         scopes = self._catalog_scopes(params, context)
@@ -150,6 +154,7 @@ class ToolHandlers(CoreBase):
         ]
         page = paginate_sequence(specs, cursor=cursor, page_size=50)
         supported_ui = self._client_supports_ui(context)
+        supported_a2ui = self._client_supports_a2ui(context)
         bindings = self._active_tool_bindings(context)
         default_version = (
             MCP_PROTOCOL_VERSION if context.metadata.get("mcp_stateless_mode") else MCP_SESSION_PROTOCOL_VERSION
@@ -158,7 +163,11 @@ class ToolHandlers(CoreBase):
         emit_task_support = protocol_version == MCP_SESSION_PROTOCOL_VERSION
         tool_dicts: list[dict[str, Any]] = []
         for spec in page.items:
-            item = self.registry.project_mcp_tool(spec, apps_enabled=supported_ui)
+            item = (
+                self.registry.project_mcp_tool(spec, apps_enabled=supported_ui, a2ui_enabled=True)
+                if supported_a2ui
+                else self.registry.project_mcp_tool(spec, apps_enabled=supported_ui)
+            )
             needs_task_support = emit_task_support and spec.task_support is not None
             if scopes or bindings or spec.icons or needs_task_support:
                 item = dict(item)
@@ -261,6 +270,27 @@ class ToolHandlers(CoreBase):
                 )
         return confirmed, None
 
+    async def _start_promoted_session_task(
+        self,
+        target_tool: "Tool",
+        arguments: dict[str, Any],
+        caller: AgentContext | None,
+        *,
+        ttl_ms: int | None = None,
+        confirmed: bool = False,
+        confirmed_action: str | None = None,
+        frozen_meta: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        task_caller = self._context_with_continuation(
+            caller,
+            None,
+            confirmed=confirmed,
+            confirmed_action=confirmed_action,
+            meta=frozen_meta,
+        )
+        task = await self.start_tool_task(target_tool, arguments, task_caller, ttl_ms=ttl_ms)
+        return self._with_meta("tools/call", {"task": TaskHandlers._task_to_dict(task)}, context=caller)
+
     async def _maybe_promote_tool_task(
         self,
         target_tool: "Tool",
@@ -323,19 +353,15 @@ class ToolHandlers(CoreBase):
                             JSONRPCError(code=INVALID_PARAMS, message="task.ttl must be a positive integer")
                         )
                     ttl_ms = raw_ttl
-                task_caller = (
-                    self._context_with_continuation(
-                        caller,
-                        None,
-                        confirmed=confirmed,
-                        confirmed_action=confirmed_action,
-                        meta=frozen_meta,
-                    )
-                    if caller is not None
-                    else None
+                return await self._start_promoted_session_task(
+                    target_tool,
+                    arguments,
+                    caller,
+                    ttl_ms=ttl_ms,
+                    confirmed=confirmed,
+                    confirmed_action=confirmed_action,
+                    frozen_meta=frozen_meta,
                 )
-                task = await self.start_tool_task(target_tool, arguments, task_caller, ttl_ms=ttl_ms)
-                return self._with_meta("tools/call", {"task": TaskHandlers._task_to_dict(task)}, context=caller)
 
             if isinstance(meta, Mapping) and meta.get("io.modelcontextprotocol/task"):
                 if spec.task_support == "forbidden":
@@ -346,15 +372,14 @@ class ToolHandlers(CoreBase):
                         )
                     )
                 if self._session_tasks_admitted(caller):
-                    task_caller = self._context_with_continuation(
+                    return await self._start_promoted_session_task(
+                        target_tool,
+                        arguments,
                         caller,
-                        None,
                         confirmed=confirmed,
                         confirmed_action=confirmed_action,
-                        meta=frozen_meta,
+                        frozen_meta=frozen_meta,
                     )
-                    task = await self.start_tool_task(target_tool, arguments, task_caller)
-                    return self._with_meta("tools/call", {"task": TaskHandlers._task_to_dict(task)}, context=caller)
 
             if spec.task_support == "required":
                 raise JSONRPCException(

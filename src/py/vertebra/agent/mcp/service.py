@@ -904,52 +904,6 @@ class MCPCore(
             return None
         return (base_key, self._client_supports_a2ui(context))
 
-    async def _handle_tools_list(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
-        """List registered tools projecting SEP-1865 and A2UI metadata independently per peer."""
-        cursor = params.get("cursor") if params is not None else None
-        specs = self.registry.list_specs(exposure="mcp")
-        scopes = self._catalog_scopes(params, context)
-        specs = [
-            spec
-            for spec in specs
-            if self._mcp_tool_visible(spec, context) and all(spec.name in scope.tools for scope in scopes)
-        ]
-        page = paginate_sequence(specs, cursor=cursor, page_size=50)
-        supported_ui = self._client_supports_ui(context)
-        supported_a2ui = self._client_supports_a2ui(context)
-        bindings = self._active_tool_bindings(context)
-        default_version = (
-            MCP_PROTOCOL_VERSION if context.metadata.get("mcp_stateless_mode") else MCP_SESSION_PROTOCOL_VERSION
-        )
-        protocol_version = str(context.metadata.get("mcp_protocol_version", default_version))
-        emit_task_support = protocol_version == MCP_SESSION_PROTOCOL_VERSION
-        tool_dicts: list[dict[str, Any]] = []
-        for spec in page.items:
-            item = (
-                self.registry.project_mcp_tool(spec, apps_enabled=supported_ui, a2ui_enabled=True)
-                if supported_a2ui
-                else self.registry.project_mcp_tool(spec, apps_enabled=supported_ui)
-            )
-            needs_task_support = emit_task_support and spec.task_support is not None
-            if scopes or bindings or spec.icons or needs_task_support:
-                item = dict(item)
-            if needs_task_support:
-                item["execution"] = {"taskSupport": spec.task_support}
-            if spec.icons and "icons" not in item:
-                item["icons"] = [icon.to_mcp_dict() for icon in spec.icons]
-            for scoped in scopes:
-                if (description := scoped.tools.get(spec.name)) is not None:
-                    item["description"] = description
-            for binding in bindings:
-                if binding.project_tool is not None:
-                    item = binding.project_tool(item, context)
-            tool_dicts.append(item)
-
-        res: dict[str, Any] = {"tools": tool_dicts}
-        if page.next_cursor is not None:
-            res["nextCursor"] = page.next_cursor
-        return self._with_meta("tools/list", res, cacheable=True, context=context)
-
     async def _route_tools_call(self, params: dict[str, Any] | None, context: AgentContext) -> dict[str, Any]:
         """Enforce reserved ``a2ui_*`` gates and extract ``rendererDataModel`` without adding dispatch stack depth."""
         effective_params, cleanup = self._prepare_a2ui_tool_call(params, context, exposure="mcp")

@@ -70,6 +70,7 @@ AGENT_PRINCIPAL_PREFIXES: Final[tuple[str, ...]] = (
 _DEFAULT_MAX_ASSERTION_BYTES: Final[int] = 16_384
 _DEFAULT_MAX_JWKS_BYTES: Final[int] = 1_048_576
 _DEFAULT_MAX_LIFETIME_SECONDS: Final[int] = 600
+_UNSET: Final[Any] = object()
 _SPIFFE_TRUST_DOMAIN_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9._-]{1,255}$")
 _SPIFFE_SEGMENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -667,44 +668,65 @@ class TokenInfoIdentitySource:
         self,
         verifier: "TokenInfoVerifier | None" = None,
         *,
-        endpoint: str | None = None,
-        audience: str | Sequence[str] | None = None,
-        issuer: str | None = None,
-        required_scopes: Sequence[str] = (),
-        require_email_verified: bool = False,
-        use_bearer_header: bool = False,
-        ttl_seconds: float = 60.0,
-        max_cache_entries: int = 1024,
-        allow_insecure_localhost: bool = False,
-        client: "AsyncHttpRequester | None" = None,
-        sync_client: "SyncHttpRequester | None" = None,
-        dns_resolver: Callable[[str], Sequence[str]] | None = None,
-        clock: Callable[[], float] = time.time,
+        endpoint: str | None = _UNSET,
+        audience: str | Sequence[str] | None = _UNSET,
+        issuer: str | None = _UNSET,
+        required_scopes: Sequence[str] = _UNSET,
+        require_email_verified: bool = _UNSET,
+        use_bearer_header: bool = _UNSET,
+        ttl_seconds: float = _UNSET,
+        max_cache_entries: int = _UNSET,
+        allow_insecure_localhost: bool = _UNSET,
+        client: "AsyncHttpRequester | None" = _UNSET,
+        sync_client: "SyncHttpRequester | None" = _UNSET,
+        dns_resolver: Callable[[str], Sequence[str]] | None = _UNSET,
+        clock: Callable[[], float] = _UNSET,
         tenant_claim: str = "tenant_id",
         roles_claim: str = "roles",
     ) -> None:
+        verifier_args: tuple[Any, ...] = (
+            endpoint,
+            audience,
+            issuer,
+            required_scopes,
+            require_email_verified,
+            use_bearer_header,
+            ttl_seconds,
+            max_cache_entries,
+            allow_insecure_localhost,
+            client,
+            sync_client,
+            dns_resolver,
+            clock,
+        )
         self.verifier: TokenInfoVerifier
         if verifier is not None:
+            if any(value is not _UNSET for value in verifier_args):
+                msg = "TokenInfoIdentitySource accepts either verifier or verifier options, not both"
+                raise ValueError(msg)
             self.verifier = verifier
         else:
             verifiers_mod = ensure_module(
                 "vertebra.agent.mcp.oauth_proxy.verifiers",
                 package="vertebra-server",
             )
+            resolved_endpoint = None if endpoint is _UNSET else endpoint
             self.verifier = verifiers_mod.TokenInfoVerifier(
-                endpoint=endpoint or verifiers_mod.DEFAULT_GOOGLE_TOKENINFO_ENDPOINT,
-                audience=audience,
-                issuer=issuer,
-                required_scopes=required_scopes,
-                require_email_verified=require_email_verified,
-                use_bearer_header=use_bearer_header,
-                ttl_seconds=ttl_seconds,
-                max_cache_entries=max_cache_entries,
-                allow_insecure_localhost=allow_insecure_localhost,
-                client=client,
-                sync_client=sync_client,
-                dns_resolver=dns_resolver,
-                clock=clock,
+                endpoint=verifiers_mod.DEFAULT_GOOGLE_TOKENINFO_ENDPOINT
+                if resolved_endpoint is None
+                else resolved_endpoint,
+                audience=None if audience is _UNSET else audience,
+                issuer=None if issuer is _UNSET else issuer,
+                required_scopes=() if required_scopes is _UNSET else required_scopes,
+                require_email_verified=False if require_email_verified is _UNSET else require_email_verified,
+                use_bearer_header=False if use_bearer_header is _UNSET else use_bearer_header,
+                ttl_seconds=60.0 if ttl_seconds is _UNSET else ttl_seconds,
+                max_cache_entries=1024 if max_cache_entries is _UNSET else max_cache_entries,
+                allow_insecure_localhost=False if allow_insecure_localhost is _UNSET else allow_insecure_localhost,
+                client=None if client is _UNSET else client,
+                sync_client=None if sync_client is _UNSET else sync_client,
+                dns_resolver=None if dns_resolver is _UNSET else dns_resolver,
+                clock=time.time if clock is _UNSET else clock,
             )
         self.tenant_claim = tenant_claim
         self.roles_claim = roles_claim

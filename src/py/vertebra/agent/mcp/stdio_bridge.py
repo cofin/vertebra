@@ -653,6 +653,43 @@ class _StdioRelay:
         else:
             await self._emit_rpc_response(resp.body, method_name, req_id)
 
+    async def _relay_async_post(
+        self,
+        payload: bytes,
+        frame: dict[str, Any] | None,
+        req_protocol_version: str | None,
+        extra_headers: dict[str, str],
+        method_name: str,
+        req_id: str | int,
+        scope: CancelScope,
+        session_tg: TaskGroup,
+    ) -> None:
+        try:
+            async with scope:
+                if scope.cancel_called:
+                    return
+                resp = await self._send_with_auth_retry(
+                    method="POST",
+                    payload=payload,
+                    frame=frame,
+                    protocol_version=req_protocol_version,
+                    extra_headers=extra_headers,
+                )
+                if resp.status == 401:
+                    await self._emit_line(
+                        self._build_jsonrpc_error_frame(req_id, -32001, "Bridge authentication failed (HTTP 401)")
+                    )
+                    return
+                await self._dispatch_response(resp, method_name, req_id, session_tg)
+        except ValueError:
+            await self._emit_line(self._build_jsonrpc_error_frame(req_id, -32600, "Invalid MCP SSE response"))
+        except _TRANSPORT_ERRORS as exc:
+            await self._emit_line(
+                self._build_jsonrpc_error_frame(req_id, -32603, f"MCP request failed: {type(exc).__name__}")
+            )
+        finally:
+            self._active_posts.pop(req_id, None)
+
     async def _handle_input_line(self, raw_text: str, session_tg: TaskGroup) -> None:
         stripped = raw_text.strip()
         if not stripped:
@@ -682,6 +719,27 @@ class _StdioRelay:
         if prepared is None:
             return
         payload, req_protocol_version, extra_headers = prepared
+
+        if (
+            method_name == "tasks/result"
+            and isinstance(req_id, (str, int))
+            and not isinstance(req_id, bool)
+            and req_id not in self._active_posts
+        ):
+            scope = CancelScope()
+            self._active_posts[req_id] = scope
+            session_tg.start_soon(
+                self._relay_async_post,
+                payload,
+                frame,
+                req_protocol_version,
+                extra_headers,
+                method_name,
+                req_id,
+                scope,
+                session_tg,
+            )
+            return
 
         resp = await self._send_with_auth_retry(
             method="POST",

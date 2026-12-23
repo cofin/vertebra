@@ -166,7 +166,7 @@ _SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "static", "tauri", "back
     "--compression-level",
     type=int,
     default=None,
-    help="Compression level for onefile payloads (gzip: 1-9, zstd: 1-22)",
+    help="Compression level for onefile payloads (gzip: 1-9, zstd: 1-19)",
 )
 @click.option(
     "--python-size",

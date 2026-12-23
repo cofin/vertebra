@@ -3145,21 +3145,38 @@ async def test_tokeninfo_verifier_ssrf_blocks_private_and_local_endpoints(
     assert sync_transport.requests == []
 
 
-async def test_tokeninfo_verifier_transport_errors_and_sync_async_resolver_guard() -> None:
-    """Transport errors raise redacted MCPAuthError and sync mode rejects awaitable DNS resolvers."""
+async def test_tokeninfo_verifier_transport_errors_and_sync_async_resolver_guard(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Transport errors and DNS failures log warnings, raise redacted MCPAuthError, and reject async DNS in sync mode."""
 
     def boom(_req: _CapturedRequest) -> HttpResponse:
         raise RuntimeError("network-detail-placeholder")
+
+    def dns_boom(_host: str) -> tuple[str, ...]:
+        raise RuntimeError("dns-detail-placeholder")
 
     verifier = TokenInfoVerifier(
         client=_MockTransport(boom),
         sync_client=_MockSyncTransport(boom),
         clock=_Clock(),
     )
-    with pytest.raises(MCPAuthError, match="request failed"):
-        await verifier.verify_token("test-opaque-token-placeholder")
-    with pytest.raises(MCPAuthError, match="request failed"):
-        verifier.verify_token_sync("test-opaque-token-placeholder")
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(MCPAuthError, match="request failed"):
+            await verifier.verify_token("mock-oauth-token")
+        with pytest.raises(MCPAuthError, match="request failed"):
+            verifier.verify_token_sync("mock-oauth-token")
+    assert sum(1 for record in caplog.records if record.levelno == logging.WARNING) == 2
+
+    caplog.clear()
+    failing_dns_verifier = TokenInfoVerifier(
+        sync_client=_MockSyncTransport(lambda _req: _json_reply(200, {"sub": "u1", "exp": int(NOW + 60)})),
+        dns_resolver=dns_boom,
+        clock=_Clock(),
+    )
+    with caplog.at_level(logging.WARNING), pytest.raises(MCPAuthError, match="DNS resolution failed"):
+        failing_dns_verifier.verify_token_sync("mock-oauth-token")
+    assert sum(1 for record in caplog.records if record.levelno == logging.WARNING) == 1
 
     async def async_dns(_host: str) -> tuple[str, ...]:
         return ("93.184.216.34",)
@@ -3170,7 +3187,74 @@ async def test_tokeninfo_verifier_transport_errors_and_sync_async_resolver_guard
         clock=_Clock(),
     )
     with pytest.raises(MCPAuthError, match="synchronous"):
-        sync_resolver_guard.verify_token_sync("test-opaque-token-placeholder")
+        sync_resolver_guard.verify_token_sync("mock-oauth-token")
+
+
+@pytest.mark.parametrize("mode", ["async", "sync"])
+async def test_tokeninfo_verifier_rejects_oversized_int_exp_with_mcp_auth_error(mode: str) -> None:
+    """Oversized integer exp values raise MCPAuthError instead of leaking OverflowError."""
+    raw_body = f'{{"sub":"u1","exp":{10**400},"aud":"expected-aud","iss":"https://issuer.example"}}'.encode()
+    response = HttpResponse(200, [("Content-Type", "application/json")], raw_body)
+    verifier = TokenInfoVerifier(
+        audience="expected-aud",
+        issuer="https://issuer.example",
+        client=_MockTransport(lambda _req: response),
+        sync_client=_MockSyncTransport(lambda _req: response),
+        clock=_Clock(),
+    )
+    with pytest.raises(MCPAuthError, match="invalid exp"):
+        if mode == "async":
+            await verifier.verify_token("mock-oauth-token")
+        else:
+            verifier.verify_token_sync("mock-oauth-token")
+
+
+@pytest.mark.parametrize(
+    ("expiry_fields", "expected_exp", "expected_type"),
+    [
+        pytest.param({"exp": str(int(NOW + 120))}, int(NOW + 120), int, id="string-integer-exp"),
+        pytest.param({"exp": str(NOW + 0.5)}, NOW + 0.5, float, id="string-subsecond-exp"),
+        pytest.param({"expires_in": 0.5}, NOW + 0.5, float, id="float-subsecond-expires-in"),
+        pytest.param({"expires_in": 120}, int(NOW + 120), int, id="integer-expires-in"),
+    ],
+)
+async def test_tokeninfo_verifier_normalizes_exp_without_truncating_subsecond_values(
+    expiry_fields: dict[str, Any],
+    expected_exp: int | float,
+    expected_type: type[int] | type[float],
+) -> None:
+    """TokenInfoVerifier normalizes integer exp values to int and preserves fractional sub-second timestamps."""
+    verifier = TokenInfoVerifier(
+        client=_MockTransport(lambda _req: _json_reply(200, {"sub": "u1", **expiry_fields})),
+        clock=_Clock(),
+    )
+    principal = await verifier.verify_token("mock-oauth-token")
+    assert principal.claims["exp"] == expected_exp
+    assert type(principal.claims["exp"]) is expected_type
+
+
+def test_tokeninfo_verifier_initializes_sync_client_flags_once() -> None:
+    """TokenInfoVerifier computes native sync client SSRF flags during __init__."""
+    default_verifier = TokenInfoVerifier()
+    assert default_verifier._uses_native_sync_client is True
+    assert default_verifier._native_public_sync_client is True
+
+    localhost_verifier = TokenInfoVerifier(allow_insecure_localhost=True)
+    assert localhost_verifier._uses_native_sync_client is True
+    assert localhost_verifier._native_public_sync_client is False
+
+    custom_sync = _MockSyncTransport(lambda _req: _json_reply(200, {"sub": "u1", "exp": int(NOW + 60)}))
+    custom_verifier = TokenInfoVerifier(sync_client=custom_sync)
+    assert custom_verifier._uses_native_sync_client is False
+    assert custom_verifier._native_public_sync_client is False
+
+    native_sync = SyncHttpClient(follow_redirects=False)
+    try:
+        native_verifier = TokenInfoVerifier(sync_client=native_sync)
+        assert native_verifier._uses_native_sync_client is True
+        assert native_verifier._native_public_sync_client is False
+    finally:
+        native_sync.close()
 
 
 async def test_tokeninfo_verifier_lru_cache_ttl_zero_and_invalidation() -> None:

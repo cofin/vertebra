@@ -61,7 +61,6 @@ from vertebra.agent.mcp import (
     mcp_tool,
 )
 from vertebra.agent.mcp._core.base import CONFIRMED_ACTION_CONTEXT_KEY
-from vertebra.agent.mcp._core.tools import ToolHandlers
 from vertebra.agent.mcp.client import MCPStreamableHttpClient
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCP_SESSION_PROTOCOL_VERSION
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
@@ -1770,19 +1769,65 @@ async def test_tools_list_execution_task_support_by_protocol_version(
         }
     )
     try:
-        core_listing = await core._handle_tools_list(None, context)
-        mixin_listing = await ToolHandlers._handle_tools_list(core, None, context)
-        for listing in (core_listing, mixin_listing):
-            by_name = {item["name"]: item for item in listing["tools"]}
-            for name, mode in task_modes.items():
-                if expect_execution and mode is not None:
-                    assert by_name[name]["execution"] == {"taskSupport": mode}
-                else:
-                    assert "execution" not in by_name[name]
+        raw = await core.handle_payload(
+            encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            context=context,
+        )
+        assert raw is not None
+        listing = decode_json(raw)["result"]
+        by_name = {item["name"]: item for item in listing["tools"]}
+        for name, mode in task_modes.items():
+            if expect_execution and mode is not None:
+                assert by_name[name]["execution"] == {"taskSupport": mode}
+            else:
+                assert "execution" not in by_name[name]
         for name in task_modes:
             spec = core.registry.get_spec(name)
             assert spec is not None
             assert "execution" not in core.registry.project_mcp_tool(spec, apps_enabled=False)
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.parametrize(
+    "task_request",
+    [
+        {"task": {"ttl": 5_000}},
+        {"_meta": {"io.modelcontextprotocol/task": True}},
+    ],
+    ids=["params-task", "legacy-meta"],
+)
+async def test_tools_call_task_promotion_preserves_meta_when_context_is_none(
+    task_request: dict[str, Any],
+) -> None:
+    """Promoting a tool task with context=None preserves frozen request _meta for the task execution."""
+    core = MCPCore(MCPConfig())
+    observed: list[Any] = []
+
+    @tool(name="meta_task", task_support="optional")
+    async def meta_task(context: AgentContext) -> str:
+        observed.append(context.meta)
+        return str(context.meta["trace"]) if context.meta is not None else "missing"
+
+    core.registry.register_tool(meta_task)
+    base_meta = dict(task_request.get("_meta", {}))
+    params: dict[str, Any] = {
+        "name": "meta_task",
+        "arguments": {},
+        "_meta": {**base_meta, "trace": "anon-trace"},
+    }
+    if "task" in task_request:
+        params["task"] = task_request["task"]
+    try:
+        res = await core.handle_tool_call(params, context=None)
+        task_id = res["task"]["taskId"]
+        completed = await core.task_store.wait_for_result(task_id, owner_id=None, timeout_s=2)
+        assert completed.status == "completed"
+        assert completed.result is not None
+        assert completed.result["content"][0]["text"] == "anon-trace"
+        assert len(observed) == 1
+        assert isinstance(observed[0], FrozenDict)
+        assert observed[0]["trace"] == "anon-trace"
     finally:
         await core.aclose()
 

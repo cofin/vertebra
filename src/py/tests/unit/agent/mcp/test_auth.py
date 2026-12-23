@@ -984,6 +984,52 @@ async def test_mcp_auth_policy_accepts_tokeninfo_and_caches_userinfo_without_exp
 
 
 @pytest.mark.parametrize(
+    "expiry_fields",
+    [
+        pytest.param({"exp": str(NOW + 120)}, id="string-integer-exp"),
+        pytest.param({"exp": str(NOW + 0.5)}, id="string-subsecond-exp"),
+        pytest.param({"expires_in": 0.5}, id="float-subsecond-expires-in"),
+        pytest.param({"expires_in": "0.5"}, id="string-subsecond-expires-in"),
+    ],
+)
+async def test_mcp_auth_policy_accepts_tokeninfo_string_and_subsecond_exp(
+    expiry_fields: dict[str, Any],
+) -> None:
+    """MCPAuthPolicy authorizes TokenInfoVerifier responses with string or sub-second expiry claims."""
+    clock = Clock()
+    client_id = "client-123.apps.googleusercontent.com"
+    opaque_token = "mock-oauth-token"
+
+    def tokeninfo_handler(_request: _Request) -> HttpResponse:
+        return _reply(
+            200,
+            json={
+                "sub": "user-tokeninfo",
+                "aud": client_id,
+                "scope": "mcp:read",
+                **expiry_fields,
+            },
+        )
+
+    verifier = TokenInfoVerifier(
+        audience=client_id,
+        client=_Transport(tokeninfo_handler),
+        dns_resolver=lambda _host: ("93.184.216.34",),
+        clock=clock,
+    )
+    policy = MCPAuthPolicy(
+        resource=RESOURCE,
+        metadata=server_metadata(),
+        verify_access=verifier,
+        scopes=("mcp:read",),
+        clock=clock,
+    )
+    identity = await policy.authorize(bearer(opaque_token))
+    assert isinstance(identity, CallerIdentity)
+    assert identity.user_id == "user-tokeninfo"
+
+
+@pytest.mark.parametrize(
     ("claims", "sub", "audiences", "verifier_issuer", "use_bearer_header", "expected_ok"),
     [
         pytest.param(

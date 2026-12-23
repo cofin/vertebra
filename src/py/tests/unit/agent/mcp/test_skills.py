@@ -65,6 +65,7 @@ from vertebra.agent.mcp.protocol import CLIENT_CAPABILITIES_META, stateless_requ
 from vertebra.agent.mcp.routes import build_well_known_mcp_document
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore
 from vertebra.agent.mcp.skills import (
+    _EXPORT_SOURCE_MAX_SKILL_MD_BYTES,
     SKILL_EXPORT_MAX_ARCHIVE_BYTES,
     SKILL_EXPORT_MAX_DESCRIPTION_LEN,
     SKILL_EXPORT_MAX_FILES,
@@ -2074,6 +2075,11 @@ def test_export_skill_zips_source_types_and_output_file_error(tmp_path: Path) ->
     with pytest.raises(ValueError, match="not a directory"):
         export_skill_zips(sync_source, output_file)
 
+    dangling_output = tmp_path / "dangling_out"
+    dangling_output.symlink_to(tmp_path / "missing_dir")
+    with pytest.raises(ValueError, match="not a directory"):
+        export_skill_zips(sync_source, dangling_output)
+
 
 @pytest.mark.parametrize(
     "bad_name",
@@ -2272,4 +2278,56 @@ def test_export_skill_zips_detects_digest_mismatch_on_disk(tmp_path: Path) -> No
     out_dir = tmp_path / "out"
     with pytest.raises(ValueError, match="Digest mismatch"):
         export_skill_zips(catalog, out_dir)
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize("with_symlinks", [False, True], ids=["plain", "with-symlinks"])
+def test_skill_walkers_prune_excluded_categories_and_nested_skills_uniformly(
+    tmp_path: Path,
+    with_symlinks: bool,
+) -> None:
+    """FilesystemSkillSource and export_skill_zips visit the same directories and skip excluded subtrees."""
+    skills_root = tmp_path / "skills"
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+
+    _write_disk_skill(skills_root / "keep-cat", "keep-skill")
+    outer_dir = _write_disk_skill(skills_root / "keep-cat", "outer-skill")
+    _write_disk_skill(outer_dir / "examples", "inner-skill")
+    nested_excluded = _write_disk_skill(skills_root / "skip-cat", "nested-skill")
+    skip_dir = _write_disk_skill(skills_root / "keep-cat", "skip-dir")
+    skip_fm_dir = _write_disk_skill(skills_root / "keep-cat", "skip-fm-dir", name="skip-fm")
+    _write_disk_skill(skip_fm_dir / "nested", "deep-skill")
+
+    if with_symlinks:
+        (nested_excluded / "secret.txt").symlink_to(outside)
+        (skip_dir / "secret.txt").symlink_to(outside)
+        (skip_fm_dir / "nested" / "secret.txt").symlink_to(outside)
+
+    excludes = ("skip-cat", "skip-dir", "skip-fm")
+    fs_source = FilesystemSkillSource([skills_root], exclude_skills=excludes)
+    loaded_names = sorted(skill.name for skill in fs_source.load_skills())
+    assert loaded_names == ["inner-skill", "keep-skill", "outer-skill"]
+
+    out_dir = tmp_path / "out"
+    result = export_skill_zips(skills_root, out_dir, exclude_skills=excludes)
+    assert [entry.name for entry in result.skills] == ["inner-skill", "keep-skill", "outer-skill"]
+    assert result.excluded == ("skip-cat", "skip-dir", "skip-fm")
+
+
+def test_export_skill_zips_rejects_oversized_undigested_on_disk_file(tmp_path: Path) -> None:
+    """export_skill_zips rejects an undigested on-disk SkillFile exceeding read_limit instead of truncating."""
+    big_path = tmp_path / "big.txt"
+    big_path.write_bytes(b"a" * (_EXPORT_SOURCE_MAX_SKILL_MD_BYTES + 1))
+    undigested = SkillFile(
+        path="big.txt",
+        digest="",
+        size_bytes=0,
+        mime_type="text/plain",
+        real_path=str(big_path),
+    )
+    skill = _build_valid_skill("oversized-undigested", extra_files={"big.txt": undigested})
+    out_dir = tmp_path / "out"
+    with pytest.raises(ValueError, match="exceeds maximum readable size"):
+        export_skill_zips(_StaticSkillSource([skill]), out_dir)
     assert not out_dir.exists()

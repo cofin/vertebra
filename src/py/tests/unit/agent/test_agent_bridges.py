@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from typing import Any, cast
 
@@ -29,10 +30,11 @@ from vertebra.agent import (
     mcp_to_tools,
     workflow_to_mcp,
 )
-from vertebra.agent.a2a.models import AgentSkill, DataPart, Message, TextPart
+from vertebra.agent.a2a.models import AgentCard, AgentSkill, DataPart, Message, TextPart
 from vertebra.agent.a2a.tasks import A2ATaskStore
 from vertebra.agent.bridges.a2a import A2AClient as DirectA2AClient
 from vertebra.agent.bridges.acp import acp_to_tools
+from vertebra.agent.bridges.mcp import a2a_card_to_mcp_tools
 from vertebra.agent.confirmation import ConfirmationTicket
 from vertebra.agent.core.context import ProgressReporter
 from vertebra.agent.core.schema import tool
@@ -54,6 +56,7 @@ from vertebra.agent.providers.types import BinaryPart, FileUriPart
 from vertebra.agent.providers.types import TextPart as ProviderTextPart
 from vertebra.agent.runtime import ToolApprovalHandler
 from vertebra.agent.workflow import Edge, RequestInput, Workflow, WorkflowContext, WorkflowEngine, node
+from vertebra.typing import MissingDependencyError
 
 
 class _StaticModelProvider:
@@ -168,21 +171,35 @@ def test_bridge_exports_present_in_bridges_and_agent_root() -> None:
         assert getattr(bridges_pkg, symbol) is getattr(agent_pkg, symbol)
 
 
-def test_a2a_client_exported_and_mcp_bridge_install_hint(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A2AClient resolves from vertebra.agent.bridges and mcp bridge specifies a2a-sdk[signing]>=1.4.1."""
+@pytest.mark.parametrize("module_name", ["vertebra.agent.a2a.sdk", "google.protobuf.json_format"])
+async def test_a2a_client_exported_and_mcp_bridge_install_hint(
+    monkeypatch: pytest.MonkeyPatch,
+    module_name: str,
+) -> None:
+    """A2AClient resolves from vertebra.agent.bridges and missing SDK modules report a2a-sdk[signing]>=1.4.1."""
     assert "A2AClient" in bridges_pkg.__all__
     assert bridges_pkg.A2AClient is DirectA2AClient
 
-    seen_calls: list[tuple[str, str | None, str | None]] = []
+    async def unused_transport(payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+        _ = payload, headers
+        raise AssertionError("Transport must not be called when the A2A SDK dependency is missing")
 
-    def _missing_module(name: str, *, package: str | None = None, install_package: str | None = None) -> Any:
-        seen_calls.append((name, package, install_package))
-        raise ImportError(f"Missing {install_package}")
-
-    monkeypatch.setattr(bridges_mcp_mod, "ensure_module", _missing_module)
-    with pytest.raises(ImportError, match=r"a2a-sdk\[signing\]>=1\.4\.1"):
-        bridges_mcp_mod._official_codec()
-    assert seen_calls == [("vertebra.agent.a2a.sdk", "a2a-sdk", "a2a-sdk[signing]>=1.4.1")]
+    card = AgentCard(
+        name="RemoteAgent",
+        skills=(AgentSkill(id="echo", name="Echo", description="Echo input"),),
+    )
+    tools = a2a_card_to_mcp_tools(
+        card,
+        transport=unused_transport,
+        endpoint="https://agent.example.test/rpc",
+        dialect="1.0",
+    )
+    assert len(tools) == 1
+    monkeypatch.setitem(sys.modules, module_name, None)
+    with pytest.raises(MissingDependencyError) as exc_info:
+        await tools[0].invoke({"prompt": "hello"})
+    assert exc_info.value.hint is not None
+    assert "a2a-sdk[signing]>=1.4.1" in exc_info.value.hint
 
 
 async def test_agent_to_a2a_builds_card_deduplicates_skills_and_executes_turns() -> None:

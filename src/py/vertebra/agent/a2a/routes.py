@@ -3,7 +3,6 @@
 import contextlib
 import hashlib
 import logging
-import re
 import threading
 from collections import OrderedDict
 from collections.abc import (
@@ -12,6 +11,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Coroutine,
+    Iterable,
     KeysView,
     Mapping,
 )
@@ -168,20 +168,21 @@ class A2AHttpHandler:
             return await self.request_context(scope, headers, identity_source)
 
         def _extract_headers(request: Request) -> dict[str, str]:
-            headers = request.headers_dict()
+            items_fn = getattr(request.headers, "items", None)
+            if callable(items_fn):
+                raw_pairs = cast("Iterable[tuple[str, str]]", items_fn())
+                headers: dict[str, str] = LoweredHeaders.from_pairs(raw_pairs, lowered=True)
+            else:
+                headers = request.headers_dict()
             get_all = getattr(request.headers, "get_all", None)
             if callable(get_all):
-                versions: Any = get_all("a2a-version")
-                if versions and len(versions) > 1:
-                    lowered = LoweredHeaders(headers)
-                    existing = headers.duplicates if isinstance(headers, LoweredHeaders) else frozenset()
-                    lowered.duplicates = existing | {"a2a-version"}
-                    lowered["a2a-version"] = ", ".join(str(v) for v in versions)
-                    headers = lowered
-                for ext_name in ("a2a-extensions", "x-a2a-extensions"):
-                    values: Any = get_all(ext_name)
+                for header_name in ("a2a-version", "a2a-extensions", "x-a2a-extensions"):
+                    values: Any = get_all(header_name)
                     if values and len(values) > 1:
-                        headers[ext_name] = ", ".join(str(v) for v in values)
+                        if not isinstance(headers, LoweredHeaders):
+                            headers = LoweredHeaders.from_pairs(headers.items())
+                        headers.duplicates = headers.duplicates | {header_name}
+                        headers[header_name] = ", ".join(str(v) for v in values)
             return headers
 
         async def endpoint(request: Request) -> HttpResponse:
@@ -1090,68 +1091,19 @@ class A2AHttpHandler:
         return identifier, False, envelope.method, envelope.params
 
     def _assert_v03_version_header(self, headers: Mapping[str, str]) -> None:
-        errors = self._sdk.errors
-        if isinstance(headers, LoweredHeaders) and "a2a-version" in headers.duplicates:
-            snippet = headers.get("a2a-version", "")[:_MAX_REFLECTED_VERSION_LENGTH]
-            raise errors.VersionNotSupportedError(
-                f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 0.3"
-            )
-        matching = [value for key, value in headers.items() if key.lower() == "a2a-version"]
-        if len(matching) > 1:
-            snippet = str(matching[0])[:_MAX_REFLECTED_VERSION_LENGTH]
-            raise errors.VersionNotSupportedError(
-                f"Unsupported or duplicate A2A-Version header ({snippet!r}); this interface supports A2A version 0.3"
-            )
-        raw = matching[0] if matching else ""
-        if not raw.strip():
-            return
-        tokens = [part.strip() for part in raw.split(",")]
-        if not tokens or any(not token or _V03_VERSION.fullmatch(token) is None for token in tokens):
-            bad = next((token for token in tokens if not token or _V03_VERSION.fullmatch(token) is None), raw)
-            snippet = bad[:_MAX_REFLECTED_VERSION_LENGTH]
-            raise errors.VersionNotSupportedError(
-                f"Unsupported A2A version {snippet!r}; this interface supports A2A version 0.3"
-            )
+        self._sdk.adapter.parse_a2a_version_header(headers, allowed=("0.3",))
 
     def _negotiate_rpc_dialect(self, headers: Mapping[str, str], name: str) -> Literal["1.0", "0.3"]:
-        errors = self._sdk.errors
-        if isinstance(headers, LoweredHeaders) and "a2a-version" in headers.duplicates:
-            snippet = headers.get("a2a-version", "")[:_MAX_REFLECTED_VERSION_LENGTH]
-            raise errors.VersionNotSupportedError(
-                f"Unsupported or duplicate A2A-Version header ({snippet!r}); supported A2A versions are 1.0 and 0.3"
-            )
-        matching = [value for key, value in headers.items() if key.lower() == "a2a-version"]
-        if len(matching) > 1:
-            snippet = str(matching[0])[:_MAX_REFLECTED_VERSION_LENGTH]
-            raise errors.VersionNotSupportedError(
-                f"Unsupported or duplicate A2A-Version header ({snippet!r}); supported A2A versions are 1.0 and 0.3"
-            )
-        raw = matching[0] if matching else ""
-        if not raw.strip():
-            if name in self._sdk.v03_compat.V03_RPC_METHODS:
-                return "0.3"
-            if name in _OPERATIONS:
-                raise errors.VersionNotSupportedError(
-                    "Unsupported A2A version '0.3'; this interface supports A2A version 1.0"
-                )
+        resolved = self._sdk.adapter.parse_a2a_version_header(headers, allowed=("1.0", "0.3"))
+        if resolved is not None:
+            return cast("Literal['1.0', '0.3']", resolved)
+        if name in self._sdk.v03_compat.V03_RPC_METHODS:
             return "0.3"
-        tokens = [part.strip() for part in raw.split(",")]
-        if tokens and all(token and _V10_VERSION.fullmatch(token) is not None for token in tokens):
-            return "1.0"
-        if tokens and all(token and _V03_VERSION.fullmatch(token) is not None for token in tokens):
-            return "0.3"
-        bad = next(
-            (
-                token
-                for token in tokens
-                if not token or (_V10_VERSION.fullmatch(token) is None and _V03_VERSION.fullmatch(token) is None)
-            ),
-            raw,
-        )
-        snippet = bad[:_MAX_REFLECTED_VERSION_LENGTH]
-        raise errors.VersionNotSupportedError(
-            f"Unsupported A2A version {snippet!r}; supported A2A versions are 1.0 and 0.3"
-        )
+        if name in _OPERATIONS:
+            raise self._sdk.errors.VersionNotSupportedError(
+                "Unsupported A2A version '0.3'; this interface supports A2A version 1.0"
+            )
+        return "0.3"
 
     def _assert_rpc_content_type(self, headers: Mapping[str, str]) -> None:
         if self._content_type(headers) not in {"", "application/json"}:
@@ -1197,7 +1149,7 @@ class A2AHttpHandler:
                 name,
                 raw_body,
                 headers,
-                context,
+                context or AgentContext.current(),
                 self._header_tenant(headers),
                 requested,
                 ext_headers,
@@ -1242,7 +1194,7 @@ class A2AHttpHandler:
             body,
             fields,
             query_params,
-            context,
+            context or AgentContext.current(),
             self._header_tenant(headers),
             requested,
             ext_headers,
@@ -1275,7 +1227,7 @@ class A2AHttpHandler:
                     name,
                     raw_body,
                     headers,
-                    context,
+                    context or AgentContext.current(),
                     self._header_tenant(headers),
                     requested,
                     ext_headers,
@@ -1447,13 +1399,12 @@ class A2AHttpHandler:
         return False
 
 
-def _scope_raw_path(scope: Any) -> str | None:
+def _scope_raw_path(scope: Mapping[str, Any]) -> str | None:
     """Extract a non-empty wire path from an ASGI/native scope, falling back to ``path``."""
-    has_get = hasattr(scope, "get")
-    decoded = AgentContext._decode_raw_path(scope.get("raw_path") if has_get else None)
+    decoded = AgentContext._decode_raw_path(scope.get("raw_path"))
     if decoded:
         return decoded
-    path = scope.get("path") if has_get else scope["path"]
+    path = scope.get("path")
     return path if isinstance(path, str) and path else None
 
 
@@ -1471,9 +1422,6 @@ class ResolvedIdentitySource:
 _logger = logging.getLogger(__name__)
 _VERSION_HEADER = {"A2A-Version": "1.0"}
 _V03_VERSION_HEADER = {"A2A-Version": "0.3"}
-_V10_VERSION = re.compile(r"1\.0(?:\.[0-9]+)?")
-_V03_VERSION = re.compile(r"0\.3(?:\.[0-9]+)?")
-_MAX_REFLECTED_VERSION_LENGTH = 64
 _CARD_VARY = "Host, X-Forwarded-Host, X-Forwarded-Proto, Forwarded"
 _SSE_HEADERS = {"Content-Type": "text/event-stream", "Cache-Control": "no-cache", **_VERSION_HEADER}
 _NOT_FOUND = (404, {"Content-Type": "text/plain"}, b"Not Found")

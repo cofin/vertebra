@@ -145,9 +145,9 @@ def _tree_bytes(stage: Path) -> int:
     return sum(path.stat().st_size for path in stage.rglob("*") if path.is_file())
 
 
-def _launch(executable: Path, cache: Path) -> float:
+def _launch(executable: Path, cache: Path, *, env_prefix: str = "SIDECAR") -> float:
     """Run the sidecar once and return its wall time."""
-    env = {**os.environ, "XDG_CACHE_HOME": str(cache), "VACPACK_CACHE_DIR": str(cache)}
+    env = {**os.environ, "XDG_CACHE_HOME": str(cache), f"{env_prefix}_RUNTIME_HOME": str(cache)}
     start = time.perf_counter()
     result = subprocess.run([str(executable)], env=env, capture_output=True, check=False)
     elapsed = time.perf_counter() - start
@@ -200,8 +200,8 @@ def run_bench(
     assemble_seconds = time.perf_counter() - start
 
     cache = workdir / "cache"
-    cold = _launch(executable, cache)
-    warm = [_launch(executable, cache) for _ in range(runs)]
+    cold = _launch(executable, cache, env_prefix=launch_cfg.env_prefix)
+    warm = [_launch(executable, cache, env_prefix=launch_cfg.env_prefix) for _ in range(runs)]
     return BenchResult(
         files=files,
         tree_bytes=_tree_bytes(stage),

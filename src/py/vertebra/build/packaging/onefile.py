@@ -178,6 +178,8 @@ class OnefileBuilder:
                 dist_overrides: dict[str, Any] = {}
                 if cfg.compression is not None:
                     dist_overrides["compression"] = cfg.compression
+                elif cfg.archive is not None and _archive_implies_zstd(cfg.archive):
+                    dist_overrides["compression"] = "zstd"
                 if cfg.compression_level is not None:
                     dist_overrides["compression_level"] = cfg.compression_level
                 if cfg.cache_dir is not None:
@@ -289,6 +291,7 @@ class OnefileBuilder:
                     script="__main__.py",
                     target=vacpack_mod.resolve_target(target.rust_triple),
                     output=Path("vertebra-prefetch") if include_launchers else None,
+                    directory=None if include_launchers else Path("vertebra-prefetch"),
                     python=vacpack_mod.PythonConfig(
                         version=target.python_version,
                         size=python_size or "standard",
@@ -451,9 +454,18 @@ class OnefileBuilder:
             overrides["extras"] = ()
         if cfg.groups:
             overrides["groups"] = cfg.groups
+        effective_archive = cfg.archive or base_cfg.archive
         if cfg.compression is not None:
             overrides["compression"] = cfg.compression
             if cfg.compression_level is None and cfg.compression != base_cfg.compression:
+                overrides["compression_level"] = None
+        elif (
+            effective_archive is not None
+            and _archive_implies_zstd(effective_archive)
+            and not (isinstance(raw_vacpack, dict) and "compression" in raw_vacpack)
+        ):
+            overrides["compression"] = "zstd"
+            if cfg.compression_level is None and base_cfg.compression != "zstd":
                 overrides["compression_level"] = None
         if cfg.compression_level is not None:
             overrides["compression_level"] = cfg.compression_level
@@ -486,6 +498,11 @@ class OnefileBuilder:
         return dataclasses.replace(base_cfg.python, **updates)
 
 
+def _archive_implies_zstd(path: Path) -> bool:
+    lower = path.name.lower()
+    return lower.endswith((".tar.zst", ".tzst"))
+
+
 def _validate_config(cfg: OnefileConfig) -> None:
     if cfg.lockfile is not None and cfg.no_lock:
         msg = "Cannot combine lockfile and no_lock"
@@ -494,12 +511,15 @@ def _validate_config(cfg: OnefileConfig) -> None:
         msg = "Cannot combine extras and all_extras"
         raise ValueError(msg)
     if cfg.compression_level is not None:
+        if isinstance(cfg.compression_level, bool):
+            msg = "compression_level must be an integer, not bool"
+            raise ValueError(msg)
         if cfg.compression == "gzip":
             if not 1 <= cfg.compression_level <= 9:
                 msg = "gzip compression_level must be between 1 and 9"
                 raise ValueError(msg)
-        elif not 1 <= cfg.compression_level <= 22:
-            msg = "compression_level must be between 1 and 22"
+        elif not 1 <= cfg.compression_level <= 19:
+            msg = "compression_level must be between 1 and 19"
             raise ValueError(msg)
     if cfg.min_macos_version is not None:
         _parse_macos_version(cfg.min_macos_version)

@@ -47,6 +47,7 @@ __all__ = (
     "A2ARequestHandler",
     "WireEvent",
     "build_agent_card",
+    "parse_a2a_version_header",
     "serialize_push_event",
 )
 
@@ -776,12 +777,12 @@ class A2ARequestHandler(RequestHandler):
         await plugins.before_handler_run(request)
         try:
             result = cast("T", await plugins.wrap_server_call(request, operation))
+            wire_payload = to_wire(result) if to_wire is not None else None
         except BaseException as exc:
             await plugins.after_handler_run(
                 self._server_response_cls(plugin_method, None, server_ctx, error=exc, is_final=True)
             )
             raise
-        wire_payload = to_wire(result) if to_wire is not None else None
         await plugins.after_handler_run(
             self._server_response_cls(plugin_method, wire_payload, server_ctx, is_final=True)
         )
@@ -897,33 +898,10 @@ class A2ARequestHandler(RequestHandler):
         expected_version: Literal["1.0", "0.3"] = "1.0",
     ) -> None:
         """Validate every ``A2A-Version`` header token and truncate reflected unsupported values."""
-        if isinstance(headers, LoweredHeaders) and "a2a-version" in headers.duplicates:
-            raw_dup = headers.get("a2a-version", "")
-            snippet = raw_dup[:_MAX_REFLECTED_VERSION_LENGTH]
+        resolved = parse_a2a_version_header(headers, allowed=(expected_version,))
+        if resolved is None and expected_version != "0.3":
             raise errors.VersionNotSupportedError(
-                f"Unsupported or duplicate A2A-Version header ({snippet!r}); "
-                f"this interface supports A2A version {expected_version}"
-            )
-        matching = [value for key, value in headers.items() if key.lower() == "a2a-version"]
-        if len(matching) > 1:
-            snippet = str(matching[0])[:_MAX_REFLECTED_VERSION_LENGTH]
-            raise errors.VersionNotSupportedError(
-                f"Unsupported or duplicate A2A-Version header ({snippet!r}); "
-                f"this interface supports A2A version {expected_version}"
-            )
-        raw = matching[0] if matching else "0.3"
-        if not raw.strip():
-            raw = "0.3"
-        accepted = _ACCEPTED_V03_VERSIONS if expected_version == "0.3" else _ACCEPTED_VERSIONS
-        pattern = _V03_VERSION if expected_version == "0.3" else _VERSION
-        if raw in accepted:
-            return
-        tokens = [part.strip() for part in raw.split(",")]
-        if not tokens or any(not token or pattern.fullmatch(token) is None for token in tokens):
-            bad = next((token for token in tokens if not token or pattern.fullmatch(token) is None), raw)
-            snippet = bad[:_MAX_REFLECTED_VERSION_LENGTH]
-            raise errors.VersionNotSupportedError(
-                f"Unsupported A2A version {snippet!r}; this interface supports A2A version {expected_version}"
+                f"Unsupported A2A version '0.3'; this interface supports A2A version {expected_version}"
             )
 
     @staticmethod
@@ -1125,6 +1103,57 @@ def push_to_wire(config: models.TaskPushNotificationConfig, tenant: str) -> prot
         if auth.credentials:
             result.authentication.credentials = auth.credentials
     return result
+
+
+def parse_a2a_version_header(
+    headers: Mapping[str, str],
+    *,
+    allowed: tuple[Literal["1.0", "0.3"], ...] = ("1.0",),
+) -> Literal["1.0", "0.3"] | None:
+    """Validate and classify the ``A2A-Version`` header across allowed protocol versions.
+
+    Returns ``None`` when the header is absent or blank so callers apply their own default.
+    """
+    support_msg = (
+        f"this interface supports A2A version {allowed[0]}"
+        if len(allowed) == 1
+        else f"supported A2A versions are {' and '.join(allowed)}"
+    )
+    if isinstance(headers, LoweredHeaders) and "a2a-version" in headers.duplicates:
+        snippet = headers.get("a2a-version", "")[:_MAX_REFLECTED_VERSION_LENGTH]
+        raise errors.VersionNotSupportedError(
+            f"Unsupported or duplicate A2A-Version header ({snippet!r}); {support_msg}"
+        )
+    matching = [value for key, value in headers.items() if key.lower() == "a2a-version"]
+    if len(matching) > 1:
+        snippet = str(matching[0])[:_MAX_REFLECTED_VERSION_LENGTH]
+        raise errors.VersionNotSupportedError(
+            f"Unsupported or duplicate A2A-Version header ({snippet!r}); {support_msg}"
+        )
+    raw = matching[0] if matching else ""
+    if not raw.strip():
+        return None
+    if len(allowed) == 1:
+        version = allowed[0]
+        if raw in (_ACCEPTED_V03_VERSIONS if version == "0.3" else _ACCEPTED_VERSIONS):
+            return version
+    elif raw in _ACCEPTED_VERSIONS:
+        return "1.0"
+    elif raw in _ACCEPTED_V03_VERSIONS:
+        return "0.3"
+    tokens = [part.strip() for part in raw.split(",")]
+    if tokens:
+        for version in allowed:
+            pattern = _V03_VERSION if version == "0.3" else _VERSION
+            if all(token and pattern.fullmatch(token) is not None for token in tokens):
+                return version
+    patterns = tuple(_V03_VERSION if version == "0.3" else _VERSION for version in allowed)
+    bad = next(
+        (token for token in tokens if not token or all(pattern.fullmatch(token) is None for pattern in patterns)),
+        raw,
+    )
+    snippet = bad[:_MAX_REFLECTED_VERSION_LENGTH]
+    raise errors.VersionNotSupportedError(f"Unsupported A2A version {snippet!r}; {support_msg}")
 
 
 def event_or_message_to_wire(event: models.Message | models.A2ATaskEvent) -> WireEvent:

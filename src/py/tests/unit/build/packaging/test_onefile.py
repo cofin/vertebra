@@ -210,7 +210,8 @@ def test_onefile_cli_accepts_vacpack_02_flags_and_validates_conflicts(
         (["--onefile", "--lockfile", "{lockfile}", "--no-lock"], "Cannot combine lockfile and no_lock"),
         (["--onefile", "--extra", "a", "--all-extras"], "Cannot combine extras and all_extras"),
         (["--onefile", "--compression", "gzip", "--compression-level", "10"], "1 and 9"),
-        (["--onefile", "--compression", "zstd", "--compression-level", "0"], "1 and 22"),
+        (["--onefile", "--compression", "zstd", "--compression-level", "0"], "1 and 19"),
+        (["--onefile", "--compression", "zstd", "--compression-level", "20"], "1 and 19"),
         (["--onefile", "--min-macos", "13"], "Invalid min_macos_version"),
         (["--compression", "zstd"], "require --onefile, --tauri-sidecar, or --archive"),
         (["--target", "static", "--compression", "zstd"], "require --onefile, --tauri-sidecar, or --archive"),
@@ -532,10 +533,11 @@ def test_onefile_verify_signature_reports_status(tmp_path: Path) -> None:
         ({"extras": ("fast",), "all_extras": True}, "Cannot combine extras and all_extras"),
         ({"compression": "gzip", "compression_level": 0}, "gzip compression_level must be between 1 and 9"),
         ({"compression": "gzip", "compression_level": 10}, "gzip compression_level must be between 1 and 9"),
-        ({"compression": "zstd", "compression_level": 0}, "compression_level must be between 1 and 22"),
-        ({"compression": "zstd", "compression_level": 23}, "compression_level must be between 1 and 22"),
-        ({"compression": None, "compression_level": 0}, "compression_level must be between 1 and 22"),
-        ({"compression": None, "compression_level": 23}, "compression_level must be between 1 and 22"),
+        ({"compression": "zstd", "compression_level": 0}, "compression_level must be between 1 and 19"),
+        ({"compression": "zstd", "compression_level": 20}, "compression_level must be between 1 and 19"),
+        ({"compression": None, "compression_level": 0}, "compression_level must be between 1 and 19"),
+        ({"compression": None, "compression_level": 20}, "compression_level must be between 1 and 19"),
+        ({"compression": "zstd", "compression_level": True}, "compression_level must be an integer, not bool"),
         ({"min_macos_version": "13"}, "Invalid min_macos_version"),
         ({"min_macos_version": "abc"}, "Invalid min_macos_version"),
         ({"min_macos_version": "13.0.1"}, "Invalid min_macos_version"),
@@ -640,6 +642,7 @@ def test_onefile_download_resolves_aliases_rejects_empty_and_wraps_errors(
     assert first_cfg.python.refresh is True
     assert first_cfg.cache_dir == cache_dir.resolve()
     assert first_cfg.output is None
+    assert vacpack.Packer._resolve_output_target(first_cfg, first_cfg.target) is None
     assert first_py is True
     assert second_cfg.target.target_triple == "aarch64-apple-darwin"
     assert second_cfg.python.version == "3.13"
@@ -652,3 +655,35 @@ def test_onefile_download_resolves_aliases_rejects_empty_and_wraps_errors(
     monkeypatch.setattr(vacpack.Packer, "download", _failing_download)
     with pytest.raises(ValueError, match="simulated download failure"):
         OnefileBuilder.download("linux-x86_64")
+
+
+def test_onefile_infers_zstd_compression_for_tar_zst_archive(tmp_path: Path) -> None:
+    """Passing a .tar.zst archive without explicit compression infers zstd in both dist_dir and project modes."""
+    target = BuildTarget.detect_host(python_version="3.12")
+    py_rel = "python/python.exe" if target.os_name == "windows" else "python/bin/python3"
+    dist = _payload_tree(
+        tmp_path / "dist",
+        {
+            "__main__.py": b"raise SystemExit(0)\n",
+            py_rel: b"MZfake" if target.os_name == "windows" else b"#!/bin/sh\nexit 0\n",
+        },
+    )
+    archive_out = tmp_path / "dist-app.tar.zst"
+    result = OnefileBuilder.from_config(
+        OnefileConfig(dist_dir=dist, target=target, archive=archive_out, sign_mode="none")
+    ).pack()
+    assert result.archive_path == archive_out
+    with archive_out.open("rb") as stream:
+        assert stream.read(4) == b"\x28\xb5\x2f\xfd"
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname = "zst-proj"\nversion = "1.0.0"\n', encoding="utf-8")
+    (project / "app.py").write_text("def main() -> int:\n    return 0\n", encoding="utf-8")
+    proj_archive = tmp_path / "proj-app.tar.zst"
+    builder = OnefileBuilder.from_config(
+        OnefileConfig(project_dir=project, target=target, archive=proj_archive, sign_mode="none")
+    )
+    pack_cfg, _ = builder._build_project_pack_config(vacpack, vacpack.resolve_target(target.rust_triple), None)
+    assert pack_cfg.compression == "zstd"
+    assert pack_cfg.archive == proj_archive

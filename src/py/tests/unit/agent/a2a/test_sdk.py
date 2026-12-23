@@ -582,3 +582,48 @@ async def test_otel_plugin_emits_unary_streaming_and_error_spans_without_global_
     finally:
         await gated_service.aclose()
         provider.shutdown()
+
+
+async def test_run_with_plugins_reports_to_wire_failure_to_after_handler_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Call after_handler_run with error=exc and is_final=True when to_wire raises."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    options = A2ABindingsConfig(enable_otel_plugin=True, otel_tracer_provider=provider)
+    recorded_responses: list[object] = []
+
+    async with A2AServiceContext() as service:
+        handler = A2ARequestHandler(service, options)
+        plugins = handler.plugins
+        assert plugins is not None
+        original_after = plugins.after_handler_run
+
+        async def recording_after(response: object) -> None:
+            recorded_responses.append(response)
+            await original_after(response)
+
+        monkeypatch.setattr(plugins, "after_handler_run", recording_after)
+        boom = RuntimeError("wire conversion failed")
+
+        def failing_to_wire(_event: object) -> object:
+            raise boom
+
+        monkeypatch.setattr(sdk_module, "event_or_message_to_wire", failing_to_wire)
+        with pytest.raises(RuntimeError, match="wire conversion failed"):
+            await handler.send(
+                _call(),
+                Message(message_id="wire-fail", role="user", parts=(TextPart(text="hello"),)),
+                A2ASendOptions(),
+            )
+
+        assert len(recorded_responses) == 1
+        response = recorded_responses[0]
+        assert getattr(response, "error", None) is boom
+        assert getattr(response, "is_final", None) is True
+        spans = exporter.get_finished_spans()
+        assert len(spans) == 1
+        assert spans[0].name == "SendMessage"
+        assert spans[0].status.status_code is StatusCode.ERROR
+    provider.shutdown()

@@ -8,6 +8,10 @@ from typing import Any
 
 import pytest
 from a2a.types import a2a_pb2 as proto
+from a2a.utils.errors import InvalidParamsError
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from vertebra.agent.a2a._v03_compat import V03_REST_OPERATIONS, V03_RPC_METHODS, V03CompatDispatcher, _PrimedV03Stream
 from vertebra.agent.a2a.config import A2AConfig
@@ -19,9 +23,15 @@ from vertebra.agent.a2a.models import (
     TaskStatus,
     TextPart,
 )
-from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ARequestHandler
+from vertebra.agent.a2a.sdk import AGENT_CONTEXT, A2ABindingsConfig, A2ARequestHandler
 from vertebra.agent.a2a.service import A2AService
-from vertebra.agent.core.context import AgentContext, CallerIdentity
+from vertebra.agent.core.context import (
+    AgentContext,
+    CallerIdentity,
+    LoweredHeaders,
+    bind_agent_context,
+    reset_agent_context,
+)
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
@@ -298,10 +308,19 @@ async def test_v03_rpc_streaming_resubscribe_cancel_and_notifications() -> None:
         assert isinstance(cancel_body, bytes)
         assert decode_json(cancel_body)["result"]["status"]["state"] == "canceled"
 
-        rest_chunks = [chunk async for chunk in body]
-        assert rest_chunks is not None
-        resub_rest = [chunk async for chunk in resub_body]
-        assert resub_rest is not None
+        async with asyncio.timeout(2):
+            rest_chunks = [chunk async for chunk in body]
+            resub_rest = [chunk async for chunk in resub_body]
+        rest_frames = _parse_sse_data_frames(rest_chunks)
+        resub_frames = _parse_sse_data_frames(resub_rest)
+        assert rest_frames
+        assert resub_frames
+        assert all(frame["jsonrpc"] == "2.0" and frame["id"] == "s-1" for frame in rest_frames)
+        assert all(frame["jsonrpc"] == "2.0" and frame["id"] == "s-2" for frame in resub_frames)
+        assert rest_frames[-1]["result"]["kind"] == "status-update"
+        assert rest_frames[-1]["result"]["status"]["state"] == "canceled"
+        assert resub_frames[-1]["result"]["kind"] == "status-update"
+        assert resub_frames[-1]["result"]["status"]["state"] == "canceled"
 
         notify_req = _rpc_body("n-1", "message/stream", {"message": _v03_rpc_message("rpc-notify-stream")})
         status, resp_headers, notify_body = await dispatcher.handle_rpc(
@@ -310,6 +329,11 @@ async def test_v03_rpc_streaming_resubscribe_cancel_and_notifications() -> None:
         assert status == 204
         assert resp_headers["A2A-Version"] == "0.3"
         assert notify_body == b""
+        assert any(
+            msg.message_id == "rpc-notify-stream"
+            for task in service.list_tasks(caller, tenant="tenant-a").tasks
+            for msg in task.history
+        )
 
         gate.set()
         notify_send_req = _rpc_body("n-2", "message/send", {"message": _v03_rpc_message("rpc-notify-send")})
@@ -686,4 +710,374 @@ async def test_v03_unconsumed_primed_stream_closes_cleanly() -> None:
             await anext(rest_stream)
     finally:
         gate.set()
+        await service.aclose()
+
+
+@pytest.mark.parametrize("method", ["message/send", "message/stream"])
+@pytest.mark.parametrize("mode", ["notification", "id_null"])
+async def test_v03_rpc_notification_and_id_null_preserve_semantics(method: str, mode: str) -> None:
+    """Accept missing or null JSON-RPC IDs across v0.3 models, preserving null and starting stream notifications."""
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def execute(
+        message: Message, _context_id: str | None, _task_id: str
+    ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        started.set()
+        await gate.wait()
+        return TaskStatus(state="completed"), ()
+
+    service = A2AService(
+        config=A2AConfig(agent_card=_agent_card("notify-agent")),
+        executor=execute,
+    )
+    dispatcher = V03CompatDispatcher(A2ARequestHandler(service, resolve_interfaces=_dual_version_interfaces))
+    try:
+        caller = _caller()
+        headers = {"A2A-Version": "0.3"}
+        raw_body: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": {"message": _v03_rpc_message(f"{method}-{mode}")},
+        }
+        if mode == "id_null":
+            raw_body["id"] = None
+            notification = False
+        else:
+            notification = True
+        if method == "message/send":
+            gate.set()
+        status, resp_headers, body = await dispatcher.handle_rpc(
+            None, notification, method, raw_body, headers, caller, "tenant-a", frozenset(), {}
+        )
+        assert resp_headers["A2A-Version"] == "0.3"
+        if notification:
+            assert status == 204
+            assert body == b""
+            async with asyncio.timeout(2):
+                await started.wait()
+            gate.set()
+        else:
+            assert status == 200
+            if method == "message/stream":
+                assert isinstance(body, _PrimedV03Stream)
+                first_chunk = await anext(body)
+                assert b'"id":null' in first_chunk
+                payload = _parse_sse_data_frames([first_chunk])[0]
+                assert "id" in payload and payload["id"] is None
+                gate.set()
+                async with asyncio.timeout(2):
+                    _ = [chunk async for chunk in body]
+            else:
+                assert isinstance(body, bytes)
+                assert b'"id":null' in body
+                payload = decode_json(body)
+                assert "id" in payload and payload["id"] is None
+    finally:
+        gate.set()
+        await service.aclose()
+
+
+@pytest.mark.parametrize(
+    ("param_tenant", "header_tenant", "expected_code"),
+    [
+        ("tenant-b", "tenant-a", -32602),
+        ("  tenant-b  ", "tenant-a", -32602),
+        ("   ", "tenant-a", None),
+        ("  tenant-a  ", "tenant-b", None),
+    ],
+)
+async def test_v03_rpc_tenant_precedence_prefers_payload_over_header(
+    param_tenant: str,
+    header_tenant: str,
+    expected_code: int | None,
+) -> None:
+    """Authorize stripped params.tenant ahead of header tenant, falling back only when blank."""
+    service, _handler, dispatcher = _make_service()
+    try:
+        raw_body = _rpc_body(
+            "t-1",
+            "message/send",
+            {"message": _v03_rpc_message("tenant-check"), "tenant": param_tenant},
+        )
+        status, _resp_headers, body = await dispatcher.handle_rpc(
+            "t-1",
+            False,
+            "message/send",
+            raw_body,
+            {"A2A-Version": "0.3"},
+            _caller(),
+            header_tenant,
+            frozenset(),
+            {},
+        )
+        assert status == 200 and isinstance(body, bytes)
+        payload = decode_json(body)
+        if expected_code is not None:
+            assert payload["error"]["code"] == expected_code
+        else:
+            assert "result" in payload
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.parametrize("kind", ["rpc_send", "rpc_sub", "rest_send", "rest_sub"])
+async def test_v03_primed_stream_aclose_tears_down_watcher_and_spans_synchronously(kind: str) -> None:
+    """Awaiting _PrimedV03Stream.aclose() immediately removes watchers and finishes RPC and OTel spans."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    gate = asyncio.Event()
+
+    async def execute(
+        _message: Message, _context_id: str | None, _task_id: str
+    ) -> tuple[TaskStatus, tuple[Artifact, ...]]:
+        await gate.wait()
+        return TaskStatus(state="completed"), ()
+
+    service = A2AService(
+        config=A2AConfig(agent_card=_agent_card("teardown-agent")),
+        executor=execute,
+    )
+    handler = A2ARequestHandler(
+        service,
+        A2ABindingsConfig(enable_otel_plugin=True, otel_tracer_provider=provider),
+        resolve_interfaces=_dual_version_interfaces,
+    )
+    dispatcher = V03CompatDispatcher(handler)
+    caller = _caller()
+    try:
+        if kind in ("rpc_sub", "rest_sub"):
+            seed_status, _, seed_body = await dispatcher.handle_rpc(
+                "seed",
+                False,
+                "message/stream",
+                _rpc_body("seed", "message/stream", {"message": _v03_rpc_message(f"seed-{kind}")}),
+                {"A2A-Version": "0.3"},
+                caller,
+                "tenant-a",
+                frozenset(),
+                {},
+            )
+            assert seed_status == 200 and isinstance(seed_body, _PrimedV03Stream)
+            task_id = _parse_sse_data_frames([await anext(seed_body)])[0]["result"]["id"]
+            await seed_body.aclose()
+            service.telemetry.span_exporter.drain_spans()
+            exporter.clear()
+
+        if kind == "rpc_send":
+            status, _, stream = await dispatcher.handle_rpc(
+                "td-1",
+                False,
+                "message/stream",
+                _rpc_body("td-1", "message/stream", {"message": _v03_rpc_message("td-rpc")}),
+                {"A2A-Version": "0.3"},
+                caller,
+                "tenant-a",
+                frozenset(),
+                {},
+            )
+        elif kind == "rpc_sub":
+            status, _, stream = await dispatcher.handle_rpc(
+                "td-2",
+                False,
+                "tasks/resubscribe",
+                _rpc_body("td-2", "tasks/resubscribe", {"id": task_id}),
+                {"A2A-Version": "0.3"},
+                caller,
+                "tenant-a",
+                frozenset(),
+                {},
+            )
+        elif kind == "rest_send":
+            status, _, stream = await dispatcher.handle_rest(
+                "SendStreamingMessage",
+                {"A2A-Version": "0.3", "Content-Type": "application/json"},
+                encode_json_bytes(_v03_rest_message("td-rest")),
+                {},
+                {},
+                caller,
+                "tenant-a",
+                frozenset(),
+                {},
+            )
+        else:
+            status, _, stream = await dispatcher.handle_rest(
+                "SubscribeToTask",
+                {"A2A-Version": "0.3"},
+                b"",
+                {"id": task_id},
+                {},
+                caller,
+                "tenant-a",
+                frozenset(),
+                {},
+            )
+
+        assert status == 200 and isinstance(stream, _PrimedV03Stream)
+        assert len(service.stream_broker.active_stream_ids()) == 1
+        assert not service.telemetry.span_exporter.get_spans()
+        assert exporter.get_finished_spans() == ()
+
+        await stream.aclose()
+
+        assert service.stream_broker.active_stream_ids() == ()
+        assert len(service.telemetry.span_exporter.get_spans()) == 1
+        assert len(exporter.get_finished_spans()) == 1
+    finally:
+        gate.set()
+        await service.aclose()
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["rpc", "rest"])
+async def test_v03_stream_unexpected_error_logs_error_level(
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Log unexpected non-protocol v0.3 stream exceptions at ERROR level with exc_info."""
+    service, _handler, dispatcher = _make_service()
+    try:
+
+        async def broken_rpc(_method: str, _req: Any, _req_id: Any, _ctx: Any) -> AsyncIterator[dict[str, Any]]:
+            yield {"jsonrpc": "2.0", "id": "e-1", "result": {}}
+            raise RuntimeError("boom-stream")
+
+        async def broken_rest(_op: str, _req: Any, _ctx: Any) -> AsyncIterator[dict[str, Any]]:
+            yield {"task": {"id": "t-1"}}
+            raise RuntimeError("boom-stream")
+
+        monkeypatch.setattr(dispatcher, "_stream_rpc_events", broken_rpc)
+        monkeypatch.setattr(dispatcher, "_stream_rest_events", broken_rest)
+        caplog.set_level("ERROR", logger="vertebra.agent.a2a._v03_compat")
+
+        if kind == "rpc":
+            status, _, stream = await dispatcher.handle_rpc(
+                "e-1",
+                False,
+                "message/stream",
+                _rpc_body("e-1", "message/stream", {"message": _v03_rpc_message("err-rpc")}),
+                {"A2A-Version": "0.3"},
+                _caller(),
+                "tenant-a",
+                frozenset(),
+                {},
+            )
+        else:
+            status, _, stream = await dispatcher.handle_rest(
+                "SendStreamingMessage",
+                {"A2A-Version": "0.3", "Content-Type": "application/json"},
+                encode_json_bytes(_v03_rest_message("err-rest")),
+                {},
+                {},
+                _caller(),
+                "tenant-a",
+                frozenset(),
+                {},
+            )
+        assert status == 200 and isinstance(stream, _PrimedV03Stream)
+        await anext(stream)
+        error_chunk = await anext(stream)
+        assert b"boom-stream" not in error_chunk
+        assert any(
+            record.levelname == "ERROR"
+            and record.getMessage() == "A2A 0.3 stream failed"
+            and record.exc_info is not None
+            for record in caplog.records
+        )
+
+        caplog.clear()
+
+        async def protocol_error_rpc(_method: str, _req: Any, _req_id: Any, _ctx: Any) -> AsyncIterator[dict[str, Any]]:
+            yield {"jsonrpc": "2.0", "id": "e-2", "result": {}}
+            raise InvalidParamsError("bad param")
+
+        monkeypatch.setattr(dispatcher, "_stream_rpc_events", protocol_error_rpc)
+        _, _, proto_stream = await dispatcher.handle_rpc(
+            "e-2",
+            False,
+            "message/stream",
+            _rpc_body("e-2", "message/stream", {"message": _v03_rpc_message("err-proto")}),
+            {"A2A-Version": "0.3"},
+            _caller(),
+            "tenant-a",
+            frozenset(),
+            {},
+        )
+        assert isinstance(proto_stream, _PrimedV03Stream)
+        await anext(proto_stream)
+        proto_err_chunk = await anext(proto_stream)
+        assert b"bad param" in proto_err_chunk
+        assert caplog.records == []
+    finally:
+        await service.aclose()
+
+
+async def test_v03_build_server_context_normalizes_version_preserves_duplicates_and_uses_ambient_context() -> None:
+    """Preserve LoweredHeaders duplicates, normalize valid v0.3 versions, and honor bind_agent_context."""
+    service, _handler, dispatcher = _make_service()
+    try:
+        dup_headers = LoweredHeaders.from_pairs(
+            [
+                ("A2A-Version", "0.3"),
+                ("A2A-Version", "0.3"),
+                ("X-Goog-IAP-JWT-Assertion", "tok-1"),
+                ("X-Goog-IAP-JWT-Assertion", "tok-2"),
+            ]
+        )
+        ctx_dup = dispatcher.build_server_context(dup_headers, None, "HTTP+JSON", "", frozenset())
+        assert isinstance(ctx_dup.state["headers"], LoweredHeaders)
+        assert ctx_dup.state["headers"].duplicates == frozenset({"a2a-version", "x-goog-iap-jwt-assertion"})
+
+        ctx_multi = dispatcher.build_server_context(
+            {"A2A-Version": "0.3, 0.3.0", "X-Custom": "v"}, None, "HTTP+JSON", "", frozenset()
+        )
+        assert ctx_multi.state["headers"]["a2a-version"] == "0.3"
+        assert ctx_multi.state["headers"]["x-custom"] == "v"
+
+        ctx_blank = dispatcher.build_server_context({"A2A-Version": "   "}, None, "HTTP+JSON", "", frozenset())
+        assert ctx_blank.state["headers"]["a2a-version"] == "0.3"
+
+        ctx_bad = dispatcher.build_server_context({"A2A-Version": "0.3, 1.0"}, None, "HTTP+JSON", "", frozenset())
+        assert ctx_bad.state["headers"]["a2a-version"] == "0.3, 1.0"
+
+        caller = _caller()
+        token = bind_agent_context(caller)
+        try:
+            ctx_ambient = dispatcher.build_server_context({"A2A-Version": "0.3"}, None, "HTTP+JSON", "", frozenset())
+            assert ctx_ambient.state[AGENT_CONTEXT] is caller
+
+            status, resp_headers, rest_body = await dispatcher.handle_rest(
+                "SendMessage",
+                {"A2A-Version": "0.3, 0.3.0", "Content-Type": "application/json"},
+                encode_json_bytes(_v03_rest_message("rest-multi-ver")),
+                {},
+                {},
+                None,
+                "tenant-a",
+                frozenset(),
+                {},
+            )
+            assert status == 200
+            assert resp_headers["A2A-Version"] == "0.3"
+            assert isinstance(rest_body, bytes)
+            task_id = decode_json(rest_body)["task"]["id"]
+
+            status, _, get_body = await dispatcher.handle_rpc(
+                "g-1",
+                False,
+                "tasks/get",
+                _rpc_body("g-1", "tasks/get", {"id": task_id}),
+                {"A2A-Version": "0.3"},
+                None,
+                "tenant-a",
+                frozenset(),
+                {},
+            )
+            assert status == 200 and isinstance(get_body, bytes)
+            assert decode_json(get_body)["result"]["id"] == task_id
+        finally:
+            reset_agent_context(token)
+    finally:
         await service.aclose()

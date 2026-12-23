@@ -171,7 +171,7 @@ vtb build [OPTIONS]
 | `--compile-bytecode` | `choice(none | checked-hash | unchecked-hash)` | `"none"` | Bytecode precompilation mode for onefile bundles |
 | `--skip-compat-check` | `flag` | `False` | Skip ELF/Mach-O/PE binary compatibility checks during onefile packaging |
 | `--compression` | `choice(gzip | zstd)` | - | Compression algorithm for onefile payloads and archives (gzip or zstd) |
-| `--compression-level` | `integer` | - | Compression level for onefile payloads (gzip: 1-9, zstd: 1-22) |
+| `--compression-level` | `integer` | - | Compression level for onefile payloads (gzip: 1-9, zstd: 1-19) |
 | `--python-size` | `choice(full | standard | minimal)` | - | Python runtime footprint for onefile bundles (full, standard, or minimal) |
 | `--min-macos` | `text` | - | Minimum macOS deployment target version for Mach-O compatibility checks (for example 13.0) |
 | `--lockfile` | `file` | - | Project lockfile (uv.lock or pylock.toml) for locked onefile dependency installation |

@@ -946,11 +946,81 @@ async def test_mcp_client_call_tool_task_parameter(
         assert params["_meta"] == expected_meta
 
 
+@pytest.mark.parametrize("bad_timeout", [0, -1.0, float("nan"), float("inf"), False, True])
+async def test_mcp_client_get_task_result_rejects_invalid_timeout_before_prepare(bad_timeout: Any) -> None:
+    """get_task_result validates timeout_s before connecting or sending a handshake."""
+    calls: list[str] = []
+
+    async def transport(
+        method: str,
+        _url: str,
+        _headers: dict[str, str],
+        body: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        calls.append(f"{method}:{decode_json(body)['method']}")
+        return 200, {"Content-Type": "application/json"}, b"{}"
+
+    async with MCPStreamableHttpClient(
+        "http://mcp.local/rpc",
+        mode="session",
+        enable_get_sse=False,
+        transport=transport,
+    ) as client:
+        with pytest.raises(ValueError, match="timeout_s"):
+            await client.get_task_result("task-1", timeout_s=bad_timeout)
+
+    assert calls == []
+
+
+async def test_mcp_client_get_task_result_short_timeout_cancels_handshake() -> None:
+    """An explicit short timeout cancels an unconnected session handshake before tasks/result runs."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    methods: list[str] = []
+
+    async def transport(
+        method: str,
+        _url: str,
+        _headers: dict[str, str],
+        body: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        assert method == "POST"
+        frame = decode_json(body)
+        methods.append(frame["method"])
+        started.set()
+        await release.wait()
+        return (
+            200,
+            {"Content-Type": "application/json", "Mcp-Session-Id": "sess-slow"},
+            encode_json_bytes({"jsonrpc": "2.0", "id": frame["id"], "result": {"protocolVersion": "2025-11-25"}}),
+        )
+
+    client = MCPStreamableHttpClient(
+        "http://mcp.local/rpc",
+        mode="session",
+        timeout_s=5.0,
+        enable_get_sse=False,
+        transport=transport,
+    )
+    try:
+        with pytest.raises(TimeoutError):
+            await client.get_task_result("task-1", timeout_s=0.05)
+        assert started.is_set()
+        assert methods == ["initialize"]
+    finally:
+        release.set()
+        await client.aclose()
+
+
 async def test_mcp_client_get_task_result_uses_long_read_client_and_respects_timeout() -> None:
     """get_task_result bypasses self.timeout_s via a lazily owned long-read client and honors explicit timeout_s."""
     seen_headers: list[tuple[str | None, str | None]] = []
+    block_timeout_call = asyncio.Event()
+    timeout_call_started = asyncio.Event()
+    call_count = 0
 
     async def request(req: WireRequest) -> WireResponse:
+        nonlocal call_count
         if req.method == "DELETE":
             return _json(204)
         frame = decode_json(req.body)
@@ -965,36 +1035,46 @@ async def test_mcp_client_get_task_result_uses_long_read_client_and_respects_tim
         assert frame["method"] == "tasks/result"
         assert frame["params"] == {"taskId": "task-long"}
         seen_headers.append((req.header("mcp-method"), req.header("mcp-name")))
-        await asyncio.sleep(0.25)
+        call_count += 1
+        if call_count <= 2:
+            await asyncio.sleep(0.45)
+        else:
+            timeout_call_started.set()
+            await block_timeout_call.wait()
         return _json(
             200,
             {"jsonrpc": "2.0", "id": frame["id"], "result": {"content": [{"type": "text", "text": "finished"}]}},
         )
 
+    long_read_ref: AsyncHttpClient | None = None
     async with WireServer(request) as server:
         client = MCPStreamableHttpClient(
             f"{server.url}/rpc",
             mode="session",
-            timeout_s=0.1,
+            timeout_s=0.35,
             bearer_token="test-token-placeholder",
             enable_get_sse=False,
         )
-        result = await client.get_task_result("task-long")
-        assert result == {"content": [{"type": "text", "text": "finished"}]}
-        assert seen_headers == [("tasks/result", "task-long")]
-        long_read_ref = client._owned_long_read_client
-        assert long_read_ref is not None
-        assert long_read_ref is not client._owned_client
-        assert not long_read_ref.closed
+        try:
+            result = await client.get_task_result("task-long")
+            assert result == {"content": [{"type": "text", "text": "finished"}]}
+            assert seen_headers == [("tasks/result", "task-long")]
+            long_read_ref = client._owned_long_read_client
+            assert long_read_ref is not None
+            assert long_read_ref is not client._owned_client
+            assert not long_read_ref.closed
 
-        longer_result = await client.get_task_result("task-long", timeout_s=1.0)
-        assert longer_result == {"content": [{"type": "text", "text": "finished"}]}
+            longer_result = await client.get_task_result("task-long", timeout_s=2.0)
+            assert longer_result == {"content": [{"type": "text", "text": "finished"}]}
 
-        with pytest.raises(TimeoutError):
-            await client.get_task_result("task-long", timeout_s=0.05)
-
-        await client.aclose()
+            with pytest.raises(TimeoutError):
+                await client.get_task_result("task-long", timeout_s=0.05)
+            assert timeout_call_started.is_set()
+        finally:
+            block_timeout_call.set()
+            await client.aclose()
         assert client._owned_long_read_client is None
+        assert long_read_ref is not None
         assert long_read_ref.closed
 
 

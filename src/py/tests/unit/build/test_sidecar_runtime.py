@@ -111,6 +111,7 @@ def _build_offline_stage(
     compression: Literal["gzip", "zstd"] | None = None,
     python_size: Literal["full", "standard", "minimal"] | None = None,
     min_macos_version: str | None = None,
+    sign_mode: Literal["auto", "adhoc", "sign", "none"] = "none",
 ) -> Path:
     archive, server, target = native_runtime
     project = tmp_path / "project"
@@ -147,7 +148,7 @@ def _build_offline_stage(
             python_size=python_size,
             min_macos_version=min_macos_version,
             verify_compat=target.os_name != "linux",
-            sign_mode="none",
+            sign_mode=sign_mode,
         )
     ).pack(tmp_path / "demo-bin")
     assert result.directory_path is not None
@@ -342,16 +343,25 @@ def test_zstd_sidecar_and_minimal_python_run_offline(
         compression="zstd",
         python_size="minimal",
         min_macos_version="13.0" if target.os_name == "darwin" else None,
+        sign_mode="auto" if target.os_name == "darwin" else "none",
     )
     binary = tmp_path / "demo-bin"
     assert binary.is_file() and os.access(binary, os.X_OK)
 
     meta = OnefileBuilder.inspect_trailer(binary)
     assert meta["payload_size"] > 0
+    with binary.open("rb") as stream:
+        stream.seek(int(meta["payload_offset"]))
+        assert stream.read(4) == b"\x28\xb5\x2f\xfd"
 
     extracted = tmp_path / "extracted"
     OnefileBuilder.extract_to(binary, extracted)
     assert (extracted / "__main__.py").is_file()
+
+    host_stdlib = Path(sysconfig.get_path("stdlib"))
+    if (host_stdlib / "turtle.py").is_file():
+        staged_stdlib = staged / "python" / "lib" / f"python{target.python_version}"
+        assert not (staged_stdlib / "turtle.py").exists()
 
     library_name = sysconfig.get_config_var("LDLIBRARY")
     assert library_name
@@ -359,7 +369,8 @@ def test_zstd_sidecar_and_minimal_python_run_offline(
     assert (extracted / "python" / "lib" / library_name).is_file()
 
     cache = tmp_path / "vacpack-cache"
-    env = {**os.environ, "XDG_CACHE_HOME": str(cache), "VACPACK_CACHE_DIR": str(cache), "PATH": ""}
+    runtime_home_env = f"{meta['config'].env_prefix}_RUNTIME_HOME"
+    env = {**os.environ, "XDG_CACHE_HOME": str(cache), runtime_home_env: str(cache), "PATH": ""}
     launched = subprocess.run(
         [str(binary), "check"],
         env=env,
@@ -368,6 +379,7 @@ def test_zstd_sidecar_and_minimal_python_run_offline(
         timeout=30,
     )
     assert launched.returncode == 17, launched.stderr.decode(errors="replace")
+    assert cache.is_dir() and any(cache.iterdir())
 
     if target.os_name == "darwin":
         with pytest.raises(ValueError, match="target floor 10.15"):
@@ -385,11 +397,13 @@ def test_zstd_sidecar_and_minimal_python_run_offline(
 @pytest.mark.parametrize("compression", ["gzip", "zstd"])
 def test_sidecar_startup_bench_runs_with_gzip_and_zstd(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     compression: Literal["gzip", "zstd"],
 ) -> None:
     """Run the synthetic sidecar startup benchmark with gzip and zstd compression."""
     if sys.platform == "win32" or shutil.which("cc") is None:
         pytest.skip("sidecar_startup_bench requires POSIX and cc on PATH")
+    monkeypatch.setenv("SIDECAR_RUNTIME_HOME", str(tmp_path / "runtime-cache"))
     result = run_bench(
         tmp_path,
         files=8,
@@ -401,3 +415,7 @@ def test_sidecar_startup_bench_runs_with_gzip_and_zstd(
     assert result.compression == compression
     assert result.archive_bytes > 0
     assert result.launcher_bytes > result.archive_bytes
+    archive_path = tmp_path / ("sidecar.tar.zst" if compression == "zstd" else "sidecar.tar.gz")
+    expected_magic = b"\x28\xb5\x2f\xfd" if compression == "zstd" else b"\x1f\x8b"
+    with archive_path.open("rb") as stream:
+        assert stream.read(len(expected_magic)) == expected_magic

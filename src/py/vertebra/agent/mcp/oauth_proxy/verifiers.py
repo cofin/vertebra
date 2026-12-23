@@ -2,7 +2,6 @@
 
 import hmac
 import inspect
-import ipaddress
 import logging
 import math
 import secrets
@@ -16,12 +15,11 @@ from urllib.parse import urlencode, urlsplit
 import msgspec
 
 from vertebra._vertebra import SyncHttpClient
-from vertebra.agent.core.validation import is_disallowed_ip, parse_literal_ip, resolve_os_host_ips
+from vertebra.agent.core.validation import resolve_os_host_ips
 from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.oauth_proxy.models import (
     _BEARER_TOKEN_RE,
     _DCR_AUTH_METHODS,
-    _FORBIDDEN_HOST_SUFFIXES,
     PKCE_METHOD_S256,
     OAuthTokenSet,
     PKCEAuthorizationRequest,
@@ -44,6 +42,8 @@ from vertebra.agent.mcp.oauth_proxy.models import (
     _UpstreamAuthMethod,
     _validate_client_redirect_uri,
     _validate_endpoint_url,
+    _validate_remote_url_host,
+    _validate_resolved_ips,
     derive_pkce_challenge,
     generate_pkce_verifier,
 )
@@ -54,6 +54,7 @@ from vertebra.utils.validation import contains_control_or_whitespace, validate_s
 if TYPE_CHECKING:
     import asyncio
 
+    from vertebra._vertebra import HttpResponse
     from vertebra.utils.http_client import AsyncHttpRequester, SyncHttpRequester
 
 __all__ = (
@@ -643,26 +644,6 @@ class OAuthPKCETokenProvider:
         )
 
 
-def _parse_tokeninfo_number(raw: Any, *, label: str) -> float:
-    if isinstance(raw, bool):
-        raise MCPAuthError(f"Verified token has invalid {label} claim")
-    if isinstance(raw, (int, float)):
-        value = float(raw)
-    elif isinstance(raw, str):
-        stripped = raw.strip()
-        if not stripped:
-            raise MCPAuthError(f"Verified token has invalid {label} claim")
-        try:
-            value = float(stripped)
-        except ValueError:
-            raise MCPAuthError(f"Verified token has invalid {label} claim") from None
-    else:
-        raise MCPAuthError(f"Verified token has invalid {label} claim")
-    if not math.isfinite(value) or value <= 0:
-        raise MCPAuthError(f"Verified token has invalid {label} claim")
-    return value
-
-
 class TokenInfoVerifier:
     """Opaque OAuth 2.0 token verifier for ``/tokeninfo`` and Bearer ``/userinfo`` endpoints.
 
@@ -745,8 +726,8 @@ class TokenInfoVerifier:
         )
         self._native_public_client = client is None and self._uses_native_client and not allow_insecure_localhost
         self._sync_client: SyncHttpRequester | None = sync_client
-        self._uses_native_sync_client = isinstance(sync_client, SyncHttpClient)
-        self._native_public_sync_client = False
+        self._uses_native_sync_client = sync_client is None or isinstance(sync_client, SyncHttpClient)
+        self._native_public_sync_client = sync_client is None and not allow_insecure_localhost
         self._dns_resolver = dns_resolver
         self._clock = clock
         self._lock = threading.Lock()
@@ -813,7 +794,7 @@ class TokenInfoVerifier:
         try:
             response = await self._client.request(method, self._endpoint, headers=headers, body=body)
         except Exception:
-            _logger.debug("OAuth tokeninfo request failed", exc_info=True)
+            _logger.warning("OAuth tokeninfo request failed", exc_info=True)
             raise MCPAuthError("Token verification request failed") from None
         return self._validate_document(response, digest)
 
@@ -828,24 +809,18 @@ class TokenInfoVerifier:
         if (cached := self._lookup_cache(digest, self._clock())) is not None:
             return cached
 
-        sync_client = self._sync_client
-        if sync_client is None:
-            uses_native = True
-            native_public = not self._allow_insecure_localhost
-        else:
-            uses_native = self._uses_native_sync_client
-            native_public = self._native_public_sync_client
         self._assert_safe_remote_url_sync(
-            enforce_os_dns=uses_native,
-            native_public_client=native_public,
+            enforce_os_dns=self._uses_native_sync_client,
+            native_public_client=self._native_public_sync_client,
         )
+        sync_client = self._sync_client
         if sync_client is None:
             sync_client = self._ensure_sync_client()
         method, headers, body = self._build_request(token)
         try:
             response = sync_client.request(method, self._endpoint, headers=headers, body=body)
         except Exception:
-            _logger.debug("OAuth tokeninfo request failed", exc_info=True)
+            _logger.warning("OAuth tokeninfo request failed", exc_info=True)
             raise MCPAuthError("Token verification request failed") from None
         return self._validate_document(response, digest)
 
@@ -893,8 +868,6 @@ class TokenInfoVerifier:
             if self._sync_client is None:
                 policy: Literal["public", "private"] = "private" if self._allow_insecure_localhost else "public"
                 self._sync_client = SyncHttpClient(follow_redirects=False, address_policy=policy)
-                self._uses_native_sync_client = True
-                self._native_public_sync_client = not self._allow_insecure_localhost
             return self._sync_client
 
     def _assert_safe_remote_url_sync(
@@ -904,29 +877,19 @@ class TokenInfoVerifier:
         native_public_client: bool,
     ) -> str:
         label = "tokeninfo_endpoint"
-        validated = _validate_endpoint_url(
+        validated, host = _validate_remote_url_host(
             self._endpoint,
             allow_insecure_localhost=self._allow_insecure_localhost,
             label=label,
         )
-        host = (urlsplit(validated).hostname or "").lower()
-        if host == "localhost":
-            if self._allow_insecure_localhost:
-                return validated
-            raise MCPAuthError(f"{label} targets a disallowed localhost address")
-        if any(host.endswith(suffix) for suffix in _FORBIDDEN_HOST_SUFFIXES):
-            raise MCPAuthError(f"{label} targets a disallowed local or internal host")
-        literal_ip = parse_literal_ip(host)
-        if literal_ip is not None:
-            if is_disallowed_ip(literal_ip, allow_loopback=self._allow_insecure_localhost):
-                raise MCPAuthError(f"{label} targets a disallowed private or non-global IP address")
+        if host is None:
             return validated
 
         if self._dns_resolver is not None:
             try:
                 raw_ips = self._dns_resolver(host)
             except Exception:
-                _logger.debug("DNS resolution failed for OAuth tokeninfo endpoint", exc_info=True)
+                _logger.warning("DNS resolution failed for OAuth tokeninfo endpoint", exc_info=True)
                 raise MCPAuthError(f"{label} DNS resolution failed") from None
             if inspect.isawaitable(raw_ips):
                 if inspect.iscoroutine(raw_ips):
@@ -943,18 +906,14 @@ class TokenInfoVerifier:
         else:
             return validated
 
-        if not resolved_ips:
-            raise MCPAuthError(f"{label} resolved to no IP addresses")
-        for raw_ip in resolved_ips:
-            try:
-                parsed_ip = ipaddress.ip_address(raw_ip)
-            except ValueError:
-                raise MCPAuthError(f"{label} resolved to an invalid IP address") from None
-            if is_disallowed_ip(parsed_ip, allow_loopback=self._allow_insecure_localhost):
-                raise MCPAuthError(f"{label} resolved to a disallowed private or non-global IP address")
+        _validate_resolved_ips(
+            resolved_ips,
+            allow_insecure_localhost=self._allow_insecure_localhost,
+            label=label,
+        )
         return validated
 
-    def _validate_document(self, response: Any, digest: bytes) -> AuthenticatedPrincipal:
+    def _validate_document(self, response: "HttpResponse", digest: bytes) -> AuthenticatedPrincipal:
         if response.status != 200:
             raise MCPAuthError("Token verification endpoint returned an invalid status")
         try:
@@ -984,11 +943,12 @@ class TokenInfoVerifier:
         raw_exp = document.get("exp")
         raw_expires_in = document.get("expires_in")
         if raw_exp is not None:
-            expires_at = _parse_tokeninfo_number(raw_exp, label="exp")
+            expires_at = self._parse_tokeninfo_number(raw_exp, label="exp")
+            normalized_claims["exp"] = int(expires_at) if expires_at.is_integer() else expires_at
         elif raw_expires_in is not None:
-            expires_in = _parse_tokeninfo_number(raw_expires_in, label="expires_in")
+            expires_in = self._parse_tokeninfo_number(raw_expires_in, label="expires_in")
             expires_at = now + expires_in
-            normalized_claims["exp"] = int(expires_at)
+            normalized_claims["exp"] = int(expires_at) if expires_at.is_integer() else expires_at
         elif not self._use_bearer_header:
             raise MCPAuthError("Verified token lacks expiry claim")
         if expires_at is not None and expires_at <= now:
@@ -1020,3 +980,26 @@ class TokenInfoVerifier:
                             self._cache.popitem(last=False)
                     self._cache[digest] = (now + effective_ttl, principal)
         return principal
+
+    @staticmethod
+    def _parse_tokeninfo_number(raw: Any, *, label: str) -> float:
+        if isinstance(raw, bool):
+            raise MCPAuthError(f"Verified token has invalid {label} claim")
+        if isinstance(raw, (int, float)):
+            try:
+                value = float(raw)
+            except OverflowError:
+                raise MCPAuthError(f"Verified token has invalid {label} claim") from None
+        elif isinstance(raw, str):
+            stripped = raw.strip()
+            if not stripped:
+                raise MCPAuthError(f"Verified token has invalid {label} claim")
+            try:
+                value = float(stripped)
+            except ValueError:
+                raise MCPAuthError(f"Verified token has invalid {label} claim") from None
+        else:
+            raise MCPAuthError(f"Verified token has invalid {label} claim")
+        if not math.isfinite(value) or value <= 0:
+            raise MCPAuthError(f"Verified token has invalid {label} claim")
+        return value

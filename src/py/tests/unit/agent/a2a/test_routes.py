@@ -1843,3 +1843,152 @@ async def test_a2a_request_context_forwards_raw_path_for_iap_audience(
             assert ctx.identity.auth_scheme == "anonymous"
     finally:
         await service.aclose()
+
+
+async def test_v03_routes_notification_id_null_tenant_precedence_multi_version_and_ambient_context() -> None:
+    """Verify v0.3 routes handle notifications, null IDs, payload tenant precedence, 0.3 lists, and ambient ctx."""
+    from vertebra.agent.core.context import bind_agent_context, reset_agent_context
+
+    service = A2AService(A2AConfig(path="/rpc", tenant_header="X-A2A-Tenant"))
+    try:
+        handler = A2AHttpHandler(
+            service,
+            bindings=A2ABindingsConfig(http_json_path="/rest", v03_path="/v03"),
+        )
+        alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="tenant-a", auth_scheme="jwt"))
+        v03_msg = {"message": {"role": "user", "messageId": "r-v03", "parts": [{"kind": "text", "text": "hi"}]}}
+        v03_rest_msg = {"request": {"role": "ROLE_USER", "messageId": "rest-v03", "content": [{"text": "hi"}]}}
+
+        for route_path, req_headers in (
+            ("/v03", {"host": "agent.test"}),
+            ("/rpc", {"host": "agent.test", "a2a-version": "0.3"}),
+        ):
+            status, meta, payload = await handler.handle_request(
+                "POST",
+                route_path,
+                req_headers,
+                encode_json_bytes({"jsonrpc": "2.0", "method": "message/send", "params": v03_msg}),
+                alice,
+            )
+            assert (status, payload) == (204, b"")
+            assert meta["A2A-Version"] == "0.3"
+
+            status, meta, payload = await handler.handle_request(
+                "POST",
+                route_path,
+                req_headers,
+                encode_json_bytes({"jsonrpc": "2.0", "id": None, "method": "message/send", "params": v03_msg}),
+                alice,
+            )
+            assert status == 200 and isinstance(payload, bytes)
+            assert b'"id":null' in payload
+            assert decode_json(payload)["id"] is None
+
+            conflict_headers = {**req_headers, "x-a2a-tenant": "tenant-a"}
+            conflict_params = {**v03_msg, "tenant": "tenant-b"}
+            status, _, payload = await handler.handle_request(
+                "POST",
+                route_path,
+                conflict_headers,
+                rpc("message/send", conflict_params),
+                alice,
+            )
+            assert status == 200 and isinstance(payload, bytes)
+            assert decode_json(payload)["error"]["code"] == -32602
+
+        token = bind_agent_context(alice)
+        try:
+            status, meta, payload = await handler.handle_request(
+                "POST",
+                "/rest/v1/message:send",
+                {"host": "agent.test", "a2a-version": "0.3, 0.3.0"},
+                encode_json_bytes(v03_rest_msg),
+                None,
+            )
+            assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+            task_id = decode_json(payload)["task"]["id"]
+
+            for route_path, req_headers in (
+                ("/v03", {"host": "agent.test", "a2a-version": "0.3"}),
+                ("/rpc", {"host": "agent.test", "a2a-version": "0.3"}),
+            ):
+                status, meta, payload = await handler.handle_request(
+                    "POST", route_path, req_headers, rpc("tasks/get", {"id": task_id}), None
+                )
+                assert status == 200 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
+                assert decode_json(payload)["result"]["id"] == task_id
+        finally:
+            reset_agent_context(token)
+    finally:
+        await service.aclose()
+
+
+async def test_native_mount_extract_headers_preserves_duplicate_iap_assertion() -> None:
+    """Keep duplicate security headers in LoweredHeaders.duplicates when extracting native Request headers."""
+    from vertebra._vertebra import Request
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    public_jwk = json.loads(ECAlgorithm.to_jwk(key.public_key()))
+    public_jwk["kid"] = "iap-dup-1"
+    now = int(time.time())
+    token = jwt.encode(
+        {
+            "iss": IAP_ISSUER,
+            "aud": "https://svc.example.com/rpc",
+            "sub": "accounts.google.com:99",
+            "email": "dup@example.com",
+            "iat": now - 10,
+            "exp": now + 300,
+        },
+        key,
+        algorithm="ES256",
+        headers={"kid": "iap-dup-1"},
+    )
+    iap_source = IapIdentitySource(
+        audience=RequestPathAudience("https://svc.example.com"),
+        jwks={"keys": [public_jwk]},
+    )
+    service = A2AService(A2AConfig(path="/rpc", agent_card_path="/card", agent_card=AgentCard(name="DupIap")))
+    try:
+        handler = A2AHttpHandler(service, bindings=A2ABindingsConfig(http_json_path="/rest"))
+        app = _EndpointCapture()
+        handler.mount(cast("Vertebra", app), identity_source=iap_source)
+        matched_single = app.table.match_with_params("POST", "/rpc")
+        assert matched_single is not None
+        binding_single, params_single = matched_single
+        req_single = Request.from_parts(
+            "POST",
+            "/rpc",
+            rpc("SendMessage", message),
+            headers=[
+                ("host", "agent.test"),
+                ("a2a-version", "1.0"),
+                (IAP_ASSERTION_HEADER, token),
+            ],
+            path_params=params_single,
+        )
+        status_single, _, body_single = await binding_single.handler(req_single)
+        assert status_single == 200 and isinstance(body_single, bytes)
+        task_id = decode_json(body_single)["result"]["task"]["id"]
+
+        matched_dup = app.table.match_with_params("GET", f"/rest/tasks/{task_id}")
+        assert matched_dup is not None
+        binding_dup, params_dup = matched_dup
+        req_dup = Request.from_parts(
+            "GET",
+            f"/rest/tasks/{task_id}",
+            b"",
+            headers=[
+                ("host", "agent.test"),
+                ("a2a-version", "1.0"),
+                ("a2a-extensions", "https://example.test/ext-1"),
+                ("a2a-extensions", "https://example.test/ext-2"),
+                (IAP_ASSERTION_HEADER, token),
+                (IAP_ASSERTION_HEADER, token),
+            ],
+            path_params=params_dup,
+        )
+        status_dup, _, _ = await binding_dup.handler(req_dup)
+        assert status_dup == 404
+    finally:
+        await service.aclose()
