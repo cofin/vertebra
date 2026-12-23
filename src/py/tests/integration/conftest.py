@@ -253,13 +253,21 @@ def vtb_mariadb_config(request: pytest.FixtureRequest) -> MySQLConfig:
     return _mysql_config_from_service(mariadb_service)
 
 
+def _resolve_conformance_image(env_vars: tuple[str, ...], default: str) -> str:
+    """Return the first non-empty image override from ``env_vars`` or ``default``."""
+    for env_var in env_vars:
+        value = os.environ.get(env_var, "").strip()
+        if value:
+            return value
+    return default
+
+
 @pytest.fixture(scope="session")
 def oracle_26ai_image() -> str:
     """Pull Oracle Free from GHCR by default to avoid anonymous Docker Hub rate limits in CI."""
-    return (
-        os.environ.get("VERTEBRA_CONFORMANCE_ORACLE_IMAGE", "").strip()
-        or os.environ.get("ORACLE_26AI_IMAGE", "").strip()
-        or "ghcr.io/gvenzl/oracle-free:23-slim-faststart"
+    return _resolve_conformance_image(
+        ("VERTEBRA_CONFORMANCE_ORACLE_IMAGE", "ORACLE_26AI_IMAGE"),
+        "ghcr.io/gvenzl/oracle-free:23-slim-faststart",
     )
 
 
@@ -348,6 +356,15 @@ def vtb_valkey_config(valkey_service: "ValkeyService") -> ValkeyConfig:
 def vtb_valkey_driver(vtb_valkey_config: ValkeyConfig) -> SyncValkeyDriver:
     """Return a native RESP3 SyncValkeyDriver wired to the pytest-databases ValkeyService container."""
     return SyncValkeyDriver(vtb_valkey_config)
+
+
+@pytest.fixture(scope="session")
+def mongodb_image() -> str:
+    """Pin MongoDB conformance runs to an explicit release line unless overridden."""
+    return _resolve_conformance_image(
+        ("VERTEBRA_CONFORMANCE_MONGODB_IMAGE", "MONGODB_IMAGE"),
+        "mongo:9.0",
+    )
 
 
 @pytest.fixture

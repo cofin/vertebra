@@ -25,7 +25,6 @@ jobs:
       packaging: ${{ steps.filter.outputs.packaging }}
       docs: ${{ steps.filter.outputs.docs }}
       ci: ${{ steps.filter.outputs.ci }}
-      is_main: ${{ steps.scope.outputs.is_main }}
       run_full: ${{ steps.scope.outputs.run_full }}
       run_postgres: ${{ steps.scope.outputs.run_postgres }}
       run_oracle: ${{ steps.scope.outputs.run_oracle }}
@@ -47,7 +46,6 @@ jobs:
               - 'src/py/**'
               - 'tools/**'
               - 'pyproject.toml'
-              - 'README.md'
               - 'uv.lock'
             rust:
               - 'src/rs/**'
@@ -66,8 +64,13 @@ jobs:
               - 'tools/scripts/build_ci_wheels.py'
               - 'tools/scripts/smoke_vtb_run.py'
               - 'pyproject.toml'
-              - 'README.md'
               - 'Makefile'
+            metadata:
+              - 'README.md'
+              - 'src/rs/vertebra-*/README.md'
+              - 'pyproject.toml'
+              - 'src/rs/vertebra-*/pyproject.toml'
+              - 'tools/scripts/check_package_metadata.py'
             docs:
               - 'docs/**'
               - 'zensical.toml'
@@ -84,14 +87,16 @@ jobs:
               - '.github/workflows/ci.yml'
             db_core:
               - 'src/py/vertebra/db/*.py'
+              - 'src/py/vertebra/db/cloud/**'
               - 'src/py/vertebra/db/driver/**'
-              - 'src/py/vertebra/db/dialer/**'
               - 'src/py/vertebra/db/dbapi/**'
               - 'src/py/vertebra/extensions/sqlspec/**'
               - 'src/py/vertebra/extensions/alchemy/**'
               - 'src/py/vertebra/extensions/sqlalchemy/**'
               - 'src/py/vertebra/extensions/django/db/**'
               - 'conftest.py'
+              - 'src/py/tests/_identifiers.py'
+              - 'src/py/tests/_support/**'
               - 'src/py/tests/integration/conftest.py'
               - 'src/py/tests/integration/conformance_gate.py'
               - 'src/py/tests/integration/conformance_plugin.py'
@@ -104,17 +109,20 @@ jobs:
             db_postgres:
               - 'src/py/vertebra/db/adapters/postgres/**'
               - 'src/rs/vertebra-postgres/**'
+              - 'src/py/vertebra/extensions/broker/**'
               - 'src/py/tests/integration/db/test_postgres_*'
               - 'src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py'
             db_mysql:
               - 'src/py/vertebra/db/adapters/mysql/**'
               - 'src/rs/vertebra-mysql/**'
+              - 'src/py/vertebra/extensions/broker/**'
               - 'src/py/tests/integration/db/test_mysql_native.py'
               - 'src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py'
             db_mssql:
               - 'src/py/vertebra/db/adapters/mssql/**'
               - 'src/rs/vertebra-mssql/**'
               - 'src/py/tests/integration/db/test_mssql_native.py'
+              - 'src/py/tests/integration/extensions/test_django_mssql_live.py'
             db_oracle:
               - 'src/py/vertebra/db/adapters/oracle/**'
               - 'src/rs/vertebra-oracle/**'
@@ -159,7 +167,20 @@ jobs:
           ref_name = os.environ["REF_NAME"]
           is_main = event_name == "push" and ref_name == "refs/heads/main"
           run_full = event_name == "workflow_dispatch"
-          all_dbs = is_main or run_full or os.environ["F_DB_CORE"] == "true" or os.environ["F_CI"] == "true"
+          any_db = any(
+              os.environ[key] == "true"
+              for key in (
+                  "F_DB_CORE",
+                  "F_DB_PG",
+                  "F_DB_MYSQL",
+                  "F_DB_MSSQL",
+                  "F_DB_ORACLE",
+                  "F_DB_RV",
+                  "F_DB_MONGO",
+                  "F_DB_DS",
+              )
+          )
+          all_dbs = (is_main and any_db) or run_full or os.environ["F_DB_CORE"] == "true" or os.environ["F_CI"] == "true"
 
           run_postgres = all_dbs or os.environ["F_DB_PG"] == "true"
           run_oracle = all_dbs or os.environ["F_DB_ORACLE"] == "true"
@@ -190,7 +211,6 @@ jobs:
               return "true" if val else "false"
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"is_main={b(is_main)}\n")
               fh.write(f"run_full={b(run_full)}\n")
               fh.write(f"run_postgres={b(run_postgres)}\n")
               fh.write(f"run_oracle={b(run_oracle)}\n")
@@ -198,6 +218,9 @@ jobs:
               fh.write(f"pg_matrix={json.dumps(pg_matrix)}\n")
               fh.write(f"db_matrix={json.dumps(db_rows)}\n")
           PY
+      - name: Check package metadata and README files
+        if: steps.filter.outputs.metadata == 'true' || steps.scope.outputs.run_full == 'true' || steps.filter.outputs.ci == 'true'
+        run: python3 tools/scripts/check_package_metadata.py
 
   lint-ts:
     runs-on: ubuntu-slim
@@ -229,7 +252,6 @@ jobs:
     needs: [changes]
     if: >-
       needs.changes.outputs.run_full == 'true' ||
-      needs.changes.outputs.is_main == 'true' ||
       needs.changes.outputs.typescript == 'true' ||
       needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.rust == 'true' ||
@@ -395,7 +417,6 @@ jobs:
       (needs.lint-ts.result == 'success' || needs.lint-ts.result == 'skipped') &&
       (
         needs.changes.outputs.run_full == 'true' ||
-        needs.changes.outputs.is_main == 'true' ||
         needs.changes.outputs.python == 'true' ||
         needs.changes.outputs.rust == 'true' ||
         needs.changes.outputs.packaging == 'true' ||
@@ -490,7 +511,6 @@ jobs:
       needs.build-native-canary.result == 'success' &&
       (
         needs.changes.outputs.run_full == 'true' ||
-        needs.changes.outputs.is_main == 'true' ||
         needs.changes.outputs.python == 'true' ||
         needs.changes.outputs.rust == 'true' ||
         needs.changes.outputs.ci == 'true'
@@ -568,7 +588,6 @@ jobs:
       (needs.lint-rust.result == 'success' || needs.lint-rust.result == 'skipped') &&
       (
         needs.changes.outputs.run_full == 'true' ||
-        needs.changes.outputs.is_main == 'true' ||
         needs.changes.outputs.python == 'true' ||
         needs.changes.outputs.rust == 'true' ||
         needs.changes.outputs.ci == 'true'
@@ -661,7 +680,6 @@ jobs:
       needs.build-native-matrix.result == 'success' &&
       (
         needs.changes.outputs.run_full == 'true' ||
-        needs.changes.outputs.is_main == 'true' ||
         needs.changes.outputs.python == 'true' ||
         needs.changes.outputs.rust == 'true' ||
         needs.changes.outputs.ci == 'true'
@@ -731,7 +749,6 @@ jobs:
       (needs.canary-python.result == 'success' || needs.canary-python.result == 'skipped') &&
       (
         needs.changes.outputs.run_full == 'true' ||
-        needs.changes.outputs.is_main == 'true' ||
         needs.changes.outputs.packaging == 'true' ||
         needs.changes.outputs.python == 'true' ||
         needs.changes.outputs.rust == 'true' ||
@@ -904,6 +921,8 @@ jobs:
             uv sync --frozen --no-install-local --extra server --group test
           fi
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,server,postgres,duckdb
+      - name: Record Docker diagnostics start time
+        run: echo "DOCKER_EVENTS_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Run zero-skip PostgreSQL ${{ matrix.pg_version }} conformance
         env:
           VERTEBRA_CONFORMANCE_DOCKER: "1"
@@ -919,6 +938,11 @@ jobs:
           VERTEBRA_CONFORMANCE_ENGINES: postgres
           VERTEBRA_CONFORMANCE_POSTGRES_VERSION: "19"
         run: uv run --no-sync pytest src/py/tests/integration/db/test_postgres_replication_live.py src/py/tests/integration/db/test_postgres_native_features_live.py src/py/tests/integration/db/test_postgres_command_deadlines.py src/py/tests/integration/db/test_postgres_queue_live.py src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py -k "postgres or not docker" -v
+      - name: Dump Docker diagnostics on failure
+        if: failure()
+        uses: $/.github/actions/dump-docker-diagnostics
+        with:
+          since: ${{ env.DOCKER_EVENTS_SINCE || '30m' }}
 
   test-db-conformance:
     runs-on: ubuntu-latest
@@ -963,12 +987,20 @@ jobs:
             uv sync --frozen --no-install-local --extra server --group test
           fi
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages "core,server,${WHEEL_PACKAGE}"
+      - name: Record Docker diagnostics start time
+        if: matrix.engine != 'sqlite' && matrix.engine != 'duckdb'
+        run: echo "DOCKER_EVENTS_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Run zero-skip ${{ matrix.engine }} ${{ matrix.version }} conformance
         env:
           TARGET_ENGINE: ${{ matrix.engine }}
           TARGET_VERSION: ${{ matrix.version }}
           SYBASE_STARTUP_TIMEOUT: "300"
         run: make db-conformance ENGINE="$TARGET_ENGINE" VERSION="$TARGET_VERSION"
+      - name: Dump Docker diagnostics on failure
+        if: failure() && matrix.engine != 'sqlite' && matrix.engine != 'duckdb'
+        uses: $/.github/actions/dump-docker-diagnostics
+        with:
+          since: ${{ env.DOCKER_EVENTS_SINCE || '30m' }}
 
   conformance-oracle:
     runs-on: ubuntu-latest
@@ -1008,8 +1040,15 @@ jobs:
             uv sync --frozen --no-install-local --extra server --group test
           fi
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,server,oracle
+      - name: Record Docker diagnostics start time
+        run: echo "DOCKER_EVENTS_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Run zero-skip Oracle 23ai conformance
         run: make db-conformance ENGINE=oracle VERSION=23ai
+      - name: Dump Docker diagnostics on failure
+        if: failure()
+        uses: $/.github/actions/dump-docker-diagnostics
+        with:
+          since: ${{ env.DOCKER_EVENTS_SINCE || '30m' }}
 
   ci-required:
     runs-on: ubuntu-slim
