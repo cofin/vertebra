@@ -481,13 +481,13 @@ Extend Oracle APEX applications incrementally with `vertebra.extensions.apex` an
 
 ## Shared-Memory Session Broker
 
-`BrokerPlugin` lets multiple Python worker processes share one bounded database connection pool over shared memory instead of opening a separate pool per worker.
+`BrokerPlugin` coordinates database connection limits across multiple Python worker processes through a shared-memory lease table. Each worker keeps its own database connections and takes a lease at checkout so total active connections stay capped.
 
 ![Shared-memory connection broker](../assets/diagrams/shm-broker-light.svg#only-light)
 ![Shared-memory connection broker](../assets/diagrams/shm-broker-dark.svg#only-dark)
 
 - **Attaching workers**: Register `BrokerPlugin(BrokerConfig(...))` on `Vertebra(plugins=[...])` (alongside `ZPagesPlugin` when exposing `/brokerz` metrics); workers attach by shared-memory name or over an authenticated Unix domain socket using `BrokerConfig.attach_secret` (Vertebra does not read this secret from an environment variable automatically).
-- **Supervision and recovery**: `vtb run` creates the broker and hands it to every worker it starts; nothing else needs to run. If a worker crashes or a check-in fails, the broker quarantines the slot, rolls back the server transaction, disposes the dirty connection, and raises `LeaseQuarantinedError`. Inspect pool health on the `/brokerz` diagnostics page.
+- **Supervision and recovery**: `vtb run` creates the shared-memory lease table, hands it to each worker, and reclaims leases when a worker exits. For transaction rollback, dirty-connection disposal, and slot quarantine on worker exit, use `BrokerHost.on_worker_exit`. Inspect broker metrics on `/brokerz`.
 - **SQLAlchemy and Advanced Alchemy**: Pass `SyncBrokerPool` (or its async variant) and `broker_creator` to engine creation, or pass a transport to your Advanced Alchemy config factory.
 
 ```python

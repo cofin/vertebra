@@ -150,8 +150,3 @@ vtb run app:app --host 127.0.0.1 --port 8000
 | **Object storage** | Sync and async API for S3, GCS, Azure Blob, Cloudflare R2, OCI, HTTP, local files, and in-memory stores, with streaming and Parquet range reads. |
 | **Frontend & SSR** | TypeScript/JSX bundler, QuickJS server-side rendering, Inertia, HTMX, and a bundled TypeScript client with schema codegen. |
 | **AI & agents** | Built-in MCP and A2A servers, a stdio bridge, tool workflows, and vector embeddings. |
-
-## Runtime Overview
-
-![Vertebra runtime architecture](assets/diagrams/runtime-architecture-light.svg#only-light)
-![Vertebra runtime architecture](assets/diagrams/runtime-architecture-dark.svg#only-dark)

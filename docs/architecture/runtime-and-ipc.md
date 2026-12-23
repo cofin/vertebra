@@ -2,6 +2,9 @@
 
 `vertebra-core` implements the transport layer between the Rust HTTP server and Python workers. It supports both single-process `embedded` mode and multi-process `shm` mode.
 
+![Vertebra worker modes](../assets/diagrams/runtime-architecture-light.svg#only-light)
+![Vertebra worker modes](../assets/diagrams/runtime-architecture-dark.svg#only-dark)
+
 ## Shared-Memory Layout
 
 In `--topology shm`, the parent Rust process allocates a shared-memory region backed by `memfd_create`, `/dev/shm`, or POSIX `shm_open`. A shared header records the layout version and generation counter so workers can validate the mapping on startup.
