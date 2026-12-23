@@ -13,6 +13,9 @@ generated:
   by: agent:bb-executor
   at: "2026-12-17T01:45:00Z"
 verified:
+  - by: agent:bb-executor
+    at: "2026-12-23T01:38:00Z"
+    commit: "ff41021a5"
   - by: agent:executor
     at: "2026-12-20T20:55:00Z"
     commit: "712f80c60"
@@ -167,6 +170,18 @@ sources:
   - id: bots-router
     resource: repo:src/py/vertebra/agent/bots/router.py::BotRouter
     title: Native chat bot router for Slack, Discord, and Google Chat adapters
+  - id: a2a-v03-compat
+    resource: repo:src/py/vertebra/agent/a2a/_v03_compat.py::V03CompatDispatcher
+    title: A2A 0.3 compatibility dispatcher without ListTasks
+  - id: a2a-routes
+    resource: repo:src/py/vertebra/agent/a2a/routes.py::A2AHttpHandler
+    title: Native A2A route handler reserving /v1 for A2A 0.3 REST
+  - id: a2a-sdk
+    resource: repo:src/py/vertebra/agent/a2a/sdk.py::A2ABindingsConfig
+    title: A2ABindingsConfig with opt-in OpenTelemetryPlugin toggle
+  - id: a2a-client
+    resource: repo:src/py/vertebra/agent/bridges/a2a.py::A2AClient
+    title: Outbound A2A client requiring AsyncHttpClient.stream for SSE
 ---
 
 # Agent Providers, A2UI Surfaces, and Workflow Durability Limitations
@@ -174,7 +189,8 @@ sources:
 <!-- truth: start -->
 - Model providers under `src/py/vertebra/agent/providers/` support streaming POST calls with multimodal `AgentMessage.content`, `output_schema`, `tool_choice`, `prompt_cache_key`, `ServiceTier`, HTTP `529` retry/failover (`FallbackModelProvider`), local `tool_call_id` validation (`require_tool_call_id`), per-adapter stream limits (`max_frame_bytes`, `max_buffered_bytes`, `timeout_s`), and bounded continuation hops (`max_hops=16`) with cumulative `cost_usd`; live cloud suites remain opt-in and skipped offline by default [^agent-messages] [^provider-types] [^provider-http] [^provider-fallback] [^agent-runtime] [^agent-plugin].
 - Provider-specific omissions remain: `BedrockProvider` omits `guardrailConfig`, `additionalModelRequestFields`, and media blocks inside `toolResult`; `GoogleGenAIProvider` omits server tools and a `v1` endpoint toggle; `OllamaProvider` targets `/api/chat` NDJSON only; `OpenAIProvider`/`AzureOpenAIProvider` ignore `top_k` and `stop_sequences` and omit `metadata`, `truncation`, and built-in server tools [^provider-bedrock] [^provider-google] [^provider-ollama] [^provider-responses].
-- A2UI helpers restrict reserved tool gating (`is_reserved_a2ui_tool`) to the four exact `A2UI_RESERVED_TOOLS` names, extract and validate multiple A2UI URIs across `Mapping` and `msgspec.Struct` payloads, and support `Form.action_context` and `Surface.template` overrides; `to_a2ui_messages` remains snapshot-only, `MCPServer` pre-renders static surface resources once at registration, and `html_fallback.py` emits static zero-JS HTML with plain-string `FormField.options` and `px`/`rem`/`em`/`%` `gap` values only [^ui-a2ui] [^core-schema] [^ui-builder] [^ui-html-fallback] [^mcp-server] [^mcp-service].
+- A2UI remains `v1.0` only (no `v0.8` or `v0.9` dialects). A2UI helpers restrict reserved tool gating (`is_reserved_a2ui_tool`) to the four exact `A2UI_RESERVED_TOOLS` names, extract and validate multiple A2UI URIs across `Mapping` and `msgspec.Struct` payloads, and support `Form.action_context` and `Surface.template` overrides; `to_a2ui_messages` remains snapshot-only, `MCPServer` pre-renders static surface resources once at registration, and `html_fallback.py` emits static zero-JS HTML with plain-string `FormField.options` and `px`/`rem`/`em`/`%` `gap` values only [^ui-a2ui] [^core-schema] [^ui-builder] [^ui-html-fallback] [^mcp-server] [^mcp-service].
+- A2A `0.3.0` compatibility omits `ListTasks` in both REST and JSON-RPC, reserves `/v1` on HTTP+JSON prefixes (preventing `1.0` tenant slugs named `"v1"`), requires `opentelemetry-api` when `enable_otel_plugin=True`, and requires an `AsyncHttpClient` implementing `stream()` for `A2AClient.stream_message` [^a2a-v03-compat] [^a2a-routes] [^a2a-sdk] [^a2a-client].
 - `WorkflowEngine` enforces `run_timeout_seconds`, `store_ttl_seconds` (best-effort checkpoint expiry pruning), `max_concurrent_steps`, per-step `WorkflowPlanStep.timeout_seconds`, and JSON Schema validation of literal and resolved plan arguments (`validate_json_schema`), while `WorkflowPlanStep` omits conditional `condition` branching and `_ACTIVE_DISPATCHES` stays process-local without lease heartbeat renewal [^workflow-engine] [^workflow-graph] [^workflow-plan] [^workflow-schema].
 - `CacheWorkflowCheckpointStore` provides multi-host checkpointing via `claim_revision` leases (rejecting L1-cached stores and omitting `delete_run`/`list_runs`/`prune_expired`), `SQLiteWorkflowCheckpointStore` is single-host only (`wal_mode=True`, `synchronous="NORMAL"`, no `FOREIGN KEY` constraints, optional `vertebra-core[sqlite]`), and confirmation gates default to in-memory tickets unless a `ConfirmationTicketStore` is supplied [^workflow-store] [^confirmation-gate].
 - `AgentSessionStore` locking (`LockManager`) is process-local across backends alongside optimistic `expected_revision` checks (`SQLSpecSessionStore` and `AlchemySessionStore` enforce non-empty, non-`__scope__:` owners and CAS updates without dialect-specific `ON CONFLICT`), and `AgentChatController.turns_async` falls back to process-local tasks when `queue_service` is `None` [^agent-sessions] [^agent-sessions-sql] [^agent-controller].
@@ -242,12 +258,13 @@ Adapter-specific boundaries (`GenerationOptions` covers `temperature`, `max_toke
 - **Gemini API modes and Vertex AI regions (`google.py`, `gemini.rs`)**: Uses `/v1beta` for Developer API and `/v1beta1` for Vertex AI. Vertex AI restricts `location` to `("global", "us", "eu")` for `api_mode="interactions"` or default models (`gemini-4-hydrogen`, `gemini-4-neon`). `gemini_generate_content` reads only `candidates[0]`, rejects `partialArgs` and `willContinue` streaming function calls, accepts only `STOP` or `CONTINUATION` (with token), and omits `cost_usd`. `gemini_interactions` accepts only `completed`, `requires_action`, or `requires_continuation`, drops `usage` if any hop lacks it, omits `cache_write_input_tokens` and `cost_usd`, and maps `error` events to opaque `ProviderError::Stream` without an HTTP status [^provider-google] [^rs-gemini].
 - **Ollama `/api/chat` wire constraints (`ollama.py`, `ollama.rs`)**: `role == "tool"` requires a resolvable `tool_name` (from `tool_result.name`, `message.name`, or prior assistant `tool_calls`) or raises `ValueError`, and fallback assistant `tool_calls` omit call `id`. The decoder buffers `message.thinking` for replay without `Delta::thought`, holds tool calls until `done: true`, rejects duplicate `call_id` values or non-object arguments, accepts only absent, `"stop"`, or `"tool_calls"` as `done_reason`, and reports `thought_tokens=0`, `cache_write_input_tokens=None`, `cost_usd=None`, and `continuation_token=None` [^provider-ollama] [^rs-ollama].
 - **OpenAI and Azure Responses wire constraints (`responses.py`, `responses.rs`)**: Azure supports `/openai/v1` Responses URLs only (no `api-version` query mode). The decoder marks only `response.completed` with `status == "completed"` as complete (`response.failed`, `response.incomplete`, or `[DONE]` without a terminal event fail). It rejects terminal text that does not start with streamed text, matches `restore_reasoning` by `output_index` and `id` only, maps `error` events to opaque `ProviderError::Stream`, and leaves `cache_write_input_tokens=None`, `cost_usd=None`, and `continuation_token=None` [^provider-responses] [^rs-responses].
-- **A2UI v1.0 and MCP protocol rules (`a2ui.py`)**: `validate_a2ui_peer_settings` accepts only `version == "1.0"` or `"1.*"` and requires `application/a2ui+json` when `mimeTypes` is supplied. `extract_a2ui_capabilities` checks top-level `client_capabilities["org.a2ui/ui"]` only when `protocol_version` differs from `"2026-07-28"` [^ui-a2ui].
+- **A2UI v1.0 and MCP protocol rules (`a2ui.py`)**: A2UI remains `v1.0` only with no `v0.8` or `v0.9` dialects; `validate_a2ui_peer_settings` accepts only `version == "1.0"` or `"1.*"` and requires `application/a2ui+json` when `mimeTypes` is supplied. `extract_a2ui_capabilities` checks top-level `client_capabilities["org.a2ui/ui"]` only when `protocol_version` differs from `"2026-07-28"` [^ui-a2ui].
+- **A2A `0.3.0` compatibility boundaries (`_v03_compat.py`, `routes.py`, `sdk.py`, `bridges/a2a.py`)**: `ListTasks` is absent from both `V03_REST_OPERATIONS` and `V03_RPC_METHODS` in A2A `0.3.0` [^a2a-v03-compat]. `/v1` is reserved on HTTP+JSON prefixes because `A2AHttpHandler._resolve_rest` matches `segments[0] == "v1"` before tenant fallback, so `"v1"` cannot act as a `1.0` tenant slug [^a2a-routes]. Enabling `A2ABindingsConfig(enable_otel_plugin=True)` loads `a2a.plugins.otel.OpenTelemetryPlugin`, which requires `opentelemetry-api` (`a2a-sdk[telemetry]`) [^a2a-sdk]. `A2AClient.stream_message` raises `TypeError` unless the configured client provides a callable `stream()` method matching `AsyncHttpClient` [^a2a-client].
 - **SQLite WAL and host topology (`workflow_store.py`)**: `SQLiteWorkflowCheckpointStore` requires the optional `vertebra.db.adapters.sqlite._native` native extension (`vertebra-core[sqlite]`) and opens SQLite with `wal_mode=True`, `synchronous="NORMAL"`, `max_readers=2`, and default `busy_timeout_ms=5000`. Under SQLite WAL, `synchronous="NORMAL"` can lose recently committed transactions on OS crash or power loss, and local POSIX WAL `-shm` files restrict the store to single-host workers [^workflow-store].
 
 ## Audit Scope
 
-This chapter covers `src/py/vertebra/agent/providers/`, `src/py/vertebra/agent/ui/`, `src/py/vertebra/agent/workflow/`, `src/py/vertebra/agent/workflow_store.py`, `src/py/vertebra/agent/confirmation.py`, `src/py/vertebra/agent/sessions/`, `src/py/vertebra/agent/controller.py`, `src/py/vertebra/agent/planning.py`, `src/py/vertebra/agent/environments.py`, `src/py/vertebra/agent/bots/router.py`, and paired Rust wire decoders under `src/rs/vertebra-core/src/outbound/provider/`. Protocol transport boundaries for MCP, A2A, ACP, OAuth proxy, and Gemini Live live in [MCP Implementation Limitations](mcp-limitations.md).
+This chapter covers `src/py/vertebra/agent/providers/`, `src/py/vertebra/agent/ui/`, `src/py/vertebra/agent/workflow/`, `src/py/vertebra/agent/workflow_store.py`, `src/py/vertebra/agent/confirmation.py`, `src/py/vertebra/agent/sessions/`, `src/py/vertebra/agent/controller.py`, `src/py/vertebra/agent/planning.py`, `src/py/vertebra/agent/environments.py`, `src/py/vertebra/agent/bots/router.py`, A2A `0.3.0` compatibility boundaries in `src/py/vertebra/agent/a2a/{_v03_compat.py,routes.py,sdk.py}` and `src/py/vertebra/agent/bridges/a2a.py`, and paired Rust wire decoders under `src/rs/vertebra-core/src/outbound/provider/`. Protocol transport boundaries for MCP, A2A, ACP, OAuth proxy, and Gemini Live live in [MCP Implementation Limitations](mcp-limitations.md).
 
 [^agent-messages]: `src/py/vertebra/agent/agents.py::AgentMessage`: Multimodal `AgentMessage` content model (`str | Sequence[ContentPart]`).
 [^agent-runtime]: `src/py/vertebra/agent/runtime/core.py::AgentRuntime`: `AgentRuntime` retry rules, `GenerationOptions`, progress tracking, and `aclose()` lifecycle.
@@ -294,3 +311,7 @@ This chapter covers `src/py/vertebra/agent/providers/`, `src/py/vertebra/agent/u
 [^agent-planning]: `src/py/vertebra/agent/planning.py::WorkflowPlanner`: `PlanTree` conversion and raw JSON workflow planner.
 [^agent-environments]: `src/py/vertebra/agent/environments.py::LocalEnvironment`: Workspace-confined `LocalEnvironment` sandbox implementation (remote adapters `E2B`, `Daytona`, `OpenSandbox`, and `k8s-agent-sandbox` remain unshipped).
 [^bots-router]: `src/py/vertebra/agent/bots/router.py::BotRouter`: Native chat bot router for Slack, Discord, and Google Chat adapters (`TeamsRunner` and `LiveKitRunner` remain unshipped).
+[^a2a-v03-compat]: `src/py/vertebra/agent/a2a/_v03_compat.py::V03CompatDispatcher`: A2A `0.3.0` compatibility dispatcher omitting `ListTasks`.
+[^a2a-routes]: `src/py/vertebra/agent/a2a/routes.py::A2AHttpHandler`: Native A2A route handler reserving `/v1` on HTTP+JSON prefixes for A2A `0.3.0`.
+[^a2a-sdk]: `src/py/vertebra/agent/a2a/sdk.py::A2ABindingsConfig`: `A2ABindingsConfig` with opt-in `enable_otel_plugin` requiring `opentelemetry-api` (`a2a-sdk[telemetry]`).
+[^a2a-client]: `src/py/vertebra/agent/bridges/a2a.py::A2AClient`: Outbound A2A client requiring an `AsyncHttpClient` supporting `stream()` for SSE streaming.
