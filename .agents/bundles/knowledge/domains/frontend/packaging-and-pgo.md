@@ -1,7 +1,7 @@
 ---
 type: Concept
 title: "Standalone & Onefile Packaging, Wheel Matrix, and PGO Tooling"
-description: "Relocatable StandaloneBuilder, programmatic vacpack VACPCK01 OnefileBuilder and PackagingPlugin, BuildTarget resolution, cibuildwheel 3.12-3.15t release matrix, and Rust/CPython PGO pipelines."
+description: "Relocatable StandaloneBuilder, programmatic vacpack VACPCK01 OnefileBuilder and PackagingPlugin, BuildTarget resolution, cibuildwheel 3.12-3.15t release matrix, and Rust PGO pipeline."
 status: stable
 tags:
   - domains
@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:bb-executor
+    at: "2026-12-23T03:29:00Z"
+    commit: "8fb760709"
   - by: agent:bb-executor
     at: "2026-12-23T01:38:00Z"
     commit: "ff41021a5"
@@ -110,9 +113,6 @@ sources:
   - id: src-tools-pgo-rust-pgo-py
     resource: repo:tools/pgo/rust_pgo.py
     title: "Repository tooling module (tools/pgo/rust_pgo.py)"
-  - id: src-tools-pgo-python-pgo-py
-    resource: repo:tools/pgo/python_pgo.py
-    title: "Repository tooling module (tools/pgo/python_pgo.py)"
   - id: src-makefile
     resource: repo:Makefile
     title: "Canonical polyglot build, test, lint, docs, and benchmark targets"
@@ -140,10 +140,10 @@ sources:
 - `StandaloneBuilder` writes `CHECKED_HASH` `.pyc` files with app-relative paths into `__pycache__/<name>.<tag>.pyc` for the building interpreter's tag without requiring `vacpack`; `OnefileBuilder` invokes `vacpack>=0.2.0` (`vertebra-server[pack]`) programmatically with `PackagingPlugin` to emit `VACPCK01` static Go launcher executables and Tauri sidecars across all 8 targets (`linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`, `darwin-x64`, `darwin-arm64`, `windows-x64`, `windows-arm64`).
 - `vertebra-core` depends solely on `msgspec>=0.23.0` (zero `anyio`, `pyyaml`, `rich`, or `rich-click`), declares `server`, `pack` (`vacpack>=0.2.0`), and the 16 companion packages as optional extras, and ships the lean runtime (`_vertebra`, `db`, `storage`, `cache`, `telemetry`, `embeddings`, `wasm`, `utils`, `typing`), framework-free data extensions (`extensions/__init__.py`, `storage_common.py`, `sqlalchemy`, `sqlspec`, `alchemy`, `broker`), `[project.entry-points."sqlalchemy.dialects"]`, and the `vtb = "vertebra:main_cli"` console script. `vertebra-server` (`src/rs/vertebra-http/pyproject.toml`, `bindings = "bin"`) pins `vertebra-core==0.12.0`, requires only `click>=8.1`, mirrors `pack` and all 16 companion extras, and owns the `vertebra-server` binary plus `framework`, `server`, `cli`, `supervisor`, `agent`, `build`, `testing`, host/protocol extensions (`apex`, `django`, `fastapi`, `flask`, `grpc`, `litestar`, `starlette`, `web`), seven framework-coupled extension files (`alchemy/{native,providers,exceptions}.py`, `sqlspec/{native,store}.py`, `sqlalchemy/store.py`, `broker/plugin.py`), `__main__.py`, `server/_js/bundle/`, and `vertebra.{agent.host_adapters,cli.litestar,cli.plugins,server.lifespan_hooks}` plus `vacpack.plugins` (`vertebra = "vertebra.build.packaging:PackagingPlugin"`) entry points.
 - `release.yaml` is the sole workflow triggered by `release: [published]`. It builds `vertebra-core` and `vertebra-server` first in a 4-platform `build_core_canary` stage (`arm64` macOS by default, with an optional `include_macos_x86_64` `workflow_dispatch` input; Linux `vertebra-server` wheels install `uv`-managed shared CPython builds `3.12`–`3.15t` and point `maturin` at distinct `/tmp/cibw-shared-py/<abi>` symlinks), then builds all 16 companion packages (18 total distributions) in 5 grouped jobs sharing `CARGO_TARGET_DIR` across `cp312`–`cp315t` (PyO3 `immutable_type` requires Python `>= 3.14` under `abi3`, so extensions ship native per-version ABI wheels). `validate_release_manifest` blocks git source pins, and `approve_release` (`environment: release`) approves both GitHub Release bundle upload and PyPI publishing once on `github.event_name == 'release'`; `check_extras.py` enforces optional-import parity in `make lint`.
-- Contributor PGO tooling lives only in `tools/pgo/` (`rust_pgo.py`, `python_pgo.py`, `make build-pgo`) and discovers extension crates from `src/rs/vertebra-*/pyproject.toml`.
+- Contributor PGO tooling lives only in `tools/pgo/` (`rust_pgo.py`, `make build-pgo`) and discovers extension crates from `src/rs/vertebra-*/pyproject.toml`.
 <!-- truth: end -->
 
-[`vertebra.build.packaging`](../../../../../src/py/vertebra/build/packaging/__init__.py)[^src-build-packaging-init-py] implements relocatable standalone staging and self-extracting executables (`vtb build --standalone|--onefile`). Multi-version wheel distribution (`cp312`–`cp315t`) runs in `.github/workflows/release.yaml`, while contributor Rust/CPython PGO tooling lives under [`tools/pgo/`](../../../../../tools/pgo/rust_pgo.py)[^src-tools-pgo-rust-pgo-py].
+[`vertebra.build.packaging`](../../../../../src/py/vertebra/build/packaging/__init__.py)[^src-build-packaging-init-py] implements relocatable standalone staging and self-extracting executables (`vtb build --standalone|--onefile`). Multi-version wheel distribution (`cp312`–`cp315t`) runs in `.github/workflows/release.yaml`, while contributor Rust PGO tooling lives under [`tools/pgo/`](../../../../../tools/pgo/rust_pgo.py)[^src-tools-pgo-rust-pgo-py].
 
 ## 1. Build Targets, Standalone & Onefile Builders (`build/packaging/`)
 
@@ -160,7 +160,6 @@ sources:
 ## 2. Contributor PGO Tooling (`tools/pgo/`)
 
 - **Two-Phase Rust PGO ([`rust_pgo.py`](../../../../../tools/pgo/rust_pgo.py)[^src-tools-pgo-rust-pgo-py], `make build-pgo`)**: Discovers `vertebra-py` and every `src/rs/vertebra-*` crate with its own `pyproject.toml`, compiles instrumented binaries and extensions, runs the default or custom workload, merges and validates `.profraw` counters into `.profdata`, and recompiles with `-Cprofile-use` (falling back to a standard release build if `.profdata` is missing or corrupt; supports `PROFDATA=<path> make build-pgo`).
-- **CPython Runtime Inspection ([`python_pgo.py`](../../../../../tools/pgo/python_pgo.py)[^src-tools-pgo-python-pgo-py])**: `detect_python_build` and `check_pgo_availability` report PGO, LTO, BOLT, tail-call interpreter, JIT (`sys._jit`), free-threaded (`Py_GIL_DISABLED`), and frame-pointer build flags into `PythonBuildInfo`.
 
 ## 3. Core/Server Split, Companion Wheel Isolation & Extras Parity
 
@@ -192,7 +191,6 @@ Provenance sources: [^src-cli-build-py], [^src-tools-pgo-init-py], [^src-makefil
 [^src-cli-build-py]: `src/py/vertebra/cli/build.py` — Python implementation module (src/py/vertebra/cli/build.py).
 [^src-tools-pgo-init-py]: `tools/pgo/__init__.py` — Repository tooling module (tools/pgo/__init__.py).
 [^src-tools-pgo-rust-pgo-py]: `tools/pgo/rust_pgo.py` — Repository tooling module (tools/pgo/rust_pgo.py).
-[^src-tools-pgo-python-pgo-py]: `tools/pgo/python_pgo.py` — Repository tooling module (tools/pgo/python_pgo.py).
 [^src-makefile]: `Makefile` — Canonical polyglot build, test, lint, docs, and benchmark targets.
 [^src-cargo-toml]: `src/rs/Cargo.toml` — Rust crate manifest (src/rs/Cargo.toml).
 [^src-release-yaml]: `.github/workflows/release.yaml` — GitHub Actions workflow (release.yaml).

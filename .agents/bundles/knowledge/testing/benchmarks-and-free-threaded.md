@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:bb-executor
+    at: "2026-12-23T03:29:00Z"
+    commit: "8fb760709"
   - by: agent:executor
     at: "2026-12-20T20:55:00Z"
     commit: "712f80c60"
@@ -143,9 +146,6 @@ sources:
   - id: src-tools-pgo-rust-pgo-py
     resource: repo:tools/pgo/rust_pgo.py
     title: "Repository tooling module (tools/pgo/rust_pgo.py)"
-  - id: src-tools-pgo-python-pgo-py
-    resource: repo:tools/pgo/python_pgo.py
-    title: "Repository tooling module (tools/pgo/python_pgo.py)"
   - id: src-benchmark-yml
     resource: repo:.github/workflows/benchmark.yml
     title: "GitHub Actions workflow (benchmark.yml)"
@@ -269,7 +269,6 @@ The workflow runs on `workflow_dispatch` (input `full_benchmark`). It installs `
 ## 5. Profile-Guided Optimization (`tools/pgo/`)
 
 - [`rust_pgo.py`](../../../../tools/pgo/rust_pgo.py)[^src-tools-pgo-rust-pgo-py]: `RustPGOConfig` (`PGOMode` `generate | use | baseline`), `EXTENSION_MANIFESTS` (`discover_extension_manifests`), `extension_module_name`, `PGOPipelineResult`, `resolve_cargo_release_dir` (`CARGO_TARGET_DIR`), `build_instrumented`, `build_instrumented_extension`, `build_instrumented_extensions`, `run_default_pgo_workload`, `merge_profiles`, `weighted_merge_profiles`, `find_llvm_profdata`, `validate_profdata`, `check_profdata_size`, `build_optimized`, `build_optimized_extension`, `build_optimized_extensions`, and `run_pgo_pipeline` (`python -m tools.pgo.rust_pgo`).
-- [`python_pgo.py`](../../../../tools/pgo/python_pgo.py)[^src-tools-pgo-python-pgo-py]: `PythonBuildInfo`, `PlatformSupport`, `PLATFORM_MATRIX`, `detect_python_build`, `check_pgo_availability`, and `get_platform_support`.
 
 `make build-pgo` invokes `uv run --no-sync python -m tools.pgo.rust_pgo` for two-phase instrumented and profile-use release builds across `vertebra-http` and every discovered PyO3 extension (root-configured `_vertebra` plus each `src/rs/vertebra-*` crate with its own `pyproject.toml`), or `PROFDATA=<path> make build-pgo` to reuse an existing profile. The PGO tooling ships only in the repository; `vertebra.build.packaging` exposes no PGO API. `vtb build [--server-binary <path>]` bundles a pre-built `bin/vertebra-server` into standalone and onefile artifacts.
 
@@ -392,7 +391,6 @@ Provenance sources: [^src-makefile], [^src-pyproject-toml], [^src-tools-benchmar
 [^src-tools-benchmarks-db-orm-drivers-py]: `tools/benchmarks/apps/_db_orm_drivers.py` — SQLSpec and Advanced Alchemy WorldDriver implementations for SQLite and PostgreSQL.
 [^src-tools-pgo-init-py]: `tools/pgo/__init__.py` — Repository tooling module (tools/pgo/__init__.py).
 [^src-tools-pgo-rust-pgo-py]: `tools/pgo/rust_pgo.py` — Repository tooling module (tools/pgo/rust_pgo.py).
-[^src-tools-pgo-python-pgo-py]: `tools/pgo/python_pgo.py` — Repository tooling module (tools/pgo/python_pgo.py).
 [^src-benchmark-yml]: `.github/workflows/benchmark.yml` — GitHub Actions workflow (benchmark.yml).
 [^src-tests-unit-test-freethreaded-gil-py]: `src/py/tests/unit/test_freethreaded_gil.py` — Python implementation module (src/py/tests/unit/test_freethreaded_gil.py).
 [^src-tests-unit-db-test-optional-driver-wheels-py]: `src/py/tests/unit/db/test_optional_driver_wheels.py` — Wheel isolation and benchmark dependency-group boundary tests.
