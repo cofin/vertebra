@@ -64,7 +64,6 @@ if TYPE_CHECKING:
     from vertebra.agent.bots import (
         BotActionButton,
         BotAdapter,
-        BotConfig,
         BotInteraction,
         BotMessage,
         BotPlatform,
@@ -421,7 +420,6 @@ __all__ = (
     "BinaryPart",
     "BotActionButton",
     "BotAdapter",
-    "BotConfig",
     "BotInteraction",
     "BotMessage",
     "BotPlatform",
@@ -714,7 +712,6 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "BinaryPart": ("vertebra.agent.providers.types", "BinaryPart"),
     "BotActionButton": ("vertebra.agent.bots", "BotActionButton"),
     "BotAdapter": ("vertebra.agent.bots", "BotAdapter"),
-    "BotConfig": ("vertebra.agent.bots", "BotConfig"),
     "BotInteraction": ("vertebra.agent.bots", "BotInteraction"),
     "BotMessage": ("vertebra.agent.bots", "BotMessage"),
     "BotPlatform": ("vertebra.agent.bots", "BotPlatform"),

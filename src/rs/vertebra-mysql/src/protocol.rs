@@ -2,10 +2,8 @@
 //! `mysql_native_password` authentication scrambles, RSA OAEP encryption, and SQL placeholder
 //! normalization.
 
-use pyo3::prelude::*;
-use pyo3::types::PyBytes;
 use rsa::pkcs8::DecodePublicKey;
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::{Oaep, RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
@@ -295,64 +293,6 @@ pub fn encrypt_caching_sha2_rsa(
         .map_err(|e| MySQLError::connection(format!("RSA-OAEP-SHA1 encryption failed: {e}")))
 }
 
-/// Decrypts a `caching_sha2_password` RSA-OAEP-SHA1 ciphertext and strips the cyclic nonce XOR
-/// and trailing NUL byte.
-pub fn decrypt_caching_sha2_rsa(
-    ciphertext: &[u8],
-    nonce: &[u8],
-    private_key: &RsaPrivateKey,
-) -> Result<Vec<u8>, MySQLError> {
-    let nonce_slice = if nonce.len() >= 20 {
-        &nonce[..20]
-    } else {
-        nonce
-    };
-    let mut decrypted = private_key
-        .decrypt(Oaep::new::<Sha1>(), ciphertext)
-        .map_err(|e| MySQLError::connection(format!("RSA-OAEP-SHA1 decryption failed: {e}")))?;
-    for (idx, byte) in decrypted.iter_mut().enumerate() {
-        *byte ^= nonce_slice[idx % nonce_slice.len()];
-    }
-    if let Some(nul_pos) = decrypted.iter().position(|&b| b == 0) {
-        decrypted.truncate(nul_pos);
-    }
-    Ok(decrypted)
-}
-
-/// Python-exposed helper for computing the 32-byte `caching_sha2_password` scramble.
-#[pyfunction]
-pub fn compute_caching_sha2_scramble<'py>(
-    py: Python<'py>,
-    password: &[u8],
-    nonce: &[u8],
-) -> PyResult<Bound<'py, PyBytes>> {
-    let out = compute_caching_sha2_scramble_bytes(password, nonce)?;
-    Ok(PyBytes::new(py, &out))
-}
-
-/// Python-exposed helper for computing the 20-byte `mysql_native_password` scramble.
-#[pyfunction]
-pub fn compute_mysql_native_scramble<'py>(
-    py: Python<'py>,
-    password: &[u8],
-    nonce: &[u8],
-) -> PyResult<Bound<'py, PyBytes>> {
-    let out = compute_mysql_native_scramble_bytes(password, nonce)?;
-    Ok(PyBytes::new(py, &out))
-}
-
-/// Python-exposed helper for encrypting a password with the server's RSA public key (`caching_sha2_password` full auth).
-#[pyfunction]
-pub fn encrypt_caching_sha2_rsa_password<'py>(
-    py: Python<'py>,
-    password: &[u8],
-    nonce: &[u8],
-    public_key_pem: &str,
-) -> PyResult<Bound<'py, PyBytes>> {
-    let encrypted = encrypt_caching_sha2_rsa(password, nonce, public_key_pem)?;
-    Ok(PyBytes::new(py, &encrypted))
-}
-
 /// Placeholder style detected in a SQL query string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaceholderPlan {
@@ -631,6 +571,7 @@ fn strip_leading_sql_comments(mut sql: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use rsa::RsaPrivateKey;
     use rsa::pkcs8::{EncodePublicKey, LineEnding};
 
     use super::*;
@@ -696,7 +637,15 @@ mod tests {
             .to_public_key_pem(LineEnding::LF)
             .unwrap();
         let cipher = encrypt_caching_sha2_rsa(password, nonce, &pub_pem).unwrap();
-        let decrypted = decrypt_caching_sha2_rsa(&cipher, nonce, &priv_key).unwrap();
+        let mut decrypted = priv_key.decrypt(Oaep::new::<Sha1>(), &cipher).unwrap();
+        for (idx, byte) in decrypted.iter_mut().enumerate() {
+            *byte ^= nonce[idx % nonce.len()];
+        }
+        let nul_pos = decrypted
+            .iter()
+            .position(|&b| b == 0)
+            .expect("decrypted payload must be NUL-terminated");
+        decrypted.truncate(nul_pos);
         assert_eq!(decrypted, password);
     }
 

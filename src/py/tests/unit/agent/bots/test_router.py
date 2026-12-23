@@ -12,7 +12,6 @@ from vertebra.agent.agents import Agent
 from vertebra.agent.bots import (
     BotActionButton,
     BotActionKind,
-    BotConfig,
     BotError,
     BotInteraction,
     BotMessage,
@@ -125,14 +124,10 @@ def test_bot_key_formatters_reject_blank_identifiers(fn_kind: str, bad_arg: str)
     [
         (lambda: BotActionButton(action_id="  ", label="Approve", value="1"), "action_id"),
         (lambda: BotActionButton(action_id="ok", label=" ", value="1"), "label"),
-        (lambda: BotConfig(platform="slack", webhook_path="slack/events"), "webhook_path"),
-        (lambda: BotConfig(platform="slack", webhook_path="/bots/slack", request_timeout_s=0.0), "request_timeout_s"),
-        (lambda: BotConfig(platform="slack", webhook_path="/bots/slack", request_timeout_s=float("nan")), "finite"),
-        (lambda: BotConfig(platform="slack", webhook_path="/bots/slack", max_body_bytes=0), "max_body_bytes"),
     ],
 )
 def test_bot_scalar_structs_validate_fields(factory: Any, err_match: str) -> None:
-    """BotActionButton and BotConfig enforce non-blank labels, leading slash paths, and positive bounds."""
+    """BotActionButton enforces non-blank action identifiers and labels."""
     with pytest.raises(ValueError, match=err_match):
         factory()
 
@@ -144,7 +139,6 @@ def test_bot_error_and_gc_discipline() -> None:
     assert err.platform == "slack"
 
     button = BotActionButton(action_id="act:1", label="OK", value="v")
-    config = BotConfig(platform="discord", webhook_path="/agent/bots/discord")
     status = BotVerificationStatus(
         platform="gchat",
         webhook_path="/agent/bots/gchat",
@@ -152,7 +146,6 @@ def test_bot_error_and_gc_discipline() -> None:
         ok=True,
     )
     assert gc.is_tracked(button) is False
-    assert gc.is_tracked(config) is False
     assert gc.is_tracked(status) is False
 
     msg = BotMessage(platform="slack", workspace_id="T1", channel_id="C1", user_id="U1", text="hi")

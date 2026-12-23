@@ -21,7 +21,6 @@ from vertebra.db.adapters.postgres import (
     PgBitString,
     PgVector,
     PostgresChangeConfig,
-    PostgresNotifyConfig,
     PostgreSQLConfig,
     SyncPostgreSQLDriver,
 )
@@ -185,7 +184,7 @@ async def test_live_async_listen_notify_delivery(pgvector_config: PostgreSQLConf
     """Verify asynchronous LISTEN/NOTIFY subscription, publish, and binary payload hydration."""
     channel = f"vtb_live_ch_{uuid.uuid4().hex[:8]}"
     async with AsyncPostgreSQLDriver(pgvector_config) as driver:
-        notify_source = driver.listen_notifications(PostgresNotifyConfig(channel=channel))
+        notify_source = driver.listen_notifications()
         async with notify_source:
             await notify_source.subscribe([channel])
             listener_iter = notify_source.listen()

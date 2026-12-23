@@ -36,7 +36,6 @@ from vertebra.db.adapters.postgres.core import PostgreSQLCore
 from vertebra.db.adapters.postgres.events import EventSessionRegistry
 from vertebra.db.adapters.postgres.notify import (
     AsyncPostgresNotificationSource,
-    PostgresNotifyConfig,
     SyncPostgresNotificationSource,
 )
 from vertebra.db.adapters.postgres.options import build_native_client_options, is_postgres_auth_rejection
@@ -1352,7 +1351,6 @@ class SyncPostgreSQLDriver(
 
     def listen_notifications(
         self,
-        config: PostgresNotifyConfig | None = None,
         *,
         change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
@@ -1363,7 +1361,6 @@ class SyncPostgreSQLDriver(
         PostgreSQLCore.validate_direct_session_config(self.config, feature="LISTEN/NOTIFY")
         return SyncPostgresNotificationSource(
             self,
-            config,
             change_feed=change_feed,
             queue_capacity=queue_capacity,
             reconnect=reconnect,
@@ -1371,7 +1368,6 @@ class SyncPostgreSQLDriver(
 
     def notification_source(
         self,
-        config: PostgresNotifyConfig | None = None,
         *,
         change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
@@ -1379,7 +1375,6 @@ class SyncPostgreSQLDriver(
     ) -> SyncPostgresNotificationSource:
         """Create a SyncPostgresNotificationSource backed by dedicated non-pooled listener connections."""
         return self.listen_notifications(
-            config,
             change_feed=change_feed,
             queue_capacity=queue_capacity,
             reconnect=reconnect,
@@ -2467,7 +2462,6 @@ class AsyncPostgreSQLDriver(
 
     def listen_notifications(
         self,
-        config: PostgresNotifyConfig | None = None,
         *,
         change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
@@ -2478,7 +2472,6 @@ class AsyncPostgreSQLDriver(
         PostgreSQLCore.validate_direct_session_config(self.config, feature="LISTEN/NOTIFY")
         return AsyncPostgresNotificationSource(
             self,
-            config,
             change_feed=change_feed,
             queue_capacity=queue_capacity,
             reconnect=reconnect,
@@ -2486,7 +2479,6 @@ class AsyncPostgreSQLDriver(
 
     def notification_source(
         self,
-        config: PostgresNotifyConfig | None = None,
         *,
         change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
@@ -2494,7 +2486,6 @@ class AsyncPostgreSQLDriver(
     ) -> AsyncPostgresNotificationSource:
         """Create an AsyncPostgresNotificationSource backed by dedicated non-pooled listener connections."""
         return self.listen_notifications(
-            config,
             change_feed=change_feed,
             queue_capacity=queue_capacity,
             reconnect=reconnect,

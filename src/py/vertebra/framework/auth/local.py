@@ -44,7 +44,6 @@ from vertebra.framework.auth.accounts import (
     PasswordResetOutcome,
     PasswordVerificationResult,
     RecoveryTokenService,
-    RegistrationMode,
     RegistrationService,
     VerificationTokenService,
     normalize_identifier,
@@ -468,7 +467,15 @@ class LocalAccessTokenIssuer:
             if not is_strict_claim_text(value):
                 msg = f"LocalAccessTokenIssuer.{label} must be non-empty whitespace-free text"
                 raise ImproperConfigurationError(msg)
-        _validate_access_token_lifetime(lifetime)
+        if (
+            type(lifetime) is not timedelta
+            or lifetime.microseconds != 0
+            or not timedelta(seconds=_MIN_TOKEN_LIFETIME_SECONDS)
+            <= lifetime
+            <= timedelta(seconds=_MAX_TOKEN_LIFETIME_SECONDS)
+        ):
+            msg = "Local access token lifetime must be whole seconds between 30s and 1h"
+            raise ImproperConfigurationError(msg)
         self._key_ring = key_ring
         self._issuer = issuer
         self._audience = audience
@@ -792,30 +799,12 @@ class LocalBearerIdentityResolver:
 
 
 class LocalAuthConfig(msgspec.Struct, frozen=True, kw_only=True):
-    """Aggregate configuration for first-party local authentication."""
+    """Reauthentication TTL configuration for first-party local authentication."""
 
-    issuer: str = "vertebra"
-    audience: str = "vertebra"
-    client_id: str = "local"
-    access_token_lifetime: timedelta = timedelta(minutes=10)
-    registration_mode: RegistrationMode = RegistrationMode.OPEN
-    require_verification: bool = True
-    password_policy: PasswordPolicy = msgspec.field(default_factory=PasswordPolicy)
     reauthentication_ttl: timedelta = DEFAULT_REAUTHENTICATION_TTL
-    verification_lifetime: timedelta = timedelta(hours=24)
-    recovery_lifetime: timedelta = timedelta(minutes=30)
 
     def __post_init__(self) -> None:
-        """Validate issuer, audience, client_id, and bounded durations."""
-        for label, value in (
-            ("issuer", self.issuer),
-            ("audience", self.audience),
-            ("client_id", self.client_id),
-        ):
-            if not is_strict_claim_text(value):
-                msg = f"LocalAuthConfig.{label} must be non-empty whitespace-free text"
-                raise ImproperConfigurationError(msg)
-        _validate_access_token_lifetime(self.access_token_lifetime)
+        """Validate that ``reauthentication_ttl`` is positive and at most 5 minutes."""
         if self.reauthentication_ttl <= timedelta(0) or self.reauthentication_ttl > DEFAULT_REAUTHENTICATION_TTL:
             msg = "LocalAuthConfig.reauthentication_ttl must be positive and at most 5 minutes"
             raise ImproperConfigurationError(msg)
@@ -1237,18 +1226,6 @@ class _ParsedScryptHash(msgspec.Struct, frozen=True, gc=False):
     p: int
     salt: bytes
     digest: bytes
-
-
-def _validate_access_token_lifetime(lifetime: timedelta) -> None:
-    if (
-        type(lifetime) is not timedelta
-        or lifetime.microseconds != 0
-        or not timedelta(seconds=_MIN_TOKEN_LIFETIME_SECONDS)
-        <= lifetime
-        <= timedelta(seconds=_MAX_TOKEN_LIFETIME_SECONDS)
-    ):
-        msg = "Local access token lifetime must be whole seconds between 30s and 1h"
-        raise ImproperConfigurationError(msg)
 
 
 def _validate_security_epoch(value: int) -> None:

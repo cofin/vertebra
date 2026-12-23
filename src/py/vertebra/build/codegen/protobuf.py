@@ -494,16 +494,6 @@ class ProtobufParser:
         return blocks
 
     @classmethod
-    def _resolve_ir_forward_refs(
-        cls,
-        node: TypeNode,
-        declared_types: "Mapping[str, ObjectType]",
-    ) -> TypeNode:
-        """Resolve forward NamedTypeRef nodes transitively while preserving cycle edges as NamedTypeRef."""
-        resolved, _ = cls._resolve_ir_node(node, declared_types, frozenset(), {})
-        return resolved
-
-    @classmethod
     def _resolve_object_type(
         cls,
         msg_name: str,

@@ -16,7 +16,7 @@ from vertebra.db.driver import (
     NotSupportedError,
     SyncNotificationSource,
 )
-from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
@@ -29,41 +29,8 @@ if TYPE_CHECKING:
 
 __all__ = (
     "AsyncPostgresNotificationSource",
-    "PostgresNotifyConfig",
     "SyncPostgresNotificationSource",
 )
-
-
-class PostgresNotifyConfig(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
-    """PostgreSQL notification and logical replication configuration."""
-
-    channel: str = "vertebra_events"
-    """Default PostgreSQL notification channel identifier."""
-
-    spill_threshold_bytes: int = 7500
-    """Maximum inline notification payload bytes before ChangeFeed spill storage."""
-
-    spill_table: str = "vertebra_notify_spill"
-    """Relational fallback spill table identifier."""
-
-    spill_prefix: str = "cdc/spill"
-    """Object key prefix for spilled notification payloads."""
-
-    replication_slot_name: str = "vertebra_cdc_slot"
-    """PostgreSQL logical replication slot identifier."""
-
-    publication_name: str = "vertebra_pub"
-    """PostgreSQL logical replication publication identifier."""
-
-    max_slot_wal_keep_size_mb: int = 4096
-    """Maximum WAL retention size in megabytes for logical replication slots."""
-
-    def __post_init__(self) -> None:
-        """Validate channel and replication SQL identifiers without I/O."""
-        _validate_channel(self.channel)
-        validate_identifier(self.spill_table, "spill_table", allow_dots=False)
-        validate_identifier(self.replication_slot_name, "replication_slot_name", allow_dots=False)
-        validate_identifier(self.publication_name, "publication_name", allow_dots=False)
 
 
 class _PostgresNotificationSourceBase[
@@ -74,7 +41,6 @@ class _PostgresNotificationSourceBase[
 
     __slots__ = (
         "_change_feed",
-        "_config",
         "_driver",
         "_listener",
         "_listening",
@@ -86,7 +52,6 @@ class _PostgresNotificationSourceBase[
     def __init__(
         self,
         driver: DriverT,
-        config: PostgresNotifyConfig | None = None,
         *,
         change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
@@ -105,7 +70,6 @@ class _PostgresNotificationSourceBase[
             msg = "reconnect must be a bool"
             raise TypeError(msg)
         self._driver: DriverT = driver
-        self._config = config or PostgresNotifyConfig()
         self._change_feed = change_feed
         self._queue_capacity = queue_capacity
         self._reconnect = reconnect_obj
@@ -208,7 +172,6 @@ class AsyncPostgresNotificationSource(
     def __init__(
         self,
         driver: "AsyncPostgresNotificationDriver",
-        config: PostgresNotifyConfig | None = None,
         *,
         change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
@@ -217,7 +180,6 @@ class AsyncPostgresNotificationSource(
         """Initialize a protocol-typed PostgreSQL notification source without auto-subscribing."""
         super().__init__(
             driver,
-            config,
             change_feed=change_feed,
             queue_capacity=queue_capacity,
             reconnect=reconnect,
@@ -454,7 +416,6 @@ class SyncPostgresNotificationSource(
     def __init__(
         self,
         driver: "SyncPostgresNotificationDriver",
-        config: PostgresNotifyConfig | None = None,
         *,
         change_feed: "ChangeFeed | None" = None,
         queue_capacity: int = 1024,
@@ -463,7 +424,6 @@ class SyncPostgresNotificationSource(
         """Initialize a protocol-typed synchronous PostgreSQL notification source without auto-subscribing."""
         super().__init__(
             driver,
-            config,
             change_feed=change_feed,
             queue_capacity=queue_capacity,
             reconnect=reconnect,

@@ -141,15 +141,6 @@ impl ShmLeaseTable {
         }
     }
 
-    pub const fn required_size_with_config(
-        pool_size: u32,
-        max_overflow: u32,
-        stmt_capacity: u32,
-        max_partitions: u32,
-    ) -> usize {
-        Self::required_size_with_partitions(pool_size, max_overflow, stmt_capacity, max_partitions)
-    }
-
     pub const fn required_size_with_statements(
         pool_size: u32,
         max_overflow: u32,
@@ -178,22 +169,6 @@ impl ShmLeaseTable {
             max_partitions,
         )?;
         Self::attach_region(region)
-    }
-
-    pub fn init_in_region_with_config(
-        region: ShmRegion,
-        pool_size: u32,
-        max_overflow: u32,
-        stmt_capacity: u32,
-        max_partitions: u32,
-    ) -> Result<Self, BrokerError> {
-        Self::init_in_region_with_partitions(
-            region,
-            pool_size,
-            max_overflow,
-            stmt_capacity,
-            max_partitions,
-        )
     }
 
     pub fn init_in_region_with_statements(
@@ -557,17 +532,6 @@ impl ShmLeaseTable {
     }
 
     #[cfg(any(unix, windows))]
-    pub fn create_with_config(
-        name: &str,
-        pool_size: u32,
-        max_overflow: u32,
-        stmt_capacity: u32,
-        max_partitions: u32,
-    ) -> Result<(Self, ShmStatementCache), BrokerError> {
-        Self::create_with_partitions(name, pool_size, max_overflow, stmt_capacity, max_partitions)
-    }
-
-    #[cfg(any(unix, windows))]
     pub fn create_with_statements(
         name: &str,
         pool_size: u32,
@@ -664,17 +628,6 @@ impl ShmLeaseTable {
     }
 
     #[cfg(any(unix, windows))]
-    pub fn open_with_config(
-        name: &str,
-        pool_size: Option<u32>,
-        max_overflow: Option<u32>,
-        stmt_capacity: Option<u32>,
-        max_partitions: Option<u32>,
-    ) -> Result<(Self, ShmStatementCache), BrokerError> {
-        Self::open_with_partitions(name, pool_size, max_overflow, stmt_capacity, max_partitions)
-    }
-
-    #[cfg(any(unix, windows))]
     pub fn open_with_statements(
         name: &str,
         pool_size: Option<u32>,
@@ -732,39 +685,6 @@ impl ShmLeaseTable {
             .statement_cache()
             .ok_or(BrokerError::InvalidCapacity)?;
         Ok((table, cache, created))
-    }
-
-    #[cfg(any(unix, windows))]
-    pub fn open_or_create_with_config(
-        name: &str,
-        pool_size: u32,
-        max_overflow: u32,
-        stmt_capacity: u32,
-        max_partitions: u32,
-    ) -> Result<(Self, ShmStatementCache, bool), BrokerError> {
-        Self::open_or_create_with_partitions(
-            name,
-            pool_size,
-            max_overflow,
-            stmt_capacity,
-            max_partitions,
-        )
-    }
-
-    #[cfg(any(unix, windows))]
-    pub fn open_or_create_with_statements(
-        name: &str,
-        pool_size: u32,
-        max_overflow: u32,
-        stmt_capacity: u32,
-    ) -> Result<(Self, ShmStatementCache, bool), BrokerError> {
-        Self::open_or_create_with_partitions(
-            name,
-            pool_size,
-            max_overflow,
-            stmt_capacity,
-            DEFAULT_POOL_PARTITIONS,
-        )
     }
 
     pub fn statement_cache(&self) -> Option<ShmStatementCache> {

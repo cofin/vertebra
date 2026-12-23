@@ -54,7 +54,6 @@ from vertebra.server.dispatch.arguments import (
     _bind_request_seed_builder,
     _build_default_route_registry,
     _build_no_di_flat_invoker,
-    _build_sync_arg_resolver,
     _can_solve_subgraph_sync_fast,
     _compile_handler_param_plans,
     _name_invoker,
@@ -127,8 +126,6 @@ class HandlerSpec(msgspec.Struct, frozen=True):
     """When True, offload synchronous handler execution onto the worker thread pool."""
     status_code: int = 200
     """Default HTTP response status code configured on the route."""
-    arg_resolver: Callable[[Any], tuple[Any, ...]] | None = None
-    """Optional pre-compiled callable resolving positional arguments from a `Request`."""
     exception_context: ExceptionDispatchContext | None = None
     """Optional route-scoped exception handling, hook, and debug context."""
     error_method: str | None = None
@@ -1029,7 +1026,6 @@ def _compile_handler_spec_core(
             sync_to_thread=plan.resolved_sync_to_thread,
             status_code=plan.status_code,
             exception_context=plan.route_exception_context,
-            arg_resolver=lambda _req: (),
         )
 
     if (
@@ -1046,10 +1042,7 @@ def _compile_handler_spec_core(
             sync_to_thread=plan.resolved_sync_to_thread,
             status_code=plan.status_code,
             exception_context=plan.route_exception_context,
-            arg_resolver=lambda req: (req,),
         )
-
-    arg_resolver = _build_sync_arg_resolver(plan)
 
     if plan.handler_is_async and not plan.has_di_params and not plan.has_di_context_param and not plan.guard_plans:
         invoker = _build_no_di_flat_invoker(plan, "_invoke_async_no_di_flat")
@@ -1076,7 +1069,6 @@ def _compile_handler_spec_core(
         sync_to_thread=use_sync_to_thread,
         status_code=plan.status_code,
         exception_context=plan.route_exception_context,
-        arg_resolver=arg_resolver,
     )
 
 
@@ -1697,7 +1689,6 @@ def _wrap_response_cache_spec(spec: HandlerSpec, route_cache: CompiledRouteCache
         return msgspec.structs.replace(
             spec,
             invoker=_name_invoker(_invoke_cached_sync, "_invoke_cached_sync"),
-            arg_resolver=None,
         )
 
     async def _invoke_cached_async(request: Request) -> Any:
@@ -1741,5 +1732,4 @@ def _wrap_response_cache_spec(spec: HandlerSpec, route_cache: CompiledRouteCache
         is_async=True,
         sync_to_thread=False,
         invoker=_name_invoker(_invoke_cached_async, "_invoke_cached_async"),
-        arg_resolver=None,
     )

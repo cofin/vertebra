@@ -1,7 +1,7 @@
 pub const FLAG_STREAMING: u16 = 1 << 0;
 pub const FLAG_FINAL: u16 = 1 << 1;
 pub const FLAG_ERROR: u16 = 1 << 2;
-pub const FLAG_COMPRESSED: u16 = 1 << 3;
+// Bit 1 << 3 was retired with FLAG_COMPRESSED; keep higher flag bit positions stable.
 pub const FLAG_HEADERS_SENT: u16 = 1 << 4;
 pub const FLAG_TRAILERS: u16 = 1 << 5;
 /// Stream frame carries an ingress SSE hub topic operation; `request_id` and `status` are zero.

@@ -120,7 +120,6 @@ class EmailConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     api_key: str | None = None
     api_base_url: str | None = None
     mailgun_domain: str | None = None
-    webhook_secret: str | None = None
     max_retries: int = 3
     initial_backoff_seconds: float = 0.5
     aws_region: str = "us-east-1"

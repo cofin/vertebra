@@ -20,8 +20,6 @@ from sqlspec.core import (
     SQL,
     DriverParameterProfile,
     ParameterStyle,
-    ParameterStyleConfig,
-    StatementConfig,
     StatementStack,
 )
 from sqlspec.driver import (
@@ -148,21 +146,6 @@ async def test_base_async_driver_preserves_zero_row_columns_and_cursor_contract(
     assert empty_res.all() == []
     assert empty_res.column_names == ["alpha", "beta"]
     assert empty_res.num_rows == 0
-
-
-def test_non_mutating_statement_config_merge() -> None:
-    """_merge_statement_config never mutates its base StatementConfig."""
-    base = StatementConfig(
-        dialect="sqlite",
-        parameter_config=ParameterStyleConfig(
-            default_parameter_style=ParameterStyle.QMARK,
-            supported_parameter_styles={ParameterStyle.QMARK},
-        ),
-    )
-    updated = BaseSyncDriver._merge_statement_config(base, dialect="mysql", enable_caching=False)
-    assert base.dialect == "sqlite"
-    assert updated.dialect == "mysql"
-    assert updated.enable_caching is False
 
 
 @pytest.mark.parametrize(
@@ -1346,7 +1329,7 @@ async def test_driver_stream_arrow_batches_and_row_sources(mode: Literal["sync",
 
 
 def test_driver_exception_mapping_and_arrow_helpers() -> None:
-    """Native exception mapping, StatementConfig merge, and Arrow coercion helpers cover all fallback branches."""
+    """Native exception mapping and Arrow coercion helpers cover all fallback branches."""
 
     class _CodedGcpError(GoogleCloudError):
         code: Any
@@ -1385,11 +1368,6 @@ def test_driver_exception_mapping_and_arrow_helpers() -> None:
         OperationCancelledError,
     )
     assert BaseSyncDriver._map_native_database_exception(RuntimeError("unexpected")) is None
-
-    base_cfg = StatementConfig(dialect="sqlite")
-    override_cfg = StatementConfig(dialect="postgres")
-    assert BaseSyncDriver._merge_statement_config(base_cfg, override_cfg) is override_cfg
-    assert BaseSyncDriver._merge_statement_config(base_cfg) is base_cfg
 
     table = pa.table({"id": [1, 2, 3]})
     reader = pa.RecordBatchReader.from_batches(table.schema, table.to_batches())

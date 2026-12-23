@@ -24,6 +24,7 @@ from vertebra.framework.queues import QueueConfig, QueueService, task
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
 from vertebra.server.platform import HealthProbeServer, LameDuckController, ZPagesRegistry
 from vertebra.server.worker import Worker
+from vertebra.server.worker.runtime import resolve_colocated_queue_service
 from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.utils.serializers import decode_json
 
@@ -888,7 +889,7 @@ def test_worker_resolves_app_di_queue_service_even_with_stateful_mount_lacking_q
     sub_app = type("MountedSubApp", (), {"state": {}})()
     worker = Worker({}, mounts=[("/sub", sub_app, "asgi")], app_obj=root_app, max_batches=1)
 
-    assert worker._resolve_colocated_queue_service(lifespan_states={}) is qs
+    assert resolve_colocated_queue_service(worker, lifespan_states={}) is qs
 
 
 def test_vtb_run_with_workers_preflight_rejects_app_without_queue_before_supervisor(

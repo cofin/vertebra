@@ -636,16 +636,16 @@ fn test_shm_lease_table_aba_cross_partition_release_and_partition_wakeup() {
 #[test]
 fn test_configurable_max_partitions_bounds_and_accounting() {
     let invalid_zero =
-        ShmRegion::create(ShmLeaseTable::required_size_with_config(4, 0, 0, 1)).unwrap();
+        ShmRegion::create(ShmLeaseTable::required_size_with_partitions(4, 0, 0, 1)).unwrap();
     assert_eq!(
-        ShmLeaseTable::init_in_region_with_config(invalid_zero, 4, 0, 0, 0).err(),
+        ShmLeaseTable::init_in_region_with_partitions(invalid_zero, 4, 0, 0, 0).err(),
         Some(BrokerError::InvalidCapacity)
     );
 
     let invalid_over =
-        ShmRegion::create(ShmLeaseTable::required_size_with_config(4, 0, 0, 1)).unwrap();
+        ShmRegion::create(ShmLeaseTable::required_size_with_partitions(4, 0, 0, 1)).unwrap();
     assert_eq!(
-        ShmLeaseTable::init_in_region_with_config(
+        ShmLeaseTable::init_in_region_with_partitions(
             invalid_over,
             4,
             0,
@@ -656,9 +656,10 @@ fn test_configurable_max_partitions_bounds_and_accounting() {
         Some(BrokerError::InvalidCapacity)
     );
 
-    let small_size = ShmLeaseTable::required_size_with_config(4, 0, 0, 4);
+    let small_size = ShmLeaseTable::required_size_with_partitions(4, 0, 0, 4);
     let small_region = ShmRegion::create(small_size).unwrap();
-    let small_table = ShmLeaseTable::init_in_region_with_config(small_region, 4, 0, 0, 4).unwrap();
+    let small_table =
+        ShmLeaseTable::init_in_region_with_partitions(small_region, 4, 0, 0, 4).unwrap();
     assert_eq!(small_table.max_partitions(), 4);
     assert_eq!(small_table.partitions_slice().len(), 4);
     for idx in 0..4 {
@@ -681,10 +682,10 @@ fn test_configurable_max_partitions_bounds_and_accounting() {
         Err(BrokerError::PartitionsExhausted)
     );
 
-    let large_size = ShmLeaseTable::required_size_with_config(8, 2, 0, 128);
+    let large_size = ShmLeaseTable::required_size_with_partitions(8, 2, 0, 128);
     let large_region = ShmRegion::create(large_size).unwrap();
     let large_table =
-        ShmLeaseTable::init_in_region_with_config(large_region, 8, 2, 0, 128).unwrap();
+        ShmLeaseTable::init_in_region_with_partitions(large_region, 8, 2, 0, 128).unwrap();
     assert_eq!(large_table.max_partitions(), 128);
     assert_eq!(large_table.partitions_slice().len(), 128);
 
@@ -748,18 +749,31 @@ fn test_configurable_max_partitions_bounds_and_accounting() {
     #[cfg(unix)]
     {
         let shm_name = crate::unique_shm_name("/vtb-part-cfg");
-        if let Ok((created_table, _)) = ShmLeaseTable::create_with_config(&shm_name, 4, 1, 16, 96) {
+        if let Ok((created_table, _)) =
+            ShmLeaseTable::create_with_partitions(&shm_name, 4, 1, 16, 96)
+        {
             assert_eq!(created_table.max_partitions(), 96);
-            let (opened_table, _) =
-                ShmLeaseTable::open_with_config(&shm_name, Some(4), Some(1), Some(16), Some(96))
-                    .unwrap();
+            let (opened_table, _) = ShmLeaseTable::open_with_partitions(
+                &shm_name,
+                Some(4),
+                Some(1),
+                Some(16),
+                Some(96),
+            )
+            .unwrap();
             assert_eq!(opened_table.max_partitions(), 96);
             assert!(matches!(
-                ShmLeaseTable::open_with_config(&shm_name, Some(4), Some(1), Some(16), Some(64)),
+                ShmLeaseTable::open_with_partitions(
+                    &shm_name,
+                    Some(4),
+                    Some(1),
+                    Some(16),
+                    Some(64)
+                ),
                 Err(BrokerError::SegmentInUse { .. })
             ));
             assert_eq!(
-                ShmLeaseTable::open_with_config(&shm_name, Some(4), Some(1), Some(16), Some(0))
+                ShmLeaseTable::open_with_partitions(&shm_name, Some(4), Some(1), Some(16), Some(0))
                     .err(),
                 Some(BrokerError::InvalidCapacity)
             );

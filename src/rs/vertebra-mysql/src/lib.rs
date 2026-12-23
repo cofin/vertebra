@@ -35,8 +35,7 @@ use crate::client::{DecodedCell, DecodedResultSet, MySQLClientCore, execute_resu
 
 pub use arrow_ipc::{
     DEFAULT_MYSQL_ARROW_SHM_CAPACITY, MYSQL_ARROW_DECIMAL_SCALE, ShmArrowBatchHandle,
-    decode_arrow_ipc_to_mysql_rows, encode_result_set_to_arrow_ipc, encode_result_set_to_shm,
-    encode_result_set_to_shm_batches, next_mysql_shm_name, open_mysql_shm_writer,
+    decode_arrow_ipc_to_mysql_rows, encode_result_set_to_shm, encode_result_set_to_shm_batches,
 };
 pub use client::{AsyncMySQLClient, MYSQL_COMPLETION_DRAINER_ATTR, SyncMySQLClient};
 pub use config::{MySQLConnectConfig, MySQLSslMode};
@@ -44,11 +43,9 @@ pub use errors::{MySQLError, MySQLErrorKind, classify_mysql_error, map_mysql_err
 #[cfg(feature = "test-server")]
 pub use loopback::MySQLWireTestServer;
 pub use protocol::{
-    HandshakeV10, PlaceholderPlan, compute_caching_sha2_scramble,
-    compute_caching_sha2_scramble_bytes, compute_mysql_native_scramble,
+    HandshakeV10, PlaceholderPlan, compute_caching_sha2_scramble_bytes,
     compute_mysql_native_scramble_bytes, decode_mysql_packet, encode_mysql_packet,
-    encrypt_caching_sha2_rsa, encrypt_caching_sha2_rsa_password, normalize_mysql_placeholders,
-    split_sql_statements,
+    encrypt_caching_sha2_rsa, normalize_mysql_placeholders, split_sql_statements,
 };
 
 fn scalar_to_mysql_value(scalar: &DbRpcScalar) -> Value {
@@ -543,11 +540,7 @@ fn _mysql(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AsyncMySQLClient>()?;
     #[cfg(feature = "test-server")]
     m.add_class::<MySQLWireTestServer>()?;
-    m.add_function(wrap_pyfunction!(compute_caching_sha2_scramble, m)?)?;
-    m.add_function(wrap_pyfunction!(compute_mysql_native_scramble, m)?)?;
-    m.add_function(wrap_pyfunction!(encrypt_caching_sha2_rsa_password, m)?)?;
     m.add_function(wrap_pyfunction!(map_mysql_error, m)?)?;
-    m.add_function(wrap_pyfunction!(next_mysql_shm_name, m)?)?;
     cursor::register(m)?;
     Ok(())
 }

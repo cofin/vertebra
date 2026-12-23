@@ -23,13 +23,12 @@ use arrow_array::{
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use mysql_async::Value;
 use mysql_async::consts::ColumnType;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
-use vertebra_db::arrow_shm::{ShmArrowBatchWriter, ShmArrowStreamWriter};
+use vertebra_db::arrow_shm::ShmArrowBatchWriter;
 use vertebra_db::civil::{
     civil_from_days, days_from_civil as shared_days_from_civil, format_iso_date_ymd,
 };
@@ -49,26 +48,6 @@ pub type ShmArrowBatchHandle = (String, usize, usize, Arc<ShmRegion>);
 
 const MYSQL_SHM_PREFIX: &str = "/vtb-my";
 const MYSQL_SHM_SEP: char = '-';
-
-/// Allocate the next unique process-scoped POSIX shared-memory name (`/vtb-my-<pid>-<seq>`, `<= 31` bytes)
-/// for a MySQL `VTBARROW` result cursor.
-#[inline]
-#[pyo3::pyfunction]
-pub fn next_mysql_shm_name() -> String {
-    next_shm_name(MYSQL_SHM_PREFIX, MYSQL_SHM_SEP)
-}
-
-/// Open a [`ShmArrowStreamWriter`] backed by a fresh `/vtb-my-*` POSIX shared-memory segment
-/// initialized with `schema_ipc_frame`.
-pub fn open_mysql_shm_writer(schema_ipc_frame: &[u8]) -> Result<ShmArrowStreamWriter, MySQLError> {
-    let shm_name = next_shm_name(MYSQL_SHM_PREFIX, MYSQL_SHM_SEP);
-    ShmArrowStreamWriter::create(
-        &shm_name,
-        DEFAULT_MYSQL_ARROW_SHM_CAPACITY,
-        schema_ipc_frame,
-    )
-    .map_err(MySQLError::protocol)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArrowColKind {
@@ -500,49 +479,6 @@ fn infer_result_set_schema(
     (Arc::new(Schema::new(fields)), kinds)
 }
 
-fn for_each_result_batch(
-    schema: &Arc<Schema>,
-    kinds: &[ArrowColKind],
-    rows: &[Vec<DecodedCell>],
-    batch_size: usize,
-    mut emit: impl FnMut(&RecordBatch) -> Result<(), MySQLError>,
-) -> Result<(), MySQLError> {
-    let chunk_len = batch_size.max(1);
-    if rows.is_empty() {
-        let batch = build_record_batch(schema, kinds, &[])?;
-        return emit(&batch);
-    }
-    for chunk in rows.chunks(chunk_len) {
-        let batch = build_record_batch(schema, kinds, chunk)?;
-        emit(&batch)?;
-    }
-    Ok(())
-}
-
-/// Serialize decoded MySQL result-set columns and rows into an Arrow IPC stream (`Vec<u8>`).
-pub fn encode_result_set_to_arrow_ipc(
-    columns: &[(String, u8)],
-    rows: &[Vec<DecodedCell>],
-    batch_size: usize,
-) -> Result<Vec<u8>, MySQLError> {
-    let (schema, kinds) = infer_result_set_schema(columns, rows);
-    let mut ipc_bytes = Vec::with_capacity(1024 + rows.len() * 32);
-    {
-        let mut writer = StreamWriter::try_new(&mut ipc_bytes, &schema).map_err(|e| {
-            MySQLError::protocol(format!("Failed to initialize Arrow IPC StreamWriter: {e}"))
-        })?;
-        for_each_result_batch(&schema, &kinds, rows, batch_size, |batch| {
-            writer.write(batch).map_err(|e| {
-                MySQLError::protocol(format!("Failed to write Arrow RecordBatch: {e}"))
-            })
-        })?;
-        writer
-            .finish()
-            .map_err(|e| MySQLError::protocol(format!("Failed to finish Arrow IPC stream: {e}")))?;
-    }
-    Ok(ipc_bytes)
-}
-
 /// Encode a decoded MySQL result set into a single `VTBARROW` POSIX shared-memory segment.
 pub fn encode_result_set_to_shm(
     columns: &[(String, u8)],
@@ -554,9 +490,15 @@ pub fn encode_result_set_to_shm(
     let mut writer =
         ShmArrowBatchWriter::create(&shm_name, DEFAULT_MYSQL_ARROW_SHM_CAPACITY, schema.as_ref())
             .map_err(MySQLError::protocol)?;
-    for_each_result_batch(&schema, &kinds, rows, batch_size, |batch| {
-        writer.write(batch).map_err(MySQLError::protocol)
-    })?;
+    if rows.is_empty() {
+        let batch = build_record_batch(&schema, &kinds, &[])?;
+        writer.write(&batch).map_err(MySQLError::protocol)?;
+    } else {
+        for chunk in rows.chunks(batch_size.max(1)) {
+            let batch = build_record_batch(&schema, &kinds, chunk)?;
+            writer.write(&batch).map_err(MySQLError::protocol)?;
+        }
+    }
     writer.finish_unregistered().map_err(MySQLError::protocol)
 }
 
@@ -1003,18 +945,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_shm_name_length_and_prefix() {
-        let name = next_mysql_shm_name();
-        assert!(name.starts_with("/vtb-my-"));
-        assert!(
-            name.len() <= 31,
-            "SHM name too long: {} ({})",
-            name,
-            name.len()
-        );
-    }
-
-    #[test]
     fn test_encode_and_decode_arrow_ipc_roundtrip_all_types() {
         let columns = vec![
             ("id".to_string(), ColumnType::MYSQL_TYPE_LONGLONG as u8),
@@ -1058,6 +988,12 @@ mod tests {
         let (shm_name, byte_len, row_count, region) =
             encode_result_set_to_shm(&columns, &rows, 1024).expect("encode to shm");
         assert!(shm_name.starts_with("/vtb-my-"));
+        assert!(
+            shm_name.len() <= 31,
+            "SHM name too long: {} ({})",
+            shm_name,
+            shm_name.len()
+        );
         assert!(byte_len > 0);
         assert_eq!(row_count, 2);
 

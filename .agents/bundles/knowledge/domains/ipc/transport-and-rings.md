@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:bb-executor
+    at: "2026-12-23T17:12:00Z"
+    commit: "8bfee76b0"
   - by: agent:flow-executor
     at: "2026-12-13T16:59:04Z"
     commit: d64def3b
@@ -112,8 +115,8 @@ Where each IPC type lives and what it owns. Behavior, Dekker sleep/wake handshak
 
 | Symbol | Module | Responsibility |
 |---|---|---|
-| [`FLAG_*` (`u16`), `PUBSUB_STREAM_ID`, `encode_pubsub_message`, `decode_pubsub_message`](../../../../../src/rs/vertebra-core/src/ipc.rs)[^src-vertebra-core-src-ipc-rs] | `ipc` | Stream frame flags (`FLAG_STREAMING`, `FLAG_FINAL`, `FLAG_ERROR`, `FLAG_COMPRESSED`, `FLAG_HEADERS_SENT`, `FLAG_TRAILERS`, `FLAG_SSE_PUBLISH`, `FLAG_SSE_ATTACH`) and pub/sub message codec. |
-| [`RequestHeader`, `ResponseHeader`, `flags`, `response_flags`](../../../../../src/rs/vertebra-core/src/protocol/mod.rs)[^src-vertebra-core-src-protocol-mod-rs] | `protocol` | `u32` protocol flags (`PRIORITY`, `COMPRESSED`, `FIRE_AND_FORGET`, `BATCH`, `OK`, `ERROR`, `STREAMING`, `FINAL`, `HEADERS_SENT`, `TRAILERS`) and `STREAM_START`/`STREAM_CHUNK`/`STREAM_END` combinations. |
+| [`FLAG_*` (`u16`), `PUBSUB_STREAM_ID`, `encode_pubsub_message`, `decode_pubsub_message`](../../../../../src/rs/vertebra-core/src/ipc.rs)[^src-vertebra-core-src-ipc-rs] | `ipc` | Stream frame flags (`FLAG_STREAMING`, `FLAG_FINAL`, `FLAG_ERROR`, `FLAG_HEADERS_SENT`, `FLAG_TRAILERS`, `FLAG_SSE_PUBLISH`, `FLAG_SSE_ATTACH`) and pub/sub message codec. |
+| [`flags`](../../../../../src/rs/vertebra-core/src/protocol/mod.rs)[^src-vertebra-core-src-protocol-mod-rs] | `protocol` | `u32` protocol flags (`NONE`, `PRIORITY`, `COMPRESSED`, `FIRE_AND_FORGET`, `BATCH`, `OK`, `ERROR`, `SHM_OVERFLOW`, `TLS`); bits 6-7 belong to `CompressionCodec` when `COMPRESSED` is set, and bits 8-9 are retired. |
 | [`CompressionCodec`](../../../../../src/rs/vertebra-core/src/protocol/codec.rs)[^src-vertebra-core-src-protocol-codec-rs] | `protocol::codec` | `None`/`Lz4`/`Zstd`, encoded as `flags::COMPRESSED` plus bits 6-7; applied per sealed batch slab. |
 | `RESPONSE_FRAME_MAGIC`, `RESPONSE_HEADER_SIZE`, `ResponseData`, `ResponseFrameView` | `transport::ring_pair` | `ResponseData::parse_frame` reads the 24-byte `VRE2` header for unary and streaming responses. `drain_frames_with` exposes the flags and borrowed headers and body. |
 

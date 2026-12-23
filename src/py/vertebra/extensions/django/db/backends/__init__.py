@@ -64,7 +64,6 @@ class BackendPoolerConfig(msgspec.Struct, frozen=True, gc=False):
     cloud_sql_instance: str | None = None
     alloydb_instance_uri: str | None = None
     wallet_zip: str | bytes | None = None
-    enable_vector_handlers: bool = True
     max_connections: int = 32
 
     def needs_direct_for_ddl(self) -> bool:
@@ -126,7 +125,6 @@ class DatabaseWrapperMixin:
             cloud_sql_instance=options.get("cloud_sql_instance"),
             alloydb_instance_uri=options.get("alloydb_instance_uri"),
             wallet_zip=options.get("wallet_zip"),
-            enable_vector_handlers=bool(options.get("enable_vector_handlers", True)),
             max_connections=int(options.get("max_connections", 32)),
         )
         self._share_pool: bool = bool(options.get("share_pool", True))

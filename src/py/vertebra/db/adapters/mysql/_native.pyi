@@ -20,11 +20,7 @@ __all__ = [
     "__version__",
     "broker_engine_capsule",
     "compile_binds",
-    "compute_caching_sha2_scramble",
-    "compute_mysql_native_scramble",
-    "encrypt_caching_sha2_rsa_password",
     "map_mysql_error",
-    "next_mysql_shm_name",
 ]
 
 def broker_engine_capsule() -> object: ...
@@ -32,15 +28,11 @@ def compile_binds(
     sql: str,
     parameters: Sequence[Any] | Mapping[str, Any] | None = None,
 ) -> tuple[str, tuple[Any, ...]]: ...
-def compute_caching_sha2_scramble(password: bytes, nonce: bytes) -> bytes: ...
-def compute_mysql_native_scramble(password: bytes, nonce: bytes) -> bytes: ...
-def encrypt_caching_sha2_rsa_password(password: bytes, nonce: bytes, public_key_pem: str) -> bytes: ...
 def map_mysql_error(
     errno: int,
     sqlstate: str | None = None,
     message: str = "MySQL error",
 ) -> Exception: ...
-def next_mysql_shm_name() -> str: ...
 
 @final
 class MySQLWireTestServer:

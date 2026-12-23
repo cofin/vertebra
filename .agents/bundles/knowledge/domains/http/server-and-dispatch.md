@@ -12,6 +12,9 @@ generated:
   by: flow/0.26.0
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:bb-executor
+    at: "2026-12-23T17:12:00Z"
+    commit: "8bfee76b0"
   - by: agent:flow-executor
     at: "2026-12-13T16:59:04Z"
     commit: d64def3b
@@ -140,7 +143,7 @@ sources:
 
 | Symbol | Module | Responsibility |
 |---|---|---|
-| [`RequestBatcher`](../../../../../src/rs/vertebra-http/src/batcher.rs)[^src-vertebra-http-src-batcher-rs] / `BatchLimit` / `PendingRequest` / `PendingResponse` / `method_tag` / `http_version_tag` | `vertebra_http::batcher` | Double-buffered opportunistic batcher (`spawn_pool`, `with_shard`; `1..8` shards, capacity `16,384`, `BatchLimit::default()` = `64`) draining ready requests and gating `yield_now().await` on `!rx.is_empty() \|\| rx.capacity() < rx.max_capacity()` into `Dispatcher::dispatch_requests_from_shard_with_scratch`. |
+| [`RequestBatcher`](../../../../../src/rs/vertebra-http/src/batcher.rs)[^src-vertebra-http-src-batcher-rs] / `BatchLimit` / `PendingRequest` / `PendingResponse` / `http_version_tag` | `vertebra_http::batcher` | Double-buffered opportunistic batcher (`spawn_pool`, `with_shard`; `1..8` shards, capacity `16,384`, `BatchLimit::default()` = `64`) draining ready requests and gating `yield_now().await` on `!rx.is_empty() \|\| rx.capacity() < rx.max_capacity()` into `Dispatcher::dispatch_requests_from_shard_with_scratch`. |
 | [`Dispatcher`](../../../../../src/rs/vertebra-http/src/dispatcher/mod.rs)[^src-vertebra-http-src-dispatcher-mod-rs] / `DispatchBackend` (`Direct`, `Bridge`, `Shm`) / `BridgeCorrelation` | `vertebra_http::dispatcher` | Routes batches by backend; `BridgeCorrelation` uses 8 `Mutex<InFlightRequests>` shards, zero-copy `BatchBridge::submit_inprocess_batch`, direct `BatchResponseSink`/`ResponseSink` (`complete_many` / `complete_bridge_batch`) and bounded `StreamSink` completion, `register_pending` / `dispatch_single`, and `spawn_bridge_sweeper`. |
 | [`ShmDispatcher`](../../../../../src/rs/vertebra-http/src/dispatcher/shm.rs)[^src-vertebra-http-src-dispatcher-shm-rs] / `ShmDispatchScratch` / `ShmTargetError` | `vertebra_http::dispatcher::shm` | Lock-free 1:1 shard-sticky worker routing (`home = shard_idx % worker_count`, MRU warm-worker affinity at `prev_active == 0`, least-loaded spillover when unhealthy/full/`in_flight > 64`), per-worker `healthy` and `in_flight` state, reusable `ShmDispatchScratch`, direct `try_send_with` slot serialization (`VQOV` overflow spill for `> 64 KiB`), targeted `dispatch_to_worker`, Dekker `notify_request_if_sleeping`, and 8 `Mutex<InFlightRequests>` shards. |
 | [`InFlightRequests`](../../../../../src/rs/vertebra-http/src/dispatcher/correlation.rs)[^src-vertebra-http-src-dispatcher-correlation-rs] / `CorrelationId` | `vertebra_http::dispatcher::correlation` | Generation-tagged slab (`(generation << 32) \| (slot << 8) \| shard`): `insert`, `insert_with_now`, `take_completed`, `take_completed_with_worker`, `complete`, `take_expired`, `take_expired_with_worker`, `sweep_expired`, `take_for_worker`, `sweep_for_worker`. |

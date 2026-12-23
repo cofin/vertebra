@@ -30,6 +30,7 @@ from vertebra.framework.auth import (
     APIKeyConfig,
     APIKeyService,
     Argon2PasswordHasher,
+    LocalAccessTokenIssuer,
     LocalAuthConfig,
     LocalAuthPlugin,
     LocalAuthService,
@@ -45,6 +46,7 @@ from vertebra.framework.auth import (
 )
 from vertebra.framework.security import (
     AESGCMSecretProtector,
+    KeyRing,
     SecretProtectorKey,
     SecurityConfig,
     SecurityPlugin,
@@ -60,11 +62,18 @@ token_codec = PurposeTokenCodec(
 )
 hasher: ScryptPasswordHasher | Argon2PasswordHasher = ScryptPasswordHasher()
 
+signing_key = os.environ.get("TOKEN_SIGNING_KEY", "s" * 32).encode()
+token_issuer = LocalAccessTokenIssuer(
+    KeyRing(signing_key),
+    issuer="https://login.example.com",
+    audience="api",
+)
 local_auth = LocalAuthService(
-    LocalAuthConfig(issuer="https://login.example.com"),
+    LocalAuthConfig(),
     accounts=account_store,
     credentials=account_store,
     hasher=hasher,
+    token_issuer=token_issuer,
 )
 mfa = MFAService(MemoryMFAStore(), protector)
 mfa_login = MFALoginService(

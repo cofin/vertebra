@@ -890,18 +890,36 @@ fn test_named_lease_table_create_open_and_unlink() {
 #[test]
 fn test_named_lease_table_open_or_create_and_statement_cache_named() {
     let lease_name = next_test_shm_name("loc");
-    let (first, first_stmt, was_created) =
-        ShmLeaseTable::open_or_create_with_statements(&lease_name, 2, 1, 8).unwrap();
+    let (first, first_stmt, was_created) = ShmLeaseTable::open_or_create_with_partitions(
+        &lease_name,
+        2,
+        1,
+        8,
+        DEFAULT_POOL_PARTITIONS,
+    )
+    .unwrap();
     assert!(was_created);
     assert!(first_stmt.insert(2, b"SELECT 2", 0, b"SELECT 2", b""));
 
-    let (second, second_stmt, was_created_2) =
-        ShmLeaseTable::open_or_create_with_statements(&lease_name, 2, 1, 8).unwrap();
+    let (second, second_stmt, was_created_2) = ShmLeaseTable::open_or_create_with_partitions(
+        &lease_name,
+        2,
+        1,
+        8,
+        DEFAULT_POOL_PARTITIONS,
+    )
+    .unwrap();
     assert!(!was_created_2);
     assert_eq!(second.region_id(), first.region_id());
     assert!(second_stmt.lookup(2, b"SELECT 2").is_some());
 
-    let mismatch = ShmLeaseTable::open_or_create_with_statements(&lease_name, 4, 1, 8);
+    let mismatch = ShmLeaseTable::open_or_create_with_partitions(
+        &lease_name,
+        4,
+        1,
+        8,
+        DEFAULT_POOL_PARTITIONS,
+    );
     assert!(matches!(mismatch, Err(BrokerError::SegmentInUse { .. })));
 
     drop(second_stmt);

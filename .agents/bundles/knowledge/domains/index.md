@@ -38,7 +38,7 @@ Vertebra names classes, structs, and functions directly after their domain role 
 ## Frontend, Packaging & WASM (`frontend/`)
 
 - [Frontend Bundler, Codegen & Client SDK Domain](frontend/bundler-and-client-sdk.md) — Oxc bundling, HMR watching, SSR pooling, client codegen, and the `@vertebra/client` browser SDK.
-- [Standalone & Onefile Packaging and PGO Tooling](frontend/packaging-and-pgo.md) — Relocatable standalone staging, self-extracting onefile executables, wheel isolation, and contributor Rust/CPython PGO pipelines.
+- [Standalone & Onefile Packaging and PGO Tooling](frontend/packaging-and-pgo.md) — Relocatable standalone staging, self-extracting onefile executables, wheel isolation, and contributor Rust PGO pipeline.
 - [WASM Plugin Host & Browser Bridge](frontend/wasm.md) — WebAssembly module validation, sandbox fuel policies, and the browser WASM client bridge.
 - [Client, Bundler, WASM, and Packaging Limitations](frontend/client-and-packaging-limitations.md) — Bundler entry and watch bounds, optional zstd compression, WASI network restrictions, WebMCP confirmation, and release manifest guards.
 - [TypeScript Client SDK Limitations](frontend/typescript-client-limitations.md) — Core client, ACP, live state, offline HLC outbox, Arrow, HTMX, Vite, and framework adapter gaps in `@vertebra/client`.
