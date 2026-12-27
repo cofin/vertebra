@@ -483,10 +483,11 @@ def test_gcs_cmek_config_and_per_write_override_headers(tmp_path: Path) -> None:
         def _record(self) -> None:
             recorded.append((self.command, self.path, self.headers.get("x-goog-encryption-kms-key-name")))
 
-        def _drain_body(self) -> None:
+        def _drain_body(self) -> bytes:
             length = int(self.headers.get("Content-Length") or "0")
             if length > 0:
-                self.rfile.read(length)
+                return self.rfile.read(length)
+            return b""
 
         def do_PUT(self) -> None:
             self._drain_body()
@@ -498,8 +499,29 @@ def test_gcs_cmek_config_and_per_write_override_headers(tmp_path: Path) -> None:
             self.end_headers()
 
         def do_POST(self) -> None:
-            self._drain_body()
+            req_body = self._drain_body()
             self._record()
+            if "/batch/storage/v1" in self.path:
+                boundary = "batch_resp"
+                parts: list[str] = []
+                for line in req_body.decode("utf-8", errors="replace").splitlines():
+                    lower = line.lower()
+                    if lower.startswith("content-id:"):
+                        cid = line.split(":", 1)[1].strip().strip("<>")
+                        parts.append(
+                            f"--{boundary}\r\n"
+                            "Content-Type: application/http\r\n"
+                            f"Content-ID: <response-{cid}>\r\n\r\n"
+                            "HTTP/1.1 204 No Content\r\n\r\n\r\n"
+                        )
+                parts.append(f"--{boundary}--\r\n")
+                body = "".join(parts).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", f"multipart/mixed; boundary={boundary}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if "uploads" in self.path:
                 body = b'<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>'
             else:
@@ -577,7 +599,11 @@ def test_gcs_cmek_config_and_per_write_override_headers(tmp_path: Path) -> None:
         assert any("overrideobj" in p and k == override_key for p, k in put_headers.items())
         assert any("fileobj" in p and k == override_key for p, k in put_headers.items())
         assert any(m == "POST" and "writerobj" in p and "uploads" in p and k == override_key for m, p, k in recorded)
-        assert all(k is None for m, p, k in recorded if m in {"GET", "HEAD", "DELETE"} or "uploadId=" in p)
+        assert all(
+            k is None
+            for m, p, k in recorded
+            if m in {"GET", "HEAD", "DELETE"} or "uploadId=" in p or (m == "POST" and "/batch/storage/v1" in p)
+        )
 
         with pytest.raises(ImproperConfigurationError):
             SyncObjectStore.from_gcs(

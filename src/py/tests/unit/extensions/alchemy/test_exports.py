@@ -62,7 +62,7 @@ from advanced_alchemy.types.file_object.registry import storages
 from advanced_alchemy.utils.dependencies import CursorDefaults, resolve_cursor_settings
 from litestar.config.app import AppConfig
 from litestar.plugins import InitPluginProtocol
-from sqlalchemy import Boolean, ForeignKey, Integer, String, create_engine, event, select
+from sqlalchemy import Boolean, ForeignKey, Integer, String, create_engine, event, select, update
 from sqlalchemy.dialects.oracle.base import OracleDialect
 from sqlalchemy.dialects.sqlite.base import SQLiteDialect
 from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
@@ -559,9 +559,18 @@ async def test_sqlalchemy_store_delete_expired() -> None:
     store = SQLAlchemyStore(config=sync_cfg, model=_ExpiredStoreItem, namespace="primary")
     other_store = SQLAlchemyStore(config=sync_cfg, model=_ExpiredStoreItem, namespace="other")
 
-    await store.set("expired-key", b"stale", expires_in=datetime.timedelta(seconds=-10))
+    await store.set("expired-key", b"stale", expires_in=3600)
     await store.set("live-key", b"fresh", expires_in=3600)
-    await other_store.set("other-expired", b"isolated", expires_in=datetime.timedelta(seconds=-10))
+    await other_store.set("other-expired", b"isolated", expires_in=3600)
+
+    past = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=10)
+    with Session(sync_cfg.get_engine()) as session:
+        session.execute(
+            update(_ExpiredStoreItem)
+            .where(_ExpiredStoreItem.key.in_(("expired-key", "other-expired")))
+            .values(expires_at=past)
+        )
+        session.commit()
 
     await store.delete_expired()
 
