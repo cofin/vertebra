@@ -490,6 +490,12 @@ def test_cli_loop_option_enforces_loop_backend_choices(
     assert valid_res.exit_code == 0, valid_res.output
     assert captured_env["VERTEBRA_LOOP"] == "zuvloop"
 
+    captured_env.clear()
+    monkeypatch.setenv("VERTEBRA_LOOP", "tools.benchmarks.proto_loop:NewLoop")
+    inherited_res = runner.invoke(target_group, [subcommand, "--no-banner"])
+    assert inherited_res.exit_code == 0, inherited_res.output
+    assert captured_env["VERTEBRA_LOOP"] == "tools.benchmarks.proto_loop:NewLoop"
+
 
 def test_event_loop_pool_spawn_and_spawn_batch_dispatch_across_threads_and_inline() -> None:
     """Verify EventLoopPool.spawn and spawn_batch execute coroutines across multi-shard and inline single-shard pools."""
@@ -1305,3 +1311,20 @@ def test_event_loop_pool_forwards_eager_start_when_delegating_on_py314(
         ]
     finally:
         pool.stop()
+
+
+def test_launch_env_preserves_inherited_vertebra_loop_and_factory_case() -> None:
+    """Omitted --loop preserves inherited VERTEBRA_LOOP factory casing; explicit --loop overrides it."""
+    factory_spec = "tools.benchmarks.proto_loop:NewLoop"
+    inherited = ServerLaunchEnv(app_path="app:app", host="127.0.0.1", port=8000).to_environ(
+        base={"VERTEBRA_LOOP": factory_spec}
+    )
+    assert inherited["VERTEBRA_LOOP"] == factory_spec
+
+    overridden = ServerLaunchEnv(app_path="app:app", host="127.0.0.1", port=8000, loop="UVLOOP").to_environ(
+        base={"VERTEBRA_LOOP": factory_spec}
+    )
+    assert overridden["VERTEBRA_LOOP"] == "uvloop"
+
+    defaulted = ServerLaunchEnv(app_path="app:app", host="127.0.0.1", port=8000).to_environ(base={})
+    assert defaulted["VERTEBRA_LOOP"] == "auto"

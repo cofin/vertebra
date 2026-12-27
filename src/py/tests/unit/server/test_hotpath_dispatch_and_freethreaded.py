@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -37,7 +38,9 @@ from vertebra._vertebra import (
     Response,
     SharedCache,
     VectorBatchView,
+    drive_asgi_batch,
     drive_native_batch,
+    drive_rsgi_batch,
     init_transport,
 )
 from vertebra._vertebra import TestResponseSink as NativeSink
@@ -1914,3 +1917,194 @@ def test_event_loop_pool_spawn_batch_closes_only_undispatched_and_inline_failure
         for coro in (*captured_drivers, *items):
             coro.close()
         inline_pool.stop()
+
+
+async def test_drive_native_batch_isolates_contextvars_and_background_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native batch stepping isolates sibling ContextVars, preserves post-await values, and keeps sync bg tasks inside."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    req_var: ContextVar[str] = ContextVar("vtb_native_req_var", default="ambient")
+    seen: list[tuple[str, str]] = []
+    bg_seen: list[str] = []
+
+    monkeypatch.setattr(_dispatch, "submit_response", lambda _resp: None)
+
+    def sync_bg() -> None:
+        bg_seen.append(req_var.get())
+
+    async def first() -> BackgroundResponse:
+        seen.append(("first_before", req_var.get()))
+        req_var.set("req-1")
+        return BackgroundResponse(content=b"one", background=sync_bg)
+
+    async def second() -> bytes:
+        seen.append(("second_before", req_var.get()))
+        req_var.set("req-2")
+        await asyncio.sleep(0)
+        seen.append(("second_after", req_var.get()))
+        return b"two"
+
+    async def third() -> bytes:
+        seen.append(("third_before", req_var.get()))
+        return b"three"
+
+    before = asyncio.all_tasks()
+    with NativeSink():
+        inline = drive_native_batch([(901, first(), 200), (902, second(), 200), (903, third(), 200)], loop_obj=loop)
+        spawned = asyncio.all_tasks() - before
+        if spawned:
+            await asyncio.gather(*spawned)
+
+    assert inline == 2
+    assert req_var.get() == "ambient"
+    assert bg_seen == ["req-1"]
+    assert ("first_before", "ambient") in seen
+    assert ("second_before", "ambient") in seen
+    assert ("second_after", "req-2") in seen
+    assert ("third_before", "ambient") in seen
+
+
+async def test_drive_asgi_and_rsgi_isolate_sync_middleware_and_handlers() -> None:
+    """Sync ASGI middleware __call__ and sync RSGI callables do not leak ContextVar values across requests."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    req_var: ContextVar[str] = ContextVar("vtb_proto_req_var", default="ambient")
+    asgi_seen: list[tuple[str, str]] = []
+
+    class SyncMiddlewareAsgi:
+        def __call__(self, scope: Any, _receive: Any, send: Any) -> Any:
+            path = str(scope["path"])
+            asgi_seen.append(("enter", f"{path}:{req_var.get()}"))
+            req_var.set(f"asgi:{path}")
+
+            async def _inner() -> None:
+                asgi_seen.append(("coro_pre", f"{path}:{req_var.get()}"))
+                if path == "/slow":
+                    await asyncio.sleep(0)
+                    asgi_seen.append(("coro_post", f"{path}:{req_var.get()}"))
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body", "body": b"ok"})
+
+            return _inner()
+
+    rsgi_seen: list[str] = []
+
+    class SyncRsgiApp:
+        def __rsgi__(self, scope: Any, protocol: Any) -> Any:
+            path = str(scope.path)
+            rsgi_seen.append(f"{path}:{req_var.get()}")
+            req_var.set(f"rsgi:{path}")
+            if path == "/r-slow":
+
+                async def _slow_rsgi() -> None:
+                    await asyncio.sleep(0)
+                    rsgi_seen.append(f"{path}:post:{req_var.get()}")
+                    protocol.response_bytes(200, [], b"ok")
+
+                return _slow_rsgi()
+            if path == "/r-err":
+                msg = "boom after context mutation"
+                raise RuntimeError(msg)
+            protocol.response_bytes(200, [], b"ok")
+            return None
+
+    asgi_reqs = [
+        Request.from_parts("GET", "/a", b"", request_id=911),
+        Request.from_parts("GET", "/slow", b"", request_id=912),
+        Request.from_parts("GET", "/b", b"", request_id=913),
+    ]
+    rsgi_reqs = [
+        Request.from_parts("GET", "/r1", b"", request_id=921),
+        Request.from_parts("GET", "/r-slow", b"", request_id=922),
+        Request.from_parts("GET", "/r-err", b"", request_id=923),
+        Request.from_parts("GET", "/r2", b"", request_id=924),
+    ]
+
+    before = asyncio.all_tasks()
+    with NativeSink():
+        drive_asgi_batch(SyncMiddlewareAsgi(), asgi_reqs, loop_obj=loop)
+        drive_rsgi_batch(SyncRsgiApp(), rsgi_reqs, loop_obj=loop)
+        spawned = asyncio.all_tasks() - before
+        if spawned:
+            await asyncio.gather(*spawned)
+
+    assert req_var.get() == "ambient"
+    assert ("enter", "/a:ambient") in asgi_seen
+    assert ("coro_pre", "/a:asgi:/a") in asgi_seen
+    assert ("enter", "/slow:ambient") in asgi_seen
+    assert ("coro_post", "/slow:asgi:/slow") in asgi_seen
+    assert ("enter", "/b:ambient") in asgi_seen
+    assert "/r1:ambient" in rsgi_seen
+    assert "/r-slow:ambient" in rsgi_seen
+    assert "/r-slow:post:rsgi:/r-slow" in rsgi_seen
+    assert "/r-err:ambient" in rsgi_seen
+    assert "/r2:ambient" in rsgi_seen
+
+
+@pytest.mark.parametrize("factory_kind", ["two-arg", "eager-start"])
+def test_spawn_stepped_coroutine_supports_two_arg_task_factory_and_eager_start(factory_kind: str) -> None:
+    """spawn_stepped_coroutine works with both legacy 2-arg task factories and eager_start=True."""
+    init_transport()
+    req_var: ContextVar[str] = ContextVar(f"vtb_factory_{factory_kind}", default="ambient")
+    observed: list[str] = []
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        if factory_kind == "two-arg":
+            loop.set_task_factory(lambda lp, coro: asyncio.Task(coro, loop=lp))
+        else:
+            loop.set_task_factory(lambda lp, coro, **kw: asyncio.Task(coro, loop=lp, eager_start=True, **kw))
+
+        async def _handler(tag: str) -> bytes:
+            req_var.set(tag)
+            await asyncio.sleep(0)
+            observed.append(req_var.get())
+            return b"ok"
+
+        before = asyncio.all_tasks()
+        with NativeSink():
+            drive_native_batch([(931, _handler("one"), 200), (932, _handler("two"), 200)], loop_obj=loop)
+            spawned = asyncio.all_tasks() - before
+            await asyncio.gather(*spawned)
+
+    asyncio.run(_run())
+    assert sorted(observed) == ["one", "two"]
+
+
+async def test_drive_native_batch_stream_coro_preserves_request_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred StreamCoro returned by special-return dispatch keeps handler context without leaking."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    req_var: ContextVar[str] = ContextVar("vtb_stream_req_var", default="ambient")
+    stream_seen: list[str] = []
+    sibling_seen: list[str] = []
+
+    monkeypatch.setattr(_dispatch, "submit_response", lambda _resp: None)
+
+    async def _async_bg() -> None:
+        stream_seen.append(f"pre:{req_var.get()}")
+        await asyncio.sleep(0)
+        stream_seen.append(f"post:{req_var.get()}")
+
+    async def _streaming_handler() -> BackgroundResponse:
+        req_var.set("stream-owner")
+        return BackgroundResponse(content=b"ok", background=_async_bg)
+
+    async def _sibling() -> bytes:
+        sibling_seen.append(req_var.get())
+        return b"ok"
+
+    before = asyncio.all_tasks()
+    with NativeSink():
+        inline = drive_native_batch([(941, _streaming_handler(), 200), (942, _sibling(), 200)], loop_obj=loop)
+        spawned = asyncio.all_tasks() - before
+        await asyncio.gather(*spawned)
+
+    assert inline == 1
+    assert req_var.get() == "ambient"
+    assert stream_seen == ["pre:stream-owner", "post:stream-owner"]
+    assert sibling_seen == ["ambient"]

@@ -201,6 +201,51 @@ impl AsgiBatchLoopCallback {
     }
 }
 
+pub(crate) fn copy_current_context(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    // SAFETY: Python is attached (`py`); `PyContext_CopyCurrent` returns a new strong
+    // reference to a copied `contextvars.Context`, or NULL with an exception set.
+    let ptr = unsafe { ffi::PyContext_CopyCurrent() };
+    // SAFETY: `ptr` is either NULL (converted to `PyErr`) or a freshly owned `PyObject*`.
+    unsafe { Bound::from_owned_ptr_or_err(py, ptr) }.map(Bound::unbind)
+}
+
+/// RAII guard calling `PyContext_Enter` on construction and `PyContext_Exit` on drop.
+pub(crate) struct ContextEnterGuard<'py> {
+    py: Python<'py>,
+    ctx: Py<PyAny>,
+}
+
+impl<'py> ContextEnterGuard<'py> {
+    pub(crate) fn enter(py: Python<'py>, ctx: &Py<PyAny>) -> PyResult<Self> {
+        // SAFETY: Python is attached (`py`) and `ctx` is a valid `contextvars.Context`.
+        if unsafe { ffi::PyContext_Enter(ctx.as_ptr()) } != 0 {
+            return Err(PyErr::fetch(py));
+        }
+        Ok(Self {
+            py,
+            ctx: ctx.clone_ref(py),
+        })
+    }
+}
+
+impl Drop for ContextEnterGuard<'_> {
+    fn drop(&mut self) {
+        let primary = PyErr::take(self.py);
+        // SAFETY: Python is attached (`self.py`) and `enter` succeeded for `self.ctx`.
+        if unsafe { ffi::PyContext_Exit(self.ctx.as_ptr()) } != 0 {
+            let exit_err = PyErr::take(self.py);
+            if primary.is_none()
+                && let Some(err) = exit_err
+            {
+                err.write_unraisable(self.py, Some(self.ctx.bind(self.py)));
+            }
+        }
+        if let Some(err) = primary {
+            err.restore(self.py);
+        }
+    }
+}
+
 pub(crate) enum CoroStep<'py> {
     Return(Bound<'py, PyAny>),
     Error(PyErr),
@@ -308,6 +353,9 @@ fn drive_asgi_targets_inline(
         let proto_bound = proto_py.bind(py);
         let receive_fn = proto_bound.getattr(pyo3::intern!(py, "receive"))?;
 
+        let ctx = copy_current_context(py)?;
+        let ctx_guard = ContextEnterGuard::enter(py, &ctx)?;
+
         let coro = match app.call1((scope_py.bind(py), receive_fn, proto_bound)) {
             Ok(c) => c,
             Err(err) => {
@@ -343,6 +391,7 @@ fn drive_asgi_targets_inline(
                     ready_responses.push(resp);
                 }
                 let lp = resolve_inline_loop(py, active_loop)?;
+                drop(ctx_guard);
                 let task = spawn_stepped_coroutine(
                     py,
                     &lp,
@@ -350,6 +399,7 @@ fn drive_asgi_targets_inline(
                     first_yielded,
                     ProtocolFinalizer::Asgi(proto_py),
                     "ASGI",
+                    ctx,
                 )?;
                 if drive_until_complete {
                     spawned_tasks.push(task);
@@ -534,6 +584,9 @@ fn drive_native_items_inline(
             None
         };
 
+        let ctx = copy_current_context(py)?;
+        let ctx_guard = ContextEnterGuard::enter(py, &ctx)?;
+
         match step_coro_once(py, &coro) {
             CoroStep::Return(ret_bound) => {
                 let special_meta = req_opt.map(|rb| {
@@ -579,6 +632,7 @@ fn drive_native_items_inline(
                                     None => (None, None),
                                 };
                                 let lp = resolve_inline_loop(py, active_loop)?;
+                                drop(ctx_guard);
                                 let task = spawn_stepped_coroutine(
                                     py,
                                     &lp,
@@ -590,6 +644,7 @@ fn drive_native_items_inline(
                                         path,
                                     },
                                     "ResponseStream",
+                                    ctx,
                                 )?;
                                 if crate::transport::shm_transport_initialized()
                                     && crate::transport::closed_streams::register_async_stream(
@@ -640,6 +695,7 @@ fn drive_native_items_inline(
             CoroStep::Yielded(first_yielded) => {
                 let error_meta = extract_request_meta(req_opt);
                 let lp = resolve_inline_loop(py, active_loop)?;
+                drop(ctx_guard);
                 let task = spawn_stepped_coroutine(
                     py,
                     &lp,
@@ -653,6 +709,7 @@ fn drive_native_items_inline(
                         content_type: content_type_item.map(Bound::unbind),
                     },
                     "Native",
+                    ctx,
                 )?;
                 if drive_until_complete {
                     spawned_tasks.push(task);

@@ -1,22 +1,27 @@
 """Schema validation and comparator tests for benchmark baseline artifacts."""
 
 import argparse
+import importlib
 import math
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Final
 
 import msgspec
 import pytest
 from tools.benchmarks import baseline as baseline_mod
+from tools.benchmarks import micro as micro_mod
 from tools.benchmarks.adapters.base import (
     AdapterBenchmarkCase,
     AdapterBenchmarkReport,
     format_adapter_report_bytes,
     parse_adapter_report_bytes,
 )
+from tools.benchmarks.apps.vertebra_app import native_app as bench_native_app
 from tools.benchmarks.baseline import (
     DEFAULT_BUILD_PROFILE,
     DEFAULT_LATENCY_THRESHOLD_PCT,
@@ -31,6 +36,8 @@ from tools.benchmarks.baseline import (
     record_command,
 )
 from tools.benchmarks.revision import get_git_commit
+from tools.benchmarks.scenarios import SCENARIOS
+from tools.benchmarks.targets import ALL_TARGETS
 
 from vertebra.utils.serializers import decode_json, encode_json_bytes, format_json
 
@@ -518,7 +525,233 @@ def test_get_git_commit_marks_dirty_tree(tmp_path: Path) -> None:
 
     tracked.write_text("two\n", encoding="utf-8")
     assert get_git_commit(tmp_path) == f"{clean}-dirty"
-
     tracked.write_text("one\n", encoding="utf-8")
     (tmp_path / "untracked.txt").write_text("extra\n", encoding="utf-8")
     assert get_git_commit(tmp_path) == f"{clean}-dirty"
+
+
+def test_async_bridge_probe_cli_selects_backend_and_emits_schema(capsys: pytest.CaptureFixture[str]) -> None:
+    """Async bridge CLI isolates requested backend and emits all 7 workloads across both modes."""
+    code = micro_mod.main(["--async-bridge-only", "--loop-backends", "asyncio", "--iterations", "4", "--json"])
+    assert code == 0
+    payload = decode_json(capsys.readouterr().out.encode("utf-8"), type=micro_mod.AsyncBridgeProbeResult)
+    assert payload.backend_status == {"asyncio": "ok"}
+    assert "asyncio" in payload.backend_loop_class["asyncio"]
+    seen = {(sample.workload, sample.mode) for sample in payload.samples}
+    expected = {
+        (workload, mode)
+        for workload in (
+            "future_call_soon",
+            "run_in_executor_int",
+            "storage_head_memory",
+            "sqlite_select_1",
+            "mixed_storage_sqlite",
+            "duckdb_select_1",
+            "mixed_storage_sqlite_duckdb",
+        )
+        for mode in ("seq", "burst64")
+    }
+    assert seen == expected
+    stdlib_workloads = {"future_call_soon", "run_in_executor_int"}
+    for sample in payload.samples:
+        assert sample.backend == "asyncio"
+        if sample.workload in stdlib_workloads:
+            assert sample.status == "ok"
+        else:
+            assert sample.status in {"ok", "skipped"}
+        if sample.status == "ok":
+            assert sample.wall_ns is not None and math.isfinite(sample.wall_ns) and sample.wall_ns >= 0.0
+            assert sample.cpu_ns is not None and math.isfinite(sample.cpu_ns) and sample.cpu_ns >= 0.0
+            assert sample.ops_per_sec is not None and math.isfinite(sample.ops_per_sec) and sample.ops_per_sec > 0.0
+            assert isinstance(sample.thread_count, int) and sample.thread_count >= 1
+
+
+def test_async_bridge_probe_records_error_on_worker_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A crashed or silent worker subprocess is reported as error rather than skipped."""
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="boom"),
+    )
+    result = micro_mod.run_async_bridge_probes(backends=("asyncio",), iterations=4, timeout_s=5.0)
+    assert result.backend_status == {"asyncio": "error"}
+    assert all(sample.status == "error" and sample.detail == "boom" for sample in result.samples)
+
+
+def test_async_bridge_probe_times_out_hung_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A backend exceeding --backend-timeout-s records timeout without aborting sibling backends."""
+    ok_result = micro_mod.AsyncBridgeProbeResult(
+        timestamp="2026-12-27T00:00:00Z",
+        python_version="3.12.0",
+        platform=sys.platform,
+        iterations=4,
+        backend_status={"uvloop": "ok"},
+        backend_loop_class={"uvloop": "uvloop.Loop"},
+        samples=[
+            micro_mod.AsyncBridgeProbeSample(
+                backend="uvloop",
+                workload="future_call_soon",
+                mode="seq",
+                status="ok",
+                iterations=4,
+                wall_ns=100.0,
+                cpu_ns=90.0,
+                ops_per_sec=10_000_000.0,
+                thread_count=1,
+            )
+        ],
+    )
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        backend = cmd[cmd.index("--async-bridge-worker") + 1]
+        if backend == "asyncio":
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=0.05)
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=format_json(msgspec.to_builtins(ok_result)),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    result = micro_mod.run_async_bridge_probes(backends=("asyncio", "uvloop"), iterations=4, timeout_s=0.05)
+    assert result.backend_status == {"asyncio": "timeout", "uvloop": "ok"}
+    asyncio_samples = [sample for sample in result.samples if sample.backend == "asyncio"]
+    assert len(asyncio_samples) == 14
+    assert all(sample.status == "timeout" for sample in asyncio_samples)
+
+
+def test_require_release_rejects_mismatched_or_missing_cdylib(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Release extension check rejects missing or mismatched binaries and passes on exact matches."""
+    loaded_dir = tmp_path / "loaded"
+    release_dir = tmp_path / "target" / "release"
+    loaded_dir.mkdir(parents=True)
+    release_dir.mkdir(parents=True)
+
+    mapping = {
+        "vertebra._vertebra": "_vertebra",
+        "vertebra.storage._native": "_storage",
+        "vertebra.db.adapters.sqlite._native": "_sqlite",
+    }
+    loaded_files: dict[str, Path] = {}
+    for mod_name, stem in mapping.items():
+        loaded = loaded_dir / f"{stem}.so"
+        loaded.write_bytes(f"release-{stem}".encode())
+        loaded_files[mod_name] = loaded
+
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name: SimpleNamespace(__file__=str(loaded_files[name])),
+    )
+    monkeypatch.setattr(micro_mod, "import_optional", lambda _name: None)
+
+    with pytest.raises(RuntimeError, match="missing release cdylib"):
+        micro_mod._verify_release_extensions(tmp_path, target_dir=tmp_path / "target")
+
+    for stem in mapping.values():
+        (release_dir / f"lib{stem}.so").write_bytes(f"release-{stem}".encode())
+
+    micro_mod._verify_release_extensions(tmp_path, target_dir=tmp_path / "target")
+
+    duckdb_loaded = loaded_dir / "_duckdb.so"
+    duckdb_loaded.write_bytes(b"duckdb-debug")
+    monkeypatch.setattr(
+        micro_mod,
+        "import_optional",
+        lambda name: SimpleNamespace(__file__=str(duckdb_loaded)) if name.endswith("duckdb._native") else None,
+    )
+    with pytest.raises(RuntimeError, match="missing release cdylib"):
+        micro_mod._verify_release_extensions(tmp_path, target_dir=tmp_path / "target")
+    (release_dir / "lib_duckdb.so").write_bytes(b"duckdb-debug")
+    micro_mod._verify_release_extensions(tmp_path, target_dir=tmp_path / "target")
+
+    loaded_files["vertebra._vertebra"].write_bytes(b"debug-binary-bytes")
+    with pytest.raises(RuntimeError, match="does not match release"):
+        micro_mod._verify_release_extensions(tmp_path, target_dir=tmp_path / "target")
+
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "target"))
+    assert micro_mod.main(["--async-bridge-only", "--require-release"]) == 2
+
+
+def _make_elf_with_build_id(build_id: bytes, *, trailing: bytes = b"") -> bytes:
+    """Build a minimal 64-bit little-endian ELF image carrying a GNU build-ID note."""
+    note_name = b"GNU\x00"
+    padded_desc = build_id + b"\x00" * ((4 - (len(build_id) % 4)) % 4)
+    note = struct.pack("<III", len(note_name), len(build_id), 3) + note_name + padded_desc
+    phoff = 64
+    phentsize = 56
+    note_offset = phoff + phentsize
+    header = bytearray(64)
+    header[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<Q", header, 32, phoff)
+    struct.pack_into("<HH", header, 54, phentsize, 1)
+    phdr = struct.pack("<IIQQQQ", 4, 4, note_offset, note_offset, note_offset, len(note)) + b"\x00" * 16
+    return bytes(header) + phdr + note + trailing
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="ELF build-ID check is Linux-only")
+def test_require_release_accepts_matching_elf_build_id_after_patchelf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Release check via CLI accepts patchelf-resized Linux libraries when GNU build IDs match."""
+    loaded_dir = tmp_path / "loaded"
+    release_dir = tmp_path / "target" / "release"
+    loaded_dir.mkdir(parents=True)
+    release_dir.mkdir(parents=True)
+    loaded = loaded_dir / "_duckdb.so"
+    release = release_dir / "lib_duckdb.so"
+    loaded.write_bytes(_make_elf_with_build_id(b"\x01\x02\x03\x04" * 5, trailing=b"RPATH_PAD" * 8))
+    release.write_bytes(_make_elf_with_build_id(b"\x01\x02\x03\x04" * 5))
+    for stem in ("_vertebra", "_storage", "_sqlite"):
+        (loaded_dir / f"{stem}.so").write_bytes(stem.encode())
+        (release_dir / f"lib{stem}.so").write_bytes(stem.encode())
+
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "target"))
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name: SimpleNamespace(
+            __file__=str(loaded_dir / f"_{name.split('.')[-2 if name.endswith('_native') else -1].lstrip('_')}.so")
+        ),
+    )
+    monkeypatch.setattr(
+        micro_mod,
+        "import_optional",
+        lambda name: SimpleNamespace(__file__=str(loaded)) if name.endswith("duckdb._native") else None,
+    )
+    monkeypatch.setattr(
+        micro_mod,
+        "run_async_bridge_probes",
+        lambda **_kwargs: micro_mod.AsyncBridgeProbeResult(
+            timestamp="2026-12-27T00:00:00Z",
+            python_version="3.12.0",
+            platform=sys.platform,
+            iterations=1,
+            backend_status={"asyncio": "ok"},
+            backend_loop_class={},
+            samples=[],
+        ),
+    )
+    assert micro_mod.main(["--async-bridge-only", "--require-release", "--json"]) == 0
+
+    release.write_bytes(_make_elf_with_build_id(b"\xff\xee\xdd\xcc" * 5))
+    assert micro_mod.main(["--async-bridge-only", "--require-release", "--json"]) == 2
+
+
+def test_scenarios_register_hello_async_yield0_and_ft_native_4w() -> None:
+    """Verify FT HTTP baseline target, scenarios, and native routes are registered."""
+    assert "vtb-ft-native-4w" in ALL_TARGETS
+    assert ALL_TARGETS["vtb-ft-native-4w"].port == 8022
+    assert "hello_async" in SCENARIOS
+    assert SCENARIOS["hello_async"].path == "/hello-async"
+    assert "yield0" in SCENARIOS
+    assert SCENARIOS["yield0"].path == "/yield0"
+    assert "io_10ms" in SCENARIOS
+    registered_paths = {route.path for route in bench_native_app.routes}
+    assert {"/hello-async", "/io10", "/yield0"} <= registered_paths

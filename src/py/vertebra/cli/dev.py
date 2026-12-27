@@ -55,7 +55,7 @@ def dev(
     no_bots: bool,
     asgi: bool,
     interface: str,
-    loop: str,
+    loop: str | None,
     no_banner: bool,
     verbose: bool,
     with_workers: bool | None,

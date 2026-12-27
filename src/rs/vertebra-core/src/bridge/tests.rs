@@ -508,46 +508,189 @@ fn inprocess_batch_exceeding_1mib_and_direct_response_sink() {
     assert_eq!(fallback[0].request_id, 9002);
 }
 
+#[cfg(not(unix))]
 #[test]
-fn dekker_request_notifier_wakes_single_consumer_and_disables_multi_consumer() {
-    let bridge = make_bridge();
-    #[cfg(unix)]
-    assert!(bridge.request_notify_fd() >= 0);
-    #[cfg(not(unix))]
-    assert_eq!(bridge.request_notify_fd(), -1);
-    assert!(bridge.prepare_request_sleep());
+fn claim_consumer_slot_returns_none_on_non_unix() {
+    let bridge = BatchBridge::new(2);
+    assert!(bridge.claim_consumer_slot().is_none());
+}
 
-    let req = InProcessRequest::new(
-        0,
-        1,
-        101,
-        5001,
-        bytes::Bytes::from_static(b"/inline"),
-        bytes::Bytes::new(),
-        bytes::Bytes::new(),
-        bytes::Bytes::new(),
-        bytes::Bytes::new(),
-    );
-    bridge.submit_inprocess_batch(vec![req]).unwrap();
-    assert!(
+#[cfg(unix)]
+#[test]
+fn per_consumer_claims_release_and_reuse() {
+    let bridge = Arc::new(BatchBridge::new(2));
+    let guard_a = bridge.claim_consumer_slot().expect("first claim");
+    let guard_b = bridge.claim_consumer_slot().expect("second claim");
+    let fd_a = guard_a.notify_fd();
+    let fd_b = guard_b.notify_fd();
+    assert!(fd_a >= 0);
+    assert!(fd_b >= 0);
+    assert_ne!(fd_a, fd_b);
+    assert!(bridge.claim_consumer_slot().is_none());
+
+    drop(guard_a);
+    let bridge_ref = Arc::clone(&bridge);
+    let fd_c = thread::spawn(move || {
+        let guard_c = bridge_ref.claim_consumer_slot().expect("reclaimed entry");
+        let fd = guard_c.notify_fd();
+        assert_eq!(fd, fd_a);
+        fd
+    })
+    .join()
+    .unwrap();
+    assert_eq!(fd_c, fd_a);
+    drop(guard_b);
+}
+
+#[cfg(unix)]
+#[test]
+fn producer_wakes_exactly_one_sleeping_consumer_per_batch() {
+    let bridge = BatchBridge::new(4);
+    let guards: Vec<_> = (0..4)
+        .map(|_| bridge.claim_consumer_slot().expect("claim"))
+        .collect();
+    assert_eq!(bridge.sleeping_count.load(Ordering::SeqCst), 0);
+
+    for (idx, guard) in guards.iter().enumerate() {
+        assert!(guard.prepare_request_sleep(), "consumer {idx} sleep");
+        assert!(guard.prepare_request_sleep(), "idempotent sleep");
+    }
+    assert_eq!(bridge.sleeping_count.load(Ordering::SeqCst), 4);
+
+    let mut woken_indices = Vec::new();
+    for seq in 0..4u64 {
         bridge
-            .request_notifier
-            .as_ref()
-            .unwrap()
-            .wait(10)
-            .expect("notifier wait")
-    );
-    bridge.clear_request_notification().unwrap();
-    assert!(!bridge.prepare_request_sleep());
-    let snap = bridge.try_poll_batch().expect("queued snapshot");
-    assert_eq!(snap.len(), 1);
-    assert_eq!(snap.path(0), "/inline");
-    assert!(bridge.prepare_request_sleep());
-    bridge.cancel_request_sleep();
+            .submit_inprocess_batch(vec![inproc(0, 1, seq, b"/w", None, b"", b"")])
+            .unwrap();
+        let woken: Vec<usize> = guards
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, g)| g.wait_for_test(10).then_some(idx))
+            .collect();
+        assert_eq!(woken.len(), 1, "batch {seq} woke {woken:?}");
+        woken_indices.push(woken[0]);
+        guards[woken[0]].clear_request_notification().unwrap();
+        let _ = bridge.try_poll_batch().expect("batch present");
+        assert!(guards[woken[0]].prepare_request_sleep());
+    }
+    woken_indices.sort_unstable();
+    assert_eq!(woken_indices, vec![0, 1, 2, 3]);
 
-    bridge.set_consumer_count(4);
-    assert_eq!(bridge.request_notify_fd(), -1);
-    assert!(!bridge.prepare_request_sleep());
+    for guard in &guards {
+        guard.cancel_request_sleep();
+    }
+    assert_eq!(bridge.sleeping_count.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn four_consumer_lost_wakeup_stress() {
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+
+    const TOTAL_BATCHES: usize = 1_200;
+    let bridge = Arc::new(BatchBridge::new(4));
+    let done = Arc::new(AtomicBool::new(false));
+    let consumed = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(5));
+
+    let mut workers = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let b = Arc::clone(&bridge);
+        let d = Arc::clone(&done);
+        let c = Arc::clone(&consumed);
+        let bar = Arc::clone(&barrier);
+        workers.push(thread::spawn(move || {
+            let guard = b.claim_consumer_slot().expect("claim");
+            bar.wait();
+            loop {
+                if b.try_poll_batch().is_some() {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if d.load(Ordering::Acquire) {
+                    while b.try_poll_batch().is_some() {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    break;
+                }
+                if guard.prepare_request_sleep() {
+                    if d.load(Ordering::Acquire) {
+                        guard.cancel_request_sleep();
+                        continue;
+                    }
+                    if guard.wait_for_test(500) {
+                        let _ = guard.clear_request_notification();
+                    } else {
+                        guard.cancel_request_sleep();
+                    }
+                }
+            }
+        }));
+    }
+
+    barrier.wait();
+    for seq in 0..TOTAL_BATCHES {
+        bridge
+            .submit_inprocess_batch(vec![inproc(0, 1, seq as u64, b"/s", None, b"", b"")])
+            .unwrap();
+    }
+    done.store(true, Ordering::Release);
+    bridge.notify_all_sleeping();
+
+    for handle in workers {
+        handle.join().unwrap();
+    }
+    assert_eq!(consumed.load(Ordering::Acquire), TOTAL_BATCHES);
+    assert_eq!(bridge.sleeping_count.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn notify_all_sleeping_wakes_every_parked_consumer() {
+    let bridge = BatchBridge::new(4);
+    let guards: Vec<_> = (0..4)
+        .map(|_| bridge.claim_consumer_slot().expect("claim"))
+        .collect();
+    for guard in &guards {
+        assert!(guard.prepare_request_sleep());
+    }
+    assert_eq!(bridge.sleeping_count.load(Ordering::SeqCst), 4);
+    bridge.notify_all_sleeping();
+    assert_eq!(bridge.sleeping_count.load(Ordering::SeqCst), 0);
+    for (idx, guard) in guards.iter().enumerate() {
+        assert!(guard.wait_for_test(10), "consumer {idx} not woken");
+        guard.clear_request_notification().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn releasing_a_notified_consumer_wakes_another_sleeper() {
+    let bridge = BatchBridge::new(2);
+    let guard_a = bridge.claim_consumer_slot().expect("claim A");
+    let guard_b = bridge.claim_consumer_slot().expect("claim B");
+    assert!(guard_a.prepare_request_sleep());
+    assert!(guard_b.prepare_request_sleep());
+
+    bridge
+        .submit_inprocess_batch(vec![inproc(0, 1, 1, b"/handoff", None, b"", b"")])
+        .unwrap();
+    let a_woke = guard_a.wait_for_test(10);
+    let b_woke = guard_b.wait_for_test(10);
+    assert_ne!(a_woke, b_woke);
+
+    let survivor = if a_woke {
+        drop(guard_a);
+        guard_b
+    } else {
+        drop(guard_b);
+        guard_a
+    };
+    assert!(survivor.wait_for_test(50));
+    survivor.clear_request_notification().unwrap();
+    let snap = bridge.try_poll_batch().expect("queued batch");
+    assert_eq!(snap.path(0), "/handoff");
 }
 
 #[test]

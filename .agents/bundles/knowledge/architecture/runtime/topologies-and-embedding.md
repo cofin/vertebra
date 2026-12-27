@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:bb-learn
+    at: "2026-12-27T17:45:00Z"
+    commit: "e75b06428"
   - by: agent:flow-learn
     at: "2026-12-12T01:56:52Z"
     commit: 565e5a797
@@ -103,7 +106,7 @@ Each `vertebra-server` worker process hosts its own Tokio ingress and embedded P
 
 - **Single `_vertebra` copy**: `vertebra-server` links `vertebra-py` directly. `spawn_python_workers` imports the inittab module `_vertebra` and sets `sys.modules["vertebra._vertebra"]` to it, so Python never `dlopen`s the wheel's `_vertebra.cpython-*.so` with a second `static BRIDGE: OnceLock<BatchBridge>`.
 - **Dispatcher**: `Dispatcher::new_with_queue_depth(config.stream_queue_depth)` (`DispatchBackend::Bridge(Arc<BridgeCorrelation>)`) uses an 8-shard `InFlightRequests` correlation slab, submits zero-copy `Vec<InProcessRequest>` batches via `BatchBridge::submit_inprocess_batch`, and registers direct `BatchResponseSink`, `ResponseSink`, and `StreamSink` callbacks on `BatchBridge` that complete Hyper `oneshot::Sender`s directly on submission without an intermediate reader task, alongside `spawn_bridge_sweeper`.
-- **Python worker thread(s)**: `spawn_python_workers` ([`main.rs`](../../../../../src/rs/vertebra-http/src/main.rs)) checks `_vertebra.FREE_THREADED`, sets `BatchBridge::set_consumer_count(worker_threads)`, calls `init_transport()`, creates a `ZPagesRegistry`, and invokes `run_worker` in [`worker/runner.py`](../../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py]. If an embedded worker thread errors or exits unexpectedly before server shutdown, it cancels `server_shutdown_token` and causes `run_server` to exit non-zero. When `consumer_count == 1` and async/ASGI/RSGI handlers are mounted, the worker runs inline on a single `uvloop` thread via `loop.add_reader(request_notify_fd, ...)` with Dekker `prepare_request_sleep` / `cancel_request_sleep`; pure-sync native embedded workers poll `get_batch` directly with `py.detach`.
+- **Python worker thread(s)**: `run_server` ([`main.rs`](../../../../../src/rs/vertebra-http/src/main.rs)) initializes `BatchBridge` with 1 wakeup entry on GIL builds and `thread_count.min(num_cpus()).max(1)` entries on free-threaded builds. `spawn_python_workers` then checks `_vertebra.FREE_THREADED`, creates a `ZPagesRegistry`, and calls `run_worker` in [`worker/runner.py`](../../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py]. Whenever `VERTEBRA_LOOP_SHARDS` is unset or blank, it passes `loop_shards=1` for every embedded worker (`worker_threads == 1` and `> 1`) so `N` worker threads start `N` inline event loops (plus 1 shared lifespan loop when `N > 1`). Each worker thread binds its own `ConsumerSlotGuard<'static>` in TLS (`get_request_notify_fd`). Shutdown calls `BatchBridge::notify_all_sleeping()` at every `stop_event.set()` site so parked inline loops exit without blocking. If an embedded worker thread errors or exits unexpectedly before server shutdown, it cancels `server_shutdown_token` and causes `run_server` to exit non-zero. When an async, ASGI, or RSGI handler is mounted and a wakeup entry is claimed (`shard_count == 1`), each worker runs inline via `loop.add_reader(request_notify_fd, ...)` with Dekker `prepare_request_sleep` and `cancel_request_sleep`; pure-sync native embedded workers poll `get_batch` directly with `py.detach`.
 
 ## Shared-Memory Mode (`Topology::Shm`, Unix)
 
@@ -114,12 +117,12 @@ Each `vertebra-server` worker process hosts its own Tokio ingress and embedded P
 
 ## Worker Loop Modes (`worker/runner.py`)
 
-- When `scheduler.size == 1` and a request `notify_fd` is active (`RingPair` in `shm` or single-consumer `BatchBridge` in `embedded` with async/ASGI/RSGI routes), `Worker._run_inline_event_loop` drives `try_get_batch()` directly on the `uvloop` / `asyncio` loop thread via `loop.add_reader(notify_fd, ...)` with zero cross-thread `call_soon_threadsafe` hops.
+- When `scheduler.size == 1` and a request `notify_fd` is active (`RingPair` in `shm` or a claimed per-consumer `BatchBridge` entry in `embedded` with async, ASGI, or RSGI routes), `Worker._run_inline_event_loop` drives `try_get_batch()` directly on the loop thread via `loop.add_reader(notify_fd, ...)` with zero cross-thread `call_soon_threadsafe` hops.
 - When `pool_size > 1` on free-threaded builds without multi-thread `spawn_python_workers`, async work shards across `EventLoopPool(size=pool_size)`.
 
 ## Free-Threaded Python (`3.14t` & `3.15t`)
 
-- All 13 PyO3 extensions (`_vertebra`, `_bundler`, `_storage`, `_bigquery`, `_duckdb`, `_mssql`, `_mysql`, `_oracle`, `_postgres`, `_redis`, `_spanner`, `_sqlite`, and `_valkey`) declare `#[pymodule(gil_used = false)]` ([`vertebra-py/src/lib.rs`](../../../../../src/rs/vertebra-py/src/lib.rs)[^src-vertebra-py-src-lib-rs], `vertebra-*/src/lib.rs`), omit PyO3 global-mutex `freelist`s under `#[cfg(Py_GIL_DISABLED)]`, and set `immutable_type` on non-subclassed `#[pyclass]` types.
+- All 17 PyO3 extensions (`_vertebra`, `_bundler`, `_storage`, `_bigquery`, `_databricks`, `_db2`, `_duckdb`, `_mongodb`, `_mssql`, `_mysql`, `_oracle`, `_postgres`, `_redis`, `_spanner`, `_sqlite`, `_sybase`, and `_valkey`) declare `#[pymodule(gil_used = false)]` ([`vertebra-py/src/lib.rs`](../../../../../src/rs/vertebra-py/src/lib.rs)[^src-vertebra-py-src-lib-rs], `vertebra-*/src/lib.rs`), omit PyO3 global-mutex `freelist`s under `#[cfg(Py_GIL_DISABLED)]`, and set `immutable_type` on non-subclassed `#[pyclass]` types.
 - `spawn_python_workers` in `vertebra-http` queries `_vertebra.FREE_THREADED` and spawns `N` symmetric embedded Python worker threads sharing `BatchBridge`'s lock-free `crossbeam` receiver when `py_threads > 1`, keeping object creation, execution, and `Drop` on the owning thread (`ob_tid` biased refcount locality).
 - The `vertebra-server` binary installs `mimalloc::MiMalloc` as `#[global_allocator]` behind the default `mimalloc` feature (`default-features = false`, without `override`, coexisting cleanly with `libpython3.14t`/`libpython3.15t`'s internal `mimalloc`). PyO3 extension wheels use the host allocator.
 - Loop sharding, GIL auditing, and CPU affinity are described in [Platform & Lifecycle](platform-and-lifecycle.md).

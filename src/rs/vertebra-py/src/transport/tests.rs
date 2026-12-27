@@ -1211,3 +1211,57 @@ fn request_batch_has_reserved_reflects_snapshot_handler_ids() {
     )));
     assert!(mixed_batch.has_reserved());
 }
+
+#[test]
+fn unclaimed_thread_sleep_helpers_are_safe_noops() {
+    let _guard = lock_test_bridge();
+    std::thread::spawn(|| {
+        assert!(!prepare_request_sleep());
+        cancel_request_sleep();
+        clear_request_notification().expect("clear on unclaimed thread");
+    })
+    .join()
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn tls_notify_fd_is_stable_per_thread_and_releases_on_exit() {
+    use std::sync::Barrier;
+
+    let _guard = lock_test_bridge();
+    let claimed = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let claimed_a = Arc::clone(&claimed);
+    let release_a = Arc::clone(&release);
+
+    let thread_a = std::thread::spawn(move || {
+        let fd1 = get_request_notify_fd();
+        let fd2 = get_request_notify_fd();
+        assert!(fd1 >= 0);
+        assert_eq!(fd1, fd2);
+        claimed_a.wait();
+        release_a.wait();
+        fd1
+    });
+
+    claimed.wait();
+    let thread_b = std::thread::spawn(|| {
+        assert_eq!(get_request_notify_fd(), -1);
+        assert!(!prepare_request_sleep());
+        cancel_request_sleep();
+        clear_request_notification().expect("clear when exhausted");
+    });
+    thread_b.join().unwrap();
+    release.wait();
+    let fd_a = thread_a.join().unwrap();
+
+    let fd_c = std::thread::spawn(move || {
+        let fd = get_request_notify_fd();
+        assert_eq!(fd, fd_a);
+        fd
+    })
+    .join()
+    .unwrap();
+    assert_eq!(fd_c, fd_a);
+}

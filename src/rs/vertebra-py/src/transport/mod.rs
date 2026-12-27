@@ -26,11 +26,16 @@ use bytes::Bytes;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
-use vertebra_core::bridge::BatchBridge;
+use vertebra_core::bridge::{BatchBridge, ConsumerSlotGuard};
 use vertebra_core::transport::Transport;
+
+thread_local! {
+    static CONSUMER_SLOT: RefCell<Option<ConsumerSlotGuard<'static>>> = const { RefCell::new(None) };
+}
 
 /// Global SHM transport, set once by `init_transport(mode="shm")`.
 static SHM_TRANSPORT: OnceLock<Transport> = OnceLock::new();
@@ -223,7 +228,9 @@ pub fn get_batch(py: Python<'_>, timeout_ms: u64) -> PyResult<Option<RequestBatc
 
 /// Get the request notification FD for asyncio `loop.add_reader()`.
 ///
-/// Available in SHM mode and single-consumer Embedded mode. Returns -1 otherwise.
+/// Available in SHM mode and per-consumer Embedded mode on Unix (each calling thread claims
+/// its own `BatchBridge` wakeup entry and releases it on thread exit). Returns `-1` when
+/// entries are exhausted, during TLS teardown, or on unsupported platforms.
 #[pyfunction]
 #[pyo3(name = "get_request_notify_fd")]
 pub fn get_request_notify_fd() -> i32 {
@@ -234,8 +241,33 @@ pub fn get_request_notify_fd() -> i32 {
         {
             return rp.request_notifier.as_raw_fd();
         }
-        if let Some(bridge) = BatchBridge::get() {
-            return bridge.request_notify_fd();
+        let existing = CONSUMER_SLOT
+            .try_with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(ConsumerSlotGuard::notify_fd))
+            })
+            .unwrap_or(None);
+        if let Some(fd) = existing {
+            return fd;
+        }
+        if let Some(bridge) = BatchBridge::get()
+            && let Some(guard) = bridge.claim_consumer_slot()
+        {
+            let fd = guard.notify_fd();
+            let stored = CONSUMER_SLOT
+                .try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        *slot = Some(guard);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if stored {
+                return fd;
+            }
         }
     }
     -1
@@ -250,10 +282,16 @@ pub fn clear_request_notification() -> PyResult<()> {
             .map_err(|e| PyRuntimeError::new_err(format!("clear failed: {e}")))?;
         return Ok(());
     }
-    if let Some(bridge) = BatchBridge::get() {
-        bridge
-            .clear_request_notification()
-            .map_err(|e| PyRuntimeError::new_err(format!("clear failed: {e}")))?;
+    let result = CONSUMER_SLOT.try_with(|cell| {
+        if let Ok(guard) = cell.try_borrow()
+            && let Some(entry) = guard.as_ref()
+        {
+            return entry.clear_request_notification();
+        }
+        Ok(())
+    });
+    if let Ok(Err(err)) = result {
+        return Err(PyRuntimeError::new_err(format!("clear failed: {err}")));
     }
     Ok(())
 }
@@ -279,10 +317,14 @@ pub fn prepare_request_sleep() -> bool {
     if let Some(transport) = SHM_TRANSPORT.get() {
         return transport.prepare_request_sleep();
     }
-    if let Some(bridge) = BatchBridge::get() {
-        return bridge.prepare_request_sleep();
-    }
-    false
+    CONSUMER_SLOT
+        .try_with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(ConsumerSlotGuard::prepare_request_sleep))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
 }
 
 /// Cancel Dekker sleep on the request queue.
@@ -293,9 +335,13 @@ pub fn cancel_request_sleep() {
         transport.cancel_request_sleep();
         return;
     }
-    if let Some(bridge) = BatchBridge::get() {
-        bridge.cancel_request_sleep();
-    }
+    let _ = CONSUMER_SLOT.try_with(|cell| {
+        if let Ok(guard) = cell.try_borrow()
+            && let Some(entry) = guard.as_ref()
+        {
+            entry.cancel_request_sleep();
+        }
+    });
 }
 
 pub(crate) const ZERO_COPY_BYTES_THRESHOLD: usize = 4096;

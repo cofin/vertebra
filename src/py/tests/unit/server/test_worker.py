@@ -2026,3 +2026,29 @@ def test_worker_handle_websocket_request_only_materializes_headers_on_op_open() 
     assert tuple(captured_requests[1].headers) == ()
     assert tuple(captured_requests[2].headers) == ()
     assert tuple(captured_requests[3].headers) == ()
+
+
+def test_worker_explicit_loop_shards_beats_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit Worker(loop_shards=...) takes precedence over VERTEBRA_LOOP_SHARDS."""
+    monkeypatch.setenv("VERTEBRA_LOOP_SHARDS", "2")
+    monkeypatch.setattr(server_worker_module.runtime, "init_transport", lambda **_kwargs: None)
+    monkeypatch.setattr(server_worker_module.runtime, "get_request_notify_fd", lambda: -1)
+    w = Worker({}, loop_shards=4)
+    rt = server_worker_module.runtime.setup_worker_runtime(w)
+    try:
+        assert rt.loop_pool.size == 4
+    finally:
+        rt.loop_pool.stop()
+
+
+def test_worker_none_loop_shards_uses_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Worker(loop_shards=None) falls back to VERTEBRA_LOOP_SHARDS."""
+    monkeypatch.setenv("VERTEBRA_LOOP_SHARDS", "3")
+    monkeypatch.setattr(server_worker_module.runtime, "init_transport", lambda **_kwargs: None)
+    monkeypatch.setattr(server_worker_module.runtime, "get_request_notify_fd", lambda: -1)
+    w = Worker({}, loop_shards=None)
+    rt = server_worker_module.runtime.setup_worker_runtime(w)
+    try:
+        assert rt.loop_pool.size == 3
+    finally:
+        rt.loop_pool.stop()

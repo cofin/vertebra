@@ -139,6 +139,7 @@ class Worker:
         "_lame_duck",
         "_loop_pool_name",
         "_loop_recorder",
+        "_loop_shards",
         "_max_batches",
         "_mounts",
         "_queue_service",
@@ -170,6 +171,7 @@ class Worker:
         app_obj: Any = None,
         loop_recorder: EventLoopRecorder | None = None,
         loop_pool_name: str = _LOOP_POOL_ZPAGES_NAME,
+        loop_shards: int | None = None,
     ) -> None:
         self._app_obj: Any = app_obj
         if hasattr(handlers, "_handlers") and not isinstance(handlers, Mapping):
@@ -196,6 +198,7 @@ class Worker:
             app_obj._discovery_documents if isinstance(app_obj, Vertebra) else {}
         )
         self._worker_count = worker_count
+        self._loop_shards = loop_shards
         self._before_extensions = before_extensions
         app_state = getattr(app_obj, "state", None) if app_obj is not None else None
         state_lame_duck = (
@@ -1099,6 +1102,7 @@ def run_worker(
     app_obj: Any = None,
     loop_recorder: EventLoopRecorder | None = None,
     loop_pool_name: str = _LOOP_POOL_ZPAGES_NAME,
+    loop_shards: int | None = None,
 ) -> None:
     """Entry point that constructs and runs a ``Worker``.
 
@@ -1122,5 +1126,6 @@ def run_worker(
         app_obj=app_obj,
         loop_recorder=loop_recorder,
         loop_pool_name=loop_pool_name,
+        loop_shards=loop_shards,
     )
     worker.run()

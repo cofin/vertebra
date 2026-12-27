@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import gc
+import sys
 import threading
 import time
 import weakref
@@ -43,6 +44,7 @@ from vertebra._vertebra import (
     cancel_request_sleep,
     discovery_withdraw,
     drive_native_batch,
+    get_request_notify_fd,
     grpc_timeout_seconds,
     hydrate_one_vectorcall,
     init_transport,
@@ -161,12 +163,28 @@ def test_non_blocking_dispatch() -> None:
 
 
 def test_dekker_request_sleep_helpers_roundtrip() -> None:
-    """Verify prepare_request_sleep and cancel_request_sleep FFI helpers execute cleanly."""
+    """Verify prepare_request_sleep and cancel_request_sleep execute cleanly on a claimed worker thread."""
     init_transport()
-    should_sleep = prepare_request_sleep()
+    outcome: list[tuple[int, bool]] = []
+
+    def _run_claimed() -> None:
+        fd = get_request_notify_fd()
+        should_sleep = prepare_request_sleep()
+        cancel_request_sleep()
+        outcome.append((fd, should_sleep))
+
+    worker = threading.Thread(target=_run_claimed)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert len(outcome) == 1
+    fd, should_sleep = outcome[0]
     assert isinstance(should_sleep, bool)
-    assert should_sleep is True
-    cancel_request_sleep()
+    if sys.platform == "win32":
+        assert fd == -1
+        assert should_sleep is False
+    else:
+        assert fd >= 0
+        assert should_sleep is True
 
 
 def test_async_bridge_exports_preserved() -> None:

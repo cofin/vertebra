@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:bb-learn
+    at: "2026-12-27T17:45:00Z"
+    commit: "e75b06428"
   - by: agent:flow-executor
     at: "2026-12-06T06:15:00Z"
     commit: c111e2ea
@@ -101,7 +104,7 @@ This chapter covers the Python runtime that launches `vertebra-server` and execu
 
 ## Worker Loop Lifecycle (`worker/runner.py`)
 
-[`run_worker`](../../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py] executes inside each embedded Python worker thread or SHM subprocess:
+[`run_worker`](../../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py] executes inside each embedded Python worker thread or SHM subprocess. Inside `worker/`, `worker_count` means per-process Python worker threads (`1` in SHM subprocesses). Both `Worker` and `run_worker` accept `loop_shards: int | None = None`: `Worker(loop_shards=...)` preserves `explicit > env > default` precedence, while `spawn_python_workers` passes `loop_shards=1` for all embedded workers only when `VERTEBRA_LOOP_SHARDS` is unset or blank:
 
 1. Validates `SHMAllocationPolicy`, runs `GilAuditReport.audit()`, and applies optional Linux CPU affinity (`VERTEBRA_PIN_AFFINITY=1`/`true`) via `configure_worker_affinity` (`os.sched_setaffinity`). `Worker.handle_sigterm` enters lame-duck draining mode (`_lame_duck.enter_lame_duck()`).
 2. Initializes transport (`init_transport(mode="shm")` when `VERTEBRA_TRANSPORT_MODE=shm`, else `init_transport()`).
@@ -114,7 +117,7 @@ This chapter covers the Python runtime that launches `vertebra-server` and execu
 
 ## Event Loops, Telemetry & Free-Threaded Sharding
 
-- **Loop Resolution (`loops.py`)**: [`resolve_loop_backend`](../../../../../src/py/vertebra/server/loops.py)[^src-server-loops-py] evaluates `_LOOP_BACKEND_SPECS` (`winloop` on `win32`, `uvloop` on POSIX, `zuvloop` on all platforms, `rloop` on POSIX, fallback `asyncio`), honoring `--loop`/`VERTEBRA_LOOP` and skipping `quarantined_modules` (extensions that re-enabled the GIL under free-threaded Python). `create_event_loop()` calls `new_event_loop()` directly and attaches `_eager_task_factory`.
+- **Loop Resolution (`loops.py`)**: [`resolve_loop_backend`](../../../../../src/py/vertebra/server/loops.py)[^src-server-loops-py] evaluates `_LOOP_BACKEND_SPECS` (`winloop` on `win32`, `uvloop` on POSIX, `zuvloop` on all platforms, `rloop` on POSIX, fallback `asyncio`), honoring `--loop` and `VERTEBRA_LOOP` and skipping `quarantined_modules` (extensions that re-enabled the GIL under free-threaded Python). `vtb run`, `vtb dev`, and `litestar run` default `--loop` to `None`, preserving inherited `VERTEBRA_LOOP` (including original `module:Factory` casing) whenever the flag is omitted. `create_event_loop()` calls `new_event_loop()` directly and attaches `_eager_task_factory`.
 - **GIL Auditing (`gil_audit.py`)**: [`is_free_threaded()` and `GilAuditReport`](../../../../../src/py/vertebra/server/gil_audit.py)[^src-server-gil-audit-py] compare GIL state across imports, flag newly imported native extensions as suspects if the GIL re-enabled, and raise `RuntimeError` under `VERTEBRA_STRICT_FREE_THREADING=1`.
 - **`EventLoopPool` & Call-Graph Snapshots**: Runs inline on the caller thread when `size == 1` (`inline_single_loop=True`), or spawns daemon threads `vertebra-event-loop-{i}` coalescing batch wakeups via one `call_soon_threadsafe` per target loop. `stop()` cancels pending tasks and calls `_drain_loop()` (`shutdown_asyncgens`). `capture_loop_task_snapshots()` and `format_task_call_graphs()` use Python 3.14+ `asyncio.capture_call_graph` with `Task.get_stack(limit=8)` fallback on 3.12–3.13. [`WorkerRunner`](../../../../../src/py/vertebra/server/lanes.py)[^src-server-lanes-py] names lane tasks `vertebra.worker.lane.{lane}.{seq}`.
 - **Loop Telemetry (`telemetry/otel.py`)**: [`EventLoopMetricSample` and `EventLoopRecorder`](../../../../../src/py/vertebra/telemetry/otel.py)[^src-telemetry-otel-py] track lag histograms, active-task snapshots, `zuvloop` telemetry callbacks, and optional `opentelemetry.metrics` instruments (`vertebra.loop.lag_ms`, `vertebra.loop.active_tasks`).

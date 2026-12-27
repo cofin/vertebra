@@ -111,7 +111,7 @@ def build_litestar_run_command(
     @click.option(
         "--loop",
         type=click.Choice(LOOP_BACKEND_CHOICES, case_sensitive=False),
-        default="auto",
+        default=None,
         help="Event loop backend",
     )
     @click.option("--asgi", is_flag=True, default=False, help="Run in pure ASGI mode without native fastpath")
@@ -150,7 +150,7 @@ def build_litestar_run_command(
         topology: str | None,
         threads: int | None,
         jit: bool | None,
-        loop: str,
+        loop: str | None,
         asgi: bool,
         log_level: str,
         drain_timeout: int,

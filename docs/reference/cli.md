@@ -49,7 +49,7 @@ vtb run [OPTIONS] [APP]
 | `--access-log-format` | `text` | - | HTTP access log format |
 | `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
 | `--interface` | `choice(auto | asgi | rsgi | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, or wsgi) |
-| `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | `"auto"` | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio) |
+| `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | - | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio; inherits VERTEBRA_LOOP, default auto) |
 | `--with-workers`, `--no-workers` | `flag` | - | Co-locate background WorkerRunner lanes inside the server process |
 | `--queues` | `text` | - | Comma-separated queue lane names for co-located workers (e.g. default,embeddings) |
 | `--lane-concurrency` | `text` | - | Comma-separated lane=limit assignments (e.g. default=4,embeddings=1) |
@@ -106,7 +106,7 @@ vtb dev [OPTIONS] [APP]
 | `--access-log-format` | `text` | - | HTTP access log format |
 | `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
 | `--interface` | `choice(auto | asgi | rsgi | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, or wsgi) |
-| `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | `"auto"` | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio) |
+| `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | - | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio; inherits VERTEBRA_LOOP, default auto) |
 | `--with-workers`, `--no-workers` | `flag` | - | Co-locate background WorkerRunner lanes inside the server process |
 | `--queues` | `text` | - | Comma-separated queue lane names for co-located workers (e.g. default,embeddings) |
 | `--lane-concurrency` | `text` | - | Comma-separated lane=limit assignments (e.g. default=4,embeddings=1) |

@@ -68,6 +68,14 @@ SCENARIOS: dict[str, Scenario] = {
         min_rps=5000,
         max_latency_ms=15.0,
     ),
+    "hello_async": Scenario(
+        path="/hello-async",
+        description="Non-suspending async handler exercising drive_native_batch",
+    ),
+    "yield0": Scenario(
+        path="/yield0",
+        description="Single asyncio.sleep(0) suspension per request",
+    ),
     "db": Scenario(
         path="/db",
         description="TechEmpower single database query",

@@ -7,7 +7,7 @@
 //! `tokio::sync::mpsc` channel.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -507,6 +507,99 @@ pub const SSE_DETACH_QUEUE_CAP: usize = 65_536;
 /// Global batch bridge singleton.
 static BRIDGE: OnceLock<BatchBridge> = OnceLock::new();
 
+struct ConsumerEntry {
+    claimed: AtomicBool,
+    sleeping: CacheLine<AtomicBool>,
+    notifier: Mutex<Option<Arc<Notifier>>>,
+    notify_fd: AtomicI32,
+}
+
+impl ConsumerEntry {
+    fn new() -> Self {
+        Self {
+            claimed: AtomicBool::new(false),
+            sleeping: CacheLine::new(AtomicBool::new(false)),
+            notifier: Mutex::new(None),
+            notify_fd: AtomicI32::new(-1),
+        }
+    }
+
+    #[inline]
+    fn notifier(&self) -> Option<Arc<Notifier>> {
+        self.notifier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// RAII guard owning one per-consumer request wakeup entry on a [`BatchBridge`].
+pub struct ConsumerSlotGuard<'a> {
+    bridge: &'a BatchBridge,
+    index: usize,
+}
+
+impl ConsumerSlotGuard<'_> {
+    /// Return the pollable Unix notification FD for this entry, or `-1` when unavailable.
+    #[inline]
+    pub fn notify_fd(&self) -> i32 {
+        self.bridge.entries[self.index]
+            .notify_fd
+            .load(Ordering::Acquire)
+    }
+
+    /// Arm Dekker sleep on the embedded request queue (`true` when empty and safe to park).
+    #[inline]
+    pub fn prepare_request_sleep(&self) -> bool {
+        if self.notify_fd() < 0 {
+            return false;
+        }
+        let entry = &self.bridge.entries[self.index];
+        if !entry.sleeping.swap(true, Ordering::SeqCst) {
+            self.bridge.sleeping_count.fetch_add(1, Ordering::SeqCst);
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !self.bridge.transport.is_empty() {
+            if entry.sleeping.swap(false, Ordering::SeqCst) {
+                self.bridge.sleeping_count.fetch_sub(1, Ordering::SeqCst);
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Disarm Dekker sleep on the embedded request queue.
+    #[inline]
+    pub fn cancel_request_sleep(&self) {
+        let entry = &self.bridge.entries[self.index];
+        if entry.sleeping.swap(false, Ordering::SeqCst) {
+            self.bridge.sleeping_count.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Drain pending request wakeup signals from this entry's notification handle.
+    pub fn clear_request_notification(&self) -> Result<(), TransportError> {
+        if let Some(notifier) = self.bridge.entries[self.index].notifier() {
+            notifier.clear().map_err(|_| TransportError::Disconnected)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn wait_for_test(&self, timeout_ms: i32) -> bool {
+        self.bridge.entries[self.index]
+            .notifier()
+            .and_then(|notifier| notifier.wait(timeout_ms).ok())
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for ConsumerSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.bridge.release_consumer_slot(self.index);
+    }
+}
+
 /// Bidirectional in-process bridge between the HTTP server and Python workers.
 pub struct BatchBridge {
     batch_tx: crossbeam_channel::Sender<Arc<BatchSnapshot>>,
@@ -526,9 +619,9 @@ pub struct BatchBridge {
     discovery: Mutex<DiscoveryState>,
     realtime_grant_sink: RwLock<Option<RealtimeGrantSink>>,
     webtransport_sink: RwLock<Option<WebTransportSink>>,
-    request_notifier: Option<Notifier>,
-    consumer_sleeping: CacheLine<AtomicBool>,
-    consumer_count: AtomicUsize,
+    entries: Vec<ConsumerEntry>,
+    sleeping_count: CacheLine<AtomicUsize>,
+    wake_cursor: AtomicUsize,
 }
 
 impl BatchBridge {
@@ -559,9 +652,11 @@ impl BatchBridge {
             discovery: Mutex::new(DiscoveryState::default()),
             realtime_grant_sink: RwLock::new(None),
             webtransport_sink: RwLock::new(None),
-            request_notifier: Notifier::new().ok(),
-            consumer_sleeping: CacheLine::new(AtomicBool::new(false)),
-            consumer_count: AtomicUsize::new(max_workers.max(1)),
+            entries: (0..max_workers.max(1))
+                .map(|_| ConsumerEntry::new())
+                .collect(),
+            sleeping_count: CacheLine::new(AtomicUsize::new(0)),
+            wake_cursor: AtomicUsize::new(0),
         }
     }
 
@@ -570,30 +665,67 @@ impl BatchBridge {
         BRIDGE.get()
     }
 
-    /// Update the active consumer worker thread count (`1` enables single-consumer `add_reader` FD).
-    pub fn set_consumer_count(&self, count: usize) {
-        self.consumer_count.store(count.max(1), Ordering::Release);
-    }
-
-    /// Return the pollable request notification FD when operating with a single consumer worker.
-    pub fn request_notify_fd(&self) -> i32 {
+    /// Claim an unclaimed per-consumer request wakeup entry on Unix.
+    pub fn claim_consumer_slot(&self) -> Option<ConsumerSlotGuard<'_>> {
         #[cfg(unix)]
         {
-            if self.consumer_count.load(Ordering::Acquire) <= 1
-                && let Some(ref notifier) = self.request_notifier
-            {
-                return notifier.as_raw_fd();
+            for (index, entry) in self.entries.iter().enumerate() {
+                if entry
+                    .claimed
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                let mut notifier_guard = entry
+                    .notifier
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if notifier_guard.is_none() {
+                    match Notifier::new() {
+                        Ok(notifier) => {
+                            let notifier = Arc::new(notifier);
+                            entry
+                                .notify_fd
+                                .store(notifier.as_raw_fd(), Ordering::Release);
+                            *notifier_guard = Some(notifier);
+                        }
+                        Err(_) => {
+                            drop(notifier_guard);
+                            entry.claimed.store(false, Ordering::Release);
+                            return None;
+                        }
+                    }
+                }
+                let notifier = notifier_guard.clone();
+                drop(notifier_guard);
+                if let Some(notifier) = notifier {
+                    let _ = notifier.clear();
+                }
+                return Some(ConsumerSlotGuard {
+                    bridge: self,
+                    index,
+                });
             }
+            None
         }
-        -1
+        #[cfg(not(unix))]
+        {
+            let _ = &self.entries;
+            None
+        }
     }
 
-    /// Drain pending request wakeup signals from the embedded notification handle.
-    pub fn clear_request_notification(&self) -> Result<(), TransportError> {
-        if let Some(ref notifier) = self.request_notifier {
-            notifier.clear().map_err(|_| TransportError::Disconnected)?;
+    fn release_consumer_slot(&self, index: usize) {
+        let entry = &self.entries[index];
+        if entry.sleeping.swap(false, Ordering::SeqCst) {
+            self.sleeping_count.fetch_sub(1, Ordering::SeqCst);
         }
-        Ok(())
+        entry.claimed.store(false, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !self.transport.is_empty() {
+            self.notify_consumer_if_sleeping();
+        }
     }
 
     /// Non-blocking poll for the next batch snapshot.
@@ -601,37 +733,36 @@ impl BatchBridge {
         self.transport.poll_batch_async()
     }
 
-    /// Arm Dekker sleep on the embedded request queue (`true` when empty and safe to park).
-    #[inline]
-    pub fn prepare_request_sleep(&self) -> bool {
-        if self.consumer_count.load(Ordering::Acquire) > 1 || self.request_notifier.is_none() {
-            return false;
-        }
-        self.consumer_sleeping.store(true, Ordering::SeqCst);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if !self.transport.is_empty() {
-            self.consumer_sleeping.store(false, Ordering::SeqCst);
-            return false;
-        }
-        true
-    }
-
-    /// Disarm Dekker sleep on the embedded request queue.
-    #[inline]
-    pub fn cancel_request_sleep(&self) {
-        if self.consumer_sleeping.load(Ordering::Relaxed) {
-            self.consumer_sleeping.store(false, Ordering::SeqCst);
-        }
-    }
-
     #[inline]
     fn notify_consumer_if_sleeping(&self) {
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.consumer_sleeping.load(Ordering::SeqCst)
-            && self.consumer_sleeping.swap(false, Ordering::SeqCst)
-            && let Some(ref notifier) = self.request_notifier
-        {
-            let _ = notifier.notify();
+        if self.sleeping_count.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let len = self.entries.len();
+        let start = self.wake_cursor.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let entry = &self.entries[(start + offset) % len];
+            if entry.sleeping.swap(false, Ordering::SeqCst) {
+                self.sleeping_count.fetch_sub(1, Ordering::SeqCst);
+                if let Some(notifier) = entry.notifier() {
+                    let _ = notifier.notify();
+                }
+                return;
+            }
+        }
+    }
+
+    /// Wake every initialized consumer notifier unconditionally (used on shutdown).
+    pub fn notify_all_sleeping(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        for entry in &self.entries {
+            if entry.sleeping.swap(false, Ordering::SeqCst) {
+                self.sleeping_count.fetch_sub(1, Ordering::SeqCst);
+            }
+            if let Some(notifier) = entry.notifier() {
+                let _ = notifier.notify();
+            }
         }
     }
 
