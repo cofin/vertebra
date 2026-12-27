@@ -12,7 +12,7 @@ use pyo3::types::{
     PyTuple,
 };
 use rusqlite::ToSql;
-use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, ValueRef};
 
 use vertebra_db::py_cursor::{encode_json_param, rows_to_structs_or_raw};
 use vertebra_db::wire_encode::{
@@ -37,13 +37,13 @@ pub enum SqliteValue {
 }
 
 impl ToSql for SqliteValue {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+    fn to_sql(&self, a: Assign<'_>) -> rusqlite::Result<()> {
         match self {
-            Self::Null => Ok(ToSqlOutput::from(rusqlite::types::Null)),
-            Self::Integer(i) => Ok(ToSqlOutput::from(*i)),
-            Self::Real(r) => Ok(ToSqlOutput::from(*r)),
-            Self::Text(s) => Ok(ToSqlOutput::from(s.as_str())),
-            Self::Blob(b) => Ok(ToSqlOutput::from(b.as_slice())),
+            Self::Null => rusqlite::types::Null.to_sql(a),
+            Self::Integer(i) => i.to_sql(a),
+            Self::Real(r) => r.to_sql(a),
+            Self::Text(s) => s.as_str().to_sql(a),
+            Self::Blob(b) => b.as_slice().to_sql(a),
         }
     }
 }

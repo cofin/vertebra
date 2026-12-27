@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use vertebra_db::py_async::{
@@ -158,24 +158,44 @@ fn description_tuple<'py>(py: Python<'py>, columns: &[String]) -> PyResult<Bound
     PyTuple::new(py, entries)
 }
 
+/// Execution gate lock whose guard can cross the `py.detach` boundary without `unsafe`.
+struct ExecuteLock {
+    locked: Mutex<bool>,
+    available: Condvar,
+}
+
+impl ExecuteLock {
+    fn new() -> Self {
+        Self {
+            locked: Mutex::new(false),
+            available: Condvar::new(),
+        }
+    }
+}
+
 /// Held execute lock that can cross the `py.detach` boundary.
 ///
 /// A `parking_lot` guard is not `Send`, so it cannot be returned from a detached closure.
 /// This gate takes the lock while detached and releases it on drop, after the caller has
 /// installed or cleared the result with the interpreter attached.
-struct ExecuteGate<'a>(&'a Mutex<()>);
+struct ExecuteGate<'a>(&'a ExecuteLock);
 
 impl<'a> ExecuteGate<'a> {
-    fn acquire(lock: &'a Mutex<()>) -> Self {
-        std::mem::forget(lock.lock());
+    fn acquire(lock: &'a ExecuteLock) -> Self {
+        let mut locked = lock.locked.lock();
+        while *locked {
+            lock.available.wait(&mut locked);
+        }
+        *locked = true;
         Self(lock)
     }
 }
 
 impl Drop for ExecuteGate<'_> {
     fn drop(&mut self) {
-        // SAFETY: `acquire` locked this mutex and forgot its guard, so this gate owns the lock.
-        unsafe { self.0.force_unlock() }
+        let mut locked = self.0.locked.lock();
+        *locked = false;
+        self.0.available.notify_one();
     }
 }
 
@@ -184,7 +204,7 @@ impl Drop for ExecuteGate<'_> {
 pub struct SyncSQLiteCursor {
     pool: Arc<SqlitePool>,
     state: Mutex<CursorState>,
-    execute_lock: Mutex<()>,
+    execute_lock: ExecuteLock,
     lazy_begin: bool,
 }
 
@@ -193,7 +213,7 @@ impl SyncSQLiteCursor {
         Self {
             pool,
             state: Mutex::new(CursorState::new()),
-            execute_lock: Mutex::new(()),
+            execute_lock: ExecuteLock::new(),
             lazy_begin,
         }
     }

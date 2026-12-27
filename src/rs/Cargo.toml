@@ -107,7 +107,7 @@ webpki-root-certs = "1"
 matchit = "0.9"
 mimalloc = { version = "3.7", default-features = false }
 multer = "3.1.0"
-jsonwebtoken = { version = "11.1", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
 lz4_flex = "1.0"
 zstd = "0.14"
 pyo3 = { version = "0.30.1" }

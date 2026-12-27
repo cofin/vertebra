@@ -54,7 +54,7 @@ socket2 = { version = "=0.6.7", features = ["all"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 # Utilities
-brotli     = "7.0"
+brotli     = "9.1"
 flate2     = { workspace = true }
 thiserror  = { workspace = true }
 tracing    = "0.1"

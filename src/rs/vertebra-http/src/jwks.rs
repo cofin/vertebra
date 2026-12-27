@@ -902,7 +902,7 @@ mod tests {
         let hs_token = encode(
             &hs_header,
             &valid_claims,
-            &EncodingKey::from_secret(b"super-secret-key-bytes-for-test-only"),
+            &EncodingKey::from_secret(b"super-secret-key-bytes-for-test-only").unwrap(),
         )
         .unwrap();
         assert!(matches!(
@@ -1064,7 +1064,7 @@ mod tests {
         })
         .unwrap();
 
-        let enc_key = EncodingKey::from_secret(secret);
+        let enc_key = EncodingKey::from_secret(secret).unwrap();
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some("hs-parity".to_owned());
 

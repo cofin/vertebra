@@ -339,12 +339,11 @@ impl JWTGuard {
         validation.validate_exp = true;
         validation.validate_nbf = true;
         validation.validate_aud = false;
-        let token_data = jsonwebtoken::decode::<serde_json::Value>(
-            token,
-            &jsonwebtoken::DecodingKey::from_secret(&self.secret),
-            &validation,
-        )
-        .map_err(|e| PyValueError::new_err(format!("invalid JWT: {e}")))?;
+        let decoding_key = jsonwebtoken::DecodingKey::from_secret(&self.secret)
+            .map_err(|e| PyValueError::new_err(format!("invalid JWT: {e}")))?;
+        let token_data =
+            jsonwebtoken::decode::<serde_json::Value>(token, &decoding_key, &validation)
+                .map_err(|e| PyValueError::new_err(format!("invalid JWT: {e}")))?;
         serde_json::to_string(&token_data.claims)
             .map_err(|e| PyRuntimeError::new_err(format!("failed to serialize claims: {e}")))
     }

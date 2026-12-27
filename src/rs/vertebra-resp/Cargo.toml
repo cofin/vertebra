@@ -21,7 +21,7 @@ bytes = { workspace = true }
 itoa = "1"
 lru = "0.19"
 memchr = { workspace = true }
-parking_lot = "0.12"
+parking_lot = "0.13"
 pyo3 = { workspace = true, optional = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }

@@ -149,6 +149,11 @@ async fn test_gcs_native_plane_if_match_skip_signature_and_capsule_quota_project
                         body.len(),
                         body
                     )
+                } else if first_line.starts_with("POST ")
+                    && first_line.contains("/batch/storage/v1")
+                {
+                    let req_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                    handle_gcs_batch_delete(req_body, |_| true)
                 } else if first_line.starts_with("POST ") && first_line.contains("uploads") {
                     let body = "<InitiateMultipartUploadResult><Bucket>emu-bucket</Bucket><Key>mp.txt</Key><UploadId>up-1</UploadId></InitiateMultipartUploadResult>";
                     format!(
@@ -335,6 +340,47 @@ async fn test_gcs_native_plane_if_match_skip_signature_and_capsule_quota_project
     assert!(last_req.contains("x-goog-user-project: billing-proj-99"));
 }
 
+fn handle_gcs_batch_delete(req_body: &str, mut on_delete: impl FnMut(&str) -> bool) -> String {
+    let boundary = "batch_resp";
+    let mut resp_body = String::new();
+    let mut current_id: Option<String> = None;
+    for line in req_body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Content-ID:")
+            .or_else(|| trimmed.strip_prefix("content-id:"))
+        {
+            current_id = Some(
+                rest.trim()
+                    .trim_matches(|c| c == '<' || c == '>')
+                    .to_string(),
+            );
+        } else if let Some(rest) = trimmed.strip_prefix("DELETE ")
+            && let Some(id) = current_id.take()
+        {
+            let target = rest.split_whitespace().next().unwrap_or_default();
+            let decoded = percent_decode_path(target.split('?').next().unwrap_or_default());
+            let key = decoded
+                .split_once("/o/")
+                .map(|(_, k)| k)
+                .unwrap_or(decoded.as_str());
+            let status = if on_delete(key) {
+                "204 No Content"
+            } else {
+                "404 Not Found"
+            };
+            resp_body.push_str(&format!(
+                "--{boundary}\r\nContent-Type: application/http\r\nContent-ID: <response-{id}>\r\n\r\nHTTP/1.1 {status}\r\n\r\n\r\n"
+            ));
+        }
+    }
+    resp_body.push_str(&format!("--{boundary}--\r\n"));
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    )
+}
+
 async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
     use tokio::io::AsyncReadExt;
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
@@ -494,6 +540,14 @@ async fn spawn_gcs_compose_emulator(
                         None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             .to_string(),
                     }
+                } else if method == "POST" && path_only == "/batch/storage/v1" {
+                    let req_body = String::from_utf8_lossy(&body);
+                    let mut guard = objects.lock().expect("lock");
+                    let mut req_log = requests.lock().expect("lock");
+                    handle_gcs_batch_delete(&req_body, |key| {
+                        req_log.push(format!("DELETE /storage/v1/b/emu-bucket/o/{key} HTTP/1.1"));
+                        guard.remove(key).is_some()
+                    })
                 } else if method == "DELETE"
                     && let Some(key) = path_only.strip_prefix("/emu-bucket/")
                 {

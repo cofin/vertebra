@@ -962,7 +962,11 @@ impl ObjectStore for OciObjectStore {
         }
         let e_tag = header_str(resp.headers(), "etag");
         let version = header_str(resp.headers(), "opc-version-id");
-        Ok(PutResult { e_tag, version })
+        Ok(PutResult {
+            e_tag,
+            version,
+            extensions: Default::default(),
+        })
     }
 
     async fn put_multipart_opts(
@@ -1032,6 +1036,7 @@ impl ObjectStore for OciObjectStore {
                     meta: head.meta,
                     range: start..start,
                     attributes: head.attributes,
+                    extensions: Default::default(),
                 });
             }
         }
@@ -1149,6 +1154,7 @@ impl ObjectStore for OciObjectStore {
                 meta,
                 range,
                 attributes,
+                extensions: Default::default(),
             });
         }
 
@@ -1158,6 +1164,7 @@ impl ObjectStore for OciObjectStore {
             meta,
             range,
             attributes,
+            extensions: Default::default(),
         })
     }
 
@@ -1312,6 +1319,7 @@ impl ObjectStore for OciObjectStore {
         Ok(ListResult {
             common_prefixes: common_prefixes_set.into_iter().collect(),
             objects,
+            extensions: Default::default(),
         })
     }
 
@@ -1539,6 +1547,7 @@ impl MultipartUpload for OciMultipartUpload {
         Ok(PutResult {
             e_tag: header_str(resp.headers(), "etag"),
             version: header_str(resp.headers(), "opc-version-id"),
+            extensions: Default::default(),
         })
     }
 

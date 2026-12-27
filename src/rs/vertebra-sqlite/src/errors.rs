@@ -146,12 +146,12 @@ impl SqliteClientError {
     pub fn from_rusqlite(err: rusqlite::Error) -> Self {
         match err {
             rusqlite::Error::SqliteFailure(ffi_err, msg_opt) => {
-                let code = ffi_err.extended_code;
+                let code = ffi_err.extended_code.get();
                 let message = msg_opt.unwrap_or_else(|| ffi_err.to_string());
                 Self::from_extended_code(code, message)
             }
             rusqlite::Error::SqlInputError { error, msg, .. } => {
-                Self::from_extended_code(error.extended_code, msg)
+                Self::from_extended_code(error.extended_code.get(), msg)
             }
             rusqlite::Error::FromSqlConversionFailure(_, _, inner) => {
                 Self::data(format!("SQL conversion failure: {inner}"))

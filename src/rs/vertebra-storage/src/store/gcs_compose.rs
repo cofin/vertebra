@@ -391,7 +391,27 @@ mod tests {
                         kms_header,
                     ));
 
-                    let response = if method == "POST" && target.contains("/compose") {
+                    let response = if method == "POST" && target.contains("/batch/storage/v1") {
+                        let req_body = String::from_utf8_lossy(&buf[header_end..]);
+                        let boundary = "batch_resp";
+                        let mut body = String::new();
+                        for line in req_body.lines() {
+                            if let Some(rest) = line
+                                .strip_prefix("Content-ID:")
+                                .or_else(|| line.strip_prefix("content-id:"))
+                            {
+                                let id = rest.trim().trim_matches(|c| c == '<' || c == '>');
+                                body.push_str(&format!(
+                                    "--{boundary}\r\nContent-Type: application/http\r\nContent-ID: <response-{id}>\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n\r\n"
+                                ));
+                            }
+                        }
+                        body.push_str(&format!("--{boundary}--\r\n"));
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if method == "POST" && target.contains("/compose") {
                         let body = r#"{"name":"out.bin","size":"4","etag":"\"etag-c\"","generation":"2","updated":"2026-01-01T00:00:00Z"}"#;
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -518,7 +538,9 @@ mod tests {
             "multipart complete must not carry KMS header"
         );
         for (method, target, kms) in &requests {
-            if matches!(method.as_str(), "GET" | "HEAD" | "DELETE") {
+            if matches!(method.as_str(), "GET" | "HEAD" | "DELETE")
+                || (method == "POST" && target.contains("/batch/storage/v1"))
+            {
                 assert!(
                     kms.is_none(),
                     "{method} {target} unexpectedly carried KMS header {kms:?}"
