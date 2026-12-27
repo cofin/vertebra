@@ -14,6 +14,9 @@ generated:
   at: "2026-11-04T04:33:00Z"
 verified:
   - by: agent:bb-learn
+    at: "2026-12-27T18:35:00Z"
+    commit: "0951962c6"
+  - by: agent:bb-learn
     at: "2026-12-27T17:45:00Z"
     commit: "e75b06428"
   - by: agent:flow-executor
@@ -80,6 +83,15 @@ sources:
   - id: src-vertebra-http-src-response-rs
     resource: repo:src/rs/vertebra-http/src/response/mod.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/response/mod.rs)"
+  - id: src-vertebra-core-py-async-rs
+    resource: repo:src/rs/vertebra-core/src/py_async.rs
+    title: "Per-extension Tokio runtime configuration and completion bridge (src/rs/vertebra-core/src/py_async.rs)"
+  - id: src-vertebra-http-src-main-rs
+    resource: repo:src/rs/vertebra-http/src/main.rs
+    title: "Embedded vertebra-server startup and runtime handle sharing (src/rs/vertebra-http/src/main.rs)"
+  - id: src-vertebra-duckdb-src-client-rs
+    resource: repo:src/rs/vertebra-duckdb/src/client.rs
+    title: "DuckDB client async context manager (src/rs/vertebra-duckdb/src/client.rs)"
 ---
 
 # Server Platform & Process Lifecycle
@@ -88,6 +100,7 @@ sources:
 - `run_supervisor` launches `vertebra-server` resolved by `find_server_binary`, applies `EmbeddedPythonRuntime` metadata, forwards `SIGTERM` to the child process, exports `VERTEBRA_*` env config, and bounds shutdown with `SIGINT` and then `SIGKILL` escalation.
 - `create_event_loop()` attaches `_eager_task_factory` (eager `asyncio.Task` start that defers third-party `anyio` `_run_coro` wrappers when present) across every resolved `LoopBackend` (`winloop`, `uvloop`, `zuvloop`, `rloop`, custom registered backends, `VERTEBRA_LOOP=module:factory`, and `asyncio`); `vertebra.utils.concurrency` (`run_async`, `create_runner`, `run_`) delegates blocking loop creation to it.
 - `EventLoopPool` manages 1 inline/background shard on GIL builds and `N` shards on free-threaded Python, names shard tasks `vertebra.loop.shard.{idx}.task.{seq}`, and drains pending tasks plus async generators on `stop()`.
+- Each of the 16 async-capable native extensions calls `configure_runtime` (`vtb-<label>` thread names, `<= 15` bytes) during `#[pymodule]` init: async-IO extensions default to `available_cpus.clamp(2, 4)` Tokio workers, blocking-only `sqlite` and `duckdb` default to `1` (`AsyncDuckDBClient.__aenter__` returns `ReadyAwaitable` without starting Tokio), and embedded `vertebra-server` shares its `vtb-http` runtime handle with statically linked `vertebra-py` when `worker_threads > 1`.
 - `EventLoopMetricSample` and `EventLoopRecorder` (`vertebra.telemetry`) record per-shard scheduling lag, active-task counts, Python 3.14+ `zuvloop` callbacks, and optional OpenTelemetry metrics.
 - `WorkerRunner` names background tasks `vertebra.worker.runner` and `vertebra.worker.lane.{lane}.{seq}`; `ZPagesPlugin`, `ZPagesRegistry`, and `HealthProbeServer` serve `/taskz` and `/debug/zpages/tasks` via Python 3.14+ `asyncio.capture_call_graph` (with Python 3.12–3.13 stack fallbacks) and share `app.state["zpages"]` and `app.state["lame_duck"]` across HTTP and queue workers.
 <!-- truth: end -->
@@ -129,6 +142,7 @@ This chapter covers the Python runtime that launches `vertebra-server` and execu
 - **`SyncPool` & `run_sync()`**: Lazy `ThreadPoolExecutor` (`cpu_count * 2` default) with per-loop `_AsyncCompletionQueue` wakeups coalesced via `loop.call_soon_threadsafe(self.drain)`, `contextvars` propagation, and post-`fork` recreation. `run_sync()` and `async_()` use `SyncPool.default()` instead of `asyncio.to_thread` when the GIL is disabled.
 - **Structured Tasks & Channels**: Native `asyncio` `CancelScope`, `shield_cleanup`, `TaskGroup`, `fail_after`, `move_on_after`, and `create_memory_channel` replace AnyIO across all runtime modules.
 - **`SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]`**: Caches one resource per event loop in a `WeakKeyDictionary`.
+- **Per-Wheel Tokio Runtimes (`vertebra-core::py_async`)**: `configure_runtime(RuntimeConfig)` registers each extension's `vtb-<label>` thread name (`bigquery`, `databricks`, `db2`, `duckdb`, `mongodb`, `mssql`, `mysql`, `oracle`, `postgres`, `py`, `redis`, `spanner`, `sqlite`, `storage`, `sybase`, `valkey`), default worker count (`Some(1)` for blocking-only `sqlite` and `duckdb`, `available_cpus.clamp(2, 4)` otherwise), and optional `max_blocking_threads` cap before lazy runtime creation; `AsyncDuckDBClient.__aenter__` returns `ReadyAwaitable` without starting Tokio [^src-vertebra-core-py-async-rs][^src-vertebra-duckdb-src-client-rs]. `VERTEBRA_IO_THREADS` (`1..=64`) overrides each wheel independently, and Tokio's blocking pool shares the same `vtb-<label>` thread name. Inside embedded `vertebra-server`, `build_tokio_runtime` names multi-thread runtimes `vtb-http` and calls `set_embedded_runtime_handle` when `worker_threads > 1` (taking precedence over `VERTEBRA_IO_THREADS` for statically linked `vertebra-py`), while `EmbeddedPythonWorkers` joins worker threads in `Drop` before the Tokio runtime exits [^src-vertebra-http-src-main-rs].
 
 ## Platform Helpers (`platform.py`)
 

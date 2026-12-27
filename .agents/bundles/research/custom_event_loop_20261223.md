@@ -15,6 +15,9 @@ generated:
   at: "2026-12-27T16:15:00Z"
 verified:
   - by: agent:bb-learn
+    at: "2026-12-27T18:35:00Z"
+    commit: "0951962c6"
+  - by: agent:bb-learn
     at: "2026-12-27T17:45:00Z"
     commit: "e75b06428"
   - by: agent:antigravity
@@ -84,10 +87,10 @@ sources:
 
 <!-- truth: start -->
 - On non-suspending HTTP routes, Vertebra bypasses Python task scheduling through `drive_native_batch`, `drive_asgi_batch`, and `drive_rsgi_batch`. Swapping the loop backend changes little on that path.[^asgi-batch-driver]
-- Live observation on the release Python 3.15t `vertebra-server` binary (48-CPU Linux host) confirms the free-threaded loop explosion: `VERTEBRA_THREADS=4` spawns **193** `vertebra-event-` threads (202 total), and `VERTEBRA_THREADS=1` spawns **48** `vertebra-event-` threads (50 total). Both turn off inline event loops and `drive_native_batch`.[^server-main][^worker-runtime][^server-loops]
-- `vtb run`, `vtb dev`, and `litestar run` default `--loop` to `"auto"` and `.lower()` it, silently clobbering inherited `VERTEBRA_LOOP` overrides and mangling case-sensitive `module:Factory` strings.[^cli-launch]
-- Each of the 16 async-capable `cdylib` wheels links its own `tokio` copy and lazy `SHARED_RUNTIME`, starting on first async use. Sharing a `tokio::runtime::Handle` across separately linked `cdylib` wheels is unsound under ADR-004; cross-wheel contracts require `#[repr(C)]` vtable capsules. Inside embedded `vertebra-server`, `vertebra-http` statically links `vertebra-py` as an `rlib`, so sharing `vertebra-server`'s own handle inside that single binary is safe.[^py-async-bridge][^adr-004][^broker-capsule]
-- Blocking-only drivers (`vertebra-sqlite`, `vertebra-duckdb`) currently spawn 16 async Tokio reactor workers each, and `duckdb::__aenter__` boots Tokio for a no-op `Ok(slf)` instead of `ready_ok`.[^duckdb-client]
+- Live pre-change observation on the release Python 3.15t `vertebra-server` binary (48-CPU Linux host) showed `VERTEBRA_THREADS=4` spawning **193** `vertebra-event-` threads (202 total) and `VERTEBRA_THREADS=1` spawning **48** (50 total). `free-threaded-worker-loops` resolved this by passing `loop_shards=1` for embedded workers when `VERTEBRA_LOOP_SHARDS` is unset (`202 -> 10` total threads at 4 workers, `50 -> 2` at 1 worker; see Measured Spec 1 Results).[^server-main][^worker-runtime][^server-loops]
+- `vtb run`, `vtb dev`, and `litestar run` previously defaulted `--loop` to `"auto"` and `.lower()`-ed it; `free-threaded-worker-loops` changed `--loop` to default to `None` and preserved `module:Factory` casing.[^cli-launch]
+- Each of the 16 async-capable `cdylib` wheels links its own `tokio` copy and lazy `SHARED_RUNTIME`, starting on first async use. Sharing a `tokio::runtime::Handle` across separately linked `cdylib` wheels is unsound under ADR-004; cross-wheel contracts require `#[repr(C)]` vtable capsules. Inside embedded `vertebra-server`, `vertebra-http` statically links `vertebra-py` as an `rlib`, so `vertebra-server` now shares its multi-thread `vtb-http` runtime handle when `worker_threads > 1`.[^py-async-bridge][^adr-004][^broker-capsule]
+- Blocking-only drivers (`vertebra-sqlite`, `vertebra-duckdb`) previously spawned 16 async Tokio reactor workers each; `native-completion-bridge` (`ch01`) added `configure_runtime` setting `default_workers = 1` for `sqlite` and `duckdb`, switched `duckdb::__aenter__` to `ready_ok`, and lowered async-IO defaults to `available_cpus.clamp(2, 4)`.[^duckdb-client]
 - A local CPython 3.12 probe puts `uvloop` scheduling at 2.8 to 3.4 microseconds (`rloop` at 2.0 to 3.1 microseconds). Under `uvloop`, `storage.head` takes 19 to 57 microseconds wall, and `sqlite SELECT 1` takes 27 to 46 microseconds of loop-thread CPU (`rloop` takes 27 to 48 microseconds). A custom loop is not yet justified and waits on release-build measurements.
 <!-- truth: end -->
 
@@ -102,8 +105,8 @@ This research evaluates building a Vertebra-owned Rust `asyncio` event loop (sim
 | Live 3.15t loop explosion | `VERTEBRA_THREADS=4` spawns 193 `vertebra-event-` threads (202 total); `VERTEBRA_THREADS=1` spawns 48 (50 total) | Disables `use_inline_event_loop` and `drive_native_batch`; `VERTEBRA_CPU_COUNT` is unread | `src/rs/vertebra-http/src/main.rs::spawn_python_workers`[^server-main] |
 | CLI `--loop` clobber | `cli/launch.py` and `cli/litestar.py` default `--loop` to `"auto"` and `.lower()` it | Inherited `VERTEBRA_LOOP` is overwritten on every `vtb run` invocation | `src/py/vertebra/cli/launch.py::ServerLaunchEnv`[^cli-launch] |
 | Non-suspending HTTP | `Worker._run_inline_event_loop` wakes via `add_reader`, drains up to 16 batches, and steps coroutines in C via `PyIter_Send` | Loop scheduling barely runs on this path | `src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch`[^asgi-batch-driver] |
-| Per-wheel Tokio runtimes | 16 async-capable `cdylib` wheels link lazy `SHARED_RUNTIME` (`worker_threads` clamped 2..16, default `max_blocking_threads = 512`) | Blocking-only `sqlite` and `duckdb` spawn 16 idle reactor threads; `storage` + `sqlite` spawned 72 `vtb-core-rt` threads (workers + blocking pool) | `src/rs/vertebra-core/src/py_async.rs::PendingCompletion`[^py-async-bridge][^duckdb-client] |
-| Embedded static-link boundary | `vertebra-http` statically links `vertebra-py` as an `rlib` | Embedded `vertebra-server` runs two Tokio runtimes in one binary and shadows external `_vertebra` wheels | `src/rs/vertebra-http/Cargo.toml`[^workspace-cargo] |
+| Per-wheel Tokio runtimes | 16 async-capable `cdylib` wheels call `configure_runtime` (`vtb-<label>`, `default_workers = 1` for `sqlite`/`duckdb`, `clamp(2, 4)` for async-IO; previously uniform `vtb-core-rt` clamped `2..16`) | Eliminates idle reactor workers on `sqlite`/`duckdb` and cuts default async-IO workers from 16 to 4 | `src/rs/vertebra-core/src/py_async.rs::PendingCompletion`[^py-async-bridge][^duckdb-client] |
+| Embedded static-link boundary | `vertebra-http` statically links `vertebra-py` as an `rlib` and shares its `vtb-http` handle via `set_embedded_runtime_handle` when `worker_threads > 1` | Avoids a duplicate `vtb-py` Tokio runtime inside embedded `vertebra-server`; still shadows external `_vertebra` wheels | `src/rs/vertebra-http/Cargo.toml`[^workspace-cargo] |
 | Cross-wheel ABI boundary | Separate `cdylib` wheels link independent `tokio` copies with private `tokio_thread_local!` context state | Passing a `tokio::runtime::Handle` across wheels is unsound; cross-wheel contracts require `#[repr(C)]` vtable capsules | `src/rs/vertebra-db/src/broker_capsule.rs::BrokerEngineCapsule`[^broker-capsule][^adr-004] |
 | `LoopCloseHook` vs `zuvloop` | `uvloop` and `rloop` accept `setattr("close", ...)`; `zuvloop` rejects it and falls back to `weakref.finalize` | `weakref.finalize` does not fire on `loop.close()` while a loop stays referenced | `src/rs/vertebra-core/src/py_async.rs::PendingCompletion`[^py-async-bridge] |
 | Agent task context | `drive_native_batch` steps outside an `asyncio.Task` and without a private `contextvars.Context` | A private `contextvars.Context` isolates locals, but `asyncio.timeout`, `TaskGroup`, and `CancelScope` still require a running `asyncio.Task` | `src/py/vertebra/agent/core/context.py::enter_request_task`[^agent-context] |
@@ -147,11 +150,11 @@ Key takeaway: loop-only scheduling is a small fraction of a native await. Under 
 
 | Option | Status | Rationale | Risk |
 | --- | --- | --- | --- |
-| Fix free-threaded loops (`193 -> 4`, `48 -> 1`), `BatchBridge` wakeups, and `--loop` CLI clobber | Ready now | Confirmed live on 3.15t; restores `use_inline_event_loop` and `drive_native_batch` on 1-thread and multi-thread FT servers | Low |
-| `configure_runtime` per-wheel worker sizing + blocking-only `worker_threads(1)` + embedded `vtb-http` handle sharing | Ready now | Keeps ADR-004 wheel isolation while eliminating idle async reactors on `sqlite`/`duckdb` and duplicate runtime in `vertebra-server` | Low |
-| Conditional `CompletionRing` lookup cache (hooked loops only) | Waits on `t03` (`>= 5%` CPU) | Avoids `getattr` only if lookup pays off; skips unhooked `zuvloop` so closed loops never serve stale rings | Low |
-| Shared `#[repr(C)]` `CompletionRingCapsule` owned by `vertebra._vertebra` | Waits on `t03` (`>= 10%` CPU or throughput) | Consolidates per-wheel drainers and fds with exactly-once `run`/`drop` ownership and per-wheel fallback | Medium |
-| Evolve `TaskAwaitable` in-place to full `asyncio` future protocol | Waits on `t03` (`>= 10%` CPU share) | Removes Python `Future` and `TaskCanceller` allocations while keeping `_vertebra.pyi` and `storage/_native.pyi` stable | Medium |
+| Fix free-threaded loops (`193 -> 4`, `48 -> 1`), `BatchBridge` wakeups, and `--loop` CLI clobber | Implemented (archived) | Confirmed live on 3.15t; restores `use_inline_event_loop` and `drive_native_batch` on 1-thread and multi-thread FT servers | Low |
+| `configure_runtime` per-wheel worker sizing + blocking-only `worker_threads(1)` + embedded `vtb-http` handle sharing | Implemented (`ch01`) | Keeps ADR-004 wheel isolation while eliminating idle async reactors on `sqlite`/`duckdb`, lowering async-IO default to `clamp(2, 4)`, and removing the duplicate runtime in `vertebra-server` | Low |
+| Conditional `CompletionRing` lookup cache (hooked loops only) | Deferred (`ch01:t03`) | Lookup measured 0.4% to 0.9% of sequential await CPU (max 1.6% burst64), below the 5% threshold | Low |
+| Shared `#[repr(C)]` `CompletionRingCapsule` owned by `vertebra._vertebra` | Deferred (`ch01:t03`) | Loop-thread sequential drain measured 3.0% to 7.0% (0.6% to 1.4% burst64), below the 10% threshold | Medium |
+| Evolve `TaskAwaitable` in-place to full `asyncio` future protocol | Deferred (`ch01:t03`) | Allocation measured 1.7% to 5.8% sequentially (max 8.2% burst64), below the 10% threshold | Medium |
 | Compiled PyO3 `#[pyclass]` Linux prototype (`proto-loop` forwarded through `vertebra-http`) | Waits on `t03` + `zuvloop` baseline | Avoids Python-subclass false-negative bias; skips straight to no-go ADR if loop scheduling is under 15% of per-request CPU | High (may end in no-go) |
 | Python `SelectorEventLoop` subclass prototype | Rejected | Python `call_soon`/`_run_once` overrides and pure-Python socket transports create a guaranteed false negative against `uvloop`/`zuvloop` | High |
 | Shared `tokio::runtime::Handle` capsule across separate `cdylib` wheels | Rejected | Unsound across separately linked `cdylib` wheels with private `tokio_thread_local!` state and unstable Rust ABI | Fatal (UB / crashes) |
@@ -179,6 +182,49 @@ Key takeaway: loop-only scheduling is a small fraction of a native await. Under 
   - `hello` (sync route on mixed async app): 209,997 RPS (1.23 ms p99) pre -> 192,481 RPS (1.44 ms p99) post-`t04` (run 2; 132,356 run 1 under load 58) -> 157,439 RPS (4.00 ms p99) post-`t05`. Shared-host load stayed elevated (19 to 80) across runs, and moving `hello` onto stdlib `asyncio` `_run_inline_event_loop` adds per-batch selector wake cost relative to blocking `get_batch`.
   - `io_10ms`: 11,668 RPS (19.97 ms p99) pre -> 10,852 RPS (17.73 ms p99; 11,237 / 12.70 ms run 1) post-`t04` -> 11,244 RPS (14.21 ms p99) post-`t05`.
 - **Python 3.12 release `t05` micro-bench delta** (`iterations=2000`): `dispatch_compiled_async_batch` (8 guarded async requests) moved from 39,544 ns to 42,435 ns (about 361 ns/request); `asgi_dispatch_batch` moved from 163,587 ns to 102,219 ns (shared-host variance).
+
+## Measured Spec 2 ch01:t03 Stage Profile (2026-12-27)
+
+Measured with `cargo test --release --manifest-path src/rs/Cargo.toml -p vertebra-core --features pyo3 bridge_stage_costs -- --ignored --nocapture` (5 timed rounds of 2,000 ops after 1 warmup round; `Instant::now()` empty-pair overhead `19.0 ns` subtracted from per-op enqueue and drain). `zuvloop` is skipped on Python 3.12; `asyncio`, `uvloop`, and `rloop` are all measured directly (so `asyncio` numbers are accompanied by direct `uvloop` and `rloop` stage timings rather than approximated).
+
+| Backend | `get_running_loop` (ns) | Lookup (ns) | Alloc (ns) | Enqueue seq (ns) | Drain seq (ns) | Enqueue burst64 (ns) | Drain burst64 (ns) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `asyncio` | 17.6 | 95.7 | 694.8 | 982.7 | 715.8 | 39.7 | 84.3 |
+| `uvloop` | 17.7 | 92.3 | 355.8 | 1,277.9 | 944.5 | 38.9 | 84.3 |
+| `rloop` | 17.6 | 91.1 | 595.4 | 989.1 | 728.1 | 37.7 | 82.3 |
+
+Share of loop-thread CPU per await from `tools/benchmarks/baselines/free-threaded-worker-loops-pre.json` (`storage_head_memory` = 1 await/op; `mixed_storage_sqlite_duckdb` = 3 awaits/op, so `cpu_ns / 3` gives `24,117.5 ns` on `asyncio`, `20,825.3 ns` on `uvloop`, and `17,393.5 ns` on `rloop`):
+
+| Stage | `asyncio` (`storage` / `mixed` seq) | `uvloop` (`storage` / `mixed` seq) | `rloop` (`storage` / `mixed` seq) | Notes |
+| --- | --- | --- | --- | --- |
+| Lookup (`ensure_completion_ring`) | 0.6% / 0.4% | 0.6% / 0.4% | 0.9% / 0.5% | Max 1.6% even on `uvloop` `storage` burst64 (5,925 ns) |
+| Alloc (`Future` + `TaskCanceller` + `TaskAwaitable`) | 4.5% / 2.9% | 2.4% / 1.7% | 5.8% / 3.4% | Max 8.2% on `rloop` `storage` burst64 (7,219 ns) |
+| Enqueue + notify seq (Tokio worker thread) | 6.4% / 4.1% | 8.8% / 6.1% | 9.6% / 5.7% | Off the Python loop thread; `eventfd` write amortizes to 38 to 40 ns in burst64 |
+| Drain + `set_result` seq (loop thread) | 4.7% / 3.0% | 6.5% / 4.5% | 7.0% / 4.2% | Upper bound (1 drain/await); amortizes to 82 to 84 ns (0.6% to 1.4%) in burst64 |
+| Combined enqueue + drain seq | 11.0% / 7.0% | 15.3% / 10.7% | 16.6% / 9.9% | Cross-thread total; sequential awaits still require 1 wakeup on a parked loop |
+| `future_call_soon` seq (`storage` / `sqlite` / `mixed`) | 37.4% / 37.4% / 23.9% | 18.2% / 23.6% / 12.7% | 11.6% / 11.4% / 6.9% | `rloop` is already below 15%; `uvloop` is 18.2% to 23.6% |
+
+Decisions from `ch01:t03`:
+
+- `ch01:t02` (conditional TLS ring lookup cache, threshold `>= 5%`): **Defer**. Lookup is 0.4% to 0.9% of sequential await CPU (at most 1.6% in burst64).
+- `ch02-shared-completion-ring` (`CompletionRingCapsule`, threshold `>= 10%` loop-thread CPU in drain/wake): **Defer** for throughput. Loop-thread sequential drain is 3.0% to 7.0% (and 0.6% to 1.4% in burst64). Only revisit if FD/drainer-count consolidation is needed or combined cross-thread wakeup profiling shows a >= 10% bottleneck on a real 3+-wheel workload.
+- `ch03-native-future` (in-place `TaskAwaitable` future protocol, threshold `>= 10%` allocation CPU): **Defer**. Allocation is 1.7% to 5.8% sequentially (6.0% on `uvloop` burst64, 8.2% on `rloop` burst64).
+- `native-event-loop` early-exit check (threshold `< 15%` loop scheduling): **Inconclusive on 3.12 probe; keep open for `native-event-loop:ch01:t01`**. `uvloop` scheduling is 18.2% of `storage_head_memory` and 23.6% of `sqlite_select_1` (12.7% of `mixed`), while `rloop` is already 11.4% to 11.6% and `zuvloop`, Redis, and Postgres are not yet measured here.
+
+## Measured Spec 2 ch01:t01 `VERTEBRA_IO_THREADS` Sweep (2026-12-27)
+
+Measured on `vtb-data-embedded-native-1w` (`-c 64`, 5 s duration, 2 s warmup, Python 3.12 release builds, host load 17.2 to 23.6, zero errors across all runs) against local Docker `floci/floci:2.7.0` (`floci_s3`, seeded 4 KiB `"bench-4k"`), `postgres:17-alpine` (seeded `world`/`fortune`/`items`), and `redis:7-alpine` (seeded `"bench:key"` = `b"ok"`). Verified live `/proc/<pid>/task/*/comm` at `VERTEBRA_IO_THREADS=4`: `{'vertebra-server': 1, 'vtb-http': 2, 'vtb-postgres': 4, 'vtb-py-worker-0': 1, 'vtb-redis': 4, 'vtb-storage': 4}` (zero `vtb-core-rt`, zero `vtb-py`).
+
+| `VERTEBRA_IO_THREADS` | `object_get_4k` RPS (vs 16) | `object_get_4k` p99 (vs 16) | `async_db` RPS (vs 16) | `async_db` p99 (vs 16) | `redis_get` RPS (vs 16) | `redis_get` p99 (vs 16) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2 | 20,746 (-30.2%) | 11.490 ms (+92.9%) | 5,228 (-7.4%) | 33.808 ms (+23.2%) | 43,433 (-15.0%) | 3.361 ms (+72.9%) |
+| 4 | 31,840 (+7.1%) | 5.903 ms (-0.9%) | 5,779 (+2.3%) | 25.751 ms (-6.2%) | 50,119 (-1.9%) | 2.036 ms (+4.7%) |
+| 8 | 27,275 (-8.2%) | 7.259 ms (+21.9%) | 5,759 (+2.0%) | 25.752 ms (-6.2%) | 52,201 (+2.2%) | 1.924 ms (-1.0%) |
+| 16 | 29,716 (base) | 5.956 ms (base) | 5,647 (base) | 27.446 ms (base) | 51,074 (base) | 1.944 ms (base) |
+
+- Selected default: `available_cpus.clamp(2, 4)` (4 async-IO workers on 4+ CPU hosts, down from 16), because 4 is the smallest count within 5% of 16 on both throughput and p99 across all three backends (`-1.9%` RPS and `+4.7%` p99 on `redis_get`; faster on both `object_get_4k` and `async_db`). A follow-up `redis_get` confirmation run at c=64 measured 52,884 RPS / 1.94 ms p99 (4 workers), 51,637 RPS / 2.01 ms p99 (8 workers), and 52,931 RPS / 1.94 ms p99 (16 workers).
+- Saved sweep JSONL files under `tools/benchmarks/baselines/tokio-workers-{2,4,8,16}.jsonl`.
+- Note: Tokio's blocking pool shares the wheel thread name, so total `vtb-<label>` threads include blocking workers alongside async reactor workers.
 
 ## Skipped Subtrees & Open Risks
 
