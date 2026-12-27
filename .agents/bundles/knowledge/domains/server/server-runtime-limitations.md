@@ -12,6 +12,9 @@ generated:
   by: flow/0.40.0
   at: "2026-12-12T01:02:03Z"
 verified:
+- by: agent:bb-learn
+  at: "2026-12-27T17:45:00Z"
+  commit: "e75b06428"
 - by: agent:executor
   at: "2026-12-20T20:55:00Z"
   commit: "712f80c60"
@@ -205,6 +208,9 @@ sources:
 - `init_transport(mode)` selects the embedded `BatchBridge` (`"inprocess"`) or inherited SHM ring descriptors (`"shm"` on Unix). Use `submit_batch_raw` for unary replies and `submit_stream_frame` for ordered chunks [^wire-submit][^wire-streams].
 - Unary and streaming responses share a 24-byte `VRE2` header. The little-endian fields are magic (`u32`), correlation ID (`u64`), status and flags (`u16` each), then header and body lengths (`u32` each) [^wire-frame].
 - Small responses retain all 16 flag bits. Readers and writers must use the same frame layout [^wire-frame].
+- `BatchBridge` per-consumer wakeup claims (`get_request_notify_fd`) return `-1` when all `max_workers` entries are claimed, during TLS teardown, or on platforms without a pollable FD (Windows); affected workers fall back to blocking `get_batch` polling [^core-bridge-rs] [^transport-py-rs].
+- `activate_pending_webtransport_handler` binds the first activating worker's primary loop as the single `BatchBridge::webtransport_sink`, rather than balancing sessions across multiple worker threads [^wt-bridge-py] [^core-bridge-rs].
+- Private `contextvars.Context` isolation on stepped native, ASGI, and RSGI coroutines does not create an `asyncio.Task` before the first suspension; handlers using `asyncio.timeout`, `TaskGroup`, or `CancelScope` still await `enter_request_task()` [^server-worker-py].
 <!-- truth: end -->
 
 ## Operational Context

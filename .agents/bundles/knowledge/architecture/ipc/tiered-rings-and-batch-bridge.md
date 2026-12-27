@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-12-12T01:56:52Z"
 verified:
+  - by: agent:bb-learn
+    at: "2026-12-27T17:45:00Z"
+    commit: "e75b06428"
   - by: agent:flow-docs
     at: '2026-12-13T15:48:03Z'
     commit: 30416beb
@@ -114,7 +117,7 @@ Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode p
 
 `BatchBridge::init(max_workers)` registers embedded worker queues. Workers share request snapshots directly, avoiding about 17 MiB of startup allocations for a staging pool. SHM uses a separate `ShmBatchWriter` [^wire-events].
 
-- **Request Queue & Dekker Notifier**: `submit_inprocess_batch` pushes `Arc<BatchSnapshot>` onto an unbounded `crossbeam_channel` (bounded at ingress by `BackpressureController` to avoid ABBA deadlocks). Single-loop embedded workers register `loop.add_reader(request_notify_fd, ...)` with `prepare_request_sleep`/`cancel_request_sleep`; multi-thread free-threaded pools poll `get_batch` directly.
+- **Request Queue & Per-Consumer Dekker Notifiers**: `submit_inprocess_batch` pushes `Arc<BatchSnapshot>` onto an unbounded `crossbeam_channel` (bounded at ingress by `BackpressureController` to avoid ABBA deadlocks). Each embedded worker thread claims one `ConsumerSlotGuard<'static>` entry on Unix (stored in TLS via `try_with` / `try_borrow`) with a lazily created `Mutex<Option<Arc<Notifier>>>` so transient `EMFILE` does not poison entry `0`. `notify_consumer_if_sleeping` checks `sleeping_count` in O(1) on the busy path and rotates `wake_cursor` to wake at most one sleeping consumer per batch; `notify_all_sleeping` wakes every initialized notifier unconditionally on shutdown. Workers fall back to blocking `get_batch` when entries are exhausted or on non-Unix platforms.
 - **Batched & Direct Response Completion (`BatchResponseSink` / `ResponseSink`)**: `BatchBridge` registers a lock-free `OnceLock<BatchResponseSink>` (with `RwLock` test override) alongside `ResponseSink`. [`ResponseSubmitter::submit_batch_flushed`](../../../../../src/rs/vertebra-py/src/transport/mod.rs)[^src-vertebra-py-src-transport-rs] hands owned `Vec<u8>` header and body buffers into `BridgeResponse` (`Bytes::from(Vec<u8>)`, zero extra memcpy) and flushes the whole batch through `BatchResponseSink`, allowing `BridgeCorrelation::complete_many` to pop `oneshot::Sender`s per shard in a single lock acquisition and wake Hyper outside shard locks.
 - **Streaming, Pub/Sub & WebTransport Sinks**: `StreamSink` delivers `ResponseStreamFrame`s via `ResponseStreamRegistry::deliver_blocking` on a detached producer thread (returning `Closed` if mistakenly called inside Tokio) [^src-vertebra-http-src-dispatcher-streams-rs]. `PubSubSink` delivers `pubsub_publish` straight to `PubSubBroker` (SHM workers use `SHM_PUBSUB_CHANNEL`). `WebTransportSink` forwards `WebTransportSessionHandle` / `WebTransportStreamHandle` to embedded Python handlers ([`webtransport.rs`](../../../../../src/rs/vertebra-py/src/webtransport.rs)[^src-vertebra-py-src-webtransport-rs]).
 
