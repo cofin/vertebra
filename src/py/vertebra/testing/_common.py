@@ -238,7 +238,8 @@ class _BaseTestClient:
         Raises:
             ValueError: When ``realtime_transport`` is neither ``"asgi"`` nor ``"ingress"``.
         """
-        if realtime_transport not in {"asgi", "ingress"}:
+        raw_transport: object = realtime_transport
+        if raw_transport not in {"asgi", "ingress"}:
             msg = f"realtime_transport must be 'asgi' or 'ingress', not {realtime_transport!r}"
             raise ValueError(msg)
         parsed = urllib.parse.urlsplit(base_url)

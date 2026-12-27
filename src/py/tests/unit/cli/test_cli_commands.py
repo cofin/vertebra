@@ -651,7 +651,7 @@ def test_supervisor_worker_main_exits_78_with_single_traceback_on_import_failure
     message = error_records[0].getMessage()
     assert "Worker startup failed during import of 'dummy:app'" in message
     assert "no_such_mod" in message
-    assert error_records[0].exc_info is not None
+    assert isinstance(error_records[0].exc_info, tuple)
     assert error_records[0].exc_info[0] is ModuleNotFoundError
     assert error_records[0].exc_info[1] is failure
 
@@ -683,7 +683,7 @@ def test_supervisor_worker_main_exits_78_on_worker_startup_error(
     assert len(error_records) == 1
     message = error_records[0].getMessage()
     assert "Worker startup failed (lifespan for '/api')" in message
-    assert error_records[0].exc_info is not None
+    assert isinstance(error_records[0].exc_info, tuple)
     if chained:
         assert "db down" in message
         assert error_records[0].exc_info[0] is RuntimeError

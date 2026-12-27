@@ -7,7 +7,7 @@ import logging
 import os
 import threading
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, runtime_checkable
 from uuid import UUID, uuid4
 
 import msgspec
@@ -378,9 +378,18 @@ class StoreQueueBackend(BaseQueueBackend):
         *,
         result: Any = None,
         expected_retry_count: int | None = None,
+        expected_execution_ref: str | None = None,
     ) -> QueuedTaskRecord | None:
-        """Acknowledge a completed task with attempt fencing."""
+        """Acknowledge a completed task with attempt and execution reference fencing."""
         target_id = str(task_id)
+        if expected_execution_ref is not None:
+            existing = await self._store.get_entry(target_id)
+            if existing is None:
+                return None
+            existing_status = await self._get_entry_status(target_id)
+            existing_record = _entry_to_record(existing, store_status=existing_status)
+            if existing_record.status != "running" or existing_record.execution_ref != expected_execution_ref:
+                return None
         attempt = await self._resolve_attempt(target_id, expected_retry_count)
         if attempt is None or not await self._store.ack(target_id, attempt=attempt):
             return None
@@ -401,10 +410,26 @@ class StoreQueueBackend(BaseQueueBackend):
         expected_retry_count: int | None = None,
         retry_at: datetime | None = None,
         queued_at: datetime | None = None,
+        expected_execution_ref: str | None = None,
+        expected_status: Literal["running", "unclaimed"] = "running",
+        clear_execution_ref: bool = False,
     ) -> QueuedTaskRecord | None:
         """Record a failed task execution and schedule retry or immediate dead-lettering."""
-        _ = queued_at
+        _ = queued_at, clear_execution_ref
         target_id = str(task_id)
+        if expected_status == "unclaimed" or expected_execution_ref is not None:
+            existing = await self._store.get_entry(target_id)
+            if existing is None:
+                return None
+            existing_status = await self._get_entry_status(target_id)
+            existing_record = _entry_to_record(existing, store_status=existing_status)
+            if expected_status == "unclaimed":
+                if existing_record.status not in {"pending", "scheduled"}:
+                    return None
+            elif existing_record.status != "running":
+                return None
+            if expected_execution_ref is not None and existing_record.execution_ref != expected_execution_ref:
+                return None
         attempt = await self._resolve_attempt(target_id, expected_retry_count)
         if attempt is None:
             return None
@@ -586,19 +611,25 @@ class StoreQueueBackend(BaseQueueBackend):
         *,
         include_running: bool = False,
         expected_retry_count: int | None = None,
+        expected_execution_ref: str | None = None,
     ) -> bool:
         """Cancel a pending, scheduled, or optionally running task."""
         target_id = str(task_id)
-        if not include_running or expected_retry_count is not None:
+        if not include_running or expected_retry_count is not None or expected_execution_ref is not None:
             entry = await self._store.get_entry(target_id)
             if entry is None or (expected_retry_count is not None and entry.attempt != expected_retry_count + 1):
                 return False
-            if not include_running:
-                store_status = await self._get_entry_status(target_id)
-                if (store_status is not None and _is_running_status(store_status)) or (
-                    store_status is None and entry.lease_until_ms > _now_ms()
-                ):
-                    return False
+            store_status = await self._get_entry_status(target_id)
+            if (
+                expected_execution_ref is not None
+                and _entry_to_record(entry, store_status=store_status).execution_ref != expected_execution_ref
+            ):
+                return False
+            if not include_running and (
+                (store_status is not None and _is_running_status(store_status))
+                or (store_status is None and entry.lease_until_ms > _now_ms())
+            ):
+                return False
         return await self._store.cancel(target_id)
 
     async def interrupt_task(

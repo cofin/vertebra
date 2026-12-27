@@ -371,6 +371,7 @@ def test_server_lifespan_hook_registry_and_lazy_entry_points(monkeypatch: pytest
     assert hooks == (_manual_hook, _ep_hook)
 
     with contextlib.ExitStack() as stack:
+        hook: Any
         for hook in hooks:
             stack.enter_context(hook(object()))
     assert observed == ["manual_enter", "ep_enter", "ep_exit"]

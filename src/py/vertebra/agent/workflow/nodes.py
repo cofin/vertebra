@@ -344,7 +344,8 @@ class JoinNode:
         timeout_seconds: float | None = None,
     ) -> None:
         resolved_name = _validate_node_name(name, "JoinNode")
-        if mode not in ("all", "any"):
+        raw_mode: object = mode
+        if raw_mode not in ("all", "any"):
             msg = f"JoinNode.mode must be 'all' or 'any', got {mode!r}"
             raise ValueError(msg)
         validated_timeout = (

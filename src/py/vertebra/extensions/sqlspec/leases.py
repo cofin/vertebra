@@ -145,7 +145,8 @@ async def acquire_lease_async(
         return await SyncPool.default().submit_async(broker.acquire, bind_key=pool_name, worker_id=pid)
     if _is_async_callable(broker.acquire):
         return await cast("AsyncBrokerLeaseSource", broker).acquire(bind_key=pool_name, worker_id=pid)
-    res: Any = await SyncPool.default().submit_async(broker.acquire, bind_key=pool_name, worker_id=pid)
+    acquire: Callable[..., Any] = broker.acquire
+    res: Any = await SyncPool.default().submit_async(acquire, bind_key=pool_name, worker_id=pid)
     return await res if isinstance(res, Awaitable) else res
 
 

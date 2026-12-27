@@ -22,7 +22,8 @@ def convert_path(
     exclude: Sequence[str] = (),
 ) -> ConversionReport:
     """Convert a single Python file or recursively convert a directory of Litestar modules."""
-    if mode not in ("dry-run", "in-place", "output"):
+    raw_mode: object = mode
+    if raw_mode not in ("dry-run", "in-place", "output"):
         msg = f"Unsupported conversion mode: {mode!r}"
         raise ValueError(msg)
     if mode == "output" and output_dir is None:

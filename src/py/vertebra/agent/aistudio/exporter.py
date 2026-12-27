@@ -225,7 +225,8 @@ def export_aistudio_app(
         FileExistsError: When ``output_path`` is a non-empty directory or existing archive
             and ``force`` is False.
     """
-    if runtime not in ("python", "web"):
+    raw_runtime: object = runtime
+    if raw_runtime not in ("python", "web"):
         msg = f"Unsupported AI Studio runtime {runtime!r}; expected 'python' or 'web'."
         raise ValueError(msg)
 

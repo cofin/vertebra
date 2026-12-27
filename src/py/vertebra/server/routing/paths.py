@@ -72,7 +72,8 @@ class PathParamConverter(msgspec.Struct, frozen=True, kw_only=True):
         if raw_formatter is not None and not callable(raw_formatter):
             msg = f"path converter {norm_name!r} formatter must be callable"
             raise TypeError(msg)
-        if self.on_error not in {"not_found", "validation_error"}:
+        on_error: object = self.on_error
+        if on_error not in {"not_found", "validation_error"}:
             msg = f"invalid on_error policy {self.on_error!r}; expected 'not_found' or 'validation_error'"
             raise ValueError(msg)
         raw_regex: Any = self.regex

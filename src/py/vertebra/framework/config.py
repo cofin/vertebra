@@ -46,7 +46,8 @@ class CrossOriginIsolationPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=
 
     def __post_init__(self) -> None:
         """Validate canonical paths and confine exemptions and workers to the frontend."""
-        if self.mode not in ("off", "require-corp", "credentialless"):
+        mode: object = self.mode
+        if mode not in ("off", "require-corp", "credentialless"):
             msg = f"Unsupported cross-origin isolation mode {self.mode!r}"
             raise ValueError(msg)
         prefix = _isolation_path(self.frontend_prefix)

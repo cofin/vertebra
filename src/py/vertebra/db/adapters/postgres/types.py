@@ -95,7 +95,8 @@ class PostgresQueryResult(msgspec.Struct, frozen=True):
                     _reject_nested_parameter(cell)
         _validate_int(self.affected_rows, "affected_rows", 0, _U64_MAX)
         _validate_str(self.command_tag, "PostgresQueryResult.command_tag must be a str")
-        if self.transaction_status not in ("I", "T", "E"):
+        transaction_status: object = self.transaction_status
+        if transaction_status not in ("I", "T", "E"):
             msg = "PostgresQueryResult.transaction_status must be 'I', 'T', or 'E'"
             raise ValueError(msg)
 
@@ -225,10 +226,12 @@ class PgTemporal(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate temporal kind, sentinel invariants, and wire_text exclusivity."""
-        if self.kind not in ("date", "time", "timestamp", "timestamptz"):
+        kind: object = self.kind
+        if kind not in ("date", "time", "timestamp", "timestamptz"):
             msg = f"Invalid PgTemporal.kind: {self.kind!r}"
             raise ValueError(msg)
-        if self.special not in (
+        special: object = self.special
+        if special not in (
             None,
             "positive_infinity",
             "negative_infinity",
@@ -393,7 +396,8 @@ class PgVector(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate vector kind, dimension count 1..=16000, and finite float elements."""
-        if self.kind not in ("vector", "halfvec"):
+        kind: object = self.kind
+        if kind not in ("vector", "halfvec"):
             msg = "PgVector.kind must be 'vector' or 'halfvec'"
             raise ValueError(msg)
         _validate_tuple(self.values, "PgVector.values must be a tuple")
@@ -462,7 +466,8 @@ class PostgresPipelineOperation(msgspec.Struct, frozen=True):
         """Validate SQL text, parameters tuple, parameter_oids parity, and projection kind."""
         _validate_str(self.sql, "PostgresPipelineOperation.sql must be a str")
         _validate_tuple(self.parameters, "PostgresPipelineOperation.parameters must be a tuple")
-        if self.kind not in ("execute", "select"):
+        kind: object = self.kind
+        if kind not in ("execute", "select"):
             msg = "PostgresPipelineOperation.kind must be 'execute' or 'select'"
             raise ValueError(msg)
         for param in self.parameters:

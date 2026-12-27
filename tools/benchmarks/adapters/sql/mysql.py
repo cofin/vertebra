@@ -47,7 +47,8 @@ async def capture_mysql_report(
 ) -> AdapterBenchmarkReport:
     """Measure Vertebra MySQL/MariaDB drivers against optional `aiomysql`, `pymysql`, and `MySQLdb`."""
     _validate_sampling(iterations, warmup)
-    if engine not in ("mysql", "mariadb"):
+    raw_engine: object = engine
+    if raw_engine not in ("mysql", "mariadb"):
         msg = f"Unsupported MySQL engine variant: {engine!r}"
         raise ValueError(msg)
     gil_enabled = assert_free_threaded_gil_disabled(strict=strict_free_threading)

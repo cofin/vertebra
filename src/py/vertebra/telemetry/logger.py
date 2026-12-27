@@ -274,7 +274,8 @@ class RequestLoggingConfig(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         """Normalize sequence fields to immutable tuples and validate log format."""
-        if self.format not in ("json", "text"):
+        log_format: object = self.format
+        if log_format not in ("json", "text"):
             msg = f"Unsupported RequestLoggingConfig format {self.format!r}"
             raise ValueError(msg)
         for field_name in (

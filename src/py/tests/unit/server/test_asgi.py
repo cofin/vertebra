@@ -1349,7 +1349,7 @@ async def test_drive_asgi_batch_exception_logs_exc_info_and_request_context(
     records = [r for r in caplog.records if r.name == "vertebra.server" and r.levelno == logging.ERROR]
     assert len(records) == 1
     record = records[0]
-    assert record.exc_info is not None
+    assert isinstance(record.exc_info, tuple)
     assert record.exc_info[0] is exc_type
     assert isinstance(record.exc_info[1], exc_type)
     assert record.exc_info[2] is not None
@@ -1390,7 +1390,7 @@ async def test_drive_native_batch_exception_logs_exc_info_and_request_id(
     records = [r for r in caplog.records if r.name == "vertebra.server" and r.levelno == logging.ERROR]
     assert len(records) == 1
     record = records[0]
-    assert record.exc_info is not None
+    assert isinstance(record.exc_info, tuple)
     assert record.exc_info[0] is ZeroDivisionError
     assert record.exc_info[2] is not None
     assert "failing_native_handler" in "".join(traceback.format_exception(*record.exc_info))
@@ -1450,7 +1450,7 @@ async def test_drive_native_batch_4tuple_stream_exception_logs_request_context(
     records = [r for r in caplog.records if r.name == "vertebra.server" and r.levelno == logging.ERROR]
     assert len(records) == 1
     record = records[0]
-    assert record.exc_info is not None
+    assert isinstance(record.exc_info, tuple)
     expected_exc: type[Exception] = FileNotFoundError if suspend_stream else RuntimeError
     assert record.exc_info[0] is not None and issubclass(record.exc_info[0], expected_exc)
     rendered = "".join(traceback.format_exception(*record.exc_info))

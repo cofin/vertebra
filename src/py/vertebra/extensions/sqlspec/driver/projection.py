@@ -36,10 +36,12 @@ def projection_config(config: "StatementConfig", *, raw: bool) -> "StatementConf
 
 def validate_projection(return_format: WireFormat | None, json_decode_mode: JsonMode) -> None:
     """Reject invalid options before a statement can change data."""
-    if return_format not in (None, "json_bytes", "msgpack_bytes"):
+    raw_format: object = return_format
+    if raw_format not in (None, "json_bytes", "msgpack_bytes"):
         msg = f"Unsupported return_format: {return_format!r}"
         raise ValueError(msg)
-    if json_decode_mode not in ("decode", "raw"):
+    raw_decode_mode: object = json_decode_mode
+    if raw_decode_mode not in ("decode", "raw"):
         msg = f"Unsupported json_decode_mode: {json_decode_mode!r}"
         raise ValueError(msg)
 

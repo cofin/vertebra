@@ -150,7 +150,8 @@ def native_statement_config(
 
     coercions = tuple(type_coercion_map.items()) if type_coercion_map else ()
     if not overrides and _can_cache_key(coercions):
-        return _native_template(
+        template_fn: Callable[..., _StatementTemplate] = _native_template
+        return template_fn(
             dialect,
             parameter_style,
             default_style,

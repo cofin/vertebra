@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Self, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Self, cast, overload
 
 from vertebra._vertebra import InterfaceError, NotFoundError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.duckdb.config import DuckDBConfig, DuckDBSecretConfig
@@ -507,17 +507,16 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Execute SQL and return `(tuple_rows, column_names)` preserving column names on empty result sets."""
-        result: tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]
         if list_names:
             if json_decode_mode == "decode":
-                result = self._fetch_rows(sql, parameters, list_names=True)
+                raw = self._fetch_rows(sql, parameters, list_names=True)
             else:
-                result = self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode, list_names=True)
+                raw = self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode, list_names=True)
         elif json_decode_mode == "decode":
-            result = self._fetch_rows(sql, parameters)
+            raw = self._fetch_rows(sql, parameters)
         else:
-            result = self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode)
-        return result
+            raw = self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode)
+        return cast("tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]", raw)
 
     def execute_tuples(
         self,
@@ -1089,17 +1088,16 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
         """Execute SQL and return `(rows, column_names)` asynchronously preserving column names on empty result sets."""
-        result: tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]
         if list_names:
             if json_decode_mode == "decode":
-                result = await self._fetch_rows(sql, parameters, list_names=True)
+                raw = await self._fetch_rows(sql, parameters, list_names=True)
             else:
-                result = await self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode, list_names=True)
+                raw = await self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode, list_names=True)
         elif json_decode_mode == "decode":
-            result = await self._fetch_rows(sql, parameters)
+            raw = await self._fetch_rows(sql, parameters)
         else:
-            result = await self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode)
-        return result
+            raw = await self._fetch_rows(sql, parameters, json_decode_mode=json_decode_mode)
+        return cast("tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]", raw)
 
     async def execute_tuples(
         self,

@@ -154,14 +154,17 @@ class OAuthProvider(msgspec.Struct, frozen=True, kw_only=True):
             )
             if validated_audiences != self.trusted_audiences:
                 msgspec.structs.force_setattr(self, "trusted_audiences", validated_audiences)
-        if self.profile not in ("oidc", "apple", "github", "discord") or self.response_mode not in (
+        profile: object = self.profile
+        response_mode: object = self.response_mode
+        if profile not in ("oidc", "apple", "github", "discord") or response_mode not in (
             "query",
             "form_post",
         ):
             msg = "Unsupported OAuth provider profile or response mode"
             raise ValueError(msg)
+        client_auth: object = self.client_auth
         if (
-            self.client_auth not in ("none", "client_secret_post", "client_secret_basic")
+            client_auth not in ("none", "client_secret_post", "client_secret_basic")
             or (self.client_secret is None) != (self.client_auth == "none")
             or (
                 self.client_secret is not None

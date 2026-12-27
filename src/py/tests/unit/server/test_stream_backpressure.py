@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, cast
 
 import click
 import pytest
@@ -82,8 +82,9 @@ async def test_stream_async_iterable_waits_for_shm_credit_before_pulling_next_it
         assert request_id == 42
         if credit_budget > 0:
             return None
-        pending_fut = wait_loop.create_future()
-        return pending_fut
+        created = cast("asyncio.Future[None]", wait_loop.create_future())
+        pending_fut = created
+        return created
 
     def fake_submit(
         request_id: int,

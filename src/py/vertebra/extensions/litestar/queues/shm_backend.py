@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import time
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from uuid import UUID
 
 import msgspec
@@ -533,13 +533,16 @@ class _SharedQueueBackendImpl:
         *,
         result: Any = None,
         expected_retry_count: int | None = None,
+        expected_execution_ref: str | None = None,
     ) -> "QueuedTaskRecord | None":
         """Transition a running task attempt to completed via SHM CAS."""
 
         def _mutate(record: "QueuedTaskRecord") -> bool:
-            if expected_retry_count is not None and (
-                record.status != "running" or record.retry_count != expected_retry_count
-            ):
+            if (expected_retry_count is not None or expected_execution_ref is not None) and record.status != "running":
+                return False
+            if expected_retry_count is not None and record.retry_count != expected_retry_count:
+                return False
+            if expected_execution_ref is not None and record.execution_ref != expected_execution_ref:
                 return False
             record.status = "completed"
             record.completed_at = _utc_now()
@@ -559,6 +562,9 @@ class _SharedQueueBackendImpl:
         expected_retry_count: int | None = None,
         retry_at: datetime | None = None,
         queued_at: datetime | None = None,
+        expected_execution_ref: str | None = None,
+        expected_status: Literal["running", "unclaimed"] = "running",
+        clear_execution_ref: bool = False,
     ) -> "QueuedTaskRecord | None":
         """Record a task failure in SHM and either schedule retry or mark failed."""
         attempts_consumed = _lq_base().attempts_consumed
@@ -566,9 +572,16 @@ class _SharedQueueBackendImpl:
 
         def _mutate(record: "QueuedTaskRecord") -> bool:
             nonlocal retried
-            if expected_retry_count is not None and (
-                record.status != "running" or record.retry_count != expected_retry_count
-            ):
+            if expected_status == "unclaimed":
+                if record.status not in {"pending", "scheduled"}:
+                    return False
+            elif (
+                expected_retry_count is not None or expected_execution_ref is not None
+            ) and record.status != "running":
+                return False
+            if expected_retry_count is not None and record.retry_count != expected_retry_count:
+                return False
+            if expected_execution_ref is not None and record.execution_ref != expected_execution_ref:
                 return False
             record.error = error
             record.heartbeat_at = None
@@ -580,6 +593,8 @@ class _SharedQueueBackendImpl:
                 record.scheduled_at = retry_at
                 record.status = "scheduled" if retry_at is not None and retry_at > now else "pending"
                 record.started_at = None
+                if clear_execution_ref:
+                    record.execution_ref = None
             else:
                 record.status = "failed"
                 record.completed_at = _utc_now()
@@ -599,13 +614,16 @@ class _SharedQueueBackendImpl:
         *,
         include_running: bool = False,
         expected_retry_count: int | None = None,
+        expected_execution_ref: str | None = None,
     ) -> bool:
         """Cancel a pending, scheduled, or optionally running task via SHM CAS."""
         cancellable = {"pending", "scheduled", "running"} if include_running else {"pending", "scheduled"}
 
         def _mutate(record: "QueuedTaskRecord") -> bool:
-            if record.status not in cancellable or (
-                expected_retry_count is not None and record.retry_count != expected_retry_count
+            if (
+                record.status not in cancellable
+                or (expected_retry_count is not None and record.retry_count != expected_retry_count)
+                or (expected_execution_ref is not None and record.execution_ref != expected_execution_ref)
             ):
                 return False
             record.status = "cancelled"

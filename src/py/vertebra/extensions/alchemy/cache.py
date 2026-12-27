@@ -411,16 +411,51 @@ class SchemaServiceMixin:
         format: Literal["msgpack", "json"] = "msgpack",
     ) -> "CursorPagination[ModelDTOT]": ...
 
+    @overload
     def to_schema(
         self,
-        data: "ModelOrRowMappingT | Sequence[ModelOrRowMappingT] | ModelProtocol | Sequence[ModelProtocol] | RowMapping | Sequence[RowMapping] | Row[*tuple[Any, ...]] | Sequence[Row[*tuple[Any, ...]]] | Mapping[str, object] | Sequence[Mapping[str, object]] | CursorPagination[Any]",
+        data: "Sequence[ModelProtocol | RowMapping | Row[*tuple[Any, ...]] | Mapping[str, object] | None]",
         total: int | None = None,
         filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
         *,
-        schema_type: "type[ModelDTOT] | None" = None,
+        schema_type: Any,
+        pagination_type: Literal["cursor"],
+        format: Literal["msgpack", "json"] = "msgpack",
+    ) -> "CursorPagination[Any]": ...
+
+    @overload
+    def to_schema(
+        self,
+        data: "Sequence[ModelProtocol | RowMapping | Row[*tuple[Any, ...]] | Mapping[str, object] | None]",
+        total: int | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
+        *,
+        schema_type: Any,
+        pagination_type: Literal["limit_offset"] | None = None,
+        format: Literal["msgpack", "json"] = "msgpack",
+    ) -> "OffsetPagination[Any]": ...
+
+    @overload
+    def to_schema(
+        self,
+        data: "ModelProtocol | RowMapping | Row[*tuple[Any, ...]] | Mapping[str, object] | None",
+        total: int | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
+        *,
+        schema_type: Any,
+        format: Literal["msgpack", "json"] = "msgpack",
+    ) -> Any: ...
+
+    def to_schema(
+        self,
+        data: "ModelOrRowMappingT | Sequence[ModelOrRowMappingT] | Sequence[ModelProtocol | RowMapping | Row[*tuple[Any, ...]] | Mapping[str, object] | None] | ModelProtocol | RowMapping | Row[*tuple[Any, ...]] | Mapping[str, object] | CursorPagination[Any] | None",
+        total: int | None = None,
+        filters: "Sequence[StatementFilter | ColumnElement[bool]] | Sequence[StatementFilter] | None" = None,
+        *,
+        schema_type: Any = None,
         pagination_type: Literal["limit_offset", "cursor"] | None = None,
         format: Literal["msgpack", "json"] = "msgpack",
-    ) -> "ModelOrRowMappingT | OffsetPagination[ModelOrRowMappingT] | ModelDTOT | OffsetPagination[ModelDTOT] | CursorPagination[ModelOrRowMappingT] | CursorPagination[ModelDTOT] | OffsetPagination[Row[*tuple[Any, ...]]] | Row[*tuple[Any, ...]]":
+    ) -> Any:
         """Convert ORM model instance(s) into ``schema_type``, ``OffsetPagination``, or ``CursorPagination``."""
         _ = format
         if isinstance(data, CursorPagination):
@@ -444,34 +479,33 @@ class SchemaServiceMixin:
                 )
             return cast("ModelOrRowMappingT", data)
 
-        if _is_batch_sequence(data):
-            seq_data = cast("Sequence[Any]", data)
-            items = seq_data if type(seq_data) is list else list(seq_data)
-            projected_seq = _project_sequence(items, schema_type)
-            if projected_seq is not None:
-                return cast("OffsetPagination[ModelDTOT]", _build_pagination(projected_seq, filters, total))
-        elif _is_pydantic_base_model(schema_type):
-            validator = cast("Any", schema_type).__pydantic_validator__
-            return cast("ModelDTOT", validator.validate_python(data, from_attributes=True))
-        elif can_vectorcall_hydrate_schema(schema_type):
-            plan = TypeCodecRegistry.compile(schema_type)
-            if plan.kind in ("msgspec", "dataclass", "attrs"):
-                if isinstance(data, (Row, Mapping)):
-                    return cast("ModelDTOT", plan.hydrate_one(data))
-                if hasattr(data, "__dict__"):
-                    return cast("ModelDTOT", plan.orm_to_struct(data))
+        if isinstance(schema_type, type):
+            if _is_batch_sequence(data):
+                seq_data = cast("Sequence[Any]", data)
+                items = seq_data if type(seq_data) is list else list(seq_data)
+                if not any(item is None for item in items):
+                    projected_seq: list[Any] | None = _project_sequence(items, schema_type)
+                    if projected_seq is not None:
+                        return _build_pagination(projected_seq, filters, total)
+            elif data is not None and _is_pydantic_base_model(schema_type):
+                validator = cast("Any", schema_type).__pydantic_validator__
+                return validator.validate_python(data, from_attributes=True)
+            elif data is not None and can_vectorcall_hydrate_schema(schema_type):
+                plan = TypeCodecRegistry.compile(schema_type)
+                if plan.kind in ("msgspec", "dataclass", "attrs"):
+                    if isinstance(data, (Row, Mapping)):
+                        return plan.hydrate_one(data)
+                    if hasattr(data, "__dict__"):
+                        return plan.orm_to_struct(data)
 
         converter_fn: Any = ResultConverter.to_schema
-        return cast(
-            "ModelDTOT | OffsetPagination[ModelDTOT] | CursorPagination[ModelDTOT]",
-            converter_fn(
-                self,
-                data,
-                total=total,
-                filters=filters,
-                schema_type=schema_type,
-                pagination_type=pagination_type,
-            ),
+        return converter_fn(
+            self,
+            data,
+            total=total,
+            filters=filters,
+            schema_type=schema_type,
+            pagination_type=pagination_type,
         )
 
 
