@@ -64,6 +64,7 @@ describe("Vite plugin adapter", () => {
     const resolved = callPluginHook(plugin.resolveId as Plugin["resolveId"], {}, "virtual:custom-routes", undefined, {
       attributes: {},
       importerAttributes: {},
+      importerPhase: "evaluation",
       importerRawId: undefined,
       isEntry: false,
     });
@@ -72,6 +73,7 @@ describe("Vite plugin adapter", () => {
       callPluginHook(plugin.resolveId as Plugin["resolveId"], {}, "./src/main.ts", undefined, {
         attributes: {},
         importerAttributes: {},
+        importerPhase: "evaluation",
         importerRawId: undefined,
         isEntry: false,
       }),
@@ -79,6 +81,7 @@ describe("Vite plugin adapter", () => {
 
     const code = await callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:custom-routes", {
       attributes: {},
+      phase: "evaluation",
       rawId: "\0virtual:custom-routes",
     });
     expect(typeof code).toBe("string");
@@ -99,6 +102,7 @@ describe("Vite plugin adapter", () => {
     expect(
       await callPluginHook(plugin.load as Plugin["load"], {}, "./src/main.ts", {
         attributes: {},
+        phase: "evaluation",
         rawId: "./src/main.ts",
       }),
     ).toBeNull();
@@ -112,6 +116,7 @@ describe("Vite plugin adapter", () => {
     const plugin = vitePlugin({ serverUrl: "http://localhost:9999" });
     const code = await callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:vertebra-types", {
       attributes: {},
+      phase: "evaluation",
       rawId: "\0virtual:vertebra-types",
     });
 
@@ -293,6 +298,7 @@ describe("Vite plugin adapter", () => {
 
     const fallbackCode = await callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:vertebra-types", {
       attributes: {},
+      phase: "evaluation",
       rawId: "\0virtual:vertebra-types",
     });
     expect(evaluateEmittedModule(fallbackCode as string).routes).toEqual({});
@@ -320,6 +326,7 @@ describe("Vite plugin adapter", () => {
     await expect(
       callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:vertebra-types", {
         attributes: {},
+        phase: "evaluation",
         rawId: "\0virtual:vertebra-types",
       }),
     ).rejects.toThrow("Server returned 503");
@@ -429,6 +436,7 @@ describe("Vite plugin adapter", () => {
     await expect(
       callPluginHook(plugin.load as Plugin["load"], {}, "\0virtual:vertebra-types", {
         attributes: {},
+        phase: "evaluation",
         rawId: "\0virtual:vertebra-types",
       }),
     ).rejects.toThrow("Server returned 500");
