@@ -433,6 +433,8 @@ jobs:
             uv sync --frozen --no-install-local --extra server --group test
           fi
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,server,postgres,duckdb
+      - name: Record Docker diagnostics start time
+        run: echo "DOCKER_EVENTS_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Run zero-skip PostgreSQL ${{ matrix.pg_version }} conformance
         env:
           VERTEBRA_CONFORMANCE_DOCKER: "1"
@@ -448,6 +450,11 @@ jobs:
           VERTEBRA_CONFORMANCE_ENGINES: postgres
           VERTEBRA_CONFORMANCE_POSTGRES_VERSION: "19"
         run: uv run --no-sync pytest src/py/tests/integration/db/test_postgres_replication_live.py src/py/tests/integration/db/test_postgres_native_features_live.py src/py/tests/integration/db/test_postgres_command_deadlines.py src/py/tests/integration/db/test_postgres_queue_live.py src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py -k "postgres or not docker" -v
+      - name: Dump Docker diagnostics on failure
+        if: failure()
+        uses: $/.github/actions/dump-docker-diagnostics
+        with:
+          since: ${{ env.DOCKER_EVENTS_SINCE || '30m' }}
 
   db-conformance-full:
     runs-on: ubuntu-latest
@@ -517,12 +524,20 @@ jobs:
             fi
           fi
           PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages "core,server,${WHEEL_PACKAGE}"
+      - name: Record Docker diagnostics start time
+        if: matrix.engine != 'sqlite' && matrix.engine != 'duckdb'
+        run: echo "DOCKER_EVENTS_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Run zero-skip ${{ matrix.engine }} ${{ matrix.version }} conformance
         env:
           TARGET_ENGINE: ${{ matrix.engine }}
           TARGET_VERSION: ${{ matrix.version }}
           SYBASE_STARTUP_TIMEOUT: "300"
         run: make db-conformance ENGINE="$TARGET_ENGINE" VERSION="$TARGET_VERSION"
+      - name: Dump Docker diagnostics on failure
+        if: failure() && matrix.engine != 'sqlite' && matrix.engine != 'duckdb'
+        uses: $/.github/actions/dump-docker-diagnostics
+        with:
+          since: ${{ env.DOCKER_EVENTS_SINCE || '30m' }}
 
   live-cloud-verification:
     runs-on: ubuntu-latest

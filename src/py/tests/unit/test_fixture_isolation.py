@@ -1,7 +1,7 @@
 """Unit tests for pytest plugin isolation and shared ``tests._support`` primitives."""
 
 import importlib.util
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Protocol, cast, runtime_checkable
 
@@ -228,3 +228,71 @@ def test_assert_conforms_protocol_positive_and_negative_paths() -> None:
 
     with pytest.raises(AssertionError, match="must be async"):
         assert_conforms_protocol(_WrongKindAsyncDouble(), _AsyncProto)
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "env_vars", "env_values", "expected"),
+    [
+        pytest.param(
+            "mongodb_image",
+            ("VERTEBRA_CONFORMANCE_MONGODB_IMAGE", "MONGODB_IMAGE"),
+            {},
+            "mongo:9.0",
+            id="mongodb-default-pinned",
+        ),
+        pytest.param(
+            "mongodb_image",
+            ("VERTEBRA_CONFORMANCE_MONGODB_IMAGE", "MONGODB_IMAGE"),
+            {"MONGODB_IMAGE": "  mongo:8.0  "},
+            "mongo:8.0",
+            id="mongodb-generic-env",
+        ),
+        pytest.param(
+            "mongodb_image",
+            ("VERTEBRA_CONFORMANCE_MONGODB_IMAGE", "MONGODB_IMAGE"),
+            {"VERTEBRA_CONFORMANCE_MONGODB_IMAGE": "mongo:8.3", "MONGODB_IMAGE": "mongo:8.0"},
+            "mongo:8.3",
+            id="mongodb-conformance-env-wins",
+        ),
+        pytest.param(
+            "mongodb_image",
+            ("VERTEBRA_CONFORMANCE_MONGODB_IMAGE", "MONGODB_IMAGE"),
+            {"VERTEBRA_CONFORMANCE_MONGODB_IMAGE": "   ", "MONGODB_IMAGE": "mongo:8.0"},
+            "mongo:8.0",
+            id="mongodb-blank-primary-falls-back",
+        ),
+        pytest.param(
+            "oracle_26ai_image",
+            ("VERTEBRA_CONFORMANCE_ORACLE_IMAGE", "ORACLE_26AI_IMAGE"),
+            {},
+            "ghcr.io/gvenzl/oracle-free:23-slim-faststart",
+            id="oracle-default-pinned",
+        ),
+        pytest.param(
+            "oracle_26ai_image",
+            ("VERTEBRA_CONFORMANCE_ORACLE_IMAGE", "ORACLE_26AI_IMAGE"),
+            {"VERTEBRA_CONFORMANCE_ORACLE_IMAGE": "ghcr.io/example/oracle:26ai", "ORACLE_26AI_IMAGE": "ignored:1"},
+            "ghcr.io/example/oracle:26ai",
+            id="oracle-conformance-env-wins",
+        ),
+    ],
+)
+def test_conformance_image_fixtures_pin_defaults_and_honor_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_name: str,
+    env_vars: tuple[str, ...],
+    env_values: dict[str, str],
+    expected: str,
+) -> None:
+    """Integration image fixtures default to explicit tags and apply env overrides in precedence order."""
+    for key in env_vars:
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env_values.items():
+        monkeypatch.setenv(key, value)
+
+    fixture_def = getattr(integration_conftest, fixture_name)
+    resolver = cast("Callable[[], str]", fixture_def._get_wrapped_function())
+    resolved = resolver()
+
+    assert resolved == expected
+    assert not resolved.endswith(":latest")

@@ -1,0 +1,50 @@
+name: Dump Docker Diagnostics
+description: Print container inventory, lifecycle events, surviving container logs, and host disk and memory state.
+
+inputs:
+  since:
+    description: Start timestamp or relative duration passed to `docker events --since`
+    required: false
+    default: "30m"
+
+runs:
+  using: composite
+  steps:
+    - name: Collect Docker and host diagnostics
+      shell: bash
+      env:
+        INPUT_SINCE: ${{ inputs.since }}
+      run: |
+        if ! command -v docker >/dev/null 2>&1; then
+          echo "docker CLI is not available on this runner."
+          exit 0
+        fi
+        since="${INPUT_SINCE:-30m}"
+        until="$(date -u -d '+2 seconds' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "=== Docker containers (docker ps -a) ==="
+        docker ps -a --no-trunc || true
+        echo "=== Docker container lifecycle events (since ${since}) ==="
+        docker events \
+          --since "$since" \
+          --until "$until" \
+          --filter type=container \
+          --filter event=create \
+          --filter event=start \
+          --filter event=restart \
+          --filter event=health_status \
+          --filter event=oom \
+          --filter event=kill \
+          --filter event=die \
+          --filter event=stop \
+          --filter event=destroy \
+          --format '{{.Time}} {{.Action}} name={{index .Actor.Attributes "name"}} id={{printf "%.12s" .Actor.ID}} exit={{index .Actor.Attributes "exitCode"}} oom={{index .Actor.Attributes "oomKilled"}}' || true
+        for cid in $(docker ps -aq 2>/dev/null || true); do
+          echo "=== Container ${cid} ==="
+          docker inspect \
+            --format 'name={{.Name}} image={{.Config.Image}} status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' \
+            "$cid" || true
+          docker logs --tail 100 "$cid" 2>&1 || true
+        done
+        echo "=== Host disk and memory ==="
+        df -h / /var/lib/docker /dev/shm 2>/dev/null || df -h || true
+        free -h || true
