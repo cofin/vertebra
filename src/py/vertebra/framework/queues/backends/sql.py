@@ -352,6 +352,23 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         send_to_dlq: bool = False,
     ) -> DeadLetterEntry | None:
         """Route a failed task to dead-letter storage or reschedule with backoff."""
+        _, entry = await self.nack_with_status(
+            envelope,
+            error=error,
+            delay_seconds=delay_seconds,
+            send_to_dlq=send_to_dlq,
+        )
+        return entry
+
+    async def nack_with_status(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        error: Exception | str,
+        delay_seconds: float | None = None,
+        send_to_dlq: bool = False,
+    ) -> tuple[bool, DeadLetterEntry | None]:
+        """Route a failed task with owner fencing and report whether the settlement succeeded."""
         store: Any = await self._ensure_ready()
         err_type, err_msg = error_type_and_message(error)
         nack_kwargs: dict[str, Any] = {
@@ -364,8 +381,8 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
                 nack_kwargs["dead_letter"] = True
             nacked = await store.nack(envelope.task_id, retry_delay_s=None, **nack_kwargs)
             if not nacked:
-                return None
-            return DeadLetterEntry(
+                return False, None
+            return True, DeadLetterEntry(
                 dlq_id=envelope.task_id,
                 envelope=envelope,
                 error_type=err_type,
@@ -374,12 +391,12 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
             )
         if self._pass_dead_letter_to_nack:
             nack_kwargs["dead_letter"] = False
-        await store.nack(
+        nacked = await store.nack(
             envelope.task_id,
             retry_delay_s=self._default_nack_delay_seconds if delay_seconds is None else delay_seconds,
             **nack_kwargs,
         )
-        return None
+        return bool(nacked), None
 
     async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
         """Promote due scheduled jobs in the backing native queue store."""
@@ -582,17 +599,30 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         store: Any = await self._ensure_ready()
         cancel_task_fn = getattr(store, "cancel_task", None)
         if callable(cancel_task_fn):
-            if bool(await maybe_await(cancel_task_fn(task_id, include_running=include_running))):
-                return True
-            if include_running:
-                return await self.request_cancel(task_id)
-            return False
+            return bool(await maybe_await(cancel_task_fn(task_id, include_running=include_running)))
         cancel_fn = getattr(store, "cancel", None)
         if callable(cancel_fn) and bool(await maybe_await(cancel_fn(task_id))):
             return True
         if include_running:
             return await self.request_cancel(task_id)
         return False
+
+    async def cancel_claimed(self, envelope: TaskEnvelope, *, error: str | None = None) -> bool:
+        """Cancel an active claim fenced by attempt and this backend's worker claim ID."""
+        store: Any = await self._ensure_ready()
+        cancel_claimed_fn = getattr(store, "cancel_claimed", None)
+        if callable(cancel_claimed_fn):
+            return bool(
+                await maybe_await(
+                    cancel_claimed_fn(
+                        envelope.task_id,
+                        attempt=envelope.attempt,
+                        worker_id=self._claim_id,
+                        error=error,
+                    )
+                )
+            )
+        return await self.ack(envelope)
 
     async def retry_task(self, task_id: str) -> TaskEnvelope | None:
         """Re-enqueue a failed or dead-lettered task in the backing native queue store."""

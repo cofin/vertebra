@@ -6,7 +6,7 @@ import inspect
 import logging
 import time
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 
@@ -99,114 +99,159 @@ async def process_envelope_with_outcome(
             if outcome is not None:
                 outcome.status = "released"
             return TASK_RELEASED
-        ack_res = await service._backend.ack(envelope)
-        if ack_res is not False:
-            await persist_result(
-                service,
-                TaskResultRecord(
-                    task_id=envelope.task_id,
-                    status="completed",
-                    result=result,
-                    error=None,
-                    completed_at=time.time(),
-                ),
-            )
-            await identity.release_terminal_identity(service, envelope.task_id, envelope=envelope)
-            await service._event_log.emit(
-                envelope.task_id,
-                "completed",
-                {"status": "completed"},
-                task_name=envelope.task_name,
-                queue=envelope.queue,
-                lane=envelope.lane,
-                worker_id=task_ctx.worker_id,
-                attempt=effective_attempt,
-            )
-        if outcome is not None:
-            outcome.status = "fenced" if ack_res is False else "acked"
+        if task_ctx.is_claim_lost:
+            if outcome is not None:
+                outcome.status = "fenced"
+        else:
+            ack_res = await service._backend.ack(envelope)
+            if ack_res is not False:
+                await persist_result(
+                    service,
+                    TaskResultRecord(
+                        task_id=envelope.task_id,
+                        status="completed",
+                        result=result,
+                        error=None,
+                        completed_at=time.time(),
+                    ),
+                )
+                await identity.release_terminal_identity(service, envelope.task_id, envelope=envelope)
+                await service._event_log.emit(
+                    envelope.task_id,
+                    "completed",
+                    {"status": "completed"},
+                    task_name=envelope.task_name,
+                    queue=envelope.queue,
+                    lane=envelope.lane,
+                    worker_id=task_ctx.worker_id,
+                    attempt=effective_attempt,
+                )
+            if outcome is not None:
+                outcome.status = "fenced" if ack_res is False else "acked"
     except TaskReleasedError:
         if outcome is not None:
             outcome.status = "released"
         return TASK_RELEASED
     except JobCancelledError as exc:
-        await settle_job_cancelled(service, envelope, task_ctx, exc)
+        if task_ctx.is_claim_lost:
+            if outcome is not None:
+                outcome.status = "fenced"
+            raise
+        if task_ctx.is_backend_cancelled:
+            if outcome is not None:
+                outcome.status = "cancelled"
+            raise
+        settled = await settle_job_cancelled(service, envelope, task_ctx, exc)
         if outcome is not None:
-            outcome.status = "cancelled"
+            outcome.status = "cancelled" if settled else "fenced"
         raise
     except NonRetryableError as exc:
+        if task_ctx.is_claim_lost:
+            if outcome is not None:
+                outcome.status = "fenced"
+                outcome.dead_lettered = False
+            raise
         dlq_entry = await service._backend.nack(
             envelope,
             error=exc,
             delay_seconds=None,
             send_to_dlq=True,
         )
-        await persist_result(
-            service,
-            TaskResultRecord(
-                task_id=envelope.task_id,
-                status="dead_letter",
-                error=f"{type(exc).__name__}: {exc}",
-                completed_at=time.time(),
-            ),
-        )
-        await identity.release_terminal_identity(service, envelope.task_id, envelope=envelope)
-        await service._event_log.emit(
-            envelope.task_id,
-            "dead_lettered",
-            {"error_type": type(exc).__name__, "error": str(exc), "non_retryable": True},
-            task_name=envelope.task_name,
-            queue=envelope.queue,
-            lane=envelope.lane,
-            worker_id=task_ctx.worker_id,
-            attempt=effective_attempt,
-        )
-        if outcome is not None:
-            outcome.status = "failed"
-            outcome.dead_lettered = dlq_entry is not None
+        if dlq_entry is not None:
+            await persist_result(
+                service,
+                TaskResultRecord(
+                    task_id=envelope.task_id,
+                    status="dead_letter",
+                    error=f"{type(exc).__name__}: {exc}",
+                    completed_at=time.time(),
+                ),
+            )
+            await identity.release_terminal_identity(service, envelope.task_id, envelope=envelope)
+            await service._event_log.emit(
+                envelope.task_id,
+                "dead_lettered",
+                {"error_type": type(exc).__name__, "error": str(exc), "non_retryable": True},
+                task_name=envelope.task_name,
+                queue=envelope.queue,
+                lane=envelope.lane,
+                worker_id=task_ctx.worker_id,
+                attempt=effective_attempt,
+            )
+            if outcome is not None:
+                outcome.status = "failed"
+                outcome.dead_lettered = True
+        elif outcome is not None:
+            outcome.status = "fenced"
+            outcome.dead_lettered = False
         raise
     except asyncio.CancelledError:
+        if task_ctx.is_claim_lost:
+            if outcome is not None:
+                outcome.status = "fenced"
+            raise
+        if task_ctx.is_backend_cancelled:
+            if outcome is not None:
+                outcome.status = "cancelled"
+            raise
         if task_ctx.is_cancelled:
-            await settle_job_cancelled(
+            settled = await settle_job_cancelled(
                 service,
                 envelope,
                 task_ctx,
                 JobCancelledError(task_ctx.cancel_reason or "Task cancelled", task_id=envelope.task_id),
             )
-        else:
-            release_fn = getattr(service._backend, "release", None)
-            if callable(release_fn):
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    rel_res = release_fn(envelope)
-                    if inspect.isawaitable(rel_res):
-                        await asyncio.shield(rel_res)
+            if outcome is not None:
+                outcome.status = "cancelled" if settled else "fenced"
+            raise
+        released = True
+        release_fn = getattr(service._backend, "release", None)
+        if callable(release_fn):
+            released = False
             with contextlib.suppress(Exception, asyncio.CancelledError):
-                await asyncio.shield(
-                    service._event_log.emit(
-                        envelope.task_id,
-                        "cancelled",
-                        {"released": True},
-                        task_name=envelope.task_name,
-                        queue=envelope.queue,
-                        lane=envelope.lane,
-                        worker_id=task_ctx.worker_id,
-                        attempt=effective_attempt,
-                    )
+                rel_res = release_fn(envelope)
+                if inspect.isawaitable(rel_res):
+                    rel_res = await asyncio.shield(rel_res)
+                released = rel_res is not False
+        if not released:
+            if outcome is not None:
+                outcome.status = "fenced"
+            raise
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await asyncio.shield(
+                service._event_log.emit(
+                    envelope.task_id,
+                    "cancelled",
+                    {"released": True},
+                    task_name=envelope.task_name,
+                    queue=envelope.queue,
+                    lane=envelope.lane,
+                    worker_id=task_ctx.worker_id,
+                    attempt=effective_attempt,
                 )
+            )
         if outcome is not None:
             outcome.status = "cancelled"
         raise
     except Exception as exc:
+        if task_ctx.is_claim_lost:
+            if outcome is not None:
+                outcome.status = "fenced"
+                outcome.dead_lettered = False
+            raise
         delay = tdef.retry_policy.compute_delay(effective_attempt)
         send_dlq = effective_attempt >= max(1, envelope.max_retries)
+        nack_settled = True
         retry_dlq_entry: DeadLetterEntry | None = None
         if send_dlq or _nack_on_retry:
-            retry_dlq_entry = await service._backend.nack(
+            nack_settled, retry_dlq_entry = await _nack_envelope(
+                service._backend,
                 envelope,
                 error=exc,
                 delay_seconds=delay,
                 send_to_dlq=send_dlq,
             )
-        if send_dlq or retry_dlq_entry is not None:
+        if retry_dlq_entry is not None:
             await persist_result(
                 service,
                 TaskResultRecord(
@@ -227,6 +272,13 @@ async def process_envelope_with_outcome(
                 worker_id=task_ctx.worker_id,
                 attempt=effective_attempt,
             )
+            if outcome is not None:
+                outcome.status = "failed"
+                outcome.dead_lettered = True
+        elif not nack_settled:
+            if outcome is not None:
+                outcome.status = "fenced"
+                outcome.dead_lettered = False
         else:
             await service._event_log.emit(
                 envelope.task_id,
@@ -238,9 +290,9 @@ async def process_envelope_with_outcome(
                 worker_id=task_ctx.worker_id,
                 attempt=effective_attempt,
             )
-        if outcome is not None:
-            outcome.status = "failed"
-            outcome.dead_lettered = retry_dlq_entry is not None
+            if outcome is not None:
+                outcome.status = "failed"
+                outcome.dead_lettered = False
         raise
     else:
         return result
@@ -298,7 +350,7 @@ async def run_next(
         except (JobCancelledError, NonRetryableError, asyncio.CancelledError):
             raise
         except Exception:
-            if outcome.dead_lettered or attempt >= max_attempts:
+            if outcome.status == "fenced" or outcome.dead_lettered or attempt >= max_attempts:
                 raise
             delay = tdef.retry_policy.compute_delay(attempt)
             if delay > 0:
@@ -465,25 +517,38 @@ async def settle_job_cancelled(
     envelope: TaskEnvelope,
     task_ctx: TaskExecutionContext,
     exc: JobCancelledError,
-) -> None:
-    """Cancel or acknowledge the claim before recording the terminal result."""
+) -> bool:
+    """Cancel or acknowledge the active claim with owner fencing before recording the terminal result."""
     backend_settled = False
-    if isinstance(service._backend, QueueCancelTaskCapable):
+    cancel_claimed_fn: Callable[..., Any] | None = getattr(service._backend, "cancel_claimed", None)
+    if callable(cancel_claimed_fn):
         try:
-            backend_settled = bool(await service._backend.cancel_task(envelope.task_id, include_running=True))
+            backend_settled = bool(await cancel_claimed_fn(envelope, error=str(exc)))
         except Exception:
             _logger.exception(
-                "Failed to cancel task %r in queue backend",
+                "Failed to cancel claimed task %r in queue backend",
                 envelope.task_id,
             )
+    else:
+        if isinstance(service._backend, QueueCancelTaskCapable):
+            try:
+                backend_settled = bool(await service._backend.cancel_task(envelope.task_id, include_running=True))
+            except Exception:
+                _logger.exception(
+                    "Failed to cancel task %r in queue backend",
+                    envelope.task_id,
+                )
+        if not backend_settled:
+            try:
+                ack_res = await service._backend.ack(envelope)
+                backend_settled = ack_res is not False
+            except Exception:
+                _logger.exception(
+                    "Failed to acknowledge cancelled task %r in queue backend",
+                    envelope.task_id,
+                )
     if not backend_settled:
-        try:
-            await service._backend.ack(envelope)
-        except Exception:
-            _logger.exception(
-                "Failed to acknowledge cancelled task %r in queue backend",
-                envelope.task_id,
-            )
+        return False
     await persist_result(
         service,
         TaskResultRecord(
@@ -504,6 +569,7 @@ async def settle_job_cancelled(
         worker_id=task_ctx.worker_id,
         attempt=envelope.attempt,
     )
+    return True
 
 
 async def persist_result(service: "QueueService", record: TaskResultRecord) -> None:
@@ -657,3 +723,40 @@ async def resolve_task_kwargs(
         if dep_key is not None:
             resolved_kwargs[binding.name] = await active_ctx.solve(dep_key)
     return resolved_kwargs
+
+
+async def _nack_envelope(
+    backend: Any,
+    envelope: TaskEnvelope,
+    *,
+    error: Exception | str,
+    delay_seconds: float | None,
+    send_to_dlq: bool,
+) -> tuple[bool, DeadLetterEntry | None]:
+    """Invoke backend ``nack_with_status`` unless a subclass overrode ``nack`` directly."""
+    cls = type(backend)
+    use_status = False
+    for base in cls.__mro__:
+        if "nack_with_status" in base.__dict__:
+            use_status = True
+            break
+        if "nack" in base.__dict__:
+            break
+    if use_status:
+        nack_status_fn = cast("Callable[..., Any]", backend.nack_with_status)
+        settled, entry = await nack_status_fn(
+            envelope,
+            error=error,
+            delay_seconds=delay_seconds,
+            send_to_dlq=send_to_dlq,
+        )
+        return bool(settled), entry
+    entry = await backend.nack(
+        envelope,
+        error=error,
+        delay_seconds=delay_seconds,
+        send_to_dlq=send_to_dlq,
+    )
+    if send_to_dlq and entry is None:
+        return False, None
+    return True, entry

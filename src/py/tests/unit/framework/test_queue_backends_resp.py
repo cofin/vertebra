@@ -1347,3 +1347,56 @@ async def test_resp_stream_queue_backend_branches() -> None:
     assert lease is not None
     assert await backend.acquire_lease("cron:r", "w2", 10.0) is None
     assert await backend.renew_lease("cron:r", "w1", 10.0, slot="s2") is not None
+
+
+async def test_resp_stream_cancel_claimed_fences_xautoclaim_ownership_and_delegates_to_store() -> None:
+    """RESPStreamQueueBackend.cancel_claimed verifies PEL consumer ownership and delegates to bound RESP stores."""
+    shared_client = FakeRedisStreamClient()
+    w1 = RedisQueueBackend(
+        QueueConfig(visibility_timeout_seconds=0.0, consumer_name="worker-1"),
+        client=cast("Any", shared_client),
+    )
+    w2 = RedisQueueBackend(
+        QueueConfig(visibility_timeout_seconds=0.0, consumer_name="worker-2"),
+        client=cast("Any", shared_client),
+    )
+    env = _make_envelope(task_id="resp-fence-1", lane="io", max_retries=3)
+    await w1.enqueue(env)
+    claimed1 = (await w1.dequeue(["io"], batch_size=1))[0]
+    claimed2 = (await w2.dequeue(["io"], batch_size=1))[0]
+    assert claimed1.receipt_handle == claimed2.receipt_handle
+
+    assert await w1.cancel_claimed(claimed1, error="stale-cancel") is False
+    assert await w2.aget_result("resp-fence-1") is None
+    stream_entries = await shared_client.xrange(f"{w1._prefix}:lane:io")
+    assert len(stream_entries) == 1
+
+    assert await w2.cancel_claimed(claimed2, error="owner-cancel") is True
+    cancelled_res = await w2.aget_result("resp-fence-1")
+    assert cancelled_res is not None
+    assert cancelled_res.status == "cancelled"
+    assert cancelled_res.error == "owner-cancel"
+    assert await shared_client.xrange(f"{w1._prefix}:lane:io") == []
+
+    fake_store_driver = InMemoryAsyncRESPQueueStoreDriver()
+    store = AsyncRESPQueueStore(cast("Any", fake_store_driver), key_prefix="test:bound-resp")
+    cfg = cast("Any", QueueConfig(visibility_timeout_seconds=30.0, consumer_name="worker-store"))
+    bound_cfg = cast(
+        "Any", type("_BoundCfg", (), {"__getattr__": lambda _s, name: getattr(cfg, name), "store": store})()
+    )
+    bound_backend = RedisQueueBackend(bound_cfg, client=cast("Any", FakeRedisStreamClient()))
+    await store.enqueue(QueueEntry(job_id="bound-1", queue="io", task_name="t", payload=b"{}"))
+    store_claimed = (await store.claim(["io"], limit=1, worker_id="other-worker", lease_seconds=30.0))[0]
+    bound_env = TaskEnvelope(
+        task_id=store_claimed.job_id,
+        task_name="t",
+        lane="io",
+        attempt=store_claimed.attempt,
+    )
+    assert await bound_backend.cancel_claimed(bound_env, error="stale") is False
+
+    await store.assign_worker("bound-1", worker_id=bound_backend.claim_id, attempt=1)
+    assert await bound_backend.cancel_claimed(bound_env, error="owner") is True
+    raw_job = decode_json(fake_store_driver._sync.hashes[store._jobs_key]["bound-1"].encode("utf-8"))
+    assert raw_job["status"] == "cancelled"
+    assert raw_job["error"] == "owner"

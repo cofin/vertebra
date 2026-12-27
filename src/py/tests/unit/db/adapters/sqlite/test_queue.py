@@ -878,3 +878,37 @@ async def test_sqlite_queue_backend_request_cancel_initializes_schema(tmp_path: 
         assert hb.cancel_requested_job_ids == frozenset({claimed[0].task_id})
     finally:
         await backend.close()
+
+
+async def test_sqlite_queue_cancel_claimed_is_fenced_and_store_result_skips_non_completed_null(
+    tmp_path: "Path",
+) -> None:
+    """Verify SQLite cancel_claimed enforces attempt/worker fencing and store_result preserves completed results."""
+    backend = SQLiteQueueBackend(dsn=f"sqlite:///{tmp_path / 'fenced_cancel.db'}", auto_create_schema=True)
+    try:
+        await backend.enqueue(_make_envelope("sq-fence-1", "t.work"))
+        claimed = (await backend.dequeue(["io"], batch_size=1))[0]
+        store = await backend._ensure_ready()
+
+        assert await store.cancel_claimed(claimed.task_id, attempt=claimed.attempt, worker_id="other-worker") is False
+        assert (
+            await store.cancel_claimed(claimed.task_id, attempt=claimed.attempt + 1, worker_id=backend.claim_id)
+            is False
+        )
+        assert await store.cancel_claimed(claimed.task_id, attempt=claimed.attempt, worker_id=backend.claim_id) is True
+
+        await backend.enqueue(_make_envelope("sq-fence-2", "t.work"))
+        claimed2 = (await backend.dequeue(["io"], batch_size=1))[0]
+        assert await backend.ack(claimed2, result={"ok": 7}) is True
+        assert (
+            await backend.store_result(
+                TaskResultRecord(task_id=claimed2.task_id, status="cancelled", result=None, error="stale")
+            )
+            is False
+        )
+        res = await backend.get_result(claimed2.task_id)
+        assert res is not None
+        assert res.status == "completed"
+        assert res.result == {"ok": 7}
+    finally:
+        await backend.close()

@@ -66,9 +66,11 @@ class TaskExecutionContext:
 
     __slots__ = (
         "_attempt",
+        "_backend_cancelled",
         "_beat_detail",
         "_cancel_reason",
         "_cancelled",
+        "_claim_lost",
         "_event_log",
         "_lane",
         "_last_beat_at",
@@ -104,6 +106,8 @@ class TaskExecutionContext:
         self._on_beat = on_beat
         self._cancelled = asyncio.Event()
         self._cancel_reason: str | None = None
+        self._claim_lost = False
+        self._backend_cancelled = False
         self._last_beat_at = time.monotonic()
         self._beat_detail: str | None = None
 
@@ -148,6 +152,16 @@ class TaskExecutionContext:
         return self._cancelled.is_set()
 
     @property
+    def is_claim_lost(self) -> bool:
+        """Return True once this worker's visibility claim was reported lost."""
+        return self._claim_lost
+
+    @property
+    def is_backend_cancelled(self) -> bool:
+        """Return True when local cancellation already settled the backend record."""
+        return self._backend_cancelled
+
+    @property
     def cancel_reason(self) -> str | None:
         """Optional human-readable cancellation reason."""
         return self._cancel_reason
@@ -172,8 +186,17 @@ class TaskExecutionContext:
             detail = message or self._cancel_reason or f"Task {self._task_id!r} was cancelled"
             raise JobCancelledError(detail, task_id=self._task_id)
 
-    def mark_cancelled(self, reason: str | None = None) -> None:
+    def mark_cancelled(self, reason: str | None = None, *, backend_cancelled: bool = False) -> None:
         """Signal cooperative cancellation on this execution context."""
+        if backend_cancelled:
+            self._backend_cancelled = True
+        if reason is not None and self._cancel_reason is None:
+            self._cancel_reason = reason
+        self._cancelled.set()
+
+    def mark_claim_lost(self, reason: str | None = None) -> None:
+        """Signal visibility claim loss so the handler unwinds cooperatively without settling."""
+        self._claim_lost = True
         if reason is not None and self._cancel_reason is None:
             self._cancel_reason = reason
         self._cancelled.set()

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import msgspec
 
-from vertebra.framework.queues.base import QUEUE_SERVICE_STATE_KEY
+from vertebra.framework.queues.base import QUEUE_SERVICE_STATE_KEY, JobCancelledError
 from vertebra.telemetry.otel import SpanData, SpanExporter, TraceContext
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
@@ -859,8 +859,11 @@ class WorkerRunner:
         active = self._active_heartbeats.get(task_id)
         if active is None or active[1] is not exec_task:
             return
-        lost_claim, cancel_reason = _detect_heartbeat_claim_loss(result, task_id)
-        if lost_claim:
+        signal_kind, cancel_reason = _detect_heartbeat_claim_loss(result, task_id)
+        if signal_kind == "claim_lost":
+            self._queue_service.mark_task_claim_lost(task_id, reason=cancel_reason)
+            exec_task.cancel()
+        elif signal_kind == "cancel_requested":
             self._queue_service.mark_task_cancelled(task_id, reason=cancel_reason)
             exec_task.cancel()
 
@@ -946,10 +949,13 @@ class WorkerRunner:
                 self._metrics[resolved_key] = msgspec.structs.replace(cur, processed_total=cur.processed_total + 1)
                 processed_count = 1
         except asyncio.CancelledError:
-            status = "cancelled"
+            status = "fenced" if outcome_holder.status == "fenced" else "cancelled"
+            raise
+        except JobCancelledError:
+            status = "fenced" if outcome_holder.status == "fenced" else "cancelled"
             raise
         except Exception as exc:
-            status = "error"
+            status = "fenced" if outcome_holder.status == "fenced" else "error"
             err_str = str(exc)
             cur = self._metrics.get(resolved_key) or LaneMetrics(queue_name=resolved_key)
             dlq_inc = 1 if outcome_holder.dead_lettered else 0
@@ -1069,15 +1075,18 @@ def _invoke_backend_heartbeat(
     return heartbeat_fn(env, lease_seconds=lease_seconds)
 
 
-def _detect_heartbeat_claim_loss(result: Any, task_id: str) -> tuple[bool, str]:
+def _detect_heartbeat_claim_loss(
+    result: Any,
+    task_id: str,
+) -> tuple[Literal["ok", "claim_lost", "cancel_requested"], str]:
     if isinstance(result, bool):
-        return (False, "") if result else (True, "Worker lost visibility claim")
+        return ("ok", "") if result else ("claim_lost", "Worker lost visibility claim")
     if isinstance(result, int):
-        return (True, "Worker lost visibility claim") if result <= 0 else (False, "")
+        return ("claim_lost", "Worker lost visibility claim") if result <= 0 else ("ok", "")
     missed = getattr(result, "missed_job_ids", None)
     if missed is not None and task_id in missed:
-        return True, "Worker lost visibility claim"
+        return "claim_lost", "Worker lost visibility claim"
     cancelled = getattr(result, "cancel_requested_job_ids", None)
     if cancelled is not None and task_id in cancelled:
-        return True, "Cancellation requested by backend"
-    return False, ""
+        return "cancel_requested", "Cancellation requested by backend"
+    return "ok", ""

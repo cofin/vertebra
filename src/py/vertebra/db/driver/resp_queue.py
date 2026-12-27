@@ -416,6 +416,48 @@ redis.call('ZADD', terminal_key, tonumber(comp_ms), job_id)
 return 1
 """
 
+_STORE_CANCEL_CLAIMED_LUA: Final[str] = """
+local jobs_key = KEYS[1]
+local claimed_key = KEYS[2]
+local terminal_key = KEYS[3]
+local expires_key = KEYS[4]
+local job_id = ARGV[1]
+local attempt = tonumber(ARGV[2])
+local has_error = ARGV[3]
+local error_msg = ARGV[4]
+local now_ms = tonumber(ARGV[5])
+local worker_id = ARGV[6]
+local raw = redis.call('HGET', jobs_key, job_id)
+if not raw then
+    return 0
+end
+local data = cjson.decode(raw)
+if data.status ~= 'claimed' or tonumber(data.attempt) ~= attempt then
+    return 0
+end
+if worker_id ~= nil and worker_id ~= '' and data.worker_id ~= worker_id then
+    return 0
+end
+local comp_ms = data.completed_at_ms
+if comp_ms == nil or comp_ms == cjson.null then
+    comp_ms = now_ms
+end
+data.status = 'cancelled'
+data.lease_until_ms = 0
+data.worker_id = cjson.null
+data.cancel_requested = false
+data.completed_at_ms = comp_ms
+data.updated_at_ms = now_ms
+if has_error == '1' then
+    data.error = error_msg
+end
+redis.call('HSET', jobs_key, job_id, cjson.encode(data))
+redis.call('ZREM', claimed_key, job_id)
+redis.call('ZREM', expires_key, job_id)
+redis.call('ZADD', terminal_key, tonumber(comp_ms), job_id)
+return 1
+"""
+
 _STORE_CLEANUP_TERMINAL_LUA: Final[str] = """
 local jobs_key = KEYS[1]
 local order_key = KEYS[2]
@@ -1058,6 +1100,30 @@ class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueSt
         )
         return int(res or 0) > 0
 
+    def cancel_claimed(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> bool:
+        """Cancel a claimed job fenced by attempt and optional worker identifier."""
+        now_ms = int(time.time() * 1000)
+        res = self._driver.eval_script(
+            _STORE_CANCEL_CLAIMED_LUA,
+            keys=[self._jobs_key, self._claimed_key, self._terminal_key, self._expires_key],
+            args=[
+                job_id,
+                str(attempt),
+                "1" if error is not None else "0",
+                error or "",
+                str(now_ms),
+                worker_id or "",
+            ],
+        )
+        return int(res or 0) > 0
+
     def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a specific queue entry by job_id."""
         raw = self._driver.execute_command("HGET", self._jobs_key, job_id)
@@ -1425,6 +1491,30 @@ class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueu
             _STORE_CANCEL_LUA,
             keys=[self._jobs_key, self._scheduled_key, self._terminal_key, self._expires_key],
             args=[job_id, str(now_ms), self._tag],
+        )
+        return int(res or 0) > 0
+
+    async def cancel_claimed(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> bool:
+        """Cancel a claimed job fenced by attempt and optional worker identifier."""
+        now_ms = int(time.time() * 1000)
+        res = await self._driver.eval_script(
+            _STORE_CANCEL_CLAIMED_LUA,
+            keys=[self._jobs_key, self._claimed_key, self._terminal_key, self._expires_key],
+            args=[
+                job_id,
+                str(attempt),
+                "1" if error is not None else "0",
+                error or "",
+                str(now_ms),
+                worker_id or "",
+            ],
         )
         return int(res or 0) > 0
 

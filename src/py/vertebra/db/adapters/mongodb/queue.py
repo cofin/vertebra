@@ -544,6 +544,34 @@ class _BaseMongoDBQueueStore:
     def _interrupt_task_cmd(self, job_id: str, *, error: str | None) -> dict[str, Any]:
         return self._cancel_task_cmd(job_id, include_running=True, error=error)
 
+    def _cancel_claimed_cmd(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        now_ms = self._now_ms()
+        set_fields: dict[str, Any] = {
+            "status": "cancelled",
+            "lease_until_ms": 0,
+            "worker_id": None,
+            "cancel_requested": False,
+            "completed_at_ms": now_ms,
+            "updated_at_ms": now_ms,
+        }
+        if error is not None:
+            set_fields["error"] = error
+            set_fields["last_error"] = error
+        filt: dict[str, Any] = {"job_id": job_id, "status": "claimed", "attempt": attempt}
+        if worker_id is not None:
+            filt["worker_id"] = worker_id
+        return {
+            "update": self._collection_name,
+            "updates": [{"q": filt, "u": {"$set": set_fields}, "multi": False}],
+        }
+
     @staticmethod
     def _list_entries_filter(queue: str | None, status: str | None) -> dict[str, Any]:
         filt: dict[str, Any] = {}
@@ -992,6 +1020,17 @@ class SyncMongoDBQueueStore(
     def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
         """Cancel a queued job, or also interrupt a claimed running job when ``include_running`` is True."""
         return self._exec_bool(self._cancel_task_cmd(job_id, include_running=include_running))
+
+    def cancel_claimed(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> bool:
+        """Cancel a claimed job fenced by attempt and optional worker identifier."""
+        return self._exec_bool(self._cancel_claimed_cmd(job_id, attempt=attempt, worker_id=worker_id, error=error))
 
     def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a specific queue entry by job_id."""
@@ -1470,6 +1509,19 @@ class AsyncMongoDBQueueStore(
     async def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
         """Cancel a queued job, or also interrupt a claimed running job when ``include_running`` is True."""
         return await self._exec_bool(self._cancel_task_cmd(job_id, include_running=include_running))
+
+    async def cancel_claimed(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> bool:
+        """Cancel a claimed job fenced by attempt and optional worker identifier."""
+        return await self._exec_bool(
+            self._cancel_claimed_cmd(job_id, attempt=attempt, worker_id=worker_id, error=error)
+        )
 
     async def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a specific queue entry by job_id."""

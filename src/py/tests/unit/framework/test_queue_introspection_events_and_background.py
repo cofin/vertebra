@@ -1126,6 +1126,28 @@ async def test_sql_queue_backend_cancel_task_routing(
         await backend.close()
 
 
+async def test_sql_queue_backend_cancel_task_skips_unfenced_request_cancel_fallback() -> None:
+    """When store.cancel_task returns False, _SqlQueueBackendBase.cancel_task does not call request_cancel."""
+
+    class _CancelTaskStore(_LegacyHeartbeatQueueStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cancel_task_calls: list[tuple[str, bool]] = []
+
+        async def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
+            self.cancel_task_calls.append((job_id, include_running))
+            return False
+
+    store = _CancelTaskStore()
+    backend = _SqlHarnessBackend(store)
+    try:
+        assert await backend.cancel_task("job-1", include_running=True) is False
+        assert store.cancel_task_calls == [("job-1", True)]
+        assert store.request_cancel_calls == []
+    finally:
+        await backend.close()
+
+
 @pytest.mark.parametrize("backend_kind", ["memory", "sql_renew"])
 async def test_worker_runner_cancels_running_task_on_backend_request_cancel(backend_kind: str) -> None:
     """Verify WorkerRunner cancels a running task when heartbeat returns cancel_requested_job_ids."""

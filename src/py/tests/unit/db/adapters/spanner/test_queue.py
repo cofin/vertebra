@@ -1087,13 +1087,45 @@ class _InMemorySpannerQueueWire:
         if upper.startswith("UPDATE VERTEBRA_QUEUE_JOBS SET STATUS = 'CANCELLED'"):
             shard_id = int(_p("shard_id", 1))
             task_id = str(_p("task_id", 2))
-            completed_at_ms = int(_p("completed_at_ms", 3))
             canc_job = jobs.get((shard_id, task_id))
-            if canc_job is not None and canc_job["status"] in ("pending", "running"):
+            if "ATTEMPT =" in upper:
+                attempt = int(_p("attempt", 3))
+                completed_at_ms = int(_p("completed_at_ms", 4))
+                next_pg = 5
+                err_val: str | None = None
+                if "ERROR =" in upper:
+                    err_val = str(_p("error", next_pg))
+                    next_pg += 1
+                expected_worker: str | None = None
+                if "CONSUMER_NAME =" in upper:
+                    expected_worker = str(_p("worker_id", next_pg))
+                if (
+                    canc_job is not None
+                    and canc_job["status"] == "running"
+                    and int(canc_job["attempt"]) == attempt
+                    and (expected_worker is None or canc_job.get("consumer_name") == expected_worker)
+                ):
+                    canc_job["status"] = "cancelled"
+                    canc_job["locked_until"] = None
+                    canc_job["worker_id"] = None
+                    canc_job["consumer_name"] = None
+                    canc_job["receipt_handle"] = None
+                    canc_job["cancel_requested"] = False
+                    canc_job["completed_at_ms"] = completed_at_ms
+                    if err_val is not None:
+                        canc_job["error"] = err_val
+                        canc_job["last_error"] = err_val
+                    return self._result_from_dicts([], row_count=1)
+                return self._result_from_dicts([], row_count=0)
+            completed_at_ms = int(_p("completed_at_ms", 3))
+            allowed_statuses = ("pending",) if "STATUS = 'PENDING'" in upper else ("pending", "running")
+            if canc_job is not None and canc_job["status"] in allowed_statuses:
                 canc_job["status"] = "cancelled"
                 canc_job["locked_until"] = None
                 canc_job["worker_id"] = None
                 canc_job["consumer_name"] = None
+                canc_job["receipt_handle"] = None
+                canc_job["cancel_requested"] = False
                 canc_job["completed_at_ms"] = completed_at_ms
                 if "ERROR =" in upper:
                     err_val = str(_p("error", 4))
@@ -1985,5 +2017,65 @@ async def test_spanner_queue_store_enqueue_preserves_metadata(
             "sp-enqueue-meta-2": batch_meta,
             "sp-enqueue-meta-3": {},
         }
+    finally:
+        await settle(mode, store.close() if mode == "sync" else store.aclose())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
+async def test_spanner_queue_stores_cancel_claimed_and_cancel_task_across_dialects(
+    mode: Literal["sync", "async"],
+    dialect: Literal["googlesql", "spangres"],
+) -> None:
+    """Verify Spanner sync and async stores fence cancel_claimed and cancel_task across GoogleSQL and Spangres."""
+    wire = _InMemorySpannerQueueWire(dialect)
+    cfg = SpannerConfig(
+        project_id="p",
+        instance_id="i",
+        database_id="d",
+        dialect=dialect,
+        endpoint="http://localhost:9010",
+    )
+    if mode == "sync":
+        store: Any = SyncSpannerQueueStore(SyncSpannerDriver(cfg, client=wire.sync_client()), shard_count=8)
+    else:
+        store = AsyncSpannerQueueStore(AsyncSpannerDriver(cfg, client=wire.async_client()), shard_count=8)
+
+    try:
+        await settle(mode, store.ensure_schema())
+        await settle(
+            mode,
+            store.enqueue_many(
+                [
+                    QueueEntry(job_id="sp-cc-1", queue="q", task_name="t", payload=b"1"),
+                    QueueEntry(job_id="sp-cc-2", queue="q", task_name="t", payload=b"2"),
+                    QueueEntry(job_id="sp-cc-3", queue="q", task_name="t", payload=b"3"),
+                ]
+            ),
+        )
+        claimed = await settle(mode, store.claim(["q"], limit=2, worker_id="w-1", lease_seconds=30.0))
+        assert [e.job_id for e in claimed] == ["sp-cc-1", "sp-cc-2"]
+
+        assert await settle(mode, store.cancel_task("sp-cc-1", include_running=False)) is False
+        assert await settle(mode, store.cancel_task("sp-cc-3", include_running=False)) is True
+        assert wire.jobs[(store._shard_for("sp-cc-3"), "sp-cc-3")]["status"] == "cancelled"
+
+        assert await settle(mode, store.cancel_claimed("sp-cc-1", attempt=1, worker_id="w-2", error="stale")) is False
+        assert await settle(mode, store.cancel_claimed("sp-cc-1", attempt=2, worker_id="w-1", error="stale")) is False
+        assert wire.jobs[(store._shard_for("sp-cc-1"), "sp-cc-1")]["status"] == "running"
+
+        assert (
+            await settle(mode, store.cancel_claimed("sp-cc-1", attempt=1, worker_id="w-1", error="cancelled")) is True
+        )
+        cancelled_row = wire.jobs[(store._shard_for("sp-cc-1"), "sp-cc-1")]
+        assert cancelled_row["status"] == "cancelled"
+        assert cancelled_row["consumer_name"] is None
+        assert cancelled_row["receipt_handle"] is None
+        assert cancelled_row["locked_until"] is None
+        assert cancelled_row["cancel_requested"] is False
+        assert cancelled_row["error"] == "cancelled"
+
+        assert await settle(mode, store.cancel_task("sp-cc-2", include_running=True)) is True
+        assert wire.jobs[(store._shard_for("sp-cc-2"), "sp-cc-2")]["status"] == "cancelled"
     finally:
         await settle(mode, store.close() if mode == "sync" else store.aclose())

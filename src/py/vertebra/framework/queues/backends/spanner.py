@@ -275,11 +275,30 @@ class SpannerQueueBackend(_SqlQueueBackendBase[AsyncSpannerQueueStore, SyncSpann
         send_to_dlq: bool = False,
     ) -> DeadLetterEntry | None:
         """Route a failed job to ``vertebra_queue_dlq`` or reschedule with backoff, fenced on active owner."""
+        _, entry = await self.nack_with_status(
+            envelope,
+            error=error,
+            delay_seconds=delay_seconds,
+            retry_delay_s=retry_delay_s,
+            send_to_dlq=send_to_dlq,
+        )
+        return entry
+
+    async def nack_with_status(
+        self,
+        envelope: TaskEnvelope | str,
+        *,
+        error: Exception | str = "",
+        delay_seconds: float | None = None,
+        retry_delay_s: float | None = None,
+        send_to_dlq: bool = False,
+    ) -> tuple[bool, DeadLetterEntry | None]:
+        """Route a failed job with owner fencing and report whether the claim settlement succeeded."""
         err_type, err_msg = error_type_and_message(error)
         delay = delay_seconds if delay_seconds is not None else (retry_delay_s if retry_delay_s is not None else 1.0)
         _shard_id, task_id, attempt = self._resolve_target(envelope)
         if not task_id:
-            return None
+            return False, None
         ok, dlq_row = await self._require_store().nack_with_dlq(
             task_id,
             attempt=attempt,
@@ -289,10 +308,12 @@ class SpannerQueueBackend(_SqlQueueBackendBase[AsyncSpannerQueueStore, SyncSpann
             force_dlq=send_to_dlq,
             worker_id=self._claim_id,
         )
-        if not ok or dlq_row is None:
-            return None
+        if not ok:
+            return False, None
+        if dlq_row is None:
+            return True, None
         resolved_env = envelope if isinstance(envelope, TaskEnvelope) else decode_envelope_bytes(dlq_row["payload"])
-        return DeadLetterEntry(
+        return True, DeadLetterEntry(
             dlq_id=str(dlq_row["dlq_id"]),
             envelope=resolved_env,
             error_type=err_type,

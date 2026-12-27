@@ -12,7 +12,9 @@ from vertebra.db.driver.sql_queue import parse_headers, parse_metadata
 __all__ = (
     "_build_ack_dml",
     "_build_assign_worker_dml",
+    "_build_cancel_claimed_dml",
     "_build_cancel_dml",
+    "_build_cancel_pending_dml",
     "_build_claim_select",
     "_build_claim_update",
     "_build_cleanup_expired_unique_keys",
@@ -555,6 +557,58 @@ def _build_cancel_dml(
         {"shard_id": shard_id, "task_id": task_id, "completed_at_ms": completed_at_ms},
         is_pg=is_pg,
         pg_order=("shard_id", "task_id", "completed_at_ms"),
+    )
+
+
+def _build_cancel_pending_dml(
+    table_name: str, *, shard_id: int, task_id: str, completed_at_ms: int, is_pg: bool
+) -> tuple[str, Any]:
+    return _render_spanner_sql(
+        f"UPDATE {table_name} SET status = 'cancelled', locked_until = NULL, worker_id = NULL, "
+        "consumer_name = NULL, receipt_handle = NULL, cancel_requested = FALSE, "
+        "completed_at_ms = @completed_at_ms "
+        "WHERE shard_id = @shard_id AND task_id = @task_id AND status = 'pending'",
+        {"shard_id": shard_id, "task_id": task_id, "completed_at_ms": completed_at_ms},
+        is_pg=is_pg,
+        pg_order=("shard_id", "task_id", "completed_at_ms"),
+    )
+
+
+def _build_cancel_claimed_dml(
+    table_name: str,
+    *,
+    shard_id: int,
+    task_id: str,
+    attempt: int,
+    completed_at_ms: int,
+    error: str | None = None,
+    worker_id: str | None = None,
+    is_pg: bool,
+) -> tuple[str, Any]:
+    worker_clause = " AND consumer_name = @worker_id" if worker_id is not None else ""
+    params: dict[str, Any] = {
+        "shard_id": shard_id,
+        "task_id": task_id,
+        "attempt": attempt,
+        "completed_at_ms": completed_at_ms,
+    }
+    pg_order_list = ["shard_id", "task_id", "attempt", "completed_at_ms"]
+    error_set = ""
+    if error is not None:
+        params["error"] = error
+        pg_order_list.append("error")
+        error_set = ", error = @error, last_error = @error"
+    if worker_id is not None:
+        params["worker_id"] = worker_id
+        pg_order_list.append("worker_id")
+    return _render_spanner_sql(
+        f"UPDATE {table_name} SET status = 'cancelled', locked_until = NULL, worker_id = NULL, "
+        "consumer_name = NULL, receipt_handle = NULL, cancel_requested = FALSE, "
+        f"completed_at_ms = @completed_at_ms{error_set} "
+        f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'{worker_clause}",
+        params,
+        is_pg=is_pg,
+        pg_order=tuple(pg_order_list),
     )
 
 

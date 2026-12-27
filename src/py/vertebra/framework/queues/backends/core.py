@@ -441,21 +441,38 @@ class SharedQueueBackend:
         send_to_dlq: bool = False,
     ) -> DeadLetterEntry | None:
         """Negatively acknowledge task with fenced CAS, routing to DLQ or retry."""
+        _, entry = await self.nack_with_status(
+            envelope,
+            error=error,
+            delay_seconds=delay_seconds,
+            send_to_dlq=send_to_dlq,
+        )
+        return entry
+
+    async def nack_with_status(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        error: Exception | str,
+        delay_seconds: float | None = None,
+        send_to_dlq: bool = False,
+    ) -> tuple[bool, DeadLetterEntry | None]:
+        """Negatively acknowledge task with fenced CAS and report whether settlement succeeded."""
         ring = self.ring
         rec_key = f"task:{envelope.task_id}"
         raw = ring.get_record(rec_key)
         if raw is None:
-            return None
+            return False, None
         data = decode_json(raw)
         if isinstance(data, dict) and envelope.receipt_handle and data.get("receipt_handle") != envelope.receipt_handle:
-            return None
+            return False, None
 
         err_type = type(error).__name__ if isinstance(error, Exception) else "TaskExecutionError"
         err_msg = str(error)
 
         if send_to_dlq or envelope.attempt >= envelope.max_retries:
             if not ring.cas_record(rec_key, raw, None):
-                return None
+                return False, None
             dlq_id = uuid.uuid4().hex
             entry = DeadLetterEntry(
                 dlq_id=dlq_id,
@@ -472,7 +489,7 @@ class SharedQueueBackend:
                 "failed_at": entry.failed_at,
             }
             ring.put_record(f"dlq:{dlq_id}", encode_json_bytes(dlq_payload))
-            return entry
+            return True, entry
 
         retry_attempt = envelope.attempt + 1
         now = time.time()
@@ -505,10 +522,10 @@ class SharedQueueBackend:
         )
         new_bytes = encode_json_bytes(new_payload)
         if not ring.cas_record(rec_key, raw, new_bytes):
-            return None
+            return False, None
         if not has_delay:
             self._emit_wakeup()
-        return None
+        return True, None
 
     async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
         """Promote due scheduled envelopes to ready status in SHM."""
@@ -839,6 +856,34 @@ class SharedQueueBackend:
                 task_id=task_id,
                 status="cancelled",
                 error="Cancelled",
+                completed_at=time.time(),
+            )
+        )
+        return True
+
+    async def cancel_claimed(self, envelope: TaskEnvelope, *, error: str | None = None) -> bool:
+        """Cancel an in-flight SHM task fenced on its receipt handle via CAS."""
+        if not envelope.receipt_handle:
+            return False
+        ring = self.ring
+        rec_key = f"task:{envelope.task_id}"
+        raw = ring.get_record(rec_key)
+        if raw is None:
+            return False
+        data = decode_json(raw)
+        if (
+            not isinstance(data, dict)
+            or data.get("status") != "in_flight"
+            or data.get("receipt_handle") != envelope.receipt_handle
+        ):
+            return False
+        if not ring.cas_record(rec_key, raw, None):
+            return False
+        self.store_result(
+            TaskResultRecord(
+                task_id=envelope.task_id,
+                status="cancelled",
+                error=error or "Cancelled",
                 completed_at=time.time(),
             )
         )
