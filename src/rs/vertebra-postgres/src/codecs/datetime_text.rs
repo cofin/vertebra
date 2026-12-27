@@ -549,7 +549,7 @@ pub fn resolve_or_capture_temporal(
         return Ok(fallback());
     };
 
-    let amb = tz.to_ambiguous_zoned(civil_dt);
+    let amb = tz.to_ambiguous_zoned_datetime(civil_dt);
     let resolved_ts = match amb.offset() {
         jiff::tz::AmbiguousOffset::Unambiguous { .. } => {
             if let Ok(zdt) = amb.unambiguous() {

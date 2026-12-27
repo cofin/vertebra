@@ -133,11 +133,16 @@ impl OracleWalletMaterial {
             let mut file = archive.by_index(idx).map_err(|e| {
                 OracleError::Config(format!("failed to read Oracle wallet zip entry: {e}"))
             })?;
-            let entry_name = Path::new(file.name())
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let entry_name = {
+                let raw_name = file.name().map_err(|e| {
+                    OracleError::Config(format!("invalid Oracle wallet zip entry name: {e}"))
+                })?;
+                Path::new(raw_name.as_ref())
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            };
             match entry_name.as_str() {
                 "tnsnames.ora" => {
                     let mut buf = Vec::new();

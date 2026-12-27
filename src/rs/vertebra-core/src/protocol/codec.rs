@@ -73,7 +73,7 @@ impl CompressionCodec {
 pub fn compress(data: &[u8], codec: CompressionCodec) -> Vec<u8> {
     match codec {
         CompressionCodec::None => data.to_vec(),
-        CompressionCodec::Lz4 => lz4_flex::compress_prepend_size(data),
+        CompressionCodec::Lz4 => lz4_flex::block::compress_prepend_size(data),
         CompressionCodec::Zstd => {
             zstd::bulk::compress(data, 3).expect("zstd compression should not fail on valid input")
         }
@@ -88,9 +88,8 @@ pub fn compress(data: &[u8], codec: CompressionCodec) -> Vec<u8> {
 pub fn decompress(data: &[u8], codec: CompressionCodec) -> Result<Vec<u8>, CodecError> {
     match codec {
         CompressionCodec::None => Ok(data.to_vec()),
-        CompressionCodec::Lz4 => {
-            lz4_flex::decompress_size_prepended(data).map_err(|e| CodecError::Lz4(e.to_string()))
-        }
+        CompressionCodec::Lz4 => lz4_flex::block::decompress_size_prepended(data)
+            .map_err(|e| CodecError::Lz4(e.to_string())),
         CompressionCodec::Zstd => zstd::bulk::decompress(data, MAX_DECOMPRESS_SIZE)
             .map_err(|e| CodecError::Zstd(e.to_string())),
     }

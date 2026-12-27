@@ -1383,11 +1383,16 @@ fn read_seps_bytes_from_zip(zip_bytes: &[u8]) -> Result<Option<Vec<u8>>, OracleE
         let file = archive.by_index(idx).map_err(|e| {
             OracleError::Auth(format!("failed reading Oracle SEPS wallet zip entry: {e}"))
         })?;
-        let name = Path::new(file.name())
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let name = {
+            let raw_name = file.name().map_err(|e| {
+                OracleError::Auth(format!("invalid Oracle SEPS wallet zip entry name: {e}"))
+            })?;
+            Path::new(raw_name.as_ref())
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
         if name == "cwallet.sso" {
             if file.size() > MAX_WALLET_FILE_BYTES as u64 {
                 return Err(OracleError::Auth(format!(
