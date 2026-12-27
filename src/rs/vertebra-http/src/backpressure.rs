@@ -126,8 +126,13 @@ const PHASE_OPEN: u64 = 1;
 const PHASE_HALF_OPEN: u64 = 2;
 const PHASE_SHIFT: u32 = 62;
 const OPEN_UNTIL_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFF;
-const HALF_OPEN_COUNT_MASK: u64 = 0x7FFF_FFFF;
-const HALF_OPEN_REM_SHIFT: u32 = 31;
+const HALF_OPEN_COUNT_BITS: u32 = 12;
+const HALF_OPEN_COUNT_MASK: u64 = (1u64 << HALF_OPEN_COUNT_BITS) - 1;
+const HALF_OPEN_REM_SHIFT: u32 = HALF_OPEN_COUNT_BITS;
+const HALF_OPEN_DEADLINE_SHIFT: u32 = HALF_OPEN_COUNT_BITS * 2;
+const HALF_OPEN_DEADLINE_BITS: u32 = PHASE_SHIFT - HALF_OPEN_DEADLINE_SHIFT;
+const HALF_OPEN_DEADLINE_MASK: u64 = (1u64 << HALF_OPEN_DEADLINE_BITS) - 1;
+const HALF_OPEN_DEADLINE_HALF: u64 = 1u64 << (HALF_OPEN_DEADLINE_BITS - 1);
 
 const BUCKET_SHARDS: usize = 4;
 const NUM_BUCKETS: usize = 16;
@@ -172,10 +177,25 @@ fn encode_open_word(until_ms: u64) -> u64 {
 }
 
 #[inline]
-fn encode_half_open_word(remaining_probes: u32, successes: u32) -> u64 {
+fn encode_half_open_word(deadline_ms: u64, remaining_probes: u32, successes: u32) -> u64 {
     (PHASE_HALF_OPEN << PHASE_SHIFT)
+        | ((deadline_ms & HALF_OPEN_DEADLINE_MASK) << HALF_OPEN_DEADLINE_SHIFT)
         | (((remaining_probes as u64) & HALF_OPEN_COUNT_MASK) << HALF_OPEN_REM_SHIFT)
         | ((successes as u64) & HALF_OPEN_COUNT_MASK)
+}
+
+#[inline]
+fn decode_half_open_word(word: u64) -> (u64, u32, u32) {
+    let deadline = (word >> HALF_OPEN_DEADLINE_SHIFT) & HALF_OPEN_DEADLINE_MASK;
+    let rem = ((word >> HALF_OPEN_REM_SHIFT) & HALF_OPEN_COUNT_MASK) as u32;
+    let succ = (word & HALF_OPEN_COUNT_MASK) as u32;
+    (deadline, rem, succ)
+}
+
+#[inline]
+fn is_half_open_expired(now_ms: u64, deadline: u64) -> bool {
+    let delta = now_ms.wrapping_sub(deadline) & HALF_OPEN_DEADLINE_MASK;
+    delta < HALF_OPEN_DEADLINE_HALF
 }
 
 #[derive(Debug)]
@@ -196,18 +216,41 @@ impl Drop for QueueDepthGuard<'_> {
 pub struct AdmissionPermit<'a> {
     controller: &'a BackpressureController,
     is_priority: bool,
+    probe_deadline: Option<u64>,
+}
+
+impl AdmissionPermit<'_> {
+    /// Record a successful routed outcome and disarm half-open probe refund before releasing the slot.
+    #[inline]
+    pub fn record_success(mut self) {
+        let probe_deadline = self.probe_deadline.take();
+        self.controller
+            .record_permit_success(self.is_priority, probe_deadline);
+    }
+
+    /// Record a failed routed outcome and disarm half-open probe refund before releasing the slot.
+    #[inline]
+    pub fn record_failure(mut self) {
+        let probe_deadline = self.probe_deadline.take();
+        self.controller
+            .record_permit_failure(self.is_priority, probe_deadline);
+    }
 }
 
 impl std::fmt::Debug for AdmissionPermit<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdmissionPermit")
             .field("is_priority", &self.is_priority)
+            .field("has_probe", &self.probe_deadline.is_some())
             .finish()
     }
 }
 
 impl Drop for AdmissionPermit<'_> {
     fn drop(&mut self) {
+        if let Some(deadline) = self.probe_deadline.take() {
+            self.controller.refund_half_open_probe(deadline);
+        }
         if self.is_priority {
             self.controller
                 .priority_in_flight
@@ -258,6 +301,7 @@ pub struct BackpressureController {
     #[cfg(not(target_os = "linux"))]
     cached_elapsed_ms: AtomicU64,
     window_ms: u64,
+    half_open_timeout_ms: u64,
     bucket_ms: u64,
     half_open_probes: u32,
     circuit_word: CacheLine<AtomicU64>,
@@ -270,6 +314,7 @@ impl BackpressureController {
         let max_in_flight = config.max_in_flight.max(1);
         let max_priority_in_flight = max_in_flight.max(16);
         let window_ms = (config.circuit_breaker.window.as_millis() as u64).max(1);
+        let half_open_timeout_ms = window_ms.min(HALF_OPEN_DEADLINE_HALF - 1);
         let bucket_ms = window_ms.div_ceil(NUM_BUCKETS as u64).max(1);
         let half_open_probes = (config
             .circuit_breaker
@@ -299,6 +344,7 @@ impl BackpressureController {
             #[cfg(not(target_os = "linux"))]
             cached_elapsed_ms: AtomicU64::new(u64::MAX),
             window_ms,
+            half_open_timeout_ms,
             bucket_ms,
             half_open_probes,
             circuit_word: CacheLine(AtomicU64::new(0)),
@@ -451,18 +497,49 @@ impl BackpressureController {
         })
     }
 
+    #[inline]
+    fn half_open_deadline(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_add(self.half_open_timeout_ms) & HALF_OPEN_DEADLINE_MASK
+    }
+
     fn check_circuit_state(&self) -> CircuitState {
         let mut word = self.circuit_word.0.load(Ordering::Acquire);
         loop {
             match word >> PHASE_SHIFT {
                 PHASE_CLOSED => return CircuitState::Closed,
-                PHASE_HALF_OPEN => return CircuitState::HalfOpen,
+                PHASE_HALF_OPEN => {
+                    let (deadline, rem, succ) = decode_half_open_word(word);
+                    let now_ms = self.elapsed_ms();
+                    if rem.saturating_add(succ) < self.half_open_probes
+                        && is_half_open_expired(now_ms, deadline)
+                    {
+                        let open_word = encode_open_word(now_ms.saturating_add(self.window_ms));
+                        match self.circuit_word.0.compare_exchange_weak(
+                            word,
+                            open_word,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => return CircuitState::Open,
+                            Err(actual) => {
+                                word = actual;
+                                continue;
+                            }
+                        }
+                    }
+                    return CircuitState::HalfOpen;
+                }
                 PHASE_OPEN => {
                     let until_ms = word & OPEN_UNTIL_MASK;
-                    if self.elapsed_ms() < until_ms {
+                    let now_ms = self.elapsed_ms();
+                    if now_ms < until_ms {
                         return CircuitState::Open;
                     }
-                    let next = encode_half_open_word(self.half_open_probes, 0);
+                    let next = encode_half_open_word(
+                        self.half_open_deadline(now_ms),
+                        self.half_open_probes,
+                        0,
+                    );
                     match self.circuit_word.0.compare_exchange_weak(
                         word,
                         next,
@@ -479,7 +556,7 @@ impl BackpressureController {
     }
 
     #[inline]
-    fn try_admit_circuit(&self) -> bool {
+    fn circuit_can_admit(&self) -> bool {
         let mut word = self.circuit_word.0.load(Ordering::Acquire);
         if word == 0 {
             return true;
@@ -489,38 +566,129 @@ impl BackpressureController {
                 PHASE_CLOSED => return true,
                 PHASE_OPEN => {
                     let until_ms = word & OPEN_UNTIL_MASK;
-                    if self.elapsed_ms() < until_ms {
-                        return false;
+                    return self.elapsed_ms() >= until_ms;
+                }
+                PHASE_HALF_OPEN => {
+                    let (deadline, rem, succ) = decode_half_open_word(word);
+                    let now_ms = self.elapsed_ms();
+                    if rem.saturating_add(succ) < self.half_open_probes
+                        && is_half_open_expired(now_ms, deadline)
+                    {
+                        let open_word = encode_open_word(now_ms.saturating_add(self.window_ms));
+                        match self.circuit_word.0.compare_exchange_weak(
+                            word,
+                            open_word,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => return false,
+                            Err(actual) => {
+                                word = actual;
+                                continue;
+                            }
+                        }
                     }
-                    let next = encode_half_open_word(self.half_open_probes.saturating_sub(1), 0);
+                    return rem > 0;
+                }
+                _ => return true,
+            }
+        }
+    }
+
+    #[inline]
+    fn try_claim_circuit_probe(&self) -> Option<Option<u64>> {
+        let mut word = self.circuit_word.0.load(Ordering::Acquire);
+        if word == 0 {
+            return Some(None);
+        }
+        loop {
+            match word >> PHASE_SHIFT {
+                PHASE_CLOSED => return Some(None),
+                PHASE_OPEN => {
+                    let until_ms = word & OPEN_UNTIL_MASK;
+                    let now_ms = self.elapsed_ms();
+                    if now_ms < until_ms {
+                        return None;
+                    }
+                    let deadline = self.half_open_deadline(now_ms);
+                    let next =
+                        encode_half_open_word(deadline, self.half_open_probes.saturating_sub(1), 0);
                     match self.circuit_word.0.compare_exchange_weak(
                         word,
                         next,
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     ) {
-                        Ok(_) => return true,
+                        Ok(_) => return Some(Some(deadline)),
                         Err(actual) => word = actual,
                     }
                 }
                 PHASE_HALF_OPEN => {
-                    let rem = ((word >> HALF_OPEN_REM_SHIFT) & HALF_OPEN_COUNT_MASK) as u32;
-                    if rem == 0 {
-                        return false;
+                    let (deadline, rem, succ) = decode_half_open_word(word);
+                    let now_ms = self.elapsed_ms();
+                    if rem.saturating_add(succ) < self.half_open_probes
+                        && is_half_open_expired(now_ms, deadline)
+                    {
+                        let open_word = encode_open_word(now_ms.saturating_add(self.window_ms));
+                        match self.circuit_word.0.compare_exchange_weak(
+                            word,
+                            open_word,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => return None,
+                            Err(actual) => {
+                                word = actual;
+                                continue;
+                            }
+                        }
                     }
-                    let succ = (word & HALF_OPEN_COUNT_MASK) as u32;
-                    let next = encode_half_open_word(rem - 1, succ);
+                    if rem == 0 {
+                        return None;
+                    }
+                    let next_deadline = if rem.saturating_add(succ) >= self.half_open_probes {
+                        self.half_open_deadline(now_ms)
+                    } else {
+                        deadline
+                    };
+                    let next = encode_half_open_word(next_deadline, rem - 1, succ);
                     match self.circuit_word.0.compare_exchange_weak(
                         word,
                         next,
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     ) {
-                        Ok(_) => return true,
+                        Ok(_) => return Some(Some(next_deadline)),
                         Err(actual) => word = actual,
                     }
                 }
-                _ => return true,
+                _ => return Some(None),
+            }
+        }
+    }
+
+    fn refund_half_open_probe(&self, expected_deadline: u64) {
+        let mut word = self.circuit_word.0.load(Ordering::Acquire);
+        loop {
+            if (word >> PHASE_SHIFT) != PHASE_HALF_OPEN {
+                return;
+            }
+            let (deadline, rem, succ) = decode_half_open_word(word);
+            if deadline != expected_deadline {
+                return;
+            }
+            if rem.saturating_add(succ) >= self.half_open_probes {
+                return;
+            }
+            let next = encode_half_open_word(deadline, rem + 1, succ);
+            match self.circuit_word.0.compare_exchange_weak(
+                word,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => word = actual,
             }
         }
     }
@@ -545,6 +713,7 @@ impl BackpressureController {
                     return Some(AdmissionPermit {
                         controller: self,
                         is_priority,
+                        probe_deadline: None,
                     });
                 }
                 Err(actual) => cur = actual,
@@ -570,61 +739,72 @@ impl BackpressureController {
     /// Attempt to admit a unary request without locks on the fastpath.
     #[inline]
     pub async fn try_acquire(&self) -> Result<AdmissionPermit<'_>, RejectionReason> {
-        if !self.try_admit_circuit() {
+        if !self.circuit_can_admit() {
             self.metrics
                 .circuit_rejected
                 .fetch_add(1, Ordering::Relaxed);
             return Err(RejectionReason::CircuitOpen);
         }
 
-        if let Some(permit) = self.try_claim_slot(false) {
-            self.metrics.accepted.fetch_add(1, Ordering::Relaxed);
-            return Ok(permit);
-        }
+        let mut permit = if let Some(permit) = self.try_claim_slot(false) {
+            permit
+        } else {
+            if self.config.max_queue_depth == 0 {
+                self.metrics
+                    .saturated_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(RejectionReason::Saturated);
+            }
 
-        if self.config.max_queue_depth == 0 {
-            self.metrics
-                .saturated_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(RejectionReason::Saturated);
-        }
+            let depth = self.wake_state.queue_depth.0.fetch_add(1, Ordering::SeqCst);
+            let depth_guard = QueueDepthGuard(&self.wake_state.queue_depth.0);
+            if depth >= self.config.max_queue_depth {
+                self.metrics
+                    .saturated_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(RejectionReason::Saturated);
+            }
 
-        let depth = self.wake_state.queue_depth.0.fetch_add(1, Ordering::SeqCst);
-        let depth_guard = QueueDepthGuard(&self.wake_state.queue_depth.0);
-        if depth >= self.config.max_queue_depth {
-            self.metrics
-                .saturated_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(RejectionReason::Saturated);
-        }
+            let wait_fut = async {
+                loop {
+                    let notified = self.wake_state.slot_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    std::sync::atomic::fence(Ordering::SeqCst);
 
-        let wait_fut = async {
-            loop {
-                let notified = self.wake_state.slot_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                std::sync::atomic::fence(Ordering::SeqCst);
-
-                if let Some(permit) = self.try_claim_slot(false) {
-                    return permit;
+                    if let Some(permit) = self.try_claim_slot(false) {
+                        return permit;
+                    }
+                    notified.await;
                 }
-                notified.await;
+            };
+
+            let result = tokio::time::timeout(self.config.max_queue_time, wait_fut).await;
+            drop(depth_guard);
+
+            match result {
+                Ok(permit) => permit,
+                Err(_elapsed) => {
+                    self.metrics
+                        .timeout_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(RejectionReason::QueueTimeout);
+                }
             }
         };
 
-        let result = tokio::time::timeout(self.config.max_queue_time, wait_fut).await;
-        drop(depth_guard);
-
-        match result {
-            Ok(permit) => {
+        match self.try_claim_circuit_probe() {
+            Some(probe_deadline) => {
+                permit.probe_deadline = probe_deadline;
                 self.metrics.accepted.fetch_add(1, Ordering::Relaxed);
                 Ok(permit)
             }
-            Err(_elapsed) => {
+            None => {
+                drop(permit);
                 self.metrics
-                    .timeout_rejected
+                    .circuit_rejected
                     .fetch_add(1, Ordering::Relaxed);
-                Err(RejectionReason::QueueTimeout)
+                Err(RejectionReason::CircuitOpen)
             }
         }
     }
@@ -647,7 +827,11 @@ impl BackpressureController {
                     if now_ms < until_ms {
                         return;
                     }
-                    let ho = encode_half_open_word(self.half_open_probes, 0);
+                    let ho = encode_half_open_word(
+                        self.half_open_deadline(now_ms),
+                        self.half_open_probes,
+                        0,
+                    );
                     match self.circuit_word.0.compare_exchange_weak(
                         word,
                         ho,
@@ -659,9 +843,26 @@ impl BackpressureController {
                     }
                 }
                 PHASE_HALF_OPEN => {
-                    let rem = ((word >> HALF_OPEN_REM_SHIFT) & HALF_OPEN_COUNT_MASK) as u32;
-                    let succ = ((word & HALF_OPEN_COUNT_MASK) as u32).saturating_add(1);
-                    if (succ as u64) >= self.config.circuit_breaker.half_open_probe_count.max(1) {
+                    let (deadline, rem, prev_succ) = decode_half_open_word(word);
+                    if rem.saturating_add(prev_succ) < self.half_open_probes
+                        && is_half_open_expired(now_ms, deadline)
+                    {
+                        let open_word = encode_open_word(now_ms.saturating_add(self.window_ms));
+                        match self.circuit_word.0.compare_exchange_weak(
+                            word,
+                            open_word,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => return,
+                            Err(actual) => {
+                                word = actual;
+                                continue;
+                            }
+                        }
+                    }
+                    let succ = prev_succ.saturating_add(1);
+                    if succ >= self.half_open_probes {
                         self.clear_buckets();
                         match self.circuit_word.0.compare_exchange_weak(
                             word,
@@ -673,7 +874,7 @@ impl BackpressureController {
                             Err(actual) => word = actual,
                         }
                     } else {
-                        let next = encode_half_open_word(rem, succ);
+                        let next = encode_half_open_word(deadline, rem, succ);
                         match self.circuit_word.0.compare_exchange_weak(
                             word,
                             next,
@@ -686,6 +887,126 @@ impl BackpressureController {
                     }
                 }
                 _ => return,
+            }
+        }
+    }
+
+    #[inline]
+    fn record_permit_success(&self, is_priority: bool, probe_deadline: Option<u64>) {
+        if is_priority {
+            return;
+        }
+        let mut word = self.circuit_word.0.load(Ordering::Acquire);
+        if word == 0 {
+            let now_ms = self.coarse_elapsed_ms();
+            self.record_bucket_sample(now_ms, false);
+            return;
+        }
+        let now_ms = self.elapsed_ms();
+        self.record_bucket_sample(self.bucket_now_ms(now_ms), false);
+        let Some(expected_deadline) = probe_deadline else {
+            return;
+        };
+        loop {
+            if (word >> PHASE_SHIFT) != PHASE_HALF_OPEN {
+                return;
+            }
+            let (deadline, rem, prev_succ) = decode_half_open_word(word);
+            if deadline != expected_deadline {
+                return;
+            }
+            if rem.saturating_add(prev_succ) < self.half_open_probes
+                && is_half_open_expired(now_ms, deadline)
+            {
+                let open_word = encode_open_word(now_ms.saturating_add(self.window_ms));
+                match self.circuit_word.0.compare_exchange_weak(
+                    word,
+                    open_word,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => {
+                        word = actual;
+                        continue;
+                    }
+                }
+            }
+            let succ = prev_succ.saturating_add(1);
+            if succ >= self.half_open_probes {
+                self.clear_buckets();
+                match self.circuit_word.0.compare_exchange_weak(
+                    word,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => word = actual,
+                }
+            } else {
+                let next = encode_half_open_word(deadline, rem, succ);
+                match self.circuit_word.0.compare_exchange_weak(
+                    word,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => word = actual,
+                }
+            }
+        }
+    }
+
+    fn record_permit_failure(&self, is_priority: bool, probe_deadline: Option<u64>) {
+        if is_priority {
+            return;
+        }
+        let now_ms = self.elapsed_ms();
+        let bucket_now_ms = self.bucket_now_ms(now_ms);
+        self.record_bucket_sample(bucket_now_ms, true);
+
+        let mut word = self.circuit_word.0.load(Ordering::Acquire);
+        loop {
+            match word >> PHASE_SHIFT {
+                PHASE_HALF_OPEN => {
+                    let (deadline, _, _) = decode_half_open_word(word);
+                    if probe_deadline != Some(deadline) {
+                        return;
+                    }
+                    let open_word = encode_open_word(now_ms.saturating_add(self.window_ms));
+                    match self.circuit_word.0.compare_exchange_weak(
+                        word,
+                        open_word,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(actual) => word = actual,
+                    }
+                }
+                PHASE_OPEN => return,
+                _ => {
+                    let (total, failures) = self.sum_window_buckets(bucket_now_ms);
+                    if total < self.config.circuit_breaker.min_samples {
+                        return;
+                    }
+                    let rate = (failures as f64) / (total as f64);
+                    if rate < self.config.circuit_breaker.failure_rate_threshold {
+                        return;
+                    }
+                    let open_word = encode_open_word(now_ms.saturating_add(self.window_ms));
+                    match self.circuit_word.0.compare_exchange_weak(
+                        word,
+                        open_word,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(actual) => word = actual,
+                    }
+                }
             }
         }
     }
@@ -977,5 +1298,317 @@ mod tests {
         drop(next);
         assert_eq!(c.snapshot().in_flight, 0);
         assert_eq!(c.snapshot().queue_depth, 0);
+    }
+
+    #[tokio::test]
+    async fn half_open_saturated_queue_timeout_and_cancelled_do_not_leak_probes() {
+        let c = Arc::new(BackpressureController::new(BackpressureConfig {
+            max_in_flight: 1,
+            max_queue_depth: 1,
+            max_queue_time: Duration::from_millis(25),
+            circuit_breaker: CircuitBreakerConfig {
+                failure_rate_threshold: 0.5,
+                min_samples: 2,
+                window: Duration::from_millis(200),
+                half_open_probe_count: 2,
+            },
+            ..BackpressureConfig::default()
+        }));
+
+        let holder = c.try_acquire().await.expect("initial slot holder");
+        c.record_failure();
+        c.record_failure();
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Open);
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+        assert_eq!(c.snapshot().circuit_state, CircuitState::HalfOpen);
+
+        // Occupy the single queue slot, trigger Saturated on an overflow waiter, then cancel the waiter.
+        let ctrl = Arc::clone(&c);
+        let queued = tokio::spawn(async move { ctrl.try_acquire().await.map(|_| ()) });
+        while c.snapshot().queue_depth == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            c.try_acquire().await.unwrap_err(),
+            RejectionReason::Saturated
+        );
+        queued.abort();
+        let _ = queued.await;
+        assert_eq!(c.snapshot().queue_depth, 0);
+
+        // Trigger QueueTimeout while HalfOpen.
+        assert_eq!(
+            c.try_acquire().await.unwrap_err(),
+            RejectionReason::QueueTimeout
+        );
+
+        // Also verify max_queue_depth == 0 Saturated does not leak probes.
+        drop(holder);
+        let p1 = c
+            .try_acquire()
+            .await
+            .expect("probe 1 after queue rejections");
+        p1.record_success();
+        let p2 = c.try_acquire().await.expect("probe 2 closes circuit");
+        p2.record_success();
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Closed);
+
+        let no_queue = BackpressureController::new(BackpressureConfig {
+            max_in_flight: 1,
+            max_queue_depth: 0,
+            circuit_breaker: CircuitBreakerConfig {
+                failure_rate_threshold: 0.5,
+                min_samples: 2,
+                window: Duration::from_millis(200),
+                half_open_probe_count: 1,
+            },
+            ..BackpressureConfig::default()
+        });
+        let held = no_queue.try_acquire().await.expect("slot");
+        no_queue.record_failure();
+        no_queue.record_failure();
+        no_queue.advance_circuit_clock_for_test(Duration::from_millis(220));
+        assert_eq!(
+            no_queue.try_acquire().await.unwrap_err(),
+            RejectionReason::Saturated
+        );
+        drop(held);
+        let probe = no_queue
+            .try_acquire()
+            .await
+            .expect("probe still available after Saturated");
+        probe.record_success();
+        assert_eq!(no_queue.snapshot().circuit_state, CircuitState::Closed);
+    }
+
+    #[tokio::test]
+    async fn half_open_dropped_permit_refunds_probe_and_ignores_stale_cycle() {
+        let c = BackpressureController::new(cfg(4, 0));
+        for _ in 0..4 {
+            c.record_failure();
+        }
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+        assert_eq!(c.snapshot().circuit_state, CircuitState::HalfOpen);
+
+        // Dropping permits without recording an outcome must refund their probes.
+        for _ in 0..5 {
+            let p1 = c.try_acquire().await.expect("probe 1");
+            let p2 = c.try_acquire().await.expect("probe 2");
+            assert_eq!(
+                c.try_acquire().await.unwrap_err(),
+                RejectionReason::CircuitOpen
+            );
+            drop(p1);
+            drop(p2);
+        }
+
+        // Start cycle 1: hold stale_p1 across a failure + reopen + new HalfOpen cycle.
+        let stale_p1 = c.try_acquire().await.expect("cycle 1 probe 1");
+        let fail_p2 = c.try_acquire().await.expect("cycle 1 probe 2");
+        fail_p2.record_failure();
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Open);
+
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+        let c2_p1 = c.try_acquire().await.expect("cycle 2 probe 1");
+        let c2_p2 = c.try_acquire().await.expect("cycle 2 probe 2");
+        assert_eq!(
+            c.try_acquire().await.unwrap_err(),
+            RejectionReason::CircuitOpen
+        );
+
+        // Dropping stale_p1 from cycle 1 must not add an extra probe slot to cycle 2.
+        drop(stale_p1);
+        assert_eq!(
+            c.try_acquire().await.unwrap_err(),
+            RejectionReason::CircuitOpen
+        );
+
+        c2_p1.record_success();
+        c2_p2.record_success();
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Closed);
+    }
+
+    #[tokio::test]
+    async fn half_open_expiry_reopens_stalled_probes_without_flapping_idle_state() {
+        let c = BackpressureController::new(cfg(8, 0));
+        for _ in 0..4 {
+            c.record_failure();
+        }
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+        assert_eq!(c.snapshot().circuit_state, CircuitState::HalfOpen);
+
+        // Idle HalfOpen (no probes consumed yet) stays HalfOpen across long quiet periods.
+        c.advance_circuit_clock_for_test(Duration::from_millis(1000));
+        assert_eq!(c.snapshot().circuit_state, CircuitState::HalfOpen);
+
+        // Consume both probes and hold them without recording outcomes until the HalfOpen window expires.
+        let stalled_1 = c.try_acquire().await.expect("stalled probe 1");
+        let stalled_2 = c.try_acquire().await.expect("stalled probe 2");
+        assert_eq!(
+            c.try_acquire().await.unwrap_err(),
+            RejectionReason::CircuitOpen
+        );
+
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Open);
+        assert_eq!(
+            c.try_acquire().await.unwrap_err(),
+            RejectionReason::CircuitOpen
+        );
+
+        // After the new Open cooldown elapses, fresh probes can close the circuit.
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+        let fresh_1 = c.try_acquire().await.expect("fresh probe 1");
+        let fresh_2 = c.try_acquire().await.expect("fresh probe 2");
+        fresh_1.record_success();
+        fresh_2.record_success();
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Closed);
+
+        drop(stalled_1);
+        drop(stalled_2);
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Closed);
+        assert_eq!(c.snapshot().in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn half_open_low_rps_sequential_probes_close_and_partial_stall_reopens() {
+        let c = BackpressureController::new(cfg(4, 0));
+        for _ in 0..4 {
+            c.record_failure();
+        }
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+        assert_eq!(c.snapshot().circuit_state, CircuitState::HalfOpen);
+
+        // First probe completes cleanly; a long quiet gap (> window) before the second probe must
+        // not reopen the circuit because zero probes are in flight.
+        let p1 = c.try_acquire().await.expect("probe 1");
+        p1.record_success();
+        c.advance_circuit_clock_for_test(Duration::from_millis(500));
+        assert_eq!(c.snapshot().circuit_state, CircuitState::HalfOpen);
+
+        let p2 = c.try_acquire().await.expect("probe 2 after quiet gap");
+        p2.record_success();
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Closed);
+
+        // Now verify partial progress with one stalled probe still expires and reopens.
+        for _ in 0..4 {
+            c.record_failure();
+        }
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+        let ok_probe = c.try_acquire().await.expect("ok probe");
+        let stalled_probe = c.try_acquire().await.expect("stalled probe");
+        ok_probe.record_success();
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Open);
+        drop(stalled_probe);
+    }
+
+    #[tokio::test]
+    async fn priority_and_stale_permits_do_not_mutate_newer_half_open_cycle() {
+        let c = BackpressureController::new(cfg(8, 0));
+        let pre_outage = c.try_acquire().await.expect("pre-outage closed permit");
+        for _ in 0..4 {
+            c.record_failure();
+        }
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+        assert_eq!(c.snapshot().circuit_state, CircuitState::HalfOpen);
+
+        // Priority routes bypass circuit admission and must not advance or reopen HalfOpen.
+        let prio1 = c.try_acquire_for_path("/healthz").await.expect("priority");
+        prio1.record_success();
+        let prio2 = c.try_acquire_for_path("/healthz").await.expect("priority");
+        prio2.record_success();
+        assert_eq!(c.snapshot().circuit_state, CircuitState::HalfOpen);
+
+        // A pre-outage Closed permit finishing during HalfOpen must not reopen or close it.
+        pre_outage.record_failure();
+        assert_eq!(c.snapshot().circuit_state, CircuitState::HalfOpen);
+
+        // Hold stale_p1 across cycle 1 failure -> Open -> cycle 2 HalfOpen.
+        let stale_p1 = c.try_acquire().await.expect("cycle 1 probe 1");
+        let fail_p2 = c.try_acquire().await.expect("cycle 1 probe 2");
+        fail_p2.record_failure();
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Open);
+
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+        let c2_p1 = c.try_acquire().await.expect("cycle 2 probe 1");
+        stale_p1.record_failure();
+        assert_eq!(c.snapshot().circuit_state, CircuitState::HalfOpen);
+
+        let c2_p2 = c.try_acquire().await.expect("cycle 2 probe 2");
+        c2_p1.record_success();
+        c2_p2.record_success();
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Closed);
+    }
+
+    #[tokio::test]
+    async fn half_open_deadline_handles_38_bit_wrap_around() {
+        let c = BackpressureController::new(cfg(4, 0));
+        for _ in 0..4 {
+            c.record_failure();
+        }
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Open);
+        // Advance clock to just below the 38-bit boundary so HalfOpen's deadline wraps past 2^38.
+        c.advance_circuit_clock_for_test(Duration::from_millis(HALF_OPEN_DEADLINE_MASK - 50));
+        let stalled = c.try_acquire().await.expect("probe across wrap");
+        assert_eq!(c.snapshot().circuit_state, CircuitState::HalfOpen);
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Open);
+        drop(stalled);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn half_open_multithreaded_contention_and_queued_wakeup_cascade() {
+        use tokio::sync::Barrier;
+
+        let c = Arc::new(BackpressureController::new(BackpressureConfig {
+            max_in_flight: 2,
+            max_queue_depth: 16,
+            max_queue_time: Duration::from_millis(500),
+            circuit_breaker: CircuitBreakerConfig {
+                failure_rate_threshold: 0.5,
+                min_samples: 4,
+                window: Duration::from_millis(200),
+                half_open_probe_count: 2,
+            },
+            ..BackpressureConfig::default()
+        }));
+
+        for _ in 0..4 {
+            c.record_failure();
+        }
+        c.advance_circuit_clock_for_test(Duration::from_millis(220));
+
+        // Contend with 16 tasks dropping HalfOpen permits without recording outcomes.
+        let barrier = Arc::new(Barrier::new(16));
+        let mut handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let ctrl = Arc::clone(&c);
+            let bar = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                bar.wait().await;
+                if let Ok(permit) = ctrl.try_acquire().await {
+                    tokio::task::yield_now().await;
+                    drop(permit);
+                }
+            }));
+        }
+        for h in handles {
+            h.await.expect("task should not panic");
+        }
+        assert_eq!(c.snapshot().in_flight, 0);
+        assert_eq!(c.snapshot().queue_depth, 0);
+        assert_eq!(c.snapshot().circuit_state, CircuitState::HalfOpen);
+
+        // Queued waiter waking when probes are exhausted drops its slot and cascades wakeups.
+        let p1 = c.try_acquire().await.expect("probe 1");
+        let p2 = c.try_acquire().await.expect("probe 2");
+        let ctrl = Arc::clone(&c);
+        let waiter = tokio::spawn(async move { ctrl.try_acquire().await.map(|_| ()) });
+        // CircuitOpen fast-rejects without queuing when rem == 0.
+        assert_eq!(waiter.await.unwrap(), Err(RejectionReason::CircuitOpen));
+        p1.record_success();
+        p2.record_success();
+        assert_eq!(c.snapshot().circuit_state, CircuitState::Closed);
     }
 }
