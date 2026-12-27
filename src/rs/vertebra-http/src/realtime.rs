@@ -523,6 +523,16 @@ pub(crate) async fn dispatch_op(
     }
 }
 
+fn backpressure_rejection(reason: crate::backpressure::RejectionReason) -> HttpResponse {
+    let status = StatusCode::from_u16(reason.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    Response::builder()
+        .status(status)
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+        .header(header::RETRY_AFTER, HeaderValue::from_static("1"))
+        .body(full_body(Bytes::new()))
+        .unwrap_or_else(|_| rejection(status))
+}
+
 fn rejection(status: StatusCode) -> HttpResponse {
     Response::builder()
         .status(status)
@@ -760,10 +770,10 @@ pub async fn handle_realtime_upgrade(
         Err(status) => return rejection(status),
     };
 
-    let _handshake_permit = if let Some(controller) = state.dispatcher.backpressure() {
+    let handshake_permit = if let Some(controller) = state.dispatcher.backpressure() {
         match controller.try_acquire_for_path(parts.uri.path()).await {
             Ok(permit) => Some(permit),
-            Err(_) => return rejection(StatusCode::SERVICE_UNAVAILABLE),
+            Err(reason) => return backpressure_rejection(reason),
         }
     } else {
         None
@@ -771,7 +781,7 @@ pub async fn handle_realtime_upgrade(
     let stream_guard = if let Some(controller) = state.dispatcher.backpressure() {
         match controller.acquire_stream() {
             Ok(guard) => Some(guard),
-            Err(_) => return rejection(StatusCode::SERVICE_UNAVAILABLE),
+            Err(reason) => return backpressure_rejection(reason),
         }
     } else {
         None
@@ -816,12 +826,27 @@ pub async fn handle_realtime_upgrade(
         Err(OpError::Timeout) => Err(StatusCode::GATEWAY_TIMEOUT),
     };
     let accepted = match accepted {
-        Ok(accepted) if accepted.expires_at_ms > unix_now_ms() => accepted,
+        Ok(accepted) if accepted.expires_at_ms > unix_now_ms() => {
+            if let Some(permit) = handshake_permit {
+                permit.record_success();
+            }
+            accepted
+        }
         Ok(_) => {
+            if let Some(permit) = handshake_permit {
+                permit.record_success();
+            }
             channel.close(CLOSE_POLICY).await;
             return rejection(StatusCode::UNAUTHORIZED);
         }
         Err(status) => {
+            if let Some(permit) = handshake_permit {
+                if status.is_server_error() {
+                    permit.record_failure();
+                } else {
+                    permit.record_success();
+                }
+            }
             if status == StatusCode::BAD_GATEWAY {
                 channel.close(CLOSE_POLICY).await;
             }

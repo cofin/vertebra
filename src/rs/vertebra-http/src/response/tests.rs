@@ -2044,3 +2044,257 @@ async fn build_response_with_offloads_preserves_inline_frame_receiver_without_ch
     );
     assert_eq!(collected.to_bytes(), Bytes::from_static(b"chunk-a"));
 }
+
+#[tokio::test]
+async fn half_open_circuit_does_not_wedge_on_404_405_sse_ws_or_cancelled_requests() {
+    use crate::backpressure::{CircuitBreakerConfig, CircuitState};
+
+    let mut table = RouteTable::new();
+    table.insert("GET", "/ok");
+    let router = Router::from_table(table).unwrap();
+    let (mut dispatcher, _batch_rx) = Dispatcher::new_direct(16);
+    dispatcher = dispatcher.with_backpressure(BackpressureConfig {
+        max_in_flight: 8,
+        max_queue_depth: 4,
+        max_queue_time: Duration::from_millis(50),
+        circuit_breaker: CircuitBreakerConfig {
+            failure_rate_threshold: 0.5,
+            min_samples: 4,
+            window: Duration::from_millis(200),
+            half_open_probe_count: 2,
+        },
+        ..BackpressureConfig::default()
+    });
+    let cfg = ServerConfig {
+        enable_public_realtime: true,
+        ..ServerConfig::default()
+    };
+    let (collector_tx, mut collector_rx) = mpsc::channel(16);
+    let state = Arc::new(ServerState::new(
+        Arc::new(router),
+        Arc::new(dispatcher),
+        Arc::new(cfg),
+        vec![collector_tx],
+    ));
+    let bp = state
+        .dispatcher
+        .backpressure()
+        .expect("backpressure configured");
+
+    // Trip the circuit open, then advance past cooldown into HalfOpen.
+    for _ in 0..4 {
+        bp.record_failure();
+    }
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::Open);
+    bp.advance_circuit_clock_for_test(Duration::from_millis(220));
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::HalfOpen);
+
+    // Paths that acquire a permit without recording a routed outcome must refund their probes.
+    for _ in 0..4 {
+        let not_found = handle_buffered(
+            Request::get("/missing").body(Bytes::new()).unwrap(),
+            Arc::clone(&state),
+        )
+        .await
+        .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        let method_not_allowed = handle_buffered(
+            Request::post("/ok").body(Bytes::new()).unwrap(),
+            Arc::clone(&state),
+        )
+        .await
+        .unwrap();
+        assert_eq!(method_not_allowed.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let sse = handle_buffered(
+            Request::get("/__vertebra/sse/news")
+                .body(Bytes::new())
+                .unwrap(),
+            Arc::clone(&state),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sse.status(), StatusCode::OK);
+        drop(sse);
+
+        let ws_upgrade_no_socket = handle_buffered(
+            Request::get("/__vertebra/ws/chat")
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::SEC_WEBSOCKET_VERSION, "13")
+                .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Bytes::new())
+                .unwrap(),
+            Arc::clone(&state),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ws_upgrade_no_socket.status(), StatusCode::UPGRADE_REQUIRED);
+    }
+
+    // Cancelled routed requests dropped while awaiting a worker reply must also refund probes.
+    for _ in 0..3 {
+        let task = tokio::spawn(handle_buffered(
+            Request::get("/ok").body(Bytes::new()).unwrap(),
+            Arc::clone(&state),
+        ));
+        let pending = collector_rx.recv().await.expect("routed pending request");
+        task.abort();
+        let _ = task.await;
+        drop(pending);
+    }
+
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::HalfOpen);
+
+    // Two routed 200 responses must now be admitted and close the circuit cleanly.
+    for _ in 0..2 {
+        let task = tokio::spawn(handle_buffered(
+            Request::get("/ok").body(Bytes::new()).unwrap(),
+            Arc::clone(&state),
+        ));
+        let pending = collector_rx.recv().await.expect("probe reached worker");
+        pending
+            .reply
+            .send(PendingResponse::unary(
+                200,
+                Bytes::new(),
+                Bytes::from_static(b"ok"),
+            ))
+            .unwrap();
+        let resp = task.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::Closed);
+}
+
+#[tokio::test]
+async fn realtime_and_asgi_ws_return_429_when_circuit_is_open() {
+    use crate::asgi_ws::handle_asgi_websocket_upgrade;
+    use crate::backpressure::{CircuitBreakerConfig, CircuitState};
+    use crate::config::RealtimeMountConfig;
+    use crate::realtime::{GrantStore, LocalGrantTable, RealtimeIngress, handle_realtime_upgrade};
+
+    let mut table = RouteTable::new();
+    table.insert("GET", "/ws/echo");
+    let router = Router::from_table(table).unwrap();
+    let (mut dispatcher, _batch_rx) = Dispatcher::new_direct(16);
+    dispatcher = dispatcher.with_backpressure(BackpressureConfig {
+        circuit_breaker: CircuitBreakerConfig {
+            failure_rate_threshold: 0.5,
+            min_samples: 2,
+            window: Duration::from_secs(10),
+            half_open_probe_count: 1,
+        },
+        ..BackpressureConfig::default()
+    });
+    let rt_cfg = RealtimeMountConfig {
+        path_prefix: "/rt".to_owned(),
+        socket_credentials: true,
+        allow_insecure_loopback: true,
+        ..RealtimeMountConfig::default()
+    };
+    let realtime = Arc::new(RealtimeIngress::new(
+        std::slice::from_ref(&rt_cfg),
+        Arc::new(GrantStore::Local(LocalGrantTable::new(8))),
+    ));
+    let cfg = ServerConfig {
+        realtime_mounts: vec![rt_cfg],
+        ..ServerConfig::default()
+    };
+    let (collector_tx, _collector_rx) = mpsc::channel(4);
+    let state = Arc::new(
+        ServerState::new(
+            Arc::new(router),
+            Arc::new(dispatcher),
+            Arc::new(cfg),
+            vec![collector_tx],
+        )
+        .with_realtime(realtime),
+    );
+    let bp = state
+        .dispatcher
+        .backpressure()
+        .expect("backpressure configured");
+    bp.record_failure();
+    bp.record_failure();
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::Open);
+
+    let mut rt_req = Request::get("/rt/demo")
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::AUTHORIZATION, "Bearer demo-token")
+        .body(Bytes::new())
+        .unwrap();
+    let rt_upgrade = hyper::upgrade::on(&mut rt_req);
+    let (rt_parts, _) = rt_req.into_parts();
+    let rt_mount = state
+        .realtime
+        .as_ref()
+        .and_then(|rt| rt.match_mount("/rt/demo"))
+        .expect("realtime mount matched")
+        .0;
+    let rt_resp = handle_realtime_upgrade(
+        &rt_parts,
+        Some(rt_upgrade),
+        std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+        false,
+        rt_mount,
+        "demo",
+        &state,
+    )
+    .await;
+    assert_eq!(rt_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(rt_resp.headers()[header::RETRY_AFTER], "1");
+
+    let mut asgi_req = Request::get("/ws/echo")
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .body(Bytes::new())
+        .unwrap();
+    let asgi_upgrade = hyper::upgrade::on(&mut asgi_req);
+    let (asgi_parts, _) = asgi_req.into_parts();
+    let asgi_resp = handle_asgi_websocket_upgrade(
+        &asgi_parts,
+        Some(asgi_upgrade),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
+        false,
+        false,
+        &state,
+    )
+    .await;
+    assert_eq!(asgi_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(asgi_resp.headers()[header::RETRY_AFTER], "1");
+
+    // HalfOpen worker failure in ASGI WS reopens the circuit; cancelled handshake refunds probe.
+    bp.advance_circuit_clock_for_test(Duration::from_secs(11));
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::HalfOpen);
+
+    let mut asgi_fail_req = Request::get("/ws/echo")
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .body(Bytes::new())
+        .unwrap();
+    let asgi_fail_upgrade = hyper::upgrade::on(&mut asgi_fail_req);
+    let (asgi_fail_parts, _) = asgi_fail_req.into_parts();
+    // Direct dispatcher has no worker draining batch_rx -> Unavailable -> records failure -> Open.
+    drop(_batch_rx);
+    let fail_resp = handle_asgi_websocket_upgrade(
+        &asgi_fail_parts,
+        Some(asgi_fail_upgrade),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
+        false,
+        false,
+        &state,
+    )
+    .await;
+    assert_eq!(fail_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::Open);
+}

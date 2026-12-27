@@ -182,6 +182,20 @@ fn decode_reject_headers(headers_raw: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
+fn backpressure_status(reason: crate::backpressure::RejectionReason) -> HttpResponse {
+    let status = StatusCode::from_u16(reason.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let message = match reason {
+        crate::backpressure::RejectionReason::CircuitOpen => "Too Many Requests",
+        _ => "Service Unavailable",
+    };
+    Response::builder()
+        .status(status)
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+        .header(header::RETRY_AFTER, HeaderValue::from_static("1"))
+        .body(full_body(Bytes::from_static(message.as_bytes())))
+        .unwrap_or_else(|_| plain_status(status, message))
+}
+
 fn plain_status(status: StatusCode, msg: &'static str) -> HttpResponse {
     Response::builder()
         .status(status)
@@ -419,10 +433,10 @@ pub async fn handle_asgi_websocket_upgrade(
     };
 
     let req_path = parts.uri.path();
-    let _handshake_permit = if let Some(controller) = state.dispatcher.backpressure() {
+    let handshake_permit = if let Some(controller) = state.dispatcher.backpressure() {
         match controller.try_acquire_for_path(req_path).await {
             Ok(permit) => Some(permit),
-            Err(_) => return plain_status(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable"),
+            Err(reason) => return backpressure_status(reason),
         }
     } else {
         None
@@ -430,7 +444,7 @@ pub async fn handle_asgi_websocket_upgrade(
     let stream_guard = if let Some(controller) = state.dispatcher.backpressure() {
         match controller.acquire_stream() {
             Ok(guard) => Some(guard),
-            Err(_) => return plain_status(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable"),
+            Err(reason) => return backpressure_status(reason),
         }
     } else {
         None
@@ -468,16 +482,32 @@ pub async fn handle_asgi_websocket_upgrade(
     let response = match reply {
         Ok(resp) => resp,
         Err(DispatchErr::Unavailable) => {
+            if let Some(permit) = handshake_permit {
+                permit.record_failure();
+            }
             return plain_status(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable");
         }
         Err(DispatchErr::Timeout) => {
+            if let Some(permit) = handshake_permit {
+                permit.record_failure();
+            }
             return plain_status(StatusCode::GATEWAY_TIMEOUT, "WebSocket handshake timeout");
         }
     };
 
     let Some(frame_receiver) = response.stream_rx else {
         if response.status == StatusCode::SWITCHING_PROTOCOLS.as_u16() {
+            if let Some(permit) = handshake_permit {
+                permit.record_failure();
+            }
             return plain_status(StatusCode::BAD_GATEWAY, "Invalid WebSocket accept response");
+        }
+        if let Some(permit) = handshake_permit {
+            if response.status >= 500 {
+                permit.record_failure();
+            } else {
+                permit.record_success();
+            }
         }
         let headers = decode_reject_headers(&response.headers_mp);
         return build_handshake_response(
@@ -493,6 +523,13 @@ pub async fn handle_asgi_websocket_upgrade(
     };
 
     if response.status != StatusCode::SWITCHING_PROTOCOLS.as_u16() {
+        if let Some(permit) = handshake_permit {
+            if response.status >= 500 {
+                permit.record_failure();
+            } else {
+                permit.record_success();
+            }
+        }
         drop(frame_receiver);
         let headers = decode_reject_headers(&response.headers_mp);
         return build_handshake_response(
@@ -505,6 +542,10 @@ pub async fn handle_asgi_websocket_upgrade(
             },
         )
         .map(Either::Left);
+    }
+
+    if let Some(permit) = handshake_permit {
+        permit.record_success();
     }
 
     let (subprotocol, accept_headers) = decode_accept_headers(&response.headers_mp);

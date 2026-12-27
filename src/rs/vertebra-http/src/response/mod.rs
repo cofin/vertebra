@@ -12,7 +12,7 @@ pub use crate::body::{FrameReceiver, HttpResponse, ResponseBody, full_body, stre
 pub use encode::{build_response, encode_header_map_compact, encode_response_headers};
 pub(crate) use zpages::CorrelationCancelGuard;
 
-use crate::backpressure::BackpressureController;
+use crate::backpressure::AdmissionPermit;
 use crate::batcher::{PendingRequest, PendingResponse, http_version_tag};
 use crate::config::AllowedHostDecision;
 use crate::discovery::DiscoveryOutcome;
@@ -248,7 +248,7 @@ async fn dispatch_routed_request(
     mut parts: http::request::Parts,
     body: RequestBodySource,
     routed: RoutedMeta,
-    bp: Option<&Arc<BackpressureController>>,
+    permit: Option<AdmissionPermit<'_>>,
     state: &ServerState,
 ) -> HttpResponse {
     let body_bytes = match body {
@@ -362,11 +362,11 @@ async fn dispatch_routed_request(
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "worker error")
         }
     };
-    if let Some(controller) = bp {
+    if let Some(permit) = permit {
         if hyper_resp.status().is_server_error() {
-            controller.record_failure();
+            permit.record_failure();
         } else {
-            controller.record_success();
+            permit.record_success();
         }
     }
     hyper_resp
@@ -456,7 +456,7 @@ async fn dispatch_request_inner(
             return resp;
         }
         DiscoveryOutcome::FallbackToWorker => {
-            let _permit = if let Some(controller) = bp {
+            let permit = if let Some(controller) = bp {
                 match controller.try_acquire_for_path(req_path).await {
                     Ok(permit) => Some(permit),
                     Err(reason) => return rejection_response(reason),
@@ -473,7 +473,7 @@ async fn dispatch_request_inner(
                 collector_shard,
                 secure,
             };
-            return dispatch_routed_request(parts, body, routed, bp, state).await;
+            return dispatch_routed_request(parts, body, routed, permit, state).await;
         }
         DiscoveryOutcome::Miss => {}
     }
@@ -511,7 +511,7 @@ async fn dispatch_request_inner(
         return resp;
     }
 
-    let _permit = if let Some(controller) = bp {
+    let permit = if let Some(controller) = bp {
         match controller.try_acquire_for_path(req_path).await {
             Ok(permit) => Some(permit),
             Err(reason) => return rejection_response(reason),
@@ -548,7 +548,7 @@ async fn dispatch_request_inner(
         collector_shard,
         secure,
     };
-    dispatch_routed_request(parts, body, routed, bp, state).await
+    dispatch_routed_request(parts, body, routed, permit, state).await
 }
 
 fn unauthorized_jwks_response(
