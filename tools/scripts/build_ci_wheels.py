@@ -213,7 +213,14 @@ def install_prebuilt_wheels(
     python_bin: Path | None = None,
     stage_editable: bool = True,
 ) -> list[Path]:
-    """Install selected prebuilt wheels into the active venv and stage native binaries into ``src/py/vertebra``."""
+    """Install selected prebuilt wheels into the active venv and expose live ``src/py/vertebra``.
+
+    When ``stage_editable`` is enabled, compiled native extensions and the bundled
+    server binary are extracted into ``src/py/vertebra``, the copied ``vertebra``
+    package directory is removed from the target environment's site-packages, and
+    a ``_vertebra_editable.pth`` entry points imports (including spawned
+    subprocesses without ``PYTHONPATH``) directly at ``src/py``.
+    """
     resolved_root = repo_root.resolve()
     target_python = Path(python_bin if python_bin is not None else sys.executable).absolute()
     wheel_paths = [_find_single_archive(wheel_dir, f"vertebra_{pkg}-*.whl") for pkg in packages]
@@ -247,8 +254,10 @@ def install_prebuilt_wheels(
             check=True,
         )
 
+    src_py = resolved_root / "src" / "py"
     if stage_editable:
-        stage_wheel_binaries(wheel_paths, resolved_root / "src" / "py" / "vertebra")
+        stage_wheel_binaries(wheel_paths, src_py / "vertebra")
+    _sync_editable_pth(target_python, src_py, enabled=stage_editable)
 
     return wheel_paths
 
@@ -452,6 +461,50 @@ def _run_vtb_smoke(repo_root: Path, core_wheel: Path, server_wheel: Path) -> Non
             cwd=repo_root,
             check=True,
         )
+
+
+def _sync_editable_pth(target_python: Path, src_py: Path, *, enabled: bool) -> None:
+    """Point ``target_python`` site-packages at ``src_py`` via ``_vertebra_editable.pth`` when enabled."""
+    probe = subprocess.run(
+        [
+            str(target_python),
+            "-c",
+            "import json, sysconfig; print(json.dumps([sysconfig.get_path('purelib'), sysconfig.get_path('platlib')]))",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    raw_dirs = json.loads(probe.stdout)
+    resolved_src = src_py.resolve()
+    site_dirs: list[Path] = []
+    seen: set[Path] = set()
+    for raw in raw_dirs:
+        if not raw:
+            continue
+        candidate = Path(raw).resolve()
+        if candidate == resolved_src or candidate in seen:
+            continue
+        seen.add(candidate)
+        site_dirs.append(candidate)
+
+    pth_name = "_vertebra_editable.pth"
+    for index, site_dir in enumerate(site_dirs):
+        pth_path = site_dir / pth_name
+        if not enabled:
+            if pth_path.exists() or pth_path.is_symlink():
+                pth_path.unlink()
+            continue
+        installed_pkg = site_dir / "vertebra"
+        if installed_pkg.is_symlink() or installed_pkg.is_file():
+            installed_pkg.unlink()
+        elif installed_pkg.is_dir():
+            shutil.rmtree(installed_pkg)
+        if index == 0:
+            site_dir.mkdir(parents=True, exist_ok=True)
+            pth_path.write_text(f"{resolved_src}\n", encoding="utf-8")
+        elif pth_path.exists() or pth_path.is_symlink():
+            pth_path.unlink()
 
 
 def _parse_args(argv: "Sequence[str] | None" = None) -> argparse.Namespace:
