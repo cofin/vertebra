@@ -59,6 +59,8 @@ jobs:
               - 'src/rs/vertebra-*/pyproject.toml'
               - 'src/rs/vertebra-*/**'
               - '!src/rs/vertebra-test-support/**'
+              - 'src/py/vertebra/build/packaging/**'
+              - 'src/py/vertebra/cli/build.py'
               - 'tools/scripts/*wheel*.py'
               - 'tools/scripts/build_server_binary.py'
               - 'tools/scripts/build_ci_wheels.py'
@@ -436,7 +438,7 @@ jobs:
           path: |
             dist/wheels
             dist/sdist
-          key: dev-wheels-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'src/rs/**/*.rs', 'src/rs/**/Cargo.toml', 'src/rs/**/pyproject.toml', 'src/rs/Cargo.lock', '!src/rs/vertebra-test-support/**', 'tools/scripts/build_ci_wheels.py', 'tools/scripts/build_server_binary.py', '.github/actions/setup-rust-build/action.yml', 'rust-toolchain*', 'src/rs/rust-toolchain*') }}
+          key: dev-wheels-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'src/rs/**/*.rs', 'src/rs/**/Cargo.toml', 'src/rs/**/pyproject.toml', 'src/rs/Cargo.lock', '!src/rs/vertebra-test-support/**', 'src/py/vertebra/build/packaging/**', 'src/py/vertebra/cli/build.py', 'tools/scripts/build_ci_wheels.py', 'tools/scripts/build_server_binary.py', '.github/actions/setup-rust-build/action.yml', 'rust-toolchain*', 'src/rs/rust-toolchain*') }}
       - uses: $/.github/actions/setup-rust-build
         if: steps.wheels-cache.outputs.cache-hit != 'true'
         with:
@@ -740,7 +742,7 @@ jobs:
 
   verify-wheels:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     needs: [changes, build-native-canary, canary-python]
     if: >-
       !cancelled() &&
@@ -782,6 +784,58 @@ jobs:
         run: uv sync --frozen --no-install-local --no-dev --group build
       - name: Verify prebuilt wheels, sdists, linkage, isolation, and vtb smoke
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist
+      - name: Smoke test onefile executable with bundled bun and node
+        run: |
+          set -euo pipefail
+          version=$(uv run --no-project --python 3.14 python -c "from pathlib import Path; print(next(Path('dist/wheels').glob('vertebra_core-*.whl')).name.split('-')[1])")
+          uv venv --managed-python --python 3.14 "$RUNNER_TEMP/onefile-smoke-venv"
+          smoke_py="$RUNNER_TEMP/onefile-smoke-venv/bin/python"
+          smoke_vtb="$RUNNER_TEMP/onefile-smoke-venv/bin/vtb"
+          uv pip install --python "$smoke_py" --no-index --no-deps --find-links "$GITHUB_WORKSPACE/dist/wheels" vertebra-core vertebra-server
+          uv pip install --python "$smoke_py" --find-links "$GITHUB_WORKSPACE/dist/wheels" "vertebra-server[pack]==$version"
+          app_dir="$RUNNER_TEMP/onefile-smoke-app"
+          rm -rf "$app_dir"
+          mkdir -p "$app_dir"
+          cat > "$app_dir/pyproject.toml" <<'EOF'
+          [project]
+          name = "onefile-smoke"
+          version = "0.1.0"
+          EOF
+          cat > "$app_dir/app.py" <<'EOF'
+          import os
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+
+          def main() -> int:
+              bundle_root = Path(os.environ["VERTEBRA_APP_ROOT"]).parent.resolve()
+              runtimes_dir = bundle_root / "runtimes"
+              for name in ("bun", "node"):
+                  found = shutil.which(name)
+                  if not found:
+                      sys.stderr.write(f"missing {name} on PATH\n")
+                      return 1
+                  resolved = Path(found).resolve()
+                  if not resolved.is_relative_to(runtimes_dir):
+                      sys.stderr.write(f"{name} resolved outside bundle: {resolved}\n")
+                      return 1
+                  version_out = subprocess.check_output([str(resolved), "--version"], text=True).strip()
+                  sys.stdout.write(f"{name}={resolved} ({version_out})\n")
+              return 0
+          EOF
+          "$smoke_vtb" build \
+            --project-dir "$app_dir" \
+            --onefile \
+            --python-version 3.14 \
+            --entrypoint app:main \
+            --entry-kind command \
+            --runtime bun \
+            --runtime node \
+            --cache-dir "$RUNNER_TEMP/vacpack-cache" \
+            --output "$RUNNER_TEMP/onefile-smoke-bin"
+          env -i HOME="$HOME" "$RUNNER_TEMP/onefile-smoke-bin"
 
   test-rust:
     runs-on: ubuntu-latest

@@ -8,7 +8,7 @@ on:
       include_macos_x86_64:
         description: Also build macOS x86_64 (Intel) wheels alongside arm64
         type: boolean
-        default: false
+        default: true
       publish_release_tag:
         description: Optional existing GitHub Release tag (e.g. v0.12.0) to publish directly to PyPI without rebuilding
         type: string
@@ -135,7 +135,7 @@ jobs:
           if-no-files-found: error
 
   build_core_canary:
-    name: Build core and server canary on ${{ matrix.platform.os }} (${{ matrix.platform.arch }})
+    name: Build core and server canary on ${{ matrix.platform.os }} (${{ matrix.platform.arch }}, ${{ matrix.platform.libc }})
     needs: [validate_release_manifest, build_ts]
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 90
@@ -145,22 +145,35 @@ jobs:
         platform:
           - os: ubuntu-latest
             arch: x86_64
+            libc: manylinux
+          - os: ubuntu-latest
+            arch: x86_64
+            libc: musllinux
           - os: ubuntu-24.04-arm
             arch: aarch64
+            libc: manylinux
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            libc: musllinux
           - os: macos-latest
             arch: arm64
+            libc: default
           - os: windows-latest
             arch: AMD64
+            libc: default
+          - os: windows-11-arm
+            arch: ARM64
+            libc: default
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
       CIBW_BUILD: "cp312-* cp313-* cp314-* cp314t-* cp315-* cp315t-*"
-      CIBW_SKIP: "*-musllinux_*"
-      CIBW_ARCHS_MACOS: ${{ inputs.include_macos_x86_64 && 'x86_64 arm64' || 'arm64' }}
+      CIBW_SKIP: ${{ matrix.platform.libc == 'musllinux' && '*-manylinux_*' || (matrix.platform.libc == 'manylinux' && '*-musllinux_*' || '') }}
+      CIBW_ARCHS_MACOS: ${{ (github.event_name != 'workflow_dispatch' || inputs.include_macos_x86_64) && 'x86_64 arm64' || 'arm64' }}
       CIBW_ARCHS_LINUX: ${{ matrix.platform.arch }}
       CIBW_ARCHS_WINDOWS: ${{ matrix.platform.arch }}
-      CIBW_BEFORE_ALL_LINUX: "([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)"
-      CIBW_ENVIRONMENT_LINUX: 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"'
+      CIBW_BEFORE_ALL_LINUX: "if [ -e /etc/alpine-release ]; then apk add --no-cache cmake perl linux-headers; fi && ([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)"
+      CIBW_ENVIRONMENT_LINUX: ${{ matrix.platform.libc == 'musllinux' && 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0" RUSTFLAGS="-C target-feature=-crt-static"' || 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"' }}
       CIBW_ENVIRONMENT_PASS_LINUX: "RUSTC_WRAPPER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_GCS_BUCKET SCCACHE_GCS_KEY_PREFIX SCCACHE_GCS_RW_MODE"
     steps:
       - uses: actions/checkout@v7
@@ -175,7 +188,7 @@ jobs:
       - name: Setup Rust and registry cache
         uses: $/.github/actions/setup-rust-build
         with:
-          targets: ${{ runner.os == 'macOS' && (inputs.include_macos_x86_64 && 'x86_64-apple-darwin,aarch64-apple-darwin' || 'aarch64-apple-darwin') || '' }}
+          targets: ${{ runner.os == 'macOS' && ((github.event_name != 'workflow_dispatch' || inputs.include_macos_x86_64) && 'x86_64-apple-darwin,aarch64-apple-darwin' || 'aarch64-apple-darwin') || '' }}
           shared-key: "vertebra-release-registry"
           cache-targets: "false"
           save-cache: "true"
@@ -205,24 +218,26 @@ jobs:
 
       - name: Prepare Linux container build cache directories
         if: runner.os == 'Linux'
+        env:
+          TARGET_LIBC: ${{ matrix.platform.libc }}
         run: |
           mkdir -p \
             "$RUNNER_TEMP/cibw-cargo/registry" \
             "$RUNNER_TEMP/cibw-cargo/git" \
-            "$RUNNER_TEMP/cibw-cargo/bin" \
-            "$RUNNER_TEMP/cibw-rustup" \
-            "$RUNNER_TEMP/cibw-target" \
-            "$RUNNER_TEMP/cibw-bin"
+            "$RUNNER_TEMP/cibw-${TARGET_LIBC}/bin" \
+            "$RUNNER_TEMP/cibw-${TARGET_LIBC}/rustup" \
+            "$RUNNER_TEMP/cibw-${TARGET_LIBC}/target" \
+            "$RUNNER_TEMP/cibw-${TARGET_LIBC}/tools"
           if [ -n "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
             sccache_bin="$(command -v sccache)"
             if ! ldd "$sccache_bin" 2>&1 | grep -q 'libc.so'; then
-              cp "$sccache_bin" "$RUNNER_TEMP/cibw-bin/sccache"
-              chmod +x "$RUNNER_TEMP/cibw-bin/sccache"
+              cp "$sccache_bin" "$RUNNER_TEMP/cibw-${TARGET_LIBC}/tools/sccache"
+              chmod +x "$RUNNER_TEMP/cibw-${TARGET_LIBC}/tools/sccache"
             else
               echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
             fi
           fi
-          echo "CIBW_CONTAINER_ENGINE_LINUX=docker; create_args: -v ${RUNNER_TEMP}/cibw-cargo/registry:/root/.cargo/registry -v ${RUNNER_TEMP}/cibw-cargo/git:/root/.cargo/git -v ${RUNNER_TEMP}/cibw-cargo/bin:/root/.cargo/bin -v ${RUNNER_TEMP}/cibw-rustup:/root/.rustup -v ${RUNNER_TEMP}/cibw-target:/tmp/cibw-target -v ${RUNNER_TEMP}/cibw-bin:/tmp/cibw-bin" >> "$GITHUB_ENV"
+          echo "CIBW_CONTAINER_ENGINE_LINUX=docker; create_args: -v ${RUNNER_TEMP}/cibw-cargo/registry:/root/.cargo/registry -v ${RUNNER_TEMP}/cibw-cargo/git:/root/.cargo/git -v ${RUNNER_TEMP}/cibw-${TARGET_LIBC}/bin:/root/.cargo/bin -v ${RUNNER_TEMP}/cibw-${TARGET_LIBC}/rustup:/root/.rustup -v ${RUNNER_TEMP}/cibw-${TARGET_LIBC}/target:/tmp/cibw-target -v ${RUNNER_TEMP}/cibw-${TARGET_LIBC}/tools:/tmp/cibw-bin" >> "$GITHUB_ENV"
 
       - name: Install uv
         uses: $/.github/actions/setup-python-env
@@ -250,7 +265,8 @@ jobs:
           output-dir: wheelhouse
         env:
           CIBW_BEFORE_ALL_LINUX: >-
-            ([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)
+            (if [ -e /etc/alpine-release ]; then apk add --no-cache cmake perl linux-headers; fi)
+            && ([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)
             && (command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh)
             && uv python install 3.12 3.13 3.14 3.14t 3.15 3.15t
           CIBW_BEFORE_BUILD_LINUX: "python {project}/tools/scripts/build_server_binary.py link-build-python /tmp/cibw-shared-py --repo-root {project}"
@@ -265,13 +281,13 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: cibw-wheels-${{ matrix.platform.os }}-core-server
+          name: cibw-wheels-${{ matrix.platform.os }}-${{ matrix.platform.libc }}-core-server
           path: ./wheelhouse/*.whl
           retention-days: 7
           if-no-files-found: error
 
   build_wheels:
-    name: Build ${{ matrix.group.name }} on ${{ matrix.platform.os }} (${{ matrix.platform.arch }})
+    name: Build ${{ matrix.group.name }} on ${{ matrix.platform.os }} (${{ matrix.platform.arch }}, ${{ matrix.platform.libc }})
     needs: [validate_release_manifest, build_core_canary]
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 150
@@ -281,12 +297,25 @@ jobs:
         platform:
           - os: ubuntu-latest
             arch: x86_64
+            libc: manylinux
+          - os: ubuntu-latest
+            arch: x86_64
+            libc: musllinux
           - os: ubuntu-24.04-arm
             arch: aarch64
+            libc: manylinux
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            libc: musllinux
           - os: macos-latest
             arch: arm64
+            libc: default
           - os: windows-latest
             arch: AMD64
+            libc: default
+          - os: windows-11-arm
+            arch: ARM64
+            libc: default
         group:
           - name: duckdb
             check_windows_postgres: false
@@ -378,16 +407,53 @@ jobs:
             p4_path: src/rs/vertebra-storage
             p4_module: vertebra.storage._native
             p4_exports: SyncObjectStore AsyncObjectStore
+        exclude:
+          - platform:
+              os: ubuntu-latest
+              arch: x86_64
+              libc: musllinux
+            group:
+              name: duckdb
+          - platform:
+              os: ubuntu-latest
+              arch: x86_64
+              libc: musllinux
+            group:
+              name: sql-enterprise
+          - platform:
+              os: ubuntu-24.04-arm
+              arch: aarch64
+              libc: musllinux
+            group:
+              name: duckdb
+          - platform:
+              os: ubuntu-24.04-arm
+              arch: aarch64
+              libc: musllinux
+            group:
+              name: sql-enterprise
+          - platform:
+              os: windows-11-arm
+              arch: ARM64
+              libc: default
+            group:
+              name: duckdb
+          - platform:
+              os: windows-11-arm
+              arch: ARM64
+              libc: default
+            group:
+              name: sql-enterprise
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
       CIBW_BUILD: "cp312-* cp313-* cp314-* cp314t-* cp315-* cp315t-*"
-      CIBW_SKIP: "*-musllinux_*"
-      CIBW_ARCHS_MACOS: ${{ inputs.include_macos_x86_64 && 'x86_64 arm64' || 'arm64' }}
+      CIBW_SKIP: ${{ matrix.platform.libc == 'musllinux' && '*-manylinux_*' || (matrix.platform.libc == 'manylinux' && '*-musllinux_*' || '') }}
+      CIBW_ARCHS_MACOS: ${{ (github.event_name != 'workflow_dispatch' || inputs.include_macos_x86_64) && 'x86_64 arm64' || 'arm64' }}
       CIBW_ARCHS_LINUX: ${{ matrix.platform.arch }}
       CIBW_ARCHS_WINDOWS: ${{ matrix.platform.arch }}
-      CIBW_BEFORE_ALL_LINUX: "([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)"
-      CIBW_ENVIRONMENT_LINUX: 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"'
+      CIBW_BEFORE_ALL_LINUX: "if [ -e /etc/alpine-release ]; then apk add --no-cache cmake perl linux-headers; fi && ([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)"
+      CIBW_ENVIRONMENT_LINUX: ${{ matrix.platform.libc == 'musllinux' && 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0" RUSTFLAGS="-C target-feature=-crt-static"' || 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"' }}
       CIBW_ENVIRONMENT_PASS_LINUX: "RUSTC_WRAPPER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_GCS_BUCKET SCCACHE_GCS_KEY_PREFIX SCCACHE_GCS_RW_MODE"
       CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "delvewheel repair --namespace-pkg \"vertebra;vertebra.build;vertebra.storage;vertebra.db;vertebra.db.adapters;vertebra.db.adapters.bigquery;vertebra.db.adapters.databricks;vertebra.db.adapters.db2;vertebra.db.adapters.duckdb;vertebra.db.adapters.mongodb;vertebra.db.adapters.mssql;vertebra.db.adapters.mysql;vertebra.db.adapters.oracle;vertebra.db.adapters.postgres;vertebra.db.adapters.redis;vertebra.db.adapters.spanner;vertebra.db.adapters.sqlite;vertebra.db.adapters.sybase;vertebra.db.adapters.valkey\" -w {dest_dir} -v {wheel}"
       CIBW_TEST_ENVIRONMENT: "PIP_NO_DEPS=1"
@@ -405,7 +471,7 @@ jobs:
       - name: Setup Rust and registry cache
         uses: $/.github/actions/setup-rust-build
         with:
-          targets: ${{ runner.os == 'macOS' && (inputs.include_macos_x86_64 && 'x86_64-apple-darwin,aarch64-apple-darwin' || 'aarch64-apple-darwin') || '' }}
+          targets: ${{ runner.os == 'macOS' && ((github.event_name != 'workflow_dispatch' || inputs.include_macos_x86_64) && 'x86_64-apple-darwin,aarch64-apple-darwin' || 'aarch64-apple-darwin') || '' }}
           shared-key: "vertebra-release-registry"
           cache-targets: "false"
           save-cache: "false"
@@ -429,24 +495,26 @@ jobs:
 
       - name: Prepare Linux container build cache directories
         if: runner.os == 'Linux'
+        env:
+          TARGET_LIBC: ${{ matrix.platform.libc }}
         run: |
           mkdir -p \
             "$RUNNER_TEMP/cibw-cargo/registry" \
             "$RUNNER_TEMP/cibw-cargo/git" \
-            "$RUNNER_TEMP/cibw-cargo/bin" \
-            "$RUNNER_TEMP/cibw-rustup" \
-            "$RUNNER_TEMP/cibw-target" \
-            "$RUNNER_TEMP/cibw-bin"
+            "$RUNNER_TEMP/cibw-${TARGET_LIBC}/bin" \
+            "$RUNNER_TEMP/cibw-${TARGET_LIBC}/rustup" \
+            "$RUNNER_TEMP/cibw-${TARGET_LIBC}/target" \
+            "$RUNNER_TEMP/cibw-${TARGET_LIBC}/tools"
           if [ -n "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
             sccache_bin="$(command -v sccache)"
             if ! ldd "$sccache_bin" 2>&1 | grep -q 'libc.so'; then
-              cp "$sccache_bin" "$RUNNER_TEMP/cibw-bin/sccache"
-              chmod +x "$RUNNER_TEMP/cibw-bin/sccache"
+              cp "$sccache_bin" "$RUNNER_TEMP/cibw-${TARGET_LIBC}/tools/sccache"
+              chmod +x "$RUNNER_TEMP/cibw-${TARGET_LIBC}/tools/sccache"
             else
               echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
             fi
           fi
-          echo "CIBW_CONTAINER_ENGINE_LINUX=docker; create_args: -v ${RUNNER_TEMP}/cibw-cargo/registry:/root/.cargo/registry -v ${RUNNER_TEMP}/cibw-cargo/git:/root/.cargo/git -v ${RUNNER_TEMP}/cibw-cargo/bin:/root/.cargo/bin -v ${RUNNER_TEMP}/cibw-rustup:/root/.rustup -v ${RUNNER_TEMP}/cibw-target:/tmp/cibw-target -v ${RUNNER_TEMP}/cibw-bin:/tmp/cibw-bin" >> "$GITHUB_ENV"
+          echo "CIBW_CONTAINER_ENGINE_LINUX=docker; create_args: -v ${RUNNER_TEMP}/cibw-cargo/registry:/root/.cargo/registry -v ${RUNNER_TEMP}/cibw-cargo/git:/root/.cargo/git -v ${RUNNER_TEMP}/cibw-${TARGET_LIBC}/bin:/root/.cargo/bin -v ${RUNNER_TEMP}/cibw-${TARGET_LIBC}/rustup:/root/.rustup -v ${RUNNER_TEMP}/cibw-${TARGET_LIBC}/target:/tmp/cibw-target -v ${RUNNER_TEMP}/cibw-${TARGET_LIBC}/tools:/tmp/cibw-bin" >> "$GITHUB_ENV"
 
       - name: Install uv
         uses: $/.github/actions/setup-python-env
@@ -507,7 +575,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: cibw-wheels-${{ matrix.platform.os }}-${{ matrix.group.name }}
+          name: cibw-wheels-${{ matrix.platform.os }}-${{ matrix.platform.libc }}-${{ matrix.group.name }}
           path: ./wheelhouse/*.whl
           retention-days: 7
           if-no-files-found: error
@@ -545,24 +613,30 @@ jobs:
           if-no-files-found: error
 
   test_wheels:
-    name: Smoke test core, server, and optional wheels on ${{ matrix.os }}
+    name: Smoke test core, server, and optional wheels on ${{ matrix.os }} (${{ matrix.libc }})
     needs: [build_core_canary, build_wheels, build_sdist]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - ubuntu-24.04-arm
-          - macos-latest
-          - windows-latest
+        include:
+          - os: ubuntu-latest
+            libc: manylinux
+          - os: ubuntu-24.04-arm
+            libc: manylinux
+          - os: macos-latest
+            libc: default
+          - os: windows-latest
+            libc: default
+          - os: windows-11-arm
+            libc: default
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          pattern: cibw-wheels-${{ matrix.os }}-*
+          pattern: cibw-wheels-${{ matrix.os }}-${{ matrix.libc }}-*
           path: dist
           merge-multiple: true
       - uses: $/.github/actions/setup-python-env
@@ -571,12 +645,44 @@ jobs:
           save-cache: false
       - name: Install core, server, and optional wheels
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          RUNNER_OS_NAME: ${{ runner.os }}
         run: |
-          version=$(uv run --no-project --python 3.12 python -c "from pathlib import Path; print(next(Path('dist').glob('vertebra_core-*.whl')).name.split('-')[1])")
+          set -euo pipefail
           uv venv --managed-python --python 3.12 "$RUNNER_TEMP/wheel-smoke"
-          py_bin="$RUNNER_TEMP/wheel-smoke/${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}"
-          uv pip install --python "$py_bin" --no-index --no-deps --find-links "$GITHUB_WORKSPACE/dist" vertebra-core vertebra-server vertebra-bigquery vertebra-bundler vertebra-databricks vertebra-db2 vertebra-duckdb vertebra-mongodb vertebra-mssql vertebra-mysql vertebra-oracle vertebra-postgres vertebra-redis vertebra-spanner vertebra-sqlite vertebra-storage vertebra-sybase vertebra-valkey
-          uv pip install --python "$py_bin" --only-binary :all: --find-links "$GITHUB_WORKSPACE/dist" "vertebra-core[bigquery,bundler,databricks,db2,duckdb,mongodb,mssql,mysql,oracle,postgres,redis,server,spanner,sqlite,storage,sybase,valkey]==$version"
+          if [ "$RUNNER_OS_NAME" = "Windows" ]; then
+            py_bin="$RUNNER_TEMP/wheel-smoke/Scripts/python.exe"
+          else
+            py_bin="$RUNNER_TEMP/wheel-smoke/bin/python"
+          fi
+          read -r version pkg_list extras_csv < <(uv run --no-project --python 3.12 python - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          wheels = sorted(Path("dist").glob("vertebra_*.whl"))
+          if not wheels:
+              sys.exit("No vertebra wheels found in dist/")
+          names = sorted({w.name.split("-", 1)[0].replace("_", "-") for w in wheels})
+          required = {"vertebra-core", "vertebra-server"}
+          missing_req = sorted(required - set(names))
+          if missing_req:
+              sys.exit(f"Missing required wheels: {missing_req}")
+          version = next(w.name.split("-")[1] for w in wheels if w.name.startswith("vertebra_core-"))
+          expected_count = 14 if os.environ["MATRIX_OS"] == "windows-11-arm" else 18
+          if len(names) != expected_count:
+              sys.exit(
+                  f"Expected {expected_count} wheel packages on {os.environ['MATRIX_OS']}, found {len(names)}: {names}"
+              )
+          extras = [n.removeprefix("vertebra-") for n in names if n != "vertebra-core"]
+          print(version, ",".join(names), ",".join(extras))
+          PY
+          )
+          extras_csv="${extras_csv%$'\r'}"
+          IFS="," read -r -a packages <<< "$pkg_list"
+          uv pip install --python "$py_bin" --no-index --no-deps --find-links "$GITHUB_WORKSPACE/dist" "${packages[@]}"
+          uv pip install --python "$py_bin" --only-binary :all: --find-links "$GITHUB_WORKSPACE/dist" "vertebra-core[${extras_csv}]==$version"
       - name: Verify core/server wheel split and smoke test vtb run
         shell: bash
         run: |

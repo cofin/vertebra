@@ -951,7 +951,7 @@ def test_release_workflow_owns_release_environment_and_linux_server_python_overr
     override_map = {
         entry["select"]: entry["config-settings"]["maturin.build-args"] for entry in overrides if "select" in entry
     }
-    assert override_map == {f"{abi}-manylinux*": f"--interpreter=/tmp/cibw-shared-py/{abi}" for abi in abis}
+    assert override_map == {f"{abi}-*linux*": f"--interpreter=/tmp/cibw-shared-py/{abi}" for abi in abis}
 
     for wf_path in sorted(workflows_dir.glob("*.y*ml")):
         data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
@@ -966,8 +966,18 @@ def test_release_workflow_owns_release_environment_and_linux_server_python_overr
     assert upload_pypi["runs-on"] == "ubuntu-latest"
     on_block = release_wf.get("on", release_wf.get(True, {}))
     dispatch_inputs = on_block["workflow_dispatch"]["inputs"]
+    assert dispatch_inputs["include_macos_x86_64"]["type"] == "boolean"
+    assert dispatch_inputs["include_macos_x86_64"]["default"] is True
     assert dispatch_inputs["publish_release_tag"]["type"] == "string"
     assert dispatch_inputs["publish_release_tag"]["default"] == ""
+
+    canary_platforms = {
+        (entry["os"], entry["arch"], entry["libc"]) for entry in canary_job["strategy"]["matrix"]["platform"]
+    }
+    assert ("ubuntu-latest", "x86_64", "musllinux") in canary_platforms
+    assert ("ubuntu-24.04-arm", "aarch64", "musllinux") in canary_platforms
+    assert ("windows-11-arm", "ARM64", "default") in canary_platforms
+    assert "github.event_name != 'workflow_dispatch'" in canary_job["env"]["CIBW_ARCHS_MACOS"]
     assert "publish_release_tag" in str(release_wf["jobs"]["approve_release"]["if"])
     assert "publish_release_tag" in str(upload_pypi["if"])
     assert release_wf["jobs"]["upload_release"]["if"] == "github.event_name == 'release'"
