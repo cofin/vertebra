@@ -748,7 +748,8 @@ class MCPServer:
         context: "AgentContext | None" = None,
     ) -> int:
         """Run this MCP server asynchronously over ``"http"`` or ``"stdio"`` transport."""
-        if transport not in ("http", "stdio"):
+        raw_transport: object = transport
+        if raw_transport not in ("http", "stdio"):
             msg = f"Unsupported MCP transport {transport!r}; expected 'http' or 'stdio'"
             raise ValueError(msg)
         self.core.validate()
@@ -784,7 +785,8 @@ class MCPServer:
         context: "AgentContext | None" = None,
     ) -> int:
         """Run this MCP server synchronously over ``"http"`` or ``"stdio"`` transport."""
-        if transport not in ("http", "stdio"):
+        raw_transport: object = transport
+        if raw_transport not in ("http", "stdio"):
             msg = f"Unsupported MCP transport {transport!r}; expected 'http' or 'stdio'"
             raise ValueError(msg)
         return run_async(

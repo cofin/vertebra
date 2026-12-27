@@ -228,7 +228,7 @@ def test_mapped_server_domain_error_summary_vs_opt_in(
     assert "503" in msg
     assert "request_id=88" in msg
     if opt_in:
-        assert record.exc_info is not None
+        assert isinstance(record.exc_info, tuple)
         assert record.exc_info[0] is UpstreamTimeoutError
     else:
         assert "UpstreamTimeoutError" in msg
@@ -285,7 +285,7 @@ def test_unmapped_500_crash_logs_traceback_with_context(
     assert len(caplog.records) == 1
     record = caplog.records[0]
     assert record.levelno == logging.ERROR
-    assert record.exc_info is not None
+    assert isinstance(record.exc_info, tuple)
     assert record.exc_info[0] is RuntimeError
     msg = record.getMessage()
     assert "DELETE" in msg
@@ -476,7 +476,7 @@ def test_after_exception_ordering_and_isolation(caplog: pytest.LogCaptureFixture
     assert resp.request_id == 31
     assert events == ["first", "second:NotFoundException"]
     assert len(caplog.records) == 1
-    assert caplog.records[0].exc_info is not None
+    assert isinstance(caplog.records[0].exc_info, tuple)
     assert caplog.records[0].exc_info[0] is RuntimeError
 
 
@@ -516,7 +516,7 @@ def test_before_send_mutation_chaining_and_request_id_preservation(caplog: pytes
     assert err_resp.request_id == 77
     assert _header_map(err_resp)["x-trace-hook"] == "added"
     assert len(caplog.records) == 1
-    assert caplog.records[0].exc_info is not None
+    assert isinstance(caplog.records[0].exc_info, tuple)
     assert caplog.records[0].exc_info[0] is ValueError
 
 
@@ -598,7 +598,7 @@ def test_secondary_failure_inside_exception_handler_sync(
         assert payload["detail"] == "Internal Server Error"
     assert after_seen == [KeyError]
     assert len(caplog.records) == 1
-    assert caplog.records[0].exc_info is not None
+    assert isinstance(caplog.records[0].exc_info, tuple)
     assert caplog.records[0].exc_info[0] is ZeroDivisionError
 
 
@@ -629,7 +629,7 @@ async def test_secondary_failure_inside_exception_handler_async(caplog: pytest.L
     assert decode_json(resp.body)["exception_type"] == "ZeroDivisionError"
     assert after_seen == ["KeyError"]
     assert len(caplog.records) == 1
-    assert caplog.records[0].exc_info is not None
+    assert isinstance(caplog.records[0].exc_info, tuple)
     assert caplog.records[0].exc_info[0] is ZeroDivisionError
 
 
@@ -676,7 +676,7 @@ async def test_handle_exception_sync_closes_coroutine_when_loop_running(
     assert created_coros[0].cr_frame is None
     assert not any(issubclass(w.category, RuntimeWarning) for w in caught_warnings)
     assert len(caplog.records) == 1
-    assert caplog.records[0].exc_info is not None
+    assert isinstance(caplog.records[0].exc_info, tuple)
     assert caplog.records[0].exc_info[0] is RuntimeError
 
 
@@ -737,7 +737,7 @@ async def test_type_error_inside_worker_error_handler_is_reported_without_a_seco
     assert resp.status == 500
     assert resp.request_id == 24
     assert len(caplog.records) == 1
-    assert caplog.records[0].exc_info is not None
+    assert isinstance(caplog.records[0].exc_info, tuple)
     assert caplog.records[0].exc_info[0] is TypeError
 
 
@@ -863,7 +863,7 @@ async def test_async_error_stub_logs_method_path_and_request_id(
     assert len(caplog.records) == 1
     record = caplog.records[0]
     assert record.levelno == logging.ERROR
-    assert record.exc_info is not None
+    assert isinstance(record.exc_info, tuple)
     assert record.exc_info[0] is RuntimeError
     msg = record.getMessage()
     assert "PATCH" in msg
@@ -1382,7 +1382,7 @@ async def test_coercer_type_error_is_never_retried_and_preserves_request_id(
     assert resp.status == 500
     assert resp.request_id == 830
     assert len(caplog.records) == 1
-    assert caplog.records[0].exc_info is not None
+    assert isinstance(caplog.records[0].exc_info, tuple)
     assert caplog.records[0].exc_info[0] is TypeError
 
 

@@ -543,7 +543,7 @@ def test_unmapped_crash_submits_500_and_logs_once_with_request_context(
     assert len(error_records) == 1
     record = error_records[0]
     assert record.name == EXCEPTION_LOGGER
-    assert record.exc_info is not None
+    assert isinstance(record.exc_info, tuple)
     assert record.exc_info[0] is RuntimeError
     message = record.getMessage()
     assert "GET" in message
@@ -839,7 +839,7 @@ def test_generator_provider_swallowing_handler_error_runs_guard_and_handler_once
     assert responses[0].status == 500
     records = _policy_records(caplog)
     assert len(records) == 1
-    assert records[0].exc_info is not None
+    assert isinstance(records[0].exc_info, tuple)
     assert records[0].exc_info[0] is ValueError
 
 
@@ -872,7 +872,7 @@ def test_sync_guard_returning_awaitable_fails_closed_without_running_handler(
     assert not any(issubclass(w.category, RuntimeWarning) for w in caught_warnings)
     records = _policy_records(caplog)
     assert len(records) == 1
-    assert records[0].exc_info is not None
+    assert isinstance(records[0].exc_info, tuple)
     assert records[0].exc_info[0] is TypeError
 
 

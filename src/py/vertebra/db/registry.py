@@ -404,7 +404,8 @@ class DatabaseRegistry:
         replica_name: str | None = None,
     ) -> str:
         """Resolve the target alias for ``name`` given ``role`` and optional ``replica_name``."""
-        if role not in ("primary", "read"):
+        raw_role: object = role
+        if raw_role not in ("primary", "read"):
             msg = f"Unsupported pool role: {role!r}"
             raise ValueError(msg)
         with self._lock:

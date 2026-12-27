@@ -908,7 +908,7 @@ async def test_drive_native_batch_propagates_encoder_type_error(
     assert inline == 1
     records = [r for r in caplog.records if r.name == "vertebra.server" and r.levelno == logging.ERROR]
     assert len(records) == 1
-    assert records[0].exc_info is not None
+    assert isinstance(records[0].exc_info, tuple)
     assert records[0].exc_info[0] is TypeError
 
 

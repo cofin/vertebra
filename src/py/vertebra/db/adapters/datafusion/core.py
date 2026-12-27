@@ -280,7 +280,8 @@ class DataFusionCore:
         file_format: Literal["parquet", "csv", "ndjson"] = "parquet",
     ) -> tuple[TableRegistration, Any | None]:
         """Register a Parquet, CSV, or NDJSON object from a ``SyncObjectStore`` with the session context."""
-        if file_format not in ("parquet", "csv", "ndjson"):
+        raw_format: object = file_format
+        if raw_format not in ("parquet", "csv", "ndjson"):
             msg = f"Unsupported DataFusion source format {file_format!r} for table {name!r}"
             raise NotSupportedError(msg)
         cleaned_key = key.lstrip("/")

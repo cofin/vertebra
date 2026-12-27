@@ -86,7 +86,8 @@ class CsrfConfig(msgspec.Struct, frozen=True, kw_only=True):
         if not self.secure and not self.allow_insecure:
             msg = "CsrfConfig requires allow_insecure=True when secure=False"
             raise ImproperConfigurationError(msg)
-        if self.samesite not in ("lax", "strict", "none"):
+        samesite: object = self.samesite
+        if samesite not in ("lax", "strict", "none"):
             msg = f"Unsupported CsrfConfig.samesite value: {self.samesite!r}"
             raise ValueError(msg)
         if self.samesite == "none" and not self.secure:
@@ -480,7 +481,8 @@ class TokenCookieConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if not self.secure and not self.allow_insecure:
             msg = "TokenCookieConfig requires allow_insecure=True when secure=False"
             raise ImproperConfigurationError(msg)
-        if self.same_site not in ("lax", "strict", "none"):
+        same_site: object = self.same_site
+        if same_site not in ("lax", "strict", "none"):
             msg = f"Unsupported TokenCookieConfig.same_site value: {self.same_site!r}"
             raise ImproperConfigurationError(msg)
         if self.same_site == "none" and not self.secure:

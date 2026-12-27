@@ -189,7 +189,7 @@ def test_sync_crash_submits_500_and_logs_traceback_without_dropping_batch_items(
     records = _policy_records(caplog)
     assert len(records) == 1
     assert records[0].levelno == logging.ERROR
-    assert records[0].exc_info is not None
+    assert isinstance(records[0].exc_info, tuple)
     assert records[0].exc_info[0] is RuntimeError
     message = records[0].getMessage()
     assert "GET" in message

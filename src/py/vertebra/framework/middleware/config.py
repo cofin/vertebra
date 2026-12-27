@@ -76,7 +76,8 @@ class CompressionConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             raw = getattr(self, field_name)
             if not isinstance(raw, tuple):
                 msgspec.structs.force_setattr(self, field_name, tuple(raw))
-        if self.backend not in ("gzip", "brotli", "zstd"):
+        backend: object = self.backend
+        if backend not in ("gzip", "brotli", "zstd"):
             msg = f"Unsupported compression backend {self.backend!r}"
             raise ValueError(msg)
         if self.minimum_size < 0:

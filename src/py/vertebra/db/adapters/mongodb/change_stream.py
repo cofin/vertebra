@@ -133,10 +133,12 @@ class MongoDBChangeConfig(FrozenBaseStruct, frozen=True):
         if self.max_reconnect_backoff_seconds < self.reconnect_backoff_seconds:
             msg = "max_reconnect_backoff_seconds must be >= reconnect_backoff_seconds"
             raise ImproperConfigurationError(msg)
-        if self.full_document not in {"default", "updateLookup", "whenAvailable", "required"}:
+        full_document: object = self.full_document
+        if full_document not in {"default", "updateLookup", "whenAvailable", "required"}:
             msg = f"Invalid full_document option: {self.full_document!r}"
             raise ImproperConfigurationError(msg)
-        if self.full_document_before_change not in {"off", "whenAvailable", "required"}:
+        full_document_before_change: object = self.full_document_before_change
+        if full_document_before_change not in {"off", "whenAvailable", "required"}:
             msg = f"Invalid full_document_before_change option: {self.full_document_before_change!r}"
             raise ImproperConfigurationError(msg)
 

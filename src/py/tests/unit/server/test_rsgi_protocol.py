@@ -648,7 +648,7 @@ async def test_drive_rsgi_batch_exception_logs_exc_info_and_request_context(
     records = [r for r in caplog.records if r.name == "vertebra.server" and r.levelno == logging.ERROR]
     assert len(records) == 1
     record = records[0]
-    assert record.exc_info is not None
+    assert isinstance(record.exc_info, tuple)
     assert record.exc_info[0] is RuntimeError
     assert record.exc_info[2] is not None
     rendered = "".join(traceback.format_exception(*record.exc_info))

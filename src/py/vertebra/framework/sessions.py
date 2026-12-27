@@ -197,7 +197,8 @@ class ServerSideSessionConfig(msgspec.Struct, frozen=True, kw_only=True):
             msg = "ServerSideSessionConfig.max_age must be a positive integer"
             raise ValueError(msg)
 
-        if self.samesite not in ("lax", "strict", "none"):
+        samesite: object = self.samesite
+        if samesite not in ("lax", "strict", "none"):
             msg = f"Unsupported ServerSideSessionConfig.samesite value: {self.samesite!r}"
             raise ValueError(msg)
 

@@ -529,12 +529,12 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
             )
             overrides: dict[str, Any] = {"password": token} if token is not None else {}
             client_kwargs = build_native_client_options(direct_cfg, **overrides).to_client_kwargs()
-            client: AsyncPostgresClient
             if self._client_factory is not None:
-                client = self._client_factory(**client_kwargs)
+                raw_client: Any = self._client_factory(**client_kwargs)
             else:
                 pg_mod = PostgreSQLCore.resolve_native_module()
-                client = pg_mod.AsyncPostgresClient(**client_kwargs)
+                raw_client = pg_mod.AsyncPostgresClient(**client_kwargs)
+            client = cast("AsyncPostgresClient", raw_client)
             try:
                 await client.connect()
             except Exception as exc:
@@ -1977,9 +1977,8 @@ class AsyncPostgreSQLDriver(
         **kwargs: Any,
     ) -> int:
         """Asynchronously execute a DML or DDL statement and return affected row count."""
-        rowcount: int
         rowcount, _ = await self._single_call(_EXECUTE_DML, sql, parameters, kwargs)
-        return rowcount
+        return cast("int", rowcount)
 
     async def execute_dml(
         self,
@@ -2050,9 +2049,8 @@ class AsyncPostgreSQLDriver(
     ) -> list[tuple[Any, ...]]:
         """Asynchronously execute a query and return unboxed tuple rows."""
         options = {"json_decode_mode": json_decode_mode} if json_decode_mode != "decode" else None
-        rows: list[tuple[Any, ...]]
         rows, _ = await self._single_call(_FETCH_ROWS, sql, parameters, kwargs, options)
-        return rows
+        return cast("list[tuple[Any, ...]]", rows)
 
     async def fetch_json_bytes(
         self,

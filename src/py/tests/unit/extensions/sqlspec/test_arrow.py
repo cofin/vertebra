@@ -178,7 +178,7 @@ async def test_base_drivers_arrow_dispatch_branches_on_native_streaming() -> Non
         ) -> Iterator[Any]:
             _ = kwargs
             self.calls.append(("stream_arrow_batches", sql, (parameters, batch_size)))
-            return iter(pa.table({"id": [1, 2]}).to_batches(max_chunksize=batch_size))
+            return cast("Iterator[Any]", iter(pa.table({"id": [1, 2]}).to_batches(max_chunksize=batch_size)))
 
     class _NativeArrowAsyncDriver(RecordingAsyncNativeDriver):
         async def select_to_arrow(

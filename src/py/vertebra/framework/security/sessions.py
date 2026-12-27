@@ -104,7 +104,8 @@ class SessionBindingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             msg = "SessionBindingConfig requires allow_insecure=True when secure=False"
             raise ImproperConfigurationError(msg)
 
-        if self.same_site not in ("lax", "strict", "none"):
+        same_site: object = self.same_site
+        if same_site not in ("lax", "strict", "none"):
             msg = f"Unsupported SessionBindingConfig.same_site value: {self.same_site!r}"
             raise ImproperConfigurationError(msg)
         if self.same_site == "none" and not self.secure:

@@ -731,7 +731,8 @@ class _BaseProxyDriverMixin:
         arrow_schema: Any = None,
     ) -> ArrowResult:
         """Wrap a PyArrow table in a sqlspec ``ArrowResult`` preserving schema, format, and row counts."""
-        if return_format not in {"table", "batch", "batches", "reader"}:
+        raw_format: object = return_format
+        if raw_format not in {"table", "batch", "batches", "reader"}:
             msg = f"Unsupported Arrow return_format: {return_format!r}"
             raise ValueError(msg)
         prepared = statement if isinstance(statement, SQL) else SQL(compiled_sql, statement_config=statement_config)

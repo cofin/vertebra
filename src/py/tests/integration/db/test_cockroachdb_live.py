@@ -4,7 +4,7 @@ import os
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
@@ -209,9 +209,9 @@ async def test_cockroachdb_crdb_version_and_parameterized_roundtrip(
     """Verify CockroachDB version detection and parameterized DDL/DML roundtrip across sync and async."""
     table_name = f"vtb_crdb_live_{uuid.uuid4().hex[:8]}"
     async with _open_driver(mode, _cockroachdb_config) as driver:
-        version_row = await settle(mode, driver.select_one("SELECT version() AS ver"))
+        version_row: Any = await settle(mode, driver.select_one("SELECT version() AS ver"))
         assert "CockroachDB" in str(version_row["ver"])
-        crdb_row = await settle(mode, driver.select_one("SHOW crdb_version"))
+        crdb_row: Any = await settle(mode, driver.select_one("SHOW crdb_version"))
         assert "CockroachDB" in " ".join(str(val) for val in crdb_row.values())
 
         await settle(
@@ -228,7 +228,7 @@ async def test_cockroachdb_crdb_version_and_parameterized_roundtrip(
                     (1, "alpha", 100),
                 ),
             )
-            inserted = await settle(
+            inserted: Any = await settle(
                 mode,
                 driver.select_one(f"SELECT id, label, amount FROM {table_name} WHERE id = $1", (1,)),
             )
@@ -243,7 +243,7 @@ async def test_cockroachdb_crdb_version_and_parameterized_roundtrip(
                     ("beta", 250, 1),
                 ),
             )
-            updated = await settle(
+            updated: Any = await settle(
                 mode,
                 driver.select_one(f"SELECT id, label, amount FROM {table_name} WHERE id = $1", (1,)),
             )
@@ -272,7 +272,7 @@ async def test_cockroachdb_cluster_option_forwarding(
     if configured_cluster:
         routed_cfg = PostgreSQLConfig(dsn=_cockroachdb_config.dsn, cockroach_cluster=configured_cluster)
         async with _open_driver(mode, routed_cfg) as driver:
-            row = await settle(mode, driver.select_one("SELECT 1 AS ok"))
+            row: Any = await settle(mode, driver.select_one("SELECT 1 AS ok"))
             assert row["ok"] == 1
         return
 
@@ -316,7 +316,7 @@ async def test_cockroachdb_savepoint_retry_and_reset_all_pooling(
             assert attempts == 2
             assert saw_retry_error is True
 
-            committed = await settle(
+            committed: Any = await settle(
                 mode,
                 driver.select_one(f"SELECT id, note FROM {table_name} WHERE id = $1", (1,)),
             )
@@ -324,7 +324,7 @@ async def test_cockroachdb_savepoint_retry_and_reset_all_pooling(
             assert committed["note"] == "after-retry"
 
             await settle(mode, driver.execute("SET application_name = 'vtb_crdb_dirty_session'"))
-            clean_app = await settle(mode, driver.select_one("SHOW application_name"))
+            clean_app: Any = await settle(mode, driver.select_one("SHOW application_name"))
             assert "vtb_crdb_dirty_session" not in " ".join(str(val) for val in clean_app.values())
         finally:
             await settle(mode, driver.execute(f"DROP TABLE IF EXISTS {table_name}"))

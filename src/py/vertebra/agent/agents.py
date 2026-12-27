@@ -238,7 +238,8 @@ class Agent(msgspec.Struct, frozen=True, kw_only=True):
         ) -> None: ...
 
     def __post_init__(self) -> None:
-        if self.mode not in ("chat", "task", "single_turn"):
+        mode: object = self.mode
+        if mode not in ("chat", "task", "single_turn"):
             msg = f"Invalid agent mode '{self.mode}' for agent '{self.name}'; expected 'chat', 'task', or 'single_turn'"
             raise ValueError(msg)
         resolve_json_schema(self.input_schema)

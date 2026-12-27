@@ -189,7 +189,8 @@ def agent_to_mcp(
     model_provider: ModelProvider | BatchedModelProvider | None = None,
 ) -> MCPCore:
     """Expose an ``Agent`` or ``AgentGroup`` as an ``MCPCore`` tool catalog or single-tool server."""
-    if mode not in ("catalog", "tool"):
+    raw_mode: object = mode
+    if raw_mode not in ("catalog", "tool"):
         msg = f"Unknown agent_to_mcp mode: {mode!r}; expected 'catalog' or 'tool'"
         raise ValueError(msg)
     effective_config = (
