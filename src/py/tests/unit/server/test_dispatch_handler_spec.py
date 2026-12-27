@@ -2,6 +2,8 @@
 
 import base64
 import gc
+import sqlite3
+import threading
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -10,7 +12,7 @@ from typing import Annotated, Any, cast
 import msgspec
 import pytest
 
-from tests._support.http import dispatch_collect, make_request
+from tests._support.http import JWT_SECRET, dispatch_collect, hs256_token, make_request
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.framework.app import Vertebra
 from vertebra.framework.di import (
@@ -24,6 +26,7 @@ from vertebra.framework.di import (
     TypeDependency,
 )
 from vertebra.framework.exceptions import NotFoundException
+from vertebra.framework.middleware import NextHandler
 from vertebra.framework.params import (
     FromCookie,
     FromHeader,
@@ -49,7 +52,16 @@ from vertebra.framework.routing.router import (
     handler_id,
     post,
 )
-from vertebra.framework.security import Principal, SecurityContext, requires_role
+from vertebra.framework.security import (
+    JWTAuthGuard,
+    Principal,
+    RateLimitConfig,
+    SecurityConfig,
+    SecurityContext,
+    SecurityPlugin,
+    requires_role,
+)
+from vertebra.framework.stores import MemoryStore
 from vertebra.server.dispatch.arguments import _ParamPlan
 from vertebra.server.dispatch.batch import BatchDispatchPlan, partition_batch
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, _PreparedExceptionDispatch
@@ -1602,6 +1614,400 @@ async def test_compiled_response_cache_corrupt_bytes_fail_open_async(corrupt_pay
     assert first.json() == {"fresh": 1}
     assert second.json() == {"fresh": 1}
     assert calls == 1
+
+
+class _AsyncOnlyMemoryStore(MemoryStore):
+    """Subclass overriding get/set/delete to force the async response-cache path."""
+
+    async def get(self, key: str, renew_for: Any = None) -> bytes | None:
+        return await super().get(key, renew_for=renew_for)
+
+    async def set(self, key: str, value: str | bytes, expires_in: Any = None) -> None:
+        await super().set(key, value, expires_in=expires_in)
+
+    async def delete(self, key: str) -> None:
+        await super().delete(key)
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync-handler", "async-handler"])
+@pytest.mark.parametrize("guard_is_async", [False, True], ids=["sync-guard", "async-guard"])
+@pytest.mark.parametrize("use_async_store", [False, True], ids=["memory-store", "async-store"])
+async def test_compiled_response_cache_runs_guards_before_cache_hit(
+    is_async: bool,
+    guard_is_async: bool,
+    use_async_store: bool,
+) -> None:
+    """Route guards run before cache lookups, share request DI on misses, and skip handler DI on hits."""
+    guard_calls = 0
+    handler_calls = 0
+    shared_dep_calls = 0
+    handler_only_dep_calls = 0
+
+    def provide_shared(request: Request) -> str:
+        nonlocal shared_dep_calls
+        shared_dep_calls += 1
+        return f"shared:{request.headers.get('x-allow')}:{shared_dep_calls}"
+
+    def provide_handler_only() -> str:
+        nonlocal handler_only_dep_calls
+        handler_only_dep_calls += 1
+        return f"handler-dep:{handler_only_dep_calls}"
+
+    def sync_guard(
+        request: Request,
+        shared: Annotated[str, Dependency("shared")],
+    ) -> bool:
+        nonlocal guard_calls
+        guard_calls += 1
+        return request.headers.get("x-allow") == "yes" and shared.startswith("shared:yes:")
+
+    async def async_guard(
+        request: Request,
+        shared: Annotated[str, Dependency("shared")],
+    ) -> bool:
+        nonlocal guard_calls
+        guard_calls += 1
+        return request.headers.get("x-allow") == "yes" and shared.startswith("shared:yes:")
+
+    def sync_handler(
+        shared: Annotated[str, Dependency("shared")],
+        extra: Annotated[str, Dependency("handler_only")],
+    ) -> dict[str, Any]:
+        nonlocal handler_calls
+        handler_calls += 1
+        return {"count": handler_calls, "shared": shared, "extra": extra}
+
+    async def async_handler(
+        shared: Annotated[str, Dependency("shared")],
+        extra: Annotated[str, Dependency("handler_only")],
+    ) -> dict[str, Any]:
+        nonlocal handler_calls
+        handler_calls += 1
+        return {"count": handler_calls, "shared": shared, "extra": extra}
+
+    stores = {"response_cache": _AsyncOnlyMemoryStore()} if use_async_store else None
+    app = Vertebra(
+        stores=stores,
+        dependencies={
+            "shared": Provider(provide_shared, scope="request"),
+            "handler_only": Provider(provide_handler_only, scope="request"),
+        },
+    )
+    app.get(
+        "/secret",
+        cache=True,
+        guards=[async_guard if guard_is_async else sync_guard],
+    )(async_handler if is_async else sync_handler)
+
+    async with AsyncTestClient(app) as client:
+        warmed = await client.get("/secret", headers={"x-allow": "yes"})
+        denied = await client.get("/secret", headers={"x-allow": "no"})
+        hit = await client.get("/secret", headers={"x-allow": "yes"})
+
+    assert warmed.status_code == 200
+    assert warmed.json() == {"count": 1, "shared": "shared:yes:1", "extra": "handler-dep:1"}
+    assert denied.status_code == 403
+    assert "handler-dep" not in denied.text
+    assert hit.status_code == 200
+    assert hit.json() == {"count": 1, "shared": "shared:yes:1", "extra": "handler-dep:1"}
+    assert guard_calls == 3
+    assert handler_calls == 1
+    assert shared_dep_calls == 3
+    assert handler_only_dep_calls == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync-handler", "async-handler"])
+def test_compiled_response_cache_enforces_security_plugin_guards_on_cache_hit(is_async: bool) -> None:
+    """SecurityPlugin auth policy, role guards, and rate limits run before returning cached responses."""
+    handler_calls = 0
+
+    def sync_admin_view() -> dict[str, Any]:
+        nonlocal handler_calls
+        handler_calls += 1
+        return {"secret": "classified", "calls": handler_calls}
+
+    async def async_admin_view() -> dict[str, Any]:
+        nonlocal handler_calls
+        handler_calls += 1
+        return {"secret": "classified", "calls": handler_calls}
+
+    plugin = SecurityPlugin(
+        SecurityConfig(
+            require_default=True,
+            rate_limit=RateLimitConfig(requests_per_window=2, window_seconds=60),
+        ),
+        jwt_auth=JWTAuthGuard(secret=JWT_SECRET),
+    )
+    app = Vertebra(plugins=[plugin])
+    app.get("/admin/report", cache=True, guards=[requires_role("admin")])(
+        async_admin_view if is_async else sync_admin_view
+    )
+
+    admin_token = hs256_token({"sub": "admin-1", "roles": ["admin"]})
+    viewer_token = hs256_token({"sub": "viewer-1", "roles": ["viewer"]})
+
+    with SyncTestClient(app) as client:
+        first = client.get(
+            "/admin/report",
+            headers={"authorization": f"Bearer {admin_token}", "x-forwarded-for": "198.51.100.1"},
+        )
+        unauth = client.get(
+            "/admin/report",
+            headers={"x-forwarded-for": "198.51.100.2"},
+        )
+        forbidden = client.get(
+            "/admin/report",
+            headers={"authorization": f"Bearer {viewer_token}", "x-forwarded-for": "198.51.100.3"},
+        )
+        cached = client.get(
+            "/admin/report",
+            headers={"authorization": f"Bearer {admin_token}", "x-forwarded-for": "198.51.100.1"},
+        )
+        throttled = client.get(
+            "/admin/report",
+            headers={"authorization": f"Bearer {admin_token}", "x-forwarded-for": "198.51.100.1"},
+        )
+
+    assert first.status_code == 200
+    assert first.json() == {"secret": "classified", "calls": 1}
+    assert unauth.status_code == 401
+    assert "classified" not in unauth.text
+    assert forbidden.status_code == 403
+    assert "classified" not in forbidden.text
+    assert cached.status_code == 200
+    assert cached.json() == {"secret": "classified", "calls": 1}
+    assert throttled.status_code == 429
+    assert "classified" not in throttled.text
+    assert handler_calls == 1
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync-handler", "async-handler"])
+def test_compiled_response_cache_runs_route_and_router_middleware_before_cache_hit(is_async: bool) -> None:
+    """Router and route middleware run before guards and cache lookups on both misses and hits."""
+    events: list[str] = []
+    mw_seq = 0
+    handler_calls = 0
+
+    async def router_mw(request: Request, call_next: NextHandler) -> Response:
+        events.append("router_mw:before")
+        if request.headers.get("x-block-router") == "1":
+            events.append("router_mw:blocked")
+            return Response(status=403, body=b"blocked-by-router-mw")
+        resp = await call_next(request)
+        events.append("router_mw:after")
+        return resp
+
+    async def route_mw(request: Request, call_next: NextHandler) -> Response:
+        nonlocal mw_seq
+        mw_seq += 1
+        seq = mw_seq
+        events.append(f"route_mw:before:{seq}")
+        if request.headers.get("x-block-route") == "1":
+            events.append(f"route_mw:blocked:{seq}")
+            return Response(status=403, body=b"blocked-by-route-mw")
+        resp = await call_next(request)
+        resp.append_header("x-route-mw-seq", str(seq))
+        events.append(f"route_mw:after:{seq}")
+        return resp
+
+    def check_guard(request: Request) -> bool:
+        events.append("guard")
+        return request.headers.get("x-guard") == "ok"
+
+    def sync_item() -> dict[str, Any]:
+        nonlocal handler_calls
+        handler_calls += 1
+        events.append("handler")
+        return {"value": "cached-data", "calls": handler_calls}
+
+    async def async_item() -> dict[str, Any]:
+        nonlocal handler_calls
+        handler_calls += 1
+        events.append("handler")
+        return {"value": "cached-data", "calls": handler_calls}
+
+    route_decorator = get(
+        "/item",
+        cache=True,
+        guards=[check_guard],
+        middleware=[route_mw],
+    )
+    router = Router(
+        "/api",
+        route_handlers=[route_decorator(async_item if is_async else sync_item)],
+        middleware=[router_mw],
+    )
+    app = Vertebra(route_handlers=[router])
+
+    with SyncTestClient(app) as client:
+        first = client.get("/api/item", headers={"x-guard": "ok"})
+        blocked_router = client.get("/api/item", headers={"x-guard": "ok", "x-block-router": "1"})
+        blocked_route = client.get("/api/item", headers={"x-guard": "ok", "x-block-route": "1"})
+        blocked_guard = client.get("/api/item", headers={"x-guard": "deny"})
+        second = client.get("/api/item", headers={"x-guard": "ok"})
+
+    assert first.status_code == 200
+    assert first.json() == {"value": "cached-data", "calls": 1}
+    assert first.headers["x-route-mw-seq"] == "1"
+
+    assert blocked_router.status_code == 403
+    assert blocked_router.text == "blocked-by-router-mw"
+
+    assert blocked_route.status_code == 403
+    assert blocked_route.text == "blocked-by-route-mw"
+
+    assert blocked_guard.status_code == 403
+    assert "cached-data" not in blocked_guard.text
+
+    assert second.status_code == 200
+    assert second.json() == {"value": "cached-data", "calls": 1}
+    assert second.headers["x-route-mw-seq"] == "4"
+    assert handler_calls == 1
+    assert events == [
+        "router_mw:before",
+        "route_mw:before:1",
+        "guard",
+        "handler",
+        "route_mw:after:1",
+        "router_mw:after",
+        "router_mw:before",
+        "router_mw:blocked",
+        "router_mw:before",
+        "route_mw:before:2",
+        "route_mw:blocked:2",
+        "router_mw:after",
+        "router_mw:before",
+        "route_mw:before:3",
+        "guard",
+        "route_mw:after:3",
+        "router_mw:after",
+        "router_mw:before",
+        "route_mw:before:4",
+        "guard",
+        "route_mw:after:4",
+        "router_mw:after",
+    ]
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync-handler", "async-handler"])
+@pytest.mark.parametrize("use_async_store", [False, True], ids=["memory-store", "async-store"])
+async def test_compiled_response_cache_skips_store_write_when_request_di_teardown_fails(
+    is_async: bool,
+    use_async_store: bool,
+) -> None:
+    """A failing request-scoped DI teardown must not leave a 200 response cached."""
+    calls = 0
+
+    def failing_teardown() -> Iterator[str]:
+        try:
+            yield "ok"
+        finally:
+            msg = "commit failed"
+            raise RuntimeError(msg)
+
+    def allow_guard(_request: Request) -> bool:
+        return True
+
+    def sync_handler(token: Annotated[str, Dependency("tx")]) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"token": token, "calls": calls}
+
+    async def async_handler(token: Annotated[str, Dependency("tx")]) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"token": token, "calls": calls}
+
+    stores = {"response_cache": _AsyncOnlyMemoryStore()} if use_async_store else None
+    app = Vertebra(
+        stores=stores,
+        dependencies={"tx": Provider(failing_teardown, scope="request")},
+    )
+    app.get("/tx", cache=True, guards=[allow_guard])(async_handler if is_async else sync_handler)
+
+    async with AsyncTestClient(app) as client:
+        first = await client.get("/tx")
+        second = await client.get("/tx")
+
+    assert first.status_code == 500
+    assert second.status_code == 500
+    assert calls == 2
+    assert app.stores["response_cache"]._entries == {}
+
+
+@pytest.mark.parametrize("guard_uses_req_scope", [False, True], ids=["stateless-guard", "di-guard"])
+async def test_compiled_response_cache_sync_to_thread_preserves_thread_affinity_on_async_store(
+    guard_uses_req_scope: bool,
+) -> None:
+    """Guarded cached sync_to_thread routes keep request DI setup, handler, and teardown on one thread."""
+    guard_calls = 0
+    db_opens = 0
+    handler_calls = 0
+    observed_threads: list[tuple[int, int, int]] = []
+
+    def open_sqlite() -> Iterator[tuple[sqlite3.Connection, int]]:
+        nonlocal db_opens
+        db_opens += 1
+        open_tid = threading.get_ident()
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE t (v TEXT)")
+            conn.execute("INSERT INTO t VALUES ('ok')")
+            yield conn, open_tid
+        finally:
+            close_tid = threading.get_ident()
+            conn.close()
+            observed_threads.append((open_tid, close_tid, open_tid))
+
+    def stateless_guard(request: Request) -> bool:
+        nonlocal guard_calls
+        guard_calls += 1
+        return request.headers.get("x-ok") == "1"
+
+    def di_guard(
+        request: Request,
+        db: Annotated[tuple[sqlite3.Connection, int], Dependency("sqlite_conn")],
+    ) -> bool:
+        nonlocal guard_calls
+        guard_calls += 1
+        conn, _ = db
+        row = conn.execute("SELECT v FROM t").fetchone()
+        return request.headers.get("x-ok") == "1" and row == ("ok",)
+
+    def sync_query(db: Annotated[tuple[sqlite3.Connection, int], Dependency("sqlite_conn")]) -> dict[str, Any]:
+        nonlocal handler_calls
+        handler_calls += 1
+        conn, open_tid = db
+        handler_tid = threading.get_ident()
+        assert handler_tid == open_tid
+        row = conn.execute("SELECT v FROM t").fetchone()
+        return {"value": row[0], "calls": handler_calls}
+
+    app = Vertebra(
+        stores={"response_cache": _AsyncOnlyMemoryStore()},
+        dependencies={"sqlite_conn": Provider(open_sqlite, scope="request")},
+    )
+    app.get(
+        "/db",
+        cache=True,
+        sync_to_thread=True,
+        guards=[di_guard if guard_uses_req_scope else stateless_guard],
+    )(sync_query)
+
+    async with AsyncTestClient(app) as client:
+        first = await client.get("/db", headers={"x-ok": "1"})
+        denied = await client.get("/db", headers={"x-ok": "0"})
+        hit = await client.get("/db", headers={"x-ok": "1"})
+
+    assert first.status_code == 200
+    assert first.json() == {"value": "ok", "calls": 1}
+    assert denied.status_code == 403
+    assert hit.status_code == 200
+    assert hit.json() == {"value": "ok", "calls": 1}
+    assert guard_calls == 3
+    assert handler_calls == 1
+    assert all(open_tid == close_tid for open_tid, close_tid, _ in observed_threads)
+    assert db_opens == (3 if guard_uses_req_scope else 1)
 
 
 def test_jwks_offload_spec_serialization_and_decode_ingress_jwt_claims() -> None:
