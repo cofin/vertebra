@@ -18,6 +18,11 @@ pub use vertebra_db::py_broker::FREE_THREADED;
 /// Extension module initialization.
 #[pymodule(name = "_native", gil_used = false)]
 fn _sqlite(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {
+        label: "sqlite",
+        default_workers: Some(1),
+        max_blocking_threads: None,
+    });
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;

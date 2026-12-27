@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
 use vertebra_db::py_async::{
-    TaskAwaitable, WireResult, raw_status, spawn_blocking_completion,
-    spawn_blocking_completion_with_cancel, spawn_rust_db_task_with_attr,
+    ReadyAwaitable, TaskAwaitable, WireResult, raw_status, ready_ok, spawn_blocking_completion,
+    spawn_blocking_completion_with_cancel,
 };
 use vertebra_db::py_cursor::names_to_py_list;
 use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
@@ -1090,14 +1090,8 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, AsyncWire<'p
         })
     }
 
-    pub fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { Ok::<Py<Self>, DuckDBClientError>(slf) },
-            |_, obj| Ok(obj.into_any()),
-            |py, err| err.into_py_err(py),
-            DUCKDB_COMPLETION_DRAINER_ATTR,
-        )
+    pub fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<ReadyAwaitable>> {
+        ready_ok(py, slf.into_any())
     }
 
     #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]

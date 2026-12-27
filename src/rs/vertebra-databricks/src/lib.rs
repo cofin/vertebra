@@ -29,6 +29,11 @@ pub use vertebra_db::py_broker::FREE_THREADED;
 
 #[pymodule(name = "_native", gil_used = false)]
 pub fn _databricks(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {
+        label: "databricks",
+        default_workers: None,
+        max_blocking_threads: None,
+    });
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;

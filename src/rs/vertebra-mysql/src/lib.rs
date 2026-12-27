@@ -531,6 +531,11 @@ pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
 
 #[pymodule(name = "_native", gil_used = false)]
 fn _mysql(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {
+        label: "mysql",
+        default_workers: None,
+        max_blocking_threads: None,
+    });
     vertebra_db::install_rustls_provider();
     m.add_function(wrap_pyfunction!(broker_engine_capsule, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

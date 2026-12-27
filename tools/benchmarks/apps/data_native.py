@@ -50,9 +50,10 @@ def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
     app = Vertebra()
 
     @app.on_startup
-    def _verify_free_threaded_startup() -> None:
-        """Enforce strict free-threading when configured on the backend."""
+    async def _verify_and_seed_startup() -> None:
+        """Enforce strict free-threading and seed object and cache benchmark fixtures."""
         assert_free_threaded_runtime(strict=resolved_backend.config.strict_free_threading)
+        await resolved_backend.seed_bench_fixtures()
 
     @app.on_shutdown
     async def _close_backend() -> None:
@@ -134,6 +135,14 @@ def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
         """Store an object payload by key and return its persisted byte length."""
         size = await resolved_backend.put_object(key, body)
         return Response(200, encode_json_bytes({"key": key, "size": size}), json_headers)
+
+    @app.get("/redis-get")
+    async def redis_get_endpoint() -> Response:
+        """Fetch the seeded benchmark cache key or return HTTP 404 when absent."""
+        payload = await resolved_backend.get_cache_key("bench:key")
+        if payload is None:
+            return Response(404, b"Not Found", text_headers)
+        return Response(200, payload, text_headers)
 
     @app.get("/health")
     def health_endpoint() -> Response:

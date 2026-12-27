@@ -36,6 +36,7 @@ from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from tools.benchmarks.apps.db.core import WorldDriver
+    from vertebra.db.adapters.redis.driver import AsyncRedisDriver
 
 __all__ = (
     "FORBIDDEN_STORAGE_BACKENDS",
@@ -64,6 +65,7 @@ __all__ = (
 
 WORLD_ROW_COUNT: Final[int] = 10_000
 FORBIDDEN_STORAGE_BACKENDS: Final[frozenset[str]] = frozenset({"minio"})
+VALID_CACHE_BACKENDS: Final[frozenset[str]] = frozenset({"memory", "redis"})
 VALID_DB_BACKENDS: Final[frozenset[str]] = frozenset({"memory", "sqlite", "postgres"})
 VALID_DB_ADAPTERS: Final[frozenset[str]] = frozenset(
     {"native", "asyncpg", "psycopg", "sqlspec", "advanced_alchemy", "stdlib"}
@@ -210,7 +212,9 @@ def load_backend_config(env: Mapping[str, str] | None = None) -> DataBackendConf
         VALID_DB_ADAPTER_FLAVORS,
         "vertebra",
     )
-    cache_backend = source.get("VTB_BENCH_CACHE_BACKEND", "memory").strip().lower() or "memory"
+    cache_backend = _validate_db_choice(
+        "cache_backend", source.get("VTB_BENCH_CACHE_BACKEND", "memory"), VALID_CACHE_BACKENDS, "memory"
+    )
     broker_mode = source.get("VTB_BENCH_BROKER_MODE", "none").strip().lower() or "none"
     return DataBackendConfig(
         db_backend=db_backend,
@@ -385,9 +389,11 @@ class DataBackend:
         "_cache_lock",
         "_db_lock",
         "_driver",
+        "_kv_cache",
         "_memory_fortunes",
         "_memory_items",
         "_memory_rows",
+        "_redis_driver",
         "_rng_local",
         "_store_lock",
         "_sync_store",
@@ -401,16 +407,19 @@ class DataBackend:
         _validate_db_choice("db_backend", resolved.db_backend, VALID_DB_BACKENDS, "memory")
         _validate_db_choice("db_adapter", resolved.db_adapter, VALID_DB_ADAPTERS, "native")
         _validate_db_choice("db_adapter_flavor", resolved.db_adapter_flavor, VALID_DB_ADAPTER_FLAVORS, "vertebra")
+        _validate_db_choice("cache_backend", resolved.cache_backend, VALID_CACHE_BACKENDS, "memory")
         self.config: DataBackendConfig = resolved
         self._db_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._store_lock = threading.Lock()
         self._rng_local = threading.local()
         self._cache: dict[int, WorldRow] = {}
+        self._kv_cache: dict[str, bytes] = {}
         self._memory_rows: list[int] = []
         self._memory_fortunes: list[FortuneRow] = []
         self._memory_items: list[AsyncDbItem] = []
         self._driver: WorldDriver | None = None
+        self._redis_driver: AsyncRedisDriver | None = None
         self._sync_store: SyncObjectStore | None = None
         self._async_store: AsyncObjectStore | None = None
         self._init_database()
@@ -705,6 +714,37 @@ class DataBackend:
         result = await async_store.put(key, data)
         return int(result.size)
 
+    def _ensure_redis_driver(self) -> "AsyncRedisDriver":
+        """Lazily initialize the native ``AsyncRedisDriver`` for Redis cache benchmarks."""
+        driver = self._redis_driver
+        if driver is not None:
+            return driver
+        with self._cache_lock:
+            driver = self._redis_driver
+            if driver is None:
+                driver_mod = ensure_module("vertebra.db.adapters.redis.driver")
+                config_mod = ensure_module("vertebra.db.adapters.redis.config")
+                dsn = self.config.cache_dsn or "redis://127.0.0.1:6379/0"
+                driver = driver_mod.AsyncRedisDriver(config_mod.RedisConfig(url=dsn))
+                self._redis_driver = driver
+            return driver
+
+    async def get_cache_key(self, key: str) -> bytes | None:
+        """Asynchronously read a raw benchmark cache value from Redis or memory."""
+        if self.config.cache_backend == "redis":
+            return await self._ensure_redis_driver().get(key)
+        with self._cache_lock:
+            return self._kv_cache.get(key)
+
+    async def seed_bench_fixtures(self) -> None:
+        """Seed the default 4 KiB object and ``bench:key`` cache fixture."""
+        await self.put_object("bench-4k", b"x" * 4096)
+        if self.config.cache_backend == "redis":
+            await self._ensure_redis_driver().set("bench:key", b"ok")
+        else:
+            with self._cache_lock:
+                self._kv_cache["bench:key"] = b"ok"
+
     def _close_stores(self) -> None:
         """Close lazily initialized sync and async object stores."""
         with self._store_lock:
@@ -723,10 +763,15 @@ class DataBackend:
         self._close_stores()
 
     async def aclose(self) -> None:
-        """Asynchronously release open database pools and object storage resources."""
+        """Asynchronously release open database pools, Redis drivers, and object storage resources."""
         if self._driver is not None:
             await self._driver.aclose()
             self._driver = None
+        with self._cache_lock:
+            redis_driver = self._redis_driver
+            self._redis_driver = None
+        if redis_driver is not None:
+            await redis_driver.close()
         self._close_stores()
 
 

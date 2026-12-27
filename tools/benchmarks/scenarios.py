@@ -134,6 +134,10 @@ SCENARIOS: dict[str, Scenario] = {
         path="/object/bench-64k",
         description="Object storage GET 64 KB payload",
     ),
+    "redis_get": Scenario(
+        path="/redis-get",
+        description="Redis GET single key",
+    ),
     "grpc_db": Scenario(
         path="/vertebra.bench.BenchmarkService/GetDb",
         method="POST",

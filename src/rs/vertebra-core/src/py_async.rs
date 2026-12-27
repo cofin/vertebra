@@ -26,7 +26,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyCFunction, PyDict, PyTuple};
 use pyo3::types::{PyString, PyType, PyWeakref, PyWeakrefMethods, PyWeakrefReference};
 use pyo3::{PyTraverseError, PyVisit};
-use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime, RuntimeFlavor};
 use tokio::task::AbortHandle;
 
 use crate::notify::AsyncCompletionQueue;
@@ -175,24 +175,90 @@ pub struct CompletedTask {
     pub produce: OutcomeProducer,
 }
 
+/// Per-extension Tokio runtime configuration registered during `#[pymodule]` init.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeConfig {
+    pub label: &'static str,
+    pub default_workers: Option<usize>,
+    pub max_blocking_threads: Option<usize>,
+}
+
+static RUNTIME_CONFIG: OnceLock<RuntimeConfig> = OnceLock::new();
+static EMBEDDED_RUNTIME_HANDLE: OnceLock<Handle> = OnceLock::new();
 static SHARED_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
-/// Return a handle to the shared multi-threaded Tokio runtime (`VERTEBRA_IO_THREADS` overrides the worker count).
+/// Register per-wheel runtime naming and worker sizing before [`runtime_handle`] runs.
+pub fn configure_runtime(config: RuntimeConfig) {
+    let _ = RUNTIME_CONFIG.set(config);
+}
+
+/// Register the enclosing `vertebra-server` multi-thread Tokio runtime handle for statically
+/// linked workers before `SHARED_RUNTIME` initializes.
+///
+/// Ignores `current_thread` handles (which would deadlock if joined from the `block_on` thread)
+/// and calls made after `SHARED_RUNTIME` has already been initialized. When accepted, this
+/// handle takes precedence over `VERTEBRA_IO_THREADS` for statically linked `vertebra-py`.
+pub fn set_embedded_runtime_handle(handle: Handle) {
+    if handle.runtime_flavor() != RuntimeFlavor::MultiThread || SHARED_RUNTIME.get().is_some() {
+        return;
+    }
+    let _ = EMBEDDED_RUNTIME_HANDLE.set(handle);
+}
+
+fn format_runtime_thread_name(label: Option<&str>) -> String {
+    match label {
+        Some(name) if !name.is_empty() => format!("vtb-{name}"),
+        _ => String::from("vtb-core-rt"),
+    }
+}
+
+fn resolve_runtime_worker_threads(
+    config: Option<&RuntimeConfig>,
+    env_override: Option<&str>,
+    available_cpus: usize,
+) -> usize {
+    let default_threads = available_cpus.clamp(2, 4);
+    env_override
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .or_else(|| config.and_then(|c| c.default_workers))
+        .unwrap_or(default_threads)
+        .clamp(1, 64)
+}
+
+fn resolve_max_blocking_threads(config: Option<&RuntimeConfig>) -> Option<usize> {
+    config
+        .and_then(|c| c.max_blocking_threads)
+        .map(|n| n.max(1))
+}
+
+/// Return a handle to the shared multi-threaded Tokio runtime.
+///
+/// Returns the handle registered via [`set_embedded_runtime_handle`] first (taking precedence
+/// over `VERTEBRA_IO_THREADS` for statically linked `vertebra-py`). Otherwise lazily builds a
+/// per-extension runtime where `VERTEBRA_IO_THREADS` (`1..=64`) overrides the configured default.
 pub fn runtime_handle() -> &'static Handle {
+    if let Some(handle) = EMBEDDED_RUNTIME_HANDLE.get() {
+        return handle;
+    }
     SHARED_RUNTIME
         .get_or_init(|| {
-            let default_threads = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 16))
+            let config = RUNTIME_CONFIG.get();
+            let available_cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
                 .unwrap_or(4);
-            let worker_threads = std::env::var("VERTEBRA_IO_THREADS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .map(|n| n.clamp(1, 64))
-                .unwrap_or(default_threads);
-            Builder::new_multi_thread()
+            let env_override = std::env::var("VERTEBRA_IO_THREADS").ok();
+            let worker_threads =
+                resolve_runtime_worker_threads(config, env_override.as_deref(), available_cpus);
+            let thread_name = format_runtime_thread_name(config.map(|c| c.label));
+            let mut builder = Builder::new_multi_thread();
+            builder
                 .worker_threads(worker_threads)
                 .enable_all()
-                .thread_name("vtb-core-rt")
+                .thread_name(thread_name);
+            if let Some(max_blocking) = resolve_max_blocking_threads(config) {
+                builder.max_blocking_threads(max_blocking);
+            }
+            builder
                 .build()
                 .expect("failed to build vertebra-core tokio runtime")
         })
@@ -2705,6 +2771,339 @@ asyncio.run(asyncio.wait_for(main(), 5))
                 assert_ring_dropped(weak, label);
             }
             assert!(globals.get_item("lp_ro_live").unwrap().is_some());
+        });
+    }
+
+    #[test]
+    fn format_runtime_thread_name_and_worker_resolution() {
+        let labels = [
+            "bigquery",
+            "databricks",
+            "db2",
+            "duckdb",
+            "mongodb",
+            "mssql",
+            "mysql",
+            "oracle",
+            "postgres",
+            "py",
+            "redis",
+            "spanner",
+            "sqlite",
+            "storage",
+            "sybase",
+            "valkey",
+        ];
+        for label in labels {
+            let formatted = super::format_runtime_thread_name(Some(label));
+            assert_eq!(formatted, format!("vtb-{label}"));
+            assert!(
+                formatted.len() <= 15,
+                "{formatted} exceeds 15-byte OS thread name limit"
+            );
+        }
+        assert_eq!(super::format_runtime_thread_name(None), "vtb-core-rt");
+        assert_eq!(super::format_runtime_thread_name(Some("")), "vtb-core-rt");
+
+        let blocking = super::RuntimeConfig {
+            label: "sqlite",
+            default_workers: Some(1),
+            max_blocking_threads: None,
+        };
+        let async_io = super::RuntimeConfig {
+            label: "postgres",
+            default_workers: None,
+            max_blocking_threads: None,
+        };
+        assert_eq!(
+            super::resolve_runtime_worker_threads(Some(&blocking), None, 48),
+            1
+        );
+        assert_eq!(
+            super::resolve_runtime_worker_threads(Some(&blocking), Some(" 3 "), 48),
+            3
+        );
+        assert_eq!(
+            super::resolve_runtime_worker_threads(None, Some(" 4\n"), 48),
+            4
+        );
+        assert_eq!(super::resolve_max_blocking_threads(None), None);
+        assert_eq!(super::resolve_max_blocking_threads(Some(&async_io)), None);
+        let capped = super::RuntimeConfig {
+            label: "sqlite",
+            default_workers: Some(1),
+            max_blocking_threads: Some(0),
+        };
+        assert_eq!(super::resolve_max_blocking_threads(Some(&capped)), Some(1));
+        let capped_64 = super::RuntimeConfig {
+            label: "sqlite",
+            default_workers: Some(1),
+            max_blocking_threads: Some(64),
+        };
+        assert_eq!(
+            super::resolve_max_blocking_threads(Some(&capped_64)),
+            Some(64)
+        );
+        let current_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        super::set_embedded_runtime_handle(current_rt.handle().clone());
+        assert!(super::EMBEDDED_RUNTIME_HANDLE.get().is_none());
+        assert_eq!(
+            super::resolve_runtime_worker_threads(Some(&async_io), None, 48),
+            4
+        );
+        assert_eq!(
+            super::resolve_runtime_worker_threads(Some(&async_io), None, 3),
+            3
+        );
+        assert_eq!(super::resolve_runtime_worker_threads(None, None, 1), 2);
+        assert_eq!(super::resolve_runtime_worker_threads(None, Some("0"), 8), 1);
+        assert_eq!(
+            super::resolve_runtime_worker_threads(None, Some("128"), 8),
+            64
+        );
+    }
+
+    #[test]
+    #[ignore = "profiling helper for native-completion-bridge ch01:t03"]
+    fn bridge_stage_costs() {
+        Python::initialize();
+        Python::attach(|py| {
+            let backends = ["asyncio", "uvloop", "rloop", "zuvloop"];
+            let rounds: usize = 5;
+            let ops_per_round: usize = 2_000;
+            let burst_size: usize = 64;
+            let attr_name: &'static str = "_vertebra_stage_profile_drainer";
+            let attr_str = pyo3::types::PyString::intern(py, attr_name);
+
+            let mut clock_samples = Vec::with_capacity(rounds);
+            for _ in 0..rounds {
+                let mut acc = 0_u128;
+                for _ in 0..ops_per_round {
+                    let t0 = Instant::now();
+                    acc += t0.elapsed().as_nanos();
+                }
+                clock_samples.push(acc as f64 / ops_per_round as f64);
+            }
+            clock_samples.sort_by(f64::total_cmp);
+            let clock_ns = clock_samples[rounds / 2];
+
+            let median = |mut vals: Vec<f64>| -> f64 {
+                vals.sort_by(f64::total_cmp);
+                vals[vals.len() / 2]
+            };
+
+            let importlib = py.import("importlib.util").unwrap();
+            let asyncio = py.import("asyncio").unwrap();
+
+            for backend in backends {
+                if backend != "asyncio"
+                    && importlib
+                        .call_method1("find_spec", (backend,))
+                        .unwrap()
+                        .is_none()
+                {
+                    println!("backend={backend} status=skipped");
+                    continue;
+                }
+                let loop_obj = if backend == "asyncio" {
+                    asyncio.call_method0("new_event_loop").unwrap()
+                } else {
+                    py.import(backend)
+                        .unwrap()
+                        .call_method0("new_event_loop")
+                        .unwrap()
+                };
+                asyncio
+                    .call_method1("set_event_loop", (&loop_obj,))
+                    .unwrap();
+                let ring = ensure_completion_ring(py, &loop_obj, attr_name).unwrap();
+                let drainer = loop_obj
+                    .getattr(&attr_str)
+                    .unwrap()
+                    .cast_into::<super::CompletionDrainer>()
+                    .unwrap();
+                let create_future = pyo3::intern!(py, "create_future");
+                let add_done_cb = pyo3::intern!(py, "add_done_callback");
+                let set_result = pyo3::intern!(py, "set_result");
+                let loop_thread = std::thread::current().id();
+
+                let mut lookup_rounds = Vec::with_capacity(rounds);
+                let mut alloc_rounds = Vec::with_capacity(rounds);
+                let mut enqueue_seq_rounds = Vec::with_capacity(rounds);
+                let mut drain_seq_rounds = Vec::with_capacity(rounds);
+                let mut enqueue_burst_rounds = Vec::with_capacity(rounds);
+                let mut drain_burst_rounds = Vec::with_capacity(rounds);
+                let mut get_loop_rounds = Vec::with_capacity(rounds);
+                let run_get_loop = PyCFunction::new_closure(
+                    py,
+                    None,
+                    None,
+                    move |args: &Bound<'_, PyTuple>, _| -> PyResult<f64> {
+                        let py = args.py();
+                        let t0 = Instant::now();
+                        for _ in 0..ops_per_round {
+                            let lp = super::get_running_loop(py)?;
+                            std::hint::black_box(lp);
+                        }
+                        Ok(t0.elapsed().as_nanos() as f64 / ops_per_round as f64)
+                    },
+                )
+                .unwrap();
+                let globals = PyDict::new(py);
+                globals.set_item("measure_get_loop", run_get_loop).unwrap();
+                let coro_script =
+                    CString::new("async def _probe_gl():\n    return measure_get_loop()\n")
+                        .unwrap();
+                py.run(&coro_script, Some(&globals), None).unwrap();
+                let probe_gl = globals.get_item("_probe_gl").unwrap().unwrap();
+
+                for round in 0..=rounds {
+                    for _ in 0..ops_per_round {
+                        let r = ensure_completion_ring(py, &loop_obj, attr_name).unwrap();
+                        std::hint::black_box(r);
+                    }
+
+                    let t_lookup = Instant::now();
+                    for _ in 0..ops_per_round {
+                        let r = ensure_completion_ring(py, &loop_obj, attr_name).unwrap();
+                        std::hint::black_box(r);
+                    }
+                    let lookup_ns = t_lookup.elapsed().as_nanos() as f64 / ops_per_round as f64;
+
+                    let mut get_loop_ns = f64::NAN;
+                    if let Ok(coro) = probe_gl.call0()
+                        && let Ok(val) = loop_obj.call_method1("run_until_complete", (coro,))
+                    {
+                        get_loop_ns = val.extract::<f64>().unwrap_or(f64::NAN);
+                    }
+
+                    let mut built_futs = Vec::with_capacity(ops_per_round);
+                    let mut built_awaitables = Vec::with_capacity(ops_per_round);
+                    let t_alloc = Instant::now();
+                    for _ in 0..ops_per_round {
+                        let fut = loop_obj.call_method0(create_future).unwrap();
+                        let state = super::CancelState::new();
+                        let canceller = Py::new(
+                            py,
+                            super::TaskCanceller {
+                                state: Arc::clone(&state),
+                            },
+                        )
+                        .unwrap();
+                        fut.call_method1(add_done_cb, (canceller.bind(py),))
+                            .unwrap();
+                        let fut_unbound = fut.unbind();
+                        let awaitable = Py::new(
+                            py,
+                            super::TaskAwaitable {
+                                future: fut_unbound.clone_ref(py),
+                                loop_thread,
+                                state,
+                            },
+                        )
+                        .unwrap();
+                        built_futs.push(fut_unbound);
+                        built_awaitables.push(awaitable);
+                    }
+                    let alloc_ns = t_alloc.elapsed().as_nanos() as f64 / ops_per_round as f64;
+                    for fut in &built_futs {
+                        let _ = fut.bind(py).call_method1(set_result, (py.None(),));
+                    }
+                    drop(built_awaitables);
+                    drop(built_futs);
+                    let stop_fn = loop_obj.getattr("stop").unwrap();
+                    loop_obj.call_method1("call_soon", (&stop_fn,)).unwrap();
+                    loop_obj.call_method0("run_forever").unwrap();
+
+                    let mut seq_items: Vec<super::CompletedTask> =
+                        Vec::with_capacity(ops_per_round);
+                    for _ in 0..ops_per_round {
+                        let fut = loop_obj.call_method0(create_future).unwrap().unbind();
+                        seq_items.push(super::CompletedTask {
+                            future: fut,
+                            produce: Box::new(|py, _| Ok(py.None())),
+                        });
+                    }
+                    let mut push_seq_total = 0_u128;
+                    let mut drain_seq_total = 0_u128;
+                    for item in seq_items {
+                        let tp = Instant::now();
+                        assert!(ring.completion.push(item));
+                        push_seq_total += tp.elapsed().as_nanos();
+                        let td = Instant::now();
+                        drainer.get().__call__(py).unwrap();
+                        drain_seq_total += td.elapsed().as_nanos();
+                    }
+                    let enqueue_seq_ns =
+                        (push_seq_total as f64 / ops_per_round as f64 - clock_ns).max(0.0);
+                    let drain_seq_ns =
+                        (drain_seq_total as f64 / ops_per_round as f64 - clock_ns).max(0.0);
+
+                    let bursts = ops_per_round / burst_size;
+                    let total_burst_ops = bursts * burst_size;
+                    let mut burst_batches: Vec<Vec<super::CompletedTask>> =
+                        Vec::with_capacity(bursts);
+                    for _ in 0..bursts {
+                        let mut batch = Vec::with_capacity(burst_size);
+                        for _ in 0..burst_size {
+                            let fut = loop_obj.call_method0(create_future).unwrap().unbind();
+                            batch.push(super::CompletedTask {
+                                future: fut,
+                                produce: Box::new(|py, _| Ok(py.None())),
+                            });
+                        }
+                        burst_batches.push(batch);
+                    }
+                    let mut push_burst_total = 0_u128;
+                    let mut drain_burst_total = 0_u128;
+                    for batch in burst_batches {
+                        let tp = Instant::now();
+                        for (idx, item) in batch.into_iter().enumerate() {
+                            assert_eq!(ring.completion.push(item), idx == 0);
+                        }
+                        push_burst_total += tp.elapsed().as_nanos();
+                        let td = Instant::now();
+                        drainer.get().__call__(py).unwrap();
+                        drain_burst_total += td.elapsed().as_nanos();
+                    }
+                    let enqueue_burst_ns = (push_burst_total as f64 - bursts as f64 * clock_ns)
+                        .max(0.0)
+                        / total_burst_ops as f64;
+                    let drain_burst_ns = (drain_burst_total as f64 - bursts as f64 * clock_ns)
+                        .max(0.0)
+                        / total_burst_ops as f64;
+
+                    if round > 0 {
+                        lookup_rounds.push(lookup_ns);
+                        alloc_rounds.push(alloc_ns);
+                        enqueue_seq_rounds.push(enqueue_seq_ns);
+                        drain_seq_rounds.push(drain_seq_ns);
+                        enqueue_burst_rounds.push(enqueue_burst_ns);
+                        drain_burst_rounds.push(drain_burst_ns);
+                        get_loop_rounds.push(get_loop_ns);
+                    }
+                }
+
+                println!(
+                    "backend={backend} clock_ns={clock_ns:.1} get_running_loop_ns={:.1} lookup_ns={:.1} alloc_ns={:.1} enqueue_seq_ns={:.1} drain_seq_ns={:.1} enqueue_burst64_ns={:.1} drain_burst64_ns={:.1}",
+                    median(get_loop_rounds),
+                    median(lookup_rounds),
+                    median(alloc_rounds),
+                    median(enqueue_seq_rounds),
+                    median(drain_seq_rounds),
+                    median(enqueue_burst_rounds),
+                    median(drain_burst_rounds),
+                );
+                drop(drainer);
+                drop(ring);
+                loop_obj.call_method0("close").unwrap();
+            }
+            asyncio
+                .call_method1("set_event_loop", (py.None(),))
+                .unwrap();
         });
     }
 }
