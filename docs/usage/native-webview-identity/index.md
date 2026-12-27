@@ -22,30 +22,30 @@ policies, DI-in-Guards, CSRF, security headers, and rate limiting.
 | **[OAuth and OpenID Connect](oauth.md)** | Sign users in through external OAuth 2.1 and OpenID Connect providers, and link those identities to local accounts with an encrypted token vault. |
 | **[WebSocket Tokens & Native App Associations](native-apps.md)** | Two pieces that native WebView and mobile clients need: origin checks and single-use tokens for WebSocket connections, and the well-known files that link an app to your domain. |
 
-Install the optional extras needed for WebAuthn and OIDC signature verification:
+Install the optional third-party packages needed for WebAuthn and OIDC signature verification directly:
 
 === "uv"
 
     ```bash
-    uv add "vertebra-core[passkeys,iap]"
+    uv add webauthn "pyjwt[crypto]" cryptography
     ```
 
 === "pip"
 
     ```bash
-    pip install "vertebra-core[passkeys,iap]"
+    pip install webauthn "pyjwt[crypto]" cryptography
     ```
 
 === "pdm"
 
     ```bash
-    pdm add "vertebra-core[passkeys,iap]"
+    pdm add webauthn "pyjwt[crypto]" cryptography
     ```
 
 === "poetry"
 
     ```bash
-    poetry add "vertebra-core[passkeys,iap]"
+    poetry add webauthn "pyjwt[crypto]" cryptography
     ```
 
 When OpenTelemetry is installed, the OAuth and passkey counters record

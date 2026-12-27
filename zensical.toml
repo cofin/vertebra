@@ -1,6 +1,6 @@
 [project]
 site_name = "Vertebra"
-site_description = "One runtime for Python and TypeScript — backend, frontend, web, gRPC, workers, and standalone apps."
+site_description = "One runtime for Python and TypeScript: backend, frontend, web, gRPC, workers, and standalone apps."
 site_url = "https://cofin.github.io/vertebra/"
 repo_url = "https://github.com/cofin/vertebra"
 repo_name = "cofin/vertebra"
@@ -79,6 +79,7 @@ nav = [
     { "HTTP/1.1, HTTP/2, HTTP/3 & gRPC Ingress" = "architecture/http-ingress.md" },
     { "PyO3 Bridge & Worker Lanes" = "architecture/pyo3-and-workers.md" },
     { "Bundler, QuickJS SSR & TypeScript SDK" = "architecture/bundler-and-client.md" },
+    { "Benchmarks" = "architecture/benchmarks.md" },
   ] },
   { "Reference" = [
     { "Overview" = "reference/index.md" },

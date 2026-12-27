@@ -200,7 +200,7 @@ that does not declare `public(...)` or `exclude()`.
   `SecurityConfig(identity_resolver=...)`), `AuthorizationSnapshot` (populated
   via `SecurityConfig(authorization_resolver=...)`), or any app/request
   dependency directly into guard and handler signatures. App-only guard
-  dependencies stay on the zero-overhead fast path.
+  dependencies stay on the direct dispatch path.
 
 ```python
 import os

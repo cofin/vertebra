@@ -1,6 +1,6 @@
 # vertebra-sybase
 
-Standalone pure-Rust SAP ASE / Sybase (TDS 5.0) driver, PEP 249 DB-API 2.0, SQLAlchemy, and SQLSpec client for Python, requiring zero Open Client, FreeTDS, or ODBC libraries and no web server.
+Standalone SAP ASE / Sybase (TDS 5.0) driver, PEP 249 DB-API 2.0, SQLAlchemy, and SQLSpec client for Python, requiring zero Open Client, FreeTDS, or ODBC libraries and no web server.
 
 ## Installation
 
@@ -11,7 +11,7 @@ uv add vertebra-sybase
 pip install vertebra-sybase
 ```
 
-Installing `vertebra-sybase` pulls only `vertebra-sybase`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, `rich`, `anyio`, `pyyaml`, or Open Client / FreeTDS / ODBC C libraries.
+Installing `vertebra-sybase` pulls only `vertebra-sybase`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or Open Client / FreeTDS / ODBC C libraries.
 
 For optional integrations, install the packages you use directly alongside `vertebra-sybase`:
 
@@ -20,7 +20,7 @@ For optional integrations, install the packages you use directly alongside `vert
 
 ## Features
 
-- Pure-Rust TDS 5.0 wire protocol for SAP ASE / Sybase with zero Open Client, FreeTDS, or ODBC native library dependency.
+- Native TDS 5.0 wire protocol for SAP ASE / Sybase with zero Open Client, FreeTDS, or ODBC native library dependency.
 - Synchronous (`SyncSybaseDriver`) and asynchronous (`AsyncSybaseDriver`) drivers with `?`, `:name`, and `@name` placeholder rewriting for `TDS_DYNAMIC` execution while preserving `@@` system globals, `use_database` catalog switching, and transactional pipelines.
 - Lossless exact decimal scaling (`Decimal128(p, s)`, including `MONEY` and `SMALLMONEY`) in zero-row schema-preserving `VTBARROW` shared-memory Arrow IPC export (`select_to_arrow`, `stream_arrow_batches`, `load_from_arrow`).
 - Direct TLS (`sybases://`, `tls_mode`, `tls_profile="compatible"` or `"strict"`), custom CA bundles via `ca_pem` / `ssl_ca`, mTLS client certificates (`client_cert_pem`, `client_key_pem`), `ENCRYPT4` RSA-OAEP-SHA1 password encryption, out-of-band `ATTENTION` cancellation, and `DBRPC v2` cross-worker shared-memory broker leasing.

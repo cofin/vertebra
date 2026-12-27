@@ -14,7 +14,7 @@ hide:
     <span class="vertebra-brand-text">Vertebra</span>
   </div>
   <p class="vertebra-hero-lead">
-    One runtime for Python and TypeScript — backend, frontend, web, gRPC, workers, and standalone apps.
+    One runtime for Python and TypeScript: backend, frontend, web, gRPC, workers, and standalone apps.
   </p>
   <div class="vertebra-hero-actions">
     <a class="vertebra-cta vertebra-cta--primary" href="getting-started/quickstart/">Get Started</a>
@@ -144,14 +144,9 @@ vtb run app:app --host 127.0.0.1 --port 8000
 | Area | What's included |
 | --- | --- |
 | **HTTP server** | HTTP/1.1, HTTP/2, HTTP/3, gRPC, WebSockets, SSE, TLS, compression, and static files. |
-| **Existing apps & gradual adoption** | Serve existing Litestar, FastAPI, Starlette, Flask, and Django apps via ASGI, WSGI, or RSGI with `vtb run`, offload routing and middleware to the server, and mount apps side by side with `--mount`. |
-| **Cooperative multiprocessing** | Runs in-process by default, scales across worker processes over shared memory with shared connection broker pools, statement caches, and pub/sub rings on standard Python, and scales across threads on free-threaded Python. |
-| **Databases & analytics** | Sync and async drivers for PostgreSQL, MySQL, MariaDB, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, Databricks, MongoDB, Db2, Sybase, Redis, and Valkey, with pipelining, cloud IAM dialers, change feeds, and Arrow/DataFusion support. |
-| **Object storage** | One sync and async API for S3, GCS, Azure Blob, Cloudflare R2, OCI, HTTP, local files, and in-memory stores, with streaming, presigned URLs, and Parquet range reads. |
-| **Frontend & SSR** | Built-in TypeScript/JSX bundler, QuickJS server-side rendering, Inertia, HTMX, and a bundled TypeScript client with schema codegen. |
+| **Existing apps** | Run Litestar, FastAPI, Starlette, Flask, and Django apps over ASGI, WSGI, or RSGI with `vtb run`, and mount apps side by side with `--mount`. |
+| **Concurrency** | Runs in-process by default, scales across worker processes over shared memory on standard Python, and scales across threads on free-threaded Python. |
+| **Databases** | Standalone sync and async drivers for 15 database and cache engines, with pipelining, cloud IAM dialers, change feeds, and Arrow support. |
+| **Object storage** | Sync and async API for S3, GCS, Azure Blob, Cloudflare R2, OCI, HTTP, local files, and in-memory stores, with streaming and Parquet range reads. |
+| **Frontend & SSR** | TypeScript/JSX bundler, QuickJS server-side rendering, Inertia, HTMX, and a bundled TypeScript client with schema codegen. |
 | **AI & agents** | Built-in MCP and A2A servers, a stdio bridge, tool workflows, and vector embeddings. |
-
-## Runtime Overview
-
-![Vertebra runtime architecture](assets/diagrams/runtime-architecture-light.svg#only-light)
-![Vertebra runtime architecture](assets/diagrams/runtime-architecture-dark.svg#only-dark)

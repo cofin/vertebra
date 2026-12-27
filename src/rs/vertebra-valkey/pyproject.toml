@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-valkey"
 version = "0.13.0"
-description = "Standalone pure-Rust Valkey 8.0+/9.0 client for Python — GIL-free sync and async RESP3, Cluster, Sentinel, hash-field expiration, Memorystore IAM, Pub/Sub, Streams, and distributed cache."
+description = "Standalone Valkey 8.0+/9.0 client for Python: GIL-free sync and async RESP3, Cluster, Sentinel, hash-field expiration, Memorystore IAM, Pub/Sub, Streams, and distributed cache."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

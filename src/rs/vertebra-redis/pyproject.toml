@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-redis"
 version = "0.13.0"
-description = "Standalone native Rust Redis 7.2+/8.0 client for Python — GIL-free sync and async RESP3, Sentinel, Cluster, pipelines, Pub/Sub, Streams, and distributed cache."
+description = "Standalone Redis 7.2+/8.0 client for Python: GIL-free sync and async RESP3, Sentinel, Cluster, pipelines, Pub/Sub, Streams, and distributed cache."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

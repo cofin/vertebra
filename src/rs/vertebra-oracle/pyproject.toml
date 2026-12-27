@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-oracle"
 version = "0.13.0"
-description = "Standalone pure-Rust Oracle 26ai Thin driver (TNS), pool, DB-API 2.0, SQLAlchemy, and SQLSpec client — zero Oracle Instant Client."
+description = "Standalone Oracle 26ai Thin driver (TNS), pool, DB-API 2.0, SQLAlchemy, and SQLSpec client for Python with no Oracle Instant Client."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

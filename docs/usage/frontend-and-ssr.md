@@ -129,7 +129,7 @@ vtb doctor
 
 `StaticFilesPlugin` serves one URL prefix from one or more directories.
 `SPAPlugin` serves one build directory with history fallback for client-side
-routes. Under `vtb run`, the Rust server answers both before route dispatch.
+routes. Under `vtb run`, the server answers both before route dispatch.
 In-process test clients and apps running without the native server use a
 Python fallback with the same rules.
 
@@ -265,7 +265,7 @@ Both plugins share these rules:
   `max-age=0, must-revalidate` unless you set `default_max_age`. Every file
   carries a weak `ETag`, and a matching `If-None-Match` returns `304`.
 - **Content types.** One extension table, matched case-insensitively, sets
-  `Content-Type` in both the Rust server and the Python fallback. It covers
+  `Content-Type` in both the server and the Python fallback. It covers
   HTML, JavaScript, CSS, JSON, source maps, web manifests, text, XML, SVG,
   common image, font, audio, and video formats, and PDF. `.wasm` is always
   `application/wasm`, which streaming WebAssembly compilation requires. Other

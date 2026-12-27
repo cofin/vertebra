@@ -1,6 +1,6 @@
 # vertebra-redis
 
-Standalone native Rust Redis 7.2+ / 8.0+ client for Python with GIL-free sync and async RESP3 multiplexing, Sentinel and Cluster routing, pipelines, Pub/Sub, Streams, and distributed caching without `redis-py` or any web server runtime.
+Standalone Redis 7.2+ / 8.0+ client for Python with GIL-free sync and async RESP3 multiplexing, Sentinel and Cluster routing, pipelines, Pub/Sub, Streams, and distributed caching without `redis-py` or any web server runtime.
 
 ## Installation
 
@@ -14,7 +14,7 @@ uv add vertebra-redis
 pip install vertebra-redis
 ```
 
-Installing `vertebra-redis` pulls in only three packages: `vertebra-redis`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, CLI dependencies (`click`, `rich`, `pyyaml`, `anyio`), C client libraries, or `redis-py`.
+Installing `vertebra-redis` pulls in only three packages: `vertebra-redis`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, `click`, C client libraries, or `redis-py`.
 
 When pairing Redis with the Vertebra HTTP/gRPC server runtime, task queues, or WebSocket channel backends, install:
 
@@ -24,7 +24,7 @@ uv add "vertebra-server[redis]"
 
 ## Features
 
-- **Native Rust RESP3 client and connection pool**: Speaks `HELLO 3` with GIL-free I/O on both standard and free-threaded CPython, supporting `redis://` and TLS `rediss://` (including `tls_profile="strict"` for TLS 1.3).
+- **Native RESP3 client and connection pool**: Speaks `HELLO 3` with GIL-free I/O on both standard and free-threaded CPython, supporting `redis://` and TLS `rediss://` (including `tls_profile="strict"` for TLS 1.3).
 - **Standalone, Sentinel, and Cluster topologies**: Supports `topology="standalone"`, `topology="sentinel"` (`discover_sentinel_master()`, Sentinel ACL auth), and `topology="cluster"` with CRC16-XMODEM `hash_slot()` routing and automatic `MOVED` / `ASK` redirection handling.
 - **Opt-in replica reads and redirect capabilities**: Enables read-only Cluster replica routing via `read_from_replicas=True` and `CLIENT CAPA redirect` negotiation via `enable_capa_redirect=True`.
 - **Pipelining, Lua scripting, and client-side caching**: Supports batched and atomic (`MULTI` / `EXEC`) pipelines (`pipeline(atomic=...)`, `execute_pipeline()`), `eval_script()` (`EVALSHA` with automatic `EVAL` fallback), and `CLIENT TRACKING` local L1 caching with invalidation push callbacks.

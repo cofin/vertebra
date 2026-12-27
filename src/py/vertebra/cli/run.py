@@ -98,7 +98,7 @@ logger = logging.getLogger("vertebra.cli.run")
     envvar="VERTEBRA_TLS_PROFILE",
     show_default=True,
     help="TLS profile for HTTPS: compatible (TLS 1.2 and 1.3) or strict "
-    "(TLS 1.3 with X25519MLKEM768 or SECP384R1 key exchange)",
+    "(TLS 1.3 with X25519MLKEM768, SECP384R1MLKEM1024, or SECP384R1 key exchange)",
 )
 @click.option(
     "--worker-only",

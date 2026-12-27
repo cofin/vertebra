@@ -12,9 +12,7 @@ Command-line interface (`vtb`) for running Vertebra applications, hot-reload dev
 vtb [OPTIONS] COMMAND [ARGS]...
 ```
 
-Vertebra: High-performance polyglot application backbone.
-
-Python-first architecture with Rust IPC primitives.
+HTTP/gRPC server, web framework, database drivers, object storage, and asset bundler for Python.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -64,7 +62,7 @@ vtb run [OPTIONS] [APP]
 | `--shutdown-timeout` | `integer` | - | Shutdown timeout in milliseconds (default: max(30000, drain_timeout + 5000)) |
 | `--tls-cert` | `path` | - | Path to PEM certificate for HTTPS |
 | `--tls-key` | `path` | - | Path to PEM private key for HTTPS |
-| `--tls-profile` | `choice(compatible | strict)` | `"compatible"` | TLS profile for HTTPS: compatible (TLS 1.2 and 1.3) or strict (TLS 1.3 with X25519MLKEM768 or SECP384R1 key exchange) |
+| `--tls-profile` | `choice(compatible | strict)` | `"compatible"` | TLS profile for HTTPS: compatible (TLS 1.2 and 1.3) or strict (TLS 1.3 with X25519MLKEM768, SECP384R1MLKEM1024, or SECP384R1 key exchange) |
 | `--worker-only` | `flag` | `False` | Run background worker lanes with health probes only |
 | `--health-host` | `text` | - | Host for the --worker-only health probe (default: --host) |
 | `--health-port` | `integer range` | - | Port for the --worker-only health probe (default: --port) |

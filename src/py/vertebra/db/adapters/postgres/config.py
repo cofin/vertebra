@@ -96,7 +96,7 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     ca_pem: str | None = None
     """Optional inline Root CA PEM bundle used for PostgreSQL TLS verification."""
     tls_profile: Literal["compatible", "strict"] = "compatible"
-    """TLS profile for database connections; `strict` allows only TLS 1.3 with `X25519MLKEM768` or `SECP384R1` key exchange and needs an `sslmode` of `require`, `verify-ca`, or `verify-full`."""
+    """TLS profile for database connections; `strict` allows only TLS 1.3 with `X25519MLKEM768`, `SECP384R1MLKEM1024`, or `SECP384R1` key exchange and needs an `sslmode` of `require`, `verify-ca`, or `verify-full`."""
     enable_alloydb_columnar_engine: bool = False
     """When True, enable `google_columnar_engine.enabled = on` in session startup GUCs."""
     cockroach_cluster: str | None = None

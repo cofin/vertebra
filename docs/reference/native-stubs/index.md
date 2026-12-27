@@ -12,7 +12,7 @@ Low-level Rust classes and functions declared in PEP 561 `.pyi` stub files acros
 | Native Module | Backing Crate | Scope |
 | --- | --- | --- |
 | **`vertebra._vertebra`** | `vertebra-py`, `vertebra-core`, `vertebra-http`, `vertebra-db` | Request and response views, protocol scopes, shared-memory cache, outbound HTTP, and core IPC bridge. |
-| **`vertebra.build._native`** | `vertebra-bundler` | Oxc and Rolldown asset bundling, QuickJS SSR pool, and `.d.ts` declaration generation. |
+| **`vertebra.build._native`** | `vertebra-bundler` | Oxc asset bundling, QuickJS SSR pool, and `.d.ts` declaration generation. |
 | **`vertebra.storage._native`** | `vertebra-storage` | Sync and async object storage backed by Rust `object_store` and Tokio. |
 | **`vertebra.db.adapters.bigquery._native`** | `vertebra-bigquery` | BigQuery REST v2 queries and Storage Read/Write gRPC streams. |
 | **`vertebra.db.adapters.databricks._native`** | `vertebra-databricks` | Databricks SQL Statement Execution REST v2.0 and HiveServer2 Thrift over HTTP client with Arrow SHM output. |

@@ -134,6 +134,8 @@ def dev(
 
     if not no_reload:
         env["VERTEBRA_RELOAD"] = "1"
+    if verbose:
+        env["VERTEBRA_TRACEBACKS_SHOW_LOCALS"] = "1"
 
     try:
         server_cmd = build_server_command()

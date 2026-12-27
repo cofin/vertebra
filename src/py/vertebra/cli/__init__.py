@@ -82,10 +82,7 @@ def _build_cli() -> Any:
         prog_name="vertebra",
     )
     def root_cli(app_path: str | None = None, app_dir: Path | None = None) -> None:
-        """Vertebra: High-performance polyglot application backbone.
-
-        Python-first architecture with Rust IPC primitives.
-        """
+        """HTTP/gRPC server, web framework, database drivers, object storage, and asset bundler for Python."""
         _ = (app_path, app_dir)
 
     return root_cli

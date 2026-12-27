@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-mysql"
 version = "0.13.0"
-description = "Standalone native Rust MySQL and MariaDB driver for Python — sync, async, DB-API 2.0, SQLAlchemy, SQLSpec, and Arrow IPC without libmysqlclient."
+description = "Standalone MySQL and MariaDB driver for Python: sync, async, DB-API 2.0, SQLAlchemy, SQLSpec, and Arrow IPC without libmysqlclient."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

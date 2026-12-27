@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-databricks"
 version = "0.13.0"
-description = "Standalone native Rust Databricks SQL client for Python — REST v2.0 and HiveServer2 Thrift, Arrow Cloud Fetch streaming, OAuth M2M and mTLS, DB-API 2.0, SQLAlchemy, and SQLSpec."
+description = "Standalone Databricks SQL client for Python: REST v2.0 and HiveServer2 Thrift, Arrow Cloud Fetch streaming, OAuth M2M and mTLS, DB-API 2.0, SQLAlchemy, and SQLSpec."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

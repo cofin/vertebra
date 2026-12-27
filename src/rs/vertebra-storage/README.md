@@ -1,6 +1,6 @@
 # vertebra-storage
 
-Standalone Rust multi-cloud object storage client for Python, built on `object_store` and PyO3. Supports Amazon S3, Google Cloud Storage, Azure Blob Storage, Cloudflare R2, Oracle Cloud Infrastructure (OCI), HTTP/WebDAV, local filesystems, and in-memory stores through one synchronous and asynchronous API.
+Standalone multi-cloud object storage client for Python. Supports Amazon S3, Google Cloud Storage, Azure Blob Storage, Cloudflare R2, Oracle Cloud Infrastructure (OCI), HTTP/WebDAV, local filesystems, and in-memory stores through one synchronous and asynchronous API.
 
 `vertebra-storage` pulls only `vertebra-core` and `msgspec`, with no web server or web framework required.
 
@@ -28,7 +28,7 @@ pip install vertebra-storage pyarrow
 ## Features
 
 - One typed client (`vertebra.storage`) across Amazon S3, GCS, Azure Blob / ADLS Gen2, Cloudflare R2, OCI Object Storage, HTTP/WebDAV, local files, and isolated in-memory stores.
-- `SyncObjectStore` releases the GIL during all Rust I/O; `AsyncObjectStore` executes on Tokio and awaits directly on `asyncio`. Call `to_async()` or `to_sync()` to share the underlying native engine between handles.
+- `SyncObjectStore` releases the GIL during all native I/O; `AsyncObjectStore` executes on Tokio and awaits directly on `asyncio`. Call `to_async()` or `to_sync()` to share the underlying native engine between handles.
 - Streaming uploads (`put_stream`, `put_multipart`, `open_writer`) and zero-copy chunked reads (`get_stream`, `get_view`, `get_range`, `open_reader`), plus concurrent batch transfers (`upload_many`, `download_many`, `staged_download`, `delete_many`).
 - Conditional writes (`if_not_exists`, `if_match`, `if_none_match`), atomic rename/copy, and end-to-end SHA-256, CRC32C, and MD5 integrity receipts.
 - Native presigned URL generation and offline verification for S3/R2 SigV4, GCS V4 (local RSA key or keyless IAM `signBlob`), Azure SAS, OCI PAR, and HMAC-SHA256.

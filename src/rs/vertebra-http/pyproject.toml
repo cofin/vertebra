@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-server"
 version = "0.13.0"
-description = "Native Rust HTTP/1.1, HTTP/2, HTTP/3, and gRPC/gRPC-Web server (ASGI/WSGI/RSGI), web framework, agent runtime, and CLI for Python."
+description = "HTTP/1.1, HTTP/2, HTTP/3, and gRPC/gRPC-Web server (ASGI/WSGI/RSGI), web framework, agent runtime, and CLI for Python."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

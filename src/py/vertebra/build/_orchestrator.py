@@ -1,6 +1,6 @@
 """Build orchestrator for Vertebra frontend integration.
 
-Defaults to the native bundler (Rolldown via vertebra.build._native) and
+Defaults to the native bundler (Oxc via vertebra.build._native) and
 runs Vite when the native extension is unavailable.
 """
 

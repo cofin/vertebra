@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-duckdb"
 version = "0.13.0"
-description = "Standalone native Rust DuckDB driver for Python — embedded DuckDB 2.0 with sync/async, DB-API 2.0, built-in SQLAlchemy dialect, SQLSpec, and zero-copy Arrow IPC."
+description = "Standalone DuckDB driver for Python: embedded DuckDB 2.0 with sync/async, DB-API 2.0, built-in SQLAlchemy dialect, SQLSpec, and Arrow IPC."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

@@ -10,7 +10,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
-from tools.benchmarks.apps.asgi import STATIC_ROUTES
+import msgspec
+
+from tools.benchmarks.apps.asgi import JSON_PAYLOAD, STATIC_ROUTES
 
 
 class Topology(StrEnum):
@@ -111,6 +113,9 @@ async def rsgi_app(scope: _RsgiScope, protocol: Any) -> None:
     if path in STATIC_ROUTES:
         body, content_type = STATIC_ROUTES[path]
         protocol.response_bytes(200, [("content-type", content_type)], body)
+        return
+    if path == "/json":
+        protocol.response_bytes(200, [("content-type", "application/json")], msgspec.json.encode(JSON_PAYLOAD))
         return
     if path == "/echo":
         body = await protocol()

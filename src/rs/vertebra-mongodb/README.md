@@ -1,6 +1,6 @@
 # vertebra-mongodb
 
-Standalone pure-Rust MongoDB and wire-compatible document database client for Python with GIL-free sync and async drivers, lossless typed BSON codecs, streaming Arrow IPC export, and resumable change streams without `pymongo` or any web server runtime.
+Standalone MongoDB and wire-compatible document database client for Python with GIL-free sync and async drivers, lossless typed BSON codecs, streaming Arrow IPC export, and resumable change streams without `pymongo` or any web server runtime.
 
 ## Installation
 
@@ -14,7 +14,7 @@ uv add vertebra-mongodb
 pip install vertebra-mongodb
 ```
 
-Installing `vertebra-mongodb` pulls in only three packages: `vertebra-mongodb`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, CLI dependencies (`click`, `rich`, `pyyaml`, `anyio`), C client libraries, or `pymongo`.
+Installing `vertebra-mongodb` pulls in only three packages: `vertebra-mongodb`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, `click`, C client libraries, or `pymongo`.
 
 When pairing MongoDB with the Vertebra HTTP/gRPC server runtime, install:
 
@@ -26,7 +26,7 @@ Install `pyarrow` directly alongside `vertebra-mongodb` when converting `ArrowCu
 
 ## Features
 
-- **Pure-Rust driver with full wire compatibility**: Built on the Rust `mongodb` and `bson` crates for MongoDB, MongoDB Atlas (`mongodb+srv://`), Amazon DocumentDB, Azure Cosmos DB for MongoDB, Percona Server for MongoDB, and Oracle REST Data Services MongoDB endpoints.
+- **Full wire compatibility**: Supports MongoDB, MongoDB Atlas (`mongodb+srv://`), Amazon DocumentDB, Azure Cosmos DB for MongoDB, Percona Server for MongoDB, and Oracle REST Data Services MongoDB endpoints.
 - **Exact lossless BSON and Arrow conversion**: Exposes frozen free-threaded BSON types (`ObjectId`, `Decimal128`, `Int64`, `Int32`, `BsonBinary`, `BsonTimestamp`, `BsonRegex`, `BsonJavaScript`, `BsonSymbol`, `MinKey`, `MaxKey`, `BsonUndefined`), optional `preserve_int_types=True` decoding, raw BSON command/cursor execution, and streaming `find_arrow()` / `aggregate_arrow()` export that rejects lossy `Int64`-to-`Float64` or `Int32` coercions.
 - **Full multi-error bulk-write and command reporting**: Preserves every indexed write error and write concern error from `BulkWrite` and `InsertMany` failures, maps `TransientTransactionError` to `SerializationFailure`, and redacts embedded URI passwords across error messages and `repr()` output.
 - **Resumable change streams, pipelines, and queues**: Ships `$changeStream` CDC sources (`SyncMongoDBChangeStreamSource`, `AsyncMongoDBChangeStreamSource`) with checkpoint stores (`MongoDBCheckpointStore`), sequential command/query pipelines (`pipeline()`), and durable queue stores (`SyncMongoDBQueueStore`, `AsyncMongoDBQueueStore`).

@@ -1,6 +1,6 @@
 # vertebra-mssql
 
-Standalone pure-Rust Microsoft SQL Server (TDS 7.4) driver, PEP 249 DB-API 2.0, SQLAlchemy, and SQLSpec client for Python, requiring zero ODBC Driver Manager or FreeTDS libraries and no web server.
+Standalone Microsoft SQL Server (TDS 7.4) driver, PEP 249 DB-API 2.0, SQLAlchemy, and SQLSpec client for Python, requiring zero ODBC Driver Manager or FreeTDS libraries and no web server.
 
 ## Installation
 
@@ -11,7 +11,7 @@ uv add vertebra-mssql
 pip install vertebra-mssql
 ```
 
-Installing `vertebra-mssql` pulls only `vertebra-mssql`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, `rich`, `anyio`, `pyyaml`, or ODBC / FreeTDS C libraries.
+Installing `vertebra-mssql` pulls only `vertebra-mssql`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or ODBC / FreeTDS C libraries.
 
 For optional integrations, install the packages you use directly alongside `vertebra-mssql`:
 
@@ -20,7 +20,7 @@ For optional integrations, install the packages you use directly alongside `vert
 
 ## Features
 
-- Pure-Rust TDS 7.4 wire protocol for SQL Server 2012+ and Azure SQL with zero ODBC Driver Manager or FreeTDS dependency.
+- Native TDS 7.4 wire protocol for SQL Server 2012+ and Azure SQL with zero ODBC Driver Manager or FreeTDS dependency.
 - Synchronous (`SyncMSSQLDriver`) and asynchronous (`AsyncMSSQLDriver`) drivers with `?` and `$1` placeholder rewriting to `sp_executesql` `@P1` parameters, SQL Server Browser named-instance resolution, and Always On `read_only_intent` / `ENVCHANGE` routing.
 - Azure SQL and Microsoft Entra ID (`FEDAUTH`) token authentication (`AzureEntraTokenProvider`, `aad_token`), Google Cloud SQL for SQL Server `:3307` mTLS dialer, TLS-in-TDS or TLS-first `encryption="strict"` (`tls_profile="strict"`), custom CA verification via `ca_pem` / `ssl_ca`, and mTLS client certificates.
 - Zero-copy `VTBARROW` shared-memory Arrow IPC streaming (`select_to_arrow`, `stream_arrow_batches`), TDS `BulkLoad` Arrow ingestion (`load_from_arrow`), out-of-band `ATTENTION` query cancellation, transactional pipelines, Change Tracking streams, and `DBRPC v2` cross-worker shared-memory broker leasing.

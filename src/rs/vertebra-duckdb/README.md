@@ -1,6 +1,6 @@
 # vertebra-duckdb
 
-Standalone native Rust DuckDB 2.0 driver for Python with GIL-free sync and async execution, zero-copy Arrow IPC and Parquet streaming, PEP 249 DB-API 2.0, built-in SQLAlchemy dialects, and SQLSpec adapters — with no external `duckdb` package, `duckdb_engine`, or web server required.
+Standalone DuckDB 2.0 driver for Python with GIL-free sync and async execution, zero-copy Arrow IPC and Parquet streaming, PEP 249 DB-API 2.0, built-in SQLAlchemy dialects, and SQLSpec adapters, with no external `duckdb` package, `duckdb_engine`, or web server required.
 
 ## Installation
 
@@ -14,7 +14,7 @@ Or with pip:
 pip install vertebra-duckdb
 ```
 
-`vertebra-duckdb` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total — no web framework, no HTTP server, no `click`/`rich`/`anyio`/`pyyaml`, and no separate `duckdb` or `duckdb_engine` packages).
+`vertebra-duckdb` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total, with no web framework, HTTP server, `click`, or separate `duckdb` or `duckdb_engine` packages).
 
 If you also use the Vertebra HTTP server, install the paired extra:
 

@@ -1,10 +1,10 @@
 import { abortReason, isRequestCompatibleSignal, raceWithAbort } from "./internal/abort";
 import { isSingleSlashRelative } from "./internal/url";
 
-/** Default CSRF cookie name matching Vertebra's server-side `CSRFConfig.cookie_name`. */
+/** Default CSRF cookie name matching Vertebra's server-side `CsrfConfig.cookie_name`. */
 export const DEFAULT_CSRF_COOKIE_NAME = "vtb_csrf";
 
-/** Default CSRF request header name matching Vertebra's server-side `CSRFConfig.header_name`. */
+/** Default CSRF request header name matching Vertebra's server-side `CsrfConfig.header_name`. */
 export const DEFAULT_CSRF_HEADER_NAME = "x-csrf-token";
 
 /** HTTP methods considered safe (RFC 9110 and HTTP QUERY) that never carry an auto-injected CSRF header. */

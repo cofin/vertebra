@@ -1,6 +1,6 @@
 # Litestar Integration
 
-`VertebraPlugin` mounts a Litestar app on Vertebra, replaces `litestar run`, and compiles static routes into the Rust router.
+`VertebraPlugin` mounts a Litestar app on Vertebra, replaces `litestar run`, and compiles static routes into the native router.
 
 ::: vertebra.extensions.litestar.config.VertebraConfig
     options:

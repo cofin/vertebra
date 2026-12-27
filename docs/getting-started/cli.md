@@ -44,7 +44,7 @@ vtb run app:app \
   --tls-key certs/server.key
 ```
 
-Add `--tls-profile strict` to accept only TLS 1.3 with `X25519MLKEM768` or `secp384r1` key exchange. See [TLS Profile](configuration.md#tls-profile).
+Add `--tls-profile strict` to accept only TLS 1.3 with `X25519MLKEM768`, `SECP384R1MLKEM1024`, or `secp384r1` key exchange. See [TLS Profile](configuration.md#tls-profile).
 
 ### Frontend & Type Generation
 
@@ -61,7 +61,7 @@ vtb js generate-types
 
 ### Background Workers
 
-Run standalone queue and cron workers with HTTP health probes (`/healthz`, `/readyz`, `/startupz`) and no HTTP app ingress:
+Run standalone queue and cron workers with HTTP health probes (`/healthz`, `/readyz`) and no HTTP app ingress:
 
 ```bash
 vtb run app:app --worker-only --concurrency 16 --queues cpu,io,agent \
@@ -101,7 +101,7 @@ vtb run app:app --bots-only --bot-platform slack
 
 ### Standalone Binaries
 
-Package your app, extensions, and static assets into a standalone directory or single-file executable (add `--include-agent-skills` to bundle `.agents/skills`):
+Package your app, extensions, and static assets into a standalone directory or single-file executable (install `vertebra-server[pack]` for `--onefile`; add `--include-agent-skills` to bundle `.agents/skills`):
 
 ```bash
 vtb build --standalone --onefile

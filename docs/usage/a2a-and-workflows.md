@@ -379,30 +379,30 @@ plugin = AgentPlugin(
 
 Mount `SlackBotAdapter`, `DiscordBotAdapter`, and `GoogleChatBotAdapter` on `AgentPluginConfig(bots=...)` with a shared `BotRouter` to route channel threads and interactive HITL cards to `AgentRuntime`, `AsyncConfirmationGate`, and `WorkflowEngine.resume`.
 
-Install optional extras when using Discord Ed25519 signature verification (`cryptography`) or local Slack Socket Mode and Discord Gateway dev loops (`acp`):
+Install optional third-party packages directly when using Discord Ed25519 signature verification (`cryptography`) or local Slack Socket Mode and Discord Gateway dev loops (`websockets`):
 
 === "uv"
 
     ```bash
-    uv add "vertebra-core[cryptography,acp]"
+    uv add cryptography websockets
     ```
 
 === "pip"
 
     ```bash
-    pip install "vertebra-core[cryptography,acp]"
+    pip install cryptography websockets
     ```
 
 === "pdm"
 
     ```bash
-    pdm add "vertebra-core[cryptography,acp]"
+    pdm add cryptography websockets
     ```
 
 === "poetry"
 
     ```bash
-    poetry add "vertebra-core[cryptography,acp]"
+    poetry add cryptography websockets
     ```
 
 Configure the adapters and mount them on `Vertebra`:

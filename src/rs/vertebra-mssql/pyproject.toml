@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-mssql"
 version = "0.13.0"
-description = "Standalone pure-Rust Microsoft SQL Server (TDS 7.4) driver, DB-API 2.0, SQLAlchemy, and SQLSpec client — zero ODBC or FreeTDS."
+description = "Standalone Microsoft SQL Server (TDS 7.4) driver, DB-API 2.0, SQLAlchemy, and SQLSpec client for Python with no ODBC or FreeTDS."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-bigquery"
 version = "0.13.0"
-description = "Standalone native Rust Google BigQuery client for Python — sync and async Jobs API, Storage Read/Write Arrow streams, DB-API 2.0, SQLAlchemy, and SQLSpec."
+description = "Standalone Google BigQuery client for Python: sync and async Jobs API, Storage Read/Write Arrow streams, DB-API 2.0, SQLAlchemy, and SQLSpec."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

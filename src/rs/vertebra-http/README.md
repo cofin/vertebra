@@ -1,6 +1,6 @@
 # vertebra-server
 
-Native Rust HTTP/1.1, HTTP/2, HTTP/3, and gRPC/gRPC-Web server binary, Python web framework (`Vertebra`), agent runtime, and `vtb` CLI for [Vertebra](https://cofin.github.io/vertebra/).
+HTTP/1.1, HTTP/2, HTTP/3, and gRPC/gRPC-Web server binary, Python web framework (`Vertebra`), agent runtime, and `vtb` CLI for [Vertebra](https://cofin.github.io/vertebra/).
 
 `vertebra-server` depends only on `vertebra-core` (`msgspec`) and `click`. It bundles the compiled `vertebra-server` binary (Hyper, Quinn HTTP/3, Rustls) alongside `vertebra.framework`, `vertebra.server`, `vertebra.cli`, `vertebra.supervisor`, `vertebra.agent`, `vertebra.build`, `vertebra.testing`, and the framework extensions.
 
@@ -22,8 +22,9 @@ Available companion extras:
 
 - **Databases and caches**: `postgres`, `mysql`, `sqlite`, `oracle`, `mssql`, `duckdb`, `databricks`, `db2`, `mongodb`, `sybase`, `bigquery`, `spanner`, `redis`, `valkey`.
 - **Storage and frontend**: `storage`, `bundler`.
+- **Packaging**: `pack` (`vacpack>=0.2.0`, for standalone single-file executables).
 
-Install third-party frameworks or libraries directly alongside `vertebra-server` (for example `uv add vertebra-server litestar sqlalchemy pyarrow uvloop`). Vertebra does not declare extras for third-party packages.
+Install other third-party frameworks or libraries directly alongside `vertebra-server` (for example `uv add vertebra-server litestar sqlalchemy pyarrow uvloop`).
 
 ## Quickstart
 
@@ -90,7 +91,7 @@ For zero-copy Protobuf routes over native ingress framing, register `grpc_unary_
 
 ## Features
 
-- **Rust HTTP/gRPC ingress**: Hyper HTTP/1.1 and HTTP/2, Quinn HTTP/3 (QUIC), Rustls TLS (`compatible` and strict TLS 1.3 profiles), WebSockets, SSE hub, precompressed static serving, and gRPC/gRPC-Web trailers.
+- **HTTP/gRPC ingress**: HTTP/1.1 and HTTP/2, HTTP/3 (QUIC), TLS (`compatible` and strict TLS 1.3 profiles), WebSockets, SSE hub, precompressed static serving, and gRPC/gRPC-Web trailers.
 - **Web framework (`Vertebra`)**: Typed routing, controllers, procedures, dependency injection, middleware, OpenAPI 3.1 / AsyncAPI, RFC 9457 problem details, server-side sessions, OAuth/OIDC/Passkey/JWT security, background queue workers (`vtb run --worker-only`), and realtime channels.
 - **Agent runtime (`vertebra.agent`)**: MCP, A2A 1.0, ACP, multi-turn `AgentRuntime`, workflow DAGs, bot adapters, and `vtb run --stdio` / `vtb run --bots-only`.
 - **CLI (`vtb`)**: `run`, `dev`, `build`, `js`, `ai`, `queues`, `init`, `info`, `routes`, `schema`, `shell`, `convert`, and `doctor`.

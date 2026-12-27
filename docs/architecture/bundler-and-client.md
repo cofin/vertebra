@@ -4,7 +4,7 @@ Vertebra pairs its Python and Rust backend with a built-in frontend bundler (`ve
 
 ## Built-In JavaScript Bundler
 
-The native bundler uses Oxc to transform each configured JavaScript, TypeScript or JSX entry. Use Vite or the [static SPA exporter](../usage/frontend-and-ssr.md) for a module graph. Code generation produces the route manifest and TypeScript declarations separately.
+The native bundler uses Oxc to resolve and link ESM, CommonJS, and JSON module graphs for each configured JavaScript, TypeScript, or JSX entry. Vite remains available when you need its plugin ecosystem or the [static SPA exporter](../usage/frontend-and-ssr.md). Code generation produces the route manifest and TypeScript declarations separately.
 
 In `vtb dev`, load `/__vertebra/hmr-boot.js` as a module to connect the browser to `/__vertebra/hmr`. The server sends a ping every 20 seconds. The watcher can refresh a stylesheet, signal new types or reload the page. With code generation enabled, changes to Python sources and stubs regenerate types in a fresh interpreter before the browser gets the update.
 
