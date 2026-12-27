@@ -490,45 +490,56 @@ class MCPHttpHandler:
             decoded = decode_json(body)
         except (ValueError, msgspec.DecodeError):
             return None, None
-        if type(decoded) is not dict or decoded.get("method") != "tools/call":
-            return None, decoded
-        params = decoded.get("params")
-        if not isinstance(params, Mapping):
-            return None, decoded
-        tool_name = params.get("name")
-        if not isinstance(tool_name, str) or not tool_name:
+        if type(decoded) is dict:
+            items: Sequence[Any] = (decoded,)
+        elif type(decoded) is list:
+            items = decoded
+        else:
             return None, decoded
         is_authenticated = policy is not None or (context is not None and context.identity.is_authenticated)
-        extra_scopes: list[str] = []
-        binding_scopes = self.bindings.tool_scopes
-        has_binding_scope = binding_scopes is not None and tool_name in binding_scopes
-        if binding_scopes is not None and tool_name in binding_scopes:
-            extra_scopes.extend(binding_scopes[tool_name])
-        spec = self.service.registry.get_spec(tool_name)
-        if spec is not None and "mcp" in spec.exposure:
-            extra_scopes.extend(_extract_tool_spec_scopes(spec, authenticated=is_authenticated))
-        if policy is not None:
-            needed = policy.required_scopes_for_tool(tool_name, extra_scopes=extra_scopes)
-            if not needed:
-                return None, decoded
-            caller_scopes = set(context.identity.scopes) if context is not None else set()
-            if not set(needed).issubset(caller_scopes):
-                return policy.step_up_challenge(needed, origin=resolved_origin), decoded
-            return None, decoded
-        if not extra_scopes or not (is_authenticated or has_binding_scope):
-            return None, decoded
-        deduped = tuple(dict.fromkeys(extra_scopes))
         caller_scopes = set(context.identity.scopes) if context is not None else set()
-        if not set(deduped).issubset(caller_scopes):
-            return (
-                insufficient_scope_response(
-                    deduped,
-                    resource_metadata=self.bindings.resource_metadata_url,
-                    origin=resolved_origin,
-                ),
-                decoded,
-            )
-        return None, decoded
+        binding_scopes = self.bindings.tool_scopes
+        missing_scopes: list[str] = []
+        for item in items:
+            if type(item) is not dict or item.get("method") != "tools/call":
+                continue
+            params = item.get("params")
+            if not isinstance(params, Mapping):
+                continue
+            tool_name = params.get("name")
+            if not isinstance(tool_name, str) or not tool_name:
+                continue
+            extra_scopes: list[str] = []
+            has_binding_scope = False
+            if binding_scopes is not None and tool_name in binding_scopes:
+                has_binding_scope = True
+                extra_scopes.extend(binding_scopes[tool_name])
+            spec = self.service.registry.get_spec(tool_name)
+            if spec is not None and "mcp" in spec.exposure:
+                extra_scopes.extend(_extract_tool_spec_scopes(spec, authenticated=is_authenticated))
+            if policy is not None:
+                needed = policy.required_scopes_for_tool(tool_name, extra_scopes=extra_scopes)
+                if needed and not set(needed).issubset(caller_scopes):
+                    missing_scopes.extend(needed)
+                continue
+            if not extra_scopes or not (is_authenticated or has_binding_scope):
+                continue
+            deduped = tuple(dict.fromkeys(extra_scopes))
+            if not set(deduped).issubset(caller_scopes):
+                missing_scopes.extend(deduped)
+        if not missing_scopes:
+            return None, decoded
+        required = tuple(dict.fromkeys(missing_scopes))
+        if policy is not None:
+            return policy.step_up_challenge(required, origin=resolved_origin), decoded
+        return (
+            insufficient_scope_response(
+                required,
+                resource_metadata=self.bindings.resource_metadata_url,
+                origin=resolved_origin,
+            ),
+            decoded,
+        )
 
     def _translate_permission_scope_error(
         self,
@@ -545,17 +556,26 @@ class MCPHttpHandler:
             decoded = decode_json(response.body)
         except (ValueError, msgspec.DecodeError):
             return None
-        if type(decoded) is not dict:
+        if type(decoded) is dict:
+            entries: Sequence[Any] = (decoded,)
+        elif type(decoded) is list:
+            entries = decoded
+        else:
             return None
-        error = decoded.get("error")
-        if not isinstance(error, Mapping) or error.get("code") != PERMISSION_DENIED:
+        collected: list[str] = []
+        for entry in entries:
+            if type(entry) is not dict:
+                continue
+            error = entry.get("error")
+            if not isinstance(error, Mapping) or error.get("code") != PERMISSION_DENIED:
+                continue
+            message = error.get("message")
+            if not isinstance(message, str):
+                continue
+            collected.extend(extract_missing_scopes(message))
+        if not collected:
             return None
-        message = error.get("message")
-        if not isinstance(message, str):
-            return None
-        missing = extract_missing_scopes(message)
-        if not missing:
-            return None
+        missing = tuple(dict.fromkeys(collected))
         if policy is not None:
             return policy.step_up_challenge(missing, origin=resolved_origin)
         return insufficient_scope_response(
