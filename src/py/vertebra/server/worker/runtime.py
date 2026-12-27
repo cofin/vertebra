@@ -468,7 +468,7 @@ def setup_worker_runtime(worker: "Worker") -> _WorkerRuntime:
 
     init_transport(mode=transport_mode)
 
-    shard_count = resolve_loop_shards(audit_report=worker._gil_report)
+    shard_count = resolve_loop_shards(explicit=worker._loop_shards, audit_report=worker._gil_report)
     compiled_handlers = compile_handler_table(worker._handlers, exception_context=worker._exception_context)
     if isinstance(worker._app_obj, Vertebra):
         _routes, _mounts, flattened = worker._app_obj.ingress_route_table()

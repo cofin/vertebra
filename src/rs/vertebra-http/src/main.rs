@@ -222,6 +222,9 @@ impl EmbeddedPythonWorkers {
         Python::attach(|py| {
             let _ = self.stop_event.bind(py).call_method0("set");
         });
+        if let Some(bridge) = BatchBridge::get() {
+            bridge.notify_all_sleeping();
+        }
         for handle in self.handles {
             let _ = handle.join();
         }
@@ -551,10 +554,6 @@ fn spawn_python_workers(
             1
         };
 
-        if let Some(bridge) = BatchBridge::get() {
-            bridge.set_consumer_count(worker_threads);
-        }
-
         Ok(PreparedEmbeddedApp {
             app: app_obj.unbind(),
             handlers,
@@ -588,6 +587,12 @@ fn spawn_python_workers(
                         kwargs.set_item("stop_event", stop_ref.bind(py))?;
                         kwargs.set_item("zpages", zpages_ref.bind(py))?;
                         kwargs.set_item("loop_pool_name", format!("worker-{idx}"))?;
+                        if std::env::var("VERTEBRA_LOOP_SHARDS")
+                            .ok()
+                            .is_none_or(|v| v.trim().is_empty())
+                        {
+                            kwargs.set_item("loop_shards", 1)?;
+                        }
                         kwargs.set_item("app_obj", app_ref.bind(py))?;
                         runner
                             .getattr("run_worker")?
@@ -618,6 +623,9 @@ fn spawn_python_workers(
                                 }
                             }
                             let _ = stop_ref.bind(py).call_method0("set");
+                            if let Some(bridge) = BatchBridge::get() {
+                                bridge.notify_all_sleeping();
+                            }
                             shutdown_token.cancel();
                         }
                         Ok(()) if !stop_requested => {
@@ -626,6 +634,9 @@ fn spawn_python_workers(
                             );
                             worker_failed.store(true, std::sync::atomic::Ordering::Release);
                             let _ = stop_ref.bind(py).call_method0("set");
+                            if let Some(bridge) = BatchBridge::get() {
+                                bridge.notify_all_sleeping();
+                            }
                             shutdown_token.cancel();
                         }
                         Ok(()) => {}
@@ -638,6 +649,9 @@ fn spawn_python_workers(
                     Python::attach(|py| {
                         let _ = prepared.stop_event.bind(py).call_method0("set");
                     });
+                    if let Some(bridge) = BatchBridge::get() {
+                        bridge.notify_all_sleeping();
+                    }
                     for handle in handles {
                         let _ = handle.join();
                     }
@@ -654,6 +668,14 @@ fn spawn_python_workers(
         stop_event: prepared.stop_event,
         handles,
     })
+}
+
+fn embedded_bridge_consumers(thread_count: usize) -> usize {
+    if cfg!(Py_GIL_DISABLED) {
+        thread_count.min(vertebra_http::config::num_cpus()).max(1)
+    } else {
+        1
+    }
 }
 
 /// Wait for `SIGINT` or `SIGTERM`, then let a second `SIGINT` exit without draining.
@@ -870,7 +892,7 @@ async fn run_server(
     let shm_startup_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     if config.topology == Topology::Embedded {
-        BatchBridge::init(config.thread_count.max(1))
+        BatchBridge::init(embedded_bridge_consumers(config.thread_count))
             .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
     }
 
@@ -1033,7 +1055,7 @@ async fn run_server(
 
             #[cfg(not(any(unix, windows)))]
             {
-                BatchBridge::init(config.thread_count.max(1))
+                BatchBridge::init(embedded_bridge_consumers(config.thread_count))
                     .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
                 dispatcher = Arc::new(
                     Dispatcher::new(config.stream_queue_depth)
@@ -1073,7 +1095,7 @@ async fn run_server(
     #[cfg(not(feature = "python"))]
     {
         if config.topology != Topology::Embedded {
-            BatchBridge::init(config.thread_count.max(1))
+            BatchBridge::init(embedded_bridge_consumers(config.thread_count))
                 .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
         }
         dispatcher = Arc::new(

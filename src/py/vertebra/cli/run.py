@@ -189,7 +189,7 @@ def run(
     shutdown_timeout: int | None,
     asgi: bool,
     interface: str,
-    loop: str,
+    loop: str | None,
     tls_cert: str | None,
     tls_key: str | None,
     tls_profile: str,

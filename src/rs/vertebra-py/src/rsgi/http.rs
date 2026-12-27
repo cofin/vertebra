@@ -14,7 +14,10 @@ use pyo3::types::PyBytes;
 use vertebra_core::ipc::{FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING};
 use vertebra_core::transport::{BatchSnapshot, decode_headers_raw, push_compact_pair};
 
-use crate::asgi::batch::{CoroStep, flush_and_gather_inline, resolve_inline_loop, step_coro_once};
+use crate::asgi::batch::{
+    ContextEnterGuard, CoroStep, copy_current_context, flush_and_gather_inline,
+    resolve_inline_loop, step_coro_once,
+};
 use crate::asgi::finalize::log_snapshot_exception;
 use crate::asgi::protocol::{AsgiBodySource, create_loop_future};
 use crate::asgi::{
@@ -1172,6 +1175,9 @@ fn drive_rsgi_targets_inline(
         let proto_py = crate::request::new_gc_tracked(py, proto)?.unbind();
         let proto_bound = proto_py.bind(py);
 
+        let ctx = copy_current_context(py)?;
+        let ctx_guard = ContextEnterGuard::enter(py, &ctx)?;
+
         let coro = match target_callable.call1((scope_py.bind(py), proto_bound)) {
             Ok(c) => c,
             Err(err) => {
@@ -1211,6 +1217,7 @@ fn drive_rsgi_targets_inline(
                     ready_responses.push(resp);
                 }
                 let lp = resolve_inline_loop(py, active_loop)?;
+                drop(ctx_guard);
                 let task = spawn_stepped_coroutine(
                     py,
                     &lp,
@@ -1218,6 +1225,7 @@ fn drive_rsgi_targets_inline(
                     first_yielded,
                     ProtocolFinalizer::Rsgi(proto_py),
                     "RSGI",
+                    ctx,
                 )?;
                 if drive_until_complete {
                     spawned_tasks.push(task);

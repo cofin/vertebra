@@ -23,6 +23,8 @@ By default (`--topology auto`), Vertebra picks a worker mode from `--workers` an
 | `VERTEBRA_TOPOLOGY` | `"auto"` | Worker mode: `auto`, `embedded`, or `shm`. |
 | `VERTEBRA_WORKERS` | `"0"` (`embedded`) / `"1"` (`shm`) | Worker count (`0` runs in-process). |
 | `VERTEBRA_THREADS` | CPU quota | Runtime thread count (`thread_count`). On standard GIL `embedded` and multi-worker `shm`, Tokio `worker_threads` is clamped separately unless `VERTEBRA_TOKIO_THREADS` is set. On single-worker free-threaded `embedded`, it scales `worker_threads` up to available CPUs. |
+| `VERTEBRA_LOOP_SHARDS` | `1` (embedded or GIL-enabled standalone `Worker`) or CPU quota (free-threaded standalone `Worker`) | Number of event loops per worker thread. Embedded `vertebra-server` workers pass `loop_shards=1` whenever this variable is unset or blank. An explicit value overrides the default. |
+| `VERTEBRA_LOOP` | `"auto"` | Event loop backend name (`auto`, `uvloop`, `winloop`, `rloop`, `zuvloop`, or `asyncio`) or `module:Factory` path. `vtb run`, `vtb dev`, and `litestar run` preserve the inherited variable and `module:Factory` casing whenever `--loop` is omitted. |
 | `VERTEBRA_TOKIO_THREADS` | Topology-dependent | Explicit Tokio `worker_threads` count. When unset, defaults to 1 to 2 threads on standard GIL `embedded`, `clamp(cpus - workers, 1, 4)` on multi-worker `shm`, and `max(1, cpus / (2 * workers))` for multi-worker `embedded` (`SO_REUSEPORT`). |
 | `VERTEBRA_LOG_LEVEL` | `"info"` | Log level (`trace`, `debug`, `info`, `warning`, `error`, `critical`). |
 | `VERTEBRA_LOG_FORMAT` | `"auto"` | Log output format: `auto`, `plain`, `json`, or `pretty`. |

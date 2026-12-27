@@ -72,6 +72,17 @@ async def io10() -> bytes:
     return b"ok"
 
 
+@native_app.get("/hello-async")
+async def hello_async() -> bytes:
+    return b"ok"
+
+
+@native_app.get("/yield0")
+async def yield0() -> bytes:
+    await asyncio.sleep(0)
+    return b"ok"
+
+
 asgi_app = Vertebra()
 asgi_app.mount("/", raw_asgi_app, protocol="asgi")
 

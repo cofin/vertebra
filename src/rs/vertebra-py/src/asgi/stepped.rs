@@ -2,11 +2,13 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use pyo3::exceptions::PyStopIteration;
+use pyo3::exceptions::{PyStopIteration, PyTypeError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
+use pyo3::types::PyDict;
 
+use super::batch::ContextEnterGuard;
 use super::finalize::{AppExceptionContext, ProtocolFinalizer, log_app_exception};
 
 struct SteppedCoroutineState {
@@ -289,6 +291,7 @@ pub(crate) fn spawn_stepped_coroutine<'py>(
     first_yielded: Py<PyAny>,
     finalizer: ProtocolFinalizer,
     protocol_label: &'static str,
+    context: Py<PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let stepped = Py::new(
         py,
@@ -302,7 +305,22 @@ pub(crate) fn spawn_stepped_coroutine<'py>(
             protocol_label,
         },
     )?;
-    let task = loop_bound.call_method1(pyo3::intern!(py, "create_task"), (stepped.bind(py),))?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(pyo3::intern!(py, "context"), context.bind(py))?;
+    let task = match loop_bound.call_method(
+        pyo3::intern!(py, "create_task"),
+        (stepped.bind(py),),
+        Some(&kwargs),
+    ) {
+        Ok(task) => task,
+        Err(err)
+            if err.is_instance_of::<PyTypeError>(py) && err.to_string().contains("context") =>
+        {
+            let _guard = ContextEnterGuard::enter(py, &context)?;
+            loop_bound.call_method1(pyo3::intern!(py, "create_task"), (stepped.bind(py),))?
+        }
+        Err(err) => return Err(err),
+    };
     stepped.get().set_self_task(task.clone().unbind());
     Ok(task)
 }

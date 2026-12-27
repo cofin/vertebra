@@ -155,8 +155,8 @@ def server_options[F: Callable[..., Any]](func: F) -> F:
         click.option(
             "--loop",
             type=click.Choice(LOOP_BACKEND_CHOICES, case_sensitive=False),
-            default="auto",
-            help="Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio)",
+            default=None,
+            help="Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio; inherits VERTEBRA_LOOP, default auto)",
         ),
         click.option(
             "--interface",
@@ -328,7 +328,7 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
     topology: str | None = None
     threads: int | None = None
     jit: bool | None = None
-    loop: str = "auto"
+    loop: str | None = None
     with_workers: bool = False
     worker_queues: tuple[str, ...] = ("default",)
     worker_lane_concurrency: dict[str, int] = msgspec.field(default_factory=dict)
@@ -396,7 +396,8 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
             if trimmed_access_log_format:
                 env["VERTEBRA_ACCESS_LOG_FORMAT"] = trimmed_access_log_format
         env["VERTEBRA_NATIVE"] = "1" if self.native else "0"
-        resolved_loop = (self.loop or env.get("VERTEBRA_LOOP") or "auto").strip().lower()
+        raw_loop = (self.loop if self.loop is not None else env.get("VERTEBRA_LOOP") or "auto").strip()
+        resolved_loop = raw_loop if ":" in raw_loop else raw_loop.lower()
         env["VERTEBRA_LOOP"] = resolved_loop or "auto"
 
         raw_topology = (self.topology or env.get("VERTEBRA_TOPOLOGY") or "auto").strip().lower()

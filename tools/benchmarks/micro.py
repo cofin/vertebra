@@ -2,17 +2,22 @@
 
 import argparse
 import asyncio
+import hashlib
+import importlib
 import math
 import os
+import platform
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tracemalloc
 from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Final, Protocol, cast
 
 import msgspec
 
@@ -76,6 +81,41 @@ class ArrowIpcBenchResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     tiny_batches: ArrowIpcWorkloadBenchResult
     large_batches: ArrowIpcWorkloadBenchResult
+
+
+class AsyncBridgeProbeSample(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Per-operation async bridge metrics for one backend, workload, and concurrency mode.
+
+    ``wall_ns`` and ``cpu_ns`` store mean nanoseconds per operation measured across ``iterations``.
+    ``cpu_ns`` uses ``time.thread_time_ns()`` on the event-loop thread.
+    """
+
+    backend: str
+    workload: str
+    mode: str
+    status: str = "ok"
+    iterations: int = 0
+    wall_ns: float | None = None
+    cpu_ns: float | None = None
+    ops_per_sec: float | None = None
+    thread_count: int | None = None
+    vtb_rt_thread_count: int | None = None
+    fd_count: int | None = None
+    eventpoll_count: int | None = None
+    eventfd_count: int | None = None
+    detail: str | None = None
+
+
+class AsyncBridgeProbeResult(msgspec.Struct, frozen=True, kw_only=True):
+    """Aggregated async bridge probe output across isolated loop-backend subprocesses."""
+
+    timestamp: str
+    python_version: str
+    platform: str
+    iterations: int
+    backend_status: dict[str, str]
+    backend_loop_class: dict[str, str]
+    samples: list[AsyncBridgeProbeSample]
 
 
 class MicroBenchSuiteResult(msgspec.Struct, frozen=True, gc=False):
@@ -987,7 +1027,56 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run only the Arrow IPC stream open and iteration micro-benchmarks",
     )
+    parser.add_argument(
+        "--async-bridge-only",
+        action="store_true",
+        help="Run only the isolated per-backend async bridge probe suite",
+    )
+    parser.add_argument(
+        "--loop-backends",
+        type=str,
+        default=",".join(_ASYNC_BRIDGE_BACKENDS),
+        help="Comma-separated subset of asyncio,uvloop,zuvloop,rloop",
+    )
+    parser.add_argument(
+        "--backend-timeout-s",
+        type=float,
+        default=30.0,
+        help="Per-backend subprocess timeout in seconds",
+    )
+    parser.add_argument(
+        "--async-bridge-worker",
+        type=str,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--require-release",
+        action="store_true",
+        help="Verify probed native extensions match release cdylibs before running",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=None,
+        help="Optional path to write JSON output (used with --async-bridge-only)",
+    )
     args = parser.parse_args(argv)
+
+    if args.require_release and args.async_bridge_worker is None:
+        try:
+            _verify_release_extensions(Path(__file__).resolve().parents[2])
+        except RuntimeError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 2
+
+    if args.async_bridge_worker is not None:
+        worker_payload = _run_async_bridge_worker(args.async_bridge_worker, iterations=args.iterations)
+        sys.stdout.write(format_json(msgspec.to_builtins(worker_payload)) + "\n")
+        return 0
+
+    if args.async_bridge_only:
+        return _run_async_bridge_cli(args)
 
     if args.arrow_ipc_only:
         timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -1099,6 +1188,522 @@ def _write_arrow_ipc_summary(arrow_ipc: ArrowIpcBenchResult | None) -> None:
                 f"{sample.name:<38} {sample.ops_per_sec:>10.2f} "
                 f"{sample.median_ns / 1_000_000.0:>13.3f} {sample.p99_ns / 1_000_000.0:>11.3f}\n"
             )
+
+
+_ASYNC_BRIDGE_BACKENDS: Final[tuple[str, ...]] = ("asyncio", "uvloop", "zuvloop", "rloop")
+_ASYNC_BRIDGE_MODES: Final[tuple[tuple[str, int], ...]] = (("seq", 1), ("burst64", 64))
+_ASYNC_BRIDGE_WORKLOADS: Final[tuple[str, ...]] = (
+    "future_call_soon",
+    "run_in_executor_int",
+    "storage_head_memory",
+    "sqlite_select_1",
+    "mixed_storage_sqlite",
+    "duckdb_select_1",
+    "mixed_storage_sqlite_duckdb",
+)
+_REQUIRED_RELEASE_EXTENSIONS: Final[tuple[tuple[str, str], ...]] = (
+    ("vertebra._vertebra", "_vertebra"),
+    ("vertebra.storage._native", "_storage"),
+    ("vertebra.db.adapters.sqlite._native", "_sqlite"),
+)
+_OPTIONAL_RELEASE_EXTENSIONS: Final[tuple[tuple[str, str], ...]] = (("vertebra.db.adapters.duckdb._native", "_duckdb"),)
+
+
+def _sha256_file(path: Path) -> str:
+    """Compute the hexadecimal SHA-256 digest of a file."""
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _find_release_cdylib(release_dir: Path, lib_stem: str) -> Path | None:
+    """Locate the release cdylib matching ``lib_stem`` inside ``release_dir``."""
+    candidates = [f"lib{lib_stem}{ext}" for ext in (".so", ".dylib", ".dll")]
+    if sys.platform == "win32":
+        candidates.append(f"{lib_stem}.dll")
+    for name in candidates:
+        candidate = release_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _read_elf_build_id(path: Path) -> bytes | None:
+    """Read the GNU ELF build ID note from a 64-bit little-endian ELF binary."""
+    with path.open("rb") as handle:
+        header = handle.read(64)
+        if len(header) < 64 or header[:6] != b"\x7fELF\x02\x01":
+            return None
+        phoff = struct.unpack_from("<Q", header, 32)[0]
+        phentsize, phnum = struct.unpack_from("<HH", header, 54)
+        if phentsize < 56 or phnum == 0:
+            return None
+        handle.seek(phoff)
+        ph_table = handle.read(phentsize * phnum)
+        for idx in range(phnum):
+            offset = idx * phentsize
+            if offset + 56 > len(ph_table):
+                break
+            p_type, _flags, p_offset, _vaddr, _paddr, p_filesz = struct.unpack_from("<IIQQQQ", ph_table, offset)
+            if p_type != 4 or p_filesz == 0 or p_filesz > 1_048_576:
+                continue
+            handle.seek(p_offset)
+            note_bytes = handle.read(p_filesz)
+            pos = 0
+            while pos + 12 <= len(note_bytes):
+                namesz, descsz, ntype = struct.unpack_from("<III", note_bytes, pos)
+                pos += 12
+                name_end = pos + namesz
+                desc_start = (name_end + 3) & ~3
+                desc_end = desc_start + descsz
+                if desc_end > len(note_bytes):
+                    break
+                if ntype == 3 and note_bytes[pos:name_end] == b"GNU\x00" and descsz > 0:
+                    return note_bytes[desc_start:desc_end]
+                pos = (desc_end + 3) & ~3
+    return None
+
+
+class _HasModuleFile(Protocol):
+    """Structural protocol for imported modules exposing ``__file__``."""
+
+    @property
+    def __file__(self) -> str | os.PathLike[str] | None: ...
+
+
+def _run_async_bridge_cli(args: argparse.Namespace) -> int:
+    """Execute ``--async-bridge-only`` and render or save the JSON report."""
+    backends = _parse_loop_backends(args.loop_backends)
+    result = run_async_bridge_probes(
+        backends=backends,
+        iterations=args.iterations,
+        timeout_s=args.backend_timeout_s,
+    )
+    encoded = format_json(msgspec.to_builtins(result), indent=2) + "\n"
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(encoded, encoding="utf-8")
+    if args.json:
+        sys.stdout.write(encoded)
+    else:
+        _write_async_bridge_summary(result)
+    return 0
+
+
+def _verify_single_release_extension(
+    module_name: str,
+    lib_stem: str,
+    module: _HasModuleFile,
+    release_dir: Path,
+) -> None:
+    """Verify one imported native extension matches its release cdylib."""
+    raw_file = module.__file__
+    if not raw_file:
+        msg = f"Release check failed for {module_name}: module has no __file__ (expected under {release_dir})"
+        raise RuntimeError(msg)
+    loaded_path = Path(str(raw_file))
+    if not loaded_path.is_file():
+        msg = f"Release check failed for {module_name}: loaded path {loaded_path} does not exist"
+        raise RuntimeError(msg)
+    expected_path = _find_release_cdylib(release_dir, lib_stem)
+    if expected_path is None:
+        expected_glob = release_dir / f"lib{lib_stem}.*"
+        msg = (
+            f"Release check failed for {module_name}: missing release cdylib at {expected_glob} (loaded {loaded_path})"
+        )
+        raise RuntimeError(msg)
+    loaded_size = loaded_path.stat().st_size
+    expected_size = expected_path.stat().st_size
+    if sys.platform == "darwin":
+        tolerance = max(262_144, int(expected_size * 0.05))
+        if abs(loaded_size - expected_size) > tolerance:
+            msg = (
+                f"Release check failed for {module_name}: loaded {loaded_path} ({loaded_size} bytes) "
+                f"does not match release {expected_path} ({expected_size} bytes)"
+            )
+            raise RuntimeError(msg)
+        return
+    if loaded_size == expected_size and _sha256_file(loaded_path) == _sha256_file(expected_path):
+        return
+    if sys.platform.startswith("linux"):
+        loaded_id = _read_elf_build_id(loaded_path)
+        expected_id = _read_elf_build_id(expected_path)
+        if loaded_id is not None and loaded_id == expected_id:
+            return
+    msg = (
+        f"Release check failed for {module_name}: loaded {loaded_path} ({loaded_size} bytes) "
+        f"does not match release {expected_path} ({expected_size} bytes)"
+    )
+    raise RuntimeError(msg)
+
+
+def _verify_release_extensions(repo_root: Path, *, target_dir: Path | None = None) -> None:
+    """Verify probed native extensions match their compiled release cdylibs."""
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    effective_target_dir = (
+        target_dir
+        if target_dir is not None
+        else (Path(env_target) if env_target else repo_root / "src" / "rs" / "target")
+    )
+    release_dir = effective_target_dir / "release"
+    for module_name, lib_stem in _REQUIRED_RELEASE_EXTENSIONS:
+        module = importlib.import_module(module_name)
+        _verify_single_release_extension(module_name, lib_stem, module, release_dir)
+    for module_name, lib_stem in _OPTIONAL_RELEASE_EXTENSIONS:
+        optional_module = import_optional(module_name)
+        if optional_module is not None:
+            _verify_single_release_extension(module_name, lib_stem, optional_module, release_dir)
+
+
+def _parse_loop_backends(raw: str) -> tuple[str, ...]:
+    """Parse and validate the comma-separated loop backend CLI option."""
+    allowed = set(_ASYNC_BRIDGE_BACKENDS)
+    parsed: list[str] = []
+    for token in raw.split(","):
+        cleaned = token.strip().lower()
+        if not cleaned:
+            continue
+        if cleaned not in allowed:
+            msg = f"Unsupported loop backend {cleaned!r}; choose from {', '.join(_ASYNC_BRIDGE_BACKENDS)}"
+            raise SystemExit(msg)
+        if cleaned not in parsed:
+            parsed.append(cleaned)
+    return tuple(parsed) if parsed else _ASYNC_BRIDGE_BACKENDS
+
+
+def _inspect_process_counters() -> tuple[int, int | None, int | None, int | None, int | None]:
+    """Return thread, ``vtb-`` thread, fd, eventpoll, and eventfd counts."""
+    if not sys.platform.startswith("linux"):
+        return (threading.active_count(), None, None, None, None)
+    task_dir = Path("/proc/self/task")
+    thread_count = 0
+    vtb_count = 0
+    for entry in task_dir.iterdir():
+        thread_count += 1
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if comm.startswith("vtb-"):
+            vtb_count += 1
+    fd_dir = Path("/proc/self/fd")
+    fd_count = 0
+    eventpoll_count = 0
+    eventfd_count = 0
+    for entry in fd_dir.iterdir():
+        fd_count += 1
+        try:
+            target = str(entry.readlink())
+        except OSError:
+            continue
+        if target == "anon_inode:[eventpoll]":
+            eventpoll_count += 1
+        elif target == "anon_inode:[eventfd]":
+            eventfd_count += 1
+    return (thread_count, vtb_count, fd_count, eventpoll_count, eventfd_count)
+
+
+def _resolve_backend_loop_factory(backend: str) -> Callable[[], asyncio.AbstractEventLoop] | None:
+    """Return the loop factory callable for ``backend``, or ``None`` if unavailable."""
+    if backend == "asyncio":
+        return asyncio.new_event_loop
+    module = import_optional(backend)
+    if module is None:
+        return None
+    factory = getattr(module, "new_event_loop", None)
+    if not callable(factory):
+        return None
+    return cast("Callable[[], asyncio.AbstractEventLoop]", factory)
+
+
+def _make_unavailable_samples(backend: str, status: str, detail: str) -> list[AsyncBridgeProbeSample]:
+    """Build placeholder samples for every workload and mode of a skipped or timed-out backend."""
+    return [
+        AsyncBridgeProbeSample(
+            backend=backend,
+            workload=workload,
+            mode=mode,
+            status=status,
+            detail=detail,
+        )
+        for workload in _ASYNC_BRIDGE_WORKLOADS
+        for mode, _ in _ASYNC_BRIDGE_MODES
+    ]
+
+
+async def _measure_async_workload(
+    backend: str,
+    workload: str,
+    mode: str,
+    concurrency: int,
+    iterations: int,
+    op: Callable[[], Awaitable[Any]],
+) -> AsyncBridgeProbeSample:
+    """Warm up and measure one async workload at the requested concurrency."""
+    warmup_ops = min(16, max(1, iterations))
+    if concurrency == 1:
+        for _ in range(warmup_ops):
+            await op()
+        total_ops = max(1, iterations)
+        t0 = time.perf_counter_ns()
+        c0 = time.thread_time_ns()
+        for _ in range(total_ops):
+            await op()
+        c1 = time.thread_time_ns()
+        t1 = time.perf_counter_ns()
+    else:
+        await asyncio.gather(*(op() for _ in range(min(concurrency, warmup_ops))))
+        batches = max(1, (iterations + concurrency - 1) // concurrency)
+        total_ops = batches * concurrency
+        t0 = time.perf_counter_ns()
+        c0 = time.thread_time_ns()
+        for _ in range(batches):
+            await asyncio.gather(*(op() for _ in range(concurrency)))
+        c1 = time.thread_time_ns()
+        t1 = time.perf_counter_ns()
+    wall_ns = (t1 - t0) / total_ops
+    cpu_ns = (c1 - c0) / total_ops
+    ops_per_sec = 1_000_000_000.0 / wall_ns if wall_ns > 0 else 0.0
+    thread_count, vtb_count, fd_count, eventpoll_count, eventfd_count = _inspect_process_counters()
+    return AsyncBridgeProbeSample(
+        backend=backend,
+        workload=workload,
+        mode=mode,
+        status="ok",
+        iterations=total_ops,
+        wall_ns=wall_ns,
+        cpu_ns=cpu_ns,
+        ops_per_sec=ops_per_sec,
+        thread_count=thread_count,
+        vtb_rt_thread_count=vtb_count,
+        fd_count=fd_count,
+        eventpoll_count=eventpoll_count,
+        eventfd_count=eventfd_count,
+    )
+
+
+def _return_one() -> int:
+    return 1
+
+
+async def _run_async_bridge_suite_on_loop(
+    backend: str,
+    iterations: int,
+) -> tuple[str, list[AsyncBridgeProbeSample]]:
+    """Run all 7 async bridge workloads inside the active event loop."""
+    loop = asyncio.get_running_loop()
+    loop_class = f"{type(loop).__module__}.{type(loop).__qualname__}"
+
+    store: Any = None
+    sqlite_client: Any = None
+    duckdb_client: Any = None
+    store_checked = False
+    sqlite_checked = False
+    duckdb_checked = False
+
+    async def _ensure_store() -> Any:
+        nonlocal store, store_checked
+        if not store_checked:
+            store_checked = True
+            storage_mod = import_optional("vertebra.storage._native")
+            if storage_mod is not None:
+                store = storage_mod.AsyncObjectStore("memory://")
+                await store.put("probe", b"x")
+        return store
+
+    def _ensure_sqlite() -> Any:
+        nonlocal sqlite_client, sqlite_checked
+        if not sqlite_checked:
+            sqlite_checked = True
+            sqlite_mod = import_optional("vertebra.db.adapters.sqlite._native")
+            if sqlite_mod is not None:
+                sqlite_client = sqlite_mod.AsyncSQLiteClient(":memory:")
+        return sqlite_client
+
+    def _ensure_duckdb() -> Any:
+        nonlocal duckdb_client, duckdb_checked
+        if not duckdb_checked:
+            duckdb_checked = True
+            duckdb_mod = import_optional("vertebra.db.adapters.duckdb._native")
+            if duckdb_mod is not None:
+                duckdb_client = duckdb_mod.AsyncDuckDBClient(":memory:")
+        return duckdb_client
+
+    def future_call_soon() -> Awaitable[int]:
+        fut: asyncio.Future[int] = loop.create_future()
+        loop.call_soon(fut.set_result, 1)
+        return fut
+
+    def run_in_executor_int() -> Awaitable[int]:
+        return loop.run_in_executor(None, _return_one)
+
+    async def _resolve_op(workload: str) -> Callable[[], Awaitable[Any]] | None:
+        if workload == "future_call_soon":
+            return future_call_soon
+        if workload == "run_in_executor_int":
+            return run_in_executor_int
+        if workload == "storage_head_memory":
+            active_store = await _ensure_store()
+            return (lambda: active_store.head("probe")) if active_store is not None else None
+        if workload == "sqlite_select_1":
+            active_sqlite = _ensure_sqlite()
+            return (lambda: active_sqlite.fetch_value("SELECT 1")) if active_sqlite is not None else None
+        if workload == "mixed_storage_sqlite":
+            active_store = await _ensure_store()
+            active_sqlite = _ensure_sqlite()
+            if active_store is None or active_sqlite is None:
+                return None
+
+            async def _mixed_two() -> Any:
+                await active_store.head("probe")
+                return await active_sqlite.fetch_value("SELECT 1")
+
+            return _mixed_two
+        if workload == "duckdb_select_1":
+            active_duckdb = _ensure_duckdb()
+            return (lambda: active_duckdb.fetch_value("SELECT 1")) if active_duckdb is not None else None
+        active_store = await _ensure_store()
+        active_sqlite = _ensure_sqlite()
+        active_duckdb = _ensure_duckdb()
+        if active_store is None or active_sqlite is None or active_duckdb is None:
+            return None
+
+        async def _mixed_three() -> Any:
+            await active_store.head("probe")
+            await active_sqlite.fetch_value("SELECT 1")
+            return await active_duckdb.fetch_value("SELECT 1")
+
+        return _mixed_three
+
+    try:
+        samples: list[AsyncBridgeProbeSample] = []
+        for workload in _ASYNC_BRIDGE_WORKLOADS:
+            op = await _resolve_op(workload)
+            if op is None:
+                for mode, _ in _ASYNC_BRIDGE_MODES:
+                    samples.append(
+                        AsyncBridgeProbeSample(
+                            backend=backend,
+                            workload=workload,
+                            mode=mode,
+                            status="skipped",
+                            detail="required native extension unavailable",
+                        )
+                    )
+                continue
+            for mode, concurrency in _ASYNC_BRIDGE_MODES:
+                samples.append(await _measure_async_workload(backend, workload, mode, concurrency, iterations, op))
+        return loop_class, samples
+    finally:
+        if duckdb_client is not None:
+            await duckdb_client.close()
+        if sqlite_client is not None:
+            await sqlite_client.close()
+
+
+def _run_async_bridge_worker(backend: str, *, iterations: int) -> AsyncBridgeProbeResult:
+    """Execute one backend inside an isolated subprocess."""
+    timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    factory = _resolve_backend_loop_factory(backend)
+    if factory is None:
+        return AsyncBridgeProbeResult(
+            timestamp=timestamp,
+            python_version=platform.python_version(),
+            platform=sys.platform,
+            iterations=iterations,
+            backend_status={backend: "skipped"},
+            backend_loop_class={},
+            samples=_make_unavailable_samples(backend, "skipped", f"{backend} is not installed"),
+        )
+    loop_class, samples = asyncio.run(
+        _run_async_bridge_suite_on_loop(backend, iterations),
+        loop_factory=factory,
+    )
+    return AsyncBridgeProbeResult(
+        timestamp=timestamp,
+        python_version=platform.python_version(),
+        platform=sys.platform,
+        iterations=iterations,
+        backend_status={backend: "ok"},
+        backend_loop_class={backend: loop_class},
+        samples=samples,
+    )
+
+
+def run_async_bridge_probes(
+    *,
+    backends: tuple[str, ...] = _ASYNC_BRIDGE_BACKENDS,
+    iterations: int = 1000,
+    timeout_s: float = 30.0,
+) -> AsyncBridgeProbeResult:
+    """Run async bridge probes for each requested backend in its own subprocess."""
+    repo_root = Path(__file__).resolve().parents[2]
+    backend_status: dict[str, str] = {}
+    backend_loop_class: dict[str, str] = {}
+    samples: list[AsyncBridgeProbeSample] = []
+    for backend in backends:
+        cmd = [
+            sys.executable,
+            "-m",
+            "tools.benchmarks.micro",
+            "--async-bridge-worker",
+            backend,
+            "--iterations",
+            str(iterations),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            backend_status[backend] = "timeout"
+            samples.extend(_make_unavailable_samples(backend, "timeout", f"exceeded {timeout_s}s timeout"))
+            continue
+        if proc.returncode != 0 or not proc.stdout.strip():
+            detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+            backend_status[backend] = "error"
+            samples.extend(_make_unavailable_samples(backend, "error", detail))
+            continue
+        parsed = decode_json(proc.stdout.encode("utf-8"), type=AsyncBridgeProbeResult)
+        backend_status.update(parsed.backend_status)
+        backend_loop_class.update(parsed.backend_loop_class)
+        samples.extend(parsed.samples)
+    return AsyncBridgeProbeResult(
+        timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        python_version=platform.python_version(),
+        platform=sys.platform,
+        iterations=iterations,
+        backend_status=backend_status,
+        backend_loop_class=backend_loop_class,
+        samples=samples,
+    )
+
+
+def _write_async_bridge_summary(result: AsyncBridgeProbeResult) -> None:
+    """Render async bridge probe results as a compact table."""
+    sys.stdout.write(f"=== Async Bridge Probes ({result.timestamp}, Python {result.python_version}) ===\n")
+    sys.stdout.write(
+        f"{'Backend':<10} {'Workload':<29} {'Mode':<8} {'Status':<8} "
+        f"{'Wall (ns)':>11} {'CPU (ns)':>11} {'Thr':>4} {'Vtb':>4} {'FD':>4} {'EP':>3} {'EFD':>3}\n"
+    )
+    sys.stdout.write("-" * 104 + "\n")
+    for sample in result.samples:
+        wall = f"{sample.wall_ns:>11.1f}" if sample.wall_ns is not None else f"{'-':>11}"
+        cpu = f"{sample.cpu_ns:>11.1f}" if sample.cpu_ns is not None else f"{'-':>11}"
+        thr = f"{sample.thread_count:>4}" if sample.thread_count is not None else f"{'-':>4}"
+        vtb = f"{sample.vtb_rt_thread_count:>4}" if sample.vtb_rt_thread_count is not None else f"{'-':>4}"
+        fds = f"{sample.fd_count:>4}" if sample.fd_count is not None else f"{'-':>4}"
+        ep = f"{sample.eventpoll_count:>3}" if sample.eventpoll_count is not None else f"{'-':>3}"
+        efd = f"{sample.eventfd_count:>3}" if sample.eventfd_count is not None else f"{'-':>3}"
+        sys.stdout.write(
+            f"{sample.backend:<10} {sample.workload:<29} {sample.mode:<8} {sample.status:<8} "
+            f"{wall} {cpu} {thr} {vtb} {fds} {ep} {efd}\n"
+        )
 
 
 if __name__ == "__main__":
