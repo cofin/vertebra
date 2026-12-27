@@ -62,6 +62,8 @@ __all__ = (
     "_compile_callable_guard_plan",
     "_compile_guard_plans",
     "_compile_security_guard_plan",
+    "_enforce_guards_async",
+    "_enforce_guards_sync",
     "inspect_callable_bindings",
 )
 
