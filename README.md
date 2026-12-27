@@ -59,6 +59,8 @@ vtb dev myapp:app --port 8000
 vtb run litestar_app:app --mount /admin=django_app:application --workers 4
 ```
 
+On a 4-vCPU GitHub Actions runner (`AMD EPYC 9V74`, Python 3.12), one embedded worker handles over 79,000 req/s (3.79 ms p99) encoding JSON per request. See [Benchmarks](https://cofin.github.io/vertebra/architecture/benchmarks/) for the full route table, test conditions, and raw output.
+
 ## Standalone Data and Storage
 
 Use `vertebra-core` with standalone companions in scripts, workers, or data pipelines without installing `vertebra-server`. This example requires `vertebra-sqlite` and `vertebra-storage` (`uv add vertebra-sqlite vertebra-storage` or `uv add "vertebra-core[sqlite,storage]"`):
