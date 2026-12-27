@@ -1014,8 +1014,7 @@ fn dial_oracledb_inner(
     let password = password_owned.as_str();
 
     let mut ora_cfg = oracledb::Config::default()
-        .set_user(user)
-        .set_password(password)
+        .set_credentials(user, password)
         .set_stmtcachesize(cfg.stmtcachesize as usize)
         .set_transport_connect_timeout(Some(cfg.connect_timeout));
 
