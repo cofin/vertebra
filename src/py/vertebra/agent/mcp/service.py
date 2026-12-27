@@ -105,7 +105,7 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.events import EventsBinding
     from vertebra.agent.mcp.middleware import MCPMiddleware
     from vertebra.agent.mcp.mrtr import MRTRManager
-    from vertebra.framework.di import DependencyBinding, DIContext, DIRegistry
+    from vertebra.di import DependencyBinding, DIContext, DIRegistry
     from vertebra.utils.concurrency import CancelScope
 
 __all__ = [

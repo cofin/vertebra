@@ -18,8 +18,8 @@ from urllib.parse import urlsplit
 
 import msgspec
 
+from vertebra.di import Provider
 from vertebra.framework.auth._common import decode_b64url, encode_b64url
-from vertebra.framework.di import Provider
 from vertebra.framework.expiring_store import ExpiringStore
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security import Principal

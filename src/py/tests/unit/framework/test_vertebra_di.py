@@ -9,8 +9,7 @@ import pytest
 
 import vertebra
 from vertebra._vertebra import Request
-from vertebra.framework.app import Vertebra
-from vertebra.framework.di import (
+from vertebra.di import (
     DIContext,
     DIRegistrationError,
     DIRegistry,
@@ -22,6 +21,7 @@ from vertebra.framework.di import (
     TypeDependency,
     provide,
 )
+from vertebra.framework.app import Vertebra
 from vertebra.framework.params import HeaderParameter, QueryParameter
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.routing.procedures import query
@@ -91,7 +91,7 @@ def test_root_app_singleton_shared_across_routes_and_closed_in_shutdown(is_async
 
     if is_async_gen:
 
-        @provide(scope="app")
+        @provide(kind="type", scope="app")
         async def make_resource() -> AsyncGenerator[_AppResource, None]:
             nonlocal enters, exits
             enters += 1
@@ -102,7 +102,7 @@ def test_root_app_singleton_shared_across_routes_and_closed_in_shutdown(is_async
 
     else:
 
-        @provide(scope="app")
+        @provide(kind="type", scope="app")
         def make_resource() -> Generator[_AppResource, None, None]:
             nonlocal enters, exits
             enters += 1
@@ -178,15 +178,15 @@ def test_root_app_singleton_shared_across_routes_and_closed_in_shutdown(is_async
 def test_sibling_routes_may_override_request_scope_without_divergence() -> None:
     """Two routes on different routers or controllers overriding a request provider succeed."""
 
-    @provide(scope="request")
+    @provide(kind="type", scope="request", sync_to_thread=False)
     def default_tenant() -> _RequestTenant:
         return _RequestTenant("default")
 
-    @provide(scope="request")
+    @provide(kind="type", scope="request", sync_to_thread=False)
     def alpha_tenant() -> _RequestTenant:
         return _RequestTenant("alpha")
 
-    @provide(scope="request")
+    @provide(kind="type", scope="request", sync_to_thread=False)
     def beta_tenant() -> _RequestTenant:
         return _RequestTenant("beta")
 
@@ -228,15 +228,15 @@ def test_sibling_routes_may_override_request_scope_without_divergence() -> None:
 def test_app_scope_override_on_route_divergence_policies() -> None:
     """di_check_graph_divergence warns by default, raises when 'raise', and respects False/ignore."""
 
-    @provide(scope="app")
+    @provide(kind="type", scope="app", sync_to_thread=False)
     def base_box() -> _AppConfigBox:
         return _AppConfigBox("base")
 
-    @provide(scope="app")
+    @provide(kind="type", scope="app", sync_to_thread=False)
     def alt_box() -> _AppConfigBox:
         return _AppConfigBox("alt")
 
-    @provide(scope="app")
+    @provide(kind="type", scope="app", sync_to_thread=False)
     def shared_service(box: TypeDependency[_AppConfigBox]) -> _DerivedAppService:
         return _DerivedAppService(box)
 
@@ -347,7 +347,7 @@ def test_extend_dependencies_and_imperative_plugin_preserve_app_singletons() -> 
     """Post-init extend_dependencies and imperative register(plugin) preserve existing app singletons."""
     builds = 0
 
-    @provide(scope="app")
+    @provide(kind="type", scope="app", sync_to_thread=False)
     def make_resource() -> _AppResource:
         nonlocal builds
         builds += 1
@@ -361,7 +361,7 @@ def test_extend_dependencies_and_imperative_plugin_preserve_app_singletons() -> 
     same_registry = app.extend_dependencies({})
     assert same_registry is app.dependency_registry
 
-    @provide(scope="app")
+    @provide(kind="type", scope="app", sync_to_thread=False)
     def make_ext_service() -> _PluginService:
         return _PluginService("extended")
 
@@ -373,7 +373,7 @@ def test_extend_dependencies_and_imperative_plugin_preserve_app_singletons() -> 
 
     class _DynamicDepPlugin(InitPlugin):
         def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
-            @provide(scope="app")
+            @provide(kind="type", scope="app", sync_to_thread=False)
             def make_box() -> _AppConfigBox:
                 return _AppConfigBox("from-plugin")
 
@@ -389,19 +389,23 @@ def test_extend_dependencies_and_imperative_plugin_preserve_app_singletons() -> 
 def test_extend_dependencies_rejects_divergent_app_override() -> None:
     """extend_dependencies raises DivergenceError when overriding an app provider on an existing route."""
 
-    @provide(scope="app")
+    @provide(kind="type", scope="app", sync_to_thread=False)
     def box_v1() -> _AppConfigBox:
         return _AppConfigBox("v1")
 
-    @provide(scope="app")
+    @provide(kind="type", scope="app", sync_to_thread=False)
     def box_v2() -> _AppConfigBox:
         return _AppConfigBox("v2")
 
-    @get("/box")
-    async def read_box(box: TypeDependency[_AppConfigBox]) -> str:
+    @provide(kind="named", key="box_label", scope="app", sync_to_thread=False)
+    def box_label(box: TypeDependency[_AppConfigBox]) -> str:
         return box.value
 
-    app = Vertebra(route_handlers=[read_box], dependencies=[box_v1], di_check_graph_divergence="raise")
+    @get("/box")
+    async def read_box(box: TypeDependency[_AppConfigBox], box_label: NamedDependency[str]) -> str:
+        return f"{box.value}:{box_label}"
+
+    app = Vertebra(route_handlers=[read_box], dependencies=[box_v1, box_label], di_check_graph_divergence="raise")
     before_registry = app.dependency_registry
 
     with pytest.raises(DivergenceError):
@@ -418,7 +422,7 @@ def test_user_provider_overrides_builtin_principal_seed(override_scope: str) -> 
         return Principal(subject="test-token-placeholder")
 
     app = Vertebra(
-        dependencies={Principal: Provider(build_principal, key=Principal, scope=override_scope)},
+        dependencies={Principal: Provider(build_principal, key=Principal, scope=override_scope, sync_to_thread=False)},
     )
 
     @get("/me")
@@ -464,7 +468,7 @@ def test_user_provider_overrides_builtin_principal_seed(override_scope: str) -> 
 def test_custom_dependency_scopes_without_app_scope() -> None:
     """Omitting 'app' from dependency_scopes sets app_di_context to None and validates request root."""
 
-    @provide(scope="request")
+    @provide(kind="type", scope="request", sync_to_thread=False)
     def make_tenant() -> _RequestTenant:
         return _RequestTenant("no-app")
 
@@ -493,7 +497,7 @@ def test_rpc_http_handler_typed_request_and_di_v3_resolution() -> None:
     enters = 0
     exits = 0
 
-    @provide(scope="app")
+    @provide(kind="type", scope="app")
     def make_resource() -> Generator[_AppResource, None, None]:
         nonlocal enters, exits
         enters += 1
@@ -572,30 +576,31 @@ def test_vertebra_mapping_keyed_anonymous_providers_resolve_end_to_end() -> None
     ) -> dict[str, Any]:
         return {"items": store["items"], "tenant": tenant}
 
-    tenant_provider = Provider(request_factory, scope="request")
-    assert tenant_provider.resolved_key == ""
+    tenant_provider = Provider(request_factory, scope="request", sync_to_thread=False)
+    with pytest.raises(DIRegistrationError, match="Cannot infer a name key"):
+        _ = tenant_provider.key
 
     app = Vertebra(
         route_handlers=[list_items, read_store],
         dependencies={
-            "store": Provider(_get_store, scope="app"),
+            "store": Provider(_get_store, scope="app", sync_to_thread=False),
             "tenant": tenant_provider,
-            "decorated": provide(scope="app")(lambda: "dec-app"),
-            _AppResource: Provider(lambda: shared_resource, scope="app"),
+            "decorated": provide(scope="app", sync_to_thread=False)(lambda: "dec-app"),
+            _AppResource: Provider(lambda: shared_resource, scope="app", sync_to_thread=False),
         },
     )
 
-    assert app.dependency_registry.providers["store"].resolved_key == "store"
-    assert app.dependency_registry.providers["store"].resolved_kind is ProviderKind.NAMED
+    assert app.dependency_registry.providers["store"].key == "store"
+    assert app.dependency_registry.providers["store"].kind is ProviderKind.NAMED
     assert app.dependency_registry.providers["store"].scope == "app"
-    assert app.dependency_registry.providers["tenant"].resolved_key == "tenant"
+    assert app.dependency_registry.providers["tenant"].key == "tenant"
     assert app.dependency_registry.providers["tenant"].scope == "request"
-    assert app.dependency_registry.providers["decorated"].resolved_key == "decorated"
-    assert app.dependency_registry.providers[_AppResource].resolved_key is _AppResource
-    assert app.dependency_registry.providers[_AppResource].resolved_kind is ProviderKind.TYPE
+    assert app.dependency_registry.providers["decorated"].key == "decorated"
+    assert app.dependency_registry.providers[_AppResource].key is _AppResource
+    assert app.dependency_registry.providers[_AppResource].kind is ProviderKind.TYPE
 
-    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
-        Vertebra(dependencies=[Provider(lambda: store, scope="app")])
+    with pytest.raises(DIRegistrationError, match="Cannot infer a name key"):
+        Vertebra(dependencies=[Provider(lambda: store, scope="app", sync_to_thread=False)])
 
     async def _run() -> None:
         assert app.dependency_context is not None

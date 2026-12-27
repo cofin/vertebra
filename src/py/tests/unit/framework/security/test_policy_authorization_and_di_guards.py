@@ -11,8 +11,8 @@ import pytest
 
 from vertebra._vertebra import Request
 from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra.di import Dependency, DIContext, DIRegistrationError, NamedDependency, Provider, TypeDependency
 from vertebra.framework.app import Vertebra
-from vertebra.framework.di import Dependency, DIContext, DIRegistrationError, NamedDependency, Provider, TypeDependency
 from vertebra.framework.exceptions import NotAuthorizedException
 from vertebra.framework.openapi import OpenAPISpecBuilder
 from vertebra.framework.params import FromHeader, JSONBody
@@ -413,7 +413,10 @@ def test_guard_binds_keyword_only_headers_and_dependencies(is_async: bool) -> No
     def guarded(x_token: FromHeader[str]) -> str:
         return x_token
 
-    app = Vertebra(route_handlers=[guarded], dependencies={"limit": Provider(read_limit, scope="request")})
+    app = Vertebra(
+        route_handlers=[guarded],
+        dependencies={"limit": Provider(read_limit, scope="request", sync_to_thread=False)},
+    )
     with SyncTestClient(app) as client:
         response = client.get("/guarded", headers={"x-key": "5", "x-limit": "7", "x-token": "ok"})
     assert response.status_code == 200
@@ -500,8 +503,8 @@ def test_generic_principal_and_current_user_in_sync_and_async_guards_and_handler
     app = Vertebra(
         route_handlers=[sync_principal_handler, sync_user_handler, async_both_handler],
         dependencies={
-            Principal: Provider(provide_principal, scope="request"),
-            "current_user": Provider(provide_current_user, scope="request"),
+            Principal: Provider(provide_principal, scope="request", sync_to_thread=False),
+            "current_user": Provider(provide_current_user, scope="request", sync_to_thread=False),
         },
     )
 
@@ -561,8 +564,8 @@ def test_authorization_snapshot_and_route_seeds_in_guards_and_di() -> None:
     app = Vertebra(
         route_handlers=[snap_handler],
         dependencies={
-            SecurityContext: Provider(provide_security_context, scope="request"),
-            "policy_name": Provider(provide_route_policy, scope="request"),
+            SecurityContext: Provider(provide_security_context, scope="request", sync_to_thread=False),
+            "policy_name": Provider(provide_route_policy, scope="request", sync_to_thread=False),
         },
     )
     resp = _dispatch_one(_spec_for(app, "/snap"), _req("/snap"))
@@ -730,7 +733,7 @@ def test_app_only_guard_di_preserves_zero_request_di_context_fast_path(monkeypat
 
     app = Vertebra(
         route_handlers=[fast_sync, fast_async],
-        dependencies={"api_key": Provider(provide_allowed_key, scope="app")},
+        dependencies={"api_key": Provider(provide_allowed_key, scope="app", sync_to_thread=False)},
     )
     sync_spec = _spec_for(app, "/fast-sync")
     async_spec = _spec_for(app, "/fast-async")
@@ -935,7 +938,7 @@ def test_predicates_and_combinators_return_401_unauthenticated_vs_403_forbidden(
             one_of_both_route,
             at_least_route,
         ],
-        dependencies={SecurityContext: Provider(provide_sec_ctx, scope="request")},
+        dependencies={SecurityContext: Provider(provide_sec_ctx, scope="request", sync_to_thread=False)},
     )
 
     for route_path, req_path in (

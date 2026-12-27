@@ -43,6 +43,7 @@ from vertebra._vertebra import Response
 from vertebra.cli import cli as root_cli
 from vertebra.cli.alchemy import db_group
 from vertebra.cli.plugin_registry import VertebraExtensionGroup
+from vertebra.di import Dependency, DIContext, NamedDependency, TypeDependency
 from vertebra.extensions.alchemy import (
     AlchemyConfig,
     AlchemyPlugin,
@@ -59,7 +60,6 @@ from vertebra.extensions.alchemy import (
     normalize_alchemy_url,
 )
 from vertebra.framework.app import Vertebra
-from vertebra.framework.di import Dependency, DIContext, NamedDependency, TypeDependency
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.plugins import CLIPluginProtocol, InitPluginProtocol, OpenAPISchemaPlugin
 from vertebra.framework.problem_details import PROBLEM_DETAILS_MEDIA_TYPE
@@ -614,9 +614,9 @@ async def test_service_providers_filterset_service_group_and_validation() -> Non
     with pytest.raises(ImproperConfigurationError, match="query services"):
         create_service_provider(_SyncQuerySvc, uniquify=True)
 
-    assert create_service_provider(_AuthorReadService).resolved_key is _AuthorReadService
-    assert create_service_provider(_AsyncQuerySvc).resolved_key is _AsyncQuerySvc
-    assert create_service_provider(_SyncQuerySvc).resolved_key is _SyncQuerySvc
+    assert create_service_provider(_AuthorReadService).key is _AuthorReadService
+    assert create_service_provider(_AsyncQuerySvc).key is _AsyncQuerySvc
+    assert create_service_provider(_SyncQuerySvc).key is _SyncQuerySvc
 
     cfg = _make_async_sqlite_config()
     app = Vertebra(plugins=[AlchemyPlugin(config=cfg)])

@@ -12,8 +12,8 @@ import pytest
 from click.testing import CliRunner
 
 from vertebra.cli.run import run
+from vertebra.di import Provider
 from vertebra.framework import Vertebra
-from vertebra.framework.di import Provider
 from vertebra.framework.queues import (
     LaneConfig,
     QueueConfig,

@@ -1,13 +1,13 @@
 """Module loading, optional attribute resolution, and lazy export utilities for Vertebra."""
 
-import ast
 import functools
 import importlib
 import importlib.util
-import inspect
 import sys
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 from vertebra.typing import (
     MissingDependencyError,
@@ -63,23 +63,24 @@ def is_app_factory(target: Any) -> bool:
         return False
     if any(hasattr(base, attr) for attr in _NON_FACTORY_ATTRS):
         return False
-    if not (inspect.isfunction(base) or inspect.ismethod(base)):
+    inspect_mod = import_module("inspect")
+    if not (inspect_mod.isfunction(base) or inspect_mod.ismethod(base)):
         return False
 
-    unwrapped = inspect.unwrap(base)
+    unwrapped = inspect_mod.unwrap(base)
     if (
-        inspect.iscoroutinefunction(target)
-        or inspect.iscoroutinefunction(base)
-        or inspect.iscoroutinefunction(unwrapped)
-        or inspect.isgeneratorfunction(base)
-        or inspect.isgeneratorfunction(unwrapped)
-        or inspect.isasyncgenfunction(base)
-        or inspect.isasyncgenfunction(unwrapped)
+        inspect_mod.iscoroutinefunction(target)
+        or inspect_mod.iscoroutinefunction(base)
+        or inspect_mod.iscoroutinefunction(unwrapped)
+        or inspect_mod.isgeneratorfunction(base)
+        or inspect_mod.isgeneratorfunction(unwrapped)
+        or inspect_mod.isasyncgenfunction(base)
+        or inspect_mod.isasyncgenfunction(unwrapped)
     ):
         return False
 
     try:
-        sig = inspect.signature(target)
+        sig = inspect_mod.signature(target)
     except (TypeError, ValueError):
         return False
 
@@ -92,21 +93,22 @@ def parse_factory_expression(attr_expr: str) -> tuple[str, bool, tuple[Any, ...]
     if not cleaned:
         msg = "Application attribute expression must not be empty"
         raise ValueError(msg)
+    ast_mod = import_module("ast")
     try:
-        expr = ast.parse(cleaned, mode="eval").body
+        expr = ast_mod.parse(cleaned, mode="eval").body
     except SyntaxError as exc:
         msg = f"Invalid application attribute expression: {cleaned!r}"
         raise ValueError(msg) from exc
-    if isinstance(expr, ast.Name):
+    if isinstance(expr, ast_mod.Name):
         return expr.id, False, (), {}
-    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
-        call_args = tuple(ast.literal_eval(arg) for arg in expr.args)
+    if isinstance(expr, ast_mod.Call) and isinstance(expr.func, ast_mod.Name):
+        call_args = tuple(ast_mod.literal_eval(arg) for arg in expr.args)
         call_kwargs: dict[str, Any] = {}
         for kw in expr.keywords:
             if kw.arg is None:
                 msg = f"Unsupported '**kwargs' unpacking in factory expression: {cleaned!r}"
                 raise ValueError(msg)
-            call_kwargs[kw.arg] = ast.literal_eval(kw.value)
+            call_kwargs[kw.arg] = ast_mod.literal_eval(kw.value)
         return expr.func.id, True, call_args, call_kwargs
     msg = f"Unsupported application reference: {cleaned!r}"
     raise ValueError(msg)
@@ -176,16 +178,17 @@ def import_optional_attr(module_name: str, attr_name: str, default: Any = None) 
     return getattr(mod, attr_name, default)
 
 
-def module_to_os_path(dotted_path: str = "vertebra") -> Path:
+def module_to_os_path(dotted_path: str = "vertebra") -> "Path":
     """Resolve the filesystem directory or file path for an importable module path."""
     spec = importlib.util.find_spec(dotted_path)
     if spec is None:
         msg = f"Cannot locate module specification for {dotted_path!r}"
         raise ModuleNotFoundError(msg)
+    path_cls = cast("type[Path]", import_module("pathlib").Path)
     if spec.submodule_search_locations:
-        return Path(next(iter(spec.submodule_search_locations))).resolve()
+        return path_cls(next(iter(spec.submodule_search_locations))).resolve()
     if spec.origin and spec.origin not in {"built-in", "frozen"}:
-        return Path(spec.origin).resolve().parent
+        return path_cls(spec.origin).resolve().parent
     msg = f"Module {dotted_path!r} does not have a filesystem path"
     raise TypeError(msg)
 

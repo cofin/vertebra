@@ -11,8 +11,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use vertebra_core::buffer::CacheLine;
-use vertebra_core::layout::CacheLine as LayoutCacheLine;
+use vertebra_core::layout::CacheLine;
 use vertebra_core::transport::ring_pair::RingPair;
 use vertebra_core::transport::{
     MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, ShmBatchWriter, TransportNode,
@@ -155,11 +154,11 @@ pub type PubSubMessageSink = Arc<dyn Fn(&str, bytes::Bytes, Option<&str>) + Send
 /// SharedMemory dispatcher with whole-batch routing, warm-worker affinity, and sharded O(1) correlation.
 pub struct ShmDispatcher {
     workers: Vec<WorkerState>,
-    last_worker: AtomicUsize,
-    next_worker: AtomicUsize,
-    next_batch: AtomicUsize,
+    last_worker: CacheLine<AtomicUsize>,
+    next_worker: CacheLine<AtomicUsize>,
+    next_batch: CacheLine<AtomicUsize>,
     active_requests: CacheLine<AtomicUsize>,
-    correlation_shards: [LayoutCacheLine<Mutex<InFlightRequests>>; SHM_CORRELATION_SHARDS],
+    correlation_shards: [CacheLine<Mutex<InFlightRequests>>; SHM_CORRELATION_SHARDS],
     streams: ResponseStreamRegistry,
     closed_backlog: ClosedStreamBacklog,
     credit_backlog: StreamCreditBacklog,
@@ -183,7 +182,7 @@ impl ShmDispatcher {
             .map(|rp| WorkerState {
                 ring_pair: rp,
                 healthy: std::sync::atomic::AtomicBool::new(true),
-                in_flight: CacheLine(AtomicUsize::new(0)),
+                in_flight: vertebra_core::buffer::CacheLine(AtomicUsize::new(0)),
             })
             .collect();
 
@@ -212,15 +211,15 @@ impl ShmDispatcher {
 
         let shard_capacity = max_inflight / SHM_CORRELATION_SHARDS;
         let correlation_shards = std::array::from_fn(|_| {
-            LayoutCacheLine::new(Mutex::new(InFlightRequests::new(shard_capacity)))
+            CacheLine::new(Mutex::new(InFlightRequests::new(shard_capacity)))
         });
 
         Arc::new(Self {
             workers,
-            last_worker: AtomicUsize::new(0),
-            next_worker: AtomicUsize::new(1),
-            next_batch: AtomicUsize::new(0),
-            active_requests: CacheLine(AtomicUsize::new(0)),
+            last_worker: CacheLine::new(AtomicUsize::new(0)),
+            next_worker: CacheLine::new(AtomicUsize::new(1)),
+            next_batch: CacheLine::new(AtomicUsize::new(0)),
+            active_requests: CacheLine::new(AtomicUsize::new(0)),
             correlation_shards,
             streams,
             closed_backlog,

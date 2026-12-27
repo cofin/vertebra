@@ -826,3 +826,56 @@ def test_async_route_with_route_middleware_applies_content_type(
     assert response.headers.get("content-type") == expected_ct
     assert response.headers.get("x-route-mw") == "1"
     assert response.content == expected_body
+
+
+@pytest.mark.parametrize("media_type", ["application/x-msgpack", "application/vnd.msgpack"])
+def test_msgpack_media_types_encode_response_body(media_type: str) -> None:
+    """Both ``application/x-msgpack`` and ``application/vnd.msgpack`` encode dict responses as MessagePack."""
+    content_type = _media_type_content_type(media_type)
+    assert content_type.raw == media_type
+    assert content_type.encoded_header == _encode_content_type_header(media_type)
+    assert decode_msgpack(content_type.encode_body({"ok": True}, None)) == {"ok": True}
+
+    @vertebra.get("/", media_type=media_type)
+    def handler() -> dict[str, bool]:
+        return {"ok": True}
+
+    with SyncTestClient(vertebra.Vertebra(route_handlers=[handler])) as client:
+        response = client.get("/")
+
+    assert response.status_code == 200
+    assert response.headers.get("content-type") == media_type
+    assert decode_msgpack(response.content) == {"ok": True}
+
+
+class _MsgPackItem(msgspec.Struct):
+    name: str
+    count: int
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/x-msgpack",
+        "application/vnd.msgpack",
+        "APPLICATION/VND.MSGPACK",
+        "APPLICATION/X-MSGPACK",
+    ],
+)
+def test_inbound_msgpack_media_types_decode_request_body(content_type: str) -> None:
+    """Inbound requests with ``x-msgpack`` or ``vnd.msgpack`` (any case) decode via ``RequestBody``."""
+    payload = _MsgPackItem(name="widget", count=3)
+
+    @vertebra.post("/items")
+    def create_item(data: vertebra.RequestBody[_MsgPackItem]) -> dict[str, Any]:
+        return {"name": data.name, "count": data.count}
+
+    with SyncTestClient(vertebra.Vertebra(route_handlers=[create_item])) as client:
+        response = client.post(
+            "/items",
+            content=msgspec.msgpack.encode(payload),
+            headers={"content-type": content_type},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"name": "widget", "count": 3}

@@ -2,6 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
+from vertebra.di import Provider
 from vertebra.extensions.grpc.discovery import (
     GrpcHealthService,
     GrpcReflectionService,
@@ -9,7 +10,6 @@ from vertebra.extensions.grpc.discovery import (
     register_reflection_service,
 )
 from vertebra.extensions.grpc.registry import GrpcServiceRegistry
-from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.utils.grpc import DEFAULT_MAX_MESSAGE_BYTES

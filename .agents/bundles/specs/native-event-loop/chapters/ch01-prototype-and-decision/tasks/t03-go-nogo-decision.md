@@ -10,7 +10,7 @@ state: planned
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
-  - "native-event-loop:ch01:t04"
+  - "native-event-loop:ch01:t01"
 read_set:
   - ".agents/bundles/research/custom_event_loop_20261223.md"
   - ".agents/bundles/specs/native-event-loop/spec.md"
@@ -38,8 +38,8 @@ tags:
 # Run go/no-go comparison and write ADR
 
 ## Objective & Scope Boundary
-If `ch01:t01` triggered the `< 15%` early exit, skip prototype runs and record the "no custom loop" ADR directly.
-Otherwise evaluate the compiled prototype (using `vertebra-server` built with `--features proto-loop`, >= 5 repeats/cell, truncated `-o`) against the best of `uvloop` and `zuvloop` using `native-event-loop/spec.md` R3.[^research-dossier]
+`t02` and `t04` are only required when `t01` passes the `>= 15%` threshold. If `ch01:t01` triggered the `< 15%` early exit, skip `t02` and `t04` cleanly and record the "no custom loop" ADR directly.
+Otherwise wait for `t02` and `t04` to complete. Build `vertebra-server` with `--features proto-loop` and run >= 5 repeats per cell with truncated `-o`. Compare the prototype against the best of `uvloop` and `zuvloop` (with `asyncio` and `rloop` as reference baselines) using `native-event-loop/spec.md` R3.[^research-dossier]
 All three rules must pass for a "go":
 - At least 15% higher throughput on at least 2 of sqlite, Redis, and Postgres at concurrency 64 on both 3.12 and 3.14t.
 - No server scenario loses more than 3% throughput or more than 5% p99 latency.
@@ -53,6 +53,7 @@ On no-go, write `adr-012-custom-event-loop-decision.md` (or next free number), d
 - `.agents/bundles/specs/native-event-loop/spec.md`
 
 ## Contracts & Edge Cases
+- When `t01` meets or exceeds the 15% threshold, verify `t02` and `t04` are completed before running prototype benchmarks. On a sub-15% early exit, `t02` and `t04` stay skipped.
 - Record raw medians and run-to-run spread for every scenario and interpreter version.
 - Use `adr-012-custom-event-loop-decision.md` or the next free ADR number when written.
 
@@ -60,7 +61,7 @@ On no-go, write `adr-012-custom-event-loop-decision.md` (or next free number), d
 | Case | Input | Expected |
 | --- | --- | --- |
 | Go outcome | All 3 rules pass with spread <= 3% | ADR records "go"; refine `ch02-production-loop` |
-| No-go / early exit | Early exit or any rule fails | ADR records "no"; all prototype artifacts (including `lib.rs` wiring) removed; `ch02`/`ch03` archived |
+| No-go / early exit | Early exit skips `t02` and `t04`, or any rule fails | ADR records "no"; any prototype artifacts (including `lib.rs` wiring) removed; `ch02` and `ch03` archived |
 | Inconclusive | Spread > 3% | Re-run on quieter host before deciding |
 
 ## Verification

@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.tasks import MCPTaskStore, TaskRecord
     from vertebra.agent.telemetry import AgentTelemetryRecorder
     from vertebra.cache import AsyncCacheStore
-    from vertebra.framework.di import DependencyBinding, DIContext, DIRegistry
+    from vertebra.di import DependencyBinding, DIContext, DIRegistry
 
 __all__ = (
     "CACHEABLE_METHODS",

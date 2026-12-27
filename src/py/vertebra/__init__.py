@@ -18,10 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
-    from vertebra.embeddings import Embedder, VectorBatchView, VectorView
-    from vertebra.framework.app import HandlerInfo, State, Vertebra, _make_handler_id
-    from vertebra.framework.config import AppConfig, CrossOriginIsolationPolicy
-    from vertebra.framework.di import (
+    from vertebra.di import (
         Dependency,
         DIContext,
         DIRegistry,
@@ -31,8 +28,13 @@ if TYPE_CHECKING:
         ProviderKind,
         ProviderPlan,
         TypeDependency,
+        ValueGraphDivergence,
+        check_divergence,
         provide,
     )
+    from vertebra.embeddings import Embedder, VectorBatchView, VectorView
+    from vertebra.framework.app import HandlerInfo, State, Vertebra, _make_handler_id
+    from vertebra.framework.config import AppConfig, CrossOriginIsolationPolicy
     from vertebra.framework.exceptions import (
         BadGatewayException,
         BadRequestException,
@@ -244,6 +246,7 @@ __all__ = (
     "UnsupportedMediaTypeException",
     "UploadFile",
     "ValidationException",
+    "ValueGraphDivergence",
     "VectorBatchView",
     "VectorView",
     "Vertebra",
@@ -253,6 +256,7 @@ __all__ = (
     "WebSocketRouteOptions",
     "__version__",
     "_make_handler_id",
+    "check_divergence",
     "compile_middleware_chain",
     "default_cache_key_builder",
     "delete",
@@ -281,6 +285,7 @@ __lazy_modules__ = [
     "vertebra.build",
     "vertebra.cli",
     "vertebra.db",
+    "vertebra.di",
     "vertebra.embeddings",
     "vertebra.extensions",
     "vertebra.framework",
@@ -378,8 +383,8 @@ _LAZY_EXPORT_MANIFEST: tuple[tuple[str, bool, tuple[str, ...]], ...] = (
     ),
     ("vertebra.framework.routing.websocket", True, ("WebSocket",)),
     (
-        "vertebra.framework.di",
-        True,
+        "vertebra.di",
+        False,
         (
             "DIContext",
             "DIRegistry",
@@ -390,6 +395,8 @@ _LAZY_EXPORT_MANIFEST: tuple[tuple[str, bool, tuple[str, ...]], ...] = (
             "ProviderKind",
             "ProviderPlan",
             "TypeDependency",
+            "ValueGraphDivergence",
+            "check_divergence",
             "provide",
         ),
     ),

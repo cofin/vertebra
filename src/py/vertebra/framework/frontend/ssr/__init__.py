@@ -25,7 +25,7 @@ from typing import IO, TYPE_CHECKING, Any, Literal, Protocol
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient, SyncHttpClient
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.frontend.assets import ResolvedAssetTags, escape_html_json
 from vertebra.framework.frontend.ssr._circuit_breaker import (
     CircuitBreakerOpenError,

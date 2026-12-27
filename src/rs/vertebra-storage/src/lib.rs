@@ -11,8 +11,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{
@@ -26,7 +26,7 @@ use vertebra_core::gcp_auth::{
     GCP_TOKEN_CACHE_CAPSULE_NAME, GcpTokenCacheCapsule, SharedGcpTokenCacheHandle,
 };
 pub use vertebra_core::py_async::TaskAwaitable;
-use vertebra_core::py_async::{ready_ok, spawn_rust_task_with_attr};
+use vertebra_core::py_async::{ready_err, ready_ok, spawn_rust_task_with_attr};
 
 use crate::oci::{
     OciCavageCredentials, OciParConfig, build_oci_par_url, extract_oci_par_object_key,
@@ -449,6 +449,19 @@ where
         |_, err| to_py_err(err),
         STORAGE_COMPLETION_DRAINER_ATTR,
     )
+}
+
+/// Payload size above which in-memory SHA-256 verification detaches from Python.
+const MEMORY_SHA256_DETACH_BYTES: usize = 64 * 1024;
+
+fn ready_result<T: IntoAsyncPy>(
+    py: Python<'_>,
+    result: Result<T, StorageError>,
+) -> PyResult<Py<PyAny>> {
+    match result {
+        Ok(value) => Ok(ready_ok(py, value.into_async_py(py)?)?.into_any()),
+        Err(err) => Ok(ready_err(py, to_py_err(err))?.into_any()),
+    }
 }
 
 fn spawn_async<F, T>(py: Python<'_>, fut: F) -> PyResult<TaskAwaitable>
@@ -1163,6 +1176,56 @@ impl PyAsyncObjectStore {
     {
         spawn_async(py, op(self.engine.clone()))
     }
+
+    fn resolve_memory_or_spawn<F, Fut, T>(&self, py: Python<'_>, op: F) -> PyResult<Py<PyAny>>
+    where
+        F: FnOnce(ObjectStoreEngine) -> Fut,
+        Fut: Future<Output = Result<T, StorageError>> + Send + 'static,
+        T: IntoAsyncPy,
+    {
+        if self.engine.is_memory() {
+            let mut fut = Box::pin(op(self.engine.clone()));
+            if let Some(result) = fut.as_mut().now_or_never() {
+                return ready_result(py, result);
+            }
+            let awaitable = spawn_async(py, fut)?;
+            return Ok(Py::new(py, awaitable)?.into_any());
+        }
+        let awaitable = self.spawn(py, op)?;
+        Ok(Py::new(py, awaitable)?.into_any())
+    }
+
+    fn resolve_memory_verified_or_spawn<F, Fut>(
+        &self,
+        py: Python<'_>,
+        path: String,
+        expected_sha256: String,
+        op: F,
+    ) -> PyResult<Py<PyAny>>
+    where
+        F: FnOnce(ObjectStoreEngine, String) -> Fut,
+        Fut: Future<Output = Result<Bytes, StorageError>> + Send + 'static,
+    {
+        let mut fut = Box::pin(op(self.engine.clone(), path.clone()));
+        match fut.as_mut().now_or_never() {
+            Some(Ok(bytes)) => {
+                let verified = if bytes.len() >= MEMORY_SHA256_DETACH_BYTES {
+                    py.detach(|| ObjectStoreEngine::verify_sha256(&path, bytes, &expected_sha256))
+                } else {
+                    ObjectStoreEngine::verify_sha256(&path, bytes, &expected_sha256)
+                };
+                ready_result(py, verified)
+            }
+            Some(Err(err)) => Ok(ready_err(py, to_py_err(err))?.into_any()),
+            None => {
+                let awaitable = spawn_async(py, async move {
+                    let bytes = fut.await?;
+                    ObjectStoreEngine::verify_sha256(&path, bytes, &expected_sha256)
+                })?;
+                Ok(Py::new(py, awaitable)?.into_any())
+            }
+        }
+    }
 }
 
 #[pymethods]
@@ -1351,14 +1414,26 @@ impl PyAsyncObjectStore {
         py: Python<'_>,
         path: String,
         expected_sha256: Option<String>,
-    ) -> PyResult<TaskAwaitable> {
-        self.spawn(py, |e| async move {
+    ) -> PyResult<Py<PyAny>> {
+        if self.engine.is_memory()
+            && let Some(expected) = expected_sha256
+        {
+            if let Err(err) = ObjectStoreEngine::validate_path(&path)
+                .and_then(|()| validate_expected_hex("expected_sha256", &expected, 64))
+            {
+                return Ok(ready_err(py, to_py_err(err))?.into_any());
+            }
+            return self.resolve_memory_verified_or_spawn(py, path, expected, |e, p| async move {
+                e.get(&p).await
+            });
+        }
+        self.resolve_memory_or_spawn(py, |e| async move {
             fetch_bytes(&e, &path, expected_sha256.as_deref()).await
         })
     }
 
-    fn get_buffer(&self, py: Python<'_>, path: String) -> PyResult<TaskAwaitable> {
-        self.spawn(py, |e| async move {
+    fn get_buffer(&self, py: Python<'_>, path: String) -> PyResult<Py<PyAny>> {
+        self.resolve_memory_or_spawn(py, |e| async move {
             Ok(StorageBuffer {
                 data: e.get(&path).await?,
             })
@@ -1397,21 +1472,31 @@ impl PyAsyncObjectStore {
         offset: u64,
         length: u64,
         expected_sha256: Option<String>,
-    ) -> PyResult<TaskAwaitable> {
+    ) -> PyResult<Py<PyAny>> {
         if let Some(ref expected) = expected_sha256 {
             validate_expected_hex("expected_sha256", expected, 64).map_err(to_py_err)?;
         }
-        self.spawn(py, |e| async move {
+        if self.engine.is_memory()
+            && let Some(expected) = expected_sha256
+        {
+            if let Err(err) = ObjectStoreEngine::validate_path(&path) {
+                return Ok(ready_err(py, to_py_err(err))?.into_any());
+            }
+            return self.resolve_memory_verified_or_spawn(py, path, expected, |e, p| async move {
+                e.get_range(&p, offset, length).await
+            });
+        }
+        self.resolve_memory_or_spawn(py, |e| async move {
             fetch_range(&e, &path, offset, length, expected_sha256.as_deref()).await
         })
     }
 
-    fn head(&self, py: Python<'_>, path: String) -> PyResult<TaskAwaitable> {
-        self.spawn(py, |e| async move { e.head(&path).await })
+    fn head(&self, py: Python<'_>, path: String) -> PyResult<Py<PyAny>> {
+        self.resolve_memory_or_spawn(py, |e| async move { e.head(&path).await })
     }
 
-    fn exists(&self, py: Python<'_>, path: String) -> PyResult<TaskAwaitable> {
-        self.spawn(py, |e| async move { e.exists(&path).await })
+    fn exists(&self, py: Python<'_>, path: String) -> PyResult<Py<PyAny>> {
+        self.resolve_memory_or_spawn(py, |e| async move { e.exists(&path).await })
     }
 
     fn delete(&self, py: Python<'_>, path: String) -> PyResult<TaskAwaitable> {
@@ -2006,11 +2091,282 @@ pub fn _storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use std::ffi::CString;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Poll;
 
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use futures::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as StorePath;
+    use object_store::{
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
     use pyo3::prelude::*;
     use pyo3::types::{PyCFunction, PyDict, PyTuple};
+    use sha2::{Digest, Sha256};
 
-    use super::{STORAGE_COMPLETION_DRAINER_ATTR, StorageError, spawn_rust_task};
+    use super::{
+        MEMORY_SHA256_DETACH_BYTES, ObjectStoreEngine, PyAsyncObjectStore,
+        STORAGE_COMPLETION_DRAINER_ATTR, StorageError, spawn_rust_task,
+    };
+    use crate::store::BackendConfig;
+
+    #[derive(Debug)]
+    struct PendingOnceStore {
+        inner: InMemory,
+        get_polls: AtomicUsize,
+        head_polls: AtomicUsize,
+    }
+
+    impl std::fmt::Display for PendingOnceStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("PendingOnceStore")
+        }
+    }
+
+    impl PendingOnceStore {
+        fn new(inner: InMemory) -> Self {
+            Self {
+                inner,
+                get_polls: AtomicUsize::new(0),
+                head_polls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for PendingOnceStore {
+        async fn put_opts(
+            &self,
+            location: &StorePath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &StorePath,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &StorePath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let counter = if options.head {
+                &self.head_polls
+            } else {
+                &self.get_polls
+            };
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                if !yielded {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(())
+            })
+            .await;
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<StorePath>>,
+        ) -> BoxStream<'static, object_store::Result<StorePath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[test]
+    fn memory_async_reads_return_ready_awaitable_and_preserve_errors() {
+        let engine = ObjectStoreEngine::new(BackendConfig::Memory).expect("memory engine");
+        let small = Bytes::from_static(b"hello world");
+        let small_sha = hex::encode(Sha256::digest(&small));
+        let range_sha = hex::encode(Sha256::digest(&small[6..11]));
+        let empty_sha = hex::encode(Sha256::digest(b""));
+        let large = Bytes::from(vec![b'x'; MEMORY_SHA256_DETACH_BYTES + 17]);
+        let large_sha = hex::encode(Sha256::digest(&large));
+        let bad_sha = "0".repeat(64);
+        engine
+            .try_put_memory_sync("greeting", small.clone())
+            .expect("memory")
+            .expect("put small");
+        engine
+            .try_put_memory_sync("large", large.clone())
+            .expect("memory")
+            .expect("put large");
+
+        Python::attach(|py| {
+            let store = Py::new(py, PyAsyncObjectStore { engine }).expect("py store");
+            let globals = PyDict::new(py);
+            globals.set_item("store", store).unwrap();
+            globals.set_item("small", small.as_ref()).unwrap();
+            globals.set_item("small_sha", small_sha).unwrap();
+            globals.set_item("range_sha", range_sha).unwrap();
+            globals.set_item("empty_sha", empty_sha).unwrap();
+            globals.set_item("large", large.as_ref()).unwrap();
+            globals.set_item("large_sha", large_sha).unwrap();
+            globals.set_item("bad_sha", bad_sha).unwrap();
+
+            let script = CString::new(concat!(
+                "import asyncio, inspect\n",
+                "aw_head = store.head('greeting')\n",
+                "aw_exists = store.exists('greeting')\n",
+                "aw_absent = store.exists('missing')\n",
+                "aw_get = store.get('greeting')\n",
+                "aw_get_sha = store.get('greeting', expected_sha256=small_sha)\n",
+                "aw_large = store.get('large', expected_sha256=large_sha)\n",
+                "aw_buf = store.get_buffer('greeting')\n",
+                "aw_range = store.get_range('greeting', 6, 5)\n",
+                "aw_range_sha = store.get_range('greeting', 6, 5, expected_sha256=range_sha)\n",
+                "aw_range_empty = store.get_range('greeting', 0, 0, expected_sha256=empty_sha)\n",
+                "aw_missing_get = store.get('missing')\n",
+                "aw_missing_head = store.head('missing')\n",
+                "aw_missing_buf = store.get_buffer('missing')\n",
+                "aw_missing_zero = store.get_range('missing', 0, 0)\n",
+                "aw_bad_path_and_hex = store.get('../escape', expected_sha256='not-hex')\n",
+                "aw_bad_hex_get = store.get('greeting', expected_sha256='not-hex')\n",
+                "aw_bad_digest = store.get('greeting', expected_sha256=bad_sha)\n",
+                "aw_bad_range_digest = store.get_range('greeting', 6, 5, expected_sha256=bad_sha)\n",
+                "aw_bad_range_path = store.get_range('../escape', 2**64 - 1, 1, expected_sha256=range_sha)\n",
+                "sync_range_hex_err = False\n",
+                "try:\n",
+                "    store.get_range('greeting', 0, 1, expected_sha256='not-hex')\n",
+                "except ValueError:\n",
+                "    sync_range_hex_err = True\n",
+                "assert sync_range_hex_err\n",
+                "for aw in (aw_head, aw_exists, aw_absent, aw_get, aw_get_sha, aw_large, aw_buf, aw_range, aw_range_sha, aw_range_empty, aw_missing_get, aw_missing_head, aw_missing_buf, aw_missing_zero, aw_bad_path_and_hex, aw_bad_hex_get, aw_bad_digest, aw_bad_range_digest, aw_bad_range_path):\n",
+                "    assert type(aw).__name__ == 'ReadyAwaitable', type(aw)\n",
+                "    assert inspect.isawaitable(aw)\n",
+                "async def main():\n",
+                "    ran = []\n",
+                "    loop = asyncio.get_running_loop()\n",
+                "    loop.call_soon(ran.append, 1)\n",
+                "    assert (await aw_head).size == len(small)\n",
+                "    assert (await aw_exists) is True\n",
+                "    assert (await aw_absent) is False\n",
+                "    assert (await aw_get) == small\n",
+                "    assert (await aw_get) == small\n",
+                "    assert (await aw_get_sha) == small\n",
+                "    assert (await aw_large) == large\n",
+                "    buf = await aw_buf\n",
+                "    assert bytes(memoryview(buf)) == small\n",
+                "    assert (await aw_range) == b'world'\n",
+                "    assert (await aw_range_sha) == b'world'\n",
+                "    assert (await aw_range_empty) == b''\n",
+                "    assert ran == []\n",
+                "    for miss in (aw_missing_get, aw_missing_head, aw_missing_buf, aw_missing_zero):\n",
+                "        try:\n",
+                "            await miss\n",
+                "            raise AssertionError('expected FileNotFoundError')\n",
+                "        except FileNotFoundError:\n",
+                "            pass\n",
+                "    try:\n",
+                "        await aw_bad_path_and_hex\n",
+                "        raise AssertionError('expected ValueError for path')\n",
+                "    except ValueError as exc:\n",
+                "        assert 'parent' in str(exc).lower() or 'invalid' in str(exc).lower(), exc\n",
+                "    for bad_val in (aw_bad_hex_get, aw_bad_range_path):\n",
+                "        try:\n",
+                "            await bad_val\n",
+                "            raise AssertionError('expected ValueError')\n",
+                "        except ValueError:\n",
+                "            pass\n",
+                "    for bad_dig in (aw_bad_digest, aw_bad_range_digest):\n",
+                "        try:\n",
+                "            await bad_dig\n",
+                "            raise AssertionError('expected OSError/IntegrityError')\n",
+                "        except OSError:\n",
+                "            pass\n",
+                "    gathered = await asyncio.gather(store.get('greeting'), store.exists('greeting'))\n",
+                "    assert gathered == [small, True]\n",
+                "    waited = await asyncio.wait_for(store.head('greeting'), timeout=1.0)\n",
+                "    assert waited.path == 'greeting'\n",
+                "    try:\n",
+                "        asyncio.create_task(store.head('greeting'))\n",
+                "        raise AssertionError('expected TypeError')\n",
+                "    except TypeError:\n",
+                "        pass\n",
+                "    await asyncio.sleep(0)\n",
+                "    assert ran == [1]\n",
+                "asyncio.run(main())\n",
+            ))
+            .unwrap();
+            py.run(&script, Some(&globals), None).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_pending_fallback_spawns_without_double_poll() {
+        let backing = InMemory::new();
+        let wrapper = Arc::new(PendingOnceStore::new(backing));
+        let engine =
+            ObjectStoreEngine::with_store(Arc::clone(&wrapper) as Arc<dyn ObjectStore>, "memory");
+        let payload = Bytes::from_static(b"deferred");
+        let sha = hex::encode(Sha256::digest(&payload));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(engine.put("item", payload.clone())).unwrap();
+
+        Python::attach(|py| {
+            let store = Py::new(py, PyAsyncObjectStore { engine }).expect("py store");
+            let globals = PyDict::new(py);
+            globals.set_item("store", store).unwrap();
+            globals.set_item("payload", payload.as_ref()).unwrap();
+            globals.set_item("sha", sha).unwrap();
+            let script = CString::new(concat!(
+                "import asyncio\n",
+                "async def main():\n",
+                "    aw_get = store.get('item')\n",
+                "    assert type(aw_get).__name__ == 'TaskAwaitable'\n",
+                "    assert (await aw_get) == payload\n",
+                "    aw_verified = store.get('item', expected_sha256=sha)\n",
+                "    assert type(aw_verified).__name__ == 'TaskAwaitable'\n",
+                "    assert (await aw_verified) == payload\n",
+                "    aw_head = store.head('item')\n",
+                "    assert type(aw_head).__name__ == 'TaskAwaitable'\n",
+                "    assert (await aw_head).size == len(payload)\n",
+                "asyncio.run(main())\n",
+            ))
+            .unwrap();
+            py.run(&script, Some(&globals), None).unwrap();
+        });
+        assert_eq!(wrapper.get_polls.load(Ordering::Relaxed), 4);
+        assert_eq!(wrapper.head_polls.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn storage_drainer_uses_isolated_attr_and_maps_storage_errors() {

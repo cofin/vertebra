@@ -15,9 +15,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from vertebra._vertebra import Request
+from vertebra.di import TypeDependency
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
-from vertebra.framework.di import TypeDependency
 from vertebra.framework.frontend import ssr as ssr_module
 from vertebra.framework.frontend.ssr import (
     AsyncSidecarSSRClient,

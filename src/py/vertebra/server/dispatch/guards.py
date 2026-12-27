@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework.di import (
+from vertebra.di import (
     DependencyKey,
     DIContext,
     DIRegistry,
@@ -133,7 +133,7 @@ async def _resolve_security_context_async(
         else _coerce_resolved_security_context(await req_ctx.solve(key), wrap_principal=wrap_principal)
     )
     if sec_ctx.authorization is None and _has_snapshot_provider_or_seed(req_ctx):
-        resolved_snap = await req_ctx.solve(AuthorizationSnapshot)
+        resolved_snap: Any = await req_ctx.solve(AuthorizationSnapshot)
         if isinstance(resolved_snap, AuthorizationSnapshot):
             sec_ctx = msgspec.structs.replace(sec_ctx, authorization=resolved_snap)
     return sec_ctx

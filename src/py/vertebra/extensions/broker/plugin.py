@@ -3,10 +3,10 @@
 import contextlib
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from vertebra.di import Provider
 from vertebra.extensions.broker.engines import BrokerEngineDiscovery
 from vertebra.extensions.broker.transport import AsyncBrokerTransport, BrokerConfig, SyncBrokerTransport
 from vertebra.framework.config import AppConfig
-from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.telemetry.otel import DbPoolMetricSample
 from vertebra.utils.concurrency import SyncPool
@@ -177,7 +177,12 @@ class BrokerPlugin(InitPlugin):
             )
             dependencies.setdefault(
                 self.config.metrics_state_key,
-                Provider(provide_broker_metrics, key=self.config.metrics_state_key, scope="handler"),
+                Provider(
+                    provide_broker_metrics,
+                    key=self.config.metrics_state_key,
+                    scope="handler",
+                    sync_to_thread=False,
+                ),
             )
             return
 

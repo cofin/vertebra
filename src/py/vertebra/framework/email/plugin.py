@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING
 
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.email.base import EmailService
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.queues.base import QUEUE_SERVICE_STATE_KEY

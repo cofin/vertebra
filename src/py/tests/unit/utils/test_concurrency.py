@@ -912,7 +912,7 @@ def test_loop_discovery_quarantine_min_python_and_unknown_fallback(monkeypatch: 
         return None
 
     monkeypatch.setenv("VERTEBRA_STRICT_FREE_THREADING", "True")
-    monkeypatch.setattr(sysconfig, "get_config_var", lambda key: 1 if key == "Py_GIL_Disabled" else None)
+    monkeypatch.setattr(sysconfig, "get_config_var", lambda key: 1 if key == "Py_GIL_DISABLED" else None)
     monkeypatch.setattr(_loops_mod, "is_free_threaded", lambda: not gil_state[0])
     monkeypatch.setattr(_loops_mod, "import_optional", _fake_import_optional)
     monkeypatch.setattr(_loops_mod, "_QUARANTINED_LOOP_MODULES", set())
@@ -1034,3 +1034,114 @@ async def test_sync_pool_and_capacity_limiter_avoid_warm_getpid_and_reset_on_for
         exec_before_fork.shutdown(wait=True)
     finally:
         pool.shutdown(wait=True)
+
+
+@pytest.mark.parametrize(
+    ("config_key", "expected_loaded"),
+    [("Py_GIL_DISABLED", False), ("Py_GIL_Disabled", True)],
+    ids=["canonical-key-quarantines", "wrong-case-ignored"],
+)
+def test_load_loop_module_queries_canonical_py_gil_disabled_key(
+    monkeypatch: pytest.MonkeyPatch,
+    config_key: str,
+    expected_loaded: bool,
+) -> None:
+    """Verify _load_loop_module reads sysconfig key Py_GIL_DISABLED rather than mixed-case Py_GIL_Disabled."""
+    queried_keys: list[str] = []
+    gil_state = [False]
+    gil_mod = types.ModuleType("_gil_case_probe_pkg")
+    cast("Any", gil_mod).new_event_loop = asyncio.new_event_loop
+
+    def _fake_get_config_var(key: str) -> Any:
+        queried_keys.append(key)
+        return 1 if key == config_key else None
+
+    def _fake_import_optional(name: str) -> Any:
+        if name == "_gil_case_probe_pkg":
+            gil_state[0] = True
+            return gil_mod
+        return None
+
+    monkeypatch.setenv("VERTEBRA_STRICT_FREE_THREADING", "True")
+    monkeypatch.setattr(sysconfig, "get_config_var", _fake_get_config_var)
+    monkeypatch.setattr(_loops_mod, "is_free_threaded", lambda: not gil_state[0])
+    monkeypatch.setattr(_loops_mod, "import_optional", _fake_import_optional)
+    monkeypatch.setattr(_loops_mod, "_QUARANTINED_LOOP_MODULES", set())
+
+    loaded = _loops_mod._load_loop_module("_gil_case_probe_pkg", set())
+    assert queried_keys == ["Py_GIL_DISABLED"]
+    assert (loaded is not None) is expected_loaded
+
+
+@pytest.mark.parametrize(
+    ("anyio_present", "co_name", "co_filename", "eager_start", "expected_eager", "expected_cr_code_reads"),
+    [
+        (False, "_run_coro", "/fake/anyio/_core/_tasks.py", None, True, 0),
+        (False, "_run_coro", "/fake/anyio/_core/_tasks.py", True, True, 0),
+        (False, "_run_coro", "/fake/anyio/_core/_tasks.py", False, False, 0),
+        (True, "_run_coro", "/fake/anyio/_core/_tasks.py", None, False, 1),
+        (True, "_run_coro", "/fake/anyio/_core/_tasks.py", True, False, 1),
+        (True, "_run_coro", "/fake/anyio/_core/_tasks.py", False, False, 0),
+        (True, "_run_coro", "/fake/other/tasks.py", None, True, 1),
+        (True, "user_handler", "/fake/anyio/_core/_tasks.py", None, True, 1),
+        (True, None, "", None, True, 1),
+    ],
+    ids=[
+        "absent-none-skips-cr-code",
+        "absent-true-skips-cr-code",
+        "absent-false-defers",
+        "present-anyio-run-coro-none-defers",
+        "present-anyio-run-coro-true-defers",
+        "present-false-short-circuits",
+        "present-other-file-eager",
+        "present-other-func-eager",
+        "present-no-cr-code-eager",
+    ],
+)
+def test_should_start_eagerly_and_eager_task_factory_anyio_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+    anyio_present: bool,
+    co_name: str | None,
+    co_filename: str,
+    eager_start: bool | None,
+    expected_eager: bool,
+    expected_cr_code_reads: int,
+) -> None:
+    """Verify should_start_eagerly and _eager_task_factory skip cr_code when anyio is absent from sys.modules."""
+    if anyio_present:
+        monkeypatch.setitem(sys.modules, "anyio", types.ModuleType("anyio"))
+    else:
+        monkeypatch.delitem(sys.modules, "anyio", raising=False)
+
+    fake_code = (
+        compile("pass", co_filename, "exec").replace(co_name=co_name, co_filename=co_filename)
+        if co_name is not None
+        else None
+    )
+
+    class _ProbeCoro:
+        def __init__(self) -> None:
+            self.reads = 0
+
+        @property
+        def cr_code(self) -> Any:
+            self.reads += 1
+            if fake_code is None:
+                raise AttributeError("cr_code")
+            return fake_code
+
+    direct_probe = _ProbeCoro()
+    assert _loops_mod.should_start_eagerly(direct_probe, eager_start) is expected_eager
+    assert direct_probe.reads == expected_cr_code_reads
+
+    captured: list[bool | None] = []
+
+    def _spy_task(*_args: Any, **kwargs: Any) -> Any:
+        captured.append(kwargs.get("eager_start"))
+        return types.SimpleNamespace(done=lambda: True)
+
+    monkeypatch.setattr(asyncio, "Task", _spy_task)
+    factory_probe = _ProbeCoro()
+    _loops_mod._eager_task_factory(cast("Any", object()), factory_probe, eager_start=eager_start)
+    assert captured == [expected_eager]
+    assert factory_probe.reads == expected_cr_code_reads

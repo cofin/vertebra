@@ -194,6 +194,10 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(transport::clear_request_notification, m)?)?;
     m.add_function(wrap_pyfunction!(transport::prepare_request_sleep, m)?)?;
     m.add_function(wrap_pyfunction!(transport::cancel_request_sleep, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        transport::cancel_and_clear_request_sleep,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(transport::try_get_batch, m)?)?;
     m.add_function(wrap_pyfunction!(wsgi::run_wsgi_callable, m)?)?;
     m.add_function(wrap_pyfunction!(wsgi::drive_wsgi_batch, m)?)?;

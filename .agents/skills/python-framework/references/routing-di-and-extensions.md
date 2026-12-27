@@ -5,11 +5,11 @@
 - **Declarative Routing**: `App`, `Router`, and `Controller` register HTTP routes (`@get`, `@post`, `@put`, `@patch`, `@delete`, `Route`) and typed RPC procedures (`@query`, `@mutation`, `@subscription`, `Procedure`, `ProcedureRouter`).
 - **Startup Compilation**: At startup, routes compile into deterministic FNV-1a 64-bit handler IDs (`handler_id(method, path)`) synchronized with the Rust radix router (`vertebra-http::routing::RouteTable`), and `compile_handler_spec` pre-builds path/query/header/cookie extractors, `msgspec` decoders (`Request.decode_msgspec`), guards, and sync/async DI resolvers.
 
-## Hierarchical Dependency Injection (`vertebra/framework/di.py`)
+## Hierarchical Dependency Injection (`vertebra.di`)
 
-- Primitives: `Provide`, `Inject`, `Container`, `DependencyGraph`, and `RequestScope`.
-- Scopes: `"singleton"` (cached per application lifecycle), `"request"` (cached per HTTP/RPC request context with generator `yield` cleanup), and `"transient"` (instantiated per injection site).
-- Dependencies can be declared at the `App`, `Router`, `Controller`, or individual `Route`/`Procedure` level; inner scopes override outer scopes cleanly.
+- Primitives: `Provider`, `provide`, `Dependency`, `NamedDependency`, `TypeDependency`, `DIRegistry`, `DIContext`, `PreparedDIContext`, `ValueGraphDivergence`, and `check_divergence` (shipped in `vertebra-core` without `vertebra.framework` or `anyio`).
+- Scopes: `"app"` (cached per application lifecycle), `"request"` (cached per HTTP/RPC request context with generator `yield` cleanup), and `"handler"` (cached per handler invocation).
+- Non-class sync callables require explicit `sync_to_thread=True` or `sync_to_thread=False`; async functions, sync generators, and async generators omit `sync_to_thread`. Dependencies can be declared at the `Vertebra`, `Router`, `Controller`, or individual `Route`/`Procedure` level; inner scopes override outer scopes.
 
 ## Framework Extensions (`vertebra/extensions/`)
 

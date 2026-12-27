@@ -7,7 +7,7 @@ from vertebra.framework.security.principal import Principal, SecurityContext
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from vertebra.framework.di import DependencyKey, Provider
+    from vertebra.di import DependencyKey, Provider
 
 __all__ = ("collect_guard_security_keys",)
 

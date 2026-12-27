@@ -4,7 +4,7 @@ flow_id: native-event-loop
 parent_flow: native-event-loop
 chapter_id: ch03-platforms-and-rollout
 title: "Platforms and rollout"
-description: "Measurement-gated chapter covering macOS, Windows, wheel packaging, --loop option, docs, and telemetry."
+description: "Measurement-checked chapter covering macOS, Windows, wheel packaging, --loop option, docs, and telemetry."
 status: stable
 state: planned
 planning_status: empirical_dependent
@@ -37,7 +37,7 @@ sources:
 # Platforms and rollout
 
 <!-- truth: start -->
-- Measurement-gated (`empirical_dependent`). Depends on `ch02-production-loop`; archive if `ch01` returns no-go.[^research-dossier]
+- Measurement-checked (`empirical_dependent`). Depends on `ch02-production-loop`; archive if `ch01` returns no-go.[^research-dossier]
 - Covers macOS, Windows, wheels, `--loop` option, docs, and telemetry. `auto` never selects it until a later decision.
 <!-- truth: end -->
 
@@ -49,7 +49,7 @@ Extends a proven Linux production loop to macOS, Windows, wheel packaging, CLI s
 
 - **R1**: Support macOS (`kqueue`) and Windows (IOCP or fallback) with wheel packaging checks.
 - **R2**: Add an opt-in `--loop` choice, user docs, and telemetry. Keep `auto` unchanged until a separate rollout decision.
-- **R3 (Packaging and distribution boundary)**: Default to shipping `vloop` inside `vertebra-core` (`vertebra._vertebra` plus a thin `vertebra.vloop` Python wrapper) so it shares `BatchBridge` and core's `CompletionRing` in the same `cdylib`, links statically into `vertebra-server`, keeps `Requires-Dist` at `msgspec>=0.23.0`, and needs no new PyPI package (`lib_vertebra.so` is 17 MB uncompressed). Only split out a separate PyPI package (`vertebra-loop` pinned to `vertebra-core==<version>` inside the existing `.github/workflows/release.yaml` `upload_pypi` matrix, or standalone `vloop` outside the `vertebra-*` version-pin loop) if wheel size, platform build constraints, or standalone non-Vertebra installation require it. Because this is a monorepo where `(cofin, vertebra, release.yaml, pypi)` is already registered (and PyPI enforces uniqueness on pending publisher `(owner, repo, workflow, environment)` tuples), a PyPI Pending Publisher cannot be used to create a second distribution. Before cutting the normal release for any separate package, follow the repository's existing PyPI bootstrap workflow (used for `vertebra-server`): generate a temporary PyPI API token, publish a `0.0.1a0` placeholder stub via `uv publish`, attach the shared `cofin/vertebra` `release.yaml` (`pypi`) Trusted Publisher on the new project, yank `0.0.1a0`, revoke the temporary token, and then release normally through `.github/workflows/release.yaml` (after registering the package in `release.yaml`, `pyproject.toml`, `tools/scripts/verify_wheels.py`, `tools/scripts/check_package_metadata.py`, and `.agents/bundles/product/tech-stack.md`).[^packaging-and-pgo]
+- **R3 (Packaging and distribution boundary)**: If `ch01` passes, default to shipping inside `vertebra-core` (`vertebra._vertebra`). That keeps `BatchBridge` and core's `CompletionRing` in the same `cdylib`, links statically into `vertebra-server`, keeps `Requires-Dist` at `msgspec>=0.23.0`, and adds zero PyPI packages (`lib_vertebra.so` is 17 MB uncompressed). Create and publish `vertebra-loop` on PyPI (pinned to `vertebra-core==<version>` inside `.github/workflows/release.yaml` `upload_pypi`) only if wheel size, platform build constraints, or standalone non-Vertebra installs require a split. As a separate `cdylib`, `vertebra-loop` cannot share `BatchBridge` directly without `eventfd` or a `#[repr(C)]` capsule (ADR-004). Reuse the `0.0.1a0` Trusted Publisher bootstrap in `.agents/bundles/knowledge/domains/frontend/packaging-and-pgo.md` before cutting releases through `release.yaml`. Because PyPI enforces uniqueness on pending publisher `(owner, repo, workflow, environment)` tuples, the existing `cofin/vertebra` `release.yaml` `pypi` workflow cannot use a Pending Publisher for a second package. Generate a temporary PyPI API token, publish a `0.0.1a0` placeholder stub via `uv publish`, attach the shared Trusted Publisher, yank `0.0.1a0`, and revoke the token. Register `vertebra-loop` in `release.yaml`, `pyproject.toml`, `tools/scripts/verify_wheels.py`, `tools/scripts/check_package_metadata.py`, and `.agents/bundles/product/tech-stack.md` before cutting the release.[^packaging-and-pgo]
 
 ### Alternatives Considered
 
@@ -78,8 +78,8 @@ Extends a proven Linux production loop to macOS, Windows, wheel packaging, CLI s
 
 ## 5. Implementation Plan
 
-- [ ] ch03:t01 — Promote and refine platforms and rollout plan after ch02 (tasks/t01-platforms-and-rollout.md)
+- [ ] ch03:t01: Promote and refine platforms and rollout plan after ch02 (tasks/t01-platforms-and-rollout.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- Status: `draft`, `planning_status: empirical_dependent`. Blocked on `ch02-production-loop`.
+- Status: `stable`, `planning_status: empirical_dependent`. Blocked on `ch02-production-loop`.

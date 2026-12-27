@@ -501,7 +501,6 @@ max-returns = 28
 "src/py/vertebra/utils/serializers/_schema.py" = ["TID251"]
 "src/py/vertebra/extensions/broker/host.py" = ["BLE001"]
 "src/py/vertebra/extensions/web/cache_codec.py" = ["S301"]
-"src/py/vertebra/framework/di/core.py" = ["S307"]
 "src/py/vertebra/server/dispatch/batch.py" = ["BLE001"]
 "src/py/vertebra/server/responses/*.py" = ["BLE001"]
 "src/py/vertebra/server/mounts/nested.py" = ["BLE001"]

@@ -14,7 +14,7 @@ import pytest
 
 from vertebra import Vertebra
 from vertebra._vertebra import Request
-from vertebra.framework.di import (
+from vertebra.di import (
     Dependency,
     DIContext,
     DIRegistrationError,
@@ -112,12 +112,12 @@ def _make_rpc_request(
     return Request.from_parts("POST", path, body, headers=all_headers)
 
 
-@provide(key="repo", scope="request")
+@provide(key="repo", scope="request", sync_to_thread=False)
 def _provide_repo() -> Repo:
     return Repo("router-default")
 
 
-@provide(scope="request")
+@provide(kind="type", scope="request", sync_to_thread=False)
 def _provide_audit() -> AuditService:
     return AuditService("audit-default")
 
@@ -127,7 +127,7 @@ def _provide_audit() -> AuditService:
     [
         ([_provide_repo, _provide_audit], {"repo", AuditService}),
         ({"repo": _provide_repo, AuditService: _provide_audit}, {"repo", AuditService}),
-        ({"repo": lambda: Repo("callable")}, {"repo"}),
+        ({"repo": Provider(lambda: Repo("callable"), sync_to_thread=False)}, {"repo"}),
         (None, set()),
     ],
 )
@@ -178,19 +178,24 @@ def test_route_post_init_normalizes_raw_dependencies() -> None:
         method="POST",
         path="/items",
         handler=handler,
-        dependencies=cast("Any", {"repo": lambda: Repo("inline")}),
+        dependencies=cast("Any", {"repo": Provider(lambda: Repo("inline"), sync_to_thread=False)}),
     )
     assert isinstance(map_route.dependencies["repo"], Provider)
-    assert map_route.dependencies["repo"].resolved_key == "repo"
+    assert map_route.dependencies["repo"].key == "repo"
 
 
 def test_layered_dependency_override_precedence() -> None:
     """Inner dependencies (Route > Controller > inner Router > outer Router) override outer ones."""
-    outer_repo = Provider(lambda: Repo("outer-router"), key="repo", scope="request")
-    inner_repo = Provider(lambda: Repo("inner-router"), key="repo", scope="request")
-    ctrl_repo = Provider(lambda: Repo("controller"), key="repo", scope="request")
-    route_repo = Provider(lambda: Repo("route"), key="repo", scope="request")
-    ctrl_audit = Provider(lambda: AuditService("controller-audit"), key=AuditService, scope="request")
+    outer_repo = Provider(lambda: Repo("outer-router"), key="repo", scope="request", sync_to_thread=False)
+    inner_repo = Provider(lambda: Repo("inner-router"), key="repo", scope="request", sync_to_thread=False)
+    ctrl_repo = Provider(lambda: Repo("controller"), key="repo", scope="request", sync_to_thread=False)
+    route_repo = Provider(lambda: Repo("route"), key="repo", scope="request", sync_to_thread=False)
+    ctrl_audit = Provider(
+        lambda: AuditService("controller-audit"),
+        key=AuditService,
+        scope="request",
+        sync_to_thread=False,
+    )
 
     class ItemController(Controller):
         path = "/items"
@@ -253,8 +258,8 @@ def test_constructor_injected_controller_registers_provider_and_dependency_marke
     ctrl_provider = route.dependencies[ctrl_key]
     assert isinstance(ctrl_provider, Provider)
     assert ctrl_provider.fn is RepoController
-    assert ctrl_provider.resolved_key == ctrl_key
-    assert ctrl_provider.resolved_kind == "named"
+    assert ctrl_provider.key == ctrl_key
+    assert ctrl_provider.kind is ProviderKind.NAMED
     assert ctrl_provider.scope == "request"
 
     bindings = inspect_callable_bindings(route.handler)
@@ -294,7 +299,7 @@ def test_controller_procedures_resolve_constructor_injection_end_to_end() -> Non
     """Constructor-injected Controller procedures resolve through ProcedureRouter.call."""
     created_repos: list[Repo] = []
 
-    @provide(key="repo", scope="request")
+    @provide(key="repo", scope="request", sync_to_thread=False)
     def make_repo() -> Repo:
         repo = Repo(f"req-{len(created_repos) + 1}")
         created_repos.append(repo)
@@ -409,7 +414,7 @@ def test_procedure_router_reuses_external_app_di_context() -> None:
     builds = 0
     closed = False
 
-    @provide(scope="app")
+    @provide(kind="type", scope="app")
     def make_repo() -> Generator[Repo, None, None]:
         nonlocal builds, closed
         builds += 1
@@ -418,7 +423,7 @@ def test_procedure_router_reuses_external_app_di_context() -> None:
         finally:
             closed = True
 
-    app_registry = DIRegistry([make_repo]).freeze()
+    app_registry = DIRegistry("ext_app", [make_repo]).freeze()
 
     async def _run() -> None:
         async with DIContext(app_registry, "app") as app_ctx:
@@ -457,7 +462,7 @@ def test_procedure_router_disables_implicit_name_di_and_reserved_request_kwargs(
     """Procedures never silently inject DI by parameter name or reserved request/req kwargs."""
     router = ProcedureRouter(
         dependencies=[
-            Provider(lambda: Repo("should-not-inject"), key="repo", scope="request"),
+            Provider(lambda: Repo("should-not-inject"), key="repo", scope="request", sync_to_thread=False),
         ],
     )
 
@@ -564,8 +569,8 @@ def test_procedure_router_teardown_on_exception_and_optional_request_seed() -> N
 
 def test_procedure_router_per_call_di_registry_and_app_context_overrides() -> None:
     """ProcedureRouter.call honors per-call di_registry and app_di_context overrides without leaking state."""
-    override_repo = Provider(lambda: Repo("override-app"), key="repo", scope="app")
-    override_registry = DIRegistry([override_repo]).freeze()
+    override_repo = Provider(lambda: Repo("override-app"), key="repo", scope="app", sync_to_thread=False)
+    override_registry = DIRegistry("override", [override_repo]).freeze()
 
     router = ProcedureRouter()
 
@@ -626,12 +631,12 @@ def test_procedure_router_compiled_di_guards_rbac_and_before_payload() -> None:
     """ProcedureRouter runs compiled DI, RBAC, Procedure, and DIContext guards before payload coercion."""
     events: list[str] = []
 
-    @provide("request", key="audit_flag")
+    @provide("request", key="audit_flag", sync_to_thread=False)
     def make_flag() -> str:
         events.append("dep-resolved")
         return "allowed"
 
-    @provide("handler", key="handler_only")
+    @provide("handler", key="handler_only", sync_to_thread=False)
     def make_handler_only() -> str:
         return "nope"
 
@@ -643,7 +648,7 @@ def test_procedure_router_compiled_di_guards_rbac_and_before_payload() -> None:
         events.append(f"guard:{audit_flag}:{proc.name}:{proc.opt.get('tier')}:{ctx.scope}")
         return audit_flag == "allowed"
 
-    @provide("request", key=SecurityContext)
+    @provide("request", key=SecurityContext, sync_to_thread=False)
     def make_security_context(req: Request) -> SecurityContext:
         if req.headers.get("x-role") == "admin":
             return SecurityContext(principal=Principal(subject="alice", roles=frozenset({"admin"})))
@@ -667,7 +672,7 @@ def test_procedure_router_compiled_di_guards_rbac_and_before_payload() -> None:
         return bool(val)
 
     bad_scope_guard.__annotations__["val"] = NamedDependency[str]
-    bad_router = ProcedureRouter(dependencies=[Provider(lambda: "x", key="val", scope="handler")])
+    bad_router = ProcedureRouter(dependencies=[Provider(lambda: "x", key="val", scope="handler", sync_to_thread=False)])
 
     @bad_router.query(guards=[bad_scope_guard])
     async def bad_proc() -> str:
@@ -743,14 +748,15 @@ def test_router_controller_route_and_procedures_bind_mapping_keyed_anonymous_pro
     ctrl_store = {"layer": "controller"}
     route_store = {"layer": "route"}
     factory = StoreFactory("req")
-    factory_provider = Provider(factory, scope="request")
-    assert factory_provider.resolved_key == ""
+    factory_provider = Provider(factory, scope="request", sync_to_thread=False)
+    with pytest.raises(DIRegistrationError, match="Cannot infer a name key"):
+        _ = factory_provider.key
 
     class StoreController(Controller):
         path = "/stores"
         dependencies = {
-            "store": Provider(lambda: ctrl_store, scope="request"),
-            "decorated": provide(scope="app")(lambda: "ctrl-dec"),
+            "store": Provider(lambda: ctrl_store, scope="request", sync_to_thread=False),
+            "decorated": provide(scope="app", sync_to_thread=False)(lambda: "ctrl-dec"),
         }
 
         @get("/from-controller")
@@ -760,8 +766,8 @@ def test_router_controller_route_and_procedures_bind_mapping_keyed_anonymous_pro
         @get(
             "/from-route",
             dependencies={
-                "store": Provider(lambda: route_store, scope="handler"),
-                Repo: Provider(lambda: Repo("typed-route"), scope="request"),
+                "store": Provider(lambda: route_store, scope="handler", sync_to_thread=False),
+                Repo: Provider(lambda: Repo("typed-route"), scope="request", sync_to_thread=False),
             },
         )
         def from_route(self, store: NamedDependency[dict[str, str]], repo: TypeDependency[Repo]) -> str:
@@ -770,40 +776,40 @@ def test_router_controller_route_and_procedures_bind_mapping_keyed_anonymous_pro
     router = Router(
         "/api",
         dependencies={
-            "store": Provider(lambda: router_store, scope="request"),
+            "store": Provider(lambda: router_store, scope="request", sync_to_thread=False),
             "factory": factory_provider,
         },
         route_handlers=[StoreController],
     )
-    assert router.dependencies["store"].resolved_key == "store"
-    assert router.dependencies["store"].resolved_kind is ProviderKind.NAMED
+    assert router.dependencies["store"].key == "store"
+    assert router.dependencies["store"].kind is ProviderKind.NAMED
     assert router.dependencies["store"].scope == "request"
-    assert router.dependencies["factory"].resolved_key == "factory"
+    assert router.dependencies["factory"].key == "factory"
     assert router.dependencies["factory"].scope == "request"
 
     routes_by_path = {entry.path: entry for entry in router.routes}
     ctrl_route = routes_by_path["/api/stores/from-controller"]
-    assert ctrl_route.dependencies["store"].resolved_key == "store"
+    assert ctrl_route.dependencies["store"].key == "store"
     assert ctrl_route.dependencies["store"].scope == "request"
     assert ctrl_route.dependencies["store"]() is ctrl_store
-    assert ctrl_route.dependencies["decorated"].resolved_key == "decorated"
+    assert ctrl_route.dependencies["decorated"].key == "decorated"
     assert ctrl_route.dependencies["decorated"].scope == "app"
-    assert ctrl_route.dependencies["factory"].resolved_key == "factory"
+    assert ctrl_route.dependencies["factory"].key == "factory"
 
     override_route = routes_by_path["/api/stores/from-route"]
-    assert override_route.dependencies["store"].resolved_key == "store"
+    assert override_route.dependencies["store"].key == "store"
     assert override_route.dependencies["store"].scope == "handler"
     assert override_route.dependencies["store"]() is route_store
-    assert override_route.dependencies[Repo].resolved_key is Repo
-    assert override_route.dependencies[Repo].resolved_kind is ProviderKind.TYPE
+    assert override_route.dependencies[Repo].key is Repo
+    assert override_route.dependencies[Repo].kind is ProviderKind.TYPE
     assert override_route.dependencies[Repo].scope == "request"
 
-    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
-        Router("/bad", dependencies=[Provider(lambda: router_store, scope="request")])
+    with pytest.raises(DIRegistrationError, match="Cannot infer a name key"):
+        Router("/bad", dependencies=[Provider(lambda: router_store, scope="request", sync_to_thread=False)])
 
     proc_router = ProcedureRouter(
         dependencies={
-            "store": Provider(lambda: router_store, scope="app"),
+            "store": Provider(lambda: router_store, scope="app", sync_to_thread=False),
             "factory": factory_provider,
         }
     )
@@ -1347,11 +1353,11 @@ def test_generic_controller_constructor_di_and_procedures(use_async: bool) -> No
     class UserStoreController(StoreController[_UserModel]):
         path = "/di-users"
 
-    @provide(key=_GenericStore, scope="request")
+    @provide(key=_GenericStore, scope="request", sync_to_thread=False)
     def provide_store() -> _GenericStore[_UserModel]:
         return _GenericStore("users-store", _UserModel)
 
-    @provide(key=_UserModel, scope="request")
+    @provide(key=_UserModel, scope="request", sync_to_thread=False)
     def provide_default_user() -> _UserModel:
         return _UserModel(username="seeded")
 
@@ -1365,7 +1371,7 @@ def test_generic_controller_constructor_di_and_procedures(use_async: bool) -> No
     assert ctrl_provider.return_type is UserStoreController
     assert ctrl_provider.fn is not None
 
-    registry = DIRegistry()
+    registry = DIRegistry("generic_ctor", ())
     ctor_bindings = {
         b.name: b for b in registry.resolve_callable_bindings(ctrl_provider.fn, signature=ctrl_provider.signature)
     }

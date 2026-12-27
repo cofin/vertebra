@@ -18,8 +18,8 @@ from vertebra.cli import run as cli_run_mod
 from vertebra.cli import workers as cli_workers_mod
 from vertebra.cli.errors import EXIT_CONFIG_ERROR
 from vertebra.cli.launch import ServerLaunchEnv, load_workers_pyproject_config
+from vertebra.di import Provider
 from vertebra.framework import Vertebra
-from vertebra.framework.di import Provider
 from vertebra.framework.queues import QueueConfig, QueueService, task
 from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, WorkerRunner
 from vertebra.server.platform import HealthProbeServer, LameDuckController, ZPagesRegistry

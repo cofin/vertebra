@@ -26,6 +26,7 @@ from vertebra.cli.alchemy import db_group
 from vertebra.cli.plugin_registry import VertebraExtensionGroup
 from vertebra.cli.sqlspec import get_sqlspec_plugin, register_sqlspec_cli, sqlspec_group
 from vertebra.db.adapters.sqlite import SyncSQLiteDriver
+from vertebra.di import Dependency, DIContext, DIContextClosedError, NamedDependency, Provider, TypeDependency
 from vertebra.extensions.alchemy import AlchemyPlugin, AsyncAlchemyConfig
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncConfig,
@@ -37,7 +38,6 @@ from vertebra.extensions.sqlspec.native import SQLSpecPlugin
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, create_sqlspec_plugin
 from vertebra.framework.app import Vertebra
 from vertebra.framework.config import AppConfig
-from vertebra.framework.di import Dependency, DIContext, DIContextClosedError, NamedDependency, Provider, TypeDependency
 from vertebra.framework.plugins import CLIPluginProtocol, InitPluginProtocol
 from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.storage.streaming import StreamingStorageResponse
@@ -1434,7 +1434,10 @@ def test_route_requires_session_teardown() -> None:
 
     app = Vertebra(
         plugins=[plugin],
-        dependencies={"service": Provider(service, scope="request"), "dynamic": Provider(dynamic, scope="request")},
+        dependencies={
+            "service": Provider(service, scope="request", sync_to_thread=False),
+            "dynamic": Provider(dynamic, scope="request", sync_to_thread=False),
+        },
     )
     registry = app.dependency_registry
     for key in (
@@ -1565,22 +1568,16 @@ async def test_dynamic_session_and_mixed_bindings_share_lifo_cleanup() -> None:
     other = RecordingAsyncConfig(bind_key="analytics")
     other.events = sync.events
 
-    async def load(ctx: DIContext) -> str:
+    app = Vertebra(plugins=[SQLSpecPlugin([sync, other])])
+
+    @app.get("/mixed")
+    async def mixed(ctx: DIContext) -> Response:
         first = ctx.solve_sync("db_session")
         first.name = "first"
         second = await ctx.solve("analytics_session")
         second.name = "second"
         ctx.solve_sync("db_replica_session")
-        return "ok"
-
-    app = Vertebra(
-        plugins=[SQLSpecPlugin([sync, other])],
-        dependencies={"load": Provider(load, scope="request")},
-    )
-
-    @app.get("/mixed")
-    async def mixed(load: NamedDependency[str]) -> Response:
-        return Response(status=409, body=load.encode())
+        return Response(status=409, body=b"ok")
 
     async with AsyncTestClient(app) as client:
         assert (await client.get("/mixed")).status_code == 409
@@ -1609,9 +1606,9 @@ async def test_checkout_losing_scope_close_exits_manager(
     monkeypatch.setattr(cfg, "provide_session", close_during_checkout)
     app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
     assert app.dependency_context is not None
-    scope = app.dependency_context.enter_nested(allow_lazy_seeds=True)
-    with pytest.raises(DIContextClosedError):
-        await scope.solve("db_session")
+    async with app.dependency_context.enter_nested(allow_lazy_seeds=True) as scope:
+        with pytest.raises(DIContextClosedError):
+            await scope.solve("db_session")
     assert cfg.events == ["primary:rollback", "primary:exit:DIContextClosedError"]
 
 

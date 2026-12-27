@@ -14,8 +14,7 @@ import pytest
 
 from tests._support.http import JWT_SECRET, dispatch_collect, hs256_token, make_request
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
-from vertebra.framework.app import Vertebra
-from vertebra.framework.di import (
+from vertebra.di import (
     Dependency,
     DependencyKey,
     DIContext,
@@ -25,6 +24,7 @@ from vertebra.framework.di import (
     Provider,
     TypeDependency,
 )
+from vertebra.framework.app import Vertebra
 from vertebra.framework.exceptions import NotFoundException
 from vertebra.framework.middleware import NextHandler
 from vertebra.framework.params import (
@@ -381,7 +381,7 @@ def test_native_dispatch_typed_params_json_msgpack_di_guards_and_generator_teard
         dependencies={
             "sync_tx": Provider(provide_sync_tx, scope="request"),
             "async_audit": Provider(provide_async_audit, scope="request"),
-            "principal": Provider(provide_principal, scope="request"),
+            "principal": Provider(provide_principal, scope="request", sync_to_thread=False),
         },
     )
     compiled = compile_handler_table(app._handlers)
@@ -503,7 +503,7 @@ def test_dispatch_shared_provider_and_handler_request_param_and_conflict() -> No
 
     app = Vertebra(
         route_handlers=[tenant_route],
-        dependencies={"tenant_label": Provider(provide_tenant_label, scope="request")},
+        dependencies={"tenant_label": Provider(provide_tenant_label, scope="request", sync_to_thread=False)},
     )
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/tenant")
@@ -521,7 +521,7 @@ def test_dispatch_shared_provider_and_handler_request_param_and_conflict() -> No
 
     conflict_app = Vertebra(
         route_handlers=[conflicting_route],
-        dependencies={"tenant_label": Provider(provide_tenant_label, scope="request")},
+        dependencies={"tenant_label": Provider(provide_tenant_label, scope="request", sync_to_thread=False)},
     )
     with pytest.raises(ParamConflictError):
         compile_handler_table(conflict_app._handlers)
@@ -668,7 +668,7 @@ def test_dispatch_sync_fast_path_vs_provider_async_and_sync_to_thread_promotion(
     app = Vertebra(
         route_handlers=[sync_inline_route, sync_route, threaded_route, async_route],
         dependencies={
-            "sync_dep": Provider(provide_sync, scope="request"),
+            "sync_dep": Provider(provide_sync, scope="request", sync_to_thread=False),
             "threaded_dep": Provider(provide_threaded, scope="request", sync_to_thread=True),
             "async_dep": Provider(provide_async, scope="request"),
         },
@@ -1108,7 +1108,7 @@ def test_flagged_route_records_response_status_before_request_scope_exit(
     app = Vertebra(
         route_handlers=[handler],
         state={"sqlspec_plugin": probe},
-        dependencies={"session": Provider(probe.session, scope="request")},
+        dependencies={"session": Provider(probe.session, scope="request", sync_to_thread=False)},
     )
     compiled = compile_handler_table(app._handlers)
     hid = handler_id("GET", "/")
@@ -1121,28 +1121,37 @@ def test_flagged_route_records_response_status_before_request_scope_exit(
 @pytest.mark.parametrize("guarded", [False, True])
 @pytest.mark.parametrize("scope", ["request", "handler"])
 def test_scoped_route_records_response_status_for_dynamic_session(is_async: bool, guarded: bool, scope: str) -> None:
-    """A provider solving a session dynamically needs status even across nested scopes."""
+    """A handler solving a session dynamically needs status even across nested scopes."""
     probe = _SessionProbe()
 
-    def service(ctx: DIContext) -> str:
-        session = ctx.solve_sync("session")
-        assert isinstance(session, str)
-        return session
+    def service() -> str:
+        return scope
 
     def guard() -> bool:
         return True
 
-    def sync_handler(value: Annotated[str, Dependency("service")], count: FromQuery[int] = 1) -> str:
-        return value * count
+    def sync_handler(ctx: DIContext, value: Annotated[str, Dependency("service")], count: FromQuery[int] = 1) -> str:
+        session = ctx.solve_sync("session")
+        assert isinstance(session, str)
+        assert value == scope
+        return session * count
 
-    async def async_handler(value: Annotated[str, Dependency("service")], count: FromQuery[int] = 1) -> str:
-        return value * count
+    async def async_handler(
+        ctx: DIContext, value: Annotated[str, Dependency("service")], count: FromQuery[int] = 1
+    ) -> str:
+        session = ctx.solve_sync("session")
+        assert isinstance(session, str)
+        assert value == scope
+        return session * count
 
     handler = get("/", guards=(guard,) if guarded else (), status_code=202)(async_handler if is_async else sync_handler)
     app = Vertebra(
         route_handlers=[handler],
         state={"sqlspec_plugin": probe},
-        dependencies={"service": Provider(service, scope=scope), "session": Provider(probe.session, scope="request")},
+        dependencies={
+            "service": Provider(service, scope=scope, sync_to_thread=False),
+            "session": Provider(probe.session, scope="request", sync_to_thread=False),
+        },
     )
     compiled = compile_handler_table(app._handlers)
     req = make_request(handler_id=handler_id("GET", "/"), query="count=2")
@@ -1175,7 +1184,7 @@ def test_context_aware_guard_owns_a_live_request_scope(direct: bool, mode: str) 
     app = Vertebra(
         route_handlers=[handler],
         state={"sqlspec_plugin": probe},
-        dependencies={"session": Provider(probe.session, scope="request")},
+        dependencies={"session": Provider(probe.session, scope="request", sync_to_thread=False)},
     )
     compiled = compile_handler_table(app._handlers)
     req = make_request(handler_id=handler_id("GET", "/"))
@@ -1689,8 +1698,8 @@ async def test_compiled_response_cache_runs_guards_before_cache_hit(
     app = Vertebra(
         stores=stores,
         dependencies={
-            "shared": Provider(provide_shared, scope="request"),
-            "handler_only": Provider(provide_handler_only, scope="request"),
+            "shared": Provider(provide_shared, scope="request", sync_to_thread=False),
+            "handler_only": Provider(provide_handler_only, scope="request", sync_to_thread=False),
         },
     )
     app.get(
@@ -2085,7 +2094,7 @@ def test_route_captures_response_status_queries_all_session_teardown_plugins(sta
     app = Vertebra(
         route_handlers=[with_session, without_session],
         state=state_payload,
-        dependencies={"session": Provider(probe.session, scope="request")},
+        dependencies={"session": Provider(probe.session, scope="request", sync_to_thread=False)},
     )
     compiled = compile_handler_table(app._handlers)
     req_with = make_request(handler_id=handler_id("GET", "/with-session"))
@@ -2137,8 +2146,8 @@ def test_sync_fast_zero_dep_and_single_arg_specialization() -> None:
     app = Vertebra(
         route_handlers=[zero_arg, req_only, single_app_di, single_req_di, multi_arg],
         dependencies={
-            "app_val": Provider(make_app_val, scope="app"),
-            "req_val": Provider(make_req_val, scope="request"),
+            "app_val": Provider(make_app_val, scope="app", sync_to_thread=False),
+            "req_val": Provider(make_req_val, scope="request", sync_to_thread=False),
         },
     )
     compiled = compile_handler_table(app._handlers)

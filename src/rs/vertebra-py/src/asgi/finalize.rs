@@ -1664,7 +1664,7 @@ def make_valid_items():
 
             for bad_fn in ["make_too_short", "make_too_long", "make_bad_raw_header"] {
                 let items = helper.getattr(bad_fn).unwrap().call0().unwrap();
-                let err = super::super::batch::drive_native_batch(py, &items, None)
+                let err = super::super::batch::drive_native_batch(py, &items, None, false)
                     .expect_err("invalid tuple must raise TypeError");
                 assert!(
                     err.is_instance_of::<PyTypeError>(py),
@@ -1673,8 +1673,8 @@ def make_valid_items():
             }
 
             let items = helper.getattr("make_valid_items").unwrap().call0().unwrap();
-            let completed =
-                super::super::batch::drive_native_batch(py, &items, None).expect("valid batch");
+            let completed = super::super::batch::drive_native_batch(py, &items, None, false)
+                .expect("valid batch");
             assert_eq!(completed, 6);
 
             let sent = captured.lock().unwrap();

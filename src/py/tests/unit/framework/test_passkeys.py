@@ -30,6 +30,7 @@ from webauthn.helpers.structs import (
 
 from tests.async_helpers import wait_all_tasks_blocked
 from vertebra._vertebra import Request
+from vertebra.di import TypeDependency
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.auth import PasskeyPlugin, PasskeySignupResult
@@ -46,7 +47,6 @@ from vertebra.framework.auth.passkeys import (
     PasskeyService,
 )
 from vertebra.framework.auth.passkeys import PasskeySignupResult as DirectPasskeySignupResult
-from vertebra.framework.di import TypeDependency
 from vertebra.framework.security import Principal
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.utils.concurrency import TaskGroup, run_sync, shield_cleanup

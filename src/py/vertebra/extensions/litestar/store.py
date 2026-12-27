@@ -2,6 +2,7 @@
 
 import math
 import os
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Self, cast
@@ -18,7 +19,7 @@ from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import AsyncGenerator, Mapping, Sequence
 
     from litestar.stores.base import Store as _LitestarStore
 
@@ -32,11 +33,52 @@ __all__ = (
     "swap_response_cache_store",
 )
 
+_FS_SUBCLASS_LOCK = threading.Lock()
+_FS_SUBCLASS_CACHE: dict[tuple[type[Any], type[Any]], type[Any]] = {}
+
+
+def _resolve_filesystem_subclass[T](cls: type[T]) -> type[T]:
+    fs_mod = import_optional("litestar.file_system")
+    base_fs_cls = getattr(fs_mod, "BaseFileSystem", None) if fs_mod is not None else None
+    if not isinstance(base_fs_cls, type) or base_fs_cls in cls.__mro__:
+        return cls
+    key = (cls, base_fs_cls)
+    cached = _FS_SUBCLASS_CACHE.get(key)
+    if cached is not None:
+        return cast("type[T]", cached)
+    with _FS_SUBCLASS_LOCK:
+        cached = _FS_SUBCLASS_CACHE.get(key)
+        if cached is not None:
+            return cast("type[T]", cached)
+        subcls = type(
+            cls.__name__,
+            (cls, base_fs_cls),
+            {
+                "__slots__": (),
+                "__module__": cls.__module__,
+                "__qualname__": cls.__qualname__,
+            },
+        )
+        _FS_SUBCLASS_CACHE[key] = subcls
+        return cast("type[T]", subcls)
+
+
+def _validate_byte_range(start: int, end: int) -> None:
+    if start < 0:
+        raise ValueError("start must be >= 0")
+    if end < -1:
+        raise ValueError("end must be >= -1")
+
 
 class ObjectStoreFileSystemAdapter:
     """Read-only async filesystem exposing a confined virtual object-store root."""
 
     __slots__ = ("_base_path", "_store")
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        """Lazily bind Litestar 3 BaseFileSystem ABC without eager module imports."""
+        _ = (args, kwargs)
+        return super().__new__(_resolve_filesystem_subclass(cls))
 
     def __init__(self, store: AsyncObjectStore | StorageConfig | str, *, base_path: str = "") -> None:
         self._store = _resolve_object_store(store)
@@ -71,11 +113,59 @@ class ObjectStoreFileSystemAdapter:
             "created": 0.0,
             "gid": 0,
             "ino": 0,
+            "is_symlink": False,
             "islink": False,
             "mode": 0,
             "nlink": 0,
             "uid": 0,
         }
+
+    async def read_bytes(self, path: str | os.PathLike[str], start: int = 0, end: int = -1) -> bytes:
+        """Read bytes in ``[start, end)``, where ``end == -1`` reads through EOF."""
+        _validate_byte_range(start, end)
+        key = self._resolve_key(path)
+        if end != -1 and start >= end:
+            await self._store.head(key)
+            return b""
+        if start == 0 and end == -1:
+            return await self._store.get(key)
+        meta = await self._store.head(key)
+        size = meta.size
+        if start >= size:
+            return b""
+        stop = size if end == -1 else min(end, size)
+        if start >= stop:
+            return b""
+        return await self._store.get_range(key, start, stop - start)
+
+    async def iter(
+        self, path: str | os.PathLike[str], chunksize: int, start: int = 0, end: int = -1
+    ) -> "AsyncGenerator[bytes, None]":
+        """Yield chunks of at most ``chunksize`` bytes over ``[start, end)``."""
+        if chunksize <= 0:
+            raise ValueError("chunksize must be > 0")
+        _validate_byte_range(start, end)
+        key = self._resolve_key(path)
+        if end != -1 and start >= end:
+            await self._store.head(key)
+            return
+        if start == 0 and end == -1:
+            async for chunk in self._store.get_stream(key, chunk_size=chunksize):
+                yield chunk.to_bytes()
+            return
+        meta = await self._store.head(key)
+        size = meta.size
+        if start >= size:
+            return
+        stop = size if end == -1 else min(end, size)
+        offset = start
+        while offset < stop:
+            length = min(chunksize, stop - offset)
+            data = await self._store.get_range(key, offset, length)
+            if not data:
+                break
+            yield data
+            offset += len(data)
 
     async def open(
         self, file: str | os.PathLike[str], mode: str = "rb", buffering: int = -1, **kwargs: Any

@@ -13,7 +13,10 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    ClassVar,
+    Generic,
     Protocol,
+    Self,
     cast,
     get_args,
     get_origin,
@@ -25,31 +28,37 @@ from typing import (
 import msgspec
 from msgspec.inspect import is_struct_type
 
-from vertebra.typing import Empty
+from vertebra.typing import Empty, ImproperConfigurationError
 from vertebra.utils.serializers import schema_components
 
 if TYPE_CHECKING:
     import click
+    from typing_extensions import TypeVar as _TypeVar
 
     from vertebra._vertebra import Request
     from vertebra.framework.app import HandlerInfo, Vertebra
     from vertebra.framework.config import AppConfig
     from vertebra.framework.routing.router import Route
 
+    ConfigT = _TypeVar("ConfigT", bound="PluginConfig | None", default=None)
+
 __all__ = (
     "CLIPlugin",
     "CLIPluginProtocol",
+    "ConfigurablePlugin",
     "DIPlugin",
     "FieldDefinition",
     "InitPlugin",
     "InitPluginProtocol",
     "MsgspecDIPlugin",
     "OpenAPISchemaPlugin",
+    "PluginConfig",
     "PluginProtocol",
     "PluginRegistry",
     "ReceiveRoutePlugin",
     "RouteLabels",
     "SerializationPlugin",
+    "TypePlugin",
 )
 
 
@@ -107,6 +116,78 @@ class InitPlugin(InitPluginProtocol):
     def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Return ``app_config`` unchanged by default."""
         return app_config
+
+
+class PluginConfig:
+    """Base configuration object for configurable plugins."""
+
+    plugin_class: ClassVar[type["ConfigurablePlugin[Any]"]]
+
+    def merge(self, outer: Any) -> Self:
+        """Merge an outer configuration with this configuration, returning ``self`` by default."""
+        _ = outer
+        return self
+
+
+class _TypePluginBase(InitPlugin):
+    """Shared runtime implementation for ``TypePlugin``."""
+
+    supported_type: ClassVar[Any]
+
+    def is_supported_type(self, type_: Any) -> bool:
+        """Return True when ``type_`` is a class matching or subclassing ``supported_type``."""
+        if not isinstance(type_, type):
+            return False
+        try:
+            return issubclass(type_, self.supported_type)
+        except TypeError:
+            return False
+
+    def decode(self, type_: Any, value: Any, config: Any) -> Any:
+        """Decode ``value`` into ``type_`` using ``config``."""
+        raise NotImplementedError
+
+    def encode(self, value: Any, config: Any) -> Any:
+        """Encode ``value`` into a msgspec-compatible value using ``config``."""
+        raise NotImplementedError
+
+    def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
+        """Verify ``supported_type`` requires custom msgspec handling during app initialization.
+
+        Raises:
+            ImproperConfigurationError: If ``msgspec`` natively decodes and encodes ``supported_type``.
+        """
+        try:
+            is_custom = isinstance(msgspec.inspect.type_info(self.supported_type), msgspec.inspect.CustomType)
+        except TypeError:
+            is_custom = False
+        if not is_custom:
+            msg = (
+                f"{type(self).__name__} supports {self.supported_type!r}, which msgspec decodes and encodes without it"
+            )
+            raise ImproperConfigurationError(msg)
+        return app_config
+
+
+if TYPE_CHECKING:
+
+    class ConfigurablePlugin(Generic[ConfigT]):
+        """Base class for plugins parameterized by a ``PluginConfig`` type."""
+
+    class TypePlugin(_TypePluginBase, ConfigurablePlugin[ConfigT]):
+        """Base class for plugins that encode and decode custom types not handled by msgspec."""
+
+        def decode(self, type_: Any, value: Any, config: ConfigT | None) -> Any: ...
+
+        def encode(self, value: Any, config: ConfigT | None) -> Any: ...
+
+else:
+
+    class ConfigurablePlugin[ConfigT: "PluginConfig | None"]:
+        """Base class for plugins parameterized by a ``PluginConfig`` type."""
+
+    class TypePlugin[ConfigT: "PluginConfig | None"](_TypePluginBase, ConfigurablePlugin[ConfigT]):
+        """Base class for plugins that encode and decode custom types not handled by msgspec."""
 
 
 @runtime_checkable

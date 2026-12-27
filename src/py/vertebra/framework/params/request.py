@@ -539,7 +539,8 @@ def _compile_body_decoder(
         return _decode_multipart
 
     if static_media and part_limit is None:
-        is_form = "x-www-form-urlencoded" in static_media.lower()
+        static_media_lower = static_media.lower()
+        is_form = "x-www-form-urlencoded" in static_media_lower
 
         def _decode_static(request: "Request") -> Any:
             if len(request.body_view) == 0:
@@ -549,7 +550,7 @@ def _compile_body_decoder(
             try:
                 if is_form:
                     return _decode_urlencoded(request)
-                return plan.decode_request(request, format=static_media)
+                return plan.decode_request(request, format=static_media_lower)
             except (ParamValidationError, PayloadTooLargeException):
                 raise
             except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError, UnicodeDecodeError) as exc:
@@ -578,7 +579,7 @@ def _compile_body_decoder(
                 return dynamic_mp_plan.decode(request, content_type=raw_ct or "")
             if "x-www-form-urlencoded" in effective_media.lower():
                 return _decode_urlencoded(request)
-            return plan.decode_request(request, format=effective_media)
+            return plan.decode_request(request, format=effective_media.lower())
         except (ParamValidationError, PayloadTooLargeException):
             raise
         except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError, UnicodeDecodeError) as exc:

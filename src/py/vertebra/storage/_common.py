@@ -29,6 +29,7 @@ from vertebra.storage.config import (
 )
 from vertebra.storage.signing import _derive_signing_from_config, _ensure_native_module, _ObjectStoreSigner
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import import_module
 
 if TYPE_CHECKING:
     from vertebra.storage._native import AsyncObjectStore as NativeAsyncObjectStore
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
     from vertebra.storage._native import SyncObjectStore as NativeSyncObjectStore
     from vertebra.storage.signing import SigningConfig
 
-__all__ = ("_BaseObjectStore",)
+__all__ = ("_BaseObjectStore", "_arrow")
 
 _SUPPORTED_SCHEMES: Final[frozenset[str]] = frozenset(
     {
@@ -890,3 +891,8 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             msg = "compose requires at least one source object"
             raise ValueError(msg)
         return [self._key(source) for source in sources], self._key(dst)
+
+
+def _arrow() -> Any:
+    """Load the Arrow codec module on demand."""
+    return import_module("vertebra.storage.arrow")

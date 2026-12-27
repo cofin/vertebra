@@ -8,8 +8,8 @@ from typing import Any
 import pytest
 
 from vertebra._vertebra import Request
+from vertebra.di import Provider, TypeDependency
 from vertebra.framework.app import Vertebra
-from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.exceptions import PermissionDeniedException
 from vertebra.framework.realtime.auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
 from vertebra.framework.routing.router import Route, handler_id
@@ -196,7 +196,9 @@ def test_app_dependency_and_app_guard_reach_websocket_handler() -> None:
             raise PermissionDeniedException("blocked")
 
     app = Vertebra(
-        dependencies={_Greeting: Provider(lambda: _Greeting("hello"), key=_Greeting, scope="request")},
+        dependencies={
+            _Greeting: Provider(lambda: _Greeting("hello"), key=_Greeting, scope="request", sync_to_thread=False)
+        },
         guards=[app_guard],
     )
 

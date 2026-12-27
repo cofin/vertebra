@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.frontend.assets import (
     PROTECTED_METADATA_FILENAMES,
     AssetManifest,

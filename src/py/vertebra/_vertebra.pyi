@@ -161,6 +161,7 @@ __all__ = [
     "aws_rds_root_ca_pem",
     "call_vectorcall",
     "camelize",
+    "cancel_and_clear_request_sleep",
     "cancel_request_sleep",
     "classify_jsonrpc_frame",
     "clear_request_notification",
@@ -1022,6 +1023,7 @@ def get_request_notify_fd() -> int: ...
 def clear_request_notification() -> None: ...
 def prepare_request_sleep() -> bool: ...
 def cancel_request_sleep() -> None: ...
+def cancel_and_clear_request_sleep() -> None: ...
 def try_get_batch() -> RequestBatch | None: ...
 def submit_batch_raw(
     items: Sequence[Response | tuple[int, int, Buffer] | tuple[int, int, Buffer, Buffer | None]],
@@ -1131,6 +1133,7 @@ def drive_asgi_batch(
     root_path: str = "",
     lifespan_state: dict[str, object] | None = None,
     indices: Sequence[int] | None = None,
+    is_current_loop: bool = False,
 ) -> int: ...
 def drive_native_batch(
     items: Sequence[
@@ -1142,6 +1145,7 @@ def drive_native_batch(
     ],
     *,
     loop_obj: object = None,
+    is_current_loop: bool = False,
 ) -> int: ...
 def drive_rsgi_batch(
     app: object,

@@ -22,8 +22,8 @@ from uuid import UUID
 import msgspec
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework.di import Provider
-from vertebra.framework.di.core import unwrap_optional_type
+from vertebra.di import Provider
+from vertebra.di.core import unwrap_optional_type
 from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.routing.router import Controller, Route, Router, is_servable_websocket_handler, normalize_path
 from vertebra.utils.serializers import format_json, schema_components

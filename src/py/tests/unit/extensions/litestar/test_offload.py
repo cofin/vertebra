@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import msgspec
+import pytest
 
 from vertebra.extensions.litestar.offload import (
     CorsOffloadSpec,
@@ -586,3 +587,128 @@ def test_static_and_openapi_offload_skip_hooks_disabled_endpoints_and_guards(
     assert app_cors.cors_config is None
     assert vtb_plugin.offload_plan is not None and vtb_plugin.offload_plan.cors is not None
     assert slotted_aw.called >= 1
+
+
+@pytest.mark.parametrize(
+    ("fs_kind", "expected"),
+    [
+        ("registry_key", False),
+        ("sync_wrapper_local", True),
+        ("async_wrapper_base_local", True),
+        ("sync_wrapper_custom", False),
+        ("async_wrapper_none", False),
+        ("wrapper_cycle", False),
+    ],
+)
+def test_is_default_local_filesystem_v3_wrappers_and_keys(fs_kind: str, expected: bool) -> None:
+    """String registry keys fail closed and Litestar 3 Fsspec wrappers unwrap cleanly with cycle protection."""
+    from vertebra.extensions.litestar.offload import _is_default_local_filesystem
+
+    class FsspecSyncWrapper:
+        __module__ = "litestar.file_system"
+
+        def __init__(self, wrapped_fs: Any) -> None:
+            self.wrapped_fs = wrapped_fs
+
+    class FsspecAsyncWrapper:
+        __module__ = "litestar.file_system"
+
+        def __init__(self, wrapped_fs: Any) -> None:
+            self.wrapped_fs = wrapped_fs
+
+    class LocalFileSystem:
+        __module__ = "fsspec.implementations.local"
+
+    class BaseLocalFileSystem:
+        __module__ = "litestar.file_system"
+
+    class CustomFS:
+        __module__ = "custom.fs"
+
+    fs: Any
+    if fs_kind == "registry_key":
+        fs = "default"
+    elif fs_kind == "sync_wrapper_local":
+        fs = FsspecSyncWrapper(LocalFileSystem())
+    elif fs_kind == "async_wrapper_base_local":
+        fs = FsspecAsyncWrapper(BaseLocalFileSystem())
+    elif fs_kind == "sync_wrapper_custom":
+        fs = FsspecSyncWrapper(CustomFS())
+    elif fs_kind == "async_wrapper_none":
+        fs = FsspecAsyncWrapper(None)
+    else:
+        first = FsspecSyncWrapper(None)
+        second = FsspecAsyncWrapper(first)
+        first.wrapped_fs = second
+        fs = first
+
+    assert _is_default_local_filesystem(fs) is expected
+
+
+@pytest.mark.parametrize(
+    ("source", "allow_symlinks", "expected_follow"),
+    [
+        ("v2_config", None, False),
+        ("v2_config", True, True),
+        ("router_sf", False, False),
+        ("router_sf", True, True),
+        ("router_freevars", None, False),
+        ("router_freevars", True, True),
+    ],
+)
+def test_extract_static_mounts_propagates_allow_symlinks_and_bare_handler(
+    tmp_path: Path,
+    source: str,
+    allow_symlinks: bool | None,
+    expected_follow: bool,
+) -> None:
+    """Static offload propagates allow_symlinks_outside_directory and supports bare HTTPRouteHandler map entries."""
+    from vertebra.extensions.litestar.offload import _extract_static_mounts
+
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    static_files_config: tuple[Any, ...] = ()
+    routes: list[Any] = []
+
+    if source == "v2_config":
+        attrs: dict[str, Any] = {"path": "/static", "directories": [assets_dir], "file_system": None}
+        if allow_symlinks is not None:
+            attrs["allow_symlinks_outside_directory"] = allow_symlinks
+        static_files_config = (SimpleNamespace(**attrs),)
+    elif source == "router_sf":
+        static_files = SimpleNamespace(
+            directories=[assets_dir],
+            is_html_mode=False,
+            send_as_attachment=False,
+            headers={},
+            file_system=None,
+            allow_symlinks_outside_directory=bool(allow_symlinks),
+        )
+
+        async def _handle() -> bytes:
+            _ = static_files
+            return b""
+
+        bare_handler = SimpleNamespace(fn=_handle, guards=(), middleware=(), before_request=None, after_request=None)
+        routes.append(SimpleNamespace(path="/static/{file_path:path}", route_handler_map={"GET": bare_handler}))
+    else:
+        resolved_directories = [assets_dir]
+        allow_symlinks_outside_directory = bool(allow_symlinks)
+
+        async def _handle() -> bytes:
+            _ = (resolved_directories, allow_symlinks_outside_directory)
+            return b""
+
+        bare_handler = SimpleNamespace(fn=_handle, guards=(), middleware=(), before_request=None, after_request=None)
+        routes.append(SimpleNamespace(path="/static/{file_path:path}", route_handler_map={"GET": bare_handler}))
+
+    app = SimpleNamespace(
+        before_request=None,
+        after_request=None,
+        before_send=None,
+        static_files_config=static_files_config,
+        routes=routes,
+    )
+    mounts = _extract_static_mounts(app)
+    assert len(mounts) == 1
+    assert mounts[0].follow_symlinks is expected_follow

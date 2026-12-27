@@ -11,7 +11,7 @@ from vertebra.framework.queues.service import QueueService
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
 
-    from vertebra.framework.di import DIContext, DIRegistry
+    from vertebra.di import DIContext, DIRegistry
 
 __all__ = (
     "attach_queue_service",

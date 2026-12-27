@@ -12,9 +12,9 @@ from advanced_alchemy.service import CursorPagination, OffsetPagination
 
 from vertebra import AppConfig, InitPlugin, RawJsonResponse, RawMsgPackResponse, Vertebra
 from vertebra._vertebra import Request, Response
+from vertebra.di import DIRegistry, NamedDependency, Provider, TypeDependency
 from vertebra.framework import openapi as openapi_module
 from vertebra.framework.app import _make_handler_id
-from vertebra.framework.di import DIRegistry, NamedDependency, Provider, TypeDependency
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
 from vertebra.framework.params import (
     Body,
@@ -396,11 +396,13 @@ def test_openapi_emits_transitive_nested_di_provider_parameters_including_alchem
     app = Vertebra(
         route_handlers=[list_authors],
         dependencies={
-            LimitOffsetFilter: Provider(provide_limit_offset, key=LimitOffsetFilter, scope="request"),
-            "search": Provider(provide_search, key="search", scope="request"),
-            "tenant_id": Provider(provide_tenant_header, key="tenant_id", scope="request"),
-            "filters": Provider(provide_filters, key="filters", scope="request"),
-            "audit": Provider(provide_audit_context, key="audit", scope="request"),
+            LimitOffsetFilter: Provider(
+                provide_limit_offset, key=LimitOffsetFilter, scope="request", sync_to_thread=False
+            ),
+            "search": Provider(provide_search, key="search", scope="request", sync_to_thread=False),
+            "tenant_id": Provider(provide_tenant_header, key="tenant_id", scope="request", sync_to_thread=False),
+            "filters": Provider(provide_filters, key="filters", scope="request", sync_to_thread=False),
+            "audit": Provider(provide_audit_context, key="audit", scope="request", sync_to_thread=False),
         },
         openapi_config=OpenAPIConfig(title="Alchemy Filters API"),
     )
@@ -472,13 +474,14 @@ def test_openapi_plugin_captures_route_level_late_plugin_and_extended_di_params(
                 provide_plugin_filter,
                 key="plugin_filter",
                 scope="request",
+                sync_to_thread=False,
             )
             return app_config
 
     @get(
         "/feed",
         dependencies={
-            "route_scope": Provider(provide_route_scope, key="route_scope", scope="request"),
+            "route_scope": Provider(provide_route_scope, key="route_scope", scope="request", sync_to_thread=False),
         },
     )
     def feed(
@@ -494,7 +497,9 @@ def test_openapi_plugin_captures_route_level_late_plugin_and_extended_di_params(
         route_handlers=[feed],
         plugins=[OpenAPIPlugin(OpenAPIConfig(title="Dynamic DI API")), LateFilterInitPlugin()],
     )
-    app.extend_dependencies({"ext_dep": Provider(provide_extended_dep, key="ext_dep", scope="request")})
+    app.extend_dependencies(
+        {"ext_dep": Provider(provide_extended_dep, key="ext_dep", scope="request", sync_to_thread=False)}
+    )
 
     @app.get("/late-feed")
     def late_feed(ext_dep: NamedDependency[int]) -> list[MyItem]:
@@ -531,8 +536,8 @@ def test_openapi_add_route_direct_with_explicit_di_registry() -> None:
     def stats(window: NamedDependency[int]) -> dict[str, int]:
         return {"days": window}
 
-    registry = DIRegistry()
-    registry.register("window", Provider(provide_window, key="window", scope="request"))
+    registry = DIRegistry("direct-route", ())
+    registry.register(Provider(provide_window, key="window", scope="request", sync_to_thread=False))
     registry.freeze()
 
     builder = OpenAPISpecBuilder(OpenAPIConfig(title="Direct Route API"))

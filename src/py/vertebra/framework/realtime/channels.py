@@ -7,7 +7,7 @@ from vertebra.db.driver import (
     AsyncNotificationSource,
     SyncNotificationSource,
 )
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.server.channels import ChannelBus, ChannelEnvelope, ChannelMessage
 from vertebra.utils.module_loader import import_optional

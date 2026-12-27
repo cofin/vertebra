@@ -28,8 +28,8 @@ from vertebra.build.codegen._ir import (
     UnknownType,
 )
 from vertebra.build.codegen._json_schema import ParameterResolution, resolve_parameter_node
+from vertebra.di import DIRegistry, inspect_callable_bindings
 from vertebra.framework.app import State, Vertebra
-from vertebra.framework.di import DIRegistry, inspect_callable_bindings
 from vertebra.framework.exceptions import RouteNameCollisionError
 from vertebra.framework.routing.router import Route, WebSocketRouteOptions, is_servable_websocket_handler
 from vertebra.framework.routing.websocket import WebSocket

@@ -935,6 +935,21 @@ impl ObjectStoreEngine {
         self.is_memory().then(|| poll_inline(self.get(path)))
     }
 
+    /// Validate an object path using the engine's normalization rules.
+    pub(crate) fn validate_path(path: &str) -> Result<(), StorageError> {
+        validate_object_path(path).map(|_| ())
+    }
+
+    /// Validate `path` and verify `bytes` against `expected_sha256`.
+    pub(crate) fn verify_sha256(
+        path: &str,
+        bytes: Bytes,
+        expected_sha256: &str,
+    ) -> Result<Bytes, StorageError> {
+        let location = validate_object_path(path)?;
+        verify_sha256_bytes(&location, bytes, expected_sha256)
+    }
+
     // LocalFileSystem performs file I/O inline outside a Tokio context. Polling
     // its own read path keeps metadata, range validation and errors identical.
     fn can_read_local_inline(&self) -> bool {

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import msgspec
 
-from vertebra.framework.di.core import inspect_callable_bindings, unwrap_optional_type
+from vertebra.di.core import inspect_callable_bindings, unwrap_optional_type
 from vertebra.framework.queues.backends.sql import _SqlQueueBackendBase
 from vertebra.framework.queues.base import (
     QueueReserveIdentityCapable,

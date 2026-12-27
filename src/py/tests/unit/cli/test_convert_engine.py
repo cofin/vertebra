@@ -1141,6 +1141,7 @@ def test_custom_request_and_response_classes_convert_and_run_via_sync_test_clien
     assert "response_class=" not in converted
     assert "TypeDependency[TenantRequest]" in converted
     assert "_provide_TenantRequest" in converted
+    assert 'Provider(_provide_TenantRequest, scope="request", sync_to_thread=False)' in converted
     assert "_vtb_response_class_middleware(ApiResponse)" in converted
     ast.parse(converted)
 
@@ -1282,3 +1283,70 @@ def test_new_constructs_conversion_is_idempotent() -> None:
     assert second_res.changed is False
     assert second_res.transforms_applied == 0
     assert second_res.diff == ""
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_import"),
+    [
+        (
+            "from litestar.di import NamedDependency, Provider, TypeDependency, provide\n",
+            "from vertebra import NamedDependency, Provider, TypeDependency, provide",
+        ),
+        (
+            "from litestar.params import FromPath, FromQuery, RequestBody\n",
+            "from vertebra import FromPath, FromQuery, RequestBody",
+        ),
+        (
+            "from litestar.params import NamedDependency, TypeDependency\n",
+            "from vertebra import NamedDependency, TypeDependency",
+        ),
+        (
+            "from litestar import FromPath, FromQuery, NamedDependency, Provider, RequestBody, TypeDependency, provide\n",
+            "from vertebra import FromPath, FromQuery, NamedDependency, Provider, RequestBody, TypeDependency, provide",
+        ),
+    ],
+)
+def test_litestar3_di_and_param_symbols_convert_without_warnings(
+    source: str,
+    expected_import: str,
+) -> None:
+    """Litestar 3.0 DI and param symbols map cleanly to ``vertebra`` with zero warnings and idempotency."""
+    handler_src = f"{source}\nclass Item:\n    pass\n\ndef make_dep() -> str:\n    return 'ok'\n"
+    converted, result = convert_source(handler_src, path="litestar3.py")
+
+    assert result.changed is True
+    assert result.diagnostics == ()
+    assert expected_import in converted
+    ast.parse(converted)
+
+    second_out, second_res = convert_source(converted, path="litestar3.py")
+    assert second_out == converted
+    assert second_res.changed is False
+    assert second_res.transforms_applied == 0
+
+
+def test_litestar3_request_body_and_markers_are_not_double_wrapped() -> None:
+    """Handlers annotated with Litestar 3.0 ``RequestBody`` or markers are not re-wrapped."""
+    source = (
+        "from litestar import post\n"
+        "from litestar.di import NamedDependency, TypeDependency\n"
+        "from litestar.params import FromPath, FromQuery, RequestBody\n\n"
+        "class Payload:\n"
+        "    pass\n\n"
+        "@post('/items/{item_id:int}', status_code=201)\n"
+        "async def create(\n"
+        "    item_id: FromPath[int],\n"
+        "    tag: FromQuery[str],\n"
+        "    data: RequestBody[Payload],\n"
+        "    svc: TypeDependency[Payload],\n"
+        "    named: NamedDependency[Payload],\n"
+        ") -> Payload:\n"
+        "    return data\n"
+    )
+    converted, result = convert_source(source, path="litestar3_handler.py")
+
+    assert result.changed is True
+    assert result.diagnostics == ()
+    assert "data: RequestBody[Payload]" in converted
+    assert "RequestBody[RequestBody[" not in converted
+    ast.parse(converted)

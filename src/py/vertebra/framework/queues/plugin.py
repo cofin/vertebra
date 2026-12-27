@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.queues.base import QUEUE_SERVICE_STATE_KEY, QueueConfig, TaskDef
 from vertebra.framework.queues.service import QueueService
@@ -18,9 +18,9 @@ from vertebra.typing import ImproperConfigurationError
 if TYPE_CHECKING:
     import contextvars
 
+    from vertebra.di import DIRegistry
     from vertebra.framework.app import Vertebra
     from vertebra.framework.config import AppConfig
-    from vertebra.framework.di import DIRegistry
     from vertebra.framework.queues.base import QueueBackendSettings
 
 __all__ = ("QueuePlugin",)

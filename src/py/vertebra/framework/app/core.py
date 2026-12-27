@@ -3,7 +3,6 @@
 import contextlib
 import inspect
 import logging
-import re
 import threading
 import types
 import weakref
@@ -12,11 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, overload
 
 import msgspec
 
-from vertebra._vertebra import Request
-from vertebra.framework.app import discovery, offload, routing
-from vertebra.framework.app import plugins as app_plugins
-from vertebra.framework.config import AppConfig, CrossOriginIsolationMode, CrossOriginIsolationPolicy
-from vertebra.framework.di import (
+from vertebra.di import (
     DEFAULT_SCOPES,
     DependencyKey,
     DIContext,
@@ -24,17 +19,14 @@ from vertebra.framework.di import (
     Provider,
     coerce_dependencies,
 )
-from vertebra.framework.exceptions import (
-    ExceptionHandler,
-    NoRouteMatchFoundException,
-)
+from vertebra.framework.config import AppConfig, CrossOriginIsolationMode, CrossOriginIsolationPolicy
+from vertebra.framework.exceptions import NoRouteMatchFoundException
 from vertebra.framework.params import LayerParameters, coerce_layer_parameters
 from vertebra.framework.plugins import (
     MsgspecDIPlugin,
     PluginRegistry,
 )
-from vertebra.framework.routing.procedures import Procedure, ProcedureRouter
-from vertebra.framework.routing.response_cache import CacheExpiration, ResponseCacheConfig
+from vertebra.framework.routing.procedures import ProcedureRouter
 from vertebra.framework.routing.router import (
     Controller,
     DependencyInput,
@@ -47,18 +39,15 @@ from vertebra.framework.routing.router import (
     _bind_route_path_converters,
     _merge_layer_auth_opt,
 )
-from vertebra.framework.security.websocket import WebSocketSecurityConfig
-from vertebra.framework.stores import (
-    MemoryStore,
-    acquire_shared_stores,
-    release_app_shared_stores,
-    release_shared_stores,
-)
 from vertebra.typing import LifecycleHook
 from vertebra.utils.module_loader import import_module
 
 if TYPE_CHECKING:
+    import re
+
+    from vertebra._vertebra import Request
     from vertebra.framework.app.offload import _RouteLayers
+    from vertebra.framework.exceptions import ExceptionHandler
     from vertebra.framework.middleware.config import (
         AllowedHostsConfig,
         CompressionConfig,
@@ -66,7 +55,10 @@ if TYPE_CHECKING:
         ProxyHeadersConfig,
     )
     from vertebra.framework.middleware.pipeline import MiddlewareCallable, MiddlewareInput
+    from vertebra.framework.routing.procedures import Procedure
+    from vertebra.framework.routing.response_cache import CacheExpiration, ResponseCacheConfig
     from vertebra.framework.security.policy import AuthenticationPolicy
+    from vertebra.framework.security.websocket import WebSocketSecurityConfig
     from vertebra.server.discovery import DiscoveryDocument
     from vertebra.server.offload import JwksOffloadSpec, OffloadPlan, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
@@ -140,12 +132,12 @@ class _BoundAppVerbDecorator(Protocol):
         status_code: int = 200,
         media_type: str | None = None,
         responses: ResponsesInput = None,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        exception_handlers: "Mapping[int | type[Exception], ExceptionHandler] | None" = None,
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         auth: "AuthenticationPolicy | None" = None,
-        cache: CacheExpiration = False,
+        cache: "CacheExpiration" = False,
         cache_key_builder: Callable[[Any], str] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
 
@@ -170,12 +162,12 @@ class _AppVerbMethodDescriptor:
             status_code: int = 200,
             media_type: str | None = None,
             responses: ResponsesInput = None,
-            exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+            exception_handlers: "Mapping[int | type[Exception], ExceptionHandler] | None" = None,
             opt: Mapping[str, Any] | None = None,
             parameters: ParametersInput = None,
             type_encoders: TypeEncodersInput = None,
             auth: "AuthenticationPolicy | None" = None,
-            cache: CacheExpiration = False,
+            cache: "CacheExpiration" = False,
             cache_key_builder: Callable[[Any], str] | None = None,
         ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
             return app.route(
@@ -295,7 +287,7 @@ class Vertebra:
         allowed_hosts_config: "AllowedHostsConfig | None" = None,
         request_logging_config: "RequestLoggingConfig | None" = None,
         jwks_config: "JwksOffloadSpec | None" = None,
-        response_cache_config: ResponseCacheConfig | None = None,
+        response_cache_config: "ResponseCacheConfig | None" = None,
         exception_handlers: Mapping[int | type[Exception], Callable[..., Any]] | None = None,
         after_exception: Sequence[Callable[..., Any]] = (),
         before_send: Sequence[Callable[..., Any]] = (),
@@ -372,7 +364,9 @@ class Vertebra:
             if isinstance(updated, AppConfig):
                 app_config = updated
 
-        app_config = app_plugins.run_dynamic_plugin_init(app_config, seen=set())
+        app_plugins_mod = import_module("vertebra.framework.app.plugins")
+        stores_mod = import_module("vertebra.framework.stores")
+        app_config = cast("AppConfig", app_plugins_mod.run_dynamic_plugin_init(app_config, seen=set()))
 
         self._debug: bool = bool(app_config.debug)
         self._cross_origin_isolation = (
@@ -411,10 +405,13 @@ class Vertebra:
             app_config.di_check_graph_divergence_ignore
         )
         resolved_scopes = tuple(app_config.dependency_scopes) if app_config.dependency_scopes else DEFAULT_SCOPES
-        self._dependency_registry: DIRegistry = app_plugins.build_app_registry(
-            self._dependencies,
-            scopes=resolved_scopes,
-            di_plugins=self._plugins.di,
+        self._dependency_registry: DIRegistry = cast(
+            "DIRegistry",
+            app_plugins_mod.build_app_registry(
+                self._dependencies,
+                scopes=resolved_scopes,
+                di_plugins=self._plugins.di,
+            ),
         )
         self._dependency_scopes: tuple[str, ...] = self._dependency_registry.scopes
         self._route_di_registries: list[DIRegistry] = []
@@ -445,7 +442,7 @@ class Vertebra:
         self._jwks_config: JwksOffloadSpec | None = app_config.jwks_config
         self._response_cache_config: ResponseCacheConfig | None = app_config.response_cache_config
         if self._response_cache_config is not None and self._response_cache_config.store not in self._stores:
-            self._stores[self._response_cache_config.store] = MemoryStore()
+            self._stores[self._response_cache_config.store] = stores_mod.MemoryStore()
         self._exception_handlers: dict[int | type[Exception], Callable[..., Any]] = dict(app_config.exception_handlers)
         self._after_exception: tuple[Callable[..., Any], ...] = tuple(app_config.after_exception)
         self._before_send: tuple[Callable[..., Any], ...] = tuple(app_config.before_send)
@@ -480,8 +477,8 @@ class Vertebra:
             if not has_openapi_plugin:
                 self.enable_docs(app_config.openapi_config)
 
-        acquire_shared_stores(id(self), self._stores.values())
-        finalizer = weakref.finalize(self, release_app_shared_stores, id(self))
+        stores_mod.acquire_shared_stores(id(self), self._stores.values())
+        finalizer = weakref.finalize(self, stores_mod.release_app_shared_stores, id(self))
         finalizer.atexit = False
 
     @property
@@ -520,7 +517,7 @@ class Vertebra:
         return tuple(self._controllers)
 
     @property
-    def procedures(self) -> dict[str, Procedure]:
+    def procedures(self) -> "dict[str, Procedure]":
         """Registered RPC procedures keyed by name."""
         return self._procedure_router.procedures
 
@@ -610,7 +607,7 @@ class Vertebra:
         return self._jwks_config
 
     @property
-    def response_cache_config(self) -> ResponseCacheConfig | None:
+    def response_cache_config(self) -> "ResponseCacheConfig | None":
         """Configured response caching policy, or None when using route-level defaults."""
         return self._response_cache_config
 
@@ -697,7 +694,10 @@ class Vertebra:
             ValueError: If a cyclic ``Vertebra`` mount graph is detected or the flattened handler
                 ID space is exhausted.
         """
-        return routing.build_ingress_route_table(self)
+        return cast(
+            "tuple[list[tuple[str, str, int]], list[tuple[str, int]], dict[int, FlattenedMountRoute]]",
+            import_module("vertebra.framework.app.routing").build_ingress_route_table(self),
+        )
 
     @property
     def static_mounts(self) -> "tuple[StaticMountOffloadSpec, ...]":
@@ -730,11 +730,11 @@ class Vertebra:
         new_value = bool(value)
         if self._debug != new_value:
             self._debug = new_value
-            app_plugins.refresh_bound_route_metadata(self)
+            import_module("vertebra.framework.app.plugins").refresh_bound_route_metadata(self)
 
     def build_offload_plan(self) -> "OffloadPlan | None":
         """Build a framework-neutral Rust ``OffloadPlan`` from configured native offload policies."""
-        return offload.build_offload_plan(self)
+        return cast("OffloadPlan | None", import_module("vertebra.framework.app.offload").build_offload_plan(self))
 
     def publish_discovery_document(self, document: "DiscoveryDocument") -> bool:
         """Store a discovery document and hand it to the ingress under every path the app is served at.
@@ -753,7 +753,7 @@ class Vertebra:
         Raises:
             ValueError: The document path joined with a mount path exceeds the ingress limit.
         """
-        return discovery.publish_discovery_document(self, document)
+        return bool(import_module("vertebra.framework.app.discovery").publish_discovery_document(self, document))
 
     def withdraw_discovery_document(self, path: str, *, keep_worker_fallback: bool = True) -> bool:
         """Withdraw a discovery document from the ingress cache.
@@ -770,7 +770,11 @@ class Vertebra:
         Raises:
             ValueError: If ``path`` is not a valid discovery path.
         """
-        return discovery.withdraw_discovery_document(self, path, keep_worker_fallback=keep_worker_fallback)
+        return bool(
+            import_module("vertebra.framework.app.discovery").withdraw_discovery_document(
+                self, path, keep_worker_fallback=keep_worker_fallback
+            )
+        )
 
     def extend_dependencies(self, dependencies: DependencyInput) -> DIRegistry:
         """Merge additional dependencies into the application's frozen DIRegistry after init."""
@@ -779,8 +783,9 @@ class Vertebra:
             return self._dependency_registry
         new_registry = self._dependency_registry.merge(coerced, di_plugins=self._plugins.di, name="app").freeze()
         if "app" in self._dependency_scopes:
+            app_plugins_mod = import_module("vertebra.framework.app.plugins")
             for route_reg in self._route_di_registries:
-                app_plugins.check_app_divergence(self, new_registry, route_reg)
+                app_plugins_mod.check_app_divergence(self, new_registry, route_reg)
         if self._dependency_context is not None:
             self._dependency_context.rebind_registry(new_registry)
         self._dependency_registry = new_registry
@@ -793,7 +798,7 @@ class Vertebra:
         name: str | PathParamConverter,
         parser: Callable[[str], Any] | None = None,
         *,
-        regex: str | re.Pattern[str] | None = None,
+        regex: "str | re.Pattern[str] | None" = None,
         formatter: Callable[[Any], str] | None = None,
         openapi_schema: Mapping[str, Any] | None = None,
         on_error: Literal["not_found", "validation_error"] = "not_found",
@@ -817,11 +822,11 @@ class Vertebra:
             ImproperConfigurationError: If the HTTP method and path, or the WebSocket path, is already registered.
         """
         bound_route = _bind_route_path_converters(route, converters=self._router._path_converters)
-        routing.add_route(self, bound_route)
+        import_module("vertebra.framework.app.routing").add_route(self, bound_route)
 
     def register(self, target: Any) -> Any:
         """Register a Router, Controller, ProcedureRouter, Procedure, Route, plugin, or decorated callable."""
-        return routing.register_target(self, target)
+        return import_module("vertebra.framework.app.routing").register_target(self, target)
 
     @contextlib.contextmanager
     def lifespan(self) -> Generator[None]:
@@ -835,7 +840,7 @@ class Vertebra:
                         stack.enter_context(cast("contextlib.AbstractContextManager[Any]", cm))
             yield
 
-    async def call_procedure(self, name: str, payload: Any = None, *, request: Request | None = None) -> Any:
+    async def call_procedure(self, name: str, payload: Any = None, *, request: "Request | None" = None) -> Any:
         """Invoke a registered RPC Procedure by name using the application's DI registry and app context."""
         return await self._procedure_router.call(
             name,
@@ -868,36 +873,39 @@ class Vertebra:
         status_code: int = 200,
         media_type: str | None = None,
         responses: ResponsesInput = None,
-        exception_handlers: Mapping[int | type[Exception], ExceptionHandler] | None = None,
+        exception_handlers: "Mapping[int | type[Exception], ExceptionHandler] | None" = None,
         opt: Mapping[str, Any] | None = None,
         parameters: ParametersInput = None,
         type_encoders: TypeEncodersInput = None,
         auth: "AuthenticationPolicy | None" = None,
-        cache: CacheExpiration = False,
+        cache: "CacheExpiration" = False,
         cache_key_builder: Callable[[Any], str] | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Register a handler for one or more HTTP methods."""
-        return routing.build_route(
-            self,
-            path,
-            http_method=http_method,
-            name=name,
-            include_in_schema=include_in_schema,
-            sync_to_thread=sync_to_thread,
-            dependencies=dependencies,
-            guards=guards,
-            middleware=middleware,
-            tags=tags,
-            status_code=status_code,
-            media_type=media_type,
-            responses=responses,
-            exception_handlers=exception_handlers,
-            opt=opt,
-            parameters=parameters,
-            type_encoders=type_encoders,
-            auth=auth,
-            cache=cache,
-            cache_key_builder=cache_key_builder,
+        return cast(
+            "Callable[[Callable[..., Any]], Callable[..., Any]]",
+            import_module("vertebra.framework.app.routing").build_route(
+                self,
+                path,
+                http_method=http_method,
+                name=name,
+                include_in_schema=include_in_schema,
+                sync_to_thread=sync_to_thread,
+                dependencies=dependencies,
+                guards=guards,
+                middleware=middleware,
+                tags=tags,
+                status_code=status_code,
+                media_type=media_type,
+                responses=responses,
+                exception_handlers=exception_handlers,
+                opt=opt,
+                parameters=parameters,
+                type_encoders=type_encoders,
+                auth=auth,
+                cache=cache,
+                cache_key_builder=cache_key_builder,
+            ),
         )
 
     get = _AppVerbMethodDescriptor("GET", "get", "Register a GET handler.")
@@ -924,7 +932,7 @@ class Vertebra:
         auth: "AuthenticationPolicy | None" = None,
         subprotocols: Sequence[str] = (),
         allowed_origins: Sequence[str] | None = None,
-        ws_security: WebSocketSecurityConfig | None = None,
+        ws_security: "WebSocketSecurityConfig | None" = None,
         receives: Any = None,
         sends: Any = None,
     ) -> Callable[[Callable[..., Awaitable[None]]], Callable[..., Awaitable[None]]]:
@@ -954,23 +962,26 @@ class Vertebra:
         Returns:
             Decorator that registers the handler and returns it unchanged.
         """
-        return routing.build_websocket_route(
-            self,
-            path,
-            name=name,
-            include_in_schema=include_in_schema,
-            dependencies=dependencies,
-            guards=guards,
-            tags=tags,
-            opt=opt,
-            parameters=parameters,
-            type_encoders=type_encoders,
-            auth=auth,
-            subprotocols=subprotocols,
-            allowed_origins=allowed_origins,
-            ws_security=ws_security,
-            receives=receives,
-            sends=sends,
+        return cast(
+            "Callable[[Callable[..., Awaitable[None]]], Callable[..., Awaitable[None]]]",
+            import_module("vertebra.framework.app.routing").build_websocket_route(
+                self,
+                path,
+                name=name,
+                include_in_schema=include_in_schema,
+                dependencies=dependencies,
+                guards=guards,
+                tags=tags,
+                opt=opt,
+                parameters=parameters,
+                type_encoders=type_encoders,
+                auth=auth,
+                subprotocols=subprotocols,
+                allowed_origins=allowed_origins,
+                ws_security=ws_security,
+                receives=receives,
+                sends=sends,
+            ),
         )
 
     def mount(
@@ -1003,7 +1014,7 @@ class Vertebra:
             websocket_middleware: Additional WebSocket middleware wrappers for this mount.
             tags: OpenAPI tags applied to routes collected from this mount.
         """
-        routing.mount_subapp(
+        import_module("vertebra.framework.app.routing").mount_subapp(
             self,
             prefix,
             sub_app,
@@ -1019,11 +1030,11 @@ class Vertebra:
 
     def ensure_dev_welcome_route(self, *, force_dev: bool = False) -> bool:
         """Register the development welcome route on unclaimed ``GET /`` when debug or ``VERTEBRA_DEV`` is active."""
-        return routing.ensure_dev_welcome_route(self, force_dev=force_dev)
+        return bool(import_module("vertebra.framework.app.routing").ensure_dev_welcome_route(self, force_dev=force_dev))
 
     def enable_docs(self, config: Any = None) -> Any:
         """Enable OpenAPI schema and configured interactive documentation portals."""
-        return routing.enable_docs(self, config)
+        return import_module("vertebra.framework.app.routing").enable_docs(self, config)
 
     def on_startup(self, fn: LifecycleHook | None = None) -> Any:
         """Register a startup lifecycle hook directly or as a decorator."""
@@ -1051,7 +1062,7 @@ class Vertebra:
 
     async def startup(self) -> None:
         """Reopen app-scoped DI after a previous shutdown, initialize database pools, and run startup hooks."""
-        acquire_shared_stores(id(self), self._stores.values())
+        import_module("vertebra.framework.stores").acquire_shared_stores(id(self), self._stores.values())
         if self._dependency_context is not None:
             self._dependency_context.reopen()
         for db in self._databases:
@@ -1074,7 +1085,8 @@ class Vertebra:
                     res = close_pool_fn()
                     if inspect.isawaitable(res):
                         await res
-            for store in release_shared_stores(id(self), self._stores.values()):
+            stores_mod = import_module("vertebra.framework.stores")
+            for store in stores_mod.release_shared_stores(id(self), self._stores.values()):
                 close_store_fn = getattr(store, "aclose", None) or getattr(store, "close", None)
                 if callable(close_store_fn):
                     res = close_store_fn()
@@ -1087,7 +1099,7 @@ class Vertebra:
     @property
     def _vertebra_offload_config_json(self) -> str | None:
         """Serialized JSON offload plan consumed by ``vertebra-http`` via ``VERTEBRA_OFFLOAD_CONFIG``."""
-        return offload.serialize_offload_config_json(self)
+        return cast("str | None", import_module("vertebra.framework.app.offload").serialize_offload_config_json(self))
 
     def _activate_discovery(self, mount_path: str, *, ancestors: "tuple[Vertebra, ...]" = ()) -> None:
         """Serve this app's discovery documents under ``mount_path`` and send the stored ones there.
@@ -1098,7 +1110,7 @@ class Vertebra:
             mount_path: Joined prefix the app is served at, ``""`` for the root.
             ancestors: Enclosing ``Vertebra`` apps, outermost first, whose documents take precedence.
         """
-        discovery.activate_discovery(self, mount_path, ancestors=ancestors)
+        import_module("vertebra.framework.app.discovery").activate_discovery(self, mount_path, ancestors=ancestors)
 
     @staticmethod
     async def _run_hooks(hooks: list[LifecycleHook]) -> None:

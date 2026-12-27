@@ -75,6 +75,8 @@ _JSON_MEDIA_TYPE_PATTERN: Final = re.compile(r"^application/(?:.+\+)?json")
 
 _MSGPACK_MEDIA_TYPE: Final = "application/x-msgpack"
 
+_MSGPACK_MEDIA_TYPES: Final[frozenset[str]] = frozenset({_MSGPACK_MEDIA_TYPE, "application/vnd.msgpack"})
+
 _TEXT_MEDIA_TYPE: Final = "text/plain"
 
 type TypeEncoders = Mapping[Any, Callable[[Any], Any]] | None
@@ -135,9 +137,10 @@ def _media_type_content_type(media_type: str) -> ResponseContentType:
     """Build route content types for a ``media_type``, choosing the body encoder Litestar 2.x uses.
 
     ``str`` results are sent UTF-8 encoded and byte results unchanged under every media type. Other
-    results are encoded as MessagePack for ``application/x-msgpack`` and as JSON for ``application/json``
-    and ``+json`` types. A ``text/*`` type sends falsy results as an empty body, and any other
-    combination raises ``ImproperConfigurationError``. ``text/*`` headers carry a UTF-8 charset.
+    results are encoded as MessagePack for ``application/x-msgpack`` and ``application/vnd.msgpack``,
+    and as JSON for ``application/json`` and ``+json`` types. A ``text/*`` type sends falsy results as an
+    empty body, and any other combination raises ``ImproperConfigurationError``. ``text/*`` headers carry a
+    UTF-8 charset.
 
     Args:
         media_type: Route media type without parameters, such as ``text/html``.
@@ -146,7 +149,7 @@ def _media_type_content_type(media_type: str) -> ResponseContentType:
         The route content types with their compact headers and body encoder.
     """
     encode: BodyEncoder
-    if media_type == _MSGPACK_MEDIA_TYPE:
+    if media_type in _MSGPACK_MEDIA_TYPES:
         encode = _encode_msgpack_body
     elif _JSON_MEDIA_TYPE_PATTERN.match(media_type):
         encode = encode_json_bytes_with_encoders

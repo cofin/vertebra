@@ -1,6 +1,5 @@
 """Litestar CLI ``run`` command launching the supervised Vertebra Rust runtime."""
 
-import contextlib
 import os
 import sys
 from pathlib import Path
@@ -22,6 +21,7 @@ from vertebra.server.loops import LOOP_BACKEND_CHOICES
 from vertebra.supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
 
 if TYPE_CHECKING:
+    import contextlib
     from collections.abc import Callable
 
     from vertebra.extensions.litestar.plugin import VertebraPlugin
@@ -168,20 +168,6 @@ def build_litestar_run_command(
             raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
 
         active_ctx = ctx or click.get_current_context(silent=True)
-        raw_env = active_ctx.obj if active_ctx is not None else None
-        if callable(raw_env):
-            raw_env = raw_env()
-            if active_ctx is not None:
-                active_ctx.obj = raw_env
-
-        app = getattr(raw_env, "app", None) or plugin._finalized_app
-        app_path = (
-            getattr(raw_env, "app_path", None)
-            or os.environ.get("LITESTAR_APP")
-            or os.environ.get("VERTEBRA_APP")
-            or "app:app"
-        )
-
         _env_keys = (
             "LITESTAR_DEBUG",
             "LITESTAR_PDB",
@@ -193,13 +179,28 @@ def build_litestar_run_command(
         )
         _saved_env = {key: os.environ.get(key) for key in _env_keys}
         try:
-            if (debug or getattr(raw_env, "debug", False)) and app is not None:
-                with contextlib.suppress(AttributeError, TypeError):
-                    app.debug = True
+            if debug:
                 os.environ["LITESTAR_DEBUG"] = "1"
-            if (pdb or getattr(raw_env, "pdb", False)) and app is not None:
-                with contextlib.suppress(AttributeError, TypeError):
-                    app.pdb_on_exception = True
+            if pdb:
+                os.environ["LITESTAR_PDB"] = "1"
+
+            raw_env = active_ctx.obj if active_ctx is not None else None
+            if callable(raw_env):
+                raw_env = raw_env()
+                if active_ctx is not None:
+                    active_ctx.obj = raw_env
+
+            app = getattr(raw_env, "app", None) or plugin._finalized_app
+            app_path = (
+                getattr(raw_env, "app_path", None)
+                or os.environ.get("LITESTAR_APP")
+                or os.environ.get("VERTEBRA_APP")
+                or "app:app"
+            )
+
+            if getattr(raw_env, "debug", False):
+                os.environ["LITESTAR_DEBUG"] = "1"
+            if getattr(raw_env, "pdb", False):
                 os.environ["LITESTAR_PDB"] = "1"
 
             os.environ["LITESTAR_PORT"] = str(port)

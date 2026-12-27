@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 
-from vertebra.framework.di import DIContext, DIRegistrationError, MissingProviderError
-from vertebra.framework.di.core import inspect_callable_bindings, unwrap_optional_type
+from vertebra.di import DIContext, DIRegistrationError, MissingProviderError
+from vertebra.di.core import inspect_callable_bindings, unwrap_optional_type
 from vertebra.framework.queues.base import (
     TASK_RELEASED,
     DeadLetterEntry,
@@ -30,7 +30,7 @@ from vertebra.framework.queues.service import identity
 from vertebra.framework.queues.service.identity import _ClaimIdCapable
 
 if TYPE_CHECKING:
-    from vertebra.framework.di import DependencyKey, DIRegistry
+    from vertebra.di import DependencyKey, DIRegistry
     from vertebra.framework.queues.service.core import QueueService
 
 __all__ = (
@@ -417,22 +417,29 @@ async def invoke_task_body(
                 if provider is not None and provider.is_seed and provider.scope == "request":
                     request_seeds[seed_key] = seed_val
 
-            if "request" in task_registry.scopes and "handler" in task_registry.scopes:
-                async with (
-                    DIContext(
-                        task_registry,
-                        "request",
-                        parent=parent_app_ctx,
-                        seeds=request_seeds,
-                        allow_lazy_seeds=True,
-                    ) as request_ctx,
-                    DIContext(
-                        task_registry,
-                        "handler",
-                        parent=request_ctx,
-                        allow_lazy_seeds=True,
-                    ) as handler_ctx,
-                ):
+            async with contextlib.AsyncExitStack() as exit_stack:
+                if parent_app_ctx is None and "app" in task_registry.scopes:
+                    parent_app_ctx = await exit_stack.enter_async_context(
+                        DIContext(task_registry, "app", allow_lazy_seeds=True)
+                    )
+                if "request" in task_registry.scopes and "handler" in task_registry.scopes:
+                    request_ctx = await exit_stack.enter_async_context(
+                        DIContext(
+                            task_registry,
+                            "request",
+                            parent=parent_app_ctx,
+                            seeds=request_seeds,
+                            allow_lazy_seeds=True,
+                        )
+                    )
+                    handler_ctx = await exit_stack.enter_async_context(
+                        DIContext(
+                            task_registry,
+                            "handler",
+                            parent=request_ctx,
+                            allow_lazy_seeds=True,
+                        )
+                    )
                     resolved_kwargs = await resolve_task_kwargs(
                         tdef.fn,
                         envelope,
@@ -442,14 +449,16 @@ async def invoke_task_body(
                         bindings=meta.bindings,
                     )
                     return await call_task_callable(tdef, envelope.args, resolved_kwargs)
-            if "request" in task_registry.scopes:
-                async with DIContext(
-                    task_registry,
-                    "request",
-                    parent=parent_app_ctx,
-                    seeds=request_seeds,
-                    allow_lazy_seeds=True,
-                ) as request_ctx:
+                if "request" in task_registry.scopes:
+                    request_ctx = await exit_stack.enter_async_context(
+                        DIContext(
+                            task_registry,
+                            "request",
+                            parent=parent_app_ctx,
+                            seeds=request_seeds,
+                            allow_lazy_seeds=True,
+                        )
+                    )
                     resolved_kwargs = await resolve_task_kwargs(
                         tdef.fn,
                         envelope,
@@ -459,23 +468,25 @@ async def invoke_task_body(
                         bindings=meta.bindings,
                     )
                     return await call_task_callable(tdef, envelope.args, resolved_kwargs)
-            innermost_scope = task_registry.scopes[-1]
-            if parent_app_ctx is not None and parent_app_ctx.scope == innermost_scope:
-                resolved_kwargs = await resolve_task_kwargs(
-                    tdef.fn,
-                    envelope,
-                    task_ctx,
-                    task_registry,
-                    parent_app_ctx,
-                    bindings=meta.bindings,
+                innermost_scope = task_registry.scopes[-1]
+                if parent_app_ctx is not None and parent_app_ctx.scope == innermost_scope:
+                    resolved_kwargs = await resolve_task_kwargs(
+                        tdef.fn,
+                        envelope,
+                        task_ctx,
+                        task_registry,
+                        parent_app_ctx,
+                        bindings=meta.bindings,
+                    )
+                    return await call_task_callable(tdef, envelope.args, resolved_kwargs)
+                active_ctx = await exit_stack.enter_async_context(
+                    DIContext(
+                        task_registry,
+                        innermost_scope,
+                        parent=parent_app_ctx,
+                        allow_lazy_seeds=True,
+                    )
                 )
-                return await call_task_callable(tdef, envelope.args, resolved_kwargs)
-            async with DIContext(
-                task_registry,
-                innermost_scope,
-                parent=parent_app_ctx,
-                allow_lazy_seeds=True,
-            ) as active_ctx:
                 resolved_kwargs = await resolve_task_kwargs(
                     tdef.fn,
                     envelope,
@@ -633,7 +644,7 @@ def get_or_create_owned_app_context(service: "QueueService", task_registry: "DIR
         existing = service._owned_app_di_contexts.get(task_registry)
         if existing is not None:
             return existing
-        created = DIContext(task_registry, "app", allow_lazy_seeds=True)
+        created = DIContext(task_registry, "app", allow_lazy_seeds=True).__enter__()
         service._owned_app_di_contexts[task_registry] = created
         return created
 
@@ -705,7 +716,8 @@ async def resolve_task_kwargs(
                     continue
                 raise MissingProviderError(
                     dep_key,
-                    consumer=f"task {envelope.task_name!r} parameter {binding.name!r}",
+                    registry_name=task_registry.name,
+                    known_keys=task_registry.providers,
                 )
         elif candidate is TaskEnvelope:
             if TaskEnvelope in task_registry.providers:

@@ -24,6 +24,7 @@ from tests.unit._wire import StubRequester
 from vertebra._vertebra import HttpResponse, Request, Response
 from vertebra.cli import cli
 from vertebra.cli.plugin_registry import VertebraEnv
+from vertebra.di import Provider, TypeDependency
 from vertebra.framework import (
     NotAuthorizedException,
     ServiceUnavailableException,
@@ -32,7 +33,6 @@ from vertebra.framework import (
     post,
 )
 from vertebra.framework.app import _make_handler_id
-from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.frontend.inertia import InertiaConfig, SyncInertiaMiddleware, inertia
 from vertebra.framework.security import (
     RUNTIME_PLAN_OPT_KEY,
@@ -578,7 +578,9 @@ def test_security_headers_csp_nonce_inertia_and_per_route_override() -> None:
 
     with pytest.raises(ImproperConfigurationError, match="csp_nonce"):
         Vertebra(
-            dependencies={"csp_nonce": Provider(lambda: "taken", key="csp_nonce", scope="request")},
+            dependencies={
+                "csp_nonce": Provider(lambda: "taken", key="csp_nonce", scope="request", sync_to_thread=False)
+            },
             plugins=[SecurityPlugin(SecurityConfig(headers=headers_cfg))],
         )
 

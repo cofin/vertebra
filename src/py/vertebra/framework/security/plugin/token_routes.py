@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 import msgspec
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.routing.router import Route
 from vertebra.framework.security.config import TokenCookieConfig, TokenRouteConfig
 from vertebra.framework.security.policy import InvalidCredentials, public

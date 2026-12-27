@@ -28,8 +28,8 @@ from vertebra.build.codegen.typescript import TypeScriptGenerator, format_typesc
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
 from vertebra.build.config import BuildConfig
+from vertebra.di import Provider, TypeDependency
 from vertebra.framework.app import Vertebra
-from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.exceptions import RouteNameCollisionError
 from vertebra.framework.routing.procedures import ProcedureRouter
 from vertebra.framework.routing.router import Route

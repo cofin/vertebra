@@ -81,12 +81,12 @@ from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.agent.workflow import Edge, RequestInput, Workflow, WorkflowContext, WorkflowEngine, node
 from vertebra.agent.workflow_store import CacheWorkflowCheckpointStore
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.di import DIContext, Provider, TypeDependency
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
 from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
 from vertebra.framework import Vertebra, get
 from vertebra.framework.app import _make_handler_id
-from vertebra.framework.di import DIContext, Provider, TypeDependency
 from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.testing import AsyncTestClient
@@ -621,10 +621,16 @@ def test_agent_plugin_preserves_existing_dependencies_and_direct_vertebra_init()
         return custom_registry
 
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(server_name="override-mcp")))
-    app = Vertebra(dependencies={"mcp_registry": custom_provider}, plugins=[plugin])
+    app = Vertebra(
+        dependencies={"mcp_registry": Provider(custom_provider, sync_to_thread=False)},
+        plugins=[plugin],
+    )
     assert app.dependencies["mcp_registry"].fn is custom_provider
     assert app.dependency_registry.providers["mcp_registry"].fn is custom_provider
-    with DIContext(app.dependency_registry, "handler", parent=app.dependency_context) as ctx:
+    with (
+        DIContext(app.dependency_registry, "request", parent=app.dependency_context, allow_lazy_seeds=True) as req_ctx,
+        DIContext(app.dependency_registry, "handler", parent=req_ctx, allow_lazy_seeds=True) as ctx,
+    ):
         assert ctx.solve_sync("mcp_registry") is custom_registry
     assert app.dependency_context is not None
     assert app.dependency_context.solve_sync("agent_runtime") is plugin.runtime

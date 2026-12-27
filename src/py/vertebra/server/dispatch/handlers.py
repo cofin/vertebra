@@ -14,14 +14,14 @@ import msgspec
 
 from vertebra._vertebra import GrpcResponseStream, Request, Response, TopicSubscription
 from vertebra.cache.backends import ttl_seconds
-from vertebra.framework.app import State
-from vertebra.framework.di import (
+from vertebra.di import (
     DependencyKey,
     DIContext,
     DIRegistry,
     Provider,
     inspect_callable_bindings,
 )
+from vertebra.framework.app import State
 from vertebra.framework.exceptions import HTTPException
 from vertebra.framework.middleware.pipeline import compile_middleware_chain
 from vertebra.framework.params import (
@@ -2123,6 +2123,8 @@ def _compile_guarded_cached_spec(
         validated: Any,
         cached_path: Any,
         req_ctx: DIContext | None,
+        *,
+        use_sync_miss: bool = False,
     ) -> tuple[Any, str | None, bytes | None, int | timedelta | None]:
         key = key_builder(request)
         raw_cached = await store.get(key)
@@ -2137,9 +2139,17 @@ def _compile_guarded_cached_spec(
             except Exception:
                 _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
         post_validated = post_guard(request, validated, cached_path, req_ctx)
-        raw = await _execute_guarded_miss_async(plan, request, post_validated, req_ctx)
+        raw = (
+            _execute_guarded_miss_sync(plan, request, post_validated, req_ctx, build_seeds)
+            if use_sync_miss
+            else await _execute_guarded_miss_async(plan, request, post_validated, req_ctx)
+        )
+        if use_sync_miss and inspect.isawaitable(raw):
+            raw = await raw
         if inertia_cls is not None and isinstance(raw, inertia_cls):
-            raw = await inertia_async_mw.process(request, raw)
+            raw = (
+                inertia_sync_mw.process(request, raw) if use_sync_miss else await inertia_async_mw.process(request, raw)
+            )
         result, payload, ttl = _prepare_cache_write(
             raw,
             request,
@@ -2154,19 +2164,35 @@ def _compile_guarded_cached_spec(
             req_ctx.response_status = _direct_submit_status(result, status_code)
         return result, key, payload, ttl
 
+    use_sync_req = not plan.effective_is_async and not inertia_is_async
+
     async def _invoke_cached_async(request: Request) -> Any:
         validated, cached_path = pre_guard(request)
         if has_req_scope and registry is not None and req_idx is not None:
-            async with DIContext._create_fast(
-                registry,
-                "request",
-                req_idx,
-                parent=app_ctx,
-                seeds=build_seeds(request),
-                request_params=validated,
-            ) as req_ctx:
-                await _enforce_guards_async(guards, request, req_ctx, validated, app_ctx)
-                result, key, payload, ttl = await _lookup_and_run_async(request, validated, cached_path, req_ctx)
+            if use_sync_req:
+                with DIContext._create_fast(
+                    registry,
+                    "request",
+                    req_idx,
+                    parent=app_ctx,
+                    seeds=build_seeds(request),
+                    request_params=validated,
+                ) as req_ctx:
+                    _enforce_guards_sync(guards, request, req_ctx, validated, app_ctx)
+                    result, key, payload, ttl = await _lookup_and_run_async(
+                        request, validated, cached_path, req_ctx, use_sync_miss=True
+                    )
+            else:
+                async with DIContext._create_fast(
+                    registry,
+                    "request",
+                    req_idx,
+                    parent=app_ctx,
+                    seeds=build_seeds(request),
+                    request_params=validated,
+                ) as req_ctx:
+                    await _enforce_guards_async(guards, request, req_ctx, validated, app_ctx)
+                    result, key, payload, ttl = await _lookup_and_run_async(request, validated, cached_path, req_ctx)
         else:
             await _enforce_guards_async(guards, request, guard_fallback_ctx, validated, app_ctx)
             result, key, payload, ttl = await _lookup_and_run_async(request, validated, cached_path, None)

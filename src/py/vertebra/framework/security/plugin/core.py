@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 import msgspec
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework.di import Dependency, Provider, TypeDependency
+from vertebra.di import Dependency, Provider, TypeDependency
 from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException, TooManyRequestsException
 from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.security.config import (
@@ -560,29 +560,37 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             app_config.guards.append(guard)
 
         if self._security_context_provider is not None:
+            ctx_is_async = _is_async_callable(self._security_context_provider)
             ctx_fn = (
                 self._make_async_custom_context_provider()
-                if _is_async_callable(self._security_context_provider)
+                if ctx_is_async
                 else self._make_sync_custom_context_provider()
             )
+            ctx_sync_to_thread: bool | None = None if ctx_is_async else False
         elif has_auth_source and self._has_async_auth:
             ctx_fn = self._make_async_context_provider()
+            ctx_sync_to_thread = None
         elif has_auth_source:
             ctx_fn = self._make_sync_context_provider()
+            ctx_sync_to_thread = False
         else:
             ctx_fn = SecurityPlugin._default_security_context
+            ctx_sync_to_thread = False
 
-        request_deps: list[tuple[Any, Callable[..., Any]]] = [
-            (SecurityContext, ctx_fn),
-            ("security_context", SecurityPlugin._alias_security_context),
-            (AuthorizationSnapshot, SecurityPlugin._authorization_from_security_context),
-            ("authorization_snapshot", SecurityPlugin._authorization_from_security_context),
-            ("current_user", SecurityPlugin._current_user_from_security_context),
+        request_deps: list[tuple[Any, Callable[..., Any], bool | None]] = [
+            (SecurityContext, ctx_fn, ctx_sync_to_thread),
+            ("security_context", SecurityPlugin._alias_security_context, False),
+            (AuthorizationSnapshot, SecurityPlugin._authorization_from_security_context, False),
+            ("authorization_snapshot", SecurityPlugin._authorization_from_security_context, False),
+            ("current_user", SecurityPlugin._current_user_from_security_context, False),
         ]
         if has_auth_source:
-            request_deps.append((Principal, SecurityPlugin._principal_from_security_context))
-        for dep_key, dep_fn in request_deps:
-            app_config.dependencies.setdefault(dep_key, Provider(dep_fn, key=dep_key, scope="request"))
+            request_deps.append((Principal, SecurityPlugin._principal_from_security_context, False))
+        for dep_key, dep_fn, sync_to_thread in request_deps:
+            app_config.dependencies.setdefault(
+                dep_key,
+                Provider(dep_fn, key=dep_key, scope="request", sync_to_thread=sync_to_thread),
+            )
 
         headers_cfg = self._config.headers
         if headers_cfg is not None and headers_cfg.csp is not None and headers_cfg.csp.nonce_directives:
@@ -591,7 +599,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
                 msg = "Application config already owns the reserved 'csp_nonce' dependency"
                 raise ImproperConfigurationError(msg)
             if self._csp_nonce_provider is None:
-                self._csp_nonce_provider = Provider(_get_or_create_csp_nonce, key="csp_nonce", scope="request")
+                self._csp_nonce_provider = Provider(
+                    _get_or_create_csp_nonce, key="csp_nonce", scope="request", sync_to_thread=False
+                )
             app_config.dependencies["csp_nonce"] = self._csp_nonce_provider
             app_config.state["csp_nonce_managed"] = True
             app_config.guards.append(self._make_csp_nonce_guard())

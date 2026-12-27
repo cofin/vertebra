@@ -24,9 +24,9 @@ import msgspec
 from tools.benchmarks.provider_stream import benchmark_provider_stream
 from vertebra._vertebra import LeaseBroker, Request, Response, TestResponseSink, init_transport
 from vertebra.cache import SyncCacheStore
+from vertebra.di import Dependency, Provider
 from vertebra.extensions.starlette.fastpath import DirectRouteDispatcher as StarletteDirectRouteDispatcher
 from vertebra.framework.app import Vertebra
-from vertebra.framework.di import Dependency, Provider
 from vertebra.framework.params import HeaderParameter, PathParameter, QueryParameter
 from vertebra.framework.realtime.live import LiveState, LiveStateRoom
 from vertebra.framework.routing.router import get
@@ -472,7 +472,7 @@ def benchmark_di_guard_invoke(iterations: int = 2000) -> MicroBenchSample:
 
     app = Vertebra(
         route_handlers=[secure_endpoint],
-        dependencies={"tenant": Provider(provide_tenant, scope="request")},
+        dependencies={"tenant": Provider(provide_tenant, scope="request", sync_to_thread=False)},
         plugins=[SecurityPlugin(security_context_provider=provide_security_context)],
     )
     compiled_handlers = compile_handler_table(app._handlers)

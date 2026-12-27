@@ -41,7 +41,7 @@ class VectorSearchController(Controller):
     """Controller exposing semantic search over shared-memory vectors."""
 
     path = "/search"
-    dependencies = {"embedder": Provider(build_embedder, scope="app")}
+    dependencies = {"embedder": Provider(build_embedder, scope="app", sync_to_thread=False)}
 
     @post("/")
     async def search(

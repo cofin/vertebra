@@ -21,12 +21,13 @@ import pytest
 
 from tests._support.http import make_request
 from vertebra._vertebra import Request, Response
+from vertebra.di import Provider
 from vertebra.framework.app import Vertebra
-from vertebra.framework.di import Provider
 from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.framework.middleware import CORSConfig, NextHandler
 from vertebra.framework.routing.router import get, handler_id
 from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
+from vertebra.server import loops as server_loops_module
 from vertebra.server import responses, worker
 from vertebra.server import worker as server_worker_module
 from vertebra.server.dispatch.batch import (
@@ -35,7 +36,7 @@ from vertebra.server.dispatch.batch import (
     get_worker_executor,
     shutdown_worker_executor,
 )
-from vertebra.server.loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool
+from vertebra.server.loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool, LoopBackend
 from vertebra.server.mounts.middleware import MiddlewareMountRunner
 from vertebra.server.mounts.spec import _AsgiMountRunner, _instantiate_mount_runners
 from vertebra.server.platform import ZPagesPlugin, ZPagesRegistry
@@ -92,7 +93,7 @@ def test_worker_inline_event_loop_add_reader_drains_batches(monkeypatch: pytest.
     monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: read_fd)
     monkeypatch.setattr(worker.runtime, "resolve_loop_shards", lambda **_kwargs: 1)
     monkeypatch.setattr(worker.runner, "try_get_batch", lambda: pending_batches.pop(0) if pending_batches else None)
-    monkeypatch.setattr(worker.runner, "clear_request_notification", lambda: None)
+    monkeypatch.setattr(worker.runner, "cancel_and_clear_request_sleep", lambda: None)
 
     w = Worker({1: async_route}, max_batches=1, batch_timeout_ms=10)
     try:
@@ -2052,3 +2053,118 @@ def test_worker_none_loop_shards_uses_env(monkeypatch: pytest.MonkeyPatch) -> No
         assert rt.loop_pool.size == 3
     finally:
         rt.loop_pool.stop()
+
+
+@pytest.mark.parametrize(
+    ("task_naming", "expect_patched", "expect_shard_prefix"),
+    [
+        (False, False, False),
+        (True, True, True),
+        (None, True, True),
+    ],
+    ids=["disabled-no-patch", "explicit-enabled", "default-preserves-naming"],
+)
+def test_event_loop_pool_task_naming_toggle(
+    task_naming: bool | None,
+    expect_patched: bool,
+    expect_shard_prefix: bool,
+) -> None:
+    """Verify task_naming=False skips create_task patching and shard name formatting while keeping shard factory active."""
+    pool = EventLoopPool(size=1, inline_single_loop=True, loop_backend=LoopBackend.ASYNCIO, task_naming=task_naming)
+    try:
+        loop = pool.primary_loop
+        assert pool.has_active_shard_factory(0) is True
+        assert ("create_task" in loop.__dict__) is expect_patched
+
+        async def _capture_name() -> str:
+            current = asyncio.current_task()
+            assert current is not None
+            return current.get_name()
+
+        task_name = loop.run_until_complete(loop.create_task(_capture_name()))
+        assert task_name.startswith("vertebra.loop.shard.0.task.") is expect_shard_prefix
+    finally:
+        pool.stop()
+
+
+@pytest.mark.parametrize(
+    ("task_naming", "anyio_present", "explicit_name", "expected_cr_code_reads"),
+    [
+        (True, False, None, 1),
+        (True, True, None, 1),
+        (True, False, "custom.name", 0),
+        (False, False, None, 0),
+        (False, True, None, 1),
+    ],
+    ids=[
+        "naming-on-anyio-absent",
+        "naming-on-anyio-present-single-read",
+        "naming-on-explicit-name-zero-reads",
+        "naming-off-anyio-absent-zero-reads",
+        "naming-off-anyio-present-single-read",
+    ],
+)
+def test_shard_task_factory_caches_cr_code_once_per_call(
+    monkeypatch: pytest.MonkeyPatch,
+    task_naming: bool,
+    anyio_present: bool,
+    explicit_name: str | None,
+    expected_cr_code_reads: int,
+) -> None:
+    """Verify EventLoopPool task factory reads coro.cr_code at most once per task creation call."""
+    if anyio_present:
+        monkeypatch.setitem(sys.modules, "anyio", ModuleType("anyio"))
+    else:
+        monkeypatch.delitem(sys.modules, "anyio", raising=False)
+
+    fake_code = compile("pass", "/fake/app/handler.py", "exec").replace(
+        co_name="handler",
+        co_filename="/fake/app/handler.py",
+    )
+
+    class _ProbeCoro:
+        def __init__(self) -> None:
+            self.reads = 0
+
+        @property
+        def cr_code(self) -> Any:
+            self.reads += 1
+            return fake_code
+
+    pool = EventLoopPool(size=1, inline_single_loop=True, loop_backend=LoopBackend.ASYNCIO, task_naming=task_naming)
+    try:
+        factory = cast("Callable[..., Any]", pool.primary_loop.get_task_factory())
+        probe = _ProbeCoro()
+        with monkeypatch.context() as mp:
+            mp.setattr(asyncio, "Task", lambda *_args, **_kwargs: SimpleNamespace(done=lambda: True))
+            factory(pool.primary_loop, probe, name=explicit_name)
+        assert probe.reads == expected_cr_code_reads
+    finally:
+        pool.stop()
+
+
+@pytest.mark.parametrize(
+    ("module_name", "expected_match"),
+    [
+        ("builtins", True),
+        ("vertebra._vertebra", True),
+        ("some_other_module", False),
+    ],
+    ids=["builtins-native", "vertebra-native", "foreign-rejected"],
+)
+def test_is_stepped_coroutine_type_caches_only_native_types(
+    monkeypatch: pytest.MonkeyPatch,
+    module_name: str,
+    expected_match: bool,
+) -> None:
+    """Verify _is_stepped_coroutine_type caches native _SteppedCoroutine types and matches by identity afterward."""
+    monkeypatch.setattr(server_loops_module, "_STEPPED_COROUTINE_TYPE", None)
+    candidate = type("_SteppedCoroutine", (), {"__module__": module_name})
+    assert server_loops_module._is_stepped_coroutine_type(candidate) is expected_match
+    if expected_match:
+        assert server_loops_module._STEPPED_COROUTINE_TYPE is candidate
+        assert server_loops_module._is_stepped_coroutine_type(candidate) is True
+        other = type("_SteppedCoroutine", (), {"__module__": module_name})
+        assert server_loops_module._is_stepped_coroutine_type(other) is False
+    else:
+        assert server_loops_module._STEPPED_COROUTINE_TYPE is None

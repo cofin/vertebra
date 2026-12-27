@@ -40,7 +40,7 @@ from vertebra.agent.mcp.transforms import (
     _compile_templates,
 )
 from vertebra.agent.mcp.validator import validate_mcp_readiness
-from vertebra.framework.di import Dependency, DIRegistry
+from vertebra.di import Dependency, DIRegistry, Provider
 from vertebra.utils.http_client import HttpResponse
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -1150,8 +1150,8 @@ async def test_openapi_owned_public_client_skips_os_dns_and_transforms_and_valid
     assert pattern.match("file://app.v1/[cfg]/abc") is not None
     assert pattern.match("file://appXv1/c/abc") is None
 
-    registry = DIRegistry()
-    registry.register("prefix", lambda: "hi", scope="app")
+    registry = DIRegistry("mcp-transform-di", ())
+    registry.register(Provider(lambda: "hi", key="prefix", scope="app", sync_to_thread=False))
 
     @tool(name="greet_di", sync_to_thread=True)
     def greet_di(name: str, secret: str, prefix: Annotated[str, Dependency("prefix")]) -> str:
@@ -1221,8 +1221,8 @@ async def test_validator_accepts_huge_int_bounds_and_transform_preserves_kwargs_
     assert "inverted" in bound_findings[0].message
     assert "minimum > maximum" in bound_findings[0].message
 
-    di_registry = DIRegistry()
-    di_registry.register("prefix", lambda: "cfg", scope="app")
+    di_registry = DIRegistry("mcp-kwargs-di", ())
+    di_registry.register(Provider(lambda: "cfg", key="prefix", scope="app", sync_to_thread=False))
 
     @tool(name="with_kwargs_dep")
     def with_kwargs_dep(name: str, hidden: str, kwargs: "_InjectedPrefix") -> str:

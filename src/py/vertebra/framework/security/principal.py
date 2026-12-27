@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Generic, overload
 
 import msgspec
 
-from vertebra.framework.di import Dependency
+from vertebra.di import Dependency
 from vertebra.framework.exceptions import (
     NotAuthorizedException,
     PermissionDeniedException,

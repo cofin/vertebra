@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.server.discovery import DiscoveryDocument
 from vertebra.utils.serializers import encode_json_bytes

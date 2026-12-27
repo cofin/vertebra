@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
 import sysconfig
 import tomllib
 import zipfile
@@ -981,3 +982,121 @@ def test_release_workflow_owns_release_environment_and_linux_server_python_overr
     assert "publish_release_tag" in str(release_wf["jobs"]["approve_release"]["if"])
     assert "publish_release_tag" in str(upload_pypi["if"])
     assert release_wf["jobs"]["upload_release"]["if"] == "github.event_name == 'release'"
+
+
+def test_install_prebuilt_wheels_links_editable_source_for_subprocesses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify editable prebuilt installs drop copied site-packages modules so subprocesses import live src/py."""
+    repo_root = tmp_path / "repo"
+    src_pkg = repo_root / "src" / "py" / "vertebra"
+    src_pkg.mkdir(parents=True)
+    (src_pkg / "__init__.py").write_text('ORIGIN = "src"\n', encoding="utf-8")
+
+    wheel_dir = tmp_path / "wheels"
+    wheel_dir.mkdir()
+    wheel_path = wheel_dir / "vertebra_core-0.13.0-cp312-cp312-linux_x86_64.whl"
+    with zipfile.ZipFile(wheel_path, "w") as archive:
+        archive.writestr("vertebra/__init__.py", 'ORIGIN = "wheel"\n')
+        archive.writestr("vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so", b"NATIVE")
+
+    venv_dir = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv_dir)], check=True)
+    venv_python = venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    purelib = Path(
+        subprocess.check_output(
+            [str(venv_python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True,
+        ).strip()
+    )
+
+    real_run = subprocess.run
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+        cwd: Path | None = None,
+    ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+        if len(cmd) >= 4 and cmd[1:4] == ["-m", "pip", "install"]:
+            with zipfile.ZipFile(wheel_path) as archive:
+                archive.extractall(purelib)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if text:
+            return real_run(cmd, capture_output=capture_output, text=True, check=check, cwd=cwd)
+        return real_run(cmd, capture_output=capture_output, text=False, check=check, cwd=cwd)
+
+    monkeypatch.setattr("tools.scripts.build_ci_wheels.shutil.which", lambda _name: None)
+    monkeypatch.setattr("tools.scripts.build_ci_wheels.subprocess.run", _fake_run)
+
+    build_ci_wheels_mod.install_prebuilt_wheels(
+        repo_root,
+        wheel_dir=wheel_dir,
+        packages=("core",),
+        python_bin=venv_python,
+        stage_editable=True,
+    )
+    assert not (purelib / "vertebra").exists()
+    expected_pth = f"{(repo_root / 'src' / 'py').resolve()}\n"
+    assert (purelib / "_vertebra_editable.pth").read_text(encoding="utf-8") == expected_pth
+    assert (src_pkg / "_vertebra.cpython-312-x86_64-linux-gnu.so").read_bytes() == b"NATIVE"
+
+    editable_out = real_run(
+        [str(venv_python), "-c", "import vertebra; print(vertebra.ORIGIN)"],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=tmp_path,
+    )
+    assert editable_out.stdout.strip() == "src"
+
+    build_ci_wheels_mod.install_prebuilt_wheels(
+        repo_root,
+        wheel_dir=wheel_dir,
+        packages=("core",),
+        python_bin=venv_python,
+        stage_editable=False,
+    )
+    assert not (purelib / "_vertebra_editable.pth").exists()
+    assert (purelib / "vertebra" / "__init__.py").exists()
+
+    wheel_out = real_run(
+        [str(venv_python), "-c", "import vertebra; print(vertebra.ORIGIN)"],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=tmp_path,
+    )
+    assert wheel_out.stdout.strip() == "wheel"
+
+
+def test_sync_editable_pth_deduplicates_purelib_and_platlib(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _sync_editable_pth clears split purelib/platlib copies and avoids duplicating .pth files."""
+    src_py = tmp_path / "src" / "py"
+    src_py.mkdir(parents=True)
+    purelib = tmp_path / "purelib"
+    platlib = tmp_path / "platlib"
+    for site_dir in (purelib, platlib):
+        (site_dir / "vertebra").mkdir(parents=True)
+        (site_dir / "vertebra" / "__init__.py").write_text("", encoding="utf-8")
+    (platlib / "_vertebra_editable.pth").write_text("stale\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "tools.scripts.build_ci_wheels.subprocess.run",
+        lambda cmd, **_kw: SimpleNamespace(stdout=json.dumps([str(purelib), str(platlib), str(src_py)])),
+    )
+
+    build_ci_wheels_mod._sync_editable_pth(tmp_path / "python", src_py, enabled=True)
+    assert not (purelib / "vertebra").exists()
+    assert not (platlib / "vertebra").exists()
+    assert (purelib / "_vertebra_editable.pth").read_text(encoding="utf-8") == f"{src_py.resolve()}\n"
+    assert not (platlib / "_vertebra_editable.pth").exists()
+
+    build_ci_wheels_mod._sync_editable_pth(tmp_path / "python", src_py, enabled=False)
+    assert not (purelib / "_vertebra_editable.pth").exists()

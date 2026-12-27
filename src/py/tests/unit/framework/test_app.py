@@ -36,14 +36,14 @@ from vertebra import (
 from vertebra._vertebra import HttpResponse, Request, Response
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.build.codegen.metadata import RouteCollector
-from vertebra.framework import MsgspecDIPlugin, NoRouteMatchFoundException, RouteNameCollisionError
-from vertebra.framework.app import HandlerInfo, State, _make_handler_id
-from vertebra.framework.autowire import AutowireConfig, AutowireLoader
-from vertebra.framework.di import (
+from vertebra.di import (
     NamedDependency,
     Provider,
     TypeDependency,
 )
+from vertebra.framework import MsgspecDIPlugin, NoRouteMatchFoundException, RouteNameCollisionError
+from vertebra.framework.app import HandlerInfo, State, _make_handler_id
+from vertebra.framework.autowire import AutowireConfig, AutowireLoader
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.params import Body, FromHeader, FromQuery, JSONBody, RequestBody
 from vertebra.framework.routing.procedures import mutation, query
@@ -336,8 +336,14 @@ def test_duplicate_route_check_is_per_app() -> None:
     def ping() -> str:
         return "pong"
 
-    child = Vertebra([_UserController, ping], dependencies={"tag": lambda: "child"})
-    parent = Vertebra([_UserController, ping], dependencies={"tag": lambda: "parent"})
+    child = Vertebra(
+        [_UserController, ping],
+        dependencies={"tag": Provider(lambda: "child", sync_to_thread=False)},
+    )
+    parent = Vertebra(
+        [_UserController, ping],
+        dependencies={"tag": Provider(lambda: "parent", sync_to_thread=False)},
+    )
     parent.mount("/child", child)
 
     for app in (child, parent):
@@ -418,11 +424,16 @@ class _WidgetRepository:
         return _WidgetDTO(id=widget_id, title=f"{self.prefix}-{widget_id}", count=1)
 
 
+def _make_widget_repository() -> _WidgetRepository:
+    """Construct a default widget repository without undeclared provider parameters."""
+    return _WidgetRepository()
+
+
 class _WidgetController(Controller):
     """Controller testing method-level DI, routes, and RPC procedures."""
 
     path = "/widgets"
-    dependencies = {"repo": Provider(_WidgetRepository, key="repo", scope="request")}
+    dependencies = {"repo": Provider(_make_widget_repository, key="repo", scope="request", sync_to_thread=False)}
     tags = ("widgets",)
 
     @get("/{widget_id:int}")
@@ -500,7 +511,7 @@ async def test_controller_router_procedure_registration_and_openapi_codegen_filt
 def test_openapi_and_route_collector_exclude_di_and_framework_seeds(body_mode: str) -> None:
     """OpenAPI and RouteCollector exclude explicit DI markers and framework seeds while keeping bodies and params."""
     app = Vertebra(
-        dependencies={"repo": Provider(_WidgetRepository, key="repo", scope="app")},
+        dependencies={"repo": Provider(_make_widget_repository, key="repo", scope="app", sync_to_thread=False)},
     )
 
     if body_mode == "json_body":
@@ -1359,7 +1370,9 @@ def test_imperative_plugin_register_expands_children_and_replays_receive_route()
     class LateParentPlugin(InitPlugin):
         def on_app_init(self, app_config: AppConfig) -> AppConfig:
             app_config.state["late_key"] = "late_val"
-            app_config.dependencies["late_dep"] = Provider(lambda: "resolved-late", key="late_dep", scope="app")
+            app_config.dependencies["late_dep"] = Provider(
+                lambda: "resolved-late", key="late_dep", scope="app", sync_to_thread=False
+            )
             app_config.plugins.append(child_observer)
             app_config.route_handlers.append(added_by_plugin)
             app_config.discovery_documents.append(doc)

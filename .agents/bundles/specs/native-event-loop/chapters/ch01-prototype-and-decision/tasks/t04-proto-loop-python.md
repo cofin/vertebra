@@ -40,7 +40,7 @@ tags:
 ## Objective & Scope Boundary
 Skip if `ch01:t01` triggers the `< 15%` early exit.
 Create thin `tools/benchmarks/proto_loop.py` defining `class ProtoLoop(_proto_loop.ProtoEventLoop, asyncio.AbstractEventLoop)` loaded ONLY via `register_loop_backend` or `VERTEBRA_LOOP=tools.benchmarks.proto_loop:new_event_loop`.[^concurrency-loops]
-Keep hot scheduling (`call_soon`, `call_soon_threadsafe`, `call_later`, `call_at`, `run_forever`, `add_reader`/`add_writer`) on the compiled Rust base class; delegate cold-path socket/TLS (`ssl.SSLContext` MemoryBIO), UDS, datagrams, and subprocesses through thin wrappers wired into the Rust `add_reader`/`add_writer` methods.
+Keep hot scheduling (`call_soon`, `call_soon_threadsafe`, `call_later`, `call_at`, `run_forever`, `add_reader`/`add_writer`) on the compiled Rust base class; delegate cold-path socket/TLS (`ssl.SSLContext` MemoryBIO), UDS, datagrams, and subprocesses through thin wrappers wired into the single Rust `epoll` selector.
 Put tests in `src/py/tests/unit/server/test_proto_loop.py` (skipped cleanly when `proto-loop` is absent).
 
 ## Bounded Read Manifest
@@ -48,8 +48,8 @@ Put tests in `src/py/tests/unit/server/test_proto_loop.py` (skipped cleanly when
 - `src/rs/vertebra-py/src/proto_loop.rs`
 
 ## Contracts & Edge Cases
-- Zero Python overrides on `call_soon`, `call_soon_threadsafe`, `call_at`, or `_run_once` — all execute directly in Rust.
-- Wire stdlib cold-path transports (`_SelectorSocketTransport`, TLS, UDS, datagrams, subprocesses) strictly through the Rust `add_reader`, `remove_reader`, `add_writer`, and `remove_writer` methods so there is only ONE `epoll` selector (no split FD ownership).
+- Zero Python overrides on `call_soon`, `call_soon_threadsafe`, `call_at`, or `_run_once`: all execute directly in Rust.
+- CPython's `_SelectorSocketTransport` calls private `_add_reader`, `_remove_reader`, `_add_writer`, `_remove_writer`, `_check_closed`, and `_sock_*` hooks rather than only public `add_reader` and `add_writer`. Wire all of those hooks on the Rust base class or thin wrapper directly into the single Rust `epoll` selector so there is only ONE `epoll` selector (no split FD ownership).
 - Do not modify `LoopBackend.AUTO` discovery order.
 - Build both `_vertebra` (`uv run --no-sync maturin develop --uv --features proto-loop`, no `-m`) and `vertebra-server` (`--features proto-loop`, plus `target-ft/release/vertebra-server` for 3.14t/3.15t) before running server benchmarks; rebuild default without `--features proto-loop` before `make stubtest` / `make core-wheel-check`.
 

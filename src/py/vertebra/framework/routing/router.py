@@ -14,14 +14,14 @@ from uuid import UUID
 
 import msgspec
 
-from vertebra.framework.di import (
+from vertebra.di import (
     Dependency,
     DependencyKey,
     Provider,
     coerce_dependencies,
     inspect_callable_bindings,
 )
-from vertebra.framework.di.core import unwrap_optional_type
+from vertebra.di.core import unwrap_optional_type
 from vertebra.framework.exceptions import (
     ExceptionHandler,
     NoRouteMatchFoundException,
@@ -730,6 +730,7 @@ class Controller:
             key=ctrl_key,
             kind="named",
             scope="request",
+            sync_to_thread=False,
             return_type=cls,
         )
         return None, merged_deps

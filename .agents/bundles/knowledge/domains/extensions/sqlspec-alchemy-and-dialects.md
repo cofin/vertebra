@@ -93,7 +93,7 @@ sources:
   resource: repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin
   title: Session acquisition, commit policy and teardown
 - id: scope-lifecycle
-  resource: repo:src/py/vertebra/framework/di/_context.py::DIContext
+  resource: repo:src/py/vertebra/di/_context.py::DIContext
   title: Request-scoped cleanup and error handling
 - id: src-oracle-driver-py
   resource: repo:src/py/vertebra/db/adapters/oracle/driver.py::SyncOracleDriver
@@ -359,4 +359,4 @@ Provenance sources: [^src-extensions-sqlspec-init-py], [^src-extensions-sqlspec-
 [^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
 [^plan-status]: `src/py/vertebra/server/dispatch/handlers.py::_route_captures_response_status` — Route status capture at compilation.
 [^sql-native]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Session acquisition, commit policy and teardown.
-[^scope-lifecycle]: `src/py/vertebra/framework/di/_context.py::DIContext` — Request-scoped cleanup and error handling.
+[^scope-lifecycle]: `src/py/vertebra/di/_context.py::DIContext` — Request-scoped cleanup and error handling.

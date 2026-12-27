@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 
+from vertebra.di import Provider
 from vertebra.framework.auth._common import (
     MAX_SECURITY_EPOCH,
     aware_utc,
@@ -48,7 +49,6 @@ from vertebra.framework.auth.accounts import (
     VerificationTokenService,
     normalize_identifier,
 )
-from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security.crypto import KeyRing
 from vertebra.framework.security.events import NoOpSecurityEventSink, SecurityEvent, SecurityEventSink

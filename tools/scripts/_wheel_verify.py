@@ -68,6 +68,7 @@ _SLIM_CORE_FORBIDDEN_EXACT_PATHS: frozenset[str] = frozenset(
     }
 )
 _CORE_REQUIRED_EXTENSION_FILES: tuple[str, ...] = (
+    "vertebra/di/__init__.py",
     "vertebra/extensions/__init__.py",
     "vertebra/extensions/storage_common.py",
     "vertebra/extensions/sqlalchemy/__init__.py",
