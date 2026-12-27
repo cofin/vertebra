@@ -694,6 +694,23 @@ class RESPStreamQueueBackend:
         send_to_dlq: bool = False,
     ) -> DeadLetterEntry | None:
         """Nack task envelope, routing to DLQ stream or re-scheduling in ZSET."""
+        _, entry = await self.nack_with_status(
+            envelope,
+            error=error,
+            delay_seconds=delay_seconds,
+            send_to_dlq=send_to_dlq,
+        )
+        return entry
+
+    async def nack_with_status(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        error: Exception | str,
+        delay_seconds: float | None = None,
+        send_to_dlq: bool = False,
+    ) -> tuple[bool, DeadLetterEntry | None]:
+        """Nack task envelope and report whether the claim settlement succeeded."""
         consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
         if envelope.receipt_handle:
             stream_key = f"{self._prefix}:lane:{envelope.lane}"
@@ -703,7 +720,7 @@ class RESPStreamQueueBackend:
                 envelope.receipt_handle,
             )
             if int(acked or 0) <= 0:
-                return None
+                return False, None
             await self._cleanup_acked_entry(stream_key, envelope.receipt_handle, envelope.task_id)
         else:
             await self._clear_cancel_marker(envelope.task_id)
@@ -755,7 +772,7 @@ class RESPStreamQueueBackend:
                 await self._client.zadd(scheduled_key, {retry_payload: due_at})
                 self._record_scheduled_due(due_at)
 
-        return result
+        return True, result
 
     async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
         """Promote due items from ZSET into respective lane streams via atomic Lua."""
@@ -971,6 +988,45 @@ class RESPStreamQueueBackend:
                     )
                     return True
         return False
+
+    async def cancel_claimed(self, envelope: TaskEnvelope, *, error: str | None = None) -> bool:
+        """Cancel an active claimed entry fenced on current consumer ownership."""
+        store = getattr(self._config, "store", None)
+        if isinstance(store, RESPQueueStoreBase):
+            cancel_fn: Callable[..., Any] | None = getattr(store, "cancel_claimed", None)
+            if callable(cancel_fn):
+                res = cancel_fn(
+                    envelope.task_id,
+                    attempt=envelope.attempt,
+                    worker_id=self._claim_id,
+                    error=error,
+                )
+                return bool(await res if inspect.isawaitable(res) else res)
+        if not envelope.receipt_handle:
+            return False
+        consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
+        stream_key = f"{self._prefix}:lane:{envelope.lane}"
+        cancelled = await self._eval_lua(
+            _CANCEL_CLAIMED_STREAM_LUA,
+            2,
+            stream_key,
+            self._cancel_key(envelope.task_id),
+            consumer_group,
+            self._claim_id,
+            envelope.receipt_handle,
+        )
+        if int(cancelled or 0) <= 0:
+            return False
+        self._forget_entry(envelope.task_id)
+        await self.astore_result(
+            TaskResultRecord(
+                task_id=envelope.task_id,
+                status="cancelled",
+                error=error or "Cancelled",
+                completed_at=time.time(),
+            )
+        )
+        return True
 
     async def retry_task(self, task_id: str) -> TaskEnvelope | None:
         """Replay a dead-lettered task matching ``task_id`` or ``dlq_id``."""
@@ -1391,6 +1447,28 @@ return 0
 
 _DEL_KEY_LUA = "return redis.call('DEL', KEYS[1])"
 _XCLAIM_JUSTID_LUA = "return redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'JUSTID')"
+_CANCEL_CLAIMED_STREAM_LUA = """
+local stream_key = KEYS[1]
+local cancel_key = KEYS[2]
+local group = ARGV[1]
+local consumer = ARGV[2]
+local entry_id = ARGV[3]
+local pending = redis.call('XPENDING', stream_key, group, entry_id, entry_id, 1)
+if not pending or #pending == 0 then
+    return 0
+end
+local owner = pending[1][2]
+if owner ~= consumer then
+    return 0
+end
+local acked = redis.call('XACK', stream_key, group, entry_id)
+if tonumber(acked or 0) <= 0 then
+    return 0
+end
+redis.call('XDEL', stream_key, entry_id)
+redis.call('DEL', cancel_key)
+return 1
+"""
 
 
 def _is_nogroup_error(exc: DatabaseError) -> bool:

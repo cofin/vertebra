@@ -538,6 +538,21 @@ class _BaseSqlQueueStore:
         )
         return self._sql_dialect.statement(sql, job_id=job_id, now_ms=self._now_ms())
 
+    def _cancel_claimed_sql(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> SqlStatement:
+        changes = "status = 'cancelled', completed_at_ms = :now_ms"
+        values: dict[str, Any] = {"now_ms": self._now_ms()}
+        if error is not None:
+            changes += ", error = :error, last_error = :error"
+            values["error"] = error
+        return self._claim_update(changes, job_id, attempt, worker_id, **values)
+
     def _get_entry_sql(self, job_id: str) -> SqlStatement:
         d = self._sql_dialect
         sql = f"SELECT {self._select_entry_columns()} FROM {self._table_name} WHERE {d.id_column} = {d.param(1, 'job_id')}"
@@ -757,6 +772,18 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelR
         """Cancel a queued job, or also interrupt a claimed running job when ``include_running`` is True."""
         return bool(self._driver.execute(*self._cancel_task_sql(job_id, include_running=include_running)) > 0)
 
+    def cancel_claimed(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> bool:
+        """Cancel a claimed job fenced by attempt and optional worker identifier."""
+        sql, params = self._cancel_claimed_sql(job_id, attempt=attempt, worker_id=worker_id, error=error)
+        return bool(self._driver.execute(sql, params) > 0)
+
     def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a job by identifier."""
         row = self._driver.select_one_or_none(*self._get_entry_sql(job_id))
@@ -941,6 +968,18 @@ class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCanc
     async def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
         """Cancel a queued job, or also interrupt a claimed running job when ``include_running`` is True."""
         return bool((await self._driver.execute(*self._cancel_task_sql(job_id, include_running=include_running))) > 0)
+
+    async def cancel_claimed(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> bool:
+        """Cancel a claimed job fenced by attempt and optional worker identifier."""
+        sql, params = self._cancel_claimed_sql(job_id, attempt=attempt, worker_id=worker_id, error=error)
+        return bool((await self._driver.execute(sql, params)) > 0)
 
     async def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a job by identifier."""

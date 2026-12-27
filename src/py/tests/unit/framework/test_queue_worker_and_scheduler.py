@@ -39,12 +39,15 @@ from vertebra.framework.di import (
 from vertebra.framework.queues import (
     TASK_RELEASED,
     CronSchedule,
+    JobCancelledError,
     MemoryQueueBackend,
+    NonRetryableError,
     PostgreSQLQueueBackend,
     QueueBackend,
     QueueBackendSettings,
     QueueConfig,
     QueueService,
+    SharedQueueBackend,
     TaskEnvelope,
     TaskReleasedError,
     TaskRetryPolicy,
@@ -53,7 +56,7 @@ from vertebra.framework.queues import (
     task,
 )
 from vertebra.framework.queues.backends.sqlite import SQLiteQueueBackend
-from vertebra.framework.queues.base import DeadLetterEntry
+from vertebra.framework.queues.base import DeadLetterEntry, TaskResultRecord
 from vertebra.framework.queues.events import require_current_task_context
 from vertebra.framework.queues.runner import _detect_heartbeat_claim_loss
 from vertebra.framework.queues.scheduler import CronExpression, CronScheduler, _get_zoneinfo
@@ -1282,23 +1285,27 @@ async def test_worker_runner_cancels_running_task_on_store_request_cancel(tmp_pa
 @pytest.mark.parametrize(
     ("result", "expected"),
     [
-        (True, (False, "")),
-        (False, (True, "Worker lost visibility claim")),
-        (1, (False, "")),
-        (0, (True, "Worker lost visibility claim")),
-        (QueueHeartbeatResult(touched_job_ids=frozenset({"t-1"})), (False, "")),
-        (QueueHeartbeatResult(missed_job_ids=frozenset({"t-1"})), (True, "Worker lost visibility claim")),
+        (True, ("ok", "")),
+        (False, ("claim_lost", "Worker lost visibility claim")),
+        (1, ("ok", "")),
+        (0, ("claim_lost", "Worker lost visibility claim")),
+        (QueueHeartbeatResult(touched_job_ids=frozenset({"t-1"})), ("ok", "")),
+        (QueueHeartbeatResult(missed_job_ids=frozenset({"t-1"})), ("claim_lost", "Worker lost visibility claim")),
         (
             QueueHeartbeatResult(touched_job_ids=frozenset({"t-1"}), cancel_requested_job_ids=frozenset({"t-1"})),
-            (True, "Cancellation requested by backend"),
+            ("cancel_requested", "Cancellation requested by backend"),
+        ),
+        (
+            QueueHeartbeatResult(missed_job_ids=frozenset({"t-1"}), cancel_requested_job_ids=frozenset({"t-1"})),
+            ("claim_lost", "Worker lost visibility claim"),
         ),
     ],
 )
 def test_detect_heartbeat_claim_loss_handles_all_return_shapes(
     result: Any,
-    expected: tuple[bool, str],
+    expected: tuple[Literal["ok", "claim_lost", "cancel_requested"], str],
 ) -> None:
-    """Verify _detect_heartbeat_claim_loss normalizes bool, int, and QueueHeartbeatResult outcomes."""
+    """Verify _detect_heartbeat_claim_loss distinguishes claim loss from explicit backend cancellation."""
     assert _detect_heartbeat_claim_loss(result, "t-1") == expected
 
 
@@ -1583,3 +1590,425 @@ async def test_worker_runner_back_to_back_short_tasks_skip_spurious_heartbeat(
         await asyncio.gather(dummy_task, return_exceptions=True)
         await runner.stop()
         await backend.close()
+
+
+async def _build_two_worker_backends(
+    backend_kind: str,
+    tmp_path: Path,
+) -> tuple[Any, Any, str | None]:
+    if backend_kind == "memory":
+        cfg = QueueConfig(backend_url="memory://", visibility_timeout_seconds=0.04, consumer_name="worker-a")
+        shared = MemoryQueueBackend(cfg)
+        return shared, shared, None
+    if backend_kind == "sqlite":
+        dsn = f"sqlite:///{tmp_path / f'fenced_{uuid.uuid4().hex[:8]}.db'}"
+        b1 = SQLiteQueueBackend(
+            QueueConfig(backend_url=dsn, visibility_timeout_seconds=0.04, consumer_name="worker-1"),
+            dsn=dsn,
+            auto_create_schema=True,
+        )
+        b2 = SQLiteQueueBackend(
+            QueueConfig(backend_url=dsn, visibility_timeout_seconds=30.0, consumer_name="worker-2"),
+            dsn=dsn,
+            auto_create_schema=True,
+        )
+        await b1.ensure_schema()
+        await b2.ensure_schema()
+        return b1, b2, None
+    ring_name = f"test-fenced-{uuid.uuid4().hex[:10]}"
+    shm1 = SharedQueueBackend(
+        QueueConfig(backend_url=f"shm://{ring_name}", visibility_timeout_seconds=0.04, consumer_name="worker-1"),
+        ring_name=ring_name,
+    )
+    shm2 = SharedQueueBackend(
+        QueueConfig(backend_url=f"shm://{ring_name}", visibility_timeout_seconds=30.0, consumer_name="worker-2"),
+        ring_name=ring_name,
+    )
+    return shm1, shm2, ring_name
+
+
+@pytest.mark.parametrize("backend_kind", ["memory", "sqlite", "shm"])
+@pytest.mark.parametrize("peer_state", ["reclaimed_active", "reclaimed_completed"])
+async def test_worker_runner_lost_claim_fences_without_clobbering_reclaimed_or_completed_job(
+    backend_kind: str,
+    peer_state: str,
+    tmp_path: Path,
+) -> None:
+    """Lost visibility claims unwind as fenced without cancelling reclaimed jobs, clobbering results, or releasing keys."""
+    b1, b2, ring_name = await _build_two_worker_backends(backend_kind, tmp_path)
+    svc1 = QueueService(backend=b1)
+    svc2 = QueueService(backend=b2) if b2 is not b1 else svc1
+    started = asyncio.Event()
+    unwound = asyncio.Event()
+    idem_key = f"idemp-{backend_kind}-{peer_state}"
+
+    @task(lane="io", key=idem_key, unique_by="task", unique_until="terminal")
+    async def slow_unique_job() -> dict[str, Any]:
+        started.set()
+        try:
+            await asyncio.sleep(10.0)
+        except (asyncio.CancelledError, JobCancelledError):
+            unwound.set()
+            raise
+        return {"owner": "worker-1"}
+
+    svc1.register(slow_unique_job)
+    if svc2 is not svc1:
+        svc2.register(slow_unique_job)
+
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        queue_service=svc1,
+        heartbeat_interval_seconds=0.05,
+        reap_interval_seconds=60.0,
+    )
+    try:
+        enqueued = await svc1.enqueue("slow_unique_job")
+        claimed1 = (await b1.dequeue(["io"], batch_size=1))[0]
+        assert claimed1.task_id == enqueued.task_id
+
+        outcome1 = svc1.new_envelope_outcome()
+        exec_task = asyncio.create_task(svc1.process_envelope_with_outcome(claimed1, outcome=outcome1))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        await asyncio.sleep(0.06)
+        if backend_kind == "sqlite":
+            reaped = await b2.reap_stale(lease_seconds=0.04)
+            assert reaped == 1
+        reclaimed = await b2.dequeue(["io"], batch_size=1)
+        assert len(reclaimed) == 1
+        claimed2 = reclaimed[0]
+        assert claimed2.task_id == enqueued.task_id
+
+        if peer_state == "reclaimed_completed":
+            assert await b2.ack(claimed2) is True
+            await b2.astore_result(
+                TaskResultRecord(
+                    task_id=claimed2.task_id,
+                    status="completed",
+                    result={"owner": "worker-2", "value": 42},
+                    completed_at=time.time(),
+                )
+            )
+
+        runner._active_heartbeats[claimed1.task_id] = (claimed1, exec_task)
+        await runner._send_batched_heartbeats()
+        await asyncio.wait_for(unwound.wait(), timeout=2.0)
+        with pytest.raises((asyncio.CancelledError, JobCancelledError)):
+            await exec_task
+
+        assert outcome1.status == "fenced"
+
+        if peer_state == "reclaimed_active":
+            assert await b2.has_identity(idem_key) is True
+            if backend_kind == "memory":
+                assert idem_key in svc1._active_identities
+            active_task = await svc2.get_task(claimed2.task_id)
+            assert active_task is not None
+            assert active_task.status in {"running", "claimed", "in_flight"}
+            assert await svc2.get_result(claimed2.task_id) is None
+            assert await b2.ack(claimed2) is True
+        else:
+            task_after = await svc2.get_task(claimed2.task_id)
+            assert task_after is not None
+            assert task_after.status == "completed"
+            result_after = await svc2.get_result(claimed2.task_id)
+            assert result_after is not None
+            assert result_after.status == "completed"
+            assert result_after.result == {"owner": "worker-2", "value": 42}
+    finally:
+        runner._active_heartbeats.clear()
+        await runner.stop()
+        await svc1.close()
+        if svc2 is not svc1:
+            await svc2.close()
+        if ring_name is not None:
+            SharedQueueBackend(
+                QueueConfig(backend_url=f"shm://{ring_name}"),
+                ring_name=ring_name,
+            ).unlink()
+
+
+@pytest.mark.parametrize(
+    "hb_result",
+    [
+        False,
+        0,
+        QueueHeartbeatResult(missed_job_ids=frozenset({"task-hb-loss"})),
+    ],
+    ids=["bool-false", "int-zero", "missed-job-id"],
+)
+@pytest.mark.parametrize("unwind_mode", ["cancelled_error", "job_cancelled_error"])
+async def test_worker_runner_lost_claim_heartbeat_shapes_fence_without_settling(
+    hb_result: Any,
+    unwind_mode: str,
+) -> None:
+    """All claim-loss heartbeat shapes mark claim lost and unwind as fenced without cancelling or releasing identity."""
+    backend = MemoryQueueBackend(QueueConfig(backend_url="memory://", visibility_timeout_seconds=0.02))
+    service = QueueService(backend=backend)
+    started = asyncio.Event()
+    idem_key = f"idemp-hb-{unwind_mode}"
+
+    @task(lane="io", key=idem_key, unique_by="task", unique_until="terminal")
+    async def cooperative_job() -> str:
+        ctx = require_current_task_context()
+        started.set()
+        if unwind_mode == "job_cancelled_error":
+            await ctx.wait_cancelled()
+            ctx.raise_if_cancelled()
+        await asyncio.sleep(10.0)
+        return "worker-1"
+
+    service.register(cooperative_job)
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        queue_service=service,
+    )
+    try:
+        env = await service.enqueue("cooperative_job")
+        claimed1 = (await backend.dequeue(["io"], batch_size=1))[0]
+        outcome = service.new_envelope_outcome()
+        exec_task = asyncio.create_task(service.process_envelope_with_outcome(claimed1, outcome=outcome))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        await asyncio.sleep(0.03)
+        claimed2 = (await backend.dequeue(["io"], batch_size=1))[0]
+        assert claimed2.task_id == env.task_id
+
+        signal = (
+            QueueHeartbeatResult(missed_job_ids=frozenset({claimed1.task_id}))
+            if isinstance(hb_result, QueueHeartbeatResult)
+            else hb_result
+        )
+        runner._active_heartbeats[claimed1.task_id] = (claimed1, exec_task)
+        runner._apply_heartbeat_result(signal, claimed1.task_id, exec_task)
+
+        with pytest.raises((asyncio.CancelledError, JobCancelledError)):
+            await exec_task
+
+        assert outcome.status == "fenced"
+        assert idem_key in service._active_identities
+        assert await backend.ack(claimed2) is True
+    finally:
+        runner._active_heartbeats.clear()
+        await runner.stop()
+        await service.close()
+
+
+@pytest.mark.parametrize("exc_kind", ["non_retryable", "final_attempt", "stale_explicit_cancel"])
+async def test_fenced_failure_and_stale_cancel_preserve_reclaimed_owner_and_identity(
+    exc_kind: str,
+    tmp_path: Path,
+) -> None:
+    """Fenced NonRetryableError, final-attempt failure, and stale explicit cancel never clobber a reclaimed job."""
+    dsn = f"sqlite:///{tmp_path / f'fenced_fail_{exc_kind}.db'}"
+    b1 = SQLiteQueueBackend(
+        QueueConfig(backend_url=dsn, visibility_timeout_seconds=0.02, consumer_name="worker-1"),
+        dsn=dsn,
+        auto_create_schema=True,
+    )
+    b2 = SQLiteQueueBackend(
+        QueueConfig(backend_url=dsn, visibility_timeout_seconds=30.0, consumer_name="worker-2"),
+        dsn=dsn,
+        auto_create_schema=True,
+    )
+    svc1 = QueueService(backend=b1)
+    svc2 = QueueService(backend=b2)
+    proceed = asyncio.Event()
+    started = asyncio.Event()
+    idem_key = f"idemp-fail-{exc_kind}"
+
+    @task(
+        lane="io",
+        key=idem_key,
+        unique_by="task",
+        unique_until="terminal",
+        retry_policy=TaskRetryPolicy(max_retries=2, initial_backoff_seconds=0.0),
+    )
+    async def failing_job() -> str:
+        started.set()
+        await proceed.wait()
+        if exc_kind == "non_retryable":
+            msg = "fatal"
+            raise NonRetryableError(msg)
+        if exc_kind == "stale_explicit_cancel":
+            msg = "cancelled stale"
+            raise JobCancelledError(msg)
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    svc1.register(failing_job)
+    svc2.register(failing_job)
+    try:
+        env = await svc1.enqueue("failing_job")
+        claimed1 = (await b1.dequeue(["io"], batch_size=1))[0]
+        outcome = svc1.new_envelope_outcome()
+        exec_task = asyncio.create_task(
+            svc1.process_envelope_with_outcome(
+                claimed1,
+                outcome=outcome,
+                _attempt_override=2 if exc_kind == "final_attempt" else None,
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        await asyncio.sleep(0.04)
+        assert await b2.reap_stale(lease_seconds=0.02) == 1
+        claimed2 = (await b2.dequeue(["io"], batch_size=1))[0]
+        assert claimed2.task_id == env.task_id
+        assert await b2.ack(claimed2, result={"winner": "worker-2"}) is True
+
+        proceed.set()
+        with pytest.raises((NonRetryableError, JobCancelledError, RuntimeError)):
+            await exec_task
+
+        assert outcome.status == "fenced"
+        assert outcome.dead_lettered is False
+        assert await b2.has_identity(idem_key) is True
+        task_after = await svc2.get_task(env.task_id)
+        assert task_after is not None
+        assert task_after.status == "completed"
+        result_after = await svc2.get_result(env.task_id)
+        assert result_after is not None
+        assert result_after.status == "completed"
+        assert result_after.result == {"winner": "worker-2"}
+    finally:
+        await svc1.close()
+        await svc2.close()
+
+
+async def test_cancel_task_include_running_persists_result_avoids_cooperative_race_and_fences_stale_context() -> None:
+    """QueueService.cancel_task awaits backend cancellation first, persists cancelled result, and fences stale local contexts."""
+    backend = MemoryQueueBackend(QueueConfig(backend_url="memory://", visibility_timeout_seconds=30.0))
+    service = QueueService(backend=backend)
+    started = asyncio.Event()
+
+    @task(lane="io")
+    async def cooperative_waiter() -> str:
+        ctx = require_current_task_context()
+        started.set()
+        await ctx.wait_cancelled()
+        ctx.raise_if_cancelled()
+        return "done"
+
+    service.register(cooperative_waiter)
+    try:
+        env = await service.enqueue("cooperative_waiter")
+        claimed = (await backend.dequeue(["io"], batch_size=1))[0]
+        outcome = service.new_envelope_outcome()
+        exec_task = asyncio.create_task(service.process_envelope_with_outcome(claimed, outcome=outcome))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        cancelled = await service.cancel_task(env.task_id, include_running=True)
+        assert cancelled is True
+        with pytest.raises((JobCancelledError, asyncio.CancelledError)):
+            await exec_task
+
+        assert outcome.status == "cancelled"
+        res = await service.get_result(env.task_id)
+        assert res is not None
+        assert res.status == "cancelled"
+        events = await service.list_events(env.task_id)
+        assert sum(1 for evt in events if evt.event_type == "cancelled") == 1
+
+        started.clear()
+        env2 = await service.enqueue("cooperative_waiter")
+        claimed2 = (await backend.dequeue(["io"], batch_size=1))[0]
+        outcome2 = service.new_envelope_outcome()
+        exec_task2 = asyncio.create_task(service.process_envelope_with_outcome(claimed2, outcome=outcome2))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        assert await backend.ack(claimed2) is True
+        stale_cancelled = await service.cancel_task(env2.task_id, include_running=True)
+        assert stale_cancelled is False
+        with pytest.raises((JobCancelledError, asyncio.CancelledError)):
+            await exec_task2
+        assert outcome2.status == "fenced"
+        events2 = await service.list_events(env2.task_id)
+        assert all(evt.event_type != "cancelled" for evt in events2)
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("unwind_case", ["non_retryable", "retryable_exception", "unrequested_cancel"])
+async def test_fenced_unwind_skips_terminal_events_error_metrics_and_run_next_local_retry(
+    unwind_case: str,
+) -> None:
+    """Fenced non-DLQ nack, unrequested cancel release, runner metrics, and run_next retries stay fenced."""
+    backend = MemoryQueueBackend(QueueConfig(backend_url="memory://", visibility_timeout_seconds=0.02))
+    service = QueueService(backend=backend)
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+
+    @task(lane="io", retry_policy=TaskRetryPolicy(max_retries=3, initial_backoff_seconds=0.0))
+    async def flaky_job() -> str:
+        started.set()
+        await proceed.wait()
+        if unwind_case == "non_retryable":
+            msg = "fatal"
+            raise NonRetryableError(msg)
+        msg = "transient"
+        raise RuntimeError(msg)
+
+    service.register(flaky_job)
+    exporter = SpanExporter()
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        queue_service=service,
+        span_exporter=exporter,
+    )
+    try:
+        env = await service.enqueue("flaky_job")
+        claimed1 = (await backend.dequeue(["io"], batch_size=1))[0]
+        guarded_task = asyncio.create_task(runner._process_envelope_guarded(claimed1, lane_key="io"))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        await asyncio.sleep(0.03)
+        claimed2 = (await backend.dequeue(["io"], batch_size=1))[0]
+        assert claimed2.task_id == env.task_id
+
+        if unwind_case == "unrequested_cancel":
+            guarded_task.cancel()
+        else:
+            proceed.set()
+
+        with pytest.raises((NonRetryableError, RuntimeError, asyncio.CancelledError)):
+            await guarded_task
+
+        events = await service.list_events(env.task_id)
+        assert all(evt.event_type not in {"failed", "cancelled", "dead_lettered"} for evt in events)
+        lane_metrics = runner.metrics.get("io")
+        if unwind_case == "unrequested_cancel":
+            assert lane_metrics is None or (lane_metrics.failed_total == 0 and lane_metrics.dlq_total == 0)
+        else:
+            assert lane_metrics is not None
+            assert lane_metrics.failed_total == 1
+            assert lane_metrics.dlq_total == 0
+        spans = exporter.drain_spans()
+        assert spans
+        assert spans[-1].attributes["status"] == "fenced"
+        assert spans[-1].status_code == 200
+        assert await backend.ack(claimed2) is True
+
+        if unwind_case == "retryable_exception":
+            attempts = 0
+            started.clear()
+            proceed.clear()
+
+            @task(lane="io", retry_policy=TaskRetryPolicy(max_retries=3, initial_backoff_seconds=0.0))
+            async def run_next_job() -> str:
+                nonlocal attempts
+                attempts += 1
+                ctx = require_current_task_context()
+                ctx.mark_claim_lost("lost claim mid-attempt")
+                msg = "boom"
+                raise RuntimeError(msg)
+
+            service.register(run_next_job)
+            await service.enqueue("run_next_job")
+            with pytest.raises(RuntimeError, match="boom"):
+                await service.run_next()
+            assert attempts == 1
+    finally:
+        await runner.stop()
+        await service.close()

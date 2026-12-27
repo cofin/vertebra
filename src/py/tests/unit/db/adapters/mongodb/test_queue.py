@@ -853,9 +853,14 @@ async def test_mongodb_queue_store_unlimited_find_kill_cursors_unique_key_takeov
 
         assert await settle(mode, store.cancel_task("u1", include_running=False)) is False
         assert await settle(mode, store.get_entry_status("u1")) == "claimed"
+        assert (
+            await settle(mode, store.cancel_claimed("u1", attempt=1, worker_id="other-worker", error="stale")) is False
+        )
+        assert await settle(mode, store.cancel_claimed("u1", attempt=2, worker_id="w-1", error="stale")) is False
+        assert await settle(mode, store.get_entry_status("u1")) == "claimed"
         assert await settle(mode, store.cancel_task("u3", include_running=False)) is True
         assert await settle(mode, store.get_entry_status("u3")) == "cancelled"
-        assert await settle(mode, store.cancel_task("u1", include_running=True)) is True
+        assert await settle(mode, store.cancel_claimed("u1", attempt=1, worker_id="w-1", error="cancelled")) is True
         assert await settle(mode, store.get_entry_status("u1")) == "cancelled"
 
         await settle(mode, store.enqueue(QueueEntry(job_id="u4", queue="q", task_name="t", payload=b"4")))
@@ -869,6 +874,8 @@ async def test_mongodb_queue_store_unlimited_find_kill_cursors_unique_key_takeov
         assert len(find_cmds) == 1
         assert "singleBatch" not in find_cmds[0]
         assert any("getMore" in cmd for _, cmd in backend.commands)
+        assert await settle(mode, store.cancel_task("u4", include_running=True)) is True
+        assert await settle(mode, store.get_entry_status("u4")) == "cancelled"
 
         backend.find_batch_size = 1
         backend.command_errors["getMore"] = [{"ok": 0, "errmsg": "cursor fail"}]

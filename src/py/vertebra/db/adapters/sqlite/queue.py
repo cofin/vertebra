@@ -554,6 +554,31 @@ class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
             )
         return sql, (now_ms, now_ms, job_id)
 
+    def _cancel_claimed_sql(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> tuple[str, tuple[Any, ...]]:
+        now_ms = self._now_ms()
+        worker_clause = " AND worker_id = ?" if worker_id is not None else ""
+        error_clause = ", error = ?" if error is not None else ""
+        sql = (
+            f"UPDATE {self._table_name} "
+            f"SET status = 'cancelled', cancel_requested = 0, lease_until_ms = 0, "
+            f"worker_id = NULL{error_clause}, completed_at_ms = ?, updated_at_ms = ? "
+            f"WHERE task_id = ? AND attempt = ? AND status = 'claimed'{worker_clause}"
+        )
+        params: list[Any] = []
+        if error is not None:
+            params.append(error)
+        params.extend((now_ms, now_ms, job_id, attempt))
+        if worker_id is not None:
+            params.append(worker_id)
+        return sql, tuple(params)
+
     def _retry_task_ops(self, task_id: str) -> list[tuple[str, str, tuple[Any, ...]]]:
         now_ms = self._now_ms()
         update_sql = f"""
@@ -999,6 +1024,18 @@ class SyncSQLiteQueueStore(
         """Cancel a pending or scheduled task, optionally including currently running claims."""
         return bool(self._driver.execute(*self._cancel_task_sql(job_id, include_running=include_running)) > 0)
 
+    def cancel_claimed(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> bool:
+        """Cancel an active claimed task fenced by attempt and optional worker identifier."""
+        sql, params = self._cancel_claimed_sql(job_id, attempt=attempt, worker_id=worker_id, error=error)
+        return bool(self._driver.execute(sql, params) > 0)
+
     def retry_task(self, task_id: str) -> bytes | None:
         """Requeue a dead-lettered, cancelled, or expired task and return its payload bytes."""
         results = self._driver.execute_pipeline(self._retry_task_ops(task_id))
@@ -1320,6 +1357,18 @@ class AsyncSQLiteQueueStore(
     async def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
         """Cancel a pending or scheduled task, optionally including currently running claims."""
         return bool((await self._driver.execute(*self._cancel_task_sql(job_id, include_running=include_running))) > 0)
+
+    async def cancel_claimed(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> bool:
+        """Cancel an active claimed task fenced by attempt and optional worker identifier."""
+        sql, params = self._cancel_claimed_sql(job_id, attempt=attempt, worker_id=worker_id, error=error)
+        return bool((await self._driver.execute(sql, params)) > 0)
 
     async def retry_task(self, task_id: str) -> bytes | None:
         """Requeue a dead-lettered, cancelled, or expired task and return its payload bytes."""

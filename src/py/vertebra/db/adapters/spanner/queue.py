@@ -13,7 +13,9 @@ from vertebra.db.adapters.spanner._queue_sql import (
 )
 from vertebra.db.adapters.spanner._queue_sql import (
     _build_assign_worker_dml,
+    _build_cancel_claimed_dml,
     _build_cancel_dml,
+    _build_cancel_pending_dml,
     _build_claim_select,
     _build_claim_update,
     _build_cleanup_expired_unique_keys,
@@ -211,6 +213,36 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
             shard_id=self._shard_for(job_id),
             task_id=job_id,
             completed_at_ms=self._now_ms(),
+            is_pg=self._is_pg,
+        )
+
+    def _cancel_task_sql(self, job_id: str, *, include_running: bool = False) -> SqlStatement:
+        if include_running:
+            return self._interrupt_task_sql(job_id, error=None)
+        return _build_cancel_pending_dml(
+            self._table_name,
+            shard_id=self._shard_for(job_id),
+            task_id=job_id,
+            completed_at_ms=self._now_ms(),
+            is_pg=self._is_pg,
+        )
+
+    def _cancel_claimed_sql(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        worker_id: str | None = None,
+        error: str | None = None,
+    ) -> SqlStatement:
+        return _build_cancel_claimed_dml(
+            self._table_name,
+            shard_id=self._shard_for(job_id),
+            task_id=job_id,
+            attempt=attempt,
+            completed_at_ms=self._now_ms(),
+            error=error,
+            worker_id=worker_id,
             is_pg=self._is_pg,
         )
 

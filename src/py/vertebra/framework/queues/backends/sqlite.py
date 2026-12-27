@@ -148,6 +148,8 @@ class SQLiteQueueBackend(_SqlQueueBackendBase[AsyncSQLiteQueueStore, SyncSQLiteQ
     async def store_result(self, record: TaskResultRecord) -> bool:
         """Persist the serialized result payload from ``record`` onto its task row."""
         store = await self._ensure_ready()
+        if record.result is None and record.status != "completed":
+            return False
         return await store.store_result(record.task_id, _serialize_result(record.result))
 
     async def astore_result(self, record: TaskResultRecord) -> None:

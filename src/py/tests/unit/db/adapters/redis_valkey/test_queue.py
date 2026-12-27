@@ -398,6 +398,39 @@ class _ValkeyInMemoryRESPDriver:
             self.zsets[terminal_key][jid] = float(comp_ms)
             return 1
 
+        if script is resp_scripts_mod._STORE_CANCEL_CLAIMED_LUA:
+            jobs_key, claimed_key, terminal_key, exp_key = keys
+            jid, attempt, has_err, err_msg, now_ms = (
+                str(args[0]),
+                int(args[1]),
+                str(args[2]),
+                str(args[3]),
+                int(args[4]),
+            )
+            worker_id = str(args[5]) if len(args) > 5 else ""
+            raw = self.hashes[jobs_key].get(jid)
+            if not raw:
+                return 0
+            data = decode_json(raw.encode("utf-8"))
+            if data.get("status") != "claimed" or int(data["attempt"]) != attempt:
+                return 0
+            if worker_id and data.get("worker_id") != worker_id:
+                return 0
+            comp_ms = data.get("completed_at_ms") or now_ms
+            data["status"] = "cancelled"
+            data["lease_until_ms"] = 0
+            data["worker_id"] = None
+            data["cancel_requested"] = False
+            data["completed_at_ms"] = comp_ms
+            data["updated_at_ms"] = now_ms
+            if has_err == "1":
+                data["error"] = err_msg
+            self.hashes[jobs_key][jid] = encode_json(data)
+            self.zsets[claimed_key].pop(jid, None)
+            self.zsets[exp_key].pop(jid, None)
+            self.zsets[terminal_key][jid] = float(comp_ms)
+            return 1
+
         if script is resp_scripts_mod._STORE_ACQUIRE_LEASE_LUA:
             lease_key = keys[0]
             owner_id, ttl_ms = str(args[0]), int(args[1])
@@ -770,3 +803,15 @@ async def test_resp_queue_store_request_cancel_and_renew_claims(mode: Literal["s
     sync_drv = driver if isinstance(driver, _ValkeyInMemoryRESPDriver) else driver._sync
     acked_record = decode_json(sync_drv.hashes[store._jobs_key]["rc-keep"].encode("utf-8"))
     assert acked_record["cancel_requested"] is False
+
+    assert (
+        await settle(mode, store.cancel_claimed("rc-other", attempt=1, worker_id="w-1", error="wrong-owner")) is False
+    )
+    assert (
+        await settle(mode, store.cancel_claimed("rc-other", attempt=2, worker_id="w-2", error="wrong-attempt")) is False
+    )
+    assert await settle(mode, store.cancel_claimed("rc-other", attempt=1, worker_id="w-2", error="cancelled")) is True
+    cancelled_record = decode_json(sync_drv.hashes[store._jobs_key]["rc-other"].encode("utf-8"))
+    assert cancelled_record["status"] == "cancelled"
+    assert cancelled_record["worker_id"] is None
+    assert cancelled_record["error"] == "cancelled"

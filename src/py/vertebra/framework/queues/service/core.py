@@ -359,6 +359,15 @@ class QueueService:
         ctx.mark_cancelled(reason=reason)
         return True
 
+    def mark_task_claim_lost(self, task_id: str, *, reason: str | None = None) -> bool:
+        """Signal visibility claim loss on a locally executing ``TaskExecutionContext``."""
+        with self._state_lock:
+            ctx = self._running_contexts.get(task_id)
+        if ctx is None:
+            return False
+        ctx.mark_claim_lost(reason=reason)
+        return True
+
     async def cancel_task(self, task_id: str, *, include_running: bool = False) -> bool:
         """Cancel a queued task and optionally signal/cancel a locally running task."""
         return await queries.cancel_task(self, task_id, include_running=include_running)

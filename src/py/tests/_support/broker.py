@@ -419,6 +419,22 @@ class FakeRedisStreamClient:
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
         """Simulate execution of queue promotion and lease renewal scripts."""
         del numkeys
+        if "XPENDING" in script and "XACK" in script:
+            stream_key, cancel_key, group, consumer, entry_id = (
+                str(keys_and_args[0]),
+                str(keys_and_args[1]),
+                str(keys_and_args[2]),
+                str(keys_and_args[3]),
+                str(keys_and_args[4]),
+            )
+            pel_key = f"{stream_key}:{group}"
+            existing_pel = self._pel[pel_key].get(entry_id)
+            if existing_pel is None or existing_pel[0] != consumer:
+                return 0
+            self._pel[pel_key].pop(entry_id, None)
+            await self.xdel(stream_key, entry_id)
+            self._kv.pop(cancel_key, None)
+            return 1
         if "ZRANGEBYSCORE" in script:
             scheduled_key, now_ts, prefix, limit = (
                 str(keys_and_args[0]),
@@ -861,6 +877,33 @@ class InMemoryRESPQueueStoreDriver:
                 now_ms,
                 terminal_key,
                 (f"{tag}:ready:{data['queue']}", sched_key, exp_key),
+            )
+            return 1
+        if script is resp_queue_mod._STORE_CANCEL_CLAIMED_LUA:
+            jobs_key, claimed_key, terminal_key, exp_key = keys
+            jid, attempt, has_err, err_msg, now_ms = (
+                str(args[0]),
+                int(args[1]),
+                str(args[2]),
+                str(args[3]),
+                int(args[4]),
+            )
+            worker_id = str(args[5]) if len(args) > 5 else ""
+            data = self._load_job(jobs_key, jid)
+            if data is None or data.get("status") != "claimed" or int(data["attempt"]) != attempt:
+                return 0
+            if worker_id and data.get("worker_id") != worker_id:
+                return 0
+            if has_err == "1":
+                data["error"] = err_msg
+            self._mark_terminal(
+                jobs_key,
+                jid,
+                data,
+                "cancelled",
+                now_ms,
+                terminal_key,
+                (claimed_key, exp_key),
             )
             return 1
         if script is resp_queue_mod._STORE_RESERVE_IDENTITY_LUA:

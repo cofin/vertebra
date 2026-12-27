@@ -299,9 +299,26 @@ class MemoryQueueBackend:
         send_to_dlq: bool = False,
     ) -> DeadLetterEntry | None:
         """Negatively acknowledge task, routing to DLQ when exhausted or re-enqueuing for retry."""
+        _, entry = await self.nack_with_status(
+            envelope,
+            error=error,
+            delay_seconds=delay_seconds,
+            send_to_dlq=send_to_dlq,
+        )
+        return entry
+
+    async def nack_with_status(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        error: Exception | str,
+        delay_seconds: float | None = None,
+        send_to_dlq: bool = False,
+    ) -> tuple[bool, DeadLetterEntry | None]:
+        """Negatively acknowledge task and report whether the fenced claim settlement succeeded."""
         with self._lock:
             if not envelope.receipt_handle or self._in_flight.pop(envelope.receipt_handle, None) is None:
-                return None
+                return False, None
             self._cancel_requested.discard(envelope.task_id)
 
             err_type = type(error).__name__ if isinstance(error, Exception) else "TaskExecutionError"
@@ -326,7 +343,7 @@ class MemoryQueueBackend:
                     completed_at=now,
                     worker_id=None,
                 )
-                return entry
+                return True, entry
 
             retry_attempt = envelope.attempt + 1
             now = time.time()
@@ -353,7 +370,7 @@ class MemoryQueueBackend:
                 envelope=rescheduled_env,
                 metadata=dict(rescheduled_env.metadata),
             )
-            return None
+            return True, None
 
     async def promote_scheduled(self, *, now: float | None = None, batch_size: int = 100) -> int:
         """Promote due scheduled envelopes to active lanes."""
@@ -471,6 +488,26 @@ class MemoryQueueBackend:
                         return True
 
             return False
+
+    async def cancel_claimed(self, envelope: TaskEnvelope, *, error: str | None = None) -> bool:
+        """Cancel an in-flight task fenced on its active receipt handle."""
+        handle = envelope.receipt_handle
+        if not handle:
+            return False
+        with self._lock:
+            entry = self._in_flight.get(handle)
+            if entry is None or entry[0].task_id != envelope.task_id:
+                return False
+            self._in_flight.pop(handle, None)
+            self._cancel_requested.discard(envelope.task_id)
+            self._update_record(
+                envelope.task_id,
+                status="cancelled",
+                error=error,
+                completed_at=time.time(),
+                worker_id=None,
+            )
+            return True
 
     async def retry_task(self, task_id: str) -> TaskEnvelope | None:
         """Re-enqueue a dead-lettered, failed, cancelled, or expired task."""

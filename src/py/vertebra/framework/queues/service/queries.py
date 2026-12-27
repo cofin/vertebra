@@ -23,7 +23,7 @@ from vertebra.framework.queues.base import (
     TaskRecord,
     TaskResultRecord,
 )
-from vertebra.framework.queues.service import identity
+from vertebra.framework.queues.service import execution, identity
 from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
@@ -126,23 +126,53 @@ async def get_statistics(service: "QueueService", *, queue: str | None = None) -
 
 async def cancel_task(service: "QueueService", task_id: str, *, include_running: bool = False) -> bool:
     """Cancel a queued task and optionally signal/cancel a locally running task."""
-    cancelled = False
+    reason = "Cancelled via QueueService.cancel_task"
+    backend = service._backend
+    is_cancel_capable = isinstance(backend, QueueCancelTaskCapable)
+    backend_cancelled = False
+    if isinstance(backend, QueueCancelTaskCapable):
+        backend_cancelled = bool(await backend.cancel_task(task_id, include_running=include_running))
+
+    ctx: Any = None
+    running_task: Any = None
     if include_running:
         with service._state_lock:
             ctx = service._running_contexts.get(task_id)
             running_task = service._running_tasks.get(task_id)
-        if ctx is not None:
-            ctx.mark_cancelled("Cancelled via QueueService.cancel_task")
-            cancelled = True
-        if running_task is not None and not running_task.done():
-            running_task.cancel()
-            cancelled = True
 
-    if isinstance(service._backend, QueueCancelTaskCapable):
-        backend_cancelled = bool(await service._backend.cancel_task(task_id, include_running=include_running))
-        cancelled = cancelled or backend_cancelled
+    if is_cancel_capable:
+        cancelled = backend_cancelled
+        if include_running:
+            if backend_cancelled:
+                if ctx is not None:
+                    ctx.mark_cancelled(reason, backend_cancelled=True)
+                if running_task is not None and not running_task.done():
+                    running_task.cancel()
+            elif ctx is not None:
+                ctx.mark_claim_lost("Task no longer owned during QueueService.cancel_task")
+                if running_task is not None and not running_task.done():
+                    running_task.cancel()
+    else:
+        cancelled = False
+        if include_running:
+            if ctx is not None:
+                ctx.mark_cancelled(reason)
+                cancelled = True
+            if running_task is not None and not running_task.done():
+                running_task.cancel()
+                cancelled = True
 
     if cancelled:
+        if backend_cancelled:
+            await execution.persist_result(
+                service,
+                TaskResultRecord(
+                    task_id=task_id,
+                    status="cancelled",
+                    error=reason,
+                    completed_at=time.time(),
+                ),
+            )
         await identity.release_terminal_identity(service, task_id)
         await service._event_log.emit(
             task_id,
