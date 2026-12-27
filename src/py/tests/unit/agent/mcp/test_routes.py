@@ -36,6 +36,7 @@ from vertebra.agent.core.context import (
     CallerIdentity,
 )
 from vertebra.agent.core.guards import (
+    PermissionDeniedError,
     RequireRoles,
 )
 from vertebra.agent.core.identity import (
@@ -971,6 +972,184 @@ async def test_mcp_http_handler_enforces_tool_scopes_on_json_escaped_tools_call(
         resp = await handler.dispatch("POST", "/mcp", headers, escaped_body, ctx)
         assert resp.status == 403
         assert b"sensitive" not in resp.body
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.parametrize(
+    "scope_source",
+    ["policy_tool_scopes", "bindings_tool_scopes", "spec_meta", "escaped_batch_tools_call"],
+)
+@pytest.mark.parametrize("with_session", [False, True], ids=["sessionless", "with-session"])
+async def test_mcp_http_handler_enforces_tool_scopes_on_2025_03_26_batch_requests(
+    scope_source: str,
+    with_session: bool,
+) -> None:
+    """2025-03-26 JSON-RPC batch arrays enforce per-tool scopes across policy, bindings, and spec.meta."""
+    core = MCPCore()
+    tool_calls = 0
+
+    tool_meta = {"required_scopes": ("tools:secret",)} if scope_source == "spec_meta" else None
+
+    @tool(name="secret", meta=tool_meta)
+    def secret() -> str:
+        nonlocal tool_calls
+        tool_calls += 1
+        return "sensitive"
+
+    core.registry.register_tool(secret)
+
+    policy: MCPAuthPolicy | None = None
+    bindings: MCPBindingsConfig | None = None
+    if scope_source == "policy_tool_scopes":
+
+        def _verify(token: str) -> AuthenticatedPrincipal:
+            base_claims: dict[str, Any] = {
+                "sub": "alice",
+                "iss": "https://auth.example.test",
+                "aud": "https://mcp.example.test/mcp",
+                "exp": 4_102_444_800,
+            }
+            if token == "base-token":
+                return AuthenticatedPrincipal(sub="alice", scopes=("mcp:read",), claims=base_claims)
+            if token == "full-token":
+                return AuthenticatedPrincipal(
+                    sub="alice",
+                    scopes=("mcp:read", "tools:secret"),
+                    claims=base_claims,
+                )
+            raise MCPAuthError("invalid token")
+
+        policy = MCPAuthPolicy(
+            resource="https://mcp.example.test/mcp",
+            metadata=OAuthServerMetadata(
+                issuer="https://auth.example.test",
+                token_endpoint="https://auth.example.test/token",
+                grant_types=("client_credentials",),
+                auth_methods=("client_secret_basic",),
+            ),
+            verify_access=_verify,
+            scopes=("mcp:read",),
+            tool_scopes={"secret": ("tools:secret",)},
+        )
+        bindings = MCPBindingsConfig(authorization=policy)
+    elif scope_source in ("bindings_tool_scopes", "escaped_batch_tools_call"):
+        bindings = MCPBindingsConfig(tool_scopes={"secret": ("tools:secret",)})
+
+    handler = MCPHttpHandler(core, bindings=bindings)
+    try:
+        base_headers: dict[str, str] = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": "2025-03-26",
+        }
+        if with_session:
+            init_headers = dict(base_headers)
+            init_ctx: AgentContext | None = None
+            if policy is not None:
+                init_headers["Authorization"] = "Bearer full-token"
+            else:
+                init_ctx = AgentContext(identity=CallerIdentity(user_id="alice", scopes=("tools:secret",)))
+            init_body = encode_json_bytes(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "batch-test", "version": "1.0"},
+                    },
+                }
+            )
+            init_resp = await handler.dispatch("POST", "/mcp", init_headers, init_body, init_ctx, adopt_context=False)
+            assert init_resp.status == 200
+            session_id = init_resp.headers["Mcp-Session-Id"]
+            base_headers["Mcp-Session-Id"] = session_id
+
+        batch_body = encode_json_bytes(
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "secret", "arguments": {}}},
+            ]
+        )
+        if scope_source == "escaped_batch_tools_call":
+            batch_body = batch_body.replace(b'"tools/call"', rb'"tools\/call"', 1)
+            assert b"tools/call" not in batch_body
+
+        denied_headers = dict(base_headers)
+        denied_ctx: AgentContext | None
+        if policy is not None:
+            denied_headers["Authorization"] = "Bearer base-token"
+            denied_ctx = None
+        elif scope_source == "spec_meta":
+            denied_ctx = AgentContext(identity=CallerIdentity(user_id="alice", scopes=()))
+        else:
+            denied_ctx = None
+
+        denied_resp = await handler.dispatch(
+            "POST", "/mcp", denied_headers, batch_body, denied_ctx, adopt_context=False
+        )
+        assert denied_resp.status == 403
+        assert "insufficient_scope" in denied_resp.headers.get("WWW-Authenticate", "")
+        assert "tools:secret" in denied_resp.headers.get("WWW-Authenticate", "")
+        assert b"sensitive" not in denied_resp.body
+        assert tool_calls == 0
+
+        allowed_headers = dict(base_headers)
+        allowed_ctx: AgentContext | None
+        if policy is not None:
+            allowed_headers["Authorization"] = "Bearer full-token"
+            allowed_ctx = None
+        else:
+            allowed_ctx = AgentContext(identity=CallerIdentity(user_id="alice", scopes=("tools:secret",)))
+
+        allowed_resp = await handler.dispatch(
+            "POST", "/mcp", allowed_headers, batch_body, allowed_ctx, adopt_context=False
+        )
+        assert allowed_resp.status == 200
+        results = decode_json(allowed_resp.body)
+        assert isinstance(results, list)
+        by_id = {entry["id"]: entry for entry in results}
+        assert by_id[2]["result"]["content"][0]["text"] == "sensitive"
+        assert tool_calls == 1
+    finally:
+        await core.aclose()
+
+
+async def test_mcp_http_handler_translates_batch_permission_scope_error_to_step_up() -> None:
+    """A runtime Missing required scopes error inside a 2025-03-26 batch translates to HTTP 403 step-up."""
+    core = MCPCore()
+
+    def _dynamic_scope_guard(context: AgentContext) -> bool:
+        if "tools:elevated" not in context.identity.scopes:
+            raise PermissionDeniedError("Missing required scopes: ['tools:elevated']")
+        return True
+
+    @tool(name="elevated", guards=(_dynamic_scope_guard,))
+    def elevated() -> str:
+        return "top-secret"
+
+    core.registry.register_tool(elevated)
+    handler = MCPHttpHandler(core)
+    try:
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": "2025-03-26",
+        }
+        batch_body = encode_json_bytes(
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "elevated", "arguments": {}}},
+            ]
+        )
+        ctx = AgentContext(identity=CallerIdentity(user_id="alice", scopes=()))
+        resp = await handler.dispatch("POST", "/mcp", headers, batch_body, ctx, adopt_context=False)
+        assert resp.status == 403
+        assert "insufficient_scope" in resp.headers.get("WWW-Authenticate", "")
+        assert "tools:elevated" in resp.headers.get("WWW-Authenticate", "")
+        assert b"top-secret" not in resp.body
     finally:
         await core.aclose()
 
