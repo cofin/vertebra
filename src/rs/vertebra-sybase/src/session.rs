@@ -414,7 +414,7 @@ mod tests {
     use std::path::Path;
 
     use rsa::pkcs1::EncodeRsaPublicKey;
-    use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+    use rsa::{PrivateKey, PublicKey};
     use sha1::Sha1;
     use tokio::net::TcpListener;
 
@@ -588,9 +588,9 @@ mod tests {
 
     #[tokio::test]
     async fn encrypt4_login_sends_31_32_34_in_order_and_opens_session() {
-        let mut rng = rsa::rand_core::OsRng;
-        let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa key");
-        let pub_key = RsaPublicKey::from(&priv_key);
+        let mut rng = getrandom::SysRng;
+        let priv_key = PrivateKey::new(&mut rng, 2048).expect("rsa key");
+        let pub_key = PublicKey::from(&priv_key);
         let pem = pub_key
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .expect("pem")
@@ -645,7 +645,7 @@ mod tests {
                     let SybaseCellValue::Bytes(ct) = &vals[0] else {
                         panic!("expected bytes");
                     };
-                    let pt = priv_key.decrypt(Oaep::new::<Sha1>(), ct).expect("decrypt");
+                    let pt = priv_key.oaep_decrypt::<Sha1>(ct).expect("decrypt");
                     let mut expected = expected_nonce.clone();
                     expected.extend_from_slice(b"MyPass42");
                     assert_eq!(pt, expected);

@@ -2,8 +2,8 @@
 //! `mysql_native_password` authentication scrambles, RSA OAEP encryption, and SQL placeholder
 //! normalization.
 
+use rsa::PublicKey;
 use rsa::pkcs8::DecodePublicKey;
-use rsa::{Oaep, RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
@@ -284,12 +284,11 @@ pub fn encrypt_caching_sha2_rsa(
         *byte ^= nonce_slice[idx % nonce_slice.len()];
     }
 
-    let pub_key = RsaPublicKey::from_public_key_pem(public_key_pem.trim()).map_err(|e| {
+    let pub_key = PublicKey::from_public_key_pem(public_key_pem.trim()).map_err(|e| {
         MySQLError::connection(format!("Invalid MySQL server RSA public key PEM: {e}"))
     })?;
-    let mut rng = rsa::rand_core::OsRng;
     pub_key
-        .encrypt(&mut rng, Oaep::new::<Sha1>(), &plain)
+        .oaep_encrypt::<Sha1>(&plain)
         .map_err(|e| MySQLError::connection(format!("RSA-OAEP-SHA1 encryption failed: {e}")))
 }
 
@@ -571,7 +570,7 @@ fn strip_leading_sql_comments(mut sql: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use rsa::pkcs8::{EncodePublicKey, LineEnding};
 
     use super::*;
@@ -631,13 +630,13 @@ mod tests {
             nonce
         ));
 
-        let mut rng = rsa::rand_core::OsRng;
-        let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
-        let pub_pem = RsaPublicKey::from(&priv_key)
+        let mut rng = getrandom::SysRng;
+        let priv_key = PrivateKey::new(&mut rng, 2048).unwrap();
+        let pub_pem = PublicKey::from(&priv_key)
             .to_public_key_pem(LineEnding::LF)
             .unwrap();
         let cipher = encrypt_caching_sha2_rsa(password, nonce, &pub_pem).unwrap();
-        let mut decrypted = priv_key.decrypt(Oaep::new::<Sha1>(), &cipher).unwrap();
+        let mut decrypted = priv_key.oaep_decrypt::<Sha1>(&cipher).unwrap();
         for (idx, byte) in decrypted.iter_mut().enumerate() {
             *byte ^= nonce[idx % nonce.len()];
         }

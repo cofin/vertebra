@@ -1,7 +1,6 @@
 //! Sybase TDS 5.0 ENCRYPT4 RSA-OAEP-SHA1 password encryption exchange.
 
-use rsa::Oaep;
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use rsa::pkcs1::DecodeRsaPublicKey;
 use sha1::Sha1;
 
@@ -107,7 +106,7 @@ pub fn parse_encrypt4_params(values: &[SybaseCellValue]) -> Result<Encrypt4Chall
 
 /// Parse a PKCS#1 RSA public key PEM (`-----BEGIN RSA PUBLIC KEY-----`), trimming trailing NULs
 /// and whitespace. PKCS#8 keys are rejected with [`SybaseError::auth`].
-pub fn parse_rsa_public_key(pem: &[u8]) -> Result<RsaPublicKey, SybaseError> {
+pub fn parse_rsa_public_key(pem: &[u8]) -> Result<PublicKey, SybaseError> {
     let trimmed_bytes = pem.trim_ascii_end();
     let without_nuls = match trimmed_bytes
         .iter()
@@ -119,7 +118,7 @@ pub fn parse_rsa_public_key(pem: &[u8]) -> Result<RsaPublicKey, SybaseError> {
     let pem_str = std::str::from_utf8(without_nuls)
         .map_err(|e| SybaseError::auth(format!("invalid UTF-8 in Sybase RSA public key PEM: {e}")))?
         .trim();
-    RsaPublicKey::from_pkcs1_pem(pem_str).map_err(|e| {
+    PublicKey::from_pkcs1_pem(pem_str).map_err(|e| {
         SybaseError::auth(format!(
             "invalid Sybase PKCS#1 RSA public key PEM (PKCS#1 required): {e}"
         ))
@@ -128,18 +127,13 @@ pub fn parse_rsa_public_key(pem: &[u8]) -> Result<RsaPublicKey, SybaseError> {
 
 /// Encrypt `nonce || secret` with RSA-OAEP-SHA1 (empty label) and zero the temporary plaintext
 /// buffer before dropping it.
-pub fn rsa_encrypt(
-    key: &RsaPublicKey,
-    nonce: &[u8],
-    secret: &[u8],
-) -> Result<Vec<u8>, SybaseError> {
+pub fn rsa_encrypt(key: &PublicKey, nonce: &[u8], secret: &[u8]) -> Result<Vec<u8>, SybaseError> {
     let mut plaintext = Vec::with_capacity(nonce.len() + secret.len());
     plaintext.extend_from_slice(nonce);
     plaintext.extend_from_slice(secret);
 
-    let mut rng = rsa::rand_core::OsRng;
     let encrypted = key
-        .encrypt(&mut rng, Oaep::new::<Sha1>(), &plaintext)
+        .oaep_encrypt::<Sha1>(&plaintext)
         .map_err(|e| SybaseError::auth(format!("Sybase RSA-OAEP-SHA1 encryption failed: {e}")));
 
     plaintext.fill(0);
@@ -226,7 +220,7 @@ pub fn encode_encrypt4_reply(
 
 #[cfg(test)]
 mod tests {
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use rsa::pkcs1::EncodeRsaPublicKey;
     use rsa::pkcs8::EncodePublicKey;
 
@@ -235,10 +229,10 @@ mod tests {
     use crate::tds::packet::{PacketType, write_tds_message};
     use crate::tds::tokens::{TdsToken, TokenStreamReader};
 
-    fn ephemeral_keypair() -> (RsaPrivateKey, RsaPublicKey, String) {
-        let mut rng = rsa::rand_core::OsRng;
-        let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("2048-bit RSA key");
-        let pub_key = RsaPublicKey::from(&priv_key);
+    fn ephemeral_keypair() -> (PrivateKey, PublicKey, String) {
+        let mut rng = getrandom::SysRng;
+        let priv_key = PrivateKey::new(&mut rng, 2048).expect("2048-bit RSA key");
+        let pub_key = PublicKey::from(&priv_key);
         let pem = pub_key
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .expect("PKCS#1 PEM");
@@ -283,7 +277,7 @@ mod tests {
         let SybaseCellValue::Bytes(ct1) = &p1[0] else {
             panic!("expected ciphertext bytes");
         };
-        let pt1 = priv_key.decrypt(Oaep::new::<Sha1>(), ct1).unwrap();
+        let pt1 = priv_key.oaep_decrypt::<Sha1>(ct1).unwrap();
         let mut expected_pwd = nonce.clone();
         expected_pwd.extend_from_slice(b"SybSecret!42");
         assert_eq!(pt1, expected_pwd);
@@ -307,7 +301,7 @@ mod tests {
         let SybaseCellValue::Bytes(ct2) = &p2[1] else {
             panic!("expected remote ciphertext bytes");
         };
-        let pt2 = priv_key.decrypt(Oaep::new::<Sha1>(), ct2).unwrap();
+        let pt2 = priv_key.oaep_decrypt::<Sha1>(ct2).unwrap();
         assert_eq!(pt2, expected_pwd);
 
         // Block 3: SYMKEY (34)
@@ -328,7 +322,7 @@ mod tests {
         let SybaseCellValue::Bytes(ct3) = &p3[0] else {
             panic!("expected symkey ciphertext bytes");
         };
-        let pt3 = priv_key.decrypt(Oaep::new::<Sha1>(), ct3).unwrap();
+        let pt3 = priv_key.oaep_decrypt::<Sha1>(ct3).unwrap();
         assert_eq!(pt3.len(), nonce.len() + SESSION_KEY_LEN);
         assert_eq!(&pt3[..nonce.len()], nonce.as_slice());
     }
