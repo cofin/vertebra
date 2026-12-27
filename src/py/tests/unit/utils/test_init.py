@@ -142,8 +142,17 @@ def test_root_lazy_exports_resolve_all_and_surface_server_hint(monkeypatch: pyte
                 "vertebra.utils.concurrency._tasks",
             ),
         ),
+        (
+            "import vertebra.storage",
+            (
+                "vertebra.storage._async",
+                "vertebra.storage._sync",
+                "vertebra.storage.arrow",
+                "vertebra.storage.config",
+            ),
+        ),
     ],
-    ids=["module-loader", "utils-concurrency"],
+    ids=["module-loader", "utils-concurrency", "storage"],
 )
 def test_utils_imports_remain_lazy(import_stmt: str, forbidden_modules: tuple[str, ...]) -> None:
     """Verify module_loader and utils.concurrency defer heavy modules until first use."""

@@ -1,6 +1,6 @@
 # Migration Guide (0.6 to 0.10)
 
-This guide covers the breaking changes between Vertebra `0.6` and `0.10`, organized by release window, with before-and-after code examples and a verification checklist.
+This guide covers the breaking changes between Vertebra `0.6` and `0.10`, organized by release window, with before-and-after code examples and a verification checklist. For `0.13` breaking changes (including moving DI to `vertebra.di` and requiring explicit `sync_to_thread` on non-class synchronous providers), see the [Changelog](../changelog/index.md#0130).
 
 ## Upgrading from 0.6 to 0.8
 

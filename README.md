@@ -18,7 +18,7 @@ Vertebra supports Python 3.12 to 3.15, including free-threaded builds (`3.14t` a
 | Package | Dependencies | What it includes |
 | --- | --- | --- |
 | **`vertebra-server`** | `vertebra-core`, `click` | HTTP/1.1, HTTP/2, HTTP/3, TLS, WebSocket, SSE, and gRPC server, `Vertebra` framework, ASGI/WSGI/RSGI hosting, MCP/A2A/ACP agent runtime, `vertebra.build`, and the `vtb` CLI. |
-| **`vertebra-core`** | `msgspec` | Shared runtime, outbound HTTP client, cloud IAM token caches, DB-API 2.0, cloud database dialers, SQLAlchemy dialects, SQLSpec and Advanced Alchemy adapters, and `vertebra.storage` APIs. No server or CLI. |
+| **`vertebra-core`** | `msgspec` | Shared runtime, standalone dependency injection (`vertebra.di`), outbound HTTP client, cloud IAM token caches, DB-API 2.0, cloud database dialers, SQLAlchemy dialects, SQLSpec and Advanced Alchemy adapters, and `vertebra.storage` APIs. No server or CLI. |
 | **Companion packages** | `vertebra-core` | 14 standalone database and cache packages covering 15 engines (no system C client libraries), `vertebra-storage` for object storage, and `vertebra-bundler` for asset bundling and QuickJS SSR. |
 
 ## Install

@@ -3,6 +3,7 @@
 import asyncio
 import contextvars
 import inspect
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -2150,11 +2151,13 @@ async def test_sync_generator_teardown_uses_dedicated_executor_and_copies_contex
     var: contextvars.ContextVar[str] = contextvars.ContextVar("dedicated_exec_var", default="before")
     outer_token = var.set("before")
     pool_worker_tids: list[int] = []
+    enter_tids: list[int] = []
     teardown_tids: list[int] = []
     blocker_started = threading.Event()
     release_blocker = threading.Event()
 
     def make_gen() -> Generator[str, None, None]:
+        enter_tids.append(threading.get_ident())
         var.set("from-gen")
         try:
             yield "resource"
@@ -2185,7 +2188,8 @@ async def test_sync_generator_teardown_uses_dedicated_executor_and_copies_contex
         assert await asyncio.to_thread(blocker_started.wait, 2.0)
 
         await asyncio.wait_for(ctx.aclose(), timeout=2.0)
-        assert len(teardown_tids) == 1
+        assert len(enter_tids) == 1
+        assert teardown_tids == enter_tids
         assert teardown_tids[0] not in pool_worker_tids
     finally:
         release_blocker.set()
@@ -2367,3 +2371,70 @@ async def test_sync_generator_teardown_clears_running_provider_slot() -> None:
                 await req_ctx.solve("bad")
             assert await req_ctx.solve("good") == "ok"
     assert seen_teardown == ["helped"]
+
+
+@pytest.mark.parametrize("close_sync", [False, True], ids=["async-close", "sync-close"])
+async def test_sync_generator_async_preserves_thread_affinity_and_contextvar_resets(close_sync: bool) -> None:
+    """Async-entered sync generators share one worker thread across enter/exit and propagate ContextVar resets."""
+    unset_var: contextvars.ContextVar[str] = contextvars.ContextVar("di_unset_var")
+    preset_var: contextvars.ContextVar[str] = contextvars.ContextVar("di_preset_var")
+    after_var: contextvars.ContextVar[str] = contextvars.ContextVar("di_after_var", default="init")
+    nested_var: contextvars.ContextVar[str] = contextvars.ContextVar("di_nested_var")
+    preset_token = preset_var.set("outer")
+    after_token = after_var.set("init")
+    tids: list[int] = []
+
+    def make_db() -> Generator[sqlite3.Connection, None, None]:
+        tids.append(threading.get_ident())
+        conn = sqlite3.connect(":memory:")
+        tok_unset = unset_var.set("set-in-gen")
+        tok_preset = preset_var.set("inner")
+        tok_nested = nested_var.set("level-1")
+        try:
+            yield conn
+        finally:
+            tids.append(threading.get_ident())
+            conn.close()
+            unset_var.reset(tok_unset)
+            preset_var.reset(tok_preset)
+            nested_var.reset(tok_nested)
+            after_var.set("cleaned")
+
+    def make_child(db: NamedDependency[sqlite3.Connection]) -> Generator[int, None, None]:
+        _ = db
+        tok = nested_var.set("level-2")
+        try:
+            yield 1
+        finally:
+            nested_var.reset(tok)
+
+    registry = DIRegistry(
+        "affinity_and_ctxvars",
+        [
+            Provider(make_db, key="db", scope="request"),
+            Provider(make_child, key="child", scope="request"),
+        ],
+        scopes=("request",),
+    ).freeze()
+    try:
+        ctx = DIContext(registry, "request")
+        ctx.__enter__()
+        assert await ctx.solve("child") == 1
+        assert unset_var.get() == "set-in-gen"
+        assert preset_var.get() == "inner"
+        assert nested_var.get() == "level-2"
+        if close_sync:
+            ctx.close()
+        else:
+            await ctx.aclose()
+        assert len(tids) == 2
+        assert tids[0] == tids[1]
+        with pytest.raises(LookupError):
+            unset_var.get()
+        with pytest.raises(LookupError):
+            nested_var.get()
+        assert preset_var.get() == "outer"
+        assert after_var.get() == "cleaned"
+    finally:
+        preset_var.reset(preset_token)
+        after_var.reset(after_token)

@@ -1343,15 +1343,22 @@ class DIContext:
                 def _enter() -> tuple[Generator[Any, Any, Any], Any]:
                     return gen_ctx.run(_run_enter)
 
-                entering = loop.run_in_executor(None, _enter)
+                executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vertebra-sync-generator")
+                entering = loop.run_in_executor(executor, _enter)
                 cancellation = await _wait_until_done(entering)
                 if cancellation is not None:
                     if entering.exception() is None:
                         gen, _ = entering.result()
-                        await _exit_sync_generator_dedicated(gen, gen_ctx, cancellation)
+                        await _exit_sync_generator_dedicated(gen, gen_ctx, cancellation, executor=executor)
+                    else:
+                        executor.shutdown(wait=False)
                     _reraise(cancellation)
-                gen, value = entering.result()
-                _copy_context_variables(gen_ctx)
+                try:
+                    gen, value = entering.result()
+                except BaseException:
+                    executor.shutdown(wait=False)
+                    raise
+                enter_tokens = _copy_context_variables(gen_ctx)
                 try:
                     owner._append_teardown(
                         _TeardownEntry(
@@ -1360,10 +1367,14 @@ class DIContext:
                             sync_to_thread=True,
                             context=gen_ctx,
                             provider=provider,
+                            executor=executor,
+                            context_tokens=enter_tokens or None,
                         )
                     )
                 except DIContextClosedError:
-                    cleanup_err, _ = await _exit_sync_generator_dedicated(gen, gen_ctx, None)
+                    before_exit = gen_ctx.copy()
+                    cleanup_err, _ = await _exit_sync_generator_dedicated(gen, gen_ctx, None, executor=executor)
+                    _restore_context_variables_after_exit(before_exit, gen_ctx, enter_tokens)
                     if cleanup_err is not None and not isinstance(cleanup_err, asyncio.CancelledError):
                         _add_teardown_note(cleanup_err, provider, "its DIContext closed while being invoked")
                         raise cleanup_err from None
@@ -1453,7 +1464,17 @@ class DIContext:
                         DIScopeError("Cannot close async generator provider synchronously; use aclose() or async with")
                     )
                     continue
-                if entry.context is not None:
+                if entry.executor is not None and entry.context is not None:
+                    entry.context.run(_copy_context_variables, contextvars.copy_context())
+                    before_exit = entry.context.copy()
+                    try:
+                        step_err = entry.executor.submit(
+                            entry.context.run, _step_sync_teardown, entry.generator, exc
+                        ).result()
+                    finally:
+                        entry.executor.shutdown(wait=False)
+                    _restore_context_variables_after_exit(before_exit, entry.context, entry.context_tokens)
+                elif entry.context is not None:
                     step_err = entry.context.run(_step_sync_teardown, entry.generator, exc)
                 else:
                     step_err = _step_sync_teardown(entry.generator, exc)
@@ -1499,9 +1520,11 @@ class DIContext:
                     step_err, cancel_err = await _await_shielded(_step_async_teardown(entry.generator, active_exc))
                 elif entry.sync_to_thread and entry.context is not None:
                     entry.context.run(_copy_context_variables, contextvars.copy_context())
+                    before_exit = entry.context.copy()
                     step_err, cancel_err = await _exit_sync_generator_dedicated(
-                        entry.generator, entry.context, active_exc
+                        entry.generator, entry.context, active_exc, executor=entry.executor
                     )
+                    _restore_context_variables_after_exit(before_exit, entry.context, entry.context_tokens)
                 elif entry.context is not None:
                     step_err = entry.context.run(_step_sync_teardown, entry.generator, active_exc)
                     cancel_err = None
@@ -1572,6 +1595,8 @@ class _TeardownEntry(msgspec.Struct, frozen=True):
     sync_to_thread: bool = False
     context: contextvars.Context | None = None
     provider: Provider | None = None
+    executor: ThreadPoolExecutor | None = None
+    context_tokens: dict[contextvars.ContextVar[Any], contextvars.Token[Any]] | None = None
 
 
 class _ProviderCell:
@@ -1686,11 +1711,32 @@ class _ProviderCell:
                 waiter_loop.call_soon_threadsafe(waiter_event.set)
 
 
-def _copy_context_variables(source: contextvars.Context) -> None:
-    """Copy updated ``ContextVar`` entries from ``source`` into the current context."""
+def _copy_context_variables(
+    source: contextvars.Context,
+) -> dict[contextvars.ContextVar[Any], contextvars.Token[Any]]:
+    """Copy updated ``ContextVar`` entries from ``source`` into the current context and return their tokens."""
+    tokens: dict[contextvars.ContextVar[Any], contextvars.Token[Any]] = {}
     for var, value in source.items():
         if var.get(Empty) is not value:
+            tokens[var] = var.set(value)
+    return tokens
+
+
+def _restore_context_variables_after_exit(
+    before: contextvars.Context,
+    after: contextvars.Context,
+    enter_tokens: Mapping[contextvars.ContextVar[Any], contextvars.Token[Any]] | None,
+) -> None:
+    """Propagate ``ContextVar`` updates and ``reset()`` removals from teardown back to the caller context."""
+    for var, value in after.items():
+        if before.get(var, Empty) is not value and var.get(Empty) is not value:
             var.set(value)
+    if not enter_tokens:
+        return
+    for var, token in enter_tokens.items():
+        if var in before and var not in after:
+            with contextlib.suppress(ValueError):
+                var.reset(token)
 
 
 def _add_teardown_note(
@@ -1753,16 +1799,22 @@ async def _exit_sync_generator_dedicated(
     gen: Generator[Any, Any, Any],
     gen_ctx: contextvars.Context,
     active_exc: BaseException | None,
+    *,
+    executor: ThreadPoolExecutor | None = None,
 ) -> tuple[BaseException | None, asyncio.CancelledError | None]:
-    """Tear down a sync generator on a dedicated single-thread executor to avoid pool starvation deadlocks."""
-    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vertebra-sync-generator-cleanup")
+    """Tear down a sync generator on its dedicated single-thread executor and shut that executor down."""
+    active_executor = (
+        executor
+        if executor is not None
+        else ThreadPoolExecutor(max_workers=1, thread_name_prefix="vertebra-sync-generator")
+    )
     loop = asyncio.get_running_loop()
 
     def _exit() -> BaseException | None:
         return gen_ctx.run(_step_sync_teardown, gen, active_exc)
 
-    exiting = loop.run_in_executor(executor, _exit)
-    executor.shutdown(wait=False)
+    exiting = loop.run_in_executor(active_executor, _exit)
+    active_executor.shutdown(wait=False)
     cancellation = await _wait_until_done(exiting)
     return exiting.result(), cancellation
 

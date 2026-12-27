@@ -4,7 +4,7 @@ Vertebra includes scoped dependency injection, native HTTP middleware with ingre
 
 ## Dependency Injection
 
-Register dependencies on an app, router, controller, route, or procedure using `Provider` or the `@provide` decorator. Providers can be plain functions, classes, or sync and async generators. Declare injected handler parameters explicitly with `NamedDependency[T]` (matched by parameter name) or `TypeDependency[T]` (matched by type annotation):
+Register dependencies on an app, router, controller, route, or procedure using `Provider` or the `@provide` decorator. The dependency injection module lives in `vertebra.di` inside `vertebra-core`, so you can also use `Provider`, `DIRegistry`, and `DIContext` in scripts and workers without `vertebra-server`. Providers can be plain functions, classes, or sync and async generators. Pass `sync_to_thread=True` or `sync_to_thread=False` explicitly on non-class synchronous callables, and omit it on classes, async functions, and generators. Declare injected handler parameters explicitly with `NamedDependency[T]` (matched by parameter name) or `TypeDependency[T]` (matched by type annotation):
 
 ```python
 from vertebra import (
@@ -31,7 +31,7 @@ def provide_settings() -> ServiceSettings:
     return ServiceSettings(region="us-east")
 
 
-@provide(scope="app")
+@provide(scope="app", sync_to_thread=False)
 def provide_formatter() -> RegionFormatter:
     return RegionFormatter()
 
@@ -47,7 +47,7 @@ async def status(
 app = Vertebra(
     route_handlers=[status],
     dependencies={
-        "settings": Provider(provide_settings, scope="app"),
+        "settings": Provider(provide_settings, scope="app", sync_to_thread=False),
         RegionFormatter: provide_formatter,
     },
 )

@@ -115,16 +115,19 @@ app = Vertebra(route_handlers=[api])
 
 ## Parameters, Request Bodies, and Dependency Injection
 
-Replace `Provide(fn, use_cache=...)` with `Provider(fn, scope=...)` (`"request"`,
-`"handler"`, or `"app"`). Never call `provide(fn, ...)` with a callable as its
+Replace `Provide(fn, use_cache=...)` with `Provider(fn, scope=..., sync_to_thread=...)`
+(`"request"`, `"handler"`, or `"app"`). Non-class synchronous functions require an
+explicit `sync_to_thread` boolean, matching Litestar 3.0; omit it for classes,
+async functions, and generators. Never call `provide(fn, ...)` with a callable as its
 first argument: `@provide(scope=...)` is a decorator factory that wraps a
-provider function.
+provider function. Import `vertebra.di` directly when using dependency injection in
+`vertebra-core` without `vertebra-server`.
 
 | Litestar | Vertebra | Notes |
 | --- | --- | --- |
-| `Provide(fn)` / `Provide(fn, use_cache=False)` | `Provider(fn, scope="handler")` | Resolved per invocation (Litestar default) |
-| `Provide(fn, use_cache=True)` | `Provider(fn, scope="request")` | Cached once per request; use `scope="app"` for singletons |
-| Decorator provider | `@provide(scope="request")` | Returns a `Provider` wrapping the decorated callable |
+| `Provide(fn)` / `Provide(fn, use_cache=False)` | `Provider(fn, scope="handler", sync_to_thread=False)` | Resolved per invocation (Litestar default) |
+| `Provide(fn, use_cache=True)` | `Provider(fn, scope="request", sync_to_thread=False)` | Cached once per request; use `scope="app"` for singletons |
+| Decorator provider | `@provide(scope="request", sync_to_thread=False)` | Returns a `Provider` wrapping the decorated callable |
 | `Parameter(query="q")` | `QueryParameter` / `FromQuery[T]` | Explicit location-specific parameter extractor |
 | `Parameter(header="x-id")` | `HeaderParameter` / `FromHeader[T]` | Reads request headers explicitly |
 | `Parameter(cookie="sid")` | `CookieParameter` / `FromCookie[T]` | Reads request cookies explicitly |
@@ -176,14 +179,14 @@ from vertebra import (
 )
 
 
-@provide(scope="request")
+@provide(scope="request", sync_to_thread=False)
 def get_repo() -> dict[str, str]:
     return {"mode": "live"}
 
 
 @get(
     "/search",
-    dependencies={"repo": Provider(lambda: {"mode": "live"}, scope="request")},
+    dependencies={"repo": Provider(lambda: {"mode": "live"}, scope="request", sync_to_thread=False)},
 )
 async def search(
     repo: NamedDependency[dict[str, str]],
