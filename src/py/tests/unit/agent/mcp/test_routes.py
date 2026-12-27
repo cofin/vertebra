@@ -4,7 +4,7 @@ import asyncio
 import io
 import json
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -31,9 +31,11 @@ from tests._support.http import init_mcp_session, stateless_mcp_request
 from tests.unit.agent._sse import generator_stream
 from tests.unit.extensions.django._isolation import ensure_django_configured
 from vertebra._vertebra import Request as NativeRequest
+from vertebra._vertebra import WsgiEnviron
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
+    LoweredHeaders,
 )
 from vertebra.agent.core.guards import (
     PermissionDeniedError,
@@ -1150,6 +1152,214 @@ async def test_mcp_http_handler_translates_batch_permission_scope_error_to_step_
         assert "insufficient_scope" in resp.headers.get("WWW-Authenticate", "")
         assert "tools:elevated" in resp.headers.get("WWW-Authenticate", "")
         assert b"top-secret" not in resp.body
+    finally:
+        await core.aclose()
+
+
+class _MultiItemsHeaders(Mapping[str, str]):
+    """Minimal Mapping exposing duplicate headers via ``multi_items()``."""
+
+    def __init__(self, pairs: list[tuple[str, str]]) -> None:
+        self._pairs = pairs
+        self._dict = dict(pairs)
+
+    def __getitem__(self, key: str) -> str:
+        return self._dict[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._dict)
+
+    def __len__(self) -> int:
+        return len(self._dict)
+
+    def multi_items(self) -> list[tuple[str, str]]:
+        return list(self._pairs)
+
+
+class _DuplicateItemsHeaders:
+    """Minimal header bag exposing duplicate pairs via ``items()`` without ``multi_items()``."""
+
+    def __init__(self, pairs: list[tuple[str, str]]) -> None:
+        self._pairs = pairs
+
+    def items(self) -> list[tuple[str, str]]:
+        return list(self._pairs)
+
+
+@pytest.mark.parametrize(
+    "surface",
+    [
+        "dispatch",
+        "asgi",
+        "starlette",
+        "starlette_multi_items",
+        "flask_view_multi_items",
+        "flask_view_items",
+        "wsgi_environ",
+        "wsgi_dict_comma_host",
+        "mount_post",
+        "mount_options",
+    ],
+)
+async def test_mcp_duplicate_host_with_default_allowed_hosts_returns_403_and_never_skips_auth(
+    surface: str,
+) -> None:
+    """Duplicate Host headers with allowed_hosts=() return 403 immediately across all MCP HTTP surfaces."""
+    bindings = _build_test_bindings()
+    bindings = MCPBindingsConfig(
+        server_card=bindings.server_card,
+        authorization=bindings.authorization,
+        tool_scopes={"secret": ("tools:secret",)},
+    )
+    core = MCPCore(
+        config=MCPConfig(
+            server_name="example.test/bound-mcp",
+            server_version="1.0.0",
+            allowed_hosts=(),
+        )
+    )
+    tool_calls = 0
+
+    @tool(name="secret")
+    def secret() -> str:
+        nonlocal tool_calls
+        tool_calls += 1
+        return "sensitive"
+
+    core.registry.register_tool(secret)
+    body = encode_json_bytes(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "secret", "arguments": {}}}
+    )
+    raw_pairs: list[tuple[bytes, bytes]] = [
+        (b"host", b"good.example.test"),
+        (b"host", b"evil.example.test"),
+        (b"content-type", b"application/json"),
+        (b"accept", b"application/json, text/event-stream"),
+        (b"mcp-protocol-version", b"2025-11-25"),
+    ]
+
+    try:
+        if surface == "dispatch":
+            handler = MCPHttpHandler(core, bindings=bindings)
+            headers = LoweredHeaders.from_pairs(
+                [(k.decode("latin-1"), v.decode("latin-1")) for k, v in raw_pairs],
+                lowered=True,
+            )
+            resp = await handler.dispatch("POST", "/mcp", headers, body, None, adopt_context=False)
+            status, payload = resp.status, resp.body
+        elif surface == "asgi":
+            asgi_app = AsgiMCPApp(core, bindings=bindings)
+            scope: dict[str, Any] = {"type": "http", "method": "POST", "path": "/mcp", "headers": raw_pairs}
+
+            async def _receive_asgi() -> dict[str, Any]:
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            sent: list[dict[str, Any]] = []
+
+            async def _send_asgi(message: dict[str, Any]) -> None:
+                sent.append(message)
+
+            await asgi_app(scope, _receive_asgi, _send_asgi)
+            status = sent[0]["status"]
+            payload = b"".join(msg.get("body", b"") for msg in sent if msg.get("type") == "http.response.body")
+        elif surface == "starlette":
+            asgi_app = AsgiMCPApp(core, bindings=bindings)
+            scope = {"type": "http", "method": "POST", "path": "/mcp", "headers": raw_pairs}
+
+            async def _receive_starlette() -> dict[str, Any]:
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            st_resp = await asgi_app.handle_starlette_request(StarletteRequest(scope, _receive_starlette))
+            status, payload = st_resp.status_code, bytes(st_resp.body)
+        elif surface == "starlette_multi_items":
+            asgi_app = AsgiMCPApp(core, bindings=bindings)
+            str_pairs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in raw_pairs]
+
+            async def _fake_body() -> bytes:
+                return body
+
+            fake_starlette_req = SimpleNamespace(
+                method="POST",
+                url=SimpleNamespace(path="/mcp"),
+                scope={},
+                headers=_MultiItemsHeaders(str_pairs),
+                body=_fake_body,
+            )
+            st_resp = await asgi_app.handle_starlette_request(fake_starlette_req)
+            status, payload = st_resp.status_code, bytes(st_resp.body)
+        elif surface in ("flask_view_multi_items", "flask_view_items"):
+            wsgi_app = WsgiMCPApp(core, bindings=bindings)
+            str_pairs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in raw_pairs]
+            fake_headers: Any = (
+                _MultiItemsHeaders(str_pairs)
+                if surface == "flask_view_multi_items"
+                else _DuplicateItemsHeaders(str_pairs)
+            )
+            fake_flask_req = SimpleNamespace(
+                method="POST",
+                path="/mcp",
+                headers=fake_headers,
+                body=body,
+            )
+            flask_res = await run_sync(lambda: wsgi_app.handle_flask_view(fake_flask_req))
+            assert isinstance(flask_res, tuple)
+            flask_payload, flask_status, _flask_hdrs = flask_res
+            assert isinstance(flask_payload, bytes)
+            status, payload = int(flask_status), flask_payload
+        elif surface == "wsgi_environ":
+            wsgi_app = WsgiMCPApp(core, bindings=bindings)
+            environ = WsgiEnviron.from_parts(
+                method="POST",
+                path="/mcp",
+                headers=raw_pairs,
+                body=body,
+            )
+            captured: dict[str, Any] = {}
+
+            def _start(status_line: str, _hdrs: list[tuple[str, str]]) -> None:
+                captured["status"] = int(status_line.split(" ", 1)[0])
+
+            payload = b"".join(await run_sync(lambda: list(wsgi_app(environ, _start))))
+            status = captured["status"]
+        elif surface == "wsgi_dict_comma_host":
+            wsgi_app = WsgiMCPApp(core, bindings=bindings)
+            dict_environ: dict[str, Any] = {
+                "REQUEST_METHOD": "POST",
+                "PATH_INFO": "/mcp",
+                "CONTENT_TYPE": "application/json",
+                "HTTP_HOST": "good.example.test, evil.example.test",
+                "HTTP_ACCEPT": "application/json, text/event-stream",
+                "HTTP_MCP_PROTOCOL_VERSION": "2025-11-25",
+                "wsgi.input": io.BytesIO(body),
+            }
+            captured_dict: dict[str, Any] = {}
+
+            def _start_dict(status_line: str, _hdrs: list[tuple[str, str]]) -> None:
+                captured_dict["status"] = int(status_line.split(" ", 1)[0])
+
+            payload = b"".join(await run_sync(lambda: list(wsgi_app(dict_environ, _start_dict))))
+            status = captured_dict["status"]
+        else:
+            app = Vertebra()
+            handler = MCPHttpHandler(core, bindings=bindings)
+            handler.mount(app)
+            verb = "OPTIONS" if surface == "mount_options" else "POST"
+            route_handler = next(r.handler for r in app._routes if r.method == verb and r.path == "/mcp")
+            spec = compile_handler_spec(route_handler)
+            native_req = NativeRequest.from_parts(
+                verb,
+                "/mcp",
+                headers=[(k.decode("latin-1"), v.decode("latin-1")) for k, v in raw_pairs],
+                body=b"" if verb == "OPTIONS" else body,
+            )
+            mounted_status, _mounted_headers, mounted_payload = await spec.invoker(native_req)
+            status = int(mounted_status)
+            assert isinstance(mounted_payload, bytes)
+            payload = mounted_payload
+
+        assert status == 403
+        assert payload == b"Host not allowed"
+        assert tool_calls == 0
     finally:
         await core.aclose()
 

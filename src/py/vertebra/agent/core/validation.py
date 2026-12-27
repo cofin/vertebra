@@ -28,7 +28,7 @@ __all__ = (
     "validate_resource_segment",
 )
 
-_FORBIDDEN_HOST_CHARS: frozenset[str] = frozenset({"/", "?", "#", "@", "\\"})
+_FORBIDDEN_HOST_CHARS: frozenset[str] = frozenset({",", "/", "?", "#", "@", "\\"})
 _MAX_PORT: int = 65535
 
 
@@ -173,9 +173,17 @@ def match_allowed_host(host: str | None, allowed_hosts: Sequence[str]) -> bool:
 
     Matching is ASCII case-insensitive. Wildcard port patterns such as ``localhost:*`` and
     ``[::1]:*`` match both the bare host and the host followed by a valid TCP port (``1..65535``).
+    Malformed ``Host`` values containing commas, control characters, whitespace, or authority
+    delimiters are rejected even when ``allowed_hosts`` is empty.
     """
     if not allowed_hosts:
-        return True
+        if host is None or host == "":
+            return True
+        return (
+            host.isascii()
+            and not contains_control_or_whitespace(host)
+            and not any(ch in _FORBIDDEN_HOST_CHARS for ch in host)
+        )
     if (
         not isinstance(host, str)
         or not host

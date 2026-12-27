@@ -438,6 +438,25 @@ async def test_gemini_live_bridge_enforces_host_origin_auth_and_ws_security() ->
         assert factory_calls == 1
         assert seen_subjects == ["alice"]
 
+    open_host_bridge = GeminiLiveBridge(
+        GeminiLiveConfig(
+            path="/agent/live",
+            api_key="k-open",
+            allowed_hosts=(),
+        ),
+        upstream_factory=tracking_factory,
+    )
+    app_open_host = Vertebra()
+    app_open_host.mount("/agent/live", open_host_bridge, protocol="asgi")
+    async with AsyncTestClient(app_open_host, base_url="https://live.example.com") as client:
+        with pytest.raises(WebSocketDisconnect) as comma_host_exc:
+            async with client.websocket_connect(
+                "/agent/live",
+                headers={"Host": "live.example.com, evil.example.com"},
+            ):
+                pass
+        assert comma_host_exc.value.code == 4403
+
     store = MemoryWebSocketConnectTokenStore()
     ws_security = WebSocketSecurityConfig(
         allowed_origins=("https://studio.example.com",),

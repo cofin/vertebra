@@ -917,6 +917,16 @@ where
     W: Fn(WebTransportSession) + Send + Sync + 'static,
     W: ?Sized,
 {
+    if !crate::response::has_valid_inbound_host(req.headers(), req.uri().authority()) {
+        return send_wt_error_response(
+            &mut stream,
+            StatusCode::BAD_REQUEST,
+            alt_svc_port,
+            alt_svc_max_age,
+        )
+        .await;
+    }
+
     let (Some(dispatch), Some(registry)) =
         (wt_enabled.then_some(wt_dispatch).flatten(), wt_registry)
     else {

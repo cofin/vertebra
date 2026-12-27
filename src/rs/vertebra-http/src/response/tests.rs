@@ -1396,6 +1396,310 @@ async fn dispatch_applies_proxy_headers_allowed_hosts_and_outer_structured_loggi
     assert_eq!(records[5]["status"], 204);
 }
 
+#[tokio::test]
+async fn dispatch_rejects_duplicate_and_comma_joined_host_headers() {
+    use crate::config::AllowedHostsOffloadConfig;
+    use crate::tls::ProxyHeadersOffloadConfig;
+
+    let mut table = RouteTable::new();
+    table.insert("GET", "/items");
+    table.insert("GET", "/health");
+    let router = Arc::new(Router::from_table(table).unwrap());
+    let (dispatcher, _batch_rx) = Dispatcher::new_direct(16);
+    let dispatcher = Arc::new(dispatcher);
+    let (tx, mut rx) = mpsc::channel(16);
+    let restricted_state = Arc::new(ServerState::new(
+        Arc::clone(&router),
+        Arc::clone(&dispatcher),
+        Arc::new(ServerConfig {
+            proxy_headers: Some(ProxyHeadersOffloadConfig {
+                trusted_hosts: vec!["10.0.0.0/8".to_string()],
+                trusted_proxy_hops: Some(1),
+                strip_untrusted: true,
+            }),
+            allowed_hosts: Some(AllowedHostsOffloadConfig {
+                allowed_hosts: vec!["example.com".to_string(), "*.api.example.com".to_string()],
+                exclude_paths: vec!["/health".to_string()],
+                ..AllowedHostsOffloadConfig::default()
+            }),
+            ..ServerConfig::default()
+        }),
+        vec![tx.clone()],
+    ));
+    let peer: SocketAddr = "198.51.100.8:45000".parse().unwrap();
+    let trusted_peer: SocketAddr = "10.0.0.5:45000".parse().unwrap();
+
+    let assert_bad_host = |resp: HttpResponse| async {
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_http_body(resp).await.as_ref(), b"Invalid host header");
+    };
+
+    let (dup_parts, _) = Request::builder()
+        .method(Method::GET)
+        .uri("/items")
+        .header(header::HOST, "example.com")
+        .header(header::HOST, "evil.test")
+        .body(())
+        .unwrap()
+        .into_parts();
+    assert_bad_host(
+        dispatch_request(
+            dup_parts,
+            RequestBodySource::Buffered(Bytes::new()),
+            None,
+            peer,
+            None,
+            false,
+            None,
+            Arc::clone(&restricted_state),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+
+    let (proxy_dup_parts, _) = Request::builder()
+        .method(Method::GET)
+        .uri("/items")
+        .header(header::HOST, "example.com")
+        .header(header::HOST, "evil.test")
+        .header("x-forwarded-host", "example.com")
+        .body(())
+        .unwrap()
+        .into_parts();
+    assert_bad_host(
+        dispatch_request(
+            proxy_dup_parts,
+            RequestBodySource::Buffered(Bytes::new()),
+            None,
+            trusted_peer,
+            None,
+            false,
+            None,
+            Arc::clone(&restricted_state),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+
+    for uri in ["/items", "/health"] {
+        let (comma_parts, _) = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::HOST, "evil.test,v1.api.example.com")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_bad_host(
+            dispatch_request(
+                comma_parts,
+                RequestBodySource::Buffered(Bytes::new()),
+                None,
+                peer,
+                None,
+                false,
+                None,
+                Arc::clone(&restricted_state),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+    }
+
+    let (h2_mismatch_parts, _) = Request::builder()
+        .method(Method::GET)
+        .version(http::Version::HTTP_2)
+        .uri("https://example.com/items")
+        .header(header::HOST, "evil.test")
+        .body(())
+        .unwrap()
+        .into_parts();
+    assert_bad_host(
+        dispatch_request(
+            h2_mismatch_parts,
+            RequestBodySource::Buffered(Bytes::new()),
+            None,
+            peer,
+            None,
+            true,
+            None,
+            Arc::clone(&restricted_state),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+
+    let (non_utf8_parts, _) = Request::builder()
+        .method(Method::GET)
+        .version(http::Version::HTTP_2)
+        .uri("https://example.com/items")
+        .header(
+            header::HOST,
+            HeaderValue::from_bytes(b"example.com\xff").unwrap(),
+        )
+        .body(())
+        .unwrap()
+        .into_parts();
+    assert_bad_host(
+        dispatch_request(
+            non_utf8_parts,
+            RequestBodySource::Buffered(Bytes::new()),
+            None,
+            peer,
+            None,
+            true,
+            None,
+            Arc::clone(&restricted_state),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+
+    let (ws_dup_parts, _) = Request::builder()
+        .method(Method::GET)
+        .uri("/items")
+        .header(header::HOST, "example.com")
+        .header(header::HOST, "evil.test")
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .body(())
+        .unwrap()
+        .into_parts();
+    let ws_dup_resp = dispatch_request(
+        ws_dup_parts,
+        RequestBodySource::Buffered(Bytes::new()),
+        None,
+        peer,
+        None,
+        false,
+        None,
+        Arc::clone(&restricted_state),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws_dup_resp.headers()[header::CONNECTION], "close");
+    assert_bad_host(ws_dup_resp).await;
+
+    assert!(rx.try_recv().is_err());
+
+    let (h2_match_parts, _) = Request::builder()
+        .method(Method::GET)
+        .version(http::Version::HTTP_2)
+        .uri("https://example.com/items")
+        .header(header::HOST, "EXAMPLE.COM")
+        .body(())
+        .unwrap()
+        .into_parts();
+    let match_task = tokio::spawn(dispatch_request(
+        h2_match_parts,
+        RequestBodySource::Buffered(Bytes::new()),
+        None,
+        peer,
+        None,
+        true,
+        None,
+        Arc::clone(&restricted_state),
+    ));
+    let pending = rx
+        .recv()
+        .await
+        .expect("matching :authority and Host must dispatch");
+    pending
+        .reply
+        .send(PendingResponse::unary(
+            200,
+            Bytes::new(),
+            Bytes::from_static(b"ok"),
+        ))
+        .unwrap();
+    let match_resp = match_task.await.unwrap().unwrap();
+    assert_eq!(match_resp.status(), StatusCode::OK);
+
+    let (wildcard_tx, mut wildcard_rx) = mpsc::channel(16);
+    let wildcard_state = Arc::new(ServerState::new(
+        Arc::clone(&router),
+        Arc::clone(&dispatcher),
+        Arc::new(ServerConfig {
+            allowed_hosts: Some(AllowedHostsOffloadConfig {
+                allowed_hosts: vec!["*".to_string()],
+                ..AllowedHostsOffloadConfig::default()
+            }),
+            ..ServerConfig::default()
+        }),
+        vec![wildcard_tx],
+    ));
+    let (wildcard_comma_parts, _) = Request::builder()
+        .method(Method::GET)
+        .uri("/items")
+        .header(header::HOST, "evil.test,v1.api.example.com")
+        .body(())
+        .unwrap()
+        .into_parts();
+    assert_bad_host(
+        dispatch_request(
+            wildcard_comma_parts,
+            RequestBodySource::Buffered(Bytes::new()),
+            None,
+            peer,
+            None,
+            false,
+            None,
+            wildcard_state,
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(wildcard_rx.try_recv().is_err());
+
+    let (open_tx, mut open_rx) = mpsc::channel(16);
+    let open_state = Arc::new(ServerState::new(
+        router,
+        dispatcher,
+        Arc::new(ServerConfig::default()),
+        vec![open_tx],
+    ));
+    for req in [
+        Request::builder()
+            .method(Method::GET)
+            .uri("/items")
+            .header(header::HOST, "good.test")
+            .header(header::HOST, "evil.test")
+            .body(())
+            .unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("/items")
+            .header(header::HOST, "evil.test,good.test")
+            .body(())
+            .unwrap(),
+    ] {
+        let (parts, _) = req.into_parts();
+        assert_bad_host(
+            dispatch_request(
+                parts,
+                RequestBodySource::Buffered(Bytes::new()),
+                None,
+                peer,
+                None,
+                false,
+                None,
+                Arc::clone(&open_state),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+    }
+    assert!(open_rx.try_recv().is_err());
+}
+
 #[test]
 fn server_state_text_request_logging_formats_key_value_not_literal_text() {
     use crate::access_log::{RequestLoggingOffloadConfig, StructuredLogContext};

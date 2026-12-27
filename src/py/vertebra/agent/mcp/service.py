@@ -719,6 +719,25 @@ class MCPCore(
         for pending in cancelled:
             pending.resolve(error=err)
 
+    def reject_host_origin(self, headers: LoweredHeaders) -> MCPHttpResponse | None:
+        """Return a 403 response when ``Host`` or ``Origin`` headers are duplicated or disallowed."""
+        host = headers.get("host")
+        if "host" in headers.duplicates or not match_allowed_host(host, self.config.allowed_hosts):
+            return MCPHttpResponse(
+                status=403,
+                headers={"Content-Type": "text/plain"},
+                body=b"Host not allowed",
+            )
+        if "origin" in headers.duplicates or not origin_allowed(
+            headers.get("origin"), host, self.config.allowed_origins
+        ):
+            return MCPHttpResponse(
+                status=403,
+                headers={"Content-Type": "text/plain"},
+                body=b"Forbidden: Disallowed Origin",
+            )
+        return None
+
     def reject_early(
         self,
         method: str,
@@ -741,23 +760,9 @@ class MCPCore(
             The rejection response, or ``None`` when the request needs full handling.
         """
         if not skip_host_origin:
-            host = headers.get("host")
-            if self.config.allowed_hosts and (
-                "host" in headers.duplicates or not match_allowed_host(host, self.config.allowed_hosts)
-            ):
-                return MCPHttpResponse(
-                    status=403,
-                    headers={"Content-Type": "text/plain"},
-                    body=b"Host not allowed",
-                )
-            if "origin" in headers.duplicates or not origin_allowed(
-                headers.get("origin"), host, self.config.allowed_origins
-            ):
-                return MCPHttpResponse(
-                    status=403,
-                    headers={"Content-Type": "text/plain"},
-                    body=b"Forbidden: Disallowed Origin",
-                )
+            rejected = self.reject_host_origin(headers)
+            if rejected is not None:
+                return rejected
         verb = method.upper()
         if verb in {"GET", "DELETE"}:
             header_version = headers.get("mcp-protocol-version")

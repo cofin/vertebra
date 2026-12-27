@@ -500,6 +500,30 @@ async def test_acp_http_transport_enforces_host_origin_auth_and_owner_isolation(
         hijack_delete = await client.delete("/acp", headers=bob_headers)
         assert hijack_delete.status_code == 404
 
+    open_hosts_app = Vertebra(
+        plugins=[
+            AgentPlugin(
+                AgentPluginConfig(
+                    runtime=AgentRuntime(agent=Agent(name="open-host-acp"), model_provider=_CountingProvider()),
+                    session_store=MemorySessionStore(),
+                    acp=ACPConfig(
+                        path="/acp",
+                        agent_name="open-host-acp",
+                        enable_http_transport=True,
+                        allowed_hosts=(),
+                    ),
+                )
+            )
+        ]
+    )
+    async with AsyncTestClient(open_hosts_app, base_url="https://api.example.com") as client:
+        comma_host = await client.post(
+            "/acp",
+            headers={"Host": "api.example.com, evil.example.com"},
+            content=init_payload,
+        )
+        assert comma_host.status_code == 403
+
 
 async def test_acp_http_transport_isolates_unauthenticated_callers() -> None:
     """Unauthenticated HTTP callers receive isolated per-session owners and cannot view each other's sessions."""

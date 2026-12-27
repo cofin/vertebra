@@ -957,8 +957,67 @@ fn compiled_allowed_hosts_validates_exact_wildcards_ipv6_exclusions_and_www_redi
         AllowedHostDecision::Reject
     );
     assert_eq!(compiled.evaluate("/api", None), AllowedHostDecision::Reject);
+    for malformed in [
+        "example.com:badport",
+        "example.com:0",
+        "example.com:99999",
+        "example.com:+80",
+        "[::1]:0",
+        "[::1]:99999",
+        "::1",
+        "evil.test,v1.sub.example.com",
+        "evil.test;v1.sub.example.com",
+        "evil.test:80:v1.sub.example.com",
+        "[example.com]",
+        "[[v1.sub.example.com]:8000",
+        "[www.::1]",
+        "example.com\r\n",
+        "example.com evil.test",
+        "",
+    ] {
+        assert_eq!(
+            compiled.evaluate("/api", Some(malformed)),
+            AllowedHostDecision::Reject,
+            "expected Reject for malformed host {malformed:?}"
+        );
+        assert_eq!(
+            compiled.evaluate("/health", Some(malformed)),
+            AllowedHostDecision::Reject,
+            "expected Reject on excluded path for malformed host {malformed:?}"
+        );
+    }
+
+    let wildcard_all = CompiledAllowedHosts::compile(&AllowedHostsOffloadConfig {
+        allowed_hosts: vec!["*".to_string()],
+        exclude_paths: Vec::new(),
+        www_redirect: false,
+        redirect_domains: Vec::new(),
+    });
     assert_eq!(
-        compiled.evaluate("/api", Some("example.com:badport")),
+        wildcard_all.evaluate("/api", Some("anything.example.com")),
+        AllowedHostDecision::Allow
+    );
+    assert_eq!(
+        wildcard_all.evaluate("/api", Some("evil.test,v1.sub.example.com")),
+        AllowedHostDecision::Reject
+    );
+    assert_eq!(
+        wildcard_all.evaluate("/api", Some("evil.test:80:v1.sub.example.com")),
+        AllowedHostDecision::Reject
+    );
+
+    let bare_ipv6_cfg = CompiledAllowedHosts::compile(&AllowedHostsOffloadConfig {
+        allowed_hosts: vec!["::1".to_string()],
+        exclude_paths: Vec::new(),
+        www_redirect: true,
+        redirect_domains: Vec::new(),
+    });
+    assert_eq!(
+        bare_ipv6_cfg.evaluate("/api", Some("[::1]:8000")),
+        AllowedHostDecision::Allow
+    );
+    assert_eq!(
+        bare_ipv6_cfg.evaluate("/api", Some("::1")),
         AllowedHostDecision::Reject
     );
 
