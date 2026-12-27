@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
-from vertebra.extensions.web.offload import mount_has_wrapped_middleware
+from vertebra.extensions.web.offload import mount_has_wrapped_middleware, target_has_isolated_middleware
 from vertebra.extensions.web.state import join_mount_path
 from vertebra.server.routing.paths import (
     PARAM_CONVERTERS,
@@ -115,7 +115,9 @@ def _walk_routes(routes: Any, *, prefix: str, out: dict[int, ExtractedRoute]) ->
                 continue
             mounted_app = getattr(route, "_base_app", getattr(route, "app", None))
             if mounted_app is not None and (
-                getattr(mounted_app, "user_middleware", None) or getattr(mounted_app, "exception_handlers", None)
+                target_has_isolated_middleware(mounted_app)
+                or getattr(mounted_app, "user_middleware", None)
+                or getattr(mounted_app, "exception_handlers", None)
             ):
                 continue
             mounted_prefix = join_mount_path(prefix, route_path)

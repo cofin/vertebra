@@ -39,10 +39,11 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 from starlette.authentication import AuthCredentials, AuthenticationBackend, requires
 from starlette.background import BackgroundTask
+from starlette.middleware import Middleware
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.responses import JSONResponse as StarletteJSONResponse
 from starlette.responses import Response, StreamingResponse
-from starlette.routing import Route
+from starlette.routing import Mount, Route, Router
 from starlette.testclient import TestClient
 
 from tests.unit.extensions._asgi_extension_contract import (
@@ -123,6 +124,7 @@ from vertebra.extensions.fastapi.queues import (
 from vertebra.extensions.fastapi.queues import (
     queue_lifespan as fastapi_queue_lifespan,
 )
+from vertebra.extensions.fastapi.router import extract_routes
 from vertebra.extensions.flask import VertebraPlugin as FlaskVertebraPlugin
 from vertebra.extensions.flask import vertebra_route
 from vertebra.extensions.litestar.fastpath import (
@@ -2856,3 +2858,198 @@ def test_fastapi_plugin_ensure_finalized_refinalizes_on_route_change() -> None:
     assert plugin.fastpath is not initial_fastpath
     templates = {route.path_template for route in plugin.fastpath.compiled_routes.values()}
     assert {"/first", "/second"}.issubset(templates)
+
+
+def _build_fastapi_middleware_and_body_limit_app() -> tuple[FastAPI, list[str]]:
+    endpoint_calls: list[str] = []
+
+    class _DenyAllMiddleware:
+        def __init__(self, app: Any) -> None:
+            self.app = app
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            await StarletteJSONResponse({"detail": "forbidden"}, status_code=403)(scope, receive, send)
+
+    async def _guarded(request: Any) -> StarletteJSONResponse:
+        del request
+        endpoint_calls.append("guarded")
+        return StarletteJSONResponse({"ok": True})
+
+    async def _nested_guarded(request: Any) -> StarletteJSONResponse:
+        del request
+        endpoint_calls.append("nested_guarded")
+        return StarletteJSONResponse({"ok": True})
+
+    async def _nested_open(request: Any) -> StarletteJSONResponse:
+        del request
+        endpoint_calls.append("nested_open")
+        return StarletteJSONResponse({"nested_open": True})
+
+    async def _mount_guarded(request: Any) -> StarletteJSONResponse:
+        del request
+        endpoint_calls.append("mount_guarded")
+        return StarletteJSONResponse({"ok": True})
+
+    async def _mount_upload(request: Any) -> StarletteJSONResponse:
+        await request.body()
+        endpoint_calls.append("mount_upload")
+        return StarletteJSONResponse({"ok": True})
+
+    sub_app = FastAPI()
+
+    @sub_app.get("/secret")
+    async def _sub_secret() -> dict[str, bool]:
+        endpoint_calls.append("sub_secret")
+        return {"secret": True}
+
+    sub_limited_app = FastAPI(
+        routes=[Route("/upload", _mount_upload, methods=["POST"])],
+        max_body_size=8,
+    )
+
+    app = FastAPI(
+        routes=[
+            Route("/guarded", _guarded, middleware=[Middleware(_DenyAllMiddleware)]),
+            Mount(
+                "/unwrapped",
+                routes=[
+                    Route("/guarded", _nested_guarded, middleware=[Middleware(_DenyAllMiddleware)]),
+                    Route("/open", _nested_open),
+                ],
+            ),
+            Mount(
+                "/wrapped-routes",
+                routes=[Route("/item", _mount_guarded)],
+                middleware=[Middleware(_DenyAllMiddleware)],
+            ),
+            Mount(
+                "/wrapped-app",
+                app=sub_app,
+                middleware=[Middleware(_DenyAllMiddleware)],
+            ),
+            Mount(
+                "/router-guarded",
+                app=Router(
+                    routes=[Route("/secret", _mount_guarded)],
+                    middleware=[Middleware(_DenyAllMiddleware)],
+                ),
+            ),
+            Mount(
+                "/router-limited",
+                app=Router(
+                    routes=[Route("/upload", _mount_upload, methods=["POST"])],
+                    max_body_size=8,
+                ),
+            ),
+            Mount(
+                "/sub-limited-app",
+                app=sub_limited_app,
+            ),
+            Mount(
+                "/limited-mount",
+                routes=[Route("/upload", _mount_upload, methods=["POST"])],
+                max_body_size=8,
+            ),
+        ]
+    )
+
+    @app.get("/standard")
+    async def _standard() -> dict[str, bool]:
+        endpoint_calls.append("standard")
+        return {"standard": True}
+
+    @app.post("/limited-api", max_body_size=8)
+    async def _limited_api(payload: dict[str, Any]) -> dict[str, Any]:
+        endpoint_calls.append("limited_api")
+        return payload
+
+    return app, endpoint_calls
+
+
+@pytest.mark.parametrize(
+    "blocked_path",
+    [
+        "/guarded",
+        "/unwrapped/guarded",
+        "/wrapped-routes/item",
+        "/wrapped-app/secret",
+        "/router-guarded/secret",
+    ],
+)
+async def test_fastapi_fastpath_skips_route_and_mount_middleware(blocked_path: str) -> None:
+    """FastAPI route extraction skips wrapped routes and mounts so VertebraPlugin enforces middleware."""
+    app, endpoint_calls = _build_fastapi_middleware_and_body_limit_app()
+    table = extract_routes(app)
+    assert table.match("GET", blocked_path) is None
+    standard_route = table.match("GET", "/standard")
+    nested_open_route = table.match("GET", "/unwrapped/open")
+    assert standard_route is not None
+    assert nested_open_route is not None
+
+    plugin = VertebraPlugin(app)
+    plugin.ensure_finalized(app)
+    assert plugin.fastpath is not None
+    assert plugin.compiled_routes[standard_route.handler_id].is_bypass_eligible is True
+    assert plugin.compiled_routes[nested_open_route.handler_id].is_bypass_eligible is True
+
+    blocked = await dispatch_asgi_http(cast("Any", app), method="GET", path=blocked_path)
+    assert blocked.status == 403
+    assert blocked.json() == {"detail": "forbidden"}
+    assert endpoint_calls == []
+
+    ok_resp = await dispatch_asgi_http(cast("Any", app), method="GET", path="/standard")
+    assert ok_resp.status == 200
+    assert ok_resp.json() == {"standard": True}
+
+    open_resp = await dispatch_asgi_http(cast("Any", app), method="GET", path="/unwrapped/open")
+    assert open_resp.status == 200
+    assert open_resp.json() == {"nested_open": True}
+    assert endpoint_calls == ["standard", "nested_open"]
+
+
+@pytest.mark.parametrize(
+    "limited_path",
+    ["/limited-api", "/limited-mount/upload", "/router-limited/upload", "/sub-limited-app/upload"],
+)
+async def test_fastapi_fastpath_skips_body_limit_wrappers(limited_path: str) -> None:
+    """FastAPI route extraction skips APIRoute, Mount, Router, and sub-app max_body_size wrappers so 413 limits run."""
+    app, endpoint_calls = _build_fastapi_middleware_and_body_limit_app()
+    assert extract_routes(app).match("POST", limited_path) is None
+
+    plugin = VertebraPlugin(app)
+    plugin.ensure_finalized(app)
+
+    limited = await dispatch_asgi_http(
+        cast("Any", app),
+        method="POST",
+        path=limited_path,
+        headers=[(b"content-type", b"application/json")],
+        body=b'{"data":"0123456789abcdef"}',
+    )
+    assert limited.status == 413
+    assert endpoint_calls == []
+
+
+async def test_fastapi_top_level_max_body_size_disables_plain_route_bypass() -> None:
+    """Top-level FastAPI max_body_size disables fastpath bypass so plain Route endpoints enforce 413 limits."""
+    endpoint_calls: list[str] = []
+
+    async def _plain_upload(request: Any) -> StarletteJSONResponse:
+        await request.body()
+        endpoint_calls.append("plain_upload")
+        return StarletteJSONResponse({"ok": True})
+
+    app = FastAPI(routes=[Route("/plain-upload", _plain_upload, methods=["POST"])], max_body_size=8)
+    plugin = VertebraPlugin(app)
+    plugin.ensure_finalized(app)
+    assert all(not compiled.is_bypass_eligible for compiled in plugin.compiled_routes.values())
+
+    limited = await dispatch_asgi_http(
+        cast("Any", app),
+        method="POST",
+        path="/plain-upload",
+        headers=[(b"content-type", b"application/json")],
+        body=b'{"data":"0123456789abcdef"}',
+    )
+    assert limited.status == 413
+    assert endpoint_calls == []

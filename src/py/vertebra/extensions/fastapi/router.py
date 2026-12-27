@@ -8,6 +8,7 @@ from uuid import UUID
 
 import msgspec
 
+from vertebra.extensions.web.offload import mount_has_wrapped_middleware, target_has_isolated_middleware
 from vertebra.extensions.web.state import join_mount_path
 from vertebra.server.routing.compiled import has_custom_exception_handlers
 from vertebra.server.routing.paths import (
@@ -176,12 +177,14 @@ def extract_route_entries(app: Any) -> list[ExtractedRoute]:
 
 
 def _mount_has_isolated_stack(route: Any) -> bool:
-    """Return True when a ``Mount`` sub-app defines middleware, exception handlers, or overrides."""
-    if getattr(route, "middleware", None):
+    """Return True when a ``Mount`` sub-app defines middleware, body limits, exception handlers, or overrides."""
+    if mount_has_wrapped_middleware(route):
         return True
-    mounted_app = getattr(route, "app", None)
+    mounted_app = getattr(route, "_base_app", getattr(route, "app", None))
     if mounted_app is None:
         return False
+    if target_has_isolated_middleware(mounted_app):
+        return True
     if getattr(mounted_app, "user_middleware", None):
         return True
     if getattr(mounted_app, "dependency_overrides", None):
@@ -189,6 +192,19 @@ def _mount_has_isolated_stack(route: Any) -> bool:
     return has_custom_exception_handlers(
         getattr(mounted_app, "exception_handlers", None),
         ("starlette.", "fastapi."),
+    )
+
+
+def _route_has_middleware(route: Any, endpoint: Any) -> bool:
+    """Return True when a non-mount route attaches middleware or wraps ``route.app``."""
+    if getattr(route, "middleware", None):
+        return True
+    route_app = getattr(route, "app", None)
+    if route_app is None or route_app is endpoint:
+        return False
+    return not (
+        getattr(route_app, "__module__", "") in {"starlette.routing", "fastapi.routing"}
+        and getattr(route_app, "__qualname__", "") == "request_response.<locals>.app"
     )
 
 
@@ -258,6 +274,8 @@ def _walk_fastapi_routes(routes: Any, *, prefix: str, out: dict[int, ExtractedRo
         endpoint = getattr(route, "endpoint", None)
         methods = getattr(route, "methods", None)
         if not isinstance(route_path, str) or endpoint is None:
+            continue
+        if _route_has_middleware(route, endpoint):
             continue
 
         full_path = join_mount_path(prefix, route_path)

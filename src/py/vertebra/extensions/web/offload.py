@@ -24,6 +24,7 @@ __all__ = (
     "has_non_offloadable_asgi_middleware",
     "mount_has_wrapped_middleware",
     "offload_asgi_middlewares",
+    "target_has_isolated_middleware",
 )
 
 _logger = logging.getLogger(__name__)
@@ -54,6 +55,27 @@ def mount_has_wrapped_middleware(route: Any) -> bool:
         return True
     if hasattr(route, "_base_app"):
         return getattr(route, "app", None) is not getattr(route, "_base_app", None)
+    return False
+
+
+def target_has_isolated_middleware(target: Any) -> bool:
+    """Return True when an ASGI app or router sets ``max_body_size`` or wraps its router stack."""
+    if target is None:
+        return False
+    if getattr(target, "max_body_size", None) is not None:
+        return True
+    stack = getattr(target, "middleware_stack", None)
+    base_app = getattr(target, "app", None)
+    if stack is not None and base_app is not None and stack != base_app:
+        return True
+    router = getattr(target, "router", None)
+    if router is not None and router is not target:
+        if getattr(router, "max_body_size", None) is not None:
+            return True
+        router_stack = getattr(router, "middleware_stack", None)
+        router_app = getattr(router, "app", None)
+        if router_stack is not None and router_app is not None and router_stack != router_app:
+            return True
     return False
 
 
@@ -199,6 +221,8 @@ def has_non_offloadable_asgi_middleware(
     offload_cors: bool | None = None,
 ) -> bool:
     """Return True if the app registers custom Python middleware beyond enabled offloaded GZip/CORS."""
+    if target_has_isolated_middleware(app):
+        return True
     rust_active = is_rust_offload_active()
     resolved_cfg: OffloadToggles | None = config
     if resolved_cfg is None:
@@ -273,7 +297,10 @@ def _walk_asgi_static_mounts(routes: Any, *, prefix: str, out: list[StaticMountO
                     )
                 )
             continue
-        if mounted_app is not None and _has_static_blocking_middleware(getattr(mounted_app, "user_middleware", None)):
+        if mounted_app is not None and (
+            target_has_isolated_middleware(mounted_app)
+            or _has_static_blocking_middleware(getattr(mounted_app, "user_middleware", None))
+        ):
             continue
         child_routes = getattr(route, "routes", None)
         if child_routes is None and mounted_app is not None:
