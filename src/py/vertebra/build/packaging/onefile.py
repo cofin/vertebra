@@ -225,7 +225,7 @@ class OnefileBuilder:
         """Assemble a ``VACPCK01`` executable, archive, and/or directory via ``vacpack.Packer``."""
         vacpack_mod = self._load_vacpack()
         cfg = self._config
-        vac_target = vacpack_mod.resolve_target(self.target.rust_triple)
+        vac_target = _resolve_vacpack_target(vacpack_mod, self.target)
         sign_cfg = vacpack_mod.SignConfig(mode=cfg.sign_mode, identity=cfg.sign_identity)
         resolved_output = output_path.resolve() if output_path is not None else None
         resolved_archive = cfg.archive.resolve() if cfg.archive is not None else None
@@ -309,7 +309,7 @@ class OnefileBuilder:
         """Return Tauri's external binary filename for a safe project basename and canonical target."""
         vacpack_mod = import_optional("vacpack")
         if vacpack_mod is not None:
-            vac_target = vacpack_mod.resolve_target(target.rust_triple)
+            vac_target = _resolve_vacpack_target(vacpack_mod, target)
             try:
                 return str(vacpack_mod.format_tauri_sidecar_name(project_name, vac_target))
             except vacpack_mod.VacpackError as exc:
@@ -324,11 +324,11 @@ class OnefileBuilder:
         return f"{project_name}-{target.rust_triple}{suffix}"
 
     @classmethod
-    def inspect_trailer(cls, binary_path: Path) -> dict[str, Any]:
+    def inspect_trailer(cls, binary_path: Path, *, arch: str | None = None) -> dict[str, Any]:
         """Read and verify the ``VACPCK01`` trailer of a onefile executable without buffering it in memory."""
         vacpack_mod = cls._load_vacpack()
         try:
-            info = vacpack_mod.TrailerCodec.verify(binary_path)
+            info = vacpack_mod.TrailerCodec.verify(binary_path, arch=arch)
         except (vacpack_mod.VacpackError, vacpack_mod.VacpackIntegrityError) as exc:
             raise ValueError(str(exc)) from exc
         return {
@@ -368,13 +368,18 @@ class OnefileBuilder:
                 for item in targets
             )
 
+        expanded_targets: dict[BuildTarget, None] = {}
+        for target in resolved_targets:
+            for component in target.expand():
+                expanded_targets[component] = None
+
         _validate_runtime_names(tuple(runtimes), ())
         vacpack_mod = cls._load_vacpack()
         runtime_configs = tuple(vacpack_mod.RuntimeConfig(name=name.strip()) for name in runtimes)
         resolved_cache = cache_dir.resolve() if cache_dir is not None else None
         results: list[Any] = []
         try:
-            for target in resolved_targets:
+            for target in expanded_targets:
                 pack_cfg = vacpack_mod.PackConfig(
                     name="vertebra-prefetch",
                     script="__main__.py",
@@ -396,7 +401,7 @@ class OnefileBuilder:
         return tuple(results)
 
     @classmethod
-    def extract_to(cls, binary_path: Path, destination: Path) -> Path:
+    def extract_to(cls, binary_path: Path, destination: Path, *, arch: str | None = None) -> Path:
         """Verify the ``VACPCK01`` trailer and extract the embedded bundle safely into ``destination``."""
         vacpack_mod = cls._load_vacpack()
         dest_root = destination.resolve()
@@ -404,7 +409,7 @@ class OnefileBuilder:
         try:
             with tempfile.TemporaryDirectory(prefix="vertebra-extract-") as tmp:
                 raw_payload = Path(tmp) / "payload.bin"
-                info = vacpack_mod.TrailerCodec.extract_archive(binary_path, raw_payload)
+                info = vacpack_mod.TrailerCodec.extract_archive(binary_path, raw_payload, arch=arch)
                 with raw_payload.open("rb") as stream:
                     magic = stream.read(4)
                 archive_tmp = Path(tmp) / ("payload.tar.zst" if magic == _ZSTD_MAGIC else "payload.tar.gz")
@@ -422,7 +427,7 @@ class OnefileBuilder:
     def verify_signature(cls, binary_path: Path, target: BuildTarget | None = None) -> Any:
         """Verify the native or detached signature attached to ``binary_path``."""
         vacpack_mod = cls._load_vacpack()
-        vac_target = vacpack_mod.resolve_target(target.rust_triple) if target is not None else None
+        vac_target = _resolve_vacpack_target(vacpack_mod, target) if target is not None else None
         try:
             return vacpack_mod.ArtifactSigner.verify(binary_path, target=vac_target)
         except (vacpack_mod.VacpackError, vacpack_mod.VacpackIntegrityError) as exc:
@@ -486,7 +491,7 @@ class OnefileBuilder:
                 packages = tuple(str(dep).strip() for dep in raw_deps if isinstance(dep, str) and dep.strip())
 
         python_cfg = self._resolve_python_config(base_cfg)
-        if (
+        needs_default_python = (
             base_cfg.bundle_dir is None
             and python_cfg.path is None
             and python_cfg.url is None
@@ -496,7 +501,8 @@ class OnefileBuilder:
             and requirements is None
             and effective_lockfile is None
             and not packages
-        ):
+        )
+        if needs_default_python and not self.target.is_universal:
             pin = vacpack_mod.resolve_pbs_pin(vac_target, self.target.python_version)
             python_cfg = dataclasses.replace(python_cfg, url=pin.url, sha256=pin.sha256)
 
@@ -582,6 +588,7 @@ class OnefileBuilder:
             server_sha256=cfg.server_sha256,
             include_agent_skills=cfg.include_agent_skills,
             profile=cfg.profile,
+            stage_target_python=needs_default_python and self.target.is_universal,
         )
         return pack_cfg, plugin
 
@@ -622,6 +629,8 @@ def _validate_config(cfg: OnefileConfig) -> None:
             raise ValueError(msg)
     if cfg.min_macos_version is not None:
         _parse_macos_version(cfg.min_macos_version)
+    if cfg.target is not None and cfg.target.is_universal:
+        _validate_universal_config(cfg)
     for wheel_dir in cfg.wheels_dir:
         if not wheel_dir.is_dir():
             msg = f"Wheels directory not found: {wheel_dir}"
@@ -641,6 +650,28 @@ def _validate_config(cfg: OnefileConfig) -> None:
             raise ValueError(msg)
     for _src, dest in cfg.assets_mount:
         _validate_asset_mount_dest(dest)
+
+
+def _resolve_vacpack_target(vacpack_mod: Any, target: BuildTarget) -> Any:
+    if target.is_universal:
+        return vacpack_mod.TargetSpec.universal_darwin()
+    return vacpack_mod.resolve_target(target.rust_triple)
+
+
+def _validate_universal_config(cfg: OnefileConfig) -> None:
+    if cfg.entry_kind == "auto":
+        msg = (
+            "Universal macOS target requires an explicit entry_kind ('server' or 'command') "
+            "so both architectures use the same bootstrap"
+        )
+        raise ValueError(msg)
+    if cfg.dist_dir is not None:
+        msg = "Universal macOS target does not support dist_dir; package from project_dir"
+        raise ValueError(msg)
+    for field_name in ("runtime_archive", "server_binary", "archive", "directory", "custom_launcher"):
+        if getattr(cfg, field_name) is not None:
+            msg = f"Universal macOS target does not support {field_name}; build darwin-arm64 and darwin-x64 separately"
+            raise ValueError(msg)
 
 
 def _validate_runtime_names(

@@ -170,18 +170,18 @@ def test_core_and_server_entry_points_are_partitioned() -> None:
     assert "scripts" not in server_project
 
 
-def test_vacpack_extra_and_test_group_pin_020_without_git_source() -> None:
-    """Verify root and server manifests require vacpack>=0.2.0 from PyPI without git pins."""
+def test_vacpack_extra_and_test_group_pin_030_without_git_source() -> None:
+    """Verify root and server manifests require vacpack>=0.3.0 from PyPI without git pins."""
     repo_root = _REPO_ROOT
     core_pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     server_pyproject = tomllib.loads(
         (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
     )
 
-    assert core_pyproject["project"]["optional-dependencies"]["pack"] == ["vacpack>=0.2.0"]
-    assert "vacpack>=0.2.0" in core_pyproject["dependency-groups"]["test-core"]
-    assert "vacpack>=0.1.1" not in core_pyproject["dependency-groups"]["test-core"]
-    assert server_pyproject["project"]["optional-dependencies"]["pack"] == ["vacpack>=0.2.0"]
+    assert core_pyproject["project"]["optional-dependencies"]["pack"] == ["vacpack>=0.3.0"]
+    assert "vacpack>=0.3.0" in core_pyproject["dependency-groups"]["test-core"]
+    assert "vacpack>=0.2.0" not in core_pyproject["dependency-groups"]["test-core"]
+    assert server_pyproject["project"]["optional-dependencies"]["pack"] == ["vacpack>=0.3.0"]
 
     for manifest in (core_pyproject, server_pyproject):
         uv_sources = manifest.get("tool", {}).get("uv", {}).get("sources", {})

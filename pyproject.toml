@@ -134,7 +134,7 @@ oracle = [
     "vertebra-oracle==0.13.0",
 ]
 pack = [
-    "vacpack>=0.2.0",
+    "vacpack>=0.3.0",
 ]
 postgres = [
     "vertebra-postgres==0.13.0",
@@ -171,7 +171,7 @@ test-core = [
     "pytest-databases",
     "pytest-xdist",
     "pyyaml",
-    "vacpack>=0.2.0",
+    "vacpack>=0.3.0",
 ]
 test-frameworks = [
     "django",

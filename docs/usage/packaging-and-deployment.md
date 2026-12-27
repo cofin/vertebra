@@ -35,17 +35,18 @@ Build a relocatable directory (`--standalone`), a `VACPCK01` single-file executa
 ```bash
 vtb build --onefile
 vtb build --onefile --target linux-x64 --target darwin-arm64 --output dist
+vtb build --onefile --target darwin-universal --entry-kind server --output dist/myapp-universal-apple-darwin
 vtb build --onefile --runtime bun --assets-cmd "bun run build" --assets-mount dist:static
 vtb build --standalone --onefile --archive dist/app-runtime.tar.gz
 vtb build --onefile --compression zstd --compression-level 3 --python-size minimal --archive dist/app-runtime.tar.zst
 ```
 
-`vtb build --onefile` uses `vacpack` (`>=0.2.0`) programmatically with Vertebra's registered `vacpack.plugins` entry point (`PackagingPlugin`) to stage application sources, relocate macOS `libpython` linkage for `vertebra-server`, and embed a static native Go launcher stub across the 8 supported targets (`linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`, `darwin-x64`, `darwin-arm64`, `windows-x64`, `windows-arm64`). Platform wheels bundle the host launcher; prefetch launchers, Python runtimes, and companion runtimes for offline or cross-target builds with `vtb build --prefetch` or `OnefileBuilder.download(...)`. Universal macOS (`darwin-universal` / `macos-universal`) binaries require `vacpack` 0.3.0; until then, pass `--target darwin-arm64` and `--target darwin-x64` separately.
+`vtb build --onefile` uses `vacpack` (`>=0.3.0`) programmatically with Vertebra's registered `vacpack.plugins` entry point (`PackagingPlugin`) to stage application sources, relocate macOS `libpython` linkage for `vertebra-server`, and embed a static native Go launcher stub across the 8 single-architecture targets (`linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`, `darwin-x64`, `darwin-arm64`, `windows-x64`, `windows-arm64`) plus macOS universal FAT Mach-O (`darwin-universal` / `macos-universal`, assembled without `lipo`). Platform wheels bundle the host launcher; prefetch launchers, Python runtimes, and companion runtimes for offline or cross-target builds with `vtb build --prefetch` or `OnefileBuilder.download(...)` (passing `darwin-universal` expands automatically to `darwin-arm64` and `darwin-x64`).
 
 Common packaging flags:
 
-- `--target <triple>` (repeatable for `--onefile`, `--tauri-sidecar`, and `--prefetch`): select one or more platform targets. Multi-target builds cannot be combined with `--standalone`, `--runtime-archive`, `--server-binary`, `--archive`, or a file `--output` (or `custom_launcher` in `OnefileConfig`).
-- `--runtime <name>` (repeatable): bundle or prefetch a pinned companion runtime such as `bun` (all 8 targets) or `node` (6 glibc, macOS, and Windows targets in `vacpack` 0.2.0; `musl` is not supported in 0.2.0). The launcher prepends the bundled runtime's `bin` directory to `PATH`, so `shutil.which("bun")` and `shutil.which("node")` resolve it inside `runtimes/`.
+- `--target <triple>` (repeatable for `--onefile`, `--tauri-sidecar`, and `--prefetch`): select one or more platform targets. Multi-target builds cannot be combined with `--standalone`, `--runtime-archive`, `--server-binary`, `--archive`, or a file `--output` (or `custom_launcher` in `OnefileConfig`). Universal macOS (`darwin-universal` / `macos-universal`) builds from a project directory only, requires an explicit `--entry-kind` (`server` or `command`), and cannot be combined with `--standalone`, `--archive`, `--runtime-archive`, `--server-binary`, or a custom launcher.
+- `--runtime <name>` (repeatable): bundle or prefetch a pinned companion runtime such as `bun` (all 8 targets) or `node` (Node 26 Active LTS `26.15.1` across 7 targets including `linux-x64-musl`; `linux-arm64-musl` has no upstream Node.js tarball). The launcher prepends the bundled runtime's `bin` directory to `PATH`, so `shutil.which("bun")` and `shutil.which("node")` resolve it inside `runtimes/`.
 - `--runtime-path <NAME=PATH>` (repeatable): bundle a local companion runtime archive, binary, or directory.
 - `--assets-cmd <cmd>` and `--assets-mount <SRC:DEST>` (repeatable): run build-time asset commands (defaulting to the project directory as `cwd`) and copy built files or directories into the bundle root.
 - `--prefetch`: download Python runtimes, companion runtimes, and launchers for the selected targets into `--cache-dir` without building an executable.
@@ -122,7 +123,7 @@ OnefileBuilder.download(
 
 ### Bundling WASM guests and macOS JIT entitlements
 
-Compiled WASI `.wasm` modules are architecture-independent and run across the 6 glibc, macOS, and Windows onefile targets where `wasmtime` ships wheels under `WASMPluginHost`. Because default staging excludes `dist/` and `build/`, mount compiled `.wasm` files explicitly (or keep them inside `app/`) and derive absolute `WASMSandboxPolicy.allowed_preopen_dirs` entries from `VERTEBRA_APP_ROOT` at runtime:
+Compiled WASI `.wasm` modules are architecture-independent and run across the 6 glibc, macOS, and Windows onefile targets (plus macOS universal) where `wasmtime` ships wheels under `WASMPluginHost`. Because default staging excludes `dist/` and `build/`, mount compiled `.wasm` files explicitly (or keep them inside `app/`) and derive absolute `WASMSandboxPolicy.allowed_preopen_dirs` entries from `VERTEBRA_APP_ROOT` at runtime:
 
 ```bash
 vtb build --onefile --assets-mount target/wasm32-wasip2/release/plugin.wasm:plugins/plugin.wasm
@@ -130,7 +131,7 @@ vtb build --onefile --assets-mount target/wasm32-wasip2/release/plugin.wasm:plug
 
 `wasmtime` is optional, provides wheels for Linux, macOS, and Windows `x64` and `arm64` (not `musllinux`), and may re-enable the GIL on free-threaded Python if it lacks `Py_MOD_GIL_NOT_USED`.
 
-On macOS, `--sign-mode sign` enables Hardened Runtime (`--options=runtime`). Because `bun`, `node`, and `wasmtime` allocate JIT executable memory, configure an entitlements plist in `[tool.vacpack.sign]` with `com.apple.security.cs.allow-jit` (and `com.apple.security.cs.disable-library-validation` if inner `.dylib` libraries are not signed with your Team ID without `sign_inner_macho = true`):
+On macOS, `--sign-mode sign` enables Hardened Runtime (`--options=runtime`). Because `bun`, `node`, and `wasmtime` allocate JIT executable memory, `vacpack` emits a warning when `--sign-mode sign` runs without an entitlements plist while any of them is staged. Configure an entitlements plist in `[tool.vacpack.sign]` with `com.apple.security.cs.allow-jit` (and `com.apple.security.cs.disable-library-validation` if inner `.dylib` libraries are not signed with your Team ID without `sign_inner_macho = true`):
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>

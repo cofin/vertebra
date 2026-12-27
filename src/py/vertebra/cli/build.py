@@ -370,6 +370,8 @@ def build(
         is_single = len(resolved_targets) == 1
         if not is_single and standalone:
             raise click.ClickException("Cannot combine multiple --target values with --standalone")
+        if standalone and any(item.is_universal for item in resolved_targets):
+            raise click.ClickException("Cannot combine universal macOS target with --standalone")
         try:
             resolved_target = resolved_targets[0]
             directory_out = (
@@ -678,15 +680,15 @@ def _stage_standalone_distribution(
 ) -> Path:
     """Build a standalone distribution directory, mapping validation failures to ClickException."""
     sdist_packages = _warn_freethreaded_sdist_packages(project_dir, target_tuple)
-    builder = StandaloneBuilder(
-        project_dir=project_dir,
-        target=target_tuple,
-        entrypoint=entrypoint,
-        server_binary=server_binary,
-        profile=profile,
-        include_agent_skills=include_agent_skills,
-    )
     try:
+        builder = StandaloneBuilder(
+            project_dir=project_dir,
+            target=target_tuple,
+            entrypoint=entrypoint,
+            server_binary=server_binary,
+            profile=profile,
+            include_agent_skills=include_agent_skills,
+        )
         if target_tuple.is_freethreaded:
             return builder.build(
                 dist_dir,
