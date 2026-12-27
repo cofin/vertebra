@@ -687,3 +687,570 @@ def test_onefile_infers_zstd_compression_for_tar_zst_archive(tmp_path: Path) -> 
     pack_cfg, _ = builder._build_project_pack_config(vacpack, vacpack.resolve_target(target.rust_triple), None)
     assert pack_cfg.compression == "zstd"
     assert pack_cfg.archive == proj_archive
+
+
+@pytest.mark.parametrize(
+    "alias",
+    ["darwin-universal", "macos-universal", "universal-apple-darwin", "universal2-apple-darwin"],
+)
+def test_build_target_rejects_universal_macos_until_vacpack_03(alias: str) -> None:
+    """Universal macOS aliases fail loudly with guidance to build arm64 and x64 separately."""
+    with pytest.raises(ValueError, match="vacpack 0.3.0"):
+        BuildTarget.resolve(alias)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"runtimes": ("",)}, "Runtime name must not be empty"),
+        ({"runtimes": ("   ",)}, "Runtime name must not be empty"),
+        ({"runtimes": ("bun", "Bun")}, "Duplicate runtime specification"),
+        ({"runtime_paths": (("", Path("bun")),)}, "Runtime name must not be empty"),
+        ({"runtimes": ("bun",), "runtime_paths": (("bun", Path("bun")),)}, "Duplicate runtime specification"),
+        ({"assets_cmd": ("",)}, "Asset build command must not be empty"),
+        ({"assets_cmd": ("   ",)}, "Asset build command must not be empty"),
+        ({"assets_cmd": ('""',)}, "Asset build command must not be empty"),
+        ({"assets_cmd": ("''",)}, "Asset build command must not be empty"),
+        ({"assets_cmd": ('echo "unterminated',)}, "No closing quotation"),
+        ({"assets_mount": ((Path("dist"), ""),)}, "Invalid asset mount destination"),
+        ({"assets_mount": ((Path("dist"), "/abs"),)}, "Invalid asset mount destination"),
+        ({"assets_mount": ((Path("dist"), "bad\x00dest"),)}, "Invalid asset mount destination"),
+        ({"assets_mount": ((Path("dist"), "../escape"),)}, "escapes bundle directory"),
+        ({"assets_mount": ((Path("dist"), "a/../../escape"),)}, "escapes bundle directory"),
+        ({"assets_mount": ((Path("dist"), "."),)}, "escapes bundle directory"),
+        ({"assets_mount": ((Path("dist"), "bad:name"),)}, "escapes bundle directory"),
+    ],
+)
+def test_onefile_config_validates_runtimes_and_assets(
+    tmp_path: Path,
+    overrides: dict[str, Any],
+    match: str,
+) -> None:
+    """OnefileConfig rejects malformed runtime names, duplicates, empty commands, and unsafe mounts."""
+    dist = _payload_tree(tmp_path / "dist", {"__main__.py": b"raise SystemExit(0)\n"})
+    local_bun = tmp_path / "bun"
+    local_bun.write_bytes(b"bun")
+    if "runtime_paths" in overrides:
+        overrides = {
+            **overrides,
+            "runtime_paths": tuple((name, local_bun) for name, _ in overrides["runtime_paths"]),
+        }
+    target = BuildTarget.detect_host(python_version="3.12")
+    with pytest.raises(ValueError, match=match):
+        OnefileBuilder.from_config(OnefileConfig(dist_dir=dist, target=target, **overrides))
+
+
+def test_onefile_config_rejects_missing_wheels_dir_and_runtime_path(tmp_path: Path) -> None:
+    """OnefileConfig rejects nonexistent wheels_dir entries and runtime_paths."""
+    dist = _payload_tree(tmp_path / "dist", {"__main__.py": b"raise SystemExit(0)\n"})
+    target = BuildTarget.detect_host(python_version="3.12")
+    with pytest.raises(ValueError, match="Wheels directory not found"):
+        OnefileBuilder.from_config(OnefileConfig(dist_dir=dist, target=target, wheels_dir=(tmp_path / "missing",)))
+    with pytest.raises(ValueError, match="Runtime path not found for 'bun'"):
+        OnefileBuilder.from_config(
+            OnefileConfig(dist_dir=dist, target=target, runtime_paths=(("bun", tmp_path / "missing-bun"),))
+        )
+
+
+def test_onefile_merges_wheels_dir_runtimes_and_assets_with_cwd_default(tmp_path: Path) -> None:
+    """Project mode merges repeatable wheels_dir, runtimes, and assets and defaults AssetConfig.cwd to project_root."""
+    target = BuildTarget.detect_host(python_version="3.12")
+    vac_target = vacpack.resolve_target(target.rust_triple)
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "app.py").write_text("def run() -> int:\n    return 0\n", encoding="utf-8")
+    wheels_a = tmp_path / "wheels-a"
+    wheels_b = tmp_path / "wheels-b"
+    wheels_a.mkdir()
+    wheels_b.mkdir()
+    local_node = tmp_path / "node-bin"
+    local_node.write_bytes(b"node")
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "demo-assets"\nversion = "0.1.0"\n\n'
+        "[[tool.vacpack.runtimes]]\n"
+        'name = "node"\n'
+        'version = "22.14.0"\n\n'
+        "[tool.vacpack.assets]\n"
+        'build_commands = ["echo base"]\n'
+        'mounts = { "public" = "static/public" }\n',
+        encoding="utf-8",
+    )
+
+    builder = OnefileBuilder.from_config(
+        OnefileConfig(
+            project_dir=project,
+            target=target,
+            wheels_dir=(wheels_a, wheels_b),
+            runtimes=("bun",),
+            runtime_paths=(("node", local_node),),
+            assets_cmd=("bun run build",),
+            assets_mount=((Path("dist/app.wasm"), "plugins/app.wasm"),),
+        )
+    )
+    pack_cfg, _ = builder._build_project_pack_config(vacpack, vac_target, None)
+    assert pack_cfg.wheels_dir == (wheels_a.resolve(), wheels_b.resolve())
+    assert [(rt.name, rt.path) for rt in pack_cfg.runtimes] == [
+        ("node", local_node.resolve()),
+        ("bun", None),
+    ]
+    assert pack_cfg.assets is not None
+    assert pack_cfg.assets.cwd == project.resolve()
+    assert pack_cfg.assets.build_commands == (("echo", "base"), ("bun", "run", "build"))
+    assert pack_cfg.assets.mounts == (
+        (project / "public", "static/public"),
+        (project.resolve() / "dist/app.wasm", "plugins/app.wasm"),
+    )
+
+
+def test_onefile_dist_dir_mounts_assets_from_different_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """dist_dir mode forwards runtimes/assets and mounts relative to dist_dir regardless of process cwd."""
+    target = BuildTarget.detect_host(python_version="3.12")
+    py_rel = "python/python.exe" if target.os_name == "windows" else "python/bin/python3"
+    dist = _payload_tree(
+        tmp_path / "dist",
+        {
+            "__main__.py": b"raise SystemExit(0)\n",
+            py_rel: b"MZfake" if target.os_name == "windows" else b"#!/bin/sh\nexit 0\n",
+            "raw/plugin.wasm": b"\x00asm\x01\x00\x00\x00",
+        },
+    )
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    staged = tmp_path / "staged"
+    result = OnefileBuilder.from_config(
+        OnefileConfig(
+            dist_dir=dist,
+            target=target,
+            directory=staged,
+            assets_mount=((Path("raw/plugin.wasm"), "plugins/plugin.wasm"),),
+            sign_mode="none",
+            verify_compat=False,
+        )
+    ).pack()
+    assert result.directory_path is not None
+    assert (staged / "plugins" / "plugin.wasm").read_bytes() == b"\x00asm\x01\x00\x00\x00"
+
+
+def test_onefile_pack_targets_deduplicates_shares_cache_and_names_outputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pack_targets deduplicates targets in order, shares cache_dir, and emits per-target filenames."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "1.0.0"\n', encoding="utf-8")
+    (project / "app.py").write_text("def run() -> int:\n    return 0\n", encoding="utf-8")
+    cache_dir = tmp_path / "shared-cache"
+    out_dir = tmp_path / "out"
+    calls: list[tuple[BuildTarget, Path | None, Path | None]] = []
+
+    def _fake_pack(self: OnefileBuilder, output_path: Path | None = None) -> OnefileResult:
+        calls.append((self.target, output_path, self._config.cache_dir))
+        return OnefileResult(
+            name="demo",
+            target=self.target,
+            output_path=output_path,
+            output_sha256="sha",
+            archive_path=None,
+            archive_sha256=None,
+            directory_path=None,
+            signature_path=None,
+            signed=False,
+            warnings=(),
+        )
+
+    monkeypatch.setattr(OnefileBuilder, "pack", _fake_pack)
+    cfg = OnefileConfig(project_dir=project, cache_dir=cache_dir)
+    results = OnefileBuilder.pack_targets(
+        ["linux-x64", "windows-x64", "linux-x86_64"],
+        cfg,
+        output_dir=out_dir,
+    )
+    assert len(results) == 2
+    assert calls == [
+        (BuildTarget.resolve("linux-x64"), out_dir.resolve() / "demo-x86_64-unknown-linux-gnu", cache_dir),
+        (BuildTarget.resolve("windows-x64"), out_dir.resolve() / "demo-x86_64-pc-windows-msvc.exe", cache_dir),
+    ]
+
+    calls.clear()
+    sidecar_cfg = OnefileConfig(project_dir=project, tauri_sidecar=True)
+    OnefileBuilder.pack_targets(["darwin-arm64", "windows-arm64"], sidecar_cfg)
+    assert [path for _, path, _ in calls] == [
+        project.resolve() / "src-tauri" / "binaries" / "demo-aarch64-apple-darwin",
+        project.resolve() / "src-tauri" / "binaries" / "demo-aarch64-pc-windows-msvc.exe",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("targets", "extra_cfg", "use_file_output", "match"),
+    [
+        ([], {}, False, "At least one target is required"),
+        (["linux-x64", "darwin-arm64"], {"runtime_archive": Path("py.tar.gz")}, False, "runtime_archive"),
+        (["linux-x64", "darwin-arm64"], {"server_binary": Path("srv")}, False, "server_binary"),
+        (["linux-x64", "darwin-arm64"], {"archive": Path("out.tar.gz")}, False, "archive"),
+        (["linux-x64", "darwin-arm64"], {"directory": Path("staged")}, False, "directory"),
+        (["linux-x64", "darwin-arm64"], {"custom_launcher": Path("launcher")}, False, "custom_launcher"),
+        (["linux-x64", "darwin-arm64"], {}, True, "must be a directory"),
+    ],
+)
+def test_onefile_pack_targets_rejects_conflicts(
+    tmp_path: Path,
+    targets: list[str],
+    extra_cfg: dict[str, Any],
+    use_file_output: bool,
+    match: str,
+) -> None:
+    """pack_targets rejects empty targets, single-target config conflicts, and file output paths."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    output_file = tmp_path / "existing-file"
+    if use_file_output:
+        output_file.write_bytes(b"data")
+    cfg = OnefileConfig(project_dir=project, **extra_cfg)
+    with pytest.raises(ValueError, match=match):
+        OnefileBuilder.pack_targets(targets, cfg, output_dir=output_file if use_file_output else None)
+
+
+def test_onefile_download_forwards_and_validates_runtimes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OnefileBuilder.download forwards companion runtimes to PackConfig and rejects invalid names."""
+    recorded: list[tuple[str, ...]] = []
+
+    def _fake_download(self: vacpack.Packer, *, include_python: bool = False) -> dict[str, Any]:
+        _ = include_python
+        recorded.append(tuple(rt.name for rt in self._config.runtimes))
+        return {"ok": True}
+
+    monkeypatch.setattr(vacpack.Packer, "download", _fake_download)
+    OnefileBuilder.download(["linux-x64"], runtimes=("bun", "node"))
+    assert recorded == [("bun", "node")]
+
+    with pytest.raises(ValueError, match="Runtime name must not be empty"):
+        OnefileBuilder.download(["linux-x64"], runtimes=("",))
+    with pytest.raises(ValueError, match="Duplicate runtime specification"):
+        OnefileBuilder.download(["linux-x64"], runtimes=("bun", "BUN"))
+
+
+def test_cli_build_forwards_multi_target_wheels_dir_runtimes_assets_and_prefetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify vtb build routes repeatable flags to pack, pack_targets, and download."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "app.py").write_text("def run() -> int:\n    return 0\n", encoding="utf-8")
+    wheels_a = tmp_path / "wheels-a"
+    wheels_b = tmp_path / "wheels-b"
+    wheels_a.mkdir()
+    wheels_b.mkdir()
+    local_bun = tmp_path / "bun"
+    local_bun.write_bytes(b"bun")
+    cache_dir = tmp_path / "cache"
+
+    single_calls: list[OnefileConfig] = []
+    multi_calls: list[tuple[tuple[BuildTarget | str, ...], OnefileConfig, Path | None]] = []
+    download_calls: list[dict[str, Any]] = []
+
+    def _fake_pack(self: OnefileBuilder, output_path: Path | None = None) -> OnefileResult:
+        single_calls.append(self._config)
+        return OnefileResult(
+            name="proj",
+            target=self.target,
+            output_path=output_path,
+            output_sha256="sha",
+            archive_path=None,
+            archive_sha256=None,
+            directory_path=None,
+            signature_path=None,
+            signed=False,
+            warnings=(),
+        )
+
+    def _fake_pack_targets(
+        targets: list[BuildTarget] | tuple[BuildTarget, ...],
+        config: OnefileConfig,
+        *,
+        output_dir: Path | None = None,
+    ) -> tuple[OnefileResult, ...]:
+        multi_calls.append((tuple(targets), config, output_dir))
+        return tuple(
+            OnefileResult(
+                name="proj",
+                target=t,
+                output_path=(output_dir or project / "dist") / f"proj-{t.rust_triple}",
+                output_sha256="sha",
+                archive_path=None,
+                archive_sha256=None,
+                directory_path=None,
+                signature_path=None,
+                signed=False,
+                warnings=(),
+            )
+            for t in targets
+        )
+
+    def _fake_download(
+        targets: tuple[BuildTarget, ...],
+        *,
+        python_version: str = "3.12",
+        python_size: str | None = None,
+        cache_dir: Path | None = None,
+        runtimes: tuple[str, ...] = (),
+    ) -> tuple[dict[str, Any], ...]:
+        download_calls.append(
+            {
+                "targets": targets,
+                "python_version": python_version,
+                "python_size": python_size,
+                "cache_dir": cache_dir,
+                "runtimes": runtimes,
+            }
+        )
+        return tuple({"target": t.rust_triple} for t in targets)
+
+    monkeypatch.setattr(OnefileBuilder, "pack", _fake_pack)
+    monkeypatch.setattr(OnefileBuilder, "pack_targets", staticmethod(_fake_pack_targets))
+    monkeypatch.setattr(OnefileBuilder, "download", staticmethod(_fake_download))
+    runner = CliRunner()
+
+    res_single = runner.invoke(
+        build_command,
+        [
+            "--project-dir",
+            str(project),
+            "--onefile",
+            "--wheels-dir",
+            str(wheels_a),
+            "--wheels-dir",
+            str(wheels_b),
+            "--runtime",
+            "node",
+            "--runtime-path",
+            f"bun={local_bun}",
+            "--assets-cmd",
+            "bun run build",
+            "--assets-mount",
+            r"C:\dist\app.wasm:plugins/app.wasm",
+        ],
+    )
+    assert res_single.exit_code == 0, res_single.output
+    assert len(single_calls) == 1
+    assert single_calls[0].wheels_dir == (wheels_a, wheels_b)
+    assert single_calls[0].runtimes == ("node",)
+    assert single_calls[0].runtime_paths == (("bun", local_bun),)
+    assert single_calls[0].assets_cmd == ("bun run build",)
+    assert single_calls[0].assets_mount == ((Path(r"C:\dist\app.wasm"), "plugins/app.wasm"),)
+
+    out_dir = tmp_path / "multi-out"
+    res_multi = runner.invoke(
+        build_command,
+        [
+            "--project-dir",
+            str(project),
+            "--onefile",
+            "--target",
+            "linux-x64",
+            "--target",
+            "darwin-arm64",
+            "--output",
+            str(out_dir),
+        ],
+    )
+    assert res_multi.exit_code == 0, res_multi.output
+    assert len(multi_calls) == 1
+    assert [getattr(t, "rust_triple", str(t)) for t in multi_calls[0][0]] == [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+    ]
+    assert multi_calls[0][2] == out_dir
+
+    res_prefetch = runner.invoke(
+        build_command,
+        [
+            "--project-dir",
+            str(project),
+            "--prefetch",
+            "--target",
+            "linux-x64",
+            "--target",
+            "darwin-arm64",
+            "--python-size",
+            "minimal",
+            "--runtime",
+            "bun",
+            "--cache-dir",
+            str(cache_dir),
+        ],
+    )
+    assert res_prefetch.exit_code == 0, res_prefetch.output
+    assert len(download_calls) == 1
+    assert [t.rust_triple for t in download_calls[0]["targets"]] == [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+    ]
+    assert download_calls[0]["python_size"] == "minimal"
+    assert download_calls[0]["runtimes"] == ("bun",)
+    assert download_calls[0]["cache_dir"] == cache_dir
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_message"),
+    [
+        (["--onefile", "--wheelhouse", "."], "No such option '--wheelhouse'"),
+        (["--onefile", "--target", "frontend", "--target", "linux-x64"], "Cannot mix scope targets"),
+        (["--target", "linux-x64", "--target", "darwin-arm64"], "Multiple --target values require"),
+        (
+            ["--archive", "out.tar.gz", "--target", "linux-x64", "--target", "darwin-arm64"],
+            "Multiple --target values require",
+        ),
+        (["--onefile", "--target", "frontend", "--target", "backend"], "must be platform targets"),
+        (["--onefile", "--standalone", "--target", "linux-x64", "--target", "darwin-arm64"], "--standalone"),
+        (["--prefetch", "--onefile"], "--prefetch cannot be combined"),
+        (["--prefetch", "--standalone"], "--prefetch cannot be combined"),
+        (["--prefetch", "--compression", "zstd"], "require --onefile, --tauri-sidecar, or --archive"),
+        (["--prefetch", "--runtime-path", "bun=/tmp/bun"], "require --onefile, --tauri-sidecar, or --archive"),
+        (["--runtime", "bun"], "require --onefile, --tauri-sidecar, --archive, or --prefetch"),
+        (["--runtime-path", "bun=/tmp/bun"], "require --onefile, --tauri-sidecar, or --archive"),
+        (["--assets-cmd", "echo hi"], "require --onefile, --tauri-sidecar, or --archive"),
+        (["--assets-mount", "dist:static"], "require --onefile, --tauri-sidecar, or --archive"),
+        (["--onefile", "--runtime-path", "missing-equals"], "expected NAME=PATH"),
+        (["--onefile", "--runtime-path", "=only-path"], "expected NAME=PATH"),
+        (["--onefile", "--assets-mount", "missing-colon"], "expected SRC:DEST"),
+        (["--onefile", "--assets-mount", "src:"], "expected SRC:DEST"),
+        (["--onefile", "--target", "darwin-universal"], "vacpack 0.3.0"),
+    ],
+)
+def test_cli_build_rejects_invalid_packaging_flags(
+    tmp_path: Path,
+    extra_args: list[str],
+    expected_message: str,
+) -> None:
+    """Verify vtb build rejects removed --wheelhouse, invalid multi-target mixes, and malformed runtime/asset flags."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    res = CliRunner().invoke(build_command, ["--project-dir", str(project), *extra_args])
+    assert res.exit_code != 0
+    assert expected_message in res.output
+
+
+def test_onefile_project_resolves_relative_server_binary_before_chdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Relative server_binary paths resolve against caller CWD even when assets trigger chdir(project_root)."""
+    caller_dir = tmp_path / "caller"
+    caller_dir.mkdir()
+    rel_server = Path("bin") / "vertebra-server"
+    (caller_dir / rel_server).parent.mkdir(parents=True)
+    (caller_dir / rel_server).write_bytes(b"#!/bin/sh\nexit 0\n")
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "app.py").write_text("def run() -> int:\n    return 0\n", encoding="utf-8")
+    (project / "raw").mkdir()
+    (project / "raw" / "plugin.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+    target = BuildTarget.detect_host(python_version="3.12")
+    runtime_tar = _stub_runtime_archive(tmp_path / "runtime.tar.gz", target=target)
+
+    monkeypatch.chdir(caller_dir)
+    staged = tmp_path / "staged"
+    result = OnefileBuilder.from_config(
+        OnefileConfig(
+            project_dir=project,
+            target=target,
+            entrypoint="app:run",
+            entry_kind="command",
+            runtime_archive=runtime_tar,
+            server_binary=rel_server,
+            assets_mount=((Path("raw/plugin.wasm"), "plugins/plugin.wasm"),),
+            directory=staged,
+            offline=True,
+            sign_mode="none",
+            verify_compat=False,
+        )
+    ).pack()
+    assert result.directory_path is not None
+    assert (staged / "bin" / "vertebra-server").is_file()
+    assert (staged / "plugins" / "plugin.wasm").read_bytes() == b"\x00asm\x01\x00\x00\x00"
+
+
+def test_pack_targets_fails_fast_before_building_earlier_targets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pack_targets validates every target before calling pack on the first target."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    packed: list[BuildTarget] = []
+    real_from_config = OnefileBuilder.from_config
+
+    def _fail_second(cfg: OnefileConfig) -> OnefileBuilder:
+        if cfg.target is not None and cfg.target.rust_triple == "aarch64-apple-darwin":
+            msg = "invalid second target config"
+            raise ValueError(msg)
+        return real_from_config(cfg)
+
+    def _record_pack(self: OnefileBuilder, output_path: Path | None = None) -> OnefileResult:
+        _ = output_path
+        packed.append(self.target)
+        raise AssertionError("pack must not run when a later target fails validation")
+
+    monkeypatch.setattr(OnefileBuilder, "from_config", staticmethod(_fail_second))
+    monkeypatch.setattr(OnefileBuilder, "pack", _record_pack)
+    with pytest.raises(ValueError, match="invalid second target config"):
+        OnefileBuilder.pack_targets(["linux-x64", "darwin-arm64"], OnefileConfig(project_dir=project))
+    assert packed == []
+
+
+def test_cli_deduplicates_alias_targets_into_single_target_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Duplicate aliases like linux-x64 and linux-x86_64 route to single-target pack and treat --output as a file."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "app.py").write_text("def run() -> int:\n    return 0\n", encoding="utf-8")
+    seen_outputs: list[Path | None] = []
+
+    def _fake_pack(self: OnefileBuilder, output_path: Path | None = None) -> OnefileResult:
+        seen_outputs.append(output_path)
+        return OnefileResult(
+            name="proj",
+            target=self.target,
+            output_path=output_path,
+            output_sha256="sha",
+            archive_path=self._config.archive,
+            archive_sha256=None,
+            directory_path=None,
+            signature_path=None,
+            signed=False,
+            warnings=(),
+        )
+
+    def _fail_pack_targets(*_args: Any, **_kwargs: Any) -> tuple[OnefileResult, ...]:
+        raise AssertionError("pack_targets must not run for deduplicated single target")
+
+    monkeypatch.setattr(OnefileBuilder, "pack", _fake_pack)
+    monkeypatch.setattr(OnefileBuilder, "pack_targets", staticmethod(_fail_pack_targets))
+    runner = CliRunner()
+    out_file = tmp_path / "mybin"
+    res = runner.invoke(
+        build_command,
+        [
+            "--project-dir",
+            str(project),
+            "--onefile",
+            "--target",
+            "linux-x64",
+            "--target",
+            "linux-x86_64",
+            "--output",
+            str(out_file),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert seen_outputs == [out_file]

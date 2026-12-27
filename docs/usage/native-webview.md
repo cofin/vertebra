@@ -97,7 +97,7 @@ vtb build --onefile --tauri-sidecar --offline \
   --target aarch64-apple-darwin --python-version 3.12 \
   --entrypoint app:app \
   --runtime-archive inputs/python.tar.gz --runtime-sha256 "$runtime_hash" \
-  --wheelhouse inputs/wheels --requirements-lock inputs/requirements.lock \
+  --wheels-dir inputs/wheels --requirements-lock inputs/requirements.lock \
   --server-binary inputs/vertebra-server --server-sha256 "$server_hash" \
   --compile-bytecode unchecked-hash
 ```

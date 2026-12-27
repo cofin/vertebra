@@ -135,6 +135,12 @@ def test_server_binary_builder_targets_python_fallback_macos_and_repair(
             "@rpath/libpython3.14t.dylib",
             str(tmp_path / "vertebra-server"),
         ],
+        [
+            "install_name_tool",
+            "-add_rpath",
+            "@loader_path/../python/lib",
+            str(tmp_path / "vertebra-server"),
+        ],
         ["codesign", "--force", "--sign", "-", str(tmp_path / "vertebra-server")],
     ]
 
@@ -153,6 +159,48 @@ def test_server_binary_builder_targets_python_fallback_macos_and_repair(
             "-change",
             "/Library/Frameworks/PythonT.framework/Versions/3.14/PythonT",
             "@rpath/libpython3.14t.dylib",
+            str(tmp_path / "vertebra-server"),
+        ],
+        [
+            "install_name_tool",
+            "-add_rpath",
+            "@loader_path/../python/lib",
+            str(tmp_path / "vertebra-server"),
+        ],
+        ["codesign", "--force", "--sign", "-", str(tmp_path / "vertebra-server")],
+    ]
+
+    already_relocated_otool = (
+        f"{tmp_path / 'vertebra-server'}:\n"
+        "\t@rpath/libpython3.14t.dylib (compatibility version 3.14.0)\n"
+        "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
+    )
+    existing_rpath_output = (
+        "Load command 20\n"
+        "          cmd LC_RPATH\n"
+        "      cmdsize 40\n"
+        "         path @loader_path/../python/lib (offset 12)\n"
+    )
+    assert (
+        mac_builder.macos_install_name_changes(
+            tmp_path / "vertebra-server",
+            otool_output=already_relocated_otool,
+            rpath_output=existing_rpath_output,
+        )
+        == []
+    )
+    other_rpath_output = (
+        "Load command 20\n          cmd LC_RPATH\n      cmdsize 32\n         path @executable_path/lib (offset 12)\n"
+    )
+    assert mac_builder.macos_install_name_changes(
+        tmp_path / "vertebra-server",
+        otool_output=already_relocated_otool,
+        rpath_output=other_rpath_output,
+    ) == [
+        [
+            "install_name_tool",
+            "-add_rpath",
+            "@loader_path/../python/lib",
             str(tmp_path / "vertebra-server"),
         ],
         ["codesign", "--force", "--sign", "-", str(tmp_path / "vertebra-server")],
@@ -311,12 +359,12 @@ def test_smoke_vtb_run_scenarios_wheel_inspection_and_early_exit(
     with pytest.raises(RuntimeError, match="missing shared libpython"):
         smoke.run_scenario(scenario)
 
-    empty_dir = tmp_path / "empty_wheelhouse"
+    empty_dir = tmp_path / "empty_wheels_dir"
     empty_dir.mkdir()
     with pytest.raises(FileNotFoundError, match="found 0"):
         smoke_vtb_run_mod.main(["--vtb", str(tmp_path / "vtb"), "--wheel-dir", str(empty_dir), "--verify-wheel-only"])
 
-    multi_dir = tmp_path / "multi_wheelhouse"
+    multi_dir = tmp_path / "multi_wheels_dir"
     multi_dir.mkdir()
     for tag in ("cp312-cp312", "cp313-cp313", "cp314-cp314", "cp314t-cp314t", "cp315-cp315", "cp315t-cp315t"):
         whl = multi_dir / f"vertebra_core-0.3.0-{tag}-manylinux_x86_64.whl"
@@ -658,6 +706,8 @@ def test_repair_server_wheel_platform_paths_and_cli(
             return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
         if cmd[0] == "otool" and cmd[1] == "-D":
             return SimpleNamespace(returncode=0, stdout="vertebra-server:\n", stderr="")
+        if cmd[0] == "otool" and cmd[1] == "-l":
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         if cmd[0] == "install_name_tool":
             Path(cmd[-1]).write_bytes(b"MACH-O-PATCHED")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -682,6 +732,10 @@ def test_repair_server_wheel_platform_paths_and_cli(
     assert mac_retagged == mac_out / "vertebra_server-0.12.0-cp314-cp314t-macosx_11_0_arm64.whl"
     assert mac_retagged.is_file()
     assert any(cmd[0] == "install_name_tool" and "@rpath/libpython3.14t.dylib" in cmd for cmd in mac_cmds)
+    assert any(
+        cmd[0] == "install_name_tool" and "-add_rpath" in cmd and "@loader_path/../python/lib" in cmd
+        for cmd in mac_cmds
+    )
     assert any(cmd[0] == "codesign" for cmd in mac_cmds)
     assert any(cmd[0] == "delocate-wheel" and "--require-archs" in cmd and "arm64" in cmd for cmd in mac_cmds)
 

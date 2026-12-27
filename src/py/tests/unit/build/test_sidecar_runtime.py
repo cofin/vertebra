@@ -118,12 +118,12 @@ def _build_offline_stage(
     project.mkdir(parents=True)
     (project / "pyproject.toml").write_text('[project]\nname = "demo-app"\nversion = "1.0.0"\n', encoding="utf-8")
     (project / "app.py").write_text(app_source, encoding="utf-8")
-    wheelhouse = tmp_path / "wheelhouse"
-    wheelhouse.mkdir()
+    wheels_dir = tmp_path / "wheels"
+    wheels_dir.mkdir()
     lock = tmp_path / "requirements.lock"
     lock.write_text(
         "".join(
-            f"{name}==1.0.0 --hash=sha256:{_sha256(_wheel(wheelhouse, name, files=files))}\n" for name, files in wheels
+            f"{name}==1.0.0 --hash=sha256:{_sha256(_wheel(wheels_dir, name, files=files))}\n" for name, files in wheels
         ),
         encoding="utf-8",
     )
@@ -138,7 +138,7 @@ def _build_offline_stage(
             server_sha256=_sha256(server),
             runtime_archive=archive,
             runtime_sha256=_sha256(archive),
-            wheelhouse=wheelhouse,
+            wheels_dir=(wheels_dir,),
             requirements_lock=lock,
             offline=True,
             require_hashes=True,
@@ -215,7 +215,7 @@ def test_stages_verified_target_python_relocates_macos_server_and_runs_offline(
                 server_sha256=_sha256(server),
                 runtime_archive=archive,
                 runtime_sha256=_sha256(archive),
-                wheelhouse=tmp_path / "wheelhouse",
+                wheels_dir=(tmp_path / "wheels",),
                 requirements_lock=bad_lock,
                 offline=True,
                 require_hashes=True,

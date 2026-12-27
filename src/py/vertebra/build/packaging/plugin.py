@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import warnings
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,6 +23,10 @@ __all__ = ("PackagingPlugin",)
 _STAGE_MANIFESTS: tuple[str, str] = ("manifest.json", "build-manifest.json")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _ELF_MAGIC: bytes = b"\x7fELF"
+_PE_MAGIC: bytes = b"MZ"
+_MACHO_MAGICS: frozenset[bytes] = frozenset(
+    {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
+)
 _ELF_NEEDED_LIBPYTHON = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[(libpython[^\]]+\.so[^\]]*)\]")
 _RUNTIME_SERVER = "bin/vertebra-server"
 _ENTRY_PROBE = (
@@ -197,6 +202,10 @@ class PackagingPlugin:
                         excluded.add(Path(value).resolve())
             for wheel_dir in getattr(config, "wheels_dir", ()) or ():
                 excluded.add(Path(wheel_dir).resolve())
+            for runtime in getattr(config, "runtimes", ()) or ():
+                runtime_path = getattr(runtime, "path", None)
+                if runtime_path is not None:
+                    excluded.add(Path(runtime_path).resolve())
         if self.server_binary is not None:
             excluded.add(self.server_binary.resolve())
         return excluded
@@ -241,6 +250,7 @@ class PackagingPlugin:
             staging_dir / "python" / "lib",
             target,
             expected_sha256=self.server_sha256,
+            ctx=ctx,
         )
         return f"bin/{server_name}"
 
@@ -271,6 +281,7 @@ def _relocate_server_binary(
     target: BuildTarget,
     *,
     expected_sha256: str | None = None,
+    ctx: Any = None,
 ) -> str | None:
     """Verify optional SHA-256 and validate or relocate bundled ``libpython`` linkage for ``vertebra-server``."""
     if expected_sha256 is not None:
@@ -279,13 +290,20 @@ def _relocate_server_binary(
         return None
     if target.os_name == "linux":
         return _verify_linux_server_libpython(server_path, python_lib_dir)
+    if target.os_name == "windows":
+        return _verify_windows_server_libpython(server_path, python_lib_dir.parent, target)
     if target.os_name != "darwin":
-        return None
-    if shutil.which("otool") is None or shutil.which("install_name_tool") is None:
         return None
     with server_path.open("rb") as stream:
         magic = stream.read(4)
-    if magic not in {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}:
+    if magic not in _MACHO_MAGICS:
+        return None
+    if shutil.which("otool") is None or shutil.which("install_name_tool") is None:
+        _emit_warning(
+            ctx,
+            "Skipping macOS libpython relocation for vertebra-server because otool/install_name_tool are "
+            "unavailable on this host; pre-LC_RPATH binaries need relocation on macOS before Hardened Runtime signing.",
+        )
         return None
     inspected = _run_checked(["otool", "-L", str(server_path)], "Unable to inspect the Vertebra server executable")
     dependencies = [line.strip().split(" (", 1)[0] for line in inspected.splitlines()[1:]]
@@ -330,6 +348,31 @@ def _verify_linux_server_libpython(server_path: Path, python_lib_dir: Path) -> s
         )
         raise ValueError(msg)
     return library
+
+
+def _verify_windows_server_libpython(server_path: Path, python_root: Path, target: BuildTarget) -> str | None:
+    """Verify a bundled PE ``vertebra-server.exe`` has its target ``python3XX[t].dll`` in ``python_root``."""
+    with server_path.open("rb") as stream:
+        magic = stream.read(2)
+    if magic != _PE_MAGIC:
+        return None
+    version_digits = target.python_version.removesuffix("t").replace(".", "")
+    dll_name = f"python{version_digits}t.dll" if target.is_freethreaded else f"python{version_digits}.dll"
+    if not (python_root / dll_name).is_file():
+        msg = (
+            f"Bundled vertebra-server.exe requires {dll_name}, which is missing from {python_root}; "
+            f"retain {dll_name} when using python_size='minimal'"
+        )
+        raise ValueError(msg)
+    return dll_name
+
+
+def _emit_warning(ctx: Any, message: str) -> None:
+    ctx_warnings = getattr(ctx, "warnings", None)
+    if isinstance(ctx_warnings, list):
+        ctx_warnings.append(message)
+        return
+    warnings.warn(message, UserWarning, stacklevel=3)
 
 
 def _render_onefile_bootstrap(

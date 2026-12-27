@@ -30,29 +30,38 @@ Install the optional `pack` extra to enable `vacpack`-backed single-file executa
     poetry add 'vertebra-server[pack]'
     ```
 
-Build a relocatable directory (`--standalone`), a `VACPCK01` single-file executable (`--onefile`), or a reproducible `.tar.gz` or `.tar.zst` runtime archive (`--archive`):
+Build a relocatable directory (`--standalone`), a `VACPCK01` single-file executable (`--onefile`), or a reproducible `.tar.gz` or `.tar.zst` runtime archive (`--archive`). Pass `--target` more than once to emit separate executables for multiple platforms in one command, sharing `--cache-dir`:
 
 ```bash
 vtb build --onefile
+vtb build --onefile --target linux-x64 --target darwin-arm64 --output dist
+vtb build --onefile --runtime bun --assets-cmd "bun run build" --assets-mount dist:static
 vtb build --standalone --onefile --archive dist/app-runtime.tar.gz
 vtb build --onefile --compression zstd --compression-level 3 --python-size minimal --archive dist/app-runtime.tar.zst
 ```
 
-`vtb build --onefile` uses `vacpack` (`>=0.2.0`) programmatically with Vertebra's registered `vacpack.plugins` entry point (`PackagingPlugin`) to stage application sources, relocate macOS `libpython` linkage for `vertebra-server`, and embed a static native Go launcher stub across the 8 supported targets (`linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`, `darwin-x64`, `darwin-arm64`, `windows-x64`, `windows-arm64`). Platform wheels bundle the host launcher; prefetch launchers and Python runtimes for offline or cross-target builds with `OnefileBuilder.download(...)`.
+`vtb build --onefile` uses `vacpack` (`>=0.2.0`) programmatically with Vertebra's registered `vacpack.plugins` entry point (`PackagingPlugin`) to stage application sources, relocate macOS `libpython` linkage for `vertebra-server`, and embed a static native Go launcher stub across the 8 supported targets (`linux-x64`, `linux-arm64`, `linux-x64-musl`, `linux-arm64-musl`, `darwin-x64`, `darwin-arm64`, `windows-x64`, `windows-arm64`). Platform wheels bundle the host launcher; prefetch launchers, Python runtimes, and companion runtimes for offline or cross-target builds with `vtb build --prefetch` or `OnefileBuilder.download(...)`. Universal macOS (`darwin-universal` / `macos-universal`) binaries require `vacpack` 0.3.0; until then, pass `--target darwin-arm64` and `--target darwin-x64` separately.
 
 Common packaging flags:
 
+- `--target <triple>` (repeatable for `--onefile`, `--tauri-sidecar`, and `--prefetch`): select one or more platform targets. Multi-target builds cannot be combined with `--standalone`, `--runtime-archive`, `--server-binary`, `--archive`, or a file `--output` (or `custom_launcher` in `OnefileConfig`).
+- `--runtime <name>` (repeatable): bundle or prefetch a pinned companion runtime such as `bun` (all 8 targets) or `node` (6 glibc, macOS, and Windows targets in `vacpack` 0.2.0; `musl` is not supported in 0.2.0). The launcher prepends the bundled runtime's `bin` directory to `PATH`, so `shutil.which("bun")` and `shutil.which("node")` resolve it inside `runtimes/`.
+- `--runtime-path <NAME=PATH>` (repeatable): bundle a local companion runtime archive, binary, or directory.
+- `--assets-cmd <cmd>` and `--assets-mount <SRC:DEST>` (repeatable): run build-time asset commands (defaulting to the project directory as `cwd`) and copy built files or directories into the bundle root.
+- `--prefetch`: download Python runtimes, companion runtimes, and launchers for the selected targets into `--cache-dir` without building an executable.
 - `--compression gzip|zstd` and `--compression-level <int>`: select payload and archive compression (`gzip`: `1`-`9`, `zstd`: `1`-`19`).
-- `--python-size full|standard|minimal`: select the Python runtime footprint for onefile bundles.
+- `--python-size full|standard|minimal`: select the Python runtime footprint for onefile bundles. `PackagingPlugin` verifies the linked `libpython` shared library (Linux and macOS) or `python3XX.dll` (Windows) remains present when staging `vertebra-server`.
 - `--min-macos <major.minor>`: set the minimum macOS deployment target version for Mach-O compatibility checks (for example `13.0`).
 - `--lockfile <path>` and `--no-lock`: select an explicit `uv.lock` or `pylock.toml` lockfile, or disable automatic lockfile discovery.
 - `--extra <name>`, `--all-extras`, and `--group <name>`: include optional project dependency extras (repeatable), all extras, or PEP 735 dependency groups (repeatable).
-- `--cache-dir <dir>`: select the cache directory for downloaded Python runtimes and `vacpack` launchers (created automatically when missing).
-- `--offline` and `--no-pypi`: disable network access or PyPI index lookups when staging from `--runtime-archive`, `--wheelhouse`, and `--requirements-lock`.
+- `--cache-dir <dir>`: select the cache directory for downloaded Python runtimes, companion runtimes, and `vacpack` launchers (created automatically when missing).
+- `--offline`, `--no-pypi`, and `--wheels-dir <dir>` (repeatable): disable network access or PyPI index lookups when staging from `--runtime-archive`, `--wheels-dir`, and `--requirements-lock`.
 - `--sign-mode auto|adhoc|sign|none` and `--sign-identity <id>`: control native code signing (macOS `codesign` ad-hoc by default, or an explicit signing identity).
 - `--compile-bytecode none|checked-hash|unchecked-hash`: precompile deterministic `.pyc` files into the bundle.
 - `--skip-compat-check`: bypass ELF, Mach-O, and PE binary compatibility verification when needed.
 - `--include-agent-skills`: bundle `.agents/skills` inside the output (`AGENTS.md` and `CLAUDE.md` are excluded, and `VERTEBRA_APP_ROOT` is set at launch).
+
+When cross-building macOS executables from Linux or Windows, `otool` and `install_name_tool` are unavailable on the host. `vertebra-server` wheels built with `tools/scripts/build_server_binary.py` carry `@loader_path/../python/lib` in `LC_RPATH` so `@rpath/libpython*.dylib` resolves without host relocation; older binaries need relocation on macOS before Hardened Runtime signing because `dyld` strips `DYLD_LIBRARY_PATH`.
 
 Projects may also declare `[tool.vacpack]` settings in `pyproject.toml` (such as extra assets, environment variables, compression, lockfile, or target overrides). Omitted CLI flags preserve `[tool.vacpack]` settings, while explicit CLI flags override them.
 
@@ -91,7 +100,12 @@ onefile_cfg = OnefileConfig(
 result = OnefileBuilder.from_config(onefile_cfg).pack(Path("dist/myapp"))
 ```
 
-Prefetch Python runtimes and native launchers for offline or cross-target builds into a local cache before running `vtb build --onefile --offline --cache-dir .cache/vacpack`:
+Prefetch Python runtimes, companion runtimes, and native launchers for offline or cross-target builds into a local cache before running `vtb build --onefile --offline --cache-dir .cache/vacpack`:
+
+```bash
+vtb build --prefetch --target linux-x86_64 --target darwin-aarch64 \
+  --python-version 3.12 --python-size minimal --runtime bun --cache-dir .cache/vacpack
+```
 
 ```python
 from pathlib import Path
@@ -102,7 +116,31 @@ OnefileBuilder.download(
     python_version="3.12",
     python_size="minimal",
     cache_dir=Path(".cache/vacpack"),
+    runtimes=("bun",),
 )
+```
+
+### Bundling WASM guests and macOS JIT entitlements
+
+Compiled WASI `.wasm` modules are architecture-independent and run across the 6 glibc, macOS, and Windows onefile targets where `wasmtime` ships wheels under `WASMPluginHost`. Because default staging excludes `dist/` and `build/`, mount compiled `.wasm` files explicitly (or keep them inside `app/`) and derive absolute `WASMSandboxPolicy.allowed_preopen_dirs` entries from `VERTEBRA_APP_ROOT` at runtime:
+
+```bash
+vtb build --onefile --assets-mount target/wasm32-wasip2/release/plugin.wasm:plugins/plugin.wasm
+```
+
+`wasmtime` is optional, provides wheels for Linux, macOS, and Windows `x64` and `arm64` (not `musllinux`), and may re-enable the GIL on free-threaded Python if it lacks `Py_MOD_GIL_NOT_USED`.
+
+On macOS, `--sign-mode sign` enables Hardened Runtime (`--options=runtime`). Because `bun`, `node`, and `wasmtime` allocate JIT executable memory, configure an entitlements plist in `[tool.vacpack.sign]` with `com.apple.security.cs.allow-jit` (and `com.apple.security.cs.disable-library-validation` if inner `.dylib` libraries are not signed with your Team ID without `sign_inner_macho = true`):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+</dict>
+</plist>
 ```
 
 `PackagingPlugin` is also registered under `[project.entry-points."vacpack.plugins"]` as `vertebra`, so direct `vacpack` workflows discover it automatically.

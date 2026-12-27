@@ -254,6 +254,8 @@ class ServerBinaryBuilder:
         self,
         binary_path: Path,
         otool_output: str | None = None,
+        *,
+        rpath_output: str | None = None,
     ) -> list[list[str]]:
         """Return ``install_name_tool`` and ``codesign`` commands to make macOS ``libpython`` relocatable."""
         if self.target.platform != "darwin":
@@ -289,6 +291,22 @@ class ServerBinaryBuilder:
                         str(binary_path),
                     ]
                 )
+
+        load_text = rpath_output
+        if load_text is None:
+            if otool_output is None:
+                load_proc = subprocess.run(
+                    ["otool", "-l", str(binary_path)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                load_text = load_proc.stdout
+            else:
+                load_text = ""
+        bundle_rpath = "@loader_path/../python/lib"
+        if bundle_rpath not in self._parse_macos_rpaths(load_text):
+            commands.append(["install_name_tool", "-add_rpath", bundle_rpath, str(binary_path)])
 
         if commands:
             commands.append(["codesign", "--force", "--sign", "-", str(binary_path)])
@@ -511,6 +529,20 @@ class ServerBinaryBuilder:
                 )
             )
         return retagged[-1]
+
+    @staticmethod
+    def _parse_macos_rpaths(otool_load_output: str) -> set[str]:
+        """Extract ``LC_RPATH`` entries from ``otool -l`` output."""
+        rpaths: set[str] = set()
+        in_rpath = False
+        for raw_line in otool_load_output.splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("cmd "):
+                in_rpath = stripped == "cmd LC_RPATH"
+            elif in_rpath and stripped.startswith("path "):
+                rpaths.add(stripped.removeprefix("path ").split(" (offset", 1)[0].strip())
+                in_rpath = False
+        return rpaths
 
     def _resolve_cargo_target_dir(self, env: "Mapping[str, str]") -> Path:
         """Resolve the Cargo target directory honoring ``CARGO_TARGET_DIR``."""

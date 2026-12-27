@@ -18,6 +18,9 @@ __all__ = (
 
 PBS_RELEASE_TAG: str = "20260807"
 PBS_BASE_URL: str = "https://github.com/astral-sh/python-build-standalone/releases/download"
+_UNIVERSAL_MACOS_ALIASES: frozenset[str] = frozenset(
+    {"darwin-universal", "macos-universal", "universal-apple-darwin", "universal2-apple-darwin"}
+)
 
 SUPPORTED_PYTHON_VERSIONS: tuple[str, ...] = (
     "3.12",
@@ -77,8 +80,8 @@ KNOWN_TARGETS: dict[str, tuple[str, str, str, str]] = {
 class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
     """Resolved platform triple and python-build-standalone release coordinates.
 
-    On macOS targets, ``vacpack`` 0.2.0 defaults to a macOS 13.0 compatibility
-    floor, configurable per build via ``OnefileConfig.min_macos_version`` and
+    On macOS targets, ``vacpack`` defaults to a macOS 13.0 compatibility floor,
+    configurable per build via ``OnefileConfig.min_macos_version`` and
     ``vtb build --min-macos``.
     """
 
@@ -181,7 +184,14 @@ class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
         cls._validate_python_version(python_version)
         if not target or target in {"host", "native"}:
             return cls.detect_host(python_version=python_version)
-        entry = KNOWN_TARGETS.get(target.strip().lower())
+        normalized = target.strip().lower()
+        if normalized in _UNIVERSAL_MACOS_ALIASES:
+            msg = (
+                f"Universal macOS target {target!r} requires vacpack 0.3.0; "
+                "build darwin-arm64 and darwin-x64 separately for now"
+            )
+            raise ValueError(msg)
+        entry = KNOWN_TARGETS.get(normalized)
         if entry is None:
             msg = f"Unsupported build target specification: {target}"
             raise ValueError(msg)

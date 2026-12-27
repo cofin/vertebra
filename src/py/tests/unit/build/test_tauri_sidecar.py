@@ -106,7 +106,7 @@ def test_native_tauri_sidecar_executes_without_host_python_and_is_deterministic(
         str(archive),
         "--runtime-sha256",
         _sha256(archive),
-        "--wheelhouse",
+        "--wheels-dir",
         str(wheels),
         "--requirements-lock",
         str(lock),
