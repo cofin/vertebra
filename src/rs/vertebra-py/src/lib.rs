@@ -85,6 +85,11 @@ pub const FREE_THREADED: bool = false;
 #[pymodule(gil_used = false)]
 #[pyo3(name = "_vertebra")]
 pub fn pymodule_init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    vertebra_core::py_async::configure_runtime(vertebra_core::py_async::RuntimeConfig {
+        label: "py",
+        default_workers: None,
+        max_blocking_threads: None,
+    });
     populate_vertebra_module(m)
 }
 

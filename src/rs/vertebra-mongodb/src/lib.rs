@@ -76,6 +76,11 @@ fn populate_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[pymodule(name = "_native", gil_used = false)]
 fn _mongodb(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {
+        label: "mongodb",
+        default_workers: None,
+        max_blocking_threads: None,
+    });
     populate_module(m)
 }
 

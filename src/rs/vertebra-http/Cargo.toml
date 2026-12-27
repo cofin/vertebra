@@ -70,7 +70,7 @@ pprof = { version = "0.15", features = ["protobuf-codec"], optional = true }
 
 [features]
 default = ["python", "mimalloc"]
-python = ["dep:pyo3", "dep:_vertebra"]
+python = ["dep:pyo3", "dep:_vertebra", "vertebra-core/pyo3"]
 mimalloc = ["dep:mimalloc"]
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-pemfile", "vertebra-core/rustls-provider"]
 compression = ["vertebra-core/compression"]

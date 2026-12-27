@@ -218,16 +218,27 @@ impl EmbeddedPythonWorkers {
         self.handles.len().max(1)
     }
 
-    fn shutdown(self) {
+    fn shutdown(&mut self) {
+        let handles = std::mem::take(&mut self.handles);
+        if handles.is_empty() {
+            return;
+        }
         Python::attach(|py| {
             let _ = self.stop_event.bind(py).call_method0("set");
         });
         if let Some(bridge) = BatchBridge::get() {
             bridge.notify_all_sleeping();
         }
-        for handle in self.handles {
+        for handle in handles {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(feature = "python")]
+impl Drop for EmbeddedPythonWorkers {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -728,6 +739,7 @@ fn build_tokio_runtime(worker_threads: usize) -> std::io::Result<tokio::runtime:
     } else {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(worker_threads)
+            .thread_name("vtb-http")
             .enable_all()
             .build()
     }
@@ -1246,7 +1258,7 @@ async fn run_server(
     }
 
     #[cfg(feature = "python")]
-    if let Some(pool) = embedded_workers {
+    if let Some(mut pool) = embedded_workers {
         pool.shutdown();
     }
 
@@ -1340,6 +1352,10 @@ fn run() -> Result<(), BoxError> {
     }
 
     let rt = build_tokio_runtime(config.worker_threads)?;
+    #[cfg(feature = "python")]
+    if config.worker_threads > 1 {
+        vertebra_core::py_async::set_embedded_runtime_handle(rt.handle().clone());
+    }
     rt.block_on(run_server(config))
 }
 
@@ -1586,5 +1602,80 @@ mod tests {
                 "/admin"
             );
         });
+    }
+
+    #[test]
+    fn build_tokio_runtime_names_multithread_workers_vtb_http() {
+        let rt = super::build_tokio_runtime(2).expect("build multi-thread runtime");
+        let name = rt.block_on(async {
+            tokio::spawn(async { std::thread::current().name().unwrap_or("").to_owned() })
+                .await
+                .expect("join spawned task")
+        });
+        assert_eq!(name, "vtb-http");
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn embedded_python_workers_shutdown_and_drop_are_idempotent() {
+        use pyo3::prelude::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        Python::initialize();
+        let make_pool = |joined: Arc<AtomicBool>| -> (super::EmbeddedPythonWorkers, Py<PyAny>) {
+            let stop_event = Python::attach(|py| {
+                let threading = py.import("threading").expect("threading");
+                threading.call_method0("Event").expect("Event").unbind()
+            });
+            let event_for_worker = Python::attach(|py| stop_event.clone_ref(py));
+            let handle = std::thread::spawn(move || {
+                Python::attach(|py| {
+                    let _ = event_for_worker.bind(py).call_method1("wait", (5.0_f64,));
+                });
+                joined.store(true, Ordering::Release);
+            });
+            (
+                super::EmbeddedPythonWorkers {
+                    stop_event: Python::attach(|py| stop_event.clone_ref(py)),
+                    handles: vec![handle],
+                },
+                stop_event,
+            )
+        };
+
+        let joined_explicit = Arc::new(AtomicBool::new(false));
+        let (mut pool, event) = make_pool(Arc::clone(&joined_explicit));
+        pool.shutdown();
+        assert!(joined_explicit.load(Ordering::Acquire));
+        let set_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&set_calls);
+        Python::attach(|py| {
+            let is_set: bool = event
+                .bind(py)
+                .call_method0("is_set")
+                .expect("is_set")
+                .extract()
+                .expect("bool");
+            assert!(is_set);
+            let counter = pyo3::types::PyCFunction::new_closure(
+                py,
+                None,
+                None,
+                move |_: &Bound<'_, pyo3::types::PyTuple>, _| {
+                    calls_ref.fetch_add(1, Ordering::AcqRel);
+                },
+            )
+            .expect("counter");
+            event.bind(py).setattr("set", counter).expect("patch set");
+        });
+        pool.shutdown();
+        drop(pool);
+        assert_eq!(set_calls.load(Ordering::Acquire), 0);
+
+        let joined_drop = Arc::new(AtomicBool::new(false));
+        let (pool_drop, _) = make_pool(Arc::clone(&joined_drop));
+        drop(pool_drop);
+        assert!(joined_drop.load(Ordering::Acquire));
     }
 }

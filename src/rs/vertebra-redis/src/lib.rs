@@ -62,6 +62,11 @@ pub fn parse_cluster_redirect(
 
 #[pymodule(name = "_native", gil_used = false)]
 fn _redis(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {
+        label: "redis",
+        default_workers: None,
+        max_blocking_threads: None,
+    });
     vertebra_resp::ensure_rustls_provider();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;

@@ -48,6 +48,11 @@ pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
 /// Native Sybase (TDS 5.0) Python extension module (`vertebra.db.adapters.sybase._native`).
 #[pymodule(name = "_native", gil_used = false)]
 pub fn _sybase(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {
+        label: "sybase",
+        default_workers: None,
+        max_blocking_threads: None,
+    });
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;
