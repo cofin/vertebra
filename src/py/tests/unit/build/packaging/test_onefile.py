@@ -693,10 +693,126 @@ def test_onefile_infers_zstd_compression_for_tar_zst_archive(tmp_path: Path) -> 
     "alias",
     ["darwin-universal", "macos-universal", "universal-apple-darwin", "universal2-apple-darwin"],
 )
-def test_build_target_rejects_universal_macos_until_vacpack_03(alias: str) -> None:
-    """Universal macOS aliases fail loudly with guidance to build arm64 and x64 separately."""
-    with pytest.raises(ValueError, match="vacpack 0.3.0"):
-        BuildTarget.resolve(alias)
+def test_build_target_resolves_universal_macos(alias: str) -> None:
+    """Universal macOS aliases resolve to universal-apple-darwin, expand to both arches, and map to vacpack."""
+    resolved = BuildTarget.resolve(alias, python_version="3.13")
+    assert resolved.os_name == "darwin"
+    assert resolved.arch == "universal"
+    assert resolved.rust_triple == "universal-apple-darwin"
+    assert resolved.is_universal is True
+    assert [t.rust_triple for t in resolved.expand()] == ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+    vac_target = resolved.to_vacpack_target()
+    assert vac_target == vacpack.TargetSpec.universal_darwin()
+    assert OnefileBuilder.tauri_sidecar_filename("demo", resolved) == "demo-universal-apple-darwin"
+    with pytest.raises(ValueError, match="multiple architectures"):
+        _ = resolved.pbs_archive_name
+    with pytest.raises(ValueError, match="multiple architectures"):
+        _ = resolved.pbs_url
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"entry_kind": "auto"}, "explicit entry_kind"),
+        ({"entry_kind": "server", "runtime_archive": Path("py.tar.gz")}, "runtime_archive"),
+        ({"entry_kind": "server", "server_binary": Path("srv")}, "server_binary"),
+        ({"entry_kind": "server", "archive": Path("out.tar.gz")}, "archive"),
+        ({"entry_kind": "server", "directory": Path("staged")}, "directory"),
+        ({"entry_kind": "server", "custom_launcher": Path("launcher")}, "custom_launcher"),
+    ],
+)
+def test_universal_macos_rejects_single_arch_options(
+    tmp_path: Path,
+    overrides: dict[str, Any],
+    match: str,
+) -> None:
+    """Universal macOS onefile config rejects auto entry_kind and single-architecture options."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    target = BuildTarget.resolve("darwin-universal")
+    with pytest.raises(ValueError, match=match):
+        OnefileBuilder.from_config(OnefileConfig(project_dir=project, target=target, **overrides))
+
+    dist = _payload_tree(tmp_path / "dist", {"__main__.py": b"raise SystemExit(0)\n"})
+    with pytest.raises(ValueError, match="dist_dir"):
+        OnefileBuilder.from_config(OnefileConfig(dist_dir=dist, target=target, entry_kind="server"))
+
+
+def test_universal_macos_pack_and_download_integration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Universal target builds configure TargetSpec.universal_darwin, defer per-arch pins, and expand downloads."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname = "demo-uni"\nversion = "1.0.0"\n', encoding="utf-8")
+    (project / "app.py").write_text("def run() -> int:\n    return 0\n", encoding="utf-8")
+    target = BuildTarget.resolve("darwin-universal")
+    builder = OnefileBuilder.from_config(OnefileConfig(project_dir=project, target=target, entry_kind="command"))
+    pack_cfg, plugin = builder._build_project_pack_config(
+        vacpack,
+        vacpack.TargetSpec.universal_darwin(),
+        tmp_path / "demo-uni",
+    )
+    assert pack_cfg.target == vacpack.TargetSpec.universal_darwin()
+    assert pack_cfg.python.url is None
+    assert plugin.stage_target_python is True
+
+    downloaded: list[str] = []
+
+    def _fake_download(self: vacpack.Packer, *, include_python: bool = False) -> dict[str, Any]:
+        _ = include_python
+        assert isinstance(self._config.target, vacpack.TargetSpec)
+        downloaded.append(self._config.target.target_triple)
+        return {"target": self._config.target.target_triple}
+
+    monkeypatch.setattr(vacpack.Packer, "download", _fake_download)
+    results = OnefileBuilder.download(["darwin-universal", "darwin-arm64", "linux-x64"])
+    assert len(results) == 3
+    assert downloaded == ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]
+
+
+def test_universal_macos_inspect_and_extract_forward_arch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """inspect_trailer and extract_to forward the optional arch selector to vacpack.TrailerCodec."""
+    fake_bin = tmp_path / "demo-universal"
+    fake_bin.write_bytes(b"bin")
+    seen_verify: list[str | None] = []
+    seen_extract: list[str | None] = []
+    fake_info = vacpack.TrailerInfo(
+        payload_offset=0,
+        payload_size=4,
+        sha256="0" * 64,
+        launcher_size=0,
+        config=vacpack.LaunchConfig(app_name="demo", python_script="__main__.py"),
+    )
+
+    def _fake_verify(path: Path, *, arch: str | None = None) -> vacpack.TrailerInfo:
+        _ = path
+        seen_verify.append(arch)
+        return fake_info
+
+    def _fake_extract(path: Path, destination: Path, *, arch: str | None = None) -> vacpack.TrailerInfo:
+        _ = path
+        seen_extract.append(arch)
+        with tarfile.open(destination, "w:gz") as tar:
+            info = tarfile.TarInfo(name="demo/hello.txt")
+            data = b"hi"
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        return fake_info
+
+    monkeypatch.setattr(vacpack.TrailerCodec, "verify", staticmethod(_fake_verify))
+    monkeypatch.setattr(vacpack.TrailerCodec, "extract_archive", staticmethod(_fake_extract))
+
+    meta = OnefileBuilder.inspect_trailer(fake_bin, arch="arm64")
+    assert meta["payload_size"] == 4
+    out = OnefileBuilder.extract_to(fake_bin, tmp_path / "unpacked", arch="x86_64")
+    assert (out / "hello.txt").read_bytes() == b"hi"
+    assert seen_verify == ["arm64"]
+    assert seen_extract == ["x86_64"]
 
 
 @pytest.mark.parametrize(
@@ -1121,7 +1237,8 @@ def test_cli_build_forwards_multi_target_wheels_dir_runtimes_assets_and_prefetch
         (["--onefile", "--runtime-path", "=only-path"], "expected NAME=PATH"),
         (["--onefile", "--assets-mount", "missing-colon"], "expected SRC:DEST"),
         (["--onefile", "--assets-mount", "src:"], "expected SRC:DEST"),
-        (["--onefile", "--target", "darwin-universal"], "vacpack 0.3.0"),
+        (["--onefile", "--standalone", "--target", "darwin-universal"], "Cannot combine universal macOS target"),
+        (["--standalone", "--target", "darwin-universal"], "one architecture"),
     ],
 )
 def test_cli_build_rejects_invalid_packaging_flags(
@@ -1186,23 +1303,15 @@ def test_pack_targets_fails_fast_before_building_earlier_targets(
     project = tmp_path / "proj"
     project.mkdir()
     packed: list[BuildTarget] = []
-    real_from_config = OnefileBuilder.from_config
-
-    def _fail_second(cfg: OnefileConfig) -> OnefileBuilder:
-        if cfg.target is not None and cfg.target.rust_triple == "aarch64-apple-darwin":
-            msg = "invalid second target config"
-            raise ValueError(msg)
-        return real_from_config(cfg)
 
     def _record_pack(self: OnefileBuilder, output_path: Path | None = None) -> OnefileResult:
         _ = output_path
         packed.append(self.target)
         raise AssertionError("pack must not run when a later target fails validation")
 
-    monkeypatch.setattr(OnefileBuilder, "from_config", staticmethod(_fail_second))
     monkeypatch.setattr(OnefileBuilder, "pack", _record_pack)
-    with pytest.raises(ValueError, match="invalid second target config"):
-        OnefileBuilder.pack_targets(["linux-x64", "darwin-arm64"], OnefileConfig(project_dir=project))
+    with pytest.raises(ValueError, match="explicit entry_kind"):
+        OnefileBuilder.pack_targets(["linux-x64", "darwin-universal"], OnefileConfig(project_dir=project))
     assert packed == []
 
 

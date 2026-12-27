@@ -417,3 +417,15 @@ def test_packaging_plugin_warns_on_macos_cross_build_without_apple_tools(
         warnings.simplefilter("always")
         assert plugin_mod._relocate_server_binary(stub, lib_dir, target) is None
     assert caught == []
+
+
+@pytest.mark.parametrize("triple", ["aarch64-apple-darwin", "x86_64-apple-darwin"])
+def test_packaging_plugin_before_stage_pins_per_target_python(tmp_path: Path, triple: str) -> None:
+    """When stage_target_python is enabled, before_stage fills the per-architecture PBS pin."""
+    target = TargetSpec.resolve(triple)
+    cfg = PackConfig(name="demo", script="__main__.py", target=target, python=PythonConfig(version="3.12"))
+    ctx = PackContext(config=cfg, target=target, work_dir=tmp_path, staging_dir=tmp_path / "staging")
+    PackagingPlugin(stage_target_python=True).before_stage(ctx)
+    assert ctx.config.python.url is not None
+    assert triple in ctx.config.python.url
+    assert ctx.config.python.sha256 is not None

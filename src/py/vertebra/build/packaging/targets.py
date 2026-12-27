@@ -13,14 +13,14 @@ __all__ = (
     "PBS_BASE_URL",
     "PBS_RELEASE_TAG",
     "SUPPORTED_PYTHON_VERSIONS",
+    "UNIVERSAL_DARWIN_TRIPLE",
     "BuildTarget",
 )
 
 PBS_RELEASE_TAG: str = "20260807"
 PBS_BASE_URL: str = "https://github.com/astral-sh/python-build-standalone/releases/download"
-_UNIVERSAL_MACOS_ALIASES: frozenset[str] = frozenset(
-    {"darwin-universal", "macos-universal", "universal-apple-darwin", "universal2-apple-darwin"}
-)
+UNIVERSAL_DARWIN_TRIPLE: str = "universal-apple-darwin"
+_UNIVERSAL_DARWIN_COMPONENTS: tuple[str, str] = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 
 SUPPORTED_PYTHON_VERSIONS: tuple[str, ...] = (
     "3.12",
@@ -67,6 +67,10 @@ KNOWN_TARGETS: dict[str, tuple[str, str, str, str]] = {
     "macos-aarch64": ("darwin", "aarch64", "apple", "aarch64-apple-darwin"),
     "macos-arm64": ("darwin", "aarch64", "apple", "aarch64-apple-darwin"),
     "aarch64-apple-darwin": ("darwin", "aarch64", "apple", "aarch64-apple-darwin"),
+    "darwin-universal": ("darwin", "universal", "apple", UNIVERSAL_DARWIN_TRIPLE),
+    "macos-universal": ("darwin", "universal", "apple", UNIVERSAL_DARWIN_TRIPLE),
+    "universal-apple-darwin": ("darwin", "universal", "apple", UNIVERSAL_DARWIN_TRIPLE),
+    "universal2-apple-darwin": ("darwin", "universal", "apple", UNIVERSAL_DARWIN_TRIPLE),
     "windows-x86_64": ("windows", "x86_64", "msvc", "x86_64-pc-windows-msvc"),
     "windows-x64": ("windows", "x86_64", "msvc", "x86_64-pc-windows-msvc"),
     "windows-amd64": ("windows", "x86_64", "msvc", "x86_64-pc-windows-msvc"),
@@ -96,19 +100,40 @@ class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
         """Return True when targeting a free-threaded Python build (e.g. 3.14t)."""
         return self.python_version.endswith("t")
 
+    @property
+    def is_universal(self) -> bool:
+        """Return True when targeting a combined macOS universal (FAT Mach-O) executable."""
+        return self.arch == "universal"
+
+    def expand(self) -> tuple["BuildTarget", ...]:
+        """Return single-architecture targets spanned by this target (both macOS arches when universal)."""
+        if not self.is_universal:
+            return (self,)
+        return tuple(
+            self.resolve(triple, python_version=self.python_version) for triple in _UNIVERSAL_DARWIN_COMPONENTS
+        )
+
     def to_vacpack_target(self) -> Any:
         """Convert this build target into a ``vacpack.TargetSpec``.
 
         macOS target specs default to a macOS 13.0 compatibility floor under
-        ``vacpack`` 0.2.0, configurable per build via
-        ``OnefileConfig.min_macos_version`` and ``vtb build --min-macos``.
+        ``vacpack``, configurable per build via ``OnefileConfig.min_macos_version``
+        and ``vtb build --min-macos``.
         """
         vacpack_mod = ensure_module("vacpack", package="vertebra-server[pack]", extra="pack")
+        if self.is_universal:
+            return vacpack_mod.TargetSpec.universal_darwin()
         return vacpack_mod.resolve_target(self.rust_triple)
 
     @property
     def pbs_archive_name(self) -> str:
         """Return the python-build-standalone archive filename."""
+        if self.is_universal:
+            msg = (
+                "Universal macOS targets span multiple architectures; "
+                "resolve darwin-arm64 and darwin-x64 for individual Python archive coordinates"
+            )
+            raise ValueError(msg)
         vacpack_mod = import_optional("vacpack")
         if vacpack_mod is not None:
             pin = vacpack_mod.resolve_pbs_pin(vacpack_mod.resolve_target(self.rust_triple), self.python_version)
@@ -120,6 +145,12 @@ class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
     @property
     def pbs_url(self) -> str:
         """Return the full download URL for the python-build-standalone archive."""
+        if self.is_universal:
+            msg = (
+                "Universal macOS targets span multiple architectures; "
+                "resolve darwin-arm64 and darwin-x64 for individual Python archive coordinates"
+            )
+            raise ValueError(msg)
         vacpack_mod = import_optional("vacpack")
         if vacpack_mod is not None:
             pin = vacpack_mod.resolve_pbs_pin(vacpack_mod.resolve_target(self.rust_triple), self.python_version)
@@ -184,14 +215,7 @@ class BuildTarget(msgspec.Struct, frozen=True, gc=False, cache_hash=True):
         cls._validate_python_version(python_version)
         if not target or target in {"host", "native"}:
             return cls.detect_host(python_version=python_version)
-        normalized = target.strip().lower()
-        if normalized in _UNIVERSAL_MACOS_ALIASES:
-            msg = (
-                f"Universal macOS target {target!r} requires vacpack 0.3.0; "
-                "build darwin-arm64 and darwin-x64 separately for now"
-            )
-            raise ValueError(msg)
-        entry = KNOWN_TARGETS.get(normalized)
+        entry = KNOWN_TARGETS.get(target.strip().lower())
         if entry is None:
             msg = f"Unsupported build target specification: {target}"
             raise ValueError(msg)

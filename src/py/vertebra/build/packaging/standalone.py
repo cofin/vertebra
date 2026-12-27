@@ -88,6 +88,11 @@ def detect_freethreaded_sdist_packages(project_dir: Path, target: BuildTarget) -
     """
     if not target.is_freethreaded:
         return ()
+    if target.is_universal:
+        combined: set[str] = set()
+        for component in target.expand():
+            combined.update(detect_freethreaded_sdist_packages(project_dir, component))
+        return tuple(sorted(combined))
     expected_abi = _freethreaded_abi_tag(target.python_version)
     flagged: set[str] = set()
     for filename, table_key in _LOCKFILE_SOURCES:
@@ -151,6 +156,9 @@ class StandaloneBuilder:
         profile: str = "release",
         include_agent_skills: bool = False,
     ) -> None:
+        if target.is_universal:
+            msg = "Universal macOS targets require onefile packaging (standalone directories support one architecture)"
+            raise ValueError(msg)
         self.project_dir = project_dir
         self.target = target
         self.entrypoint = entrypoint

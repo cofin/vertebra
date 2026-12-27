@@ -1,5 +1,6 @@
 """Vacpack plugin integrating Vertebra application staging, server relocation, and bootstrap generation."""
 
+import dataclasses
 import hashlib
 import os
 import re
@@ -16,6 +17,7 @@ from vertebra.build.packaging.standalone import (
     _stage_app_tree,
 )
 from vertebra.build.packaging.targets import SUPPORTED_PYTHON_VERSIONS, BuildTarget
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import format_json
 
 __all__ = ("PackagingPlugin",)
@@ -61,6 +63,7 @@ class PackagingPlugin:
         "project_dir",
         "server_binary",
         "server_sha256",
+        "stage_target_python",
     )
 
     name: str = "vertebra"
@@ -75,6 +78,7 @@ class PackagingPlugin:
         server_sha256: str | None = None,
         include_agent_skills: bool = False,
         profile: str = "release",
+        stage_target_python: bool = False,
     ) -> None:
         self.project_dir = project_dir
         self.entrypoint = entrypoint
@@ -83,6 +87,7 @@ class PackagingPlugin:
         self.server_sha256 = server_sha256
         self.include_agent_skills = include_agent_skills
         self.profile = profile
+        self.stage_target_python = stage_target_python
 
     def configure(self, config: Any) -> Any:
         """Validate packaging safety guards before staging."""
@@ -93,8 +98,17 @@ class PackagingPlugin:
         return config
 
     def before_stage(self, ctx: Any) -> None:
-        """Run pre-staging hook."""
-        _ = ctx
+        """Resolve a per-architecture Python pin when staging a dependency-free universal build."""
+        if not self.stage_target_python:
+            return
+        python_cfg = getattr(ctx.config, "python", None)
+        if python_cfg is None or python_cfg.path is not None or python_cfg.url is not None:
+            return
+        vacpack_mod = ensure_module("vacpack", package="vertebra-server[pack]", extra="pack")
+        pin = vacpack_mod.resolve_pbs_pin(ctx.target, str(python_cfg.version))
+        ctx.config = ctx.config.with_overrides(
+            python=dataclasses.replace(python_cfg, url=pin.url, sha256=pin.sha256),
+        )
 
     def after_stage(self, ctx: Any) -> None:
         """Stage app sources, skills, and ``vertebra-server`` binary, wire env, and render bootstrap."""
