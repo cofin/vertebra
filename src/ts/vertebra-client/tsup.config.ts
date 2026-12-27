@@ -28,7 +28,7 @@ export default defineConfig({
     "src/acp.ts",
   ],
   format: ["esm"],
-  dts: true,
+  dts: false,
   clean: true,
   splitting: true,
   sourcemap: false,

@@ -1,7 +1,7 @@
 import { BoundedKeySet } from "./internal/lru_set";
 import { ReconnectScheduler } from "./internal/reconnect";
 
-export type WebSocketBinaryFrame = ArrayBuffer | ArrayBufferView;
+export type WebSocketBinaryFrame = ArrayBuffer | ArrayBufferView<ArrayBuffer>;
 
 /** Socket interface implemented by browser WebSockets and native adapters. */
 export type WebSocketConnection = Pick<

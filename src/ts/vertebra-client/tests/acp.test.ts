@@ -40,14 +40,14 @@ import { JSONRPC_INTERNAL_ERROR } from "../src/acp/types";
 import { createDeferred } from "./helpers";
 
 class FakeWebSocket implements ACPWebSocketLike {
-  static readonly CONNECTING = 0;
-  static readonly OPEN = 1;
-  static readonly CLOSING = 2;
-  static readonly CLOSED = 3;
+  static readonly CONNECTING = 0 as const;
+  static readonly OPEN = 1 as const;
+  static readonly CLOSING = 2 as const;
+  static readonly CLOSED = 3 as const;
 
   readonly url: string;
   readonly protocols?: string | string[];
-  readyState = FakeWebSocket.CONNECTING;
+  readyState: ACPWebSocketLike["readyState"] = FakeWebSocket.CONNECTING;
   binaryType?: BinaryType;
   readonly sentFrames: string[] = [];
   closedWith: { code?: number; reason?: string } | null = null;

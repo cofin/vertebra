@@ -268,7 +268,7 @@ describe("WorkflowLiveSubscriber", () => {
 
     const connectSocket = async (url: string) => {
       const ws = {
-        readyState: 1,
+        readyState: 1 as 0 | 1 | 2 | 3,
         protocol: "",
         binaryType: "arraybuffer" as BinaryType,
         onopen: null as ((ev: Event) => void) | null,
