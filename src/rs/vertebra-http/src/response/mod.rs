@@ -152,6 +152,48 @@ pub async fn handle_buffered_with_peer(
     .await
 }
 
+/// Validate inbound `Host` headers and URI `:authority` consistency per RFC 9110.
+pub(crate) fn has_valid_inbound_host(
+    headers: &http::HeaderMap,
+    authority: Option<&http::uri::Authority>,
+) -> bool {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let header_host = match hosts.next() {
+        Some(first) => {
+            if hosts.next().is_some() {
+                return false;
+            }
+            let Ok(raw) = first.to_str() else {
+                return false;
+            };
+            let trimmed = raw.trim_matches(|c| matches!(c, ' ' | '\t'));
+            if !crate::config::is_valid_host_header(trimmed) {
+                return false;
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    let authority_host = if let Some(auth) = authority {
+        let raw = auth.as_str();
+        if !crate::config::is_valid_host_header(raw) {
+            return false;
+        }
+        Some(raw)
+    } else {
+        None
+    };
+
+    if let (Some(h), Some(a)) = (header_host, authority_host)
+        && !h.eq_ignore_ascii_case(a)
+    {
+        return false;
+    }
+
+    true
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "internal ingress dispatch forwards per-connection metadata without extra allocation"
@@ -166,18 +208,21 @@ async fn dispatch_request(
     peer_identity: Option<Arc<ClientIdentity>>,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    let outcome = crate::tls::apply_ingress_proxy_headers(
-        &mut parts.headers,
-        peer_addr,
-        secure,
-        &state.config.trusted_proxies,
-        state.proxy_headers.as_ref(),
-    );
-    peer_addr = outcome.effective_peer;
-    secure = outcome.effective_secure;
+    let inbound_host_valid = has_valid_inbound_host(&parts.headers, parts.uri.authority());
+    if inbound_host_valid {
+        let outcome = crate::tls::apply_ingress_proxy_headers(
+            &mut parts.headers,
+            peer_addr,
+            secure,
+            &state.config.trusted_proxies,
+            state.proxy_headers.as_ref(),
+        );
+        peer_addr = outcome.effective_peer;
+        secure = outcome.effective_secure;
 
-    if let Some(identity) = peer_identity.as_deref() {
-        crate::tls::inject_verified_client_identity_headers(&mut parts.headers, identity);
+        if let Some(identity) = peer_identity.as_deref() {
+            crate::tls::inject_verified_client_identity_headers(&mut parts.headers, identity);
+        }
     }
 
     let log_capture = state.access_logger.as_ref().and_then(|logger| {
@@ -187,16 +232,25 @@ async fn dispatch_request(
         Some(capture_request_log_state(logger, &parts, peer_addr, secure))
     });
 
-    let mut resp = dispatch_request_inner(
-        parts,
-        body,
-        on_upgrade,
-        peer_addr,
-        collector_shard,
-        secure,
-        &state,
-    )
-    .await;
+    let mut resp = if !inbound_host_valid {
+        let mut bad = error_response(StatusCode::BAD_REQUEST, "Invalid host header");
+        if parts.version == http::Version::HTTP_11 && parts.headers.contains_key(header::UPGRADE) {
+            bad.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        bad
+    } else {
+        dispatch_request_inner(
+            parts,
+            body,
+            on_upgrade,
+            peer_addr,
+            collector_shard,
+            secure,
+            &state,
+        )
+        .await
+    };
     apply_server_header(resp.headers_mut(), state.server_header.as_ref());
     if let Some(port) = state.http3_port {
         crate::http3::inject_alt_svc_header(
@@ -386,11 +440,10 @@ async fn dispatch_request_inner(
     }
     let req_path = parts.uri.path();
     if let Some(ref allowed_hosts) = state.allowed_hosts {
-        let raw_host = parts
-            .headers
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .or_else(|| parts.uri.authority().map(http::uri::Authority::as_str));
+        let raw_host = match parts.headers.get(header::HOST) {
+            Some(v) => v.to_str().ok(),
+            None => parts.uri.authority().map(http::uri::Authority::as_str),
+        };
         match allowed_hosts.evaluate(req_path, raw_host) {
             AllowedHostDecision::Allow => {}
             AllowedHostDecision::RedirectWww { bare_host, port } => {

@@ -1,11 +1,11 @@
 """Route-annotation/controller-driven MCP and browser WebMCP integration for Django."""
 
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, cast
 
 from vertebra._vertebra import Request, Response
-from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.mcp.controllers import (
     PromptController,
     SkillController,
@@ -62,7 +62,7 @@ def dispatch_mcp_request(
     if isinstance(request, Request):
         method = request.method.upper()
         path = request.path or resolved.path
-        headers = request.headers_dict()
+        headers: Mapping[str, str] = LoweredHeaders.from_pairs(request.headers.items(), lowered=True)
         body = bytes(request.body or b"")
         req_id = int(request.request_id)
         context = AgentContext.from_headers(headers, identity_source=resolved.identity_source)
@@ -77,7 +77,15 @@ def dispatch_mcp_request(
         method = str(getattr(request, "method", "POST") or "POST").upper()
         path = str(getattr(request, "path", resolved.path) or resolved.path)
         raw_headers = getattr(request, "headers", None)
-        headers = {str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, Mapping) else {}
+        if isinstance(raw_headers, Mapping):
+            multi_items_fn = getattr(raw_headers, "multi_items", None)
+            if callable(multi_items_fn):
+                raw_pairs = cast("Iterable[tuple[Any, Any]]", multi_items_fn())
+                headers = LoweredHeaders.from_pairs((str(k), str(v)) for k, v in raw_pairs)
+            else:
+                headers = {str(k): str(v) for k, v in raw_headers.items()}
+        else:
+            headers = {}
         body = bytes(getattr(request, "body", b"") or b"")
         req_id = 0
         meta = getattr(request, "META", None)

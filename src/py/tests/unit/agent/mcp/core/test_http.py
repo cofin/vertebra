@@ -462,6 +462,26 @@ async def test_mcp_allowed_hosts_enforced_across_http_methods(
     await core.aclose()
 
 
+@pytest.mark.parametrize("method", ["POST", "GET", "DELETE", "OPTIONS"])
+async def test_mcp_duplicate_host_rejected_even_when_allowed_hosts_empty(method: str) -> None:
+    """MCPCore.reject_early and handle reject duplicate Host headers unconditionally when allowed_hosts is empty."""
+    core = MCPCore(config=MCPConfig(allowed_hosts=()))
+    dup_headers = LoweredHeaders.from_pairs(
+        [("host", "a.example.com"), ("host", "b.example.com")],
+        lowered=True,
+    )
+    early = core.reject_early(method, dup_headers)
+    assert early is not None
+    assert early.status == 403
+    assert early.body == b"Host not allowed"
+
+    body = b'{"jsonrpc":"2.0","id":1,"method":"ping"}' if method == "POST" else b""
+    resp = await core.handle(MCPHttpRequest(method=method, path="/mcp", headers=dup_headers, body=body))
+    assert resp.status == 403
+    assert resp.body == b"Host not allowed"
+    await core.aclose()
+
+
 async def test_stateful_post_skips_lazy_sse_when_client_lacks_sampling_and_elicitation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

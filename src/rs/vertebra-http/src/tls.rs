@@ -549,11 +549,7 @@ fn walk_forwarded_ip_chain(
 }
 
 fn is_valid_forwarded_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 1024
-        && host
-            .bytes()
-            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    host.len() <= 1024 && crate::config::is_valid_host_header(host)
 }
 
 /// Inject verified mTLS client certificate identity attributes into request headers.
@@ -1500,6 +1496,26 @@ mod tests {
         );
         compiled.apply(&mut invalid_host_headers, peer, false);
         assert_eq!(invalid_host_headers[http::header::HOST], "safe.example");
+
+        for bad_forwarded_host in [
+            r#"for=203.0.113.5;proto=https;host="evil.test,api.example.com""#,
+            r#"for=203.0.113.5;proto=https;host="evil.test;api.example.com""#,
+            r#"for=203.0.113.5;proto=https;host="api.example.com:99999""#,
+            r#"for=203.0.113.5;proto=https;host="[example.com]""#,
+        ] {
+            let mut bad_fwd = HeaderMap::new();
+            bad_fwd.insert(http::header::HOST, HeaderValue::from_static("safe.example"));
+            bad_fwd.insert(
+                http::header::FORWARDED,
+                HeaderValue::from_static(bad_forwarded_host),
+            );
+            compiled.apply(&mut bad_fwd, peer, false);
+            assert_eq!(
+                bad_fwd[http::header::HOST],
+                "safe.example",
+                "bad forwarded host must be ignored: {bad_forwarded_host}"
+            );
+        }
     }
 
     #[test]

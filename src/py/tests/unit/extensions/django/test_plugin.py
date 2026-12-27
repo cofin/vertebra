@@ -1334,6 +1334,22 @@ def test_django_mcp_lazy_app_init_is_thread_safe() -> None:
     assert len(set(apps_seen)) == 1
 
 
+def test_django_mcp_native_request_rejects_duplicate_host_header() -> None:
+    """Native Request duplicate Host headers are preserved and rejected by dispatch_mcp_request."""
+    registry = ToolRegistry()
+    cfg = MCPConfig(server_name="django-dup-host", allowed_hosts=())
+    headers, body = _stateless_mcp_request("server/discover")
+    dup_headers: list[tuple[bytes, bytes]] = [
+        (b"host", b"good.example.test"),
+        (b"host", b"evil.example.test"),
+        *headers,
+    ]
+    req = Request.from_parts(method="POST", path="/mcp", headers=dup_headers, body=body)
+    resp = dispatch_mcp_request(registry, req, cfg)
+    assert resp.status == 403
+    assert bytes(resp.body) == b"Host not allowed"
+
+
 def test_django_drf_and_ninja_msgspec_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
     """DRF and django-ninja msgspec renderers/parsers encode, decode, and activate cleanly without deps."""
     renderer = JSONRenderer()

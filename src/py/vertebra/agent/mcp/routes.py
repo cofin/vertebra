@@ -18,7 +18,7 @@ from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, LoweredHeaders, enter_request_task
 from vertebra.agent.core.identity import resolve_caller_identity
 from vertebra.agent.core.schema import Tool, ToolExposure, ToolSpec
-from vertebra.agent.core.validation import cors_allow_origin, match_allowed_host, origin_allowed
+from vertebra.agent.core.validation import cors_allow_origin
 from vertebra.agent.mcp.auth import (
     extract_missing_scopes,
     format_bearer_challenge,
@@ -375,31 +375,26 @@ class MCPHttpHandler:
         request_host = lower.get("host")
         request_origin = lower.get("origin")
         config = self.service.config
-        host_origin_ok = _host_origin_validated or (
-            "host" not in lower.duplicates
-            and match_allowed_host(request_host, config.allowed_hosts)
-            and "origin" not in lower.duplicates
-            and origin_allowed(request_origin, request_host, config.allowed_origins)
-        )
+        if not _host_origin_validated:
+            rejected = self.service.reject_host_origin(lower)
+            if rejected is not None:
+                return rejected
         resolved_origin = (
-            cors_allow_origin(request_origin, request_host, config)
-            if host_origin_ok and request_origin is not None
-            else None
+            cors_allow_origin(request_origin, request_host, config) if request_origin is not None else None
         )
         if policy is not None and upper_method != "OPTIONS":
             if "authorization" in lower.duplicates:
                 lower = lower.without("authorization")
-            if host_origin_ok:
-                authorized = await policy.authorize(lower, validated_origin=resolved_origin)
-                if isinstance(authorized, MCPHttpResponse):
-                    return authorized
-                if context is None:
-                    context = AgentContext(identity=authorized)
-                else:
-                    context.identity = authorized
-                origin = resolved_origin if resolved_origin and resolved_origin != "*" else None
+            authorized = await policy.authorize(lower, validated_origin=resolved_origin)
+            if isinstance(authorized, MCPHttpResponse):
+                return authorized
+            if context is None:
+                context = AgentContext(identity=authorized)
+            else:
+                context.identity = authorized
+            origin = resolved_origin if resolved_origin and resolved_origin != "*" else None
         parsed_body: Any | None = None
-        if upper_method == "POST" and host_origin_ok and body:
+        if upper_method == "POST" and body:
             step_up, parsed_body = self._check_tool_call_scopes(body, context, policy, resolved_origin)
             if step_up is not None:
                 return step_up
@@ -410,14 +405,14 @@ class MCPHttpHandler:
             body=body,
             context=context,
             parsed_body=parsed_body,
-            host_origin_validated=host_origin_ok,
+            host_origin_validated=True,
         )
         response = (
             await self.service.handle(http_request, adopt_context=True)
             if adopt_context
             else await self.service.handle(http_request)
         )
-        if upper_method == "POST" and host_origin_ok and response.status == 200 and response.stream is None:
+        if upper_method == "POST" and response.status == 200 and response.stream is None:
             translated = self._translate_permission_scope_error(response, context, policy, resolved_origin)
             if translated is not None:
                 return translated
@@ -733,7 +728,11 @@ class AsgiMCPApp:
         if isinstance(scope, Mapping) and scope.get("headers") is not None:
             headers = self._extract_scope_headers(scope)
         elif isinstance(req_headers, Mapping):
-            headers = LoweredHeaders.from_pairs((str(k), str(v)) for k, v in req_headers.items())
+            multi_items = getattr(req_headers, "multi_items", None)
+            raw_pairs: Iterable[tuple[Any, Any]] = (
+                cast("Iterable[tuple[Any, Any]]", multi_items()) if callable(multi_items) else req_headers.items()
+            )
+            headers = LoweredHeaders.from_pairs((str(k), str(v)) for k, v in raw_pairs)
         else:
             headers = LoweredHeaders()
 
@@ -968,12 +967,16 @@ class WsgiMCPApp:
             method = str(getattr(request, "method", "POST") or "POST").upper()
             path = str(getattr(request, "path", self.config.path) or self.config.path)
             raw_headers = getattr(request, "headers", {})
-            as_dict_fn = getattr(raw_headers, "as_dict", None)
-            headers = (
-                LoweredHeaders.from_pairs(cast("dict[str, str]", as_dict_fn()).items())
-                if callable(as_dict_fn)
-                else LoweredHeaders.from_pairs((str(k), str(v)) for k, v in dict(raw_headers).items())
+            multi_items_fn = getattr(raw_headers, "multi_items", None)
+            items_fn = getattr(raw_headers, "items", None)
+            raw_pairs: Iterable[tuple[Any, Any]] = (
+                cast("Iterable[tuple[Any, Any]]", multi_items_fn())
+                if callable(multi_items_fn)
+                else cast("Iterable[tuple[Any, Any]]", items_fn())
+                if callable(items_fn)
+                else dict(raw_headers).items()
             )
+            headers = LoweredHeaders.from_pairs((str(k), str(v)) for k, v in raw_pairs)
             identity_source = None if self.bindings.authorization is not None else self.config.identity_source
             raw_path = AgentContext._decode_raw_path(getattr(request, "raw_path", None)) or (path or None)
             context = AgentContext.from_headers(headers, identity_source=identity_source, raw_path=raw_path)

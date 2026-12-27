@@ -1,5 +1,6 @@
 use crate::access_log::CompiledPathMatcher;
 use serde::{Deserialize, Serialize};
+use std::net::Ipv6Addr;
 
 fn default_www_redirect() -> bool {
     true
@@ -38,6 +39,13 @@ pub enum AllowedHostDecision<'a> {
     Reject,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedHost<'a> {
+    host: &'a str,
+    port: Option<&'a str>,
+    is_ipv6: bool,
+}
+
 /// Zero-allocation startup-compiled `Host` header validation policy.
 #[derive(Debug, Clone)]
 pub struct CompiledAllowedHosts {
@@ -64,26 +72,19 @@ impl CompiledAllowedHosts {
             if trimmed == "*" {
                 allow_all = true;
             } else if let Some(suffix_raw) = trimmed.strip_prefix('*') {
-                let parsed_suffix = if suffix_raw.contains(':') {
-                    split_host_and_port(suffix_raw)
-                } else {
-                    Some((suffix_raw, None))
-                };
-                if let Some((suffix_host, suffix_port)) = parsed_suffix
-                    && suffix_host.starts_with('.')
-                    && suffix_host.len() > 1
+                if let Some(after_dot) = suffix_raw.strip_prefix('.')
+                    && let Some(parsed) = parse_host_and_port(after_dot, false)
+                    && !parsed.is_ipv6
                 {
                     wildcard_suffixes.push((
-                        suffix_host.to_ascii_lowercase(),
-                        suffix_port.map(str::to_owned),
+                        format!(".{}", parsed.host.to_ascii_lowercase()),
+                        parsed.port.map(str::to_owned),
                     ));
                 }
-            } else if let Some((entry_host, entry_port)) = split_host_and_port(trimmed)
-                && !entry_host.is_empty()
-            {
+            } else if let Some(parsed) = parse_host_and_port(trimmed, true) {
                 exact_hosts.push((
-                    entry_host.to_ascii_lowercase(),
-                    entry_port.map(str::to_owned),
+                    parsed.host.to_ascii_lowercase(),
+                    parsed.port.map(str::to_owned),
                 ));
             }
         }
@@ -106,7 +107,7 @@ impl CompiledAllowedHosts {
     }
 
     #[inline]
-    fn is_host_allowed(&self, host: &str, port: Option<&str>) -> bool {
+    fn is_host_allowed(&self, host: &str, port: Option<&str>, is_ipv6: bool) -> bool {
         if self.allow_all {
             return true;
         }
@@ -115,7 +116,7 @@ impl CompiledAllowedHosts {
         }) {
             return true;
         }
-        if host.starts_with('.') || host.ends_with('.') {
+        if is_ipv6 || host.starts_with('.') || host.ends_with('.') {
             return false;
         }
         let host_bytes = host.as_bytes();
@@ -149,38 +150,46 @@ impl CompiledAllowedHosts {
         req_path: &str,
         raw_host: Option<&'a str>,
     ) -> AllowedHostDecision<'a> {
+        let parsed = match raw_host {
+            Some(raw) => match parse_host_and_port(raw, false) {
+                Some(parsed) => Some(parsed),
+                None => return AllowedHostDecision::Reject,
+            },
+            None => None,
+        };
         if self.exclude_paths.matches(req_path) {
             return AllowedHostDecision::Allow;
         }
         if self.allow_all && (!self.www_redirect || self.redirect_domains.is_empty()) {
             return AllowedHostDecision::Allow;
         }
-        let Some(raw) = raw_host else {
+        let Some(parsed) = parsed else {
             return AllowedHostDecision::Reject;
         };
-        let Some((host, port)) = split_host_and_port(raw) else {
-            return AllowedHostDecision::Reject;
-        };
+        let host = parsed.host;
+        let port = parsed.port;
         if self.www_redirect
+            && !parsed.is_ipv6
             && !self.redirect_domains.is_empty()
             && let Some(bare) = strip_www_prefix_ascii(host)
             && !bare.is_empty()
             && (self.matches_redirect_domain(host) || self.matches_redirect_domain(bare))
-            && self.is_host_allowed(bare, port)
+            && self.is_host_allowed(bare, port, false)
         {
             return AllowedHostDecision::RedirectWww {
                 bare_host: bare,
                 port,
             };
         }
-        if self.is_host_allowed(host, port) {
+        if self.is_host_allowed(host, port, parsed.is_ipv6) {
             return AllowedHostDecision::Allow;
         }
         if self.www_redirect
+            && !parsed.is_ipv6
             && self.redirect_domains.is_empty()
             && let Some(bare) = strip_www_prefix_ascii(host)
             && !bare.is_empty()
-            && self.is_host_allowed(bare, port)
+            && self.is_host_allowed(bare, port, false)
         {
             return AllowedHostDecision::RedirectWww {
                 bare_host: bare,
@@ -189,6 +198,12 @@ impl CompiledAllowedHosts {
         }
         AllowedHostDecision::Reject
     }
+}
+
+/// Return `true` when `raw` is a syntactically valid RFC 9110 `Host` header value.
+#[inline]
+pub(crate) fn is_valid_host_header(raw: &str) -> bool {
+    parse_host_and_port(raw, false).is_some()
 }
 
 #[inline]
@@ -200,46 +215,84 @@ fn strip_www_prefix_ascii(host: &str) -> Option<&str> {
     }
 }
 
-/// Split an HTTP `Host` header value into `(hostname, optional_port)` without allocating.
+#[inline]
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && matches!(port.parse::<u16>(), Ok(p) if p > 0)
+}
+
+#[inline]
+fn is_valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Split an HTTP `Host` header value into `(hostname, optional_port, is_ipv6)` without allocating.
 ///
-/// Bracketed IPv6 literals such as `[::1]:8000` return `("::1", Some("8000"))`.
-fn split_host_and_port(raw: &str) -> Option<(&str, Option<&str>)> {
-    let trimmed = raw.trim();
+/// Bracketed IPv6 literals such as `[::1]:8000` return `("::1", Some("8000"), true)`.
+/// Unbracketed IPv6 addresses are accepted only when `allow_bare_ipv6` is set for config entries.
+fn parse_host_and_port(raw: &str, allow_bare_ipv6: bool) -> Option<ParsedHost<'_>> {
+    let trimmed = raw.trim_matches(|c| matches!(c, ' ' | '\t'));
     if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed
-        .bytes()
-        .any(|b| !(0x21..=0x7e).contains(&b) || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
-    {
         return None;
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
         let end = rest.find(']')?;
         let host = &rest[..end];
-        if host.is_empty() {
+        if host.parse::<Ipv6Addr>().is_err() {
             return None;
         }
         let after = &rest[end + 1..];
         if after.is_empty() {
-            return Some((host, None));
+            return Some(ParsedHost {
+                host,
+                port: None,
+                is_ipv6: true,
+            });
         }
         let port = after.strip_prefix(':')?;
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        if !is_valid_port(port) {
             return None;
         }
-        return Some((host, Some(port)));
+        return Some(ParsedHost {
+            host,
+            port: Some(port),
+            is_ipv6: true,
+        });
     }
     if let Some(colon_idx) = trimmed.find(':') {
         let after = &trimmed[colon_idx + 1..];
         if after.contains(':') {
-            return Some((trimmed, None));
-        }
-        let host = &trimmed[..colon_idx];
-        if host.is_empty() || after.is_empty() || !after.bytes().all(|b| b.is_ascii_digit()) {
+            if allow_bare_ipv6 && trimmed.parse::<Ipv6Addr>().is_ok() {
+                return Some(ParsedHost {
+                    host: trimmed,
+                    port: None,
+                    is_ipv6: true,
+                });
+            }
             return None;
         }
-        return Some((host, Some(after)));
+        let host = &trimmed[..colon_idx];
+        if !is_valid_hostname(host) || !is_valid_port(after) {
+            return None;
+        }
+        return Some(ParsedHost {
+            host,
+            port: Some(after),
+            is_ipv6: false,
+        });
     }
-    Some((trimmed, None))
+    if !is_valid_hostname(trimmed) {
+        return None;
+    }
+    Some(ParsedHost {
+        host: trimmed,
+        port: None,
+        is_ipv6: false,
+    })
 }

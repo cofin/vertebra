@@ -4,6 +4,7 @@ mod allowed_hosts;
 mod mounts;
 
 pub use crate::zpages::ZPagesConfig;
+pub(crate) use allowed_hosts::is_valid_host_header;
 pub use allowed_hosts::{AllowedHostDecision, AllowedHostsOffloadConfig, CompiledAllowedHosts};
 pub use mounts::{OpenApiCacheConfig, RealtimeMountConfig, StaticMountConfig, WsMountConfig};
 
