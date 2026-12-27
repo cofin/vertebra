@@ -1100,9 +1100,11 @@ pub fn cell_to_oracledb_bind(
         }
         OracleCellValue::Str(s) => Ok(Box::new(s.clone())),
         OracleCellValue::Bytes(b) => Ok(Box::new(b.clone())),
-        OracleCellValue::Date { year, month, day } => Ok(Box::new(
-            oracledb::OracleTimestamp::new_date(*year as i16, *month, *day),
-        )),
+        OracleCellValue::Date { year, month, day } => {
+            let date = oracledb::OracleTimestamp::new_date(*year as i16, *month, *day)
+                .map_err(|e| OracleError::from_oracledb(&e))?;
+            Ok(Box::new(date))
+        }
         OracleCellValue::Timestamp {
             year,
             month,
@@ -1147,7 +1149,8 @@ pub fn cell_to_oracledb_bind(
                     *second,
                     *nanosecond,
                 )
-            };
+            }
+            .map_err(|e| OracleError::from_oracledb(&e))?;
             Ok(Box::new(ts))
         }
         OracleCellValue::Oson(oson_bytes) => {

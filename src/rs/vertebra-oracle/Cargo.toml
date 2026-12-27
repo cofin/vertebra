@@ -24,7 +24,7 @@ cbc = "0.2"
 chrono = { workspace = true }
 des = "0.8"
 hmac = "0.13"
-oracledb = { version = "=26.0.0-beta.6", features = ["arrow"] }
+oracledb = { version = "=26.0.0-beta.7", features = ["arrow"] }
 pbkdf2 = "0.13"
 pyo3 = { workspace = true }
 rustls-pemfile = { workspace = true }

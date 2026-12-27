@@ -17,8 +17,8 @@ extension-module = ["pyo3/extension-module"]
 test-server = []
 
 [dependencies]
-arrow-array = { version = "=60.2.0", default-features = false }
-arrow-schema = { version = "=60.2.0", default-features = false }
+arrow-array = { version = "=60.3.0", default-features = false }
+arrow-schema = { version = "=60.3.0", default-features = false }
 bytes = { workspace = true }
 mysql_async = { version = "=0.37.1", default-features = false, features = ["default-rustls"] }
 pyo3 = { workspace = true }
