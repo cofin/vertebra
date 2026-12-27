@@ -17,7 +17,7 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 bytes = { workspace = true }
-parking_lot = "0.12"
+parking_lot = "0.13"
 pyo3 = { workspace = true }
 tokio = { workspace = true }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["pyo3", "rustls-provider"] }

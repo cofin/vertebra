@@ -12,7 +12,7 @@ use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
 use rsa::pkcs1v15::{Signature as RsaSignature, SigningKey, VerifyingKey};
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use rsa::signature::{SignatureEncoding, Signer, Verifier};
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -291,12 +291,12 @@ fn encode_sorted_query(pairs: &mut [(&str, String)]) -> String {
         .join("&")
 }
 
-pub(crate) fn parse_rsa_private_key(pem: &str) -> Result<RsaPrivateKey, SigningError> {
+pub(crate) fn parse_rsa_private_key(pem: &str) -> Result<PrivateKey, SigningError> {
     let trimmed = require_non_empty(pem, || {
         SigningError::InvalidKey("RSA private key PEM must not be empty".to_string())
     })?;
-    RsaPrivateKey::from_pkcs8_pem(trimmed)
-        .or_else(|_| RsaPrivateKey::from_pkcs1_pem(trimmed))
+    PrivateKey::from_pkcs8_pem(trimmed)
+        .or_else(|_| PrivateKey::from_pkcs1_pem(trimmed))
         .map_err(|e| SigningError::InvalidKey(format!("invalid RSA private key PEM: {e}")))
 }
 
@@ -319,18 +319,18 @@ pub(crate) fn cached_rsa_signing_key(pem: &str) -> Result<Arc<SigningKey<Sha256>
         .insert(digest, key))
 }
 
-pub(crate) fn parse_rsa_public_key(pem: &str) -> Result<RsaPublicKey, SigningError> {
+pub(crate) fn parse_rsa_public_key(pem: &str) -> Result<PublicKey, SigningError> {
     let trimmed = require_non_empty(pem, || {
         SigningError::InvalidKey("RSA public key PEM must not be empty".to_string())
     })?;
-    if let Ok(pub_key) = RsaPublicKey::from_public_key_pem(trimmed) {
+    if let Ok(pub_key) = PublicKey::from_public_key_pem(trimmed) {
         return Ok(pub_key);
     }
-    if let Ok(pub_key) = RsaPublicKey::from_pkcs1_pem(trimmed) {
+    if let Ok(pub_key) = PublicKey::from_pkcs1_pem(trimmed) {
         return Ok(pub_key);
     }
     parse_rsa_private_key(trimmed)
-        .map(|priv_key| RsaPublicKey::from(&priv_key))
+        .map(|priv_key| PublicKey::from(&priv_key))
         .map_err(|e| SigningError::InvalidKey(format!("invalid RSA verification key PEM: {e}")))
 }
 
@@ -1815,14 +1815,38 @@ mod tests {
         assert!(cache.entries.is_empty());
         assert!(cache.order.is_empty());
 
-        let priv_key = RsaPrivateKey::from_components(
-            rsa::BigUint::from(3233u32),
-            rsa::BigUint::from(17u32),
-            rsa::BigUint::from(2753u32),
-            vec![rsa::BigUint::from(61u32), rsa::BigUint::from(53u32)],
-        )
-        .expect("construct small RSA key");
-        let pub_key = RsaPublicKey::from(&priv_key);
+        let test_pem = concat!(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDJTl8KiBfisWRw\n",
+            "nP4tfbLiOa0io1rTfTen2IIYQgek3ET1isNNTWqeWSaD8mzOrVlLZlAaDZopzq4Z\n",
+            "jzLNq9uwIDWPuCzZIVMIAGDpcI+cAuofDs9FGRh3x5fO78Z0ch4tfwAh3SZpcu4P\n",
+            "LqPpU1FwvhfHftK5UdM0LHW57xhPPzu+lfVuBH8fRULmrqQJvDpcwb0QZtHCTs/z\n",
+            "VWbLGhl1XCLUEI/95CnOVctJHeckgJL5chUXxDoXpZGyFfv8qz832BgO3LN7Hnn1\n",
+            "w9gLsidb94Bmq/kA49esiXDECgcBSRgZmpYSOZOwibU9RI3nFtNGb6IpGiXhiqI9\n",
+            "ci5V3jtFAgMBAAECggEAAN/7ltGaSqh3xdB5tUlUQiEjhMQTGTHm+N2tuCA4FH8k\n",
+            "zL4XILBbjhAAgB2uQNvrY290Frm94gA2s5s2CpRGiTdT4pWABoGRTz1HE5r6sJls\n",
+            "v7SLgn96ekW+i2DCW9gMZOXOhDw3F/9/q3yXWwzjjKyhyFpLSQNVnBXqb5m1lwXy\n",
+            "M9Eej90qFDr3Or+Y+Met0LEvt3E+tYuPjVlLTmQFjZOTCB/Kqudq3mkUG8G9cV6Y\n",
+            "YNN+RXjsHj7xsL3Rp+V6vua3B3hWjSnsqpl1u0CD0fBDOrbie2yCmK4n7C/0Hi7H\n",
+            "wwZoSGXR+y0hdMEXuZXX0iXjv3pFBvr7+RQwxWggAQKBgQDo8f2xFAUIUVH7t6Rm\n",
+            "nSN2XbVqOl2vdR47yoYS5HOxjgQtmgMqHQ4eusVIVirSStyGMs49ZtVGiL4cYqxs\n",
+            "vECXDHyiL3dPCcSS8MkzYcGv5QjXsuQLHvp4my2REWNB9RVCADslTIetMEFoFm0T\n",
+            "GvQz+RMvyJoGZl26mchwFGldRQKBgQDdOsGlqtjSc+TQ5q5YtZ0+phIzPZ1usbN4\n",
+            "qdjEYp5SCGNU2/AFayqKSPgD/ulMtdiXzA2qK4I9h5xmRE/A/FJVhW66S29+6CAP\n",
+            "/EGtfAYdFozsaZpjxCpYszagGVBnvViv9Y4KWUeyhN1lwfkbTLZ0jIiICt4Vp3Ci\n",
+            "5k6Vp2RGAQKBgA/6IQtXMy0p3rSkGNuM5ZTFwp6hmDFjmApDzsRW9PR1qCW0jYkC\n",
+            "6ygCaWuXtWItDkkKDQk7F1+6G0f5IJhopQl3Ksk49jbulZP6feJPTyiQTfX1aBy3\n",
+            "KDjDc/GiPquUcrvPJj9dq2Seja3k8+A+lgdGiyFY4e+Ub9NPnubJD5z9AoGBALeA\n",
+            "2kmpykne2eixv+JTWwgxRp18OU8tVTn8YJKdXsear5IfERvdhZ7I4fimhCweFnfr\n",
+            "SVZi2phhGUj21tS0NzM7B9q9YdF5h8barjvRyVxtbR1YhzjD6YBDv0bTWI+ETsE9\n",
+            "xMEuxzr73I1gdVnAqwNH4qQ9p3N8vQBSWtLl01YBAoGBAND7MuyVNdG+9pGItdFt\n",
+            "k9pz3Vc9t+8Fn31K9HldC9ejmnBapfkgwLdJemLQaqAs6tkbG2ajlCqv7Y4ZAARc\n",
+            "qkcDJbfy9jP/h7kvb/UNP21SxDscrKTAczxEm7PiTk3HPNOwx3/N6tPc+5HhR8LR\n",
+            "8OwWavCVE6HreFLFfrEAgSgF\n",
+            "-----END PRIVATE KEY-----\n"
+        );
+        let priv_key = parse_rsa_private_key(test_pem).expect("parse test RSA key");
+        let pub_key = PublicKey::from(&priv_key);
         RSA_SIGNING_KEY_CACHE
             .write()
             .unwrap()

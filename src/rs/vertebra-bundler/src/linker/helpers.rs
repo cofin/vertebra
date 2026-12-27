@@ -4,8 +4,8 @@ use oxc_allocator::{ArenaBox, ArenaVec, GetAllocator};
 use oxc_ast::ast::{
     Argument, AssignmentOperator, AssignmentTarget, BindingPattern, ExportDefaultDeclarationKind,
     Expression, FormalParameters, Function, FunctionBody, FunctionType, IdentifierName,
-    ModuleExportName, NumberBase, ObjectPropertyKind, PropertyKey, PropertyKind, ReturnStatement,
-    Statement, VariableDeclarationKind, VariableDeclarator,
+    ModuleExportName, ObjectPropertyKind, PropertyKey, ReturnStatement, Statement,
+    VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_ast::builder::AstBuilder;
 use oxc_span::{SPAN, Span};
@@ -35,7 +35,7 @@ pub(super) fn collect_binding_names(pattern: &BindingPattern<'_>, out: &mut Vec<
             }
         }
         BindingPattern::ArrayPattern(arr) => {
-            for elem in arr.elements.iter().flatten() {
+            for elem in arr.elements.iter().filter_map(|e| e.as_binding_pattern()) {
                 collect_binding_names(elem, out);
             }
             if let Some(rest) = &arr.rest {
@@ -85,7 +85,6 @@ pub(super) fn make_require_call_named<'a>(
         SPAN,
         dep_id as f64,
         None,
-        NumberBase::Decimal,
         builder,
     ));
     let args = ArenaVec::from_array_in([arg], builder);
@@ -96,7 +95,7 @@ pub(super) fn make_indirect_callee<'a>(
     member_expr: Expression<'a>,
     builder: &AstBuilder<'a>,
 ) -> Expression<'a> {
-    let zero = Expression::new_numeric_literal(SPAN, 0.0, None, NumberBase::Decimal, builder);
+    let zero = Expression::new_numeric_literal(SPAN, 0.0, None, builder);
     let seq = Expression::new_sequence_expression(
         SPAN,
         ArenaVec::from_array_in([zero, member_expr], builder),
@@ -175,11 +174,8 @@ pub(super) fn make_esmodule_marker<'a>(builder: &AstBuilder<'a>) -> Statement<'a
     let prop = ObjectPropertyKind::ObjectProperty(ArenaBox::new_in(
         oxc_ast::ast::ObjectProperty::new(
             SPAN,
-            PropertyKind::Init,
             prop_key,
             Expression::new_boolean_literal(SPAN, true, builder),
-            false,
-            false,
             false,
             builder,
         ),
@@ -196,14 +192,11 @@ pub(super) fn make_export_expr_getter_stmt<'a>(
     let enum_prop = ObjectPropertyKind::ObjectProperty(ArenaBox::new_in(
         oxc_ast::ast::ObjectProperty::new(
             SPAN,
-            PropertyKind::Init,
             PropertyKey::StaticIdentifier(ArenaBox::new_in(
                 IdentifierName::new(SPAN, "enumerable", builder),
                 builder,
             )),
             Expression::new_boolean_literal(SPAN, true, builder),
-            false,
-            false,
             false,
             builder,
         ),
@@ -213,14 +206,11 @@ pub(super) fn make_export_expr_getter_stmt<'a>(
     let config_prop = ObjectPropertyKind::ObjectProperty(ArenaBox::new_in(
         oxc_ast::ast::ObjectProperty::new(
             SPAN,
-            PropertyKind::Init,
             PropertyKey::StaticIdentifier(ArenaBox::new_in(
                 IdentifierName::new(SPAN, "configurable", builder),
                 builder,
             )),
             Expression::new_boolean_literal(SPAN, true, builder),
-            false,
-            false,
             false,
             builder,
         ),
@@ -261,14 +251,11 @@ pub(super) fn make_export_expr_getter_stmt<'a>(
     let get_prop = ObjectPropertyKind::ObjectProperty(ArenaBox::new_in(
         oxc_ast::ast::ObjectProperty::new(
             SPAN,
-            PropertyKind::Init,
             PropertyKey::StaticIdentifier(ArenaBox::new_in(
                 IdentifierName::new(SPAN, "get", builder),
                 builder,
             )),
             Expression::FunctionExpression(getter_fn),
-            false,
-            false,
             false,
             builder,
         ),

@@ -19,7 +19,7 @@ use std::time::UNIX_EPOCH;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use des::cipher::consts::U8;
-use des::cipher::{BlockDecrypt, BlockSizeUser, KeyInit as DesKeyInit};
+use des::cipher::{BlockCipherDecrypt, BlockSizeUser};
 use des::{TdesEde2, TdesEde3};
 use hmac::{Hmac, KeyInit, Mac};
 use pbkdf2::pbkdf2_hmac;
@@ -857,7 +857,7 @@ fn decrypt_des_cbc<C>(
     ciphertext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, OracleError>
 where
-    C: BlockDecrypt + BlockSizeUser<BlockSize = U8>,
+    C: BlockCipherDecrypt + BlockSizeUser<BlockSize = U8>,
 {
     if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(8) {
         return Err(OracleError::Auth(DECRYPT_FAILURE_MSG.to_owned()));
@@ -866,8 +866,7 @@ where
     let mut prev = Zeroizing::new(iv);
     for chunk in buf.as_chunks_mut::<8>().0 {
         let next_prev = *chunk;
-        let block = des::cipher::Block::<C>::from_mut_slice(chunk);
-        cipher.decrypt_block(block);
+        cipher.decrypt_block(chunk.into());
         for (b, p) in chunk.iter_mut().zip(prev.iter()) {
             *b ^= *p;
         }
@@ -1383,11 +1382,16 @@ fn read_seps_bytes_from_zip(zip_bytes: &[u8]) -> Result<Option<Vec<u8>>, OracleE
         let file = archive.by_index(idx).map_err(|e| {
             OracleError::Auth(format!("failed reading Oracle SEPS wallet zip entry: {e}"))
         })?;
-        let name = Path::new(file.name())
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let name = {
+            let raw_name = file.name().map_err(|e| {
+                OracleError::Auth(format!("invalid Oracle SEPS wallet zip entry name: {e}"))
+            })?;
+            Path::new(raw_name.as_ref())
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
         if name == "cwallet.sso" {
             if file.size() > MAX_WALLET_FILE_BYTES as u64 {
                 return Err(OracleError::Auth(format!(
@@ -1543,7 +1547,7 @@ mod tests {
     use cbc::cipher::block_padding::Pkcs7;
     use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
     use des::cipher::consts::U8;
-    use des::cipher::{BlockEncrypt, BlockSizeUser, KeyInit as DesKeyInit};
+    use des::cipher::{BlockCipherEncrypt, BlockSizeUser};
     use des::{TdesEde2, TdesEde3};
     use hmac::{Hmac, KeyInit, Mac};
     use pbkdf2::pbkdf2_hmac;
@@ -2006,7 +2010,7 @@ mod tests {
 
     fn encrypt_des_cbc<C>(cipher: &C, iv: [u8; 8], plaintext: &[u8]) -> Vec<u8>
     where
-        C: BlockEncrypt + BlockSizeUser<BlockSize = U8>,
+        C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U8>,
     {
         let pad_len = 8 - (plaintext.len() % 8);
         let mut out = Vec::with_capacity(plaintext.len() + pad_len);
@@ -2017,8 +2021,7 @@ mod tests {
             for (b, p) in chunk.iter_mut().zip(prev.iter()) {
                 *b ^= *p;
             }
-            let block = des::cipher::Block::<C>::from_mut_slice(chunk);
-            cipher.encrypt_block(block);
+            cipher.encrypt_block(chunk.into());
             prev = *chunk;
         }
         out

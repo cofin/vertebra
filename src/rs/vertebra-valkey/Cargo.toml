@@ -26,7 +26,7 @@ vertebra-resp = { path = "../vertebra-resp", features = ["pyo3"] }
 pyo3-build-config = { workspace = true }
 
 [dev-dependencies]
-parking_lot = "0.12"
+parking_lot = "0.13"
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 tokio-rustls = { workspace = true }

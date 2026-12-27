@@ -127,7 +127,7 @@ fn loopback_server_skips_double_panic_while_unwinding() {
 fn wire_frame_roundtrips_pg_tds_drda() {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::{Digest, Sha256};
 
     use crate::wire::{drda, pg, tds};

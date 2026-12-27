@@ -3,11 +3,11 @@
 use std::fmt;
 use std::io::BufReader;
 
+use getrandom::SysRng;
 use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey, LineEnding};
 use rsa::pkcs8::DecodePublicKey;
-use rsa::rand_core::OsRng;
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use tokio::time::Instant;
 use x509_parser::parse_x509_certificate;
 
@@ -18,7 +18,7 @@ use crate::errors::PostgresError;
 pub struct EphemeralRsaKeyPair {
     public_key_pem: String,
     private_key_pem: Vec<u8>,
-    public_key: RsaPublicKey,
+    public_key: PublicKey,
 }
 
 impl EphemeralRsaKeyPair {
@@ -32,8 +32,8 @@ impl EphemeralRsaKeyPair {
         &self.private_key_pem
     }
 
-    /// Borrow the parsed [`RsaPublicKey`].
-    pub const fn public_key(&self) -> &RsaPublicKey {
+    /// Borrow the parsed [`PublicKey`].
+    pub const fn public_key(&self) -> &PublicKey {
         &self.public_key
     }
 }
@@ -87,8 +87,8 @@ pub async fn generate_ephemeral_rsa_keypair(
         })?
 }
 
-fn encode_rsa_keypair(priv_key: RsaPrivateKey) -> Result<EphemeralRsaKeyPair, PostgresError> {
-    let pub_key = RsaPublicKey::from(&priv_key);
+fn encode_rsa_keypair(priv_key: PrivateKey) -> Result<EphemeralRsaKeyPair, PostgresError> {
+    let pub_key = PublicKey::from(&priv_key);
     let public_key_pem = pub_key.to_pkcs1_pem(LineEnding::LF).map_err(|e| {
         PostgresError::Transport(format!("failed to encode PKCS#1 RSA public key PEM: {e}"))
     })?;
@@ -103,7 +103,7 @@ fn encode_rsa_keypair(priv_key: RsaPrivateKey) -> Result<EphemeralRsaKeyPair, Po
 }
 
 fn generate_rsa_keypair_blocking() -> Result<EphemeralRsaKeyPair, PostgresError> {
-    let priv_key = RsaPrivateKey::new(&mut OsRng, 2048).map_err(|e| {
+    let priv_key = PrivateKey::new(&mut SysRng, 2048).map_err(|e| {
         PostgresError::Transport(format!("failed to generate 2048-bit RSA keypair: {e}"))
     })?;
     encode_rsa_keypair(priv_key)
@@ -172,7 +172,7 @@ pub fn validate_issued_certificate_chain(
 
         if idx == 0 {
             let spki_der = x509.public_key().raw;
-            let cert_rsa_pub = RsaPublicKey::from_public_key_der(spki_der).map_err(|e| {
+            let cert_rsa_pub = PublicKey::from_public_key_der(spki_der).map_err(|e| {
                 PostgresError::Protocol(format!(
                     "issued leaf certificate SPKI is not a valid RSA public key: {e}"
                 ))

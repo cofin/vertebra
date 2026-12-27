@@ -18,29 +18,29 @@ extension-module = ["pyo3/extension-module"]
 pyo3 = { workspace = true }
 
 # oxc for parsing/transforming (Rolldown's foundation)
-oxc_allocator = "0.155"
-oxc_ast = "0.155"
-oxc_ast_visit = "0.155"
-oxc_codegen = "0.155"
-oxc_parser = "0.155"
-oxc_semantic = "0.155"
-oxc_sourcemap = "9.0"
-oxc_span = "0.155"
-oxc_transformer = "0.155"
+oxc_allocator = "0.164"
+oxc_ast = "0.164"
+oxc_ast_visit = "0.164"
+oxc_codegen = "0.164"
+oxc_parser = "0.164"
+oxc_semantic = "0.164"
+oxc_sourcemap = "11.0"
+oxc_span = "0.164"
+oxc_transformer = "0.164"
 
 # File watching for HMR
 notify = { workspace = true }
 notify-debouncer-mini = { workspace = true }
 
 # QuickJS for SSR and JS test runner
-rquickjs = { version = "0.14", features = ["classes", "properties", "parallel", "loader"] }
+rquickjs = { version = "0.15", features = ["classes", "properties", "parallel", "loader"] }
 
 # Async runtime / channels
 crossbeam-channel = { workspace = true }
 tokio = { workspace = true }
 
 # Static asset precompression & npm tarball extraction
-brotli = "7.0"
+brotli = "9.1"
 flate2 = { workspace = true }
 tar = { workspace = true }
 zstd = { workspace = true }

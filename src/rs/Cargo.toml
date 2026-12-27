@@ -53,7 +53,7 @@ arrow-data = { version = "=60.3.0", default-features = false }
 arrow-ipc = { version = "=60.3.0", default-features = false }
 arrow-schema = { version = "=60.3.0", default-features = false }
 async-trait = "0.1"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1.12"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crc32fast = "1"
@@ -64,17 +64,17 @@ dashmap = "6"
 flate2 = "1.1"
 futures = "0.3"
 futures-util = "0.3"
-getrandom = "0.3"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 google-cloud-auth = { version = "1.18", default-features = false }
-google-cloud-bigquery = { version = "=0.19.0", default-features = false }
+google-cloud-bigquery = { version = "=0.21.0", default-features = false }
 google-cloud-gax = { version = "1.15", default-features = false }
 google-cloud-longrunning = { version = "1.14", default-features = false }
 google-cloud-rpc = { version = "1.6", default-features = false }
-google-cloud-spanner = { version = "=0.34.8-preview", default-features = false }
+google-cloud-spanner = { version = "=0.36.0", default-features = false }
 google-cloud-spanner-admin-database-v1 = { version = "1.15", default-features = false }
 google-cloud-wkt = { version = "1", default-features = false }
 hex = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 http = "1.2"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
@@ -93,7 +93,7 @@ rustls-pemfile = "2"
 semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
-sha2 = "0.10"
+sha2 = "0.11"
 tar = "0.4"
 thiserror = "2.0"
 tiberius = { version = "=0.13.0", default-features = false, features = ["tds73", "rustls", "chrono"] }
@@ -105,19 +105,19 @@ url = "2.5"
 uuid = { version = "1.23", features = ["v4"] }
 webpki-root-certs = "1"
 matchit = "0.9"
-mimalloc = { version = "0.1.52", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 multer = "3.1.0"
-jsonwebtoken = { version = "11.1", features = ["rust_crypto"] }
-lz4_flex = "0.14"
+jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
+lz4_flex = "1.0"
 zstd = "0.14"
 pyo3 = { version = "0.30.1" }
 pyo3-build-config = { version = "0.30.1", features = ["resolve-config"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
-[profile.dev.package.num-bigint-dig]
+[profile.dev.package.crypto-bigint]
 opt-level = 3
 
 [profile.dev.package.rsa]

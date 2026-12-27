@@ -13,7 +13,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PublicKeyData, SignatureAlgorithm,
     date_time_ymd,
 };
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey, EncodeRsaPublicKey};
 use rsa::traits::PublicKeyParts;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -77,7 +77,7 @@ impl TestCa {
 
     fn sign_rsa_public_key_pem(&self, public_key_pem: &str, not_after_unix_secs: i64) -> String {
         let rsa_pub =
-            RsaPublicKey::from_pkcs1_pem(public_key_pem).expect("decode PKCS#1 RSA public key");
+            PublicKey::from_pkcs1_pem(public_key_pem).expect("decode PKCS#1 RSA public key");
         let pkcs1_der = rsa_pub
             .to_pkcs1_der()
             .expect("encode PKCS#1 DER")
@@ -186,13 +186,13 @@ async fn issued_key_pkcs1_pem_roundtrip_and_redaction() {
     assert!(!pub_pem.contains('\r'));
     assert!(!pub_pem.contains("BEGIN CERTIFICATE"));
 
-    let decoded_pub = RsaPublicKey::from_pkcs1_pem(pub_pem).expect("decode PKCS#1 public key");
+    let decoded_pub = PublicKey::from_pkcs1_pem(pub_pem).expect("decode PKCS#1 public key");
     assert_eq!(decoded_pub.size() * 8, 2048);
 
     let priv_str = std::str::from_utf8(keypair.private_key_pem()).expect("utf8 priv pem");
     let decoded_priv =
-        rsa::RsaPrivateKey::from_pkcs1_pem(priv_str).expect("decode PKCS#1 private key");
-    assert_eq!(RsaPublicKey::from(&decoded_priv), decoded_pub);
+        rsa::PrivateKey::from_pkcs1_pem(priv_str).expect("decode PKCS#1 private key");
+    assert_eq!(PublicKey::from(&decoded_priv), decoded_pub);
 
     let dbg = format!("{keypair:?}");
     assert!(!dbg.contains("BEGIN RSA PRIVATE KEY"));

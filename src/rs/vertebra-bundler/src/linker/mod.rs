@@ -261,7 +261,7 @@ fn lower_module<'a>(
                 None,
                 vec![],
                 None,
-                vec![Cow::Owned(rel_posix.to_string())],
+                vec![Some(Cow::Owned(rel_posix.to_string()))],
                 vec![Some(Cow::Owned(module.source.to_string()))],
                 vec![Token::new(0, 0, 0, 0, Some(0), None)].into_boxed_slice(),
                 None,

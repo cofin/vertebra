@@ -97,7 +97,7 @@ async fn test_gcs_v4_keyless_iam_signblob_fallback() {
 
 #[tokio::test]
 async fn gcs_v4_presign_auto_local_rsa_from_adc_service_account_zero_rtt() {
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::pkcs8::DecodePrivateKey;
     use rsa::signature::Verifier;
@@ -186,7 +186,7 @@ async fn gcs_v4_presign_auto_local_rsa_from_adc_service_account_zero_rtt() {
     );
     let sig_bytes = hex::decode(sig_hex).expect("hex signature");
     let signature = Signature::try_from(sig_bytes.as_slice()).expect("rsa signature");
-    let priv_key = RsaPrivateKey::from_pkcs8_pem(pem).expect("parse rsa key");
+    let priv_key = PrivateKey::from_pkcs8_pem(pem).expect("parse rsa key");
     let verifying_key = VerifyingKey::<Sha256>::new(priv_key.to_public_key());
     verifying_key
         .verify(string_to_sign.as_bytes(), &signature)
@@ -319,8 +319,8 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
     };
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-    use hmac::{Hmac, Mac};
-    use rsa::RsaPrivateKey;
+    use hmac::{Hmac, KeyInit, Mac};
+    use rsa::PrivateKey;
     use rsa::pkcs1v15::{SigningKey, VerifyingKey};
     use rsa::pkcs8::DecodePrivateKey;
     use rsa::signature::{SignatureEncoding, Signer, Verifier};
@@ -390,7 +390,7 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
         None,
     )
     .expect("build canonical request");
-    let rsa_priv = RsaPrivateKey::from_pkcs8_pem(pem).expect("parse test rsa");
+    let rsa_priv = PrivateKey::from_pkcs8_pem(pem).expect("parse test rsa");
     let sig_bytes = SigningKey::<Sha256>::new(rsa_priv.clone())
         .sign(canonical.string_to_sign.as_bytes())
         .to_bytes();
@@ -619,7 +619,7 @@ async fn test_gcs_v4_custom_endpoint_and_iam_signblob_quota_project() {
     use _storage::signing::{
         GcsSignConfig, build_gcs_v4_canonical_request, sign_gcs_v4_iam_url, sign_gcs_v4_url,
     };
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::pkcs8::DecodePrivateKey;
     use rsa::signature::Verifier;
@@ -694,7 +694,7 @@ async fn test_gcs_v4_custom_endpoint_and_iam_signblob_quota_project() {
     let (_, sig_hex) = signed.split_once("&X-Goog-Signature=").expect("sig");
     let sig_bytes = hex::decode(sig_hex).expect("hex");
     let signature = Signature::try_from(sig_bytes.as_slice()).expect("rsa sig");
-    let priv_key = RsaPrivateKey::from_pkcs8_pem(pem).expect("rsa key");
+    let priv_key = PrivateKey::from_pkcs8_pem(pem).expect("rsa key");
     VerifyingKey::<Sha256>::new(priv_key.to_public_key())
         .verify(canonical.string_to_sign.as_bytes(), &signature)
         .expect("custom endpoint RSA signature must verify");
@@ -843,7 +843,7 @@ fn test_verify_gcs_azure_and_oci_presigned_urls() {
         GcsVerifyConfig, SigningError, build_gcs_v4_canonical_request, sign_gcs_v4_url,
         verify_azure_sas_url, verify_gcs_v4_url,
     };
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
 
     let now = 1_700_000_000_i64;

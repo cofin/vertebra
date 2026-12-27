@@ -1421,6 +1421,7 @@ async fn test_get_file_sync_durability_and_cleanup_on_stream_error() {
                 meta,
                 range: 0..25,
                 attributes: Default::default(),
+                extensions: Default::default(),
             })
         }
 

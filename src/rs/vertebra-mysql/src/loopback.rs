@@ -9,8 +9,7 @@ use std::time::Duration;
 
 use mysql_async::consts::{CapabilityFlags, ColumnFlags, ColumnType, StatusFlags};
 use pyo3::prelude::*;
-use rsa::Oaep;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
 use sha1::Sha1;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -97,7 +96,7 @@ struct ServerSharedState {
     auth_plugin: String,
     require_rsa_full_auth: bool,
     expected_password: String,
-    rsa_key: Option<Arc<RsaPrivateKey>>,
+    rsa_key: Option<Arc<PrivateKey>>,
     rsa_pub_pem: Option<String>,
     shutdown: AtomicBool,
     shutdown_notify: Notify,
@@ -133,8 +132,8 @@ impl MySQLWireTestServer {
             .map_err(|e| MySQLError::connection(format!("Failed to read local_addr: {e}")))?;
 
         let (rsa_key, rsa_pub_pem) = if require_rsa_full_auth {
-            let mut rng = rsa::rand_core::OsRng;
-            let priv_key = RsaPrivateKey::new(&mut rng, 2048)
+            let mut rng = getrandom::SysRng;
+            let priv_key = PrivateKey::new(&mut rng, 2048)
                 .map_err(|e| MySQLError::connection(format!("RSA keygen failed: {e}")))?;
             let pub_pem = priv_key
                 .to_public_key()
@@ -419,7 +418,7 @@ async fn handle_connection(
         };
         let mut auth_ok = false;
         if let Some(ref priv_key) = shared.rsa_key
-            && let Ok(mut decrypted) = priv_key.decrypt(Oaep::new::<Sha1>(), &encrypted_pw)
+            && let Ok(mut decrypted) = priv_key.oaep_decrypt::<Sha1>(&encrypted_pw)
         {
             for (i, b) in decrypted.iter_mut().enumerate() {
                 *b ^= nonce[i % nonce.len()];

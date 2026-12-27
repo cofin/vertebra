@@ -284,7 +284,7 @@ fn local_file_etag(metadata: &std::fs::Metadata) -> String {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .unwrap_or_default()
         .as_micros();
-    format!("{inode:x}-{mtime:x}-{size:x}")
+    format!("\"{inode:x}-{mtime:x}-{size:x}\"")
 }
 
 #[derive(Debug)]
@@ -403,6 +403,7 @@ impl MultipartUpload for LocalCreateOnlyUpload {
                     Ok(PutResult {
                         e_tag: meta.map(|m| local_file_etag(&m)),
                         version: None,
+                        extensions: Default::default(),
                     })
                 }
                 Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1123,6 +1124,7 @@ mod tests {
                 Ok(PutResult {
                     e_tag: None,
                     version: None,
+                    extensions: Default::default(),
                 })
             }
 

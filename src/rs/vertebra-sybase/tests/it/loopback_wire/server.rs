@@ -26,7 +26,7 @@ use _sybase::tds::rowfmt::TDS_ROW_NULLALLOWED;
 use _sybase::tds::tokens::{DoneStatus, TdsToken, TokenStreamReader};
 use chrono::{NaiveDate, NaiveTime};
 use rsa::pkcs1::EncodeRsaPublicKey;
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use rustls::ServerConfig;
 use rustls::pki_types::CertificateDer;
 use sha1::Sha1;
@@ -555,9 +555,9 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         }
         MockAuthMode::Encrypt3 | MockAuthMode::Encrypt4 => {
             let include_symkey = cfg.auth_mode == MockAuthMode::Encrypt4;
-            let mut rng = rsa::rand_core::OsRng;
-            let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("rsa key");
-            let pub_key = RsaPublicKey::from(&priv_key);
+            let mut rng = getrandom::SysRng;
+            let priv_key = PrivateKey::new(&mut rng, 2048).expect("rsa key");
+            let pub_key = PublicKey::from(&priv_key);
             let pem = pub_key
                 .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
                 .expect("pkcs1 pem")
@@ -615,7 +615,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 match msg_id {
                     TDS_MSG_SEC_LOGPWD3 => {
                         if let Some(_sybase::codecs::SybaseCellValue::Bytes(ct)) = vals.first()
-                            && let Ok(pt) = priv_key.decrypt(Oaep::new::<Sha1>(), ct)
+                            && let Ok(pt) = priv_key.oaep_decrypt::<Sha1>(ct)
                         {
                             pwd_ok = pt == expected_pwd;
                             lock_rec(&record).decrypted_logpwd = Some(pt);
@@ -623,14 +623,14 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     TDS_MSG_SEC_REMPWD3 => {
                         if let Some(_sybase::codecs::SybaseCellValue::Bytes(ct)) = vals.get(1)
-                            && let Ok(pt) = priv_key.decrypt(Oaep::new::<Sha1>(), ct)
+                            && let Ok(pt) = priv_key.oaep_decrypt::<Sha1>(ct)
                         {
                             lock_rec(&record).decrypted_rempwd = Some(pt);
                         }
                     }
                     TDS_MSG_SEC_SYMKEY => {
                         if let Some(_sybase::codecs::SybaseCellValue::Bytes(ct)) = vals.first()
-                            && let Ok(pt) = priv_key.decrypt(Oaep::new::<Sha1>(), ct)
+                            && let Ok(pt) = priv_key.oaep_decrypt::<Sha1>(ct)
                         {
                             lock_rec(&record).decrypted_symkey = Some(pt);
                         }

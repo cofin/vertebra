@@ -216,7 +216,7 @@ fn test_link_combined_sourcemap_unminified_and_minified() {
         let map_json = linked.sourcemap.as_deref().expect("sourcemap emitted");
         let parsed = ParsedSourceMap::from_json_string(map_json).expect("valid sourcemap JSON");
 
-        let sources: Vec<&str> = parsed.get_sources().collect();
+        let sources: Vec<&str> = parsed.get_sources().flatten().collect();
         assert!(
             sources.contains(&"src/helper.ts"),
             "missing src/helper.ts in sources (minify={minify}): {sources:?}"

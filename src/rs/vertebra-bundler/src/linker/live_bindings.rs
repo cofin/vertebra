@@ -391,7 +391,7 @@ impl<'a> VisitMut<'a> for LiveBindingRewriter<'a, '_> {
     }
 
     fn visit_method_definition(&mut self, method: &mut MethodDefinition<'a>) {
-        if method.computed
+        if method.key.is_computed()
             && let Some(expr) = method.key.as_expression_mut()
         {
             self.visit_expression(expr);
@@ -405,7 +405,7 @@ impl<'a> VisitMut<'a> for LiveBindingRewriter<'a, '_> {
     }
 
     fn visit_object_property(&mut self, p: &mut ObjectProperty<'a>) {
-        if p.computed
+        if p.key.is_computed()
             && let Some(key_expr) = p.key.as_expression_mut()
         {
             self.visit_expression(key_expr);

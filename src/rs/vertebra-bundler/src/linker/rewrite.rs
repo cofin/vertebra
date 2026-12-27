@@ -35,7 +35,7 @@ pub(super) fn rewrite_program<'a>(
     edge_map: &HashMap<&str, Option<usize>>,
     external_map: &HashMap<String, usize>,
 ) -> Result<ModuleExportSummary> {
-    let builder = AstBuilder::new(allocator);
+    let builder = AstBuilder::from_program(allocator, program);
     let require_callee = match format {
         ModuleFormat::Cjs | ModuleFormat::Json => "require",
         ModuleFormat::Esm => "__vtb_require",
