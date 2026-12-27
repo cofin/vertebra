@@ -11,6 +11,7 @@ from vertebra.build.packaging import (
     BuildTarget,
     OnefileBuilder,
     OnefileConfig,
+    OnefileResult,
     StandaloneBuilder,
 )
 from vertebra.build.packaging.standalone import (
@@ -30,8 +31,9 @@ _SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "static", "tauri", "back
 @click.command()
 @click.option(
     "--target",
-    default="frontend",
-    help="Build target: frontend, static, tauri, backend, all, or platform triple (e.g. linux-x86_64, darwin-aarch64)",
+    "targets",
+    multiple=True,
+    help="Build target: frontend, static, tauri, backend, all, or platform triple (repeatable for onefile, Tauri sidecar, or prefetch builds; default: frontend)",
 )
 @click.option("--entry", help="Select a configured frontend entry for --target static or --target tauri.")
 @click.option("--api-base-url", help="Set the static or Tauri SPA API endpoint.")
@@ -69,10 +71,10 @@ _SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "static", "tauri", "back
 )
 @click.option("--runtime-sha256", default=None, help="Pinned SHA-256 checksum of --runtime-archive.")
 @click.option(
-    "--wheelhouse",
+    "--wheels-dir",
+    multiple=True,
     type=click.Path(exists=True, file_okay=False, path_type=Path),
-    default=None,
-    help="Local directory of wheels for offline or air-gapped packaging",
+    help="Local directory of wheels for offline or air-gapped packaging (repeatable)",
 )
 @click.option(
     "--requirements-lock",
@@ -213,8 +215,34 @@ _SCOPE_TARGETS: frozenset[str] = frozenset({"frontend", "static", "tauri", "back
     default=None,
     help="Directory for caching downloaded Python runtimes and vacpack launchers",
 )
+@click.option(
+    "--runtime",
+    multiple=True,
+    help="Companion runtime to bundle or prefetch, such as bun or node (repeatable)",
+)
+@click.option(
+    "--runtime-path",
+    multiple=True,
+    help="Local companion runtime archive, binary, or directory in NAME=PATH form (repeatable)",
+)
+@click.option(
+    "--assets-cmd",
+    multiple=True,
+    help="Build-time asset command to run before staging (repeatable)",
+)
+@click.option(
+    "--assets-mount",
+    multiple=True,
+    help="Static asset or .wasm mount in SRC:DEST form (repeatable)",
+)
+@click.option(
+    "--prefetch",
+    is_flag=True,
+    default=False,
+    help="Prefetch Python runtimes, companion runtimes, and vacpack launchers into the cache without building",
+)
 def build(
-    target: str,
+    targets: tuple[str, ...],
     entry: str | None,
     api_base_url: str | None,
     asset_base_url: str | None,
@@ -225,7 +253,7 @@ def build(
     archive: Path | None,
     runtime_archive: Path | None,
     runtime_sha256: str | None,
-    wheelhouse: Path | None,
+    wheels_dir: tuple[Path, ...],
     requirements_lock: Path | None,
     server_sha256: str | None,
     server_binary: Path | None,
@@ -251,15 +279,28 @@ def build(
     all_extras: bool,
     group: tuple[str, ...],
     cache_dir: Path | None,
+    runtime: tuple[str, ...],
+    runtime_path: tuple[str, ...],
+    assets_cmd: tuple[str, ...],
+    assets_mount: tuple[str, ...],
+    prefetch: bool,
 ) -> None:
     """Build Vertebra application assets, standalone distributions, or onefile binaries."""
     resolved_project = project_dir.resolve()
     packaging_onefile = onefile or tauri_sidecar or archive is not None
+    selected_targets: tuple[str, ...] = tuple(targets) if targets else ("frontend",)
+    scope_selected = [item for item in selected_targets if item in _SCOPE_TARGETS]
+    platform_selected = [item for item in selected_targets if item not in _SCOPE_TARGETS]
 
+    if prefetch and (packaging_onefile or standalone):
+        raise click.ClickException(
+            "--prefetch cannot be combined with --onefile, --tauri-sidecar, --archive, or --standalone"
+        )
     if entry_kind is not None and not (onefile or tauri_sidecar):
         raise click.ClickException("--entry-kind requires --onefile or --tauri-sidecar")
     _validate_onefile_cli_options(
         packaging_onefile=packaging_onefile,
+        prefetch=prefetch,
         compression=compression,
         compression_level=compression_level,
         python_size=python_size,
@@ -270,13 +311,26 @@ def build(
         all_extras=all_extras,
         group=group,
         cache_dir=cache_dir,
+        wheels_dir=wheels_dir,
+        runtime=runtime,
+        runtime_path=runtime_path,
+        assets_cmd=assets_cmd,
+        assets_mount=assets_mount,
     )
-    if target in {"static", "tauri"} and (standalone or packaging_onefile):
+    if scope_selected and platform_selected:
+        raise CLIError("Cannot mix scope targets (frontend, static, tauri, backend, all) with platform targets")
+    if len(selected_targets) > 1:
+        if not (onefile or tauri_sidecar or prefetch):
+            raise CLIError("Multiple --target values require --onefile, --tauri-sidecar, or --prefetch")
+        if scope_selected:
+            raise CLIError("Multiple --target values must be platform targets")
+    target = targets[0] if targets else "frontend"
+    if any(item in {"static", "tauri"} for item in selected_targets) and (standalone or packaging_onefile or prefetch):
         raise CLIError(
-            "--target static and --target tauri cannot be combined with --standalone, --onefile, --tauri-sidecar, or --archive"
+            "--target static and --target tauri cannot be combined with --standalone, --onefile, --tauri-sidecar, --archive, or --prefetch"
         )
     if any(value is not None for value in (entry, api_base_url, asset_base_url)) and (
-        target not in {"static", "tauri"} or standalone or packaging_onefile
+        target not in {"static", "tauri"} or standalone or packaging_onefile or prefetch
     ):
         raise CLIError("--entry, --api-base-url, and --asset-base-url require --target static or --target tauri")
     if target == "tauri" and asset_base_url is not None:
@@ -284,21 +338,45 @@ def build(
     if tauri_sidecar and not onefile:
         raise click.ClickException("--tauri-sidecar requires --onefile")
 
-    if packaging_onefile:
-        platform_spec = None if target in _SCOPE_TARGETS else target
+    if prefetch:
         try:
-            resolved_target = BuildTarget.resolve(platform_spec, python_version=python_version)
-            output_path = _resolve_onefile_output(
-                resolved_project,
-                resolved_target,
-                output=output,
-                tauri_sidecar=tauri_sidecar,
-                onefile=onefile,
-            )
-            directory_out = (
-                resolved_project / "dist" / f"standalone-{resolved_target.rust_triple}" if standalone else None
-            )
+            resolved_targets = _resolve_unique_targets(selected_targets, python_version=python_version)
+            with console.status("Prefetching runtimes and launchers…"):
+                prefetched = OnefileBuilder.download(
+                    resolved_targets,
+                    python_version=python_version,
+                    python_size=python_size,
+                    cache_dir=cache_dir,
+                    runtimes=runtime,
+                )
+        except MissingDependencyError as exc:
+            raise click.ClickException(
+                f"{exc}. Install packaging support with: uv add 'vertebra-server[pack]'"
+            ) from exc
+        except (ValueError, OSError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        cache_label = str(cache_dir) if cache_dir is not None else "default cache"
+        console.success(f"Prefetched {len(prefetched)} target(s) -> {cache_label}")
+        return
+
+    if packaging_onefile:
+        try:
+            resolved_targets = _resolve_unique_targets(selected_targets, python_version=python_version)
+            parsed_runtime_paths = _parse_runtime_paths(runtime_path)
+            parsed_asset_mounts = _parse_asset_mounts(assets_mount)
             require_hashes = _lockfile_has_hashes(requirements_lock)
+        except (ValueError, OSError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        is_single = len(resolved_targets) == 1
+        if not is_single and standalone:
+            raise click.ClickException("Cannot combine multiple --target values with --standalone")
+        try:
+            resolved_target = resolved_targets[0]
+            directory_out = (
+                resolved_project / "dist" / f"standalone-{resolved_target.rust_triple}"
+                if standalone and is_single
+                else None
+            )
             cfg = OnefileConfig(
                 project_dir=resolved_project,
                 target=resolved_target,
@@ -311,8 +389,12 @@ def build(
                 tauri_sidecar=tauri_sidecar,
                 runtime_archive=runtime_archive,
                 runtime_sha256=runtime_sha256,
-                wheelhouse=wheelhouse,
+                wheels_dir=tuple(wheels_dir),
                 requirements_lock=requirements_lock,
+                runtimes=tuple(runtime),
+                runtime_paths=parsed_runtime_paths,
+                assets_cmd=tuple(assets_cmd),
+                assets_mount=parsed_asset_mounts,
                 offline=offline,
                 no_pypi=no_pypi,
                 require_hashes=require_hashes,
@@ -333,11 +415,26 @@ def build(
                 cache_dir=cache_dir,
                 min_macos_version=min_macos,
             )
-            builder = OnefileBuilder.from_config(cfg)
-            _warn_freethreaded_sdist_packages(resolved_project, resolved_target)
-            label = "Building native Tauri sidecar…" if tauri_sidecar else "Building onefile distribution…"
-            with console.status(label):
-                result = builder.pack(output_path)
+            results: tuple[OnefileResult, ...]
+            if is_single:
+                output_path = _resolve_onefile_output(
+                    resolved_project,
+                    resolved_target,
+                    output=output,
+                    tauri_sidecar=tauri_sidecar,
+                    onefile=onefile,
+                )
+                builder = OnefileBuilder.from_config(cfg)
+                _warn_freethreaded_sdist_packages(resolved_project, resolved_target)
+                label = "Building native Tauri sidecar…" if tauri_sidecar else "Building onefile distribution…"
+                with console.status(label):
+                    results = (builder.pack(output_path),)
+            else:
+                for unique_target in dict.fromkeys(resolved_targets):
+                    _warn_freethreaded_sdist_packages(resolved_project, unique_target)
+                label = "Building native Tauri sidecars…" if tauri_sidecar else "Building onefile distributions…"
+                with console.status(label):
+                    results = OnefileBuilder.pack_targets(resolved_targets, cfg, output_dir=output)
         except MissingDependencyError as exc:
             raise click.ClickException(
                 f"{exc}. Install packaging support with: uv add 'vertebra-server[pack]'"
@@ -345,15 +442,16 @@ def build(
         except (ValueError, OSError) as exc:
             raise click.ClickException(str(exc)) from exc
 
-        for warning in result.warnings:
-            console.warning(warning)
-        if result.directory_path is not None:
-            console.success(f"Standalone build staged -> {result.directory_path}")
-        if result.archive_path is not None:
-            console.success(f"Archive created -> {result.archive_path}")
-        if result.output_path is not None:
-            prefix = "Native Tauri sidecar created" if tauri_sidecar else "Onefile executable created"
-            console.success(f"{prefix} -> {result.output_path}")
+        for result in results:
+            for warning in result.warnings:
+                console.warning(warning)
+            if result.directory_path is not None:
+                console.success(f"Standalone build staged -> {result.directory_path}")
+            if result.archive_path is not None:
+                console.success(f"Archive created -> {result.archive_path}")
+            if result.output_path is not None:
+                prefix = "Native Tauri sidecar created" if tauri_sidecar else "Onefile executable created"
+                console.success(f"{prefix} -> {result.output_path}")
         return
 
     if target == "tauri":
@@ -437,6 +535,7 @@ def build(
 def _validate_onefile_cli_options(
     *,
     packaging_onefile: bool,
+    prefetch: bool,
     compression: Literal["gzip", "zstd"] | None,
     compression_level: int | None,
     python_size: Literal["full", "standard", "minimal"] | None,
@@ -447,18 +546,72 @@ def _validate_onefile_cli_options(
     all_extras: bool,
     group: tuple[str, ...],
     cache_dir: Path | None,
+    wheels_dir: tuple[Path, ...],
+    runtime: tuple[str, ...],
+    runtime_path: tuple[str, ...],
+    assets_cmd: tuple[str, ...],
+    assets_mount: tuple[str, ...],
 ) -> None:
-    has_onefile_option = (
-        any(
-            value is not None for value in (compression, compression_level, python_size, min_macos, lockfile, cache_dir)
-        )
+    has_onefile_only = (
+        any(value is not None for value in (compression, compression_level, min_macos, lockfile))
         or no_lock
         or bool(extra)
         or all_extras
         or bool(group)
+        or bool(wheels_dir)
+        or bool(runtime_path)
+        or bool(assets_cmd)
+        or bool(assets_mount)
     )
-    if has_onefile_option and not packaging_onefile:
+    has_prefetch_or_onefile = any(value is not None for value in (python_size, cache_dir)) or bool(runtime)
+    if prefetch and has_onefile_only:
+        raise click.ClickException("Onefile build options require --onefile, --tauri-sidecar, or --archive")
+    if has_onefile_only and not packaging_onefile:
         raise click.ClickException("Onefile packaging options require --onefile, --tauri-sidecar, or --archive")
+    if has_prefetch_or_onefile and not (packaging_onefile or prefetch):
+        raise click.ClickException(
+            "Onefile packaging options require --onefile, --tauri-sidecar, --archive, or --prefetch"
+        )
+
+
+def _resolve_unique_targets(selected_targets: tuple[str, ...], *, python_version: str) -> tuple[BuildTarget, ...]:
+    resolved: dict[BuildTarget, None] = {}
+    for item in selected_targets:
+        spec = None if item in _SCOPE_TARGETS else item
+        resolved[BuildTarget.resolve(spec, python_version=python_version)] = None
+    return tuple(resolved)
+
+
+def _parse_runtime_paths(entries: tuple[str, ...]) -> tuple[tuple[str, Path], ...]:
+    parsed: list[tuple[str, Path]] = []
+    for item in entries:
+        if "=" not in item:
+            msg = f"Invalid --runtime-path value {item!r} (expected NAME=PATH)"
+            raise ValueError(msg)
+        name, raw_path = item.split("=", 1)
+        cleaned_name = name.strip()
+        cleaned_path = raw_path.strip()
+        if not cleaned_name or not cleaned_path:
+            msg = f"Invalid --runtime-path value {item!r} (expected NAME=PATH)"
+            raise ValueError(msg)
+        parsed.append((cleaned_name, Path(cleaned_path)))
+    return tuple(parsed)
+
+
+def _parse_asset_mounts(entries: tuple[str, ...]) -> tuple[tuple[Path, str], ...]:
+    parsed: list[tuple[Path, str]] = []
+    for item in entries:
+        if ":" not in item:
+            msg = f"Invalid --assets-mount value {item!r} (expected SRC:DEST)"
+            raise ValueError(msg)
+        raw_src, raw_dest = item.rsplit(":", 1)
+        cleaned_src = raw_src.strip()
+        cleaned_dest = raw_dest.strip()
+        if not cleaned_src or not cleaned_dest:
+            msg = f"Invalid --assets-mount value {item!r} (expected SRC:DEST)"
+            raise ValueError(msg)
+        parsed.append((Path(cleaned_src), cleaned_dest))
+    return tuple(parsed)
 
 
 def _resolve_onefile_output(

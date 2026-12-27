@@ -1,7 +1,9 @@
 """Programmatic single-file executable and Tauri sidecar builder backed by ``vacpack``."""
 
+import contextlib
 import dataclasses
 import re
+import shlex
 import shutil
 import tempfile
 import tomllib
@@ -48,8 +50,12 @@ class OnefileConfig(msgspec.Struct, frozen=True, gc=False):
     tauri_sidecar: bool = False
     runtime_archive: Path | None = None
     runtime_sha256: str | None = None
-    wheelhouse: Path | None = None
+    wheels_dir: tuple[Path, ...] = ()
     requirements_lock: Path | None = None
+    runtimes: tuple[str, ...] = ()
+    runtime_paths: tuple[tuple[str, Path], ...] = ()
+    assets_cmd: tuple[str, ...] = ()
+    assets_mount: tuple[tuple[Path, str], ...] = ()
     offline: bool = False
     no_pypi: bool = False
     require_hashes: bool = False
@@ -145,9 +151,75 @@ class OnefileBuilder:
         """Construct a builder from a :class:`OnefileConfig`."""
         return cls(config=config)
 
-    @staticmethod
-    def _load_vacpack() -> Any:
-        return ensure_module("vacpack", package="vertebra-server[pack]", extra="pack")
+    @classmethod
+    def pack_targets(
+        cls,
+        targets: Sequence[BuildTarget | str],
+        config: OnefileConfig,
+        *,
+        output_dir: Path | None = None,
+    ) -> tuple[OnefileResult, ...]:
+        """Build standalone executables for multiple targets while sharing ``config.cache_dir``."""
+        if not targets:
+            msg = "At least one target is required"
+            raise ValueError(msg)
+        default_py = config.target.python_version if config.target is not None else "3.12"
+        unique_targets: list[BuildTarget] = []
+        seen: set[BuildTarget] = set()
+        for item in targets:
+            resolved = item if isinstance(item, BuildTarget) else BuildTarget.resolve(item, python_version=default_py)
+            if resolved not in seen:
+                seen.add(resolved)
+                unique_targets.append(resolved)
+
+        if len(unique_targets) > 1:
+            for field_name in ("runtime_archive", "server_binary", "archive", "directory", "custom_launcher"):
+                if getattr(config, field_name) is not None:
+                    msg = f"Cannot combine multiple targets with {field_name}"
+                    raise ValueError(msg)
+
+        if output_dir is not None and (
+            (output_dir.is_symlink() and not output_dir.is_dir()) or (output_dir.exists() and not output_dir.is_dir())
+        ):
+            msg = f"Output path for multi-target builds must be a directory: {output_dir}"
+            raise ValueError(msg)
+
+        if config.project_dir is not None and config.dist_dir is not None:
+            msg = "Specify either dist_dir or project_dir, not both"
+            raise ValueError(msg)
+        if config.project_dir is None and config.dist_dir is None:
+            msg = "OnefileBuilder requires either dist_dir or project_dir"
+            raise ValueError(msg)
+
+        if config.project_dir is not None:
+            project_root = config.project_dir.resolve()
+            pyproject_data = _read_pyproject(project_root) if project_root.is_dir() else {}
+            project_table = pyproject_data.get("project", {}) if isinstance(pyproject_data.get("project"), dict) else {}
+            tool_table = pyproject_data.get("tool", {}) if isinstance(pyproject_data.get("tool"), dict) else {}
+            raw_vacpack = tool_table.get("vacpack") if config.load_pyproject_vacpack else None
+            app_name = _resolve_app_name(
+                project_root,
+                project_table,
+                raw_vacpack if isinstance(raw_vacpack, dict) else {},
+            )
+            default_dir = project_root / "src-tauri" / "binaries" if config.tauri_sidecar else project_root / "dist"
+        else:
+            assert config.dist_dir is not None
+            dist_root = config.dist_dir.resolve()
+            app_name = _sanitize_app_name(dist_root.name)
+            default_dir = dist_root.parent
+
+        dest_dir = output_dir.resolve() if output_dir is not None else default_dir
+        build_plan: list[tuple[OnefileBuilder, Path]] = []
+        for target in unique_targets:
+            if config.tauri_sidecar:
+                filename = cls.tauri_sidecar_filename(app_name, target)
+            else:
+                suffix = ".exe" if target.os_name == "windows" else ""
+                filename = f"{app_name}-{target.rust_triple}{suffix}"
+            target_cfg = msgspec.structs.replace(config, target=target)
+            build_plan.append((cls.from_config(target_cfg), dest_dir / filename))
+        return tuple(builder.pack(dest_path) for builder, dest_path in build_plan)
 
     def pack(self, output_path: Path | None = None) -> OnefileResult:
         """Assemble a ``VACPCK01`` executable, archive, and/or directory via ``vacpack.Packer``."""
@@ -155,30 +227,39 @@ class OnefileBuilder:
         cfg = self._config
         vac_target = vacpack_mod.resolve_target(self.target.rust_triple)
         sign_cfg = vacpack_mod.SignConfig(mode=cfg.sign_mode, identity=cfg.sign_identity)
+        resolved_output = output_path.resolve() if output_path is not None else None
+        resolved_archive = cfg.archive.resolve() if cfg.archive is not None else None
+        resolved_directory = cfg.directory.resolve() if cfg.directory is not None else None
+        resolved_launcher = cfg.custom_launcher.resolve() if cfg.custom_launcher is not None else None
 
         try:
             if self.dist_dir is not None:
-                app_name = _sanitize_app_name(self.dist_dir.resolve().name)
+                dist_root = self.dist_dir.resolve()
+                app_name = _sanitize_app_name(dist_root.name)
+                merged_runtimes = _merge_runtimes(vacpack_mod, (), cfg.runtimes, cfg.runtime_paths)
+                merged_assets = _merge_assets(vacpack_mod, None, cfg.assets_cmd, cfg.assets_mount, dist_root)
                 pack_cfg = vacpack_mod.PackConfig(
                     name=app_name,
                     script="__main__.py",
                     target=vac_target,
-                    bundle_dir=self.dist_dir.resolve(),
+                    bundle_dir=dist_root,
                     python=vacpack_mod.PythonConfig(version=self.target.python_version),
-                    directory=cfg.directory,
-                    archive=cfg.archive,
-                    output=output_path,
-                    custom_launcher=cfg.custom_launcher,
+                    directory=resolved_directory,
+                    archive=resolved_archive,
+                    output=resolved_output,
+                    custom_launcher=resolved_launcher,
                     sign=sign_cfg,
                     verify_compat=cfg.verify_compat,
                     tauri_sidecar=cfg.tauri_sidecar,
                     discover_plugins=False,
                     compile_bytecode=cfg.compile_bytecode,
+                    runtimes=merged_runtimes,
+                    assets=merged_assets,
                 )
                 dist_overrides: dict[str, Any] = {}
                 if cfg.compression is not None:
                     dist_overrides["compression"] = cfg.compression
-                elif cfg.archive is not None and _archive_implies_zstd(cfg.archive):
+                elif resolved_archive is not None and _archive_implies_zstd(resolved_archive):
                     dist_overrides["compression"] = "zstd"
                 if cfg.compression_level is not None:
                     dist_overrides["compression_level"] = cfg.compression_level
@@ -188,11 +269,16 @@ class OnefileBuilder:
                     dist_overrides["min_macos_version"] = _parse_macos_version(cfg.min_macos_version)
                 if dist_overrides:
                     pack_cfg = pack_cfg.with_overrides(**dist_overrides)
-                result = vacpack_mod.Packer(pack_cfg).run()
+                assets_root = dist_root if pack_cfg.assets is not None and pack_cfg.project is None else None
+                result = _run_packer(vacpack_mod.Packer(pack_cfg), chdir_root=assets_root)
             else:
                 assert self.project_dir is not None
+                project_root = self.project_dir.resolve()
                 pack_cfg, plugin = self._build_project_pack_config(vacpack_mod, vac_target, output_path)
-                result = vacpack_mod.Packer(pack_cfg, plugins=[plugin]).run()
+                assets_root = project_root if pack_cfg.assets is not None and pack_cfg.project is None else None
+                if assets_root is not None:
+                    pack_cfg = _resolve_pack_output_paths(pack_cfg)
+                result = _run_packer(vacpack_mod.Packer(pack_cfg, plugins=[plugin]), chdir_root=assets_root)
         except (vacpack_mod.VacpackError, vacpack_mod.VacpackIntegrityError) as exc:
             raise ValueError(str(exc)) from exc
 
@@ -264,8 +350,9 @@ class OnefileBuilder:
         include_launchers: bool = True,
         include_python: bool = True,
         refresh: bool = False,
+        runtimes: Sequence[str] = (),
     ) -> tuple[Any, ...]:
-        """Prefetch Python runtimes and native launchers for one or more targets into a local cache."""
+        """Prefetch Python runtimes, companion runtimes, and native launchers for one or more targets."""
         if targets is None:
             resolved_targets: tuple[BuildTarget, ...] = (BuildTarget.detect_host(python_version=python_version),)
         elif isinstance(targets, BuildTarget):
@@ -281,7 +368,9 @@ class OnefileBuilder:
                 for item in targets
             )
 
+        _validate_runtime_names(tuple(runtimes), ())
         vacpack_mod = cls._load_vacpack()
+        runtime_configs = tuple(vacpack_mod.RuntimeConfig(name=name.strip()) for name in runtimes)
         resolved_cache = cache_dir.resolve() if cache_dir is not None else None
         results: list[Any] = []
         try:
@@ -297,6 +386,7 @@ class OnefileBuilder:
                         size=python_size or "standard",
                         refresh=refresh,
                     ),
+                    runtimes=runtime_configs,
                     cache_dir=resolved_cache,
                     discover_plugins=False,
                 )
@@ -338,6 +428,10 @@ class OnefileBuilder:
         except (vacpack_mod.VacpackError, vacpack_mod.VacpackIntegrityError) as exc:
             raise ValueError(str(exc)) from exc
 
+    @staticmethod
+    def _load_vacpack() -> Any:
+        return ensure_module("vacpack", package="vertebra-server[pack]", extra="pack")
+
     def _build_project_pack_config(
         self,
         vacpack_mod: Any,
@@ -373,7 +467,7 @@ class OnefileBuilder:
                 discover_plugins=False,
             )
 
-        wheels_dir = (cfg.wheelhouse.resolve(),) if cfg.wheelhouse is not None else base_cfg.wheels_dir
+        wheels_dir = tuple(path.resolve() for path in cfg.wheels_dir) if cfg.wheels_dir else base_cfg.wheels_dir
         requirements = cfg.requirements_lock.resolve() if cfg.requirements_lock is not None else base_cfg.requirements
         effective_lockfile = (
             cfg.lockfile.resolve() if cfg.lockfile is not None else (None if cfg.no_lock else base_cfg.lockfile)
@@ -417,12 +511,17 @@ class OnefileBuilder:
         if not has_build_system and "app" not in python_path:
             python_path.append("app")
 
+        merged_runtimes = _merge_runtimes(vacpack_mod, base_cfg.runtimes, cfg.runtimes, cfg.runtime_paths)
+        merged_assets = _merge_assets(vacpack_mod, base_cfg.assets, cfg.assets_cmd, cfg.assets_mount, project_root)
+
         overrides: dict[str, Any] = {
             "name": app_name,
             "target": vac_target,
             "requirements": requirements,
             "packages": packages,
             "python": python_cfg,
+            "runtimes": merged_runtimes,
+            "assets": merged_assets,
             "directory": cfg.directory or base_cfg.directory,
             "archive": cfg.archive or base_cfg.archive,
             "output": output_path or base_cfg.output,
@@ -479,7 +578,7 @@ class OnefileBuilder:
             project_dir=project_root,
             entrypoint=cfg.entrypoint,
             entry_kind=cfg.entry_kind,
-            server_binary=cfg.server_binary,
+            server_binary=cfg.server_binary.resolve() if cfg.server_binary is not None else None,
             server_sha256=cfg.server_sha256,
             include_agent_skills=cfg.include_agent_skills,
             profile=cfg.profile,
@@ -523,6 +622,122 @@ def _validate_config(cfg: OnefileConfig) -> None:
             raise ValueError(msg)
     if cfg.min_macos_version is not None:
         _parse_macos_version(cfg.min_macos_version)
+    for wheel_dir in cfg.wheels_dir:
+        if not wheel_dir.is_dir():
+            msg = f"Wheels directory not found: {wheel_dir}"
+            raise ValueError(msg)
+    _validate_runtime_names(cfg.runtimes, cfg.runtime_paths)
+    for name, runtime_path in cfg.runtime_paths:
+        if not runtime_path.exists():
+            msg = f"Runtime path not found for {name.strip()!r}: {runtime_path}"
+            raise ValueError(msg)
+    for command in cfg.assets_cmd:
+        if not command.strip():
+            msg = "Asset build command must not be empty"
+            raise ValueError(msg)
+        parts = shlex.split(command)
+        if not parts or not parts[0].strip():
+            msg = "Asset build command must not be empty"
+            raise ValueError(msg)
+    for _src, dest in cfg.assets_mount:
+        _validate_asset_mount_dest(dest)
+
+
+def _validate_runtime_names(
+    runtimes: tuple[str, ...],
+    runtime_paths: tuple[tuple[str, Path], ...],
+) -> None:
+    seen: set[str] = set()
+    for name in runtimes:
+        cleaned = name.strip()
+        if not cleaned:
+            msg = "Runtime name must not be empty"
+            raise ValueError(msg)
+        key = cleaned.lower()
+        if key in seen:
+            msg = f"Duplicate runtime specification: {cleaned!r}"
+            raise ValueError(msg)
+        seen.add(key)
+    for name, _path in runtime_paths:
+        cleaned = name.strip()
+        if not cleaned:
+            msg = "Runtime name must not be empty"
+            raise ValueError(msg)
+        key = cleaned.lower()
+        if key in seen:
+            msg = f"Duplicate runtime specification: {cleaned!r}"
+            raise ValueError(msg)
+        seen.add(key)
+
+
+def _validate_asset_mount_dest(dest: str) -> None:
+    normalized = dest.strip().replace("\\", "/")
+    if not normalized or normalized.startswith("/") or "\x00" in normalized:
+        msg = f"Invalid asset mount destination: {dest!r}"
+        raise ValueError(msg)
+    parts = [part for part in normalized.split("/") if part not in {"", "."}]
+    if not parts or any(part == ".." or ":" in part for part in parts):
+        msg = f"Asset mount destination escapes bundle directory: {dest!r}"
+        raise ValueError(msg)
+
+
+def _merge_runtimes(
+    vacpack_mod: Any,
+    base_runtimes: Sequence[Any],
+    runtimes: tuple[str, ...],
+    runtime_paths: tuple[tuple[str, Path], ...],
+) -> tuple[Any, ...]:
+    merged: dict[str, Any] = {str(item.name).strip().lower(): item for item in base_runtimes}
+    for name in runtimes:
+        cleaned = name.strip()
+        merged[cleaned.lower()] = vacpack_mod.RuntimeConfig(name=cleaned)
+    for name, path in runtime_paths:
+        cleaned = name.strip()
+        merged[cleaned.lower()] = vacpack_mod.RuntimeConfig(name=cleaned, path=path.resolve())
+    return tuple(merged.values())
+
+
+def _merge_assets(
+    vacpack_mod: Any,
+    base_assets: Any,
+    assets_cmd: tuple[str, ...],
+    assets_mount: tuple[tuple[Path, str], ...],
+    assets_root: Path,
+) -> Any:
+    if base_assets is None and not assets_cmd and not assets_mount:
+        return None
+    base_cmds = tuple(base_assets.build_commands) if base_assets is not None else ()
+    extra_cmds = tuple(tuple(shlex.split(cmd)) for cmd in assets_cmd)
+    base_mounts = tuple(base_assets.mounts) if base_assets is not None else ()
+    extra_mounts = tuple(
+        (src if src.is_absolute() else (assets_root / src), dest.strip()) for src, dest in assets_mount
+    )
+    cwd = base_assets.cwd if base_assets is not None and base_assets.cwd is not None else assets_root
+    exclude_patterns = tuple(base_assets.exclude_patterns) if base_assets is not None else ("*.map", "hot", ".vite/hot")
+    return vacpack_mod.AssetConfig(
+        build_commands=base_cmds + extra_cmds,
+        cwd=cwd,
+        mounts=base_mounts + extra_mounts,
+        exclude_patterns=exclude_patterns,
+    )
+
+
+def _resolve_pack_output_paths(pack_cfg: Any) -> Any:
+    updates: dict[str, Any] = {}
+    for attr in ("output", "archive", "directory", "custom_launcher"):
+        value = getattr(pack_cfg, attr, None)
+        if value is not None:
+            path = Path(value)
+            if not path.is_absolute():
+                updates[attr] = path.resolve()
+    return pack_cfg.with_overrides(**updates) if updates else pack_cfg
+
+
+def _run_packer(packer: Any, *, chdir_root: Path | None) -> Any:
+    if chdir_root is None or Path.cwd().resolve() == chdir_root:
+        return packer.run()
+    with contextlib.chdir(chdir_root):
+        return packer.run()
 
 
 def _parse_macos_version(value: str) -> tuple[int, int]:

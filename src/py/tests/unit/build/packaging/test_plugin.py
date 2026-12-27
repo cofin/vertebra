@@ -3,10 +3,11 @@
 import hashlib
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
-from vacpack.config import PackConfig, PythonConfig
+from vacpack.config import PackConfig, PythonConfig, RuntimeConfig
 from vacpack.plugins import PackContext, PluginRegistry, VacpackPlugin
 from vacpack.targets import TargetSpec
 
@@ -193,6 +194,11 @@ def test_packaging_plugin_excludes_src_tauri_and_in_project_outputs(tmp_path: Pa
     in_project_py_cache = project / ".python-cache"
     in_project_py_cache.mkdir()
     (in_project_py_cache / "python.tar.gz").write_bytes(b"py-cached")
+    in_project_runtime_file = project / "bun-local.zip"
+    in_project_runtime_file.write_bytes(b"bun-zip")
+    in_project_runtime_dir = project / "node-local"
+    in_project_runtime_dir.mkdir()
+    (in_project_runtime_dir / "node").write_bytes(b"node-bin")
 
     staging = tmp_path / "staging"
     target = TargetSpec.resolve("linux-x64")
@@ -201,6 +207,10 @@ def test_packaging_plugin_excludes_src_tauri_and_in_project_outputs(tmp_path: Pa
         script="__main__.py",
         target=target,
         python=PythonConfig(version="3.12", cache_dir=in_project_py_cache),
+        runtimes=(
+            RuntimeConfig(name="bun", path=in_project_runtime_file),
+            RuntimeConfig(name="node", path=in_project_runtime_dir),
+        ),
         output=in_project_output,
         archive=in_project_archive,
         directory=in_project_dir,
@@ -219,6 +229,8 @@ def test_packaging_plugin_excludes_src_tauri_and_in_project_outputs(tmp_path: Pa
     assert not (staging / "app" / "uv.lock").exists()
     assert not (staging / "app" / ".vacpack-cache").exists()
     assert not (staging / "app" / ".python-cache").exists()
+    assert not (staging / "app" / "bun-local.zip").exists()
+    assert not (staging / "app" / "node-local").exists()
 
 
 @pytest.mark.parametrize(
@@ -315,3 +327,93 @@ def test_packaging_plugin_ignores_non_native_server_stub_on_linux(
     ctx = PackContext(config=cfg, target=target, work_dir=tmp_path, staging_dir=staging)
     PackagingPlugin(server_binary=server_bin).after_stage(ctx)
     assert (staging / "bin" / "vertebra-server").is_file()
+
+
+@pytest.mark.parametrize(
+    ("python_version", "dll_name"),
+    [
+        ("3.12", "python312.dll"),
+        ("3.14t", "python314t.dll"),
+    ],
+)
+@pytest.mark.parametrize("dll_present", [True, False])
+def test_packaging_plugin_windows_python_dll_retention(
+    tmp_path: Path,
+    python_version: str,
+    dll_name: str,
+    dll_present: bool,
+) -> None:
+    """On Windows, staging a PE vertebra-server.exe checks python3XX[t].dll presence."""
+    server_bin = tmp_path / "vertebra-server.exe"
+    server_bin.write_bytes(b"MZ" + b"\x00" * 32)
+    staging = tmp_path / "staging"
+    python_dir = staging / "python"
+    python_dir.mkdir(parents=True)
+    if dll_present:
+        (python_dir / dll_name).write_bytes(b"dll")
+
+    target = TargetSpec.resolve("windows-x64")
+    cfg = PackConfig(
+        name="demo",
+        script="__main__.py",
+        target=target,
+        python=PythonConfig(version=python_version, size="minimal"),
+    )
+    ctx = PackContext(config=cfg, target=target, work_dir=tmp_path, staging_dir=staging)
+    plugin = PackagingPlugin(server_binary=server_bin)
+
+    if dll_present:
+        plugin.after_stage(ctx)
+        assert (staging / "bin" / "vertebra-server.exe").is_file()
+    else:
+        with pytest.raises(ValueError, match=rf"requires {dll_name}, which is missing from"):
+            plugin.after_stage(ctx)
+
+
+def test_packaging_plugin_skips_non_pe_windows_stub(tmp_path: Path) -> None:
+    """Non-PE Windows server stubs skip python3XX.dll validation."""
+    server_bin = tmp_path / "vertebra-server.exe"
+    server_bin.write_bytes(b"stub")
+    staging = tmp_path / "staging"
+    (staging / "python").mkdir(parents=True)
+    target = TargetSpec.resolve("windows-x64")
+    cfg = PackConfig(name="demo", script="__main__.py", target=target, python=PythonConfig(version="3.12"))
+    ctx = PackContext(config=cfg, target=target, work_dir=tmp_path, staging_dir=staging)
+    PackagingPlugin(server_binary=server_bin).after_stage(ctx)
+    assert (staging / "bin" / "vertebra-server.exe").is_file()
+
+
+@pytest.mark.parametrize("has_ctx_warnings", [True, False])
+def test_packaging_plugin_warns_on_macos_cross_build_without_apple_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_ctx_warnings: bool,
+) -> None:
+    """Cross-building darwin without otool/install_name_tool warns via ctx.warnings or warnings.warn."""
+    target = BuildTarget.resolve("darwin-arm64", python_version="3.12")
+    lib_dir = tmp_path / "python" / "lib"
+    lib_dir.mkdir(parents=True)
+    server = tmp_path / "bin" / "vertebra-server"
+    server.parent.mkdir(parents=True)
+    server.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 32)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    if has_ctx_warnings:
+
+        class _CtxWithWarnings:
+            def __init__(self) -> None:
+                self.warnings: list[str] = []
+
+        ctx = _CtxWithWarnings()
+        assert plugin_mod._relocate_server_binary(server, lib_dir, target, ctx=ctx) is None
+        assert any("LC_RPATH" in msg and "Hardened Runtime" in msg for msg in ctx.warnings)
+    else:
+        with pytest.warns(UserWarning, match="LC_RPATH"):
+            assert plugin_mod._relocate_server_binary(server, lib_dir, target) is None
+
+    stub = tmp_path / "bin" / "stub-server"
+    stub.write_bytes(b"#!/bin/sh\nexit 0\n")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert plugin_mod._relocate_server_binary(stub, lib_dir, target) is None
+    assert caught == []

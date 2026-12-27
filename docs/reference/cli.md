@@ -141,7 +141,7 @@ vtb build [OPTIONS]
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--target` | `text` | `"frontend"` | Build target: frontend, static, tauri, backend, all, or platform triple (e.g. linux-x86_64, darwin-aarch64) |
+| `--target` | `text` | - | Build target: frontend, static, tauri, backend, all, or platform triple (repeatable for onefile, Tauri sidecar, or prefetch builds; default: frontend) |
 | `--entry` | `text` | - | Select a configured frontend entry for --target static or --target tauri. |
 | `--api-base-url` | `text` | - | Set the static or Tauri SPA API endpoint. |
 | `--asset-base-url` | `text` | - | Set the static SPA asset base path (defaults to ./). |
@@ -152,7 +152,7 @@ vtb build [OPTIONS]
 | `--archive` | `path` | - | Emit a reproducible .tar.gz or .tar.zst runtime archive alongside or instead of a single-file binary |
 | `--runtime-archive` | `file` | - | Local target Python archive for onefile or Tauri sidecar packaging |
 | `--runtime-sha256` | `text` | - | Pinned SHA-256 checksum of --runtime-archive. |
-| `--wheelhouse` | `directory` | - | Local directory of wheels for offline or air-gapped packaging |
+| `--wheels-dir` | `directory` | - | Local directory of wheels for offline or air-gapped packaging (repeatable) |
 | `--requirements-lock` | `file` | - | Requirements lock file with pinned versions and optional SHA-256 hashes |
 | `--server-sha256` | `text` | - | Pinned SHA-256 checksum of --server-binary. |
 | `--server-binary` | `file` | - | Compiled vertebra-server executable to bundle under bin/ in the staged distribution |
@@ -178,6 +178,11 @@ vtb build [OPTIONS]
 | `--all-extras` | `flag` | `False` | Include all optional project dependency extras during onefile packaging |
 | `--group` | `text` | - | PEP 735 dependency group to include during onefile packaging (repeatable) |
 | `--cache-dir` | `directory` | - | Directory for caching downloaded Python runtimes and vacpack launchers |
+| `--runtime` | `text` | - | Companion runtime to bundle or prefetch, such as bun or node (repeatable) |
+| `--runtime-path` | `text` | - | Local companion runtime archive, binary, or directory in NAME=PATH form (repeatable) |
+| `--assets-cmd` | `text` | - | Build-time asset command to run before staging (repeatable) |
+| `--assets-mount` | `text` | - | Static asset or .wasm mount in SRC:DEST form (repeatable) |
+| `--prefetch` | `flag` | `False` | Prefetch Python runtimes, companion runtimes, and vacpack launchers into the cache without building |
 
 #### `vtb doctor`
 
