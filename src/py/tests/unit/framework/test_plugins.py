@@ -14,6 +14,7 @@ import pytest
 
 from vertebra._vertebra import Request
 from vertebra.agent.core.identity import IapIdentitySource
+from vertebra.di import Provider
 from vertebra.framework import Vertebra
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader, AutowirePlugin
 from vertebra.framework.config import (
@@ -22,7 +23,6 @@ from vertebra.framework.config import (
     _isolation_path,
     _path_in_scope,
 )
-from vertebra.framework.di import Provider
 from vertebra.framework.frontend.inertia import (
     AsyncInertiaMiddleware,
     InertiaConfig,
@@ -35,16 +35,19 @@ from vertebra.framework.frontend.ssr import AsyncSSRClient, SSRConfig, SSRPlugin
 from vertebra.framework.plugins import (
     CLIPlugin,
     CLIPluginProtocol,
+    ConfigurablePlugin,
     DIPlugin,
     FieldDefinition,
     InitPlugin,
     InitPluginProtocol,
     MsgspecDIPlugin,
     OpenAPISchemaPlugin,
+    PluginConfig,
     PluginRegistry,
     ReceiveRoutePlugin,
     RouteLabels,
     SerializationPlugin,
+    TypePlugin,
 )
 from vertebra.framework.queues import QueueConfig, QueuePlugin, QueueService
 from vertebra.framework.routing.websocket import WebSocket
@@ -1057,3 +1060,82 @@ def test_route_labels_thread_safe_concurrent_bind_and_label_for() -> None:
     for idx, req in enumerate(requests):
         assert labels.label_for(req) == f"GET /svc-{idx}/items"
     assert labels.label_for(unindexed_req) is None
+
+
+class _CustomValue:
+    """Custom non-msgspec-native type for TypePlugin tests."""
+
+    def __init__(self, raw: str) -> None:
+        self.raw = raw
+
+
+class _SubCustomValue(_CustomValue):
+    """Subclass of _CustomValue for inheritance checks."""
+
+
+class _SamplePluginConfig(PluginConfig):
+    """Minimal PluginConfig subclass for ConfigurablePlugin tests."""
+
+    plugin_class = cast("type[ConfigurablePlugin[Any]]", None)
+
+
+class _CustomTypePlugin(TypePlugin[_SamplePluginConfig]):
+    """Concrete TypePlugin supporting _CustomValue."""
+
+    supported_type = _CustomValue
+
+
+_SamplePluginConfig.plugin_class = _CustomTypePlugin
+
+
+def test_plugin_config_merge_returns_self_and_configurable_plugin_is_generic() -> None:
+    """PluginConfig.merge returns self and ConfigurablePlugin supports generic indexing."""
+    cfg = _SamplePluginConfig()
+    outer = _SamplePluginConfig()
+    assert cfg.merge(outer) is cfg
+    assert cfg.plugin_class is _CustomTypePlugin
+    assert isinstance(_CustomTypePlugin(), ConfigurablePlugin)
+
+
+@pytest.mark.parametrize(
+    ("supported", "candidate", "expected"),
+    [
+        (_CustomValue, _CustomValue, True),
+        (_CustomValue, _SubCustomValue, True),
+        (_CustomValue, int, False),
+        (_CustomValue, "not-a-type", False),
+        (list[int], int, False),
+        ((_CustomValue, str), _SubCustomValue, True),
+    ],
+)
+def test_type_plugin_is_supported_type(supported: Any, candidate: Any, expected: bool) -> None:
+    """TypePlugin.is_supported_type checks subclass matching safely for non-type inputs."""
+
+    class _DynamicTypePlugin(TypePlugin[None]):
+        supported_type = supported
+
+    assert _DynamicTypePlugin().is_supported_type(candidate) is expected
+
+
+def test_type_plugin_default_codec_methods_raise_not_implemented() -> None:
+    """TypePlugin.decode and TypePlugin.encode raise NotImplementedError by default."""
+    plugin = _CustomTypePlugin()
+    with pytest.raises(NotImplementedError):
+        plugin.decode(_CustomValue, "x", None)
+    with pytest.raises(NotImplementedError):
+        plugin.encode(_CustomValue("x"), None)
+
+
+@pytest.mark.parametrize("bad_type", [int, str, list[int]])
+def test_type_plugin_on_app_init_validates_custom_type(bad_type: Any) -> None:
+    """TypePlugin.on_app_init accepts custom types and rejects msgspec-native types."""
+    config = AppConfig()
+    custom_plugin = _CustomTypePlugin()
+    assert custom_plugin.on_app_init(config) is config
+    assert custom_plugin in PluginRegistry([custom_plugin]).init
+
+    class _BadTypePlugin(TypePlugin[None]):
+        supported_type = bad_type
+
+    with pytest.raises(ImproperConfigurationError, match="msgspec decodes and encodes without it"):
+        _BadTypePlugin().on_app_init(config)

@@ -5,14 +5,14 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.routing.router import Controller, Router
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
+    from vertebra.di import Scope
     from vertebra.framework.config import AppConfig
-    from vertebra.framework.di import Scope
 
 __all__ = (
     "AutowireConfig",

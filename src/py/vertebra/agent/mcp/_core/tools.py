@@ -70,7 +70,7 @@ from vertebra.agent.mcp.mrtr import (
     extract_elicit_value,
 )
 from vertebra.cache import AsyncCacheStore
-from vertebra.framework.di import (
+from vertebra.di import (
     DependencyBinding,
     DependencyKey,
     DIContext,
@@ -78,7 +78,7 @@ from vertebra.framework.di import (
     DIRegistry,
     MissingProviderError,
 )
-from vertebra.framework.di.core import unwrap_optional_type
+from vertebra.di.core import unwrap_optional_type
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
 
@@ -755,7 +755,7 @@ class ToolHandlers(CoreBase):
                 )
 
         parent_app_ctx = self._app_di_context
-        if parent_app_ctx is None and has_app_scope:
+        if parent_app_ctx is None and (has_app_scope or mcp_registry.scopes[0] == "app"):
             parent_app_ctx = self._get_or_create_owned_app_di_context(mcp_registry)
 
         request_seeds: dict[DependencyKey, Any] = {}
@@ -896,6 +896,7 @@ class ToolHandlers(CoreBase):
             if existing is not None:
                 return existing
             created = DIContext(registry, "app", allow_lazy_seeds=True)
+            created.__enter__()
             self._owned_app_di_contexts[registry] = created
             return created
 
@@ -929,7 +930,8 @@ class ToolHandlers(CoreBase):
                     continue
                 raise MissingProviderError(
                     dep_key,
-                    consumer=f"MCP tool {tool_name!r} parameter {binding.name!r}",
+                    registry_name=mcp_registry.name,
+                    known_keys=mcp_registry.providers,
                 )
             resolved[binding.name] = await active_ctx.solve(dep_key)
         return resolved

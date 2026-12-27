@@ -6,7 +6,8 @@ use pyo3::exceptions::{PyStopIteration, PyTypeError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
-use pyo3::types::PyDict;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::PyTuple;
 
 use super::batch::ContextEnterGuard;
 use super::finalize::{AppExceptionContext, ProtocolFinalizer, log_app_exception};
@@ -33,8 +34,15 @@ impl SteppedCoroutine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn set_self_task(&self, task: Py<PyAny>) {
-        let prev = self.lock_state().self_task.replace(task);
+    fn set_self_task_if_active(&self, task: Py<PyAny>) {
+        let prev = {
+            let mut st = self.lock_state();
+            if st.coro.is_some() || st.first_yielded.is_some() {
+                st.self_task.replace(task)
+            } else {
+                Some(task)
+            }
+        };
         drop(prev);
     }
 
@@ -46,7 +54,12 @@ impl SteppedCoroutine {
             }
             match st.coro {
                 Some(ref c) => c.clone_ref(py),
-                None => return Err(PyStopIteration::new_err(py.None())),
+                None => {
+                    let old_task = st.self_task.take();
+                    drop(st);
+                    drop(old_task);
+                    return Err(PyStopIteration::new_err(py.None()));
+                }
             }
         };
         loop {
@@ -149,13 +162,18 @@ impl SteppedCoroutine {
         val: Option<&Bound<'_, PyAny>>,
         tb: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let (old_first, coro) = {
+        let (old_first, coro, old_task) = {
             let mut st = self.lock_state();
             let first = st.first_yielded.take();
             let coro = st.coro.as_ref().map(|c| c.clone_ref(py));
-            (first, coro)
+            let old_task = if coro.is_none() {
+                st.self_task.take()
+            } else {
+                None
+            };
+            (first, coro, old_task)
         };
-        drop(old_first);
+        drop((old_first, old_task));
         let Some(coro) = coro else {
             return Err(PyStopIteration::new_err(py.None()));
         };
@@ -305,22 +323,47 @@ pub(crate) fn spawn_stepped_coroutine<'py>(
             protocol_label,
         },
     )?;
-    let kwargs = PyDict::new(py);
-    kwargs.set_item(pyo3::intern!(py, "context"), context.bind(py))?;
-    let task = match loop_bound.call_method(
-        pyo3::intern!(py, "create_task"),
-        (stepped.bind(py),),
-        Some(&kwargs),
-    ) {
+    static CONTEXT_KWNAMES: PyOnceLock<Py<PyTuple>> = PyOnceLock::new();
+    let kwnames = CONTEXT_KWNAMES.get_or_try_init(py, || -> PyResult<Py<PyTuple>> {
+        Ok(PyTuple::new(py, [pyo3::intern!(py, "context")])?.unbind())
+    })?;
+    let method_name = pyo3::intern!(py, "create_task");
+    let mut args: [*mut ffi::PyObject; 4] = [
+        std::ptr::null_mut(),
+        loop_bound.as_ptr(),
+        stepped.as_ptr(),
+        context.as_ptr(),
+    ];
+    // SAFETY: GIL is attached (`py`); `method_name` is an interned `PyString`, `args[0]` is
+    // reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET` (with mutable provenance via `as_mut_ptr`),
+    // `args[1..=3]` hold borrowed references kept alive across the call (`loop_bound`, `stepped`,
+    // and `context`), `nargsf` specifies the 2 positional slots (`self` and `stepped`), and
+    // `kwnames` is a live 1-tuple `("context",)` matching `args[3]`.
+    let raw_task = unsafe {
+        ffi::PyObject_VectorcallMethod(
+            method_name.as_ptr(),
+            args.as_mut_ptr().add(1),
+            2 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+            kwnames.as_ptr(),
+        )
+    };
+    let task_res: PyResult<Bound<'py, PyAny>> = if raw_task.is_null() {
+        Err(PyErr::fetch(py))
+    } else {
+        // SAFETY: `raw_task` is a non-null freshly owned `PyObject*` returned by
+        // `PyObject_VectorcallMethod` with the GIL attached.
+        Ok(unsafe { Bound::from_owned_ptr(py, raw_task) })
+    };
+    let task = match task_res {
         Ok(task) => task,
         Err(err)
             if err.is_instance_of::<PyTypeError>(py) && err.to_string().contains("context") =>
         {
             let _guard = ContextEnterGuard::enter(py, &context)?;
-            loop_bound.call_method1(pyo3::intern!(py, "create_task"), (stepped.bind(py),))?
+            loop_bound.call_method1(method_name, (stepped.bind(py),))?
         }
         Err(err) => return Err(err),
     };
-    stepped.get().set_self_task(task.clone().unbind());
+    stepped.get().set_self_task_if_active(task.clone().unbind());
     Ok(task)
 }

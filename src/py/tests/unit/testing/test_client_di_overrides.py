@@ -101,7 +101,7 @@ async def test_di_scopes_generator_teardown_and_overrides() -> None:
     app = Vertebra(
         route_handlers=[scoped],
         dependencies={
-            "app_id": Provider(provide_app_id, scope="app"),
+            "app_id": Provider(provide_app_id, scope="app", sync_to_thread=False),
             "req_res": Provider(provide_req_resource, scope="request"),
             "hdl_tok": Provider(provide_handler_token, scope="handler"),
             GreeterService: Provider(OverrideGreeterService, scope="app"),
@@ -165,7 +165,7 @@ def _build_reused_di_app(events: list[str]) -> Vertebra:
         route_handlers=[di_route],
         dependencies={
             "app_res": Provider(provide_app_resource, scope="app"),
-            "req_id": Provider(lambda: "req", scope="request"),
+            "req_id": Provider(lambda: "req", scope="request", sync_to_thread=False),
         },
     )
 

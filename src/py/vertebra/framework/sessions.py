@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 import msgspec
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.middleware.pipeline import NextHandler
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security.crypto import KeyRing
@@ -503,11 +503,11 @@ class SessionPlugin(InitPlugin):
         )
         app_config.dependencies.setdefault(
             Session,
-            Provider(self._provide_session, key=Session, scope="request"),
+            Provider(self._provide_session, key=Session, scope="request", sync_to_thread=False),
         )
         app_config.dependencies.setdefault(
             "session",
-            Provider(self._provide_session, key="session", scope="request"),
+            Provider(self._provide_session, key="session", scope="request", sync_to_thread=False),
         )
 
         if isinstance(self._config.store, str):

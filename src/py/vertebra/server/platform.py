@@ -22,7 +22,7 @@ from urllib.parse import parse_qsl
 
 import msgspec
 
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.plugins import InitPlugin, RouteLabels
 from vertebra.framework.routing.router import Route
 from vertebra.server.dispatch.exceptions import mark_observation_before_send

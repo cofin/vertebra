@@ -16,6 +16,7 @@ from vertebra import (
     Vertebra,
 )
 from vertebra._vertebra import Response
+from vertebra.di import NamedDependency, Provider, TypeDependency
 from vertebra.framework import openapi as openapi_module
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.asyncapi import (
@@ -26,7 +27,6 @@ from vertebra.framework.asyncapi import (
     AsyncOperationDef,
     AsyncServerDef,
 )
-from vertebra.framework.di import NamedDependency, TypeDependency
 from vertebra.framework.frontend.htmx import HTMXRequest, HTMXResponse
 from vertebra.framework.frontend.ssr import SSRFrame
 from vertebra.framework.openapi import (
@@ -87,6 +87,11 @@ class CustomSchemaPlugin:
         return {"type": "string", "format": "custom-opaque-id", "x-custom": True}
 
 
+def _make_request_context() -> RequestContext:
+    """Construct a default request context without undeclared provider parameters."""
+    return RequestContext()
+
+
 class LateDependencyInitPlugin(InitPlugin):
     """Init plugin that registers a DI provider and schema plugin after OpenAPIPlugin initializes."""
 
@@ -96,7 +101,7 @@ class LateDependencyInitPlugin(InitPlugin):
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
         """Append a late dependency provider and optional schema plugin."""
-        app_config.dependencies["ctx"] = RequestContext
+        app_config.dependencies["ctx"] = Provider(_make_request_context, key="ctx", sync_to_thread=False)
         if self._add_schema_plugin:
             app_config.plugins.append(CustomSchemaPlugin())
         return app_config
@@ -200,11 +205,11 @@ def test_openapi_plugin_excludes_di_struct_from_request_body(mode: str) -> None:
     route_deps: dict[str | type[Any], Any] = {}
 
     if mode == "named_app_dep":
-        dependencies = {"ctx": RequestContext}
+        dependencies = {"ctx": Provider(_make_request_context, key="ctx", sync_to_thread=False)}
     elif mode == "type_app_dep":
-        dependencies = {RequestContext: RequestContext}
+        dependencies = {RequestContext: Provider(_make_request_context, key=RequestContext, sync_to_thread=False)}
     elif mode == "named_route_dep":
-        route_deps = {"ctx": RequestContext}
+        route_deps = {"ctx": Provider(_make_request_context, key="ctx", sync_to_thread=False)}
     elif mode == "named_late_init_plugin_dep":
         plugins = [OpenAPIPlugin(OpenAPIConfig()), LateDependencyInitPlugin()]
 

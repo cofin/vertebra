@@ -19,6 +19,7 @@ pub mod id;
 pub mod ipc;
 pub mod layout;
 pub mod logger;
+#[cfg(feature = "multipart")]
 pub mod multipart;
 pub mod notify;
 #[cfg(feature = "outbound-http")]

@@ -57,7 +57,7 @@ sources:
 <!-- truth: start -->
 - This PRD coordinates three ordered child specs: `free-threaded-worker-loops`, `native-completion-bridge`, and `native-event-loop`.[^research-dossier]
 - Live checks on Python 3.15t release `vertebra-server` confirm `VERTEBRA_THREADS=4` spawns 193 `vertebra-event-` threads (202 total) and `VERTEBRA_THREADS=1` spawns 48 (50 total).[^research-dossier]
-- Only `free-threaded-worker-loops` and `native-completion-bridge` (`ch01-runtime-footprint`) are ready to build now. Downstream chapters wait on release-build measurements.[^research-dossier]
+- `free-threaded-worker-loops` (archived) and `native-completion-bridge` (`ch01-runtime-footprint`, with `t02` deferred on `t03`) are complete. `native-event-loop:ch01:t01` is `pending` after `runtime-perf-di-and-litestar3:ch01`; downstream chapters wait on release-build measurements.[^research-dossier]
 - Sharing a `tokio::runtime::Handle` across separately linked `cdylib` wheels is rejected as unsound under ADR-004; cross-wheel sharing uses `#[repr(C)]` vtable capsules only. Inside embedded `vertebra-server`, sharing `vertebra-server`'s handle with statically linked `vertebra-py` is safe.[^adr-004][^broker-capsule][^gcp-token-capsule]
 - Building a custom event loop is not yet justified. `native-event-loop` exits early if loop scheduling is under 15% of per-request CPU; if it proceeds, it uses a compiled PyO3 `#[pyclass]` base class rather than a Python `SelectorEventLoop` subclass.[^research-dossier]
 <!-- truth: end -->
@@ -158,10 +158,11 @@ Under `uvloop`, loop-only scheduling takes 2.8 to 3.4 microseconds. A `storage.h
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Verify PRD decision record and child spec outcomes (tasks/t01-task.md)
+- [ ] t01: Verify PRD decision record and child spec outcomes (tasks/t01-task.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- Status: `draft` (`plan_revision: 2`). Three child specs are ordered: `free-threaded-worker-loops` -> `native-completion-bridge` -> `native-event-loop`.
-- Ready once approved: `free-threaded-worker-loops` and `native-completion-bridge` `ch01-runtime-footprint` (`t02` conditional on `t03`).
+- Status: `stable` (`plan_revision: 2`). Three child specs are ordered: `free-threaded-worker-loops` -> `native-completion-bridge` -> `native-event-loop`.
+- Completed: `free-threaded-worker-loops` (archived) and `native-completion-bridge` `ch01-runtime-footprint` (`t02` deferred on `t03`).
+- Next: `native-event-loop:ch01:t01` is `pending` (sequenced after `runtime-perf-di-and-litestar3:ch01`).
 - Waiting on measurements: `native-completion-bridge` `ch02`/`ch03` and `native-event-loop` `ch01:t02`/`t04`/`ch02`/`ch03`.

@@ -693,6 +693,52 @@ fn releasing_a_notified_consumer_wakes_another_sleeper() {
     assert_eq!(snap.path(0), "/handoff");
 }
 
+#[cfg(unix)]
+#[test]
+fn cancel_and_clear_request_sleep_drains_signal_and_reuses_notifier() {
+    let bridge = BatchBridge::new(2);
+    let entry_stride =
+        (&bridge.entries[1] as *const _ as usize) - (&bridge.entries[0] as *const _ as usize);
+    assert!(entry_stride >= crate::layout::CACHELINE_BYTES);
+    let count_addr = &bridge.sleeping_count as *const _ as usize;
+    let cursor_addr = &bridge.wake_cursor as *const _ as usize;
+    assert!(count_addr.abs_diff(cursor_addr) >= crate::layout::CACHELINE_BYTES);
+
+    let guard = bridge.claim_consumer_slot().expect("initial claim");
+    let first_fd = guard.notify_fd();
+    assert!(first_fd >= 0);
+
+    assert!(guard.prepare_request_sleep());
+    assert_eq!(bridge.sleeping_count.load(Ordering::SeqCst), 1);
+    guard.cancel_and_clear_request_sleep().unwrap();
+    assert_eq!(bridge.sleeping_count.load(Ordering::SeqCst), 0);
+    assert!(!guard.wait_for_test(0));
+
+    assert!(guard.prepare_request_sleep());
+    bridge.notify_all_sleeping();
+    assert_eq!(bridge.sleeping_count.load(Ordering::SeqCst), 0);
+    guard.cancel_and_clear_request_sleep().unwrap();
+    assert_eq!(bridge.sleeping_count.load(Ordering::SeqCst), 0);
+    assert!(!guard.wait_for_test(0));
+
+    assert!(guard.prepare_request_sleep());
+    bridge.notify_all_sleeping();
+    drop(guard);
+
+    for _ in 0..3 {
+        let reused = bridge.claim_consumer_slot().expect("reclaim");
+        assert_eq!(reused.notify_fd(), first_fd);
+        assert!(!reused.wait_for_test(0));
+        assert!(reused.prepare_request_sleep());
+        assert_eq!(bridge.sleeping_count.load(Ordering::SeqCst), 1);
+        reused.cancel_and_clear_request_sleep().unwrap();
+        assert_eq!(bridge.sleeping_count.load(Ordering::SeqCst), 0);
+        assert!(reused.prepare_request_sleep());
+        bridge.notify_all_sleeping();
+        drop(reused);
+    }
+}
+
 #[test]
 fn pubsub_sink_roundtrips_and_handles_suppression_and_clear() {
     type CapturedPubSub = (String, Vec<u8>, Option<String>);

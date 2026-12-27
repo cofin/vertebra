@@ -69,10 +69,7 @@ from vertebra.agent.mcp.tasks import MCPTaskConfig, MCPTaskStore
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta, TurnRequest
 from vertebra.cache import AsyncCacheStore
-from vertebra.extensions.sqlspec import SQLSpecPlugin
-from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig, SQLiteSyncDriver
-from vertebra.framework import Vertebra
-from vertebra.framework.di import (
+from vertebra.di import (
     Dependency,
     DIContext,
     DIRegistry,
@@ -80,6 +77,9 @@ from vertebra.framework.di import (
     Provider,
     TypeDependency,
 )
+from vertebra.extensions.sqlspec import SQLSpecPlugin
+from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig, SQLiteSyncDriver
+from vertebra.framework import Vertebra
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.validation import FrozenDict
@@ -1001,11 +1001,12 @@ async def test_mcp_core_native_di_resolution_lifo_teardown_and_tasks() -> None:
             events.append("handler:exit")
 
     registry = DIRegistry(
-        {
-            AppConfig: Provider(make_app_cfg, key=AppConfig, scope="app"),
-            RequestDB: Provider(make_request_db, key=RequestDB, scope="request"),
-            "token": Provider(make_handler_token, key="token", scope="handler"),
-        }
+        "mcp-core-di",
+        [
+            Provider(make_app_cfg, key=AppConfig, scope="app", sync_to_thread=False),
+            Provider(make_request_db, key=RequestDB, scope="request"),
+            Provider(make_handler_token, key="token", scope="handler"),
+        ],
     )
 
     @mcp_tool(name="di_query")
@@ -1304,10 +1305,11 @@ async def test_closure_local_di_type_dependency_stripped_from_schema_and_resolve
     assert SchemaBuilder.resolve_callable_hints(_CallableHelper()) == {"value": int, "return": int}
 
     registry = DIRegistry(
-        {
-            closure_svc_cls: Provider(lambda: closure_svc_cls("closure"), key=closure_svc_cls, scope="app"),
-            LocalSvc: Provider(lambda: LocalSvc("local"), key=LocalSvc, scope="app"),
-        }
+        "mcp-local-svc",
+        [
+            Provider(lambda: closure_svc_cls("closure"), key=closure_svc_cls, scope="app", sync_to_thread=False),
+            Provider(lambda: LocalSvc("local"), key=LocalSvc, scope="app", sync_to_thread=False),
+        ],
     )
 
     core = MCPCore()
@@ -1360,7 +1362,7 @@ async def test_tool_preserves_resolvable_dependency_hints(use_instance: bool) ->
     assert target.input_schema["required"] == ["text"]
 
     core = MCPCore()
-    core.bind_di(DIRegistry({Service: Provider(Service, key=Service, scope="app")}))
+    core.bind_di(DIRegistry("mcp-hints", [Provider(Service, key=Service, scope="app")]))
     core.registry.register_tool(target)
     try:
         response = await rpc_payload(core, "tools/call", {"name": "format", "arguments": {"text": "ok"}})
@@ -1687,8 +1689,8 @@ async def test_mcp_tool_di_bindings_cached_and_invalidated_on_provider_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Repeated DI tool calls reuse cached bindings and invalidate when registry providers change."""
-    registry = DIRegistry()
-    registry.register("greeting", lambda: "hello", scope="app")
+    registry = DIRegistry("mcp-cache", ())
+    registry.register(Provider(lambda: "hello", key="greeting", scope="app", sync_to_thread=False))
     core = MCPCore(di_registry=registry)
 
     @tool(name="greet")
@@ -1714,7 +1716,7 @@ async def test_mcp_tool_di_bindings_cached_and_invalidated_on_provider_change(
     assert second["content"][0]["text"] == "hello, again"
     assert resolve_calls == 1
 
-    registry.register("extra", lambda: "v2", scope="request")
+    registry.register(Provider(lambda: "v2", key="extra", scope="request", sync_to_thread=False))
     third = await core.handle_tool_call({"name": "greet", "arguments": {"name": "rebuilt"}})
     assert third["content"][0]["text"] == "hello, rebuilt"
     assert resolve_calls == 2

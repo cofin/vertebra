@@ -6,8 +6,8 @@ import re
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
+from vertebra.di import DependencyKey, NamedDependency, Provider, Scope
 from vertebra.framework.app import State
-from vertebra.framework.di import DependencyKey, NamedDependency, Provider, Scope
 from vertebra.framework.exceptions import ValidationException
 from vertebra.framework.params import QueryParameter, SkipValidation
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
@@ -290,9 +290,8 @@ def create_service_provider(
     )
     return Provider(
         fn=provider_fn,
-        key=key,
+        key=key if key is not None else service_class,
         scope=scope,
-        sync_to_thread=None if is_async else False,
         signature=sig,
         return_type=service_class,
     )

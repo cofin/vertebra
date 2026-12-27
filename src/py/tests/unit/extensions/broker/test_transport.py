@@ -36,6 +36,7 @@ from vertebra._vertebra import (
     StatementCache,
     stable_hash64,
 )
+from vertebra.di import DIContext, Provider
 from vertebra.extensions.alchemy.broker import AsyncSessionBroker, SyncSessionBroker
 from vertebra.extensions.broker import (
     DBRPC_HEADER_SIZE,
@@ -69,7 +70,6 @@ from vertebra.extensions.broker.dbrpc import (
 )
 from vertebra.extensions.broker.host import BrokerHost
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCResponse
-from vertebra.framework.di import DIContext, Provider
 from vertebra.server.platform import ZPagesConfig, ZPagesPlugin, ZPagesRegistry
 from vertebra.telemetry.otel import DbPoolRecorder
 from vertebra.utils.concurrency import SyncPool
@@ -235,7 +235,12 @@ def test_broker_plugin_vertebra_app_config_persists_di_and_state(state_key: str,
         assert app.dependency_registry.providers[metrics_key].scope == "handler"
         assert app.dependency_context is not None
         assert app.dependency_context.solve_sync(state_key) is plugin.transport
-        with DIContext(app.dependency_registry, "handler", parent=app.dependency_context) as ctx:
+        with (
+            DIContext(
+                app.dependency_registry, "request", parent=app.dependency_context, allow_lazy_seeds=True
+            ) as req_ctx,
+            DIContext(app.dependency_registry, "handler", parent=req_ctx, allow_lazy_seeds=True) as ctx,
+        ):
             assert isinstance(ctx.solve_sync(metrics_key), BrokerMetrics)
     finally:
         plugin.transport.close()
@@ -254,8 +259,8 @@ def test_broker_plugin_preserves_existing_user_dependencies() -> None:
     try:
         app = Vertebra(
             dependencies={
-                "db_broker": custom_broker,
-                "db_broker_metrics": custom_metrics,
+                "db_broker": Provider(custom_broker, sync_to_thread=False),
+                "db_broker_metrics": Provider(custom_metrics, sync_to_thread=False),
             },
             plugins=[plugin],
         )
@@ -264,7 +269,12 @@ def test_broker_plugin_preserves_existing_user_dependencies() -> None:
         assert app.dependencies["db_broker_metrics"].fn is custom_metrics
         assert app.dependency_registry.providers["db_broker"].fn is custom_broker
         assert app.dependency_registry.providers["db_broker_metrics"].fn is custom_metrics
-        with DIContext(app.dependency_registry, "handler", parent=app.dependency_context) as ctx:
+        with (
+            DIContext(
+                app.dependency_registry, "request", parent=app.dependency_context, allow_lazy_seeds=True
+            ) as req_ctx,
+            DIContext(app.dependency_registry, "handler", parent=req_ctx, allow_lazy_seeds=True) as ctx,
+        ):
             assert ctx.solve_sync("db_broker") == "custom-broker-instance"
             assert ctx.solve_sync("db_broker_metrics") == "custom-metrics-snapshot"
     finally:

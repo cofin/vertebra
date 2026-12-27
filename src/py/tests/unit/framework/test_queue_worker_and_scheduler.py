@@ -23,12 +23,7 @@ from tests._support.broker import (
     create_backend_by_url,
 )
 from vertebra.db.driver.capabilities import QueueHeartbeatResult
-from vertebra.extensions.django.management.commands.vertebra_worker import (
-    Command as DjangoVertebraWorkerCommand,
-)
-from vertebra.extensions.django.tasks import TaskBackend as DjangoTaskBackend
-from vertebra.extensions.litestar.queues.backend import StoreQueueBackend
-from vertebra.framework.di import (
+from vertebra.di import (
     Dependency,
     DIContext,
     DIRegistry,
@@ -36,6 +31,11 @@ from vertebra.framework.di import (
     Provider,
     TypeDependency,
 )
+from vertebra.extensions.django.management.commands.vertebra_worker import (
+    Command as DjangoVertebraWorkerCommand,
+)
+from vertebra.extensions.django.tasks import TaskBackend as DjangoTaskBackend
+from vertebra.extensions.litestar.queues.backend import StoreQueueBackend
 from vertebra.framework.queues import (
     TASK_RELEASED,
     CronSchedule,
@@ -492,7 +492,7 @@ async def test_worker_runner_scoped_di_and_cron_scheduler_register() -> None:
         finally:
             events.append("session-closed")
 
-    registry = DIRegistry({"db_session": Provider(get_db_session, scope="request")})
+    registry = DIRegistry("worker-scoped", [Provider(get_db_session, key="db_session", scope="request")])
 
     backend = _TrackingMemoryQueueBackend(events)
     qsvc = QueueService(backend=backend)
@@ -582,10 +582,11 @@ async def test_queue_service_task_failure_lifo_generator_teardown_before_nack(
             events.append("inner-exit")
 
     registry = DIRegistry(
-        {
-            "outer": Provider(provide_outer_async if use_async_generator else provide_outer, scope="request"),
-            "inner": Provider(provide_inner_async if use_async_generator else provide_inner, scope="handler"),
-        }
+        "worker-lifo",
+        [
+            Provider(provide_outer_async if use_async_generator else provide_outer, key="outer", scope="request"),
+            Provider(provide_inner_async if use_async_generator else provide_inner, key="inner", scope="handler"),
+        ],
     )
     backend = _TrackingMemoryQueueBackend(events)
     qsvc = QueueService(backend=backend, di_registry=registry)
@@ -632,8 +633,10 @@ async def test_worker_runner_shared_app_scope_initializes_once_across_tasks(
         finally:
             closed_count += 1
 
-    registry = DIRegistry([Provider(provide_client, key=_AppScopedClient, scope="app")]).freeze()
+    registry = DIRegistry("worker-shared-app", [Provider(provide_client, key=_AppScopedClient, scope="app")]).freeze()
     app_ctx = DIContext(registry, "app") if supply_app_context else None
+    if app_ctx is not None:
+        await app_ctx.__aenter__()
 
     backend = MemoryQueueBackend()
     qsvc = QueueService(backend=backend)
@@ -674,7 +677,7 @@ async def test_worker_runner_shared_app_scope_initializes_once_across_tasks(
 
 async def test_queue_service_task_envelope_and_task_id_seeds_and_asgi_lifespan() -> None:
     """Verify TaskEnvelope/task_id request seeds, DI override rejection at enqueue, and ASGI helpers forward DI v3."""
-    registry = DIRegistry([Provider.value("job", key="prefix", scope="app")])
+    registry = DIRegistry("queue-seeds", [Provider.value("job", key="prefix", scope="app")])
     app = SimpleNamespace(state={})
     qsvc = attach_queue_service(app, config=QueueConfig(backend_url="memory://"), di_registry=registry)
     assert qsvc.di_registry is registry
@@ -799,7 +802,7 @@ async def test_django_task_backend_list_arg_queues_filter_and_bad_import_dlq() -
         concurrency=1,
         once=True,
         burst=False,
-        di_registry=DIRegistry(),
+        di_registry=DIRegistry("django-worker-dlq", ()),
     )
     dlq_entries = await backend.queue_service.backend.list_dlq()
     assert len(dlq_entries) == 1
@@ -827,7 +830,7 @@ async def test_django_task_backend_list_arg_queues_filter_and_bad_import_dlq() -
         concurrency=1,
         once=False,
         burst=True,
-        di_registry=DIRegistry(),
+        di_registry=DIRegistry("django-worker-dlq", ()),
     )
     assert executed_lanes == ["cpu"]
     remaining_agent = await backend.queue_service.backend.dequeue(["agent"], batch_size=5)

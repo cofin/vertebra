@@ -208,6 +208,8 @@ def should_start_eagerly(coro: Any, eager_start: bool | None) -> bool:
     """Return True when a task should start eagerly, deferring third-party AnyIO TaskGroup wrappers."""
     if eager_start is False:
         return False
+    if "anyio" not in sys.modules:
+        return True
     code = getattr(coro, "cr_code", None)
     return not (code is not None and code.co_name == "_run_coro" and "anyio" in code.co_filename)
 
@@ -221,12 +223,18 @@ def _eager_task_factory(
     eager_start: bool | None = None,
 ) -> asyncio.Task[Any]:
     """Create an eagerly started asyncio Task compatible with uvloop 0.23+ across Python 3.12-3.15."""
+    if eager_start is False:
+        start_eager = False
+    elif "anyio" not in sys.modules:
+        start_eager = True
+    else:
+        start_eager = should_start_eagerly(coro, eager_start)
     return asyncio.Task(
         coro,
         loop=loop,
         name=name,
         context=context,
-        eager_start=should_start_eagerly(coro, eager_start),
+        eager_start=start_eager,
     )
 
 
@@ -279,7 +287,7 @@ def _load_loop_module(module_name: str, quarantined_prefixes: set[str]) -> Any:
         with _REGISTRY_LOCK:
             if lowered_mod in _QUARANTINED_LOOP_MODULES or root_name in _QUARANTINED_LOOP_MODULES:
                 return None
-    ft_build = bool(sysconfig.get_config_var("Py_GIL_Disabled"))
+    ft_build = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     was_free_threaded = is_free_threaded() if ft_build else False
     loop_mod = import_optional(module_name)
     if loop_mod is None:

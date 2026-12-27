@@ -224,6 +224,17 @@ All `litestar-*` ecosystem integrations live under [`vertebra.extensions.litesta
 | `htmx` | `create_htmx_plugin()` | Configures `litestar_htmx` (`HTMXPlugin`, `HTMXConfig`) for server-rendered HTML applications. |
 | `asyncapi` | `create_asyncapi_plugin()` | Configures `litestar_asyncapi` (`AsyncAPIPlugin`, `AsyncAPIConfig`) event documentation. |
 
+## Litestar 3.0 dual-version support
+
+The Litestar extension supports both Litestar 2.25 and Litestar 3.0.0b0 without eager `litestar` imports at module load time:
+
+- `VertebraPlugin.__new__` checks `sys.modules` for `litestar.plugins` and returns a cached dynamic subclass combining `VertebraPlugin` with `InitPlugin` and `CLIPlugin` when already loaded (with a deferred `__class__` property handling instances constructed before `litestar` is imported), so constructing `VertebraPlugin()` never eagerly imports `litestar` while Litestar 3.0 `isinstance` checks in `PluginRegistry` still register `on_cli_init` and `server_lifespan` [^src-extensions-litestar-plugin-py].
+- `ObjectStoreFileSystemAdapter.__new__` lazily subclasses `litestar.file_system.BaseFileSystem` when exposed, implements half-open `[start, end)` `read_bytes` and `iter` (`end=-1` through EOF), keeps `open` for 2.x, and returns both `is_symlink` and `islink` in `info` [^src-extensions-litestar-store-py].
+- `fastpath.py` gates request DI context creation on `_injection_setup.needs_request_context`, invokes `_create_di_request_context` even when `app.dependency_context` is `None` (unless `app.dependency_registry` is present, raising `RuntimeError`), detects the 3.0 `_call_handler_function(request, seeds, handler_context)` signature at compile time, enters `_create_di_handler_context` when `fn_has_dependencies_to_resolve` or `guards_take_dependencies` holds, avoids duplicate `authorize_connection` calls, and resets `scope_state.handler_dependency_context` to `litestar.types.Empty` in `finally` [^src-extensions-litestar-fastpath-py].
+- `_direct_plan.py` requires explicit `PathParameter` (`FromPath`) annotations for path segments on Litestar 3.0, handles `Annotated[T, BodyKwarg(...)]` across `JSONBody`, `RequestBody`, `MsgPackBody`, `MultipartBody`, and `URLEncodedBody`, and bails out to full Litestar dispatch for non-JSON bodies, `RawBody`, `SkipValidationMarker`, and handlers where `handler_has_dependencies_or_dto` sees `fn_has_dependencies_to_resolve` [^src-extensions-litestar-direct-plan-py][^src-extensions-litestar-handlers-py].
+- `offload.py` skips static offloading for `str` `FileSystemRegistry` keys, unwraps `FsspecSyncWrapper` and `FsspecAsyncWrapper` via `wrapped_fs`, and propagates `allow_symlinks_outside_directory` to `StaticMountOffloadSpec.follow_symlinks` [^src-extensions-litestar-offload-py].
+- `cli/litestar.py` sets `LITESTAR_DEBUG` and `LITESTAR_PDB` before invoking `raw_env()` instead of mutating read-only `app.debug` and `app.pdb_on_exception` [^src-extensions-litestar-cli-py].
+
 ## MCP and A2A ownership
 
 Use `VertebraConfig.mcp_config` to register or reuse the upstream `LitestarMCP` plugin. Its actual configured path, route guards, dependency injection, and filters govern its endpoint. Vertebra's descriptor reflects that catalog. `ObjectStoreSkillSource` bounds manifest totals, verifies file digests, and invalidates the catalog on updates. Native `AgentPlugin` routes can coexist on distinct paths. The native A2A handler also mounts on Litestar with native Litestar SSE. An explicit `LitestarA2AMount` keeps upstream ownership for an application-provided SDK handler.

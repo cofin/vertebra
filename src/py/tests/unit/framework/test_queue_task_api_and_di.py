@@ -17,7 +17,7 @@ import pytest
 
 from tests._support.broker import StatefulAsyncQueueStore
 from vertebra import Vertebra
-from vertebra.framework.di import (
+from vertebra.di import (
     Dependency,
     DIContext,
     DIRegistry,
@@ -311,11 +311,12 @@ async def test_run_next_and_process_envelope_inject_di_with_generator_teardown()
             events.append("async-exit")
 
     registry = DIRegistry(
-        {
-            _AppConfig: Provider.value(_AppConfig("prod"), key=_AppConfig, scope="app"),
-            "sync_tok": Provider(provide_sync_token, scope="request"),
-            "session": Provider(provide_async_session, scope="handler"),
-        }
+        "queue-di",
+        [
+            Provider.value(_AppConfig("prod"), key=_AppConfig, scope="app"),
+            Provider(provide_sync_token, key="sync_tok", scope="request"),
+            Provider(provide_async_session, key="session", scope="handler"),
+        ],
     )
     service = QueueService(QueueConfig(backend_url="memory://"), di_registry=registry)
 
@@ -411,7 +412,7 @@ async def test_enqueue_rejects_di_parameter_overrides_while_direct_call_allows_t
 
 async def test_unique_by_arguments_excludes_di_and_respects_unique_until() -> None:
     """Verify unique_by='arguments' excludes DI params, validates JSON, and enforces terminal vs forever."""
-    registry = DIRegistry({_AppConfig: Provider.value(_AppConfig("v1"), key=_AppConfig, scope="app")})
+    registry = DIRegistry("queue-unique", [Provider.value(_AppConfig("v1"), key=_AppConfig, scope="app")])
     service = QueueService(QueueConfig(backend_url="memory://"), di_registry=registry)
 
     @task(lane="io", unique_by="arguments", unique_until="terminal")
@@ -1081,8 +1082,8 @@ async def test_queue_service_zero_di_fast_path_cached_metadata_and_bind_di_inval
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify 0-DI tasks skip DIContext allocation while DI tasks resolve normally and bind_di invalidates cache."""
-    registry = DIRegistry()
-    registry.register(_AppConfig, Provider(lambda: _AppConfig("prod"), scope="app"))
+    registry = DIRegistry("queue-fast-path", ())
+    registry.register(Provider(lambda: _AppConfig("prod"), key=_AppConfig, scope="app", sync_to_thread=False))
     registry.freeze()
 
     service = QueueService(backend=MemoryQueueBackend(QueueConfig()), di_registry=registry)
@@ -1123,8 +1124,8 @@ async def test_queue_service_zero_di_fast_path_cached_metadata_and_bind_di_inval
     assert di_ctx_creations >= 1
     assert len(service._task_inspection_cache) == 2
 
-    new_registry = DIRegistry()
-    new_registry.register(_AppConfig, Provider(lambda: _AppConfig("staging"), scope="app"))
+    new_registry = DIRegistry("queue-rebind", ())
+    new_registry.register(Provider(lambda: _AppConfig("staging"), key=_AppConfig, scope="app", sync_to_thread=False))
     new_registry.freeze()
     service.bind_di(new_registry)
     assert service._task_inspection_cache == {}

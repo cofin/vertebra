@@ -1,5 +1,6 @@
 """Unit tests for VertebraPlugin, TaskGroup-compatible AsgiRunner, and BuildOrchestrator ecosystem export."""
 
+import abc
 import asyncio
 import contextlib
 import os
@@ -7,10 +8,10 @@ import subprocess
 import sys
 import threading
 import warnings
-from collections.abc import AsyncIterator, Callable, Generator, Iterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace, get_original_bases
+from types import ModuleType, SimpleNamespace, get_original_bases
 from typing import Any, get_args
 
 import click
@@ -26,7 +27,7 @@ from litestar.channels.backends.memory import MemoryChannelsBackend
 from litestar.cli.main import litestar_group as litestar_cli_group
 from litestar.config.compression import CompressionConfig
 from litestar.config.cors import CORSConfig
-from litestar.plugins import CLIPlugin
+from litestar.plugins import CLIPlugin, InitPlugin
 from litestar.response import Stream
 from litestar.static_files import create_static_files_router
 from litestar.stores.base import Store
@@ -1470,3 +1471,205 @@ def test_a2a_missing_sdk_hints_pin_1_4_1(monkeypatch: pytest.MonkeyPatch, target
             mount.build_plugin()
 
     assert "a2a-sdk[signing]>=1.4.1" in exc_info.value.hint
+
+
+def test_vertebra_plugin_binds_installed_litestar_bases() -> None:
+    """VertebraPlugin instances satisfy installed InitPlugin and CLIPlugin checks."""
+    plugin = VertebraPlugin()
+    assert isinstance(plugin, VertebraPlugin)
+    assert isinstance(plugin, InitPlugin)
+    assert isinstance(plugin, CLIPlugin)
+
+
+@pytest.mark.parametrize("mode", ["plain_v3", "cli_inherits_init", "missing_module"])
+def test_vertebra_plugin_lazy_subclass_binding(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """VertebraPlugin lazily binds plain Litestar 3 plugin bases, subclasses cleanly, and falls back when absent."""
+    if mode == "missing_module":
+        monkeypatch.setitem(sys.modules, "litestar.plugins", None)
+        missing_plugin = VertebraPlugin()
+        assert isinstance(missing_plugin, VertebraPlugin)
+        assert type(missing_plugin) is VertebraPlugin
+        return
+
+    fake_plugins: Any = ModuleType("litestar.plugins")
+
+    class FakeInitPlugin:
+        def on_app_init(self, app_config: Any) -> Any:
+            raise AssertionError("base InitPlugin.on_app_init must not shadow VertebraPlugin")
+
+    fake_cli_cls: type[Any]
+    if mode == "cli_inherits_init":
+
+        class _FakeCLIInheriting(FakeInitPlugin):
+            def on_cli_init(self, cli: Any) -> None:
+                raise AssertionError("base CLIPlugin.on_cli_init must not shadow VertebraPlugin")
+
+            def server_lifespan(self, app: Any) -> Generator[None]:
+                raise AssertionError("base CLIPlugin.server_lifespan must not shadow VertebraPlugin")
+
+        fake_cli_cls = _FakeCLIInheriting
+    else:
+
+        class _FakeCLIStandalone:
+            def on_cli_init(self, cli: Any) -> None:
+                raise AssertionError("base CLIPlugin.on_cli_init must not shadow VertebraPlugin")
+
+            def server_lifespan(self, app: Any) -> Generator[None]:
+                raise AssertionError("base CLIPlugin.server_lifespan must not shadow VertebraPlugin")
+
+        fake_cli_cls = _FakeCLIStandalone
+
+    fake_plugins.InitPlugin = FakeInitPlugin
+    fake_plugins.CLIPlugin = fake_cli_cls
+    monkeypatch.setitem(sys.modules, "litestar.plugins", fake_plugins)
+
+    class CustomVertebraPlugin(VertebraPlugin):
+        __slots__ = ("cli_calls",)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.cli_calls = 0
+
+        def on_cli_init(self, cli: Any) -> None:
+            _ = cli
+            self.cli_calls += 1
+
+    plugin: Any = VertebraPlugin()
+    assert all(isinstance(plugin, base) for base in (VertebraPlugin, FakeInitPlugin, fake_cli_cls))
+    plugin.on_cli_init(None)
+
+    sub: Any = CustomVertebraPlugin()
+    assert all(isinstance(sub, base) for base in (CustomVertebraPlugin, VertebraPlugin, FakeInitPlugin, fake_cli_cls))
+    sub.on_cli_init(None)
+    assert sub.cli_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected"),
+    [
+        (0, -1, b"0123456789"),
+        (3, -1, b"3456789"),
+        (2, 5, b"234"),
+        (5, 5, b""),
+        (6, 5, b""),
+        (7, 99, b"789"),
+        (10, -1, b""),
+        (15, 20, b""),
+    ],
+    ids=[
+        "full",
+        "start-to-eof",
+        "exclusive-slice",
+        "empty-equal-bounds",
+        "inverted-bounds",
+        "end-past-eof",
+        "start-at-eof",
+        "start-past-eof",
+    ],
+)
+async def test_object_store_fs_adapter_read_bytes(start: int, end: int, expected: bytes) -> None:
+    """ObjectStoreFileSystemAdapter.read_bytes applies Litestar 3 half-open [start, end) semantics."""
+    storage = AsyncObjectStore(MemoryConfig())
+    await storage.put("public/data.bin", b"0123456789")
+    adapter = ObjectStoreFileSystemAdapter(storage, base_path="public")
+    info = await adapter.info("/data.bin")
+    assert info["islink"] is False
+    assert info["is_symlink"] is False
+    assert await adapter.read_bytes("/data.bin", start=start, end=end) == expected
+
+
+@pytest.mark.parametrize(
+    ("chunksize", "start", "end", "expected"),
+    [
+        (4, 0, -1, [b"0123", b"4567", b"89"]),
+        (2, 2, 7, [b"23", b"45", b"6"]),
+        (3, 7, 99, [b"789"]),
+        (4, 10, -1, []),
+        (4, 5, 5, []),
+        (4, 6, 5, []),
+    ],
+    ids=[
+        "full-chunked",
+        "range-chunked",
+        "end-past-eof",
+        "start-at-eof",
+        "empty-equal-bounds",
+        "inverted-bounds",
+    ],
+)
+async def test_object_store_fs_adapter_iter(chunksize: int, start: int, end: int, expected: list[bytes]) -> None:
+    """ObjectStoreFileSystemAdapter.iter yields bounded chunks over [start, end)."""
+    storage = AsyncObjectStore(MemoryConfig())
+    await storage.put("public/data.bin", b"0123456789")
+    adapter = ObjectStoreFileSystemAdapter(storage, base_path="public")
+    chunks = [chunk async for chunk in adapter.iter("/data.bin", chunksize, start=start, end=end)]
+    assert chunks == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "kwargs"),
+    [
+        ("iter", (0,), {}),
+        ("iter", (-2,), {}),
+        ("iter", (4,), {"start": -1}),
+        ("iter", (4,), {"end": -2}),
+        ("read_bytes", (), {"start": -1}),
+        ("read_bytes", (), {"end": -2}),
+    ],
+    ids=["iter-zero", "iter-negative", "iter-neg-start", "iter-neg-end", "read-neg-start", "read-neg-end"],
+)
+async def test_object_store_fs_adapter_rejects_invalid_ranges(
+    method: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> None:
+    """read_bytes and iter raise ValueError for nonpositive chunksize or invalid negative bounds."""
+    storage = AsyncObjectStore(MemoryConfig())
+    await storage.put("public/data.bin", b"0123456789")
+    adapter = ObjectStoreFileSystemAdapter(storage, base_path="public")
+    with pytest.raises(ValueError):
+        if method == "iter":
+            _ = [chunk async for chunk in adapter.iter("/data.bin", *args, **kwargs)]
+        else:
+            await adapter.read_bytes("/data.bin", *args, **kwargs)
+
+
+@pytest.mark.parametrize("mode", ["abc_v3", "missing_attr", "missing_module"])
+async def test_object_store_fs_adapter_lazy_base_filesystem_binding(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """ObjectStoreFileSystemAdapter subclasses Litestar 3 BaseFileSystem ABC lazily and falls back cleanly."""
+    if mode == "missing_module":
+        monkeypatch.setitem(sys.modules, "litestar.file_system", None)
+        adapter = ObjectStoreFileSystemAdapter("memory://")
+        assert type(adapter) is ObjectStoreFileSystemAdapter
+        return
+
+    fake_fs_mod = ModuleType("litestar.file_system")
+    if mode == "missing_attr":
+        monkeypatch.setitem(sys.modules, "litestar.file_system", fake_fs_mod)
+        adapter = ObjectStoreFileSystemAdapter("memory://")
+        assert type(adapter) is ObjectStoreFileSystemAdapter
+        return
+
+    class FakeBaseFileSystem(abc.ABC):
+        @abc.abstractmethod
+        async def info(self, path: str | os.PathLike[str], **kwargs: Any) -> dict[str, Any]:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        async def read_bytes(self, path: str | os.PathLike[str], start: int = 0, end: int = -1) -> bytes:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def iter(
+            self, path: str | os.PathLike[str], chunksize: int, start: int = 0, end: int = -1
+        ) -> AsyncGenerator[bytes, None]:
+            raise NotImplementedError
+
+    fake_fs_mod_any: Any = fake_fs_mod
+    fake_fs_mod_any.BaseFileSystem = FakeBaseFileSystem
+    monkeypatch.setitem(sys.modules, "litestar.file_system", fake_fs_mod)
+    storage = AsyncObjectStore(MemoryConfig())
+    await storage.put("public/a.txt", b"hello")
+    adapter = ObjectStoreFileSystemAdapter(storage, base_path="public")
+    assert isinstance(adapter, ObjectStoreFileSystemAdapter)
+    assert isinstance(adapter, FakeBaseFileSystem)
+    assert getattr(type(adapter), "__abstractmethods__", frozenset()) == frozenset()
+    assert await adapter.read_bytes("/a.txt") == b"hello"

@@ -22,6 +22,15 @@ from sqlspec import SQLSpec
 from tests._support.broker import StatefulAsyncQueueStore
 from vertebra._vertebra import SharedQueue
 from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueHeartbeatResult, QueueReservation
+from vertebra.di import (
+    DIContext,
+    DIRegistrationError,
+    DIRegistry,
+    MissingProviderError,
+    NamedDependency,
+    Provider,
+    TypeDependency,
+)
 from vertebra.extensions.litestar.queues import (
     DITaskDependencyProvider,
     SharedExecutionBackend,
@@ -32,15 +41,6 @@ from vertebra.extensions.litestar.queues import (
     create_shm_queue_config,
     create_sqlspec_queue_config,
     create_store_queue_config,
-)
-from vertebra.framework.di import (
-    DIContext,
-    DIRegistrationError,
-    DIRegistry,
-    MissingProviderError,
-    NamedDependency,
-    Provider,
-    TypeDependency,
 )
 from vertebra.framework.queues.backends.core import SharedQueueBackend as FrameworkSharedQueueBackend
 from vertebra.framework.queues.base import QueueConfig as FrameworkQueueConfig
@@ -667,10 +667,11 @@ async def test_di_task_dependency_provider_resolution(use_external_app_context: 
     """Verify DITaskDependencyProvider resolves marked dependencies and request-scope seeds."""
     cfg = _QueueTestConfigService("VertebraApp")
     registry = DIRegistry(
+        "queue-resolution",
         [
             Provider.value(cfg, key="config"),
             Provider.value(cfg),
-        ]
+        ],
     )
 
     def sample_task(
@@ -750,12 +751,13 @@ async def test_di_task_dependency_provider_generator_lifo_teardown(raise_in_body
             events.append("exit:handler")
 
     registry = DIRegistry(
+        "queue-lifo",
         [
             Provider(app_resource, key="app_res", scope="app"),
             Provider(request_first, key="first", scope="request"),
             Provider(request_second, key="second", scope="request"),
             Provider(handler_resource, key="handler_res", scope="handler"),
-        ]
+        ],
     )
 
     def sample_task(
@@ -800,7 +802,7 @@ async def test_di_task_dependency_provider_generator_lifo_teardown(raise_in_body
 
 async def test_di_task_dependency_provider_missing_and_default_dependency() -> None:
     """Verify MissingProviderError for required markers and graceful skip when a default exists."""
-    registry = DIRegistry()
+    registry = DIRegistry("queue-missing", ())
     provider = DITaskDependencyProvider(registry)
 
     def missing_task(required: NamedDependency[str]) -> str:
@@ -1477,10 +1479,11 @@ async def test_di_task_dependency_provider_parameter_exclusion_and_execution() -
     """Verify dependency_parameter_names excludes DI kwargs from enqueue/identity while injecting on run."""
     cfg = _QueueTestConfigService("VertebraQueues")
     registry = DIRegistry(
+        "queue-exclusion",
         [
             Provider.value(cfg, key="config"),
             Provider.value(cfg),
-        ]
+        ],
     )
     provider = DITaskDependencyProvider(registry)
 
@@ -1563,7 +1566,7 @@ def _install_monotonic_shm_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_di_task_dependency_provider_rejects_positional_only_dependency() -> None:
     """Verify DITaskDependencyProvider rejects positional-only Dependency parameters and accepts regular ones."""
     cfg = _QueueTestConfigService("VertebraQueues")
-    registry = DIRegistry([Provider.value(cfg, key="config")])
+    registry = DIRegistry("queue-pos-only", [Provider.value(cfg, key="config")])
     provider = DITaskDependencyProvider(registry)
 
     def positional_dep_task(config: NamedDependency[_QueueTestConfigService], /) -> str:

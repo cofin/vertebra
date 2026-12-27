@@ -11,7 +11,7 @@ name = "vertebra-server"
 path = "src/main.rs"
 
 [dependencies]
-vertebra-core = { path = "../vertebra-core" }
+vertebra-core = { path = "../vertebra-core", features = ["multipart"] }
 _vertebra = { path = "../vertebra-py", package = "vertebra-py", optional = true }
 
 # HTTP stack

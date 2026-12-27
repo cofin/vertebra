@@ -117,6 +117,8 @@ def compile_direct_signature_plan(
     if ret_name in _CUSTOM_RESPONSE_RETURN_NAMES:
         return None
 
+    is_v3 = compiled.is_litestar_v3 or getattr(handler, "_injection_setup", None) is not None
+
     path_param_names: list[str] = []
     query_specs: list[QueryParamSpec] = []
     body_param: str | None = None
@@ -139,13 +141,15 @@ def compile_direct_signature_plan(
             raw_ann = substitute_controller_type_params(raw_ann, typevar_map)
         if contains_unresolved_typevar(raw_ann):
             return None
+        if _is_disqualified_direct_annotation(raw_ann):
+            return None
 
         if param.name in entry.param_types:
-            ok, _ = _unwrap_direct_param_annotation(raw_ann, "PathParameter")
+            ok, _ = _unwrap_direct_param_annotation(raw_ann, "PathParameter", require_marker=is_v3)
             if not ok:
                 return None
             path_param_names.append(param.name)
-        elif param.name == "data":
+        elif not is_v3 and param.name == "data":
             if body_param is not None:
                 return None
             is_json_body, json_inner = _extract_json_body_annotation(raw_ann)
@@ -416,8 +420,26 @@ def _resolve_plain_struct_return_type(ret_hint: Any) -> type[msgspec.Struct] | N
     return None
 
 
+def _is_raw_body_type(ann: Any) -> bool:
+    return getattr(ann, "__name__", None) == "RawBody" and getattr(ann, "__supertype__", None) is bytes
+
+
+def _is_disqualified_direct_annotation(ann: Any) -> bool:
+    """Return True for ``RawBody`` or ``Annotated`` metadata containing ``SkipValidationMarker``."""
+    if _is_raw_body_type(ann):
+        return True
+    if get_origin(ann) is Annotated:
+        args = get_args(ann)
+        if not args:
+            return False
+        if any(type(meta).__name__ == "SkipValidationMarker" for meta in args[1:]):
+            return True
+        return _is_disqualified_direct_annotation(args[0])
+    return False
+
+
 def _extract_json_body_annotation(ann: Any) -> tuple[bool, Any]:
-    """Detect Litestar v3 ``JSONBody[T]`` or default ``BodyKwarg`` annotations for any parameter name."""
+    """Detect Litestar ``JSONBody[T]``, ``RequestBody[T]``, or default JSON ``BodyKwarg`` annotations."""
     if get_origin(ann) is Annotated:
         args = get_args(ann)
         if len(args) == 2:
@@ -427,8 +449,12 @@ def _extract_json_body_annotation(ann: Any) -> tuple[bool, Any]:
             if meta_name == "JSONBody":
                 return True, args[0]
             if meta_name == "BodyKwarg":
+                raw_media = getattr(meta, "media_type", None)
+                media_str = str(raw_media.value) if isinstance(raw_media, enum.Enum) else str(raw_media or "")
+                if media_str != "application/json":
+                    return False, None
                 try:
-                    if bool(meta == meta_cls()):
+                    if bool(meta == meta_cls() or meta == meta_cls(media_type=raw_media)):
                         return True, args[0]
                 except (TypeError, ValueError, AttributeError):
                     return False, None
@@ -499,9 +525,14 @@ def _build_body_decoder(body_type: Any) -> Any:
         return None
 
 
-def _unwrap_direct_param_annotation(ann: Any, expected_marker_cls: str) -> tuple[bool, Any]:
+def _unwrap_direct_param_annotation(
+    ann: Any,
+    expected_marker_cls: str,
+    *,
+    require_marker: bool = False,
+) -> tuple[bool, Any]:
     if get_origin(ann) is not Annotated:
-        return True, ann
+        return (not require_marker), ann
     args = get_args(ann)
     if len(args) != 2:
         return False, None

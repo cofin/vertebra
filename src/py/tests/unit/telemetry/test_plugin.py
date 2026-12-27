@@ -17,9 +17,9 @@ from vertebra._vertebra import Request as NativeRequest
 from vertebra._vertebra import Response as NativeResponse
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.db.arrow import ArrowCursor
+from vertebra.di import Dependency, TypeDependency
 from vertebra.framework import HTTPException, Vertebra
 from vertebra.framework.app import _make_handler_id
-from vertebra.framework.di import Dependency, TypeDependency
 from vertebra.framework.middleware import NextHandler
 from vertebra.framework.telemetry import OpenSpanInfo, TelemetryConfig, TelemetryPlugin
 from vertebra.server.dispatch.batch import (

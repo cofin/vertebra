@@ -19,7 +19,7 @@ import vertebra.framework.email.providers as providers_mod
 import vertebra.framework.email.ses as ses_mod
 from tests._support.broker import FakeRedisStreamClient
 from vertebra import Vertebra
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.email import (
     BrevoEmailTransport,
     EmailAttachment,

@@ -12,8 +12,8 @@ from click.testing import CliRunner
 
 from vertebra.cli import cli
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE
+from vertebra.di import Provider
 from vertebra.framework import Vertebra
-from vertebra.framework.di import Provider
 from vertebra.framework.queues import QueueConfig, QueueService
 from vertebra.telemetry.logging_setup import configure_logging as real_configure_logging
 

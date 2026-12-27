@@ -8,8 +8,8 @@ from typing import Any
 import pytest
 
 from vertebra._vertebra import Request
+from vertebra.di import DIRegistrationError, Provider, TypeDependency
 from vertebra.framework.app import Vertebra
-from vertebra.framework.di import DIRegistrationError, MissingProviderError, Provider, TypeDependency
 from vertebra.framework.routing.router import Route, handler_id
 from vertebra.framework.routing.websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
@@ -82,7 +82,10 @@ def test_provider_can_depend_on_websocket() -> None:
     app = Vertebra()
     seen: list[RoomService] = []
 
-    @app.websocket("/chat", dependencies={RoomService: Provider(_make_rooms, key=RoomService, scope="request")})
+    @app.websocket(
+        "/chat",
+        dependencies={RoomService: Provider(_make_rooms, key=RoomService, scope="request", sync_to_thread=False)},
+    )
     async def chat(socket: WebSocket, rooms: TypeDependency[RoomService]) -> None:
         seen.append(rooms)
 
@@ -93,7 +96,9 @@ def test_provider_can_depend_on_websocket() -> None:
 
 
 def test_app_level_provider_can_depend_on_websocket() -> None:
-    app = Vertebra(dependencies={RoomService: Provider(_make_rooms, key=RoomService, scope="request")})
+    app = Vertebra(
+        dependencies={RoomService: Provider(_make_rooms, key=RoomService, scope="request", sync_to_thread=False)}
+    )
     seen: list[RoomService] = []
 
     @app.websocket("/chat")
@@ -112,9 +117,12 @@ def test_provider_bare_websocket_parameter_is_rejected() -> None:
 
     app = Vertebra()
 
-    with pytest.raises(MissingProviderError, match="socket"):
+    with pytest.raises(DIRegistrationError, match="socket"):
 
-        @app.websocket("/chat", dependencies={RoomService: Provider(bad_rooms, key=RoomService, scope="request")})
+        @app.websocket(
+            "/chat",
+            dependencies={RoomService: Provider(bad_rooms, key=RoomService, scope="request", sync_to_thread=False)},
+        )
         async def chat(socket: WebSocket, rooms: TypeDependency[RoomService]) -> None:
             return None
 
@@ -219,7 +227,9 @@ def test_security_plugin_providers_are_kept() -> None:
 
 
 def test_app_provider_on_websocket_registers_with_http_routes(caplog: pytest.LogCaptureFixture) -> None:
-    app = Vertebra(dependencies={RoomService: Provider(_make_rooms, key=RoomService, scope="request")})
+    app = Vertebra(
+        dependencies={RoomService: Provider(_make_rooms, key=RoomService, scope="request", sync_to_thread=False)}
+    )
 
     @app.get("/health")
     async def health() -> str:

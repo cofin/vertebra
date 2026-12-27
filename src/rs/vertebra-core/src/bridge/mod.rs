@@ -509,27 +509,24 @@ static BRIDGE: OnceLock<BatchBridge> = OnceLock::new();
 
 struct ConsumerEntry {
     claimed: AtomicBool,
-    sleeping: CacheLine<AtomicBool>,
-    notifier: Mutex<Option<Arc<Notifier>>>,
+    sleeping: AtomicBool,
     notify_fd: AtomicI32,
+    notifier: OnceLock<Notifier>,
 }
 
 impl ConsumerEntry {
     fn new() -> Self {
         Self {
             claimed: AtomicBool::new(false),
-            sleeping: CacheLine::new(AtomicBool::new(false)),
-            notifier: Mutex::new(None),
+            sleeping: AtomicBool::new(false),
             notify_fd: AtomicI32::new(-1),
+            notifier: OnceLock::new(),
         }
     }
 
     #[inline]
-    fn notifier(&self) -> Option<Arc<Notifier>> {
-        self.notifier
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    fn notifier(&self) -> Option<&Notifier> {
+        self.notifier.get()
     }
 }
 
@@ -585,6 +582,13 @@ impl ConsumerSlotGuard<'_> {
         Ok(())
     }
 
+    /// Disarm Dekker sleep and drain pending wakeup signals in a single call.
+    #[inline]
+    pub fn cancel_and_clear_request_sleep(&self) -> Result<(), TransportError> {
+        self.cancel_request_sleep();
+        self.clear_request_notification()
+    }
+
     #[cfg(all(test, unix))]
     pub(super) fn wait_for_test(&self, timeout_ms: i32) -> bool {
         self.bridge.entries[self.index]
@@ -619,9 +623,9 @@ pub struct BatchBridge {
     discovery: Mutex<DiscoveryState>,
     realtime_grant_sink: RwLock<Option<RealtimeGrantSink>>,
     webtransport_sink: RwLock<Option<WebTransportSink>>,
-    entries: Vec<ConsumerEntry>,
+    entries: Vec<CacheLine<ConsumerEntry>>,
     sleeping_count: CacheLine<AtomicUsize>,
-    wake_cursor: AtomicUsize,
+    wake_cursor: CacheLine<AtomicUsize>,
 }
 
 impl BatchBridge {
@@ -653,10 +657,10 @@ impl BatchBridge {
             realtime_grant_sink: RwLock::new(None),
             webtransport_sink: RwLock::new(None),
             entries: (0..max_workers.max(1))
-                .map(|_| ConsumerEntry::new())
+                .map(|_| CacheLine::new(ConsumerEntry::new()))
                 .collect(),
             sleeping_count: CacheLine::new(AtomicUsize::new(0)),
-            wake_cursor: AtomicUsize::new(0),
+            wake_cursor: CacheLine::new(AtomicUsize::new(0)),
         }
     }
 
@@ -670,38 +674,33 @@ impl BatchBridge {
         #[cfg(unix)]
         {
             for (index, entry) in self.entries.iter().enumerate() {
-                if entry
-                    .claimed
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
+                if entry.claimed.load(Ordering::Relaxed)
+                    || entry
+                        .claimed
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
                 {
                     continue;
                 }
-                let mut notifier_guard = entry
-                    .notifier
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if notifier_guard.is_none() {
-                    match Notifier::new() {
-                        Ok(notifier) => {
-                            let notifier = Arc::new(notifier);
-                            entry
-                                .notify_fd
-                                .store(notifier.as_raw_fd(), Ordering::Release);
-                            *notifier_guard = Some(notifier);
-                        }
-                        Err(_) => {
-                            drop(notifier_guard);
+                let notifier = match entry.notifier.get() {
+                    Some(notifier) => notifier,
+                    None => {
+                        let Ok(notifier) = Notifier::new() else {
                             entry.claimed.store(false, Ordering::Release);
                             return None;
-                        }
+                        };
+                        let _ = entry.notifier.set(notifier);
+                        let Some(notifier) = entry.notifier.get() else {
+                            entry.claimed.store(false, Ordering::Release);
+                            return None;
+                        };
+                        entry
+                            .notify_fd
+                            .store(notifier.as_raw_fd(), Ordering::Release);
+                        notifier
                     }
-                }
-                let notifier = notifier_guard.clone();
-                drop(notifier_guard);
-                if let Some(notifier) = notifier {
-                    let _ = notifier.clear();
-                }
+                };
+                let _ = notifier.clear();
                 return Some(ConsumerSlotGuard {
                     bridge: self,
                     index,

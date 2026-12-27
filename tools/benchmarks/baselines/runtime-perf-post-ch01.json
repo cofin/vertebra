@@ -1,0 +1,69 @@
+{
+  "recorded_at": "2026-12-27T21:43:39Z",
+  "base_commit": "ca8d6c4b9",
+  "python_version": "3.12.16",
+  "build_profile": "dev",
+  "notes": "Measured with debug-compiled native extensions in the local offline sandbox after ch01:t01-t05 and ch05:t01-t02. Release throughput benchmarks are noted under unavailable_live_benchmarks.",
+  "micro_benchmarks": {
+    "request_headers_materialization": {"ops_per_sec": 44553, "median_ns": 22445.3, "p99_ns": 22605.3},
+    "asgi_scope_build_and_copy": {"ops_per_sec": 38942, "median_ns": 25679.0, "p99_ns": 26079.5},
+    "asgi_dispatch_batch": {"ops_per_sec": 5557, "median_ns": 179953.0, "p99_ns": 196319.7},
+    "dispatch_compiled_batch": {"ops_per_sec": 33144, "median_ns": 30171.4, "p99_ns": 30626.7},
+    "dispatch_compiled_async_batch": {"ops_per_sec": 9223, "median_ns": 108421.6, "p99_ns": 116878.9},
+    "params_extract_invoke": {"ops_per_sec": 116589, "median_ns": 8577.1, "p99_ns": 8681.8},
+    "di_guard_invoke": {"ops_per_sec": 47601, "median_ns": 21007.9, "p99_ns": 21074.9},
+    "host_fastpath_dispatch": {"ops_per_sec": 18437, "median_ns": 54237.7, "p99_ns": 60325.1},
+    "cache_memory_get_set": {"ops_per_sec": 796450, "median_ns": 1255.6, "p99_ns": 1406.0},
+    "broker_lease_checkout": {"ops_per_sec": 236114, "median_ns": 4235.2, "p99_ns": 5719.6},
+    "wsgi_environ_items": {"ops_per_sec": 23330, "median_ns": 42862.9, "p99_ns": 46492.7},
+    "rsgi_scope_build": {"ops_per_sec": 151255, "median_ns": 6611.3, "p99_ns": 6943.6},
+    "response_construct": {"ops_per_sec": 126482, "median_ns": 7906.3, "p99_ns": 7951.1},
+    "serializers_msgpack_json": {"ops_per_sec": 399560, "median_ns": 2502.8, "p99_ns": 2510.5},
+    "provider_stream_openai_chat": {"ops_per_sec": 330096, "median_ns": 3029.4, "p99_ns": 3767.5},
+    "live_room_broadcast_unprojected": {"ops_per_sec": 229775, "median_ns": 4352.1, "p99_ns": 4984.9},
+    "live_room_broadcast_projected": {"ops_per_sec": 104995, "median_ns": 9524.3, "p99_ns": 12628.3},
+    "arrow_pipeline_direct_stream": {"ops_per_sec": 31.43, "median_ns": 31818300.2, "p99_ns": 39477529.5, "peak_kib": 17416.3},
+    "arrow_pipeline_buffered_bytes": {"ops_per_sec": 33.86, "median_ns": 29533950.8, "p99_ns": 29688233.5, "peak_kib": 25041.0}
+  },
+  "storage_memory_get_4kib_us": {
+    "iterations": 2000,
+    "warmup": 200,
+    "sync_get": {"median_us": 4.893, "p99_us": 8.006},
+    "async_get": {"median_us": 9.756, "p99_us": 20.233},
+    "async_head": {"median_us": 16.017, "p99_us": 64.122},
+    "async_exists": {"median_us": 8.002, "p99_us": 13.488},
+    "prior_release_async_get_us": 32.0,
+    "prior_release_sync_get_us": 0.7
+  },
+  "import_timings_ms": {
+    "import_vertebra_ms": 33.98,
+    "import_vertebra_framework_ms": 38.80,
+    "import_vertebra_app_ms": 182.32,
+    "subprocess_median_5_runs": {
+      "import_vertebra_di_ms": {"before": 56.4, "after": 37.0, "modules": 72},
+      "import_vertebra_db_ms": {"before": 54.9, "after": 38.5, "modules": 72},
+      "import_vertebra_utils_concurrency_ms": {"before": 102.4, "after": 38.5, "modules": 72},
+      "import_vertebra_utils_module_loader_ms": {"before": 51.3, "after": 40.5, "modules": 71},
+      "import_vertebra_storage_ms": {"before": 135.4, "after": 139.8, "modules": 215, "arrow_loaded": false},
+      "from_vertebra_import_Vertebra_ms": {"before": 191.5, "after": 168.7, "modules": 260}
+    },
+    "importtime_cumulative_ms": {
+      "vertebra_db": {"before": 32.1, "after": 18.1},
+      "vertebra_framework_app_core": {"before": 121.6, "after": 108.8},
+      "vertebra_storage_after": 101.0
+    }
+  },
+  "artifact_sizes_bytes": {
+    "dist_vertebra_core_0_12_0_whl": 8283750,
+    "target_release_lib_vertebra_so": 17825792
+  },
+  "code_observations": {
+    "postgres_async_db": "tools/benchmarks/apps/db/postgres.py::PostgresWorldDriver.query_items_async fetches dict rows via driver.select() and converts each row in Python with mapping_to_item_row(). Left unchanged without a live PostgreSQL profile trace.",
+    "storage_import_time": "Deferring vertebra.storage.arrow in both _async.py and _sync.py keeps vertebra.storage.arrow unloaded on import vertebra.storage (arrow_loaded=false); the remaining 101 ms cumulative importtime comes from vertebra.storage/__init__.py eagerly importing _async (asyncio 30.7 ms) and _common/config (msgspec 21.0 ms) plus vertebra._vertebra (9.0 ms)."
+  },
+  "unavailable_live_benchmarks": {
+    "postgres_async_db": "Docker daemon is unavailable in the local sandbox, so live PostgreSQL async_db profiling could not run.",
+    "vtb_ft_native_4w_315t": ".venv-ft has Python 3.15.3 (gil_enabled=false, Py_GIL_DISABLED=1) without vertebra, uvloop, rloop, or zuvloop installed, and network access is disabled in the sandbox so make bench-ft could not install missing packages or rebuild.",
+    "vtb_shm_native_4w_release": "Full release HTTP load benchmark (make build + external loadgen) was not run in the sandbox; re-run make build and tools.benchmarks on an unrestricted host with Docker to compare against server-fa2f08f34.jsonl and free-threaded-worker-loops-http-post-t05.jsonl."
+  }
+}

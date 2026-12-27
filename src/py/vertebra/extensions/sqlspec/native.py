@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import msgspec
 
-from vertebra.framework.di import Dependency, DependencyKey, DIContext, DIRegistry, Provider
+from vertebra.di import Dependency, DependencyKey, DIContext, DIRegistry, Provider
 from vertebra.framework.plugins import CLIPlugin, InitPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 

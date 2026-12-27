@@ -27,6 +27,7 @@ from vertebra.agent.core.identity import IAP_ASSERTION_HEADER, IAP_ISSUER, IapId
 from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
+from vertebra.di import DIRegistry
 from vertebra.extensions.litestar.mcp import (
     JSONRPCFrameClassifier,
     ObjectStoreSkillSource,
@@ -35,7 +36,6 @@ from vertebra.extensions.litestar.mcp import (
     create_shm_mcp_task_config,
 )
 from vertebra.extensions.litestar.queues import DITaskDependencyProvider, create_shm_queue_config
-from vertebra.framework.di import DIRegistry
 from vertebra.framework.security import RequestPathAudience
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
@@ -853,7 +853,7 @@ def test_mcp_tasks_in_process_executor_with_queue_dependency_provider() -> None:
     in_process_task_cfg = create_shm_mcp_task_config(executor="in_process")
     assert in_process_task_cfg.executor is None
 
-    provider = DITaskDependencyProvider(DIRegistry())
+    provider = DITaskDependencyProvider(DIRegistry("mcp-tasks", ()))
     worker_cfg = WorkerConfig(placement="external")
 
     @get("/ping", mcp_tool="ping")

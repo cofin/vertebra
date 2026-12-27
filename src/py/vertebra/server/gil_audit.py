@@ -24,7 +24,7 @@ class GilAuditReport(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Result of auditing CPython's free-threaded GIL state around application import."""
 
     free_threaded_build: bool = msgspec.field(name="is_free_threaded_build", default=False)
-    """Whether the running interpreter was compiled with `Py_GIL_Disabled` (e.g. Python 3.14t/3.15t)."""
+    """Whether the running interpreter was compiled with `Py_GIL_DISABLED` (e.g. Python 3.14t/3.15t)."""
     gil_enabled_before: bool = True
     """Whether the CPython GIL was active prior to importing the target application module."""
     gil_enabled_after: bool = True
@@ -50,8 +50,8 @@ class GilAuditReport(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     @staticmethod
     def is_free_threaded_build() -> bool:
-        """Return True when the interpreter was compiled with Py_GIL_Disabled."""
-        return bool(sysconfig.get_config_var("Py_GIL_Disabled"))
+        """Return True when the interpreter was compiled with Py_GIL_DISABLED."""
+        return bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 
     @staticmethod
     def snapshot_extensions() -> frozenset[str]:

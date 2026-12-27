@@ -14,7 +14,7 @@ from vertebra import Vertebra
 from vertebra.cli import cli
 from vertebra.cli.queues import queues
 from vertebra.cli.workers import execute_worker_cli
-from vertebra.framework.di import Provider, TypeDependency
+from vertebra.di import Provider, TypeDependency
 from vertebra.framework.queues import (
     QueueBackendSettings,
     QueueConfig,

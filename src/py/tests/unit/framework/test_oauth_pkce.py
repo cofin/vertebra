@@ -19,6 +19,7 @@ from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
 from tests.async_helpers import wait_all_tasks_blocked
 from vertebra._vertebra import HttpResponse, Request
+from vertebra.di import TypeDependency
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
 from vertebra.framework.auth import OAuthPlugin, oauth
@@ -40,7 +41,6 @@ from vertebra.framework.auth.oauth import (
     verify_apple_notification,
     verify_apple_notification_sync,
 )
-from vertebra.framework.di import TypeDependency
 from vertebra.framework.security import jwt as jwt_mod
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.utils.concurrency import TaskGroup

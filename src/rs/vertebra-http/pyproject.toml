@@ -134,6 +134,7 @@ exclude = [
     "**/py/vertebra/**/*.pyd",
     "**/py/vertebra/**/*.dylib",
     "**/py/vertebra/utils/**",
+    "**/py/vertebra/di/**",
     "**/py/vertebra/db/**",
     "**/py/vertebra/storage/**",
     "**/py/vertebra/telemetry/**",

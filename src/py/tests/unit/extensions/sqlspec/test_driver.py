@@ -86,6 +86,7 @@ from vertebra._vertebra import OperationalError as NativeOperationalError
 from vertebra.db import dbapi
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
+from vertebra.di import DIContext, DIRegistry
 from vertebra.extensions.sqlspec import statement as statement_mod
 from vertebra.extensions.sqlspec import storage
 from vertebra.extensions.sqlspec.adapters.bigquery.driver import BigQueryAsyncDriver, BigQuerySyncDriver
@@ -110,7 +111,6 @@ from vertebra.extensions.sqlspec.driver import (
 )
 from vertebra.extensions.sqlspec.driver._helpers import _fn_accepts_param_cached, callable_accepts_param
 from vertebra.extensions.sqlspec.native import _ActiveSessionHandle, _resolve_binding
-from vertebra.framework.di import DIContext, DIRegistry
 from vertebra.utils.module_loader import import_module
 
 
@@ -1475,7 +1475,7 @@ async def test_commit_forwards_regardless_of_in_transaction_and_active_session_h
         _sync_exit if mode == "sync" else _async_exit,
         transactional=True,
     )
-    scope = DIContext(DIRegistry())
+    scope = DIContext(DIRegistry("driver-test", ()))
     if mode == "sync":
         handle.close(scope, None)
     else:

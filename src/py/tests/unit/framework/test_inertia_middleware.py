@@ -12,8 +12,8 @@ import msgspec
 import pytest
 
 from vertebra._vertebra import Request
+from vertebra.di import TypeDependency
 from vertebra.framework import Vertebra
-from vertebra.framework.di import TypeDependency
 from vertebra.framework.frontend.inertia import (
     AsyncInertiaMiddleware,
     DeepMergeProp,

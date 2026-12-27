@@ -41,9 +41,9 @@ from vertebra.agent.runtime import AgentRuntime
 from vertebra.agent.services import AgentServices
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.agent.workflow import Workflow, WorkflowEngine
+from vertebra.di import Provider
 from vertebra.framework.app import Vertebra
 from vertebra.framework.config import AppConfig
-from vertebra.framework.di import Provider
 from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.routing.router import Route
 from vertebra.typing import MissingDependencyError

@@ -258,9 +258,13 @@ def _is_default_local_filesystem(fs: Any) -> bool:
     """Return True only for Litestar's default local OS filesystem or an adapter wrapping one."""
     if fs is None:
         return True
+    if isinstance(fs, str):
+        return False
     seen: set[int] = set()
     current = fs
     while current is not None:
+        if isinstance(current, str):
+            return False
         obj_id = id(current)
         if obj_id in seen:
             return False
@@ -274,9 +278,19 @@ def _is_default_local_filesystem(fs: Any) -> bool:
                 return False
             current = inner
             continue
+        if cls_name in {"FsspecAsyncWrapper", "FsspecSyncWrapper"} and cls_module.startswith("litestar."):
+            inner = getattr(current, "wrapped_fs", None)
+            if inner is None:
+                return False
+            current = inner
+            continue
         if cls_name == "BaseLocalFileSystem" and cls_module.startswith("litestar."):
             return True
-        return cls_name == "LocalFileSystem" and cls_module in {"litestar.file_system", "fsspec.implementations.local"}
+        return cls_name == "LocalFileSystem" and (
+            cls_module == "litestar.file_system"
+            or cls_module.startswith("litestar.file_system.")
+            or cls_module == "fsspec.implementations.local"
+        )
     return False
 
 
@@ -337,6 +351,7 @@ def _extract_static_mounts(app: Any) -> tuple[StaticMountOffloadSpec, ...]:
                 html_mode=bool(getattr(cfg, "html_mode", False)),
                 send_as_attachment=bool(getattr(cfg, "send_as_attachment", False)),
                 headers=dict(getattr(cfg, "headers", None) or {}),
+                follow_symlinks=bool(getattr(cfg, "allow_symlinks_outside_directory", False)),
             )
         )
 
@@ -366,12 +381,14 @@ def _extract_static_mounts(app: Any) -> tuple[StaticMountOffloadSpec, ...]:
                 send_as_attachment = bool(getattr(sf, "send_as_attachment", False))
                 headers = dict(getattr(sf, "headers", None) or {})
                 fs = getattr(sf, "adapter", getattr(sf, "file_system", None))
+                follow_symlinks = bool(getattr(sf, "allow_symlinks_outside_directory", False))
             else:
                 resolved_dirs = freevars.get("resolved_directories") or freevars.get("directories")
                 html_mode = bool(freevars.get("html_mode", False))
                 send_as_attachment = bool(freevars.get("send_as_attachment", False))
                 headers = dict(freevars.get("headers") or {})
                 fs = freevars.get("file_system")
+                follow_symlinks = bool(freevars.get("allow_symlinks_outside_directory", False))
             if not resolved_dirs or not _is_default_local_filesystem(fs):
                 continue
             route_path = str(getattr(route, "path", ""))
@@ -386,6 +403,7 @@ def _extract_static_mounts(app: Any) -> tuple[StaticMountOffloadSpec, ...]:
                     html_mode=html_mode,
                     send_as_attachment=send_as_attachment,
                     headers=headers,
+                    follow_symlinks=follow_symlinks,
                 )
             )
 

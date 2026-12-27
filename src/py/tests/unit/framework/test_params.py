@@ -16,9 +16,9 @@ from vertebra import UploadFile
 from vertebra._vertebra import Request
 from vertebra.build.codegen._ir import AnnotatedType, PrimitiveType
 from vertebra.build.codegen._json_schema import resolve_parameter_node
+from vertebra.di import Dependency, NamedDependency, TypeDependency
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
-from vertebra.framework.di import Dependency, NamedDependency, TypeDependency
 from vertebra.framework.exceptions import NoRouteMatchFoundException, NotFoundException, ValidationException
 from vertebra.framework.params import (
     Body,
@@ -683,8 +683,8 @@ def test_handler_with_two_header_parameters_reads_native_request_headers() -> No
         "from vertebra import FromHeader",
         "from vertebra import JSONBody",
         "import vertebra.framework.params",
-        "import vertebra.framework.di",
-        "from vertebra.framework.di.registry import DIRegistry",
+        "import vertebra.di",
+        "from vertebra.di.registry import DIRegistry",
     ],
 )
 def test_parameter_markers_import_first_in_a_fresh_interpreter(statement: str) -> None:

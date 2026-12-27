@@ -3,12 +3,11 @@
 import contextlib
 from collections.abc import Buffer, Generator, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, cast
 
 import vertebra.storage as _storage
 from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
-from vertebra.storage import arrow
-from vertebra.storage._common import _BaseObjectStore
+from vertebra.storage._common import _arrow, _BaseObjectStore
 from vertebra.storage.config import ObjectMeta, PutResult, StorageConfig
 from vertebra.storage.files import SyncReadableFile, SyncWritableFile
 
@@ -400,8 +399,11 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         ``options`` keys such as ``compression`` build ``pyarrow.ipc.IpcWriteOptions``;
         a prebuilt ``options`` entry passes through unchanged.
         """
-        return arrow.write_batches_sync(
-            self, key, data, file_format="arrow-ipc", batch_size=batch_size, options=options
+        return cast(
+            "PutResult",
+            _arrow().write_batches_sync(
+                self, key, data, file_format="arrow-ipc", batch_size=batch_size, options=options
+            ),
         )
 
     def write_parquet(
@@ -421,14 +423,17 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         ``options`` is forwarded to ``pyarrow.parquet.ParquetWriter`` and overrides
         ``compression``, ``row_group_size``, ``use_dictionary``, and ``use_byte_stream_split``.
         """
-        return arrow.write_batches_sync(
-            self,
-            key,
-            batches,
-            file_format="parquet",
-            batch_size=row_group_size,
-            schema=schema,
-            options=self._parquet_writer_options(compression, use_dictionary, use_byte_stream_split, options),
+        return cast(
+            "PutResult",
+            _arrow().write_batches_sync(
+                self,
+                key,
+                batches,
+                file_format="parquet",
+                batch_size=row_group_size,
+                schema=schema,
+                options=self._parquet_writer_options(compression, use_dictionary, use_byte_stream_split, options),
+            ),
         )
 
     def iter_arrow_batches(
@@ -438,7 +443,10 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
 
         ``options`` keys such as ``use_threads`` build ``pyarrow.ipc.IpcReadOptions``.
         """
-        return arrow.iter_batches_sync(self, key, file_format="arrow-ipc", batch_size=batch_size, options=options)
+        return cast(
+            "Generator[Any, None, None]",
+            _arrow().iter_batches_sync(self, key, file_format="arrow-ipc", batch_size=batch_size, options=options),
+        )
 
     def iter_parquet_batches(
         self,
@@ -453,8 +461,11 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         ``options`` is forwarded to ``pyarrow.parquet.ParquetFile``, except ``row_groups``
         and ``use_threads``, which select and decode rowgroups in ``iter_batches``.
         """
-        return arrow.iter_batches_sync(
-            self, key, file_format="parquet", batch_size=batch_size, columns=columns, options=options
+        return cast(
+            "Generator[Any, None, None]",
+            _arrow().iter_batches_sync(
+                self, key, file_format="parquet", batch_size=batch_size, columns=columns, options=options
+            ),
         )
 
     def open_reader(

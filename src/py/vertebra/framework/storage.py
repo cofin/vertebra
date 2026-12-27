@@ -3,7 +3,7 @@
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.storage import (
     AsyncObjectStore,
@@ -277,27 +277,43 @@ class StoragePlugin(InitPlugin):
             app_config.dependencies.setdefault(
                 AsyncObjectStore,
                 Provider(
-                    self._async_store_provider(self._async_registry, default_alias), key=AsyncObjectStore, scope="app"
+                    self._async_store_provider(self._async_registry, default_alias),
+                    key=AsyncObjectStore,
+                    scope="app",
+                    sync_to_thread=False,
                 ),
             )
         if default_alias in self._sync_registry:
             app_config.dependencies.setdefault(
                 SyncObjectStore,
                 Provider(
-                    self._sync_store_provider(self._sync_registry, default_alias), key=SyncObjectStore, scope="app"
+                    self._sync_store_provider(self._sync_registry, default_alias),
+                    key=SyncObjectStore,
+                    scope="app",
+                    sync_to_thread=False,
                 ),
             )
         for alias in self._async_registry.names():
             async_key = "storage" if alias == default_alias else f"{alias}_storage"
             app_config.dependencies.setdefault(
                 async_key,
-                Provider(self._async_store_provider(self._async_registry, alias), key=async_key, scope="app"),
+                Provider(
+                    self._async_store_provider(self._async_registry, alias),
+                    key=async_key,
+                    scope="app",
+                    sync_to_thread=False,
+                ),
             )
         for alias in self._sync_registry.names():
             sync_key = "sync_storage" if alias == default_alias else f"{alias}_sync_storage"
             app_config.dependencies.setdefault(
                 sync_key,
-                Provider(self._sync_store_provider(self._sync_registry, alias), key=sync_key, scope="app"),
+                Provider(
+                    self._sync_store_provider(self._sync_registry, alias),
+                    key=sync_key,
+                    scope="app",
+                    sync_to_thread=False,
+                ),
             )
         return app_config
 

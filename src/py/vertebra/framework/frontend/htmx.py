@@ -8,7 +8,7 @@ from urllib.parse import quote
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -238,11 +238,11 @@ class HTMXPlugin(InitPlugin):
         app_config.state["htmx_plugin"] = self
         app_config.dependencies.setdefault(
             HTMXRequest,
-            Provider(self._provide_htmx_request, key=HTMXRequest, scope="request"),
+            Provider(self._provide_htmx_request, key=HTMXRequest, scope="request", sync_to_thread=False),
         )
         app_config.dependencies.setdefault(
             self._dependency_key,
-            Provider(self._provide_htmx_request, key=self._dependency_key, scope="request"),
+            Provider(self._provide_htmx_request, key=self._dependency_key, scope="request", sync_to_thread=False),
         )
         return app_config
 

@@ -3,7 +3,9 @@
 import contextlib
 import importlib.metadata
 import os
-from typing import TYPE_CHECKING, Any, cast
+import sys
+import threading
+from typing import TYPE_CHECKING, Any, Self, cast
 
 from vertebra.agent.plugin import AgentPlugin, register_host_adapter
 from vertebra.extensions.litestar import channels as litestar_channels
@@ -42,6 +44,47 @@ type LitestarCliBuilder = "Callable[[VertebraPlugin, Callable[..., contextlib.Ab
 
 _LITESTAR_CLI_BUILDER_GROUP = "vertebra.cli.litestar"
 _LITESTAR_CLI_BUILDER: LitestarCliBuilder | None = None
+_PLUGIN_SUBCLASS_LOCK = threading.Lock()
+_PLUGIN_SUBCLASS_CACHE: dict[tuple[type[Any], tuple[type[Any], ...]], type[Any]] = {}
+_OBJECT_CLASS: Any = object.__dict__["__class__"]
+
+
+def _resolve_plugin_subclass[T](cls: type[T]) -> type[T]:
+    plugins_mod = sys.modules.get("litestar.plugins")
+    if plugins_mod is None:
+        return cls
+    candidates: list[type[Any]] = []
+    for attr_name in ("InitPlugin", "CLIPlugin"):
+        base = getattr(plugins_mod, attr_name, None)
+        if isinstance(base, type) and base not in candidates:
+            candidates.append(base)
+    missing_bases = tuple(
+        base
+        for base in candidates
+        if base not in cls.__mro__ and not any(other is not base and base in other.__mro__ for other in candidates)
+    )
+    if not missing_bases:
+        return cls
+    key = (cls, missing_bases)
+    cached = _PLUGIN_SUBCLASS_CACHE.get(key)
+    if cached is not None:
+        return cast("type[T]", cached)
+    with _PLUGIN_SUBCLASS_LOCK:
+        cached = _PLUGIN_SUBCLASS_CACHE.get(key)
+        if cached is not None:
+            return cast("type[T]", cached)
+        subcls = type(
+            cls.__name__,
+            (cls, *missing_bases),
+            {
+                "__slots__": (),
+                "__class__": _OBJECT_CLASS,
+                "__module__": cls.__module__,
+                "__qualname__": cls.__qualname__,
+            },
+        )
+        _PLUGIN_SUBCLASS_CACHE[key] = subcls
+        return cast("type[T]", subcls)
 
 
 def register_litestar_cli_builder(builder: LitestarCliBuilder) -> None:
@@ -73,6 +116,11 @@ class VertebraPlugin:
 
     __slots__ = ("_compiled_routes", "_config", "_finalized_app", "_offload_plan", "_router_table")
 
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        """Lazily bind Litestar InitPlugin and CLIPlugin bases without eager module imports."""
+        _ = (args, kwargs)
+        return super().__new__(_resolve_plugin_subclass(cls))
+
     def __init__(self, config: VertebraConfig | None = None) -> None:
         framework_stores._register_stores()
         self._config = config or VertebraConfig()
@@ -80,6 +128,18 @@ class VertebraPlugin:
         self._compiled_routes: dict[int, CompiledRoute] = {}
         self._router_table: Any = None
         self._finalized_app: Any = None
+
+    if not TYPE_CHECKING:
+
+        @property
+        def __class__(self) -> type[Self]:
+            """Resolve Litestar plugin bases once ``litestar.plugins`` has been imported."""
+            return cast("type[Self]", _resolve_plugin_subclass(type(self)))
+
+        @__class__.setter
+        def __class__(self, value: type[Self]) -> None:
+            """Delegate dynamic class reassignment to ``object.__class__``."""
+            _OBJECT_CLASS.__set__(self, value)
 
     @property
     def config(self) -> VertebraConfig:

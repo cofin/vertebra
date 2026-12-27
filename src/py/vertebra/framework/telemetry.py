@@ -13,7 +13,7 @@ import msgspec
 
 from vertebra._vertebra import Request
 from vertebra._vertebra import Response as NativeResponse
-from vertebra.framework.di import Provider, TypeDependency
+from vertebra.di import Provider, TypeDependency
 from vertebra.framework.plugins import InitPlugin, RouteLabels
 from vertebra.server.dispatch.exceptions import mark_observation_before_send
 from vertebra.telemetry.logger import LoggingConfig, LogHandler, RequestLoggingConfig
@@ -209,7 +209,12 @@ class TelemetryPlugin(InitPlugin):
         )
         app_config.dependencies.setdefault(
             "trace_context",
-            Provider(TelemetryPlugin._alias_trace_context, key="trace_context", scope="request"),
+            Provider(
+                TelemetryPlugin._alias_trace_context,
+                key="trace_context",
+                scope="request",
+                sync_to_thread=False,
+            ),
         )
 
         if self._config.record_http_spans or self._config.propagate_trace_headers:

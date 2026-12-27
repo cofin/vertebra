@@ -601,7 +601,7 @@ class AsgiRunner:
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         if self._loop is None:
-            self._owned_pool = EventLoopPool(size=1)
+            self._owned_pool = EventLoopPool(size=1, task_naming=False)
             self._loop = self._owned_pool.primary_loop
         return self._loop
 

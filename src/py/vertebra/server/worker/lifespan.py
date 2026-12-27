@@ -95,7 +95,7 @@ class _SharedLifespanLoop:
         """Increment the reference count and return the live shared lifespan event loop."""
         with self._lock:
             if self._pool is None:
-                self._pool = EventLoopPool(size=1, inline_single_loop=False)
+                self._pool = EventLoopPool(size=1, inline_single_loop=False, task_naming=False)
             self._refcount += 1
             return self._pool.primary_loop
 

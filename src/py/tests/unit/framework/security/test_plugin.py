@@ -31,10 +31,10 @@ from tests.unit._wire import StubRequester
 from vertebra._vertebra import HttpResponse, Request
 from vertebra.agent.core.context import CallerIdentity, LoweredHeaders
 from vertebra.agent.core.identity import IAP_ISSUER, IdentityRequest
+from vertebra.di import DIContext, Provider, TypeDependency
 from vertebra.framework import NotAuthorizedException, TooManyRequestsException, get, post
 from vertebra.framework.app import Vertebra, _make_handler_id
 from vertebra.framework.auth.local import LocalAccessTokenIssuer
-from vertebra.framework.di import DIContext, Provider, TypeDependency
 from vertebra.framework.routing.procedures import query
 from vertebra.framework.security import (
     CsrfConfig,
@@ -147,7 +147,11 @@ async def test_security_plugin_custom_and_preserved_context_provider() -> None:
 
     override_ctx = SecurityContext(principal=Principal(subject="override-user"))
     preserved_app = Vertebra(
-        dependencies={"security_context": Provider(lambda: override_ctx, key="security_context", scope="request")},
+        dependencies={
+            "security_context": Provider(
+                lambda: override_ctx, key="security_context", scope="request", sync_to_thread=False
+            )
+        },
         plugins=[SecurityPlugin()],
     )
     async with DIContext(
@@ -329,7 +333,11 @@ async def test_security_plugin_jwks_and_non_shadowing_user_principal_provider() 
 
     custom_principal = Principal(subject="custom-admin", roles=frozenset({"admin"}))
     composed_app = Vertebra(
-        dependencies={Principal: Provider(lambda: custom_principal, key=Principal, kind="type", scope="request")},
+        dependencies={
+            Principal: Provider(
+                lambda: custom_principal, key=Principal, kind="type", scope="request", sync_to_thread=False
+            )
+        },
         plugins=[SecurityPlugin()],
     )
 

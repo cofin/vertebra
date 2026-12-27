@@ -344,6 +344,32 @@ pub fn cancel_request_sleep() {
     });
 }
 
+/// Cancel Dekker sleep and drain pending wakeup notifications in one call.
+#[pyfunction]
+#[pyo3(name = "cancel_and_clear_request_sleep")]
+pub fn cancel_and_clear_request_sleep() -> PyResult<()> {
+    if let Some(transport) = SHM_TRANSPORT.get() {
+        transport.cancel_request_sleep();
+        transport
+            .clear_request()
+            .map_err(|e| PyRuntimeError::new_err(format!("clear failed: {e}")))?;
+        return Ok(());
+    }
+    let result = CONSUMER_SLOT.try_with(|cell| {
+        if let Ok(guard) = cell.try_borrow()
+            && let Some(entry) = guard.as_ref()
+        {
+            entry.cancel_request_sleep();
+            return entry.clear_request_notification();
+        }
+        Ok(())
+    });
+    if let Ok(Err(err)) = result {
+        return Err(PyRuntimeError::new_err(format!("clear failed: {err}")));
+    }
+    Ok(())
+}
+
 pub(crate) const ZERO_COPY_BYTES_THRESHOLD: usize = 4096;
 
 #[inline]

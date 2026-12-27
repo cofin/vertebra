@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 import msgspec
 
 from vertebra._vertebra import realtime_grant_put
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.expiring_store import ExpiringStore
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.realtime.live import LiveStateRoom, StateDeltaFrame, StateOpcode

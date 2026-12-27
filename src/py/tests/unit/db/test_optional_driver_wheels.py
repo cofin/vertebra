@@ -685,6 +685,7 @@ def _base_core_wheel_entries(
         "vertebra/__init__.py": b"",
         "vertebra/_vertebra.pyi": b"",
         "vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so": b"\x7fELF",
+        "vertebra/di/__init__.py": b"",
         "vertebra_core-0.12.0.dist-info/METADATA": metadata,
     }
     for rel_path in _CORE_EXTENSION_FILES:

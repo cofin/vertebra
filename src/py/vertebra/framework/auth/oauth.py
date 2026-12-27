@@ -20,8 +20,8 @@ from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient, HttpClientError
+from vertebra.di import Provider
 from vertebra.framework.auth._common import encode_b64url, set_utc_field
-from vertebra.framework.di import Provider
 from vertebra.framework.expiring_store import ExpiringStore
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security import JWKSConfig, JWKSVerifier, Principal

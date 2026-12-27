@@ -1085,7 +1085,7 @@ class _LitestarConverter:
             return None
         if isinstance(val, ast.Name) and val.id in self._custom_request_classes:
             self._needed_vertebra_symbols.add("Provider")
-            return f'{val.id}: Provider(_provide_{val.id}, scope="request")'
+            return f'{val.id}: Provider(_provide_{val.id}, scope="request", sync_to_thread=False)'
         self._emit_diag(
             kw,
             code="VTB304",

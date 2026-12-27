@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from flask import Flask
 
-    from vertebra.framework.di import DIContext, DIRegistry
+    from vertebra.di import DIContext, DIRegistry
 
 __all__ = (
     "QueueBackend",

@@ -20,6 +20,7 @@ import vertebra.wasm as wasm_mod
 from tests.unit._wire import StubRequester
 from vertebra._vertebra import HttpResponse, Request
 from vertebra.agent.core.context import AgentContext
+from vertebra.di import TypeDependency
 from vertebra.extensions.grpc import (
     GrpcContext,
     GrpcError,
@@ -36,7 +37,6 @@ from vertebra.extensions.grpc import (
 from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
-from vertebra.framework.di import TypeDependency
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.typing import MissingDependencyError

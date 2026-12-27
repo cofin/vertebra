@@ -16,8 +16,8 @@ import pytest
 
 from vertebra._vertebra import Request, Response, init_transport
 from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra.di import CaptiveDependencyError, Dependency, DependencyKey, DIContext, DIScopeError, Provider
 from vertebra.framework.app import Vertebra
-from vertebra.framework.di import CaptiveDependencyError, Dependency, DependencyKey, DIContext, DIScopeError, Provider
 from vertebra.framework.exceptions import (
     HTTPException,
     NotAuthorizedException,
@@ -248,7 +248,7 @@ def test_guard_requesting_handler_scoped_dependency_is_rejected_at_compile() -> 
         _spec_for(
             Vertebra(
                 route_handlers=[scoped],
-                dependencies={"svc": Provider(provide_svc, scope="handler")},
+                dependencies={"svc": Provider(provide_svc, scope="handler", sync_to_thread=False)},
             ),
             "/scoped",
         )
@@ -1338,21 +1338,27 @@ def test_guard_di_parameter_errors_preserve_contextvars_and_exception_policy(
             def endpoint() -> dict[str, bool]:
                 return {"ok": True}
 
-            deps = {"gate": Provider(provide_app_gate, scope="app")}
+            deps = {"gate": Provider(provide_app_gate, scope="app", sync_to_thread=False)}
     elif mode == "sync-scoped":
 
         @get("/guard-di", guards=(di_guard,), exception_handlers=handlers)
         def endpoint(tx: Annotated[str, Dependency("tx")]) -> dict[str, str]:
             return {"tx": tx}
 
-        deps = {"gate": Provider(provide_auth_token, scope="request"), "tx": Provider(provide_tx, scope="request")}
+        deps = {
+            "gate": Provider(provide_auth_token, scope="request", sync_to_thread=False),
+            "tx": Provider(provide_tx, scope="request"),
+        }
     else:
 
         @get("/guard-di", guards=(di_guard,), exception_handlers=handlers)
         async def endpoint(tx: Annotated[str, Dependency("tx")]) -> dict[str, str]:
             return {"tx": tx}
 
-        deps = {"gate": Provider(provide_auth_token, scope="request"), "tx": Provider(provide_tx, scope="request")}
+        deps = {
+            "gate": Provider(provide_auth_token, scope="request", sync_to_thread=False),
+            "tx": Provider(provide_tx, scope="request"),
+        }
 
     app = Vertebra(route_handlers=[endpoint], dependencies=deps, before_send=[hook])
     spec = _spec_for(app, "/guard-di")

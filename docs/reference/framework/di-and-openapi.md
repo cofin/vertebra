@@ -6,15 +6,15 @@ The DI graph compiler and resolver, and the plugins that publish OpenAPI and Asy
 
 `Provider`, `DIRegistry`, and `DIContext` implement Vertebra's DI v3 graph compiler and runtime resolver. They validate scopes (`app`, `request`, `handler`), detect cycles and captive dependencies at startup, and resolve sync, async, and generator providers without per-request reflection.
 
-::: vertebra.framework.di.Provider
+::: vertebra.di.Provider
     options:
       heading_level: 3
 
-::: vertebra.framework.di.DIRegistry
+::: vertebra.di.DIRegistry
     options:
       heading_level: 3
 
-::: vertebra.framework.di.DIContext
+::: vertebra.di.DIContext
     options:
       heading_level: 3
 

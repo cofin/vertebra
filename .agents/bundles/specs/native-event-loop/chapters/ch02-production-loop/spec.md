@@ -4,7 +4,7 @@ flow_id: native-event-loop
 parent_flow: native-event-loop
 chapter_id: ch02-production-loop
 title: "Production loop"
-description: "Measurement-gated chapter completing scheduler, handles, signals, debug mode, fork, current_task/call-graph, and CPython asyncio tests."
+description: "Measurement-checked chapter completing scheduler, handles, signals, debug mode, fork, current_task/call-graph, and CPython asyncio tests."
 status: stable
 state: planned
 planning_status: empirical_dependent
@@ -73,8 +73,8 @@ Promoted only after the opt-in prototype satisfies every go/no-go threshold in `
 
 ## 5. Implementation Plan
 
-- [ ] ch02:t01 — Promote and refine production loop plan if ch01 returns go (tasks/t01-production-loop.md)
+- [ ] ch02:t01: Promote and refine production loop plan if ch01 returns go (tasks/t01-production-loop.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- Status: `draft`, `planning_status: empirical_dependent`. Blocked on `ch01-prototype-and-decision`.
+- Status: `stable`, `planning_status: empirical_dependent`. Blocked on `ch01-prototype-and-decision`.

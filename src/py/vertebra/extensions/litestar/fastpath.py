@@ -1,6 +1,5 @@
 """Fused direct Litestar v2/v3 HTTPRouteHandler execution and ScopeState.body pre-seeding."""
 
-import contextlib
 import inspect
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -58,9 +57,11 @@ __all__ = (
     "preseed_scope_body",
 )
 
+_UNRESOLVED: Any = object()
 _LITESTAR_TYPES_LOCK = threading.Lock()
 _CACHED_ASGI_RESPONSE: type[Any] | None = None
 _CACHED_SCOPE_STATE: type[Any] | None = None
+_CACHED_LITESTAR_EMPTY: Any = _UNRESOLVED
 
 
 class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
@@ -79,6 +80,9 @@ class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
     handler_owns_get_response: bool
     handler_owns_call_handler: bool = False
     has_injection_setup: bool = False
+    injection_setup: Any = None
+    is_litestar_v3: bool = False
+    call_handler_takes_v3_args: bool = False
     has_exception_handlers: bool = False
     has_response_cache: bool = False
     max_body_size: int | None = None
@@ -270,21 +274,61 @@ async def dispatch_handler_direct(
 
     try:
         if compiled.has_injection_setup:
-            async with contextlib.AsyncExitStack() as exit_stack:
-                create_di_ctx = getattr(compiled.route_handler, "_create_di_request_context", None)
+            create_di_ctx = getattr(compiled.route_handler, "_create_di_request_context", None)
+            if callable(create_di_ctx):
                 app_obj = scope.get("litestar_app") or scope.get("app")
-                dep_context = getattr(app_obj, "dependency_context", None) if app_obj is not None else None
-                if callable(create_di_ctx) and dep_context is not None:
-                    di_ctx: Any = create_di_ctx(dep_context, scope)
-                    if hasattr(di_ctx, "__aenter__"):
-                        await exit_stack.enter_async_context(di_ctx)
-                    elif hasattr(di_ctx, "__enter__"):
-                        exit_stack.enter_context(di_ctx)
-                return await _invoke_compiled_handler(compiled, request, scope, receive, send, method)
+                app_context = getattr(app_obj, "dependency_context", None) if app_obj is not None else None
+                if app_context is None and getattr(app_obj, "dependency_registry", None) is not None:
+                    msg = f"Cannot handle the request to {scope['path']!r}: the lifespan of the app is not running"
+                    raise RuntimeError(msg)
+                di_ctx: Any = create_di_ctx(app_context, scope)
+                if hasattr(di_ctx, "__aenter__"):
+                    async with di_ctx:
+                        return await _invoke_compiled_handler(compiled, request, scope, receive, send, method)
+                if hasattr(di_ctx, "__enter__"):
+                    with di_ctx:
+                        return await _invoke_compiled_handler(compiled, request, scope, receive, send, method)
         return await _invoke_compiled_handler(compiled, request, scope, receive, send, method)
     finally:
         if has_scope_upload_files(scope):
             await close_scope_upload_files(scope)
+
+
+async def _call_v3_handler(
+    compiled: CompiledRoute,
+    handler: Any,
+    request: Any,
+    scope: Any,
+) -> Any:
+    setup = compiled.injection_setup
+    if setup is None:
+        setup = getattr(handler, "_injection_setup", None)
+    validate = getattr(handler, "_validate_guard_request_parameters", None)
+    if callable(validate):
+        validate_res: Any = validate(request)
+        seeds: dict[Any, Any] = await validate_res
+    else:
+        seeds = {}
+    for key in getattr(setup, "connection_seed_keys", ()):
+        seeds[key] = request
+    needs_handler_ctx = setup is not None and (
+        getattr(setup, "fn_has_dependencies_to_resolve", False) or getattr(setup, "guards_take_dependencies", False)
+    )
+    run_authorize = compiled.has_guards and not getattr(handler, "guards", None)
+    try:
+        if needs_handler_ctx:
+            async with handler._create_di_handler_context(request, seeds) as handler_context:
+                if run_authorize:
+                    await handler.authorize_connection(request)
+                return await handler._call_handler_function(request, seeds, handler_context)
+        if run_authorize:
+            await handler.authorize_connection(request)
+        return await handler._call_handler_function(request, seeds, None)
+    finally:
+        state = scope.get("state")
+        scope_state = state.get("_ls_connection_state") if state is not None and hasattr(state, "get") else None
+        if scope_state is not None and hasattr(scope_state, "handler_dependency_context"):
+            scope_state.handler_dependency_context = _get_litestar_empty()
 
 
 async def _invoke_compiled_handler(
@@ -295,20 +339,23 @@ async def _invoke_compiled_handler(
     send: Any,
     method: str,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
-    if compiled.has_guards:
-        await compiled.route_handler.authorize_connection(request)
-
-    if compiled.handler_owns_call_handler:
-        asgi_response = await compiled.route_handler._call_handler_function(request=request)
-    elif compiled.handler_owns_get_response:
-        asgi_response = await compiled.route_handler._get_response_for_request(request=request)
+    handler = compiled.route_handler
+    if compiled.handler_owns_call_handler and compiled.call_handler_takes_v3_args:
+        asgi_response = await _call_v3_handler(compiled, handler, request, scope)
     else:
-        asgi_response = await compiled.route._get_response_for_request(
-            scope=scope,
-            request=request,
-            route_handler=compiled.route_handler,
-            parameter_model=compiled.kwargs_model,
-        )
+        if compiled.has_guards:
+            await handler.authorize_connection(request)
+        if compiled.handler_owns_call_handler:
+            asgi_response = await handler._call_handler_function(request=request)
+        elif compiled.handler_owns_get_response:
+            asgi_response = await handler._get_response_for_request(request=request)
+        else:
+            asgi_response = await compiled.route._get_response_for_request(
+                scope=scope,
+                request=request,
+                route_handler=handler,
+                parameter_model=compiled.kwargs_model,
+            )
 
     result: tuple[int, list[tuple[bytes, bytes]], bytes] | None = None
     resp_cls_name = type(asgi_response).__name__
@@ -398,6 +445,32 @@ def _get_scope_state_cls() -> type[Any]:
         return resolved
 
 
+def _get_litestar_empty() -> Any:
+    global _CACHED_LITESTAR_EMPTY
+    cached = _CACHED_LITESTAR_EMPTY
+    if cached is not _UNRESOLVED:
+        return cached
+    with _LITESTAR_TYPES_LOCK:
+        cached = _CACHED_LITESTAR_EMPTY
+        if cached is not _UNRESOLVED:
+            return cached
+        types_mod = ensure_module("litestar.types", package="litestar")
+        resolved: Any = types_mod.Empty
+        _CACHED_LITESTAR_EMPTY = resolved
+        return resolved
+
+
+def _call_handler_accepts_v3_args(handler: Any) -> bool:
+    call_fn = getattr(handler, "_call_handler_function", None)
+    if not callable(call_fn):
+        return False
+    try:
+        params = inspect.signature(call_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "handler_context" in params or len(params) >= 3
+
+
 def _compile_routes_from_table(
     router_table: RouterTable,
     app: Any,
@@ -460,9 +533,14 @@ def _compile_routes_from_table(
         has_cache = bool(getattr(handler, "cache", False))
         handler_owns_get_response = callable(getattr(handler, "_get_response_for_request", None))
         handler_owns_call_handler = callable(getattr(handler, "_call_handler_function", None))
+        call_handler_takes_v3_args = _call_handler_accepts_v3_args(handler) if handler_owns_call_handler else False
+        injection_setup = entry.injection_setup
+        if injection_setup is None:
+            injection_setup = getattr(handler, "_injection_setup", None)
         has_injection_setup = (
-            entry.injection_setup is not None or getattr(handler, "_injection_setup", None) is not None
+            bool(getattr(injection_setup, "needs_request_context", True)) if injection_setup is not None else False
         )
+        is_litestar_v3 = injection_setup is not None or call_handler_takes_v3_args
         max_body_size = resolve_max_body_size(handler, app)
         sync_to_thread = resolve_sync_to_thread(handler)
         compiled[handler_id] = CompiledRoute(
@@ -480,6 +558,9 @@ def _compile_routes_from_table(
             handler_owns_get_response=handler_owns_get_response,
             handler_owns_call_handler=handler_owns_call_handler,
             has_injection_setup=has_injection_setup,
+            injection_setup=injection_setup,
+            is_litestar_v3=is_litestar_v3,
+            call_handler_takes_v3_args=call_handler_takes_v3_args,
             has_exception_handlers=has_custom_exc,
             has_response_cache=has_cache,
             max_body_size=max_body_size,

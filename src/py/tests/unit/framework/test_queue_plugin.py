@@ -6,7 +6,7 @@ from typing import Any, cast
 import pytest
 
 from vertebra import Vertebra
-from vertebra.framework.di import DIContext, Provider, TypeDependency
+from vertebra.di import DIContext, Provider, TypeDependency
 from vertebra.framework.email import EmailConfig, EmailMessage, EmailPlugin, EmailReceipt, EmailService
 from vertebra.framework.queues import (
     CronSchedule,
@@ -89,7 +89,7 @@ async def test_queue_plugin_reuses_prebuilt_service_and_respects_existing_depend
 
     plugin = QueuePlugin(queue_service=prebuilt)
     app = Vertebra(
-        dependencies={"queue_service": _override_queue},
+        dependencies={"queue_service": Provider(_override_queue, sync_to_thread=False)},
         plugins=[plugin],
     )
 
@@ -97,7 +97,10 @@ async def test_queue_plugin_reuses_prebuilt_service_and_respects_existing_depend
     assert app.state[QUEUE_SERVICE_STATE_KEY] is prebuilt
     assert app.dependencies["queue_service"].fn is _override_queue
     assert app.dependency_registry.providers["queue_service"].fn is _override_queue
-    with DIContext(app.dependency_registry, "handler", parent=app.dependency_context) as ctx:
+    with (
+        DIContext(app.dependency_registry, "request", parent=app.dependency_context, allow_lazy_seeds=True) as req_ctx,
+        DIContext(app.dependency_registry, "handler", parent=req_ctx, allow_lazy_seeds=True) as ctx,
+    ):
         assert ctx.solve_sync("queue_service") is override_service
 
     await app.shutdown()

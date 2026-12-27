@@ -26,7 +26,7 @@ from vertebra.agent.core.guards import (
 )
 from vertebra.agent.core.guards import authorize as authorize_guards
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
-from vertebra.framework.di import Dependency, extract_dependency_marker
+from vertebra.di import Dependency, extract_dependency_marker
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.concurrency import CapacityLimiter, TaskGroup, run_sync
 from vertebra.utils.serializers import schema_components

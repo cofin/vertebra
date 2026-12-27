@@ -1,6 +1,6 @@
 """Litestar v3 compatible parameter, body, and dependency markers for route codegen."""
 
-from vertebra.framework.di import (
+from vertebra.di import (
     Dependency,
     NamedDependency,
     TypeDependency,

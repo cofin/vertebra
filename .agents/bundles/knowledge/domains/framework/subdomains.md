@@ -40,8 +40,8 @@ sources:
     resource: repo:src/py/vertebra/framework/plugins.py
     title: "Python implementation module (src/py/vertebra/framework/plugins.py)"
   - id: src-framework-di-init-py
-    resource: repo:src/py/vertebra/framework/di/__init__.py
-    title: "Python implementation module (src/py/vertebra/framework/di/__init__.py)"
+    resource: repo:src/py/vertebra/di/__init__.py
+    title: "Python implementation module (src/py/vertebra/di/__init__.py)"
   - id: src-framework-params-init-py
     resource: repo:src/py/vertebra/framework/params/__init__.py
     title: "Python implementation module (src/py/vertebra/framework/params/__init__.py)"
@@ -197,7 +197,7 @@ sources:
 
 | Subdomain | Key Symbols | Responsibility |
 |---|---|---|
-| [`di/`](../../../../../src/py/vertebra/framework/di/__init__.py)[^src-framework-di-init-py] | `Provider`, `provide`, `ProviderPlan`, `Dependency`, `NamedDependency`, `TypeDependency`, `DIRegistry`, `DIContext`, `Scope` | Litestar 3.0 compatible hierarchical dependency injection across `app`, `request`, and `handler` scopes with immutable frozen `DIRegistry` plans, captive-dependency and cycle checks, divergence validation, `DIContext.solve_sync_fast`, and sync/async generator teardown. |
+| [`vertebra/di/`](../../../../../src/py/vertebra/di/__init__.py)[^src-framework-di-init-py] | `Provider`, `provide`, `ProviderPlan`, `Dependency`, `NamedDependency`, `TypeDependency`, `DIRegistry`, `DIContext`, `PreparedDIContext`, `ValueGraphDivergence`, `check_divergence` | Standalone core dependency injection (in `vertebra-core`, decoupled from `vertebra.framework.params` via registration hooks) with Litestar 3.0 signature parity across `app`, `request`, and `handler` scopes, immutable frozen `DIRegistry` plans, predecessor-keyed caching, captive-dependency and cycle checks, divergence validation, `DIContext.solve_sync_fast`, and dedicated single-thread sync-generator teardown without `anyio`. |
 | [`params/`](../../../../../src/py/vertebra/framework/params/__init__.py)[^src-framework-params-init-py] | `FromPath`, `FromQuery`, `FromHeader`, `FromCookie`, `FromBody`, `JSONBody`, `MsgPackBody`, `Parameter`, `Body`, `SkipValidation`, `RequestParams` | Unified parameter and body marker system with startup one-shot `msgspec.Struct` compilation (`compile_request_params`) shared by HTTP dispatch, OpenAPI generation, and codegen. |
 | [`security/`](../../../../../src/py/vertebra/framework/security/__init__.py)[^src-framework-security-init-py] | `SecurityConfig`, `SecurityRuntimePlan`, `SecurityContext`, `Principal`, `AuthenticatedPrincipal`, `Guard`, `JWTAuthGuard`, `JWKSConfig`, `JWKSVerifier`, `CsrfConfig`, `RateLimitConfig`, `RateLimitGuard` | Precomputed per-route `SecurityRuntimePlan`, declarative guards (`requires_role`, `requires_scope`, `requires_tenant`, `requires_capability`), CSRF signing, striped per-key KV/rate-limit stores, cached AESGCM/CSP builders, HS256 JWT verification, and cached `JWKSVerifier` inbound Bearer verification with `kid` dictionary lookup and single-flight key rotation (`alg != "none"`, `iss`/`aud`/`exp`). |
 | [`autowire.py`](../../../../../src/py/vertebra/framework/autowire.py)[^src-framework-autowire-py] | `AutowireConfig`, `AutowireLoader` | Convention-based package scanning (`discover_controllers`, `discover_services`, `register_all`) that discovers and registers controllers, routers, and services. |
@@ -300,7 +300,7 @@ The browser passkey integration fixture uses a Chromium virtual authenticator fo
 
 [^src-framework-init-py]: `src/py/vertebra/framework/__init__.py` — Python implementation module (src/py/vertebra/framework/__init__.py).
 [^src-framework-plugins-py]: `src/py/vertebra/framework/plugins.py` — Python implementation module (src/py/vertebra/framework/plugins.py).
-[^src-framework-di-init-py]: `src/py/vertebra/framework/di/__init__.py` — Python implementation module (src/py/vertebra/framework/di/__init__.py).
+[^src-framework-di-init-py]: `src/py/vertebra/di/__init__.py` — Python implementation module (src/py/vertebra/di/__init__.py).
 [^src-framework-params-init-py]: `src/py/vertebra/framework/params/__init__.py` — Python implementation module (src/py/vertebra/framework/params/__init__.py).
 [^src-framework-security-init-py]: `src/py/vertebra/framework/security/__init__.py` — Python implementation module (src/py/vertebra/framework/security/__init__.py).
 [^src-framework-security-plugin-py]: `src/py/vertebra/framework/security/plugin/core.py` — Python implementation module (src/py/vertebra/framework/security/plugin/core.py).

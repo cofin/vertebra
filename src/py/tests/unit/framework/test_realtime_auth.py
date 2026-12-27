@@ -10,9 +10,9 @@ import httpx2
 import pytest
 
 from vertebra._vertebra import Request
+from vertebra.di import TypeDependency
 from vertebra.framework import Vertebra
 from vertebra.framework.app import _make_handler_id
-from vertebra.framework.di import TypeDependency
 from vertebra.framework.realtime import auth as realtime_auth
 from vertebra.framework.realtime.auth import (
     LIVE_STATE_PROTOCOL,

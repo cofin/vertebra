@@ -3,6 +3,7 @@
 import pytest
 
 from vertebra._vertebra import Request
+from vertebra.di import TypeDependency
 from vertebra.framework import Vertebra
 from vertebra.framework.auth import (
     AndroidAppAssociation,
@@ -10,7 +11,6 @@ from vertebra.framework.auth import (
     AppAssociationsPlugin,
     AppleAppAssociation,
 )
-from vertebra.framework.di import TypeDependency
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.utils.serializers import decode_json
 

@@ -19,6 +19,13 @@ from vertebra.db.driver.capabilities import (
     QueueEntry,
     QueueReservation,
 )
+from vertebra.di import (
+    DIContext,
+    DIRegistrationError,
+    DIRegistry,
+    MissingProviderError,
+    inspect_callable_bindings,
+)
 from vertebra.extensions.litestar.queues._time import (
     _build_task_record,
     _dt_to_ms,
@@ -31,13 +38,6 @@ from vertebra.extensions.litestar.queues._time import (
     _parse_dt,
     _record_to_dict,
     _utc_now,
-)
-from vertebra.framework.di import (
-    DIContext,
-    DIRegistrationError,
-    DIRegistry,
-    MissingProviderError,
-    inspect_callable_bindings,
 )
 from vertebra.framework.queues.backends.sql import decode_queue_result
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
@@ -71,12 +71,12 @@ if TYPE_CHECKING:
 
     from litestar_queues.config import QueueConfig
 
+    from vertebra.di import DependencyBinding, DependencyKey
     from vertebra.extensions.litestar.queues.shm_backend import (
         SharedExecutionBackend,
         SharedQueueBackend,
         SharedQueueBackendConfig,
     )
-    from vertebra.framework.di import DependencyBinding, DependencyKey
 
 __all__ = (
     "DITaskDependencyProvider",
@@ -977,6 +977,7 @@ class DITaskDependencyProvider:
             if existing is not None:
                 return existing
             created = DIContext(task_registry, "app", allow_lazy_seeds=True)
+            created.__enter__()
             self._owned_app_di_contexts[task_registry] = created
             return created
 
@@ -1208,8 +1209,11 @@ async def _resolve_task_dependencies(
         if dep_key not in task_registry.providers:
             if binding.has_default:
                 continue
-            task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
-            raise MissingProviderError(dep_key, consumer=f"task {task_name!r} parameter {binding.name!r}")
+            raise MissingProviderError(
+                dep_key,
+                registry_name=task_registry.name,
+                known_keys=task_registry.providers,
+            )
         deps[binding.name] = await active_ctx.solve(dep_key)
     return deps
 

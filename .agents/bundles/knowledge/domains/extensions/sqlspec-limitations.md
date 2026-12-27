@@ -71,7 +71,7 @@ sources:
     resource: repo:src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin
     title: Session acquisition, commit policy and teardown
   - id: scope-lifecycle
-    resource: repo:src/py/vertebra/framework/di/_context.py::DIContext
+    resource: repo:src/py/vertebra/di/_context.py::DIContext
     title: Request-scoped cleanup and error handling
   - id: duck-reuse
     resource: repo:src/rs/vertebra-duckdb/src/exec.rs::prepare_cached
@@ -289,7 +289,7 @@ SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `se
 [^src-sqlspec-native-isolation-test]: `src/py/tests/unit/extensions/sqlspec/test_native_sqlspec_plugin.py::test_native_sqlspec_import_isolation_in_fresh_interpreter` — Fresh-interpreter zero-attempt Litestar import isolation test for native `SQLSpecPlugin`.
 [^plan-status]: `src/py/vertebra/server/dispatch/handlers.py::_route_captures_response_status` — Route status capture at compilation.
 [^sql-native]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Session acquisition, commit policy and teardown.
-[^scope-lifecycle]: `src/py/vertebra/framework/di/_context.py::DIContext` — Request-scoped cleanup and error handling.
+[^scope-lifecycle]: `src/py/vertebra/di/_context.py::DIContext` — Request-scoped cleanup and error handling.
 [^duck-reuse]: `src/rs/vertebra-duckdb/src/exec.rs::prepare_cached` — DuckDB cached statements.
 [^duck-options]: `src/py/vertebra/db/adapters/duckdb/config.py` — DuckDB extension and statement-cache defaults.
 [^sql-storage]: `src/py/vertebra/extensions/sqlspec/storage.py::_qualify` — Storage key normalization.

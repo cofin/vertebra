@@ -524,6 +524,7 @@ def setup_worker_runtime(worker: "Worker") -> _WorkerRuntime:
         size=shard_count,
         inline_single_loop=inline_single_loop,
         gil_report=worker._gil_report,
+        task_naming=worker._loop_recorder is not None or loop_telemetry_enabled(),
     )
     try:
         worker._zpages.register_loop_pool(worker._loop_pool_name, loop_pool)

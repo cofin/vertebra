@@ -8,8 +8,7 @@ from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework.app import State, Vertebra
-from vertebra.framework.di import (
+from vertebra.di import (
     DependencyKey,
     DIContext,
     DIRegistrationError,
@@ -19,6 +18,7 @@ from vertebra.framework.di import (
     MissingSeedError,
     Provider,
 )
+from vertebra.framework.app import State, Vertebra
 from vertebra.framework.params import (
     ParamDeclaration,
     ParamKey,
@@ -198,7 +198,7 @@ def _build_default_route_registry(
     dependencies: Mapping[DependencyKey, Provider] | None = None,
 ) -> DIRegistry:
     """Build a frozen default DIRegistry seeded with standard framework scopes and types."""
-    registry = DIRegistry()
+    registry = DIRegistry(name="default", providers=())
     registry.register_seed(Vertebra, scope="app")
     registry.register_seed(State, scope="app")
     registry.register_seed(Request, scope="request")
@@ -331,7 +331,22 @@ def _resolve_standalone_seed(
     if plan.allows_none:
         return None
     if seed_key is not None:
-        raise MissingSeedError(seed_key)
+        if app_ctx is not None:
+            provider = app_ctx.registry.get_provider(seed_key) or Provider.seed(seed_key, scope=app_ctx.scope)
+            raise MissingSeedError(
+                seed_key,
+                provider=provider,
+                seeded=app_ctx.seeds.keys(),
+                owner=app_ctx,
+                registry_name=app_ctx.registry.name,
+            )
+        raise MissingSeedError(
+            seed_key,
+            provider=Provider.seed(seed_key, scope="request"),
+            seeded=(),
+            owner=None,
+            registry_name="default",
+        )
     msg = f"Seed {seed_key!r} was not provided for handler parameter {plan.name!r}"
     raise DIScopeError(msg)
 
@@ -358,7 +373,13 @@ def _resolve_sync_fast_di_arg(
                 return plan.default
             if plan.allows_none:
                 return None
-            raise MissingSeedError(di_key, scope="request")
+            raise MissingSeedError(
+                di_key,
+                provider=registry.get_provider(di_key) or Provider.seed(di_key, scope="request"),
+                seeded=req_seeds.keys(),
+                owner=None,
+                registry_name=registry.name,
+            )
         if app_ctx is not None and plan.scope_index == app_scope_index:
             if app_ctx.has_seed(di_key):
                 return app_ctx.solve_sync(di_key)
@@ -366,12 +387,27 @@ def _resolve_sync_fast_di_arg(
                 return plan.default
             if plan.allows_none:
                 return None
-            raise MissingSeedError(di_key, scope=app_ctx.scope)
+            raise MissingSeedError(
+                di_key,
+                provider=registry.get_provider(di_key) or Provider.seed(di_key, scope=app_ctx.scope),
+                seeded=app_ctx.seeds.keys(),
+                owner=app_ctx,
+                registry_name=registry.name,
+            )
         if plan.has_default:
             return plan.default
         if plan.allows_none:
             return None
-        raise MissingSeedError(di_key)
+        fallback_scope = (
+            registry.scopes[plan.scope_index] if 0 <= plan.scope_index < len(registry.scopes) else "request"
+        )
+        raise MissingSeedError(
+            di_key,
+            provider=registry.get_provider(di_key) or Provider.seed(di_key, scope=fallback_scope),
+            seeded=(),
+            owner=None,
+            registry_name=registry.name,
+        )
 
     if app_ctx is not None and plan.scope_index == app_scope_index:
         return app_ctx.solve_sync(di_key)
@@ -661,7 +697,8 @@ def _compile_handler_param_plans(
 
             raise MissingProviderError(
                 dep_key,
-                consumer=f"handler {handler_name!r} parameter {binding.name!r}",
+                registry_name=route_registry.name if route_registry is not None else None,
+                known_keys=route_registry.providers if route_registry is not None else (),
             )
 
         seed_type, allows_none = _match_seed_annotation(binding.annotation, route_registry)

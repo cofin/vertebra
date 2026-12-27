@@ -209,28 +209,62 @@ pub(crate) fn copy_current_context(py: Python<'_>) -> PyResult<Py<PyAny>> {
     unsafe { Bound::from_owned_ptr_or_err(py, ptr) }.map(Bound::unbind)
 }
 
-/// RAII guard calling `PyContext_Enter` on construction and `PyContext_Exit` on drop.
-pub(crate) struct ContextEnterGuard<'py> {
+static ASGI_RECEIVE_DESCR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+#[inline]
+fn bind_asgi_receive<'py>(
     py: Python<'py>,
-    ctx: Py<PyAny>,
+    proto_bound: &Bound<'py, AsgiProtocol>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let descr = ASGI_RECEIVE_DESCR.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+        Ok(py
+            .get_type::<AsgiProtocol>()
+            .getattr(pyo3::intern!(py, "receive"))?
+            .unbind())
+    })?;
+    let descr_ptr = descr.as_ptr();
+    // SAFETY: Python is attached (`py`), `descr_ptr` is a valid CPython descriptor on
+    // `AsgiProtocol`, and `proto_bound` is a valid instance of `AsgiProtocol`.
+    unsafe {
+        let get_fn = (*ffi::Py_TYPE(descr_ptr)).tp_descr_get;
+        if let Some(getter) = get_fn {
+            let bound_ptr = getter(
+                descr_ptr,
+                proto_bound.as_ptr(),
+                ffi::Py_TYPE(proto_bound.as_ptr()).cast(),
+            );
+            return Bound::from_owned_ptr_or_err(py, bound_ptr);
+        }
+    }
+    proto_bound.getattr(pyo3::intern!(py, "receive"))
 }
 
-impl<'py> ContextEnterGuard<'py> {
-    pub(crate) fn enter(py: Python<'py>, ctx: &Py<PyAny>) -> PyResult<Self> {
+/// RAII guard calling `PyContext_Enter` on construction and `PyContext_Exit` on drop.
+pub(crate) struct ContextEnterGuard<'py, 'ctx> {
+    py: Python<'py>,
+    ctx: &'ctx Py<PyAny>,
+}
+
+impl<'py, 'ctx> ContextEnterGuard<'py, 'ctx> {
+    #[inline]
+    pub(crate) fn enter(py: Python<'py>, ctx: &'ctx Py<PyAny>) -> PyResult<Self> {
         // SAFETY: Python is attached (`py`) and `ctx` is a valid `contextvars.Context`.
         if unsafe { ffi::PyContext_Enter(ctx.as_ptr()) } != 0 {
             return Err(PyErr::fetch(py));
         }
-        Ok(Self {
-            py,
-            ctx: ctx.clone_ref(py),
-        })
+        Ok(Self { py, ctx })
     }
 }
 
-impl Drop for ContextEnterGuard<'_> {
+impl Drop for ContextEnterGuard<'_, '_> {
+    #[inline]
     fn drop(&mut self) {
-        let primary = PyErr::take(self.py);
+        // SAFETY: Python is attached (`self.py`); `PyErr_Occurred` returns a borrowed pointer or NULL.
+        let primary = if unsafe { ffi::PyErr_Occurred() }.is_null() {
+            None
+        } else {
+            PyErr::take(self.py)
+        };
         // SAFETY: Python is attached (`self.py`) and `enter` succeeded for `self.ctx`.
         if unsafe { ffi::PyContext_Exit(self.ctx.as_ptr()) } != 0 {
             let exit_err = PyErr::take(self.py);
@@ -351,7 +385,7 @@ fn drive_asgi_targets_inline(
         );
         let proto_py = crate::request::new_gc_tracked(py, proto)?.unbind();
         let proto_bound = proto_py.bind(py);
-        let receive_fn = proto_bound.getattr(pyo3::intern!(py, "receive"))?;
+        let receive_fn = bind_asgi_receive(py, proto_bound)?;
 
         let ctx = copy_current_context(py)?;
         let ctx_guard = ContextEnterGuard::enter(py, &ctx)?;
@@ -424,7 +458,11 @@ fn drive_asgi_targets_inline(
 #[pyfunction]
 #[pyo3(
     name = "drive_asgi_batch",
-    signature = (app, batch, *, loop_obj=None, root_path="", lifespan_state=None, indices=None)
+    signature = (app, batch, *, loop_obj=None, root_path="", lifespan_state=None, indices=None, is_current_loop=false)
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 signature exposes flat keyword-only hot-path arguments without wrapper allocation"
 )]
 pub fn drive_asgi_batch(
     py: Python<'_>,
@@ -434,10 +472,26 @@ pub fn drive_asgi_batch(
     root_path: &str,
     lifespan_state: Option<&Bound<'_, PyDict>>,
     indices: Option<Vec<usize>>,
+    is_current_loop: bool,
 ) -> PyResult<usize> {
     let targets = collect_batch_targets(batch, indices)?;
     if targets.is_empty() {
         return Ok(0);
+    }
+
+    if is_current_loop
+        && let Some(lp) = loop_obj
+        && !lp.is_none()
+    {
+        return drive_asgi_targets_inline(
+            py,
+            app,
+            &targets,
+            Some(lp),
+            false,
+            root_path,
+            lifespan_state,
+        );
     }
 
     match classify_loop_mode(py, loop_obj)? {
@@ -731,14 +785,21 @@ fn drive_native_items_inline(
 
 /// Step a batch of native `async def` handler coroutines in C via `PyIter_Send`.
 #[pyfunction]
-#[pyo3(name = "drive_native_batch", signature = (items, *, loop_obj=None))]
+#[pyo3(name = "drive_native_batch", signature = (items, *, loop_obj=None, is_current_loop=false))]
 pub fn drive_native_batch(
     py: Python<'_>,
     items: &Bound<'_, PyAny>,
     loop_obj: Option<&Bound<'_, PyAny>>,
+    is_current_loop: bool,
 ) -> PyResult<usize> {
     if items.len().unwrap_or(0) == 0 {
         return Ok(0);
+    }
+    if is_current_loop
+        && let Some(lp) = loop_obj
+        && !lp.is_none()
+    {
+        return drive_native_items_inline(py, items, Some(lp), false);
     }
     match classify_loop_mode(py, loop_obj)? {
         LoopExecutionMode::Inline {

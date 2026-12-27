@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol, Self, cast, runtime_checkable
 
 from vertebra.cache import AsyncCacheStore
 from vertebra.cache.backends import ttl_seconds
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.store_utils import register_with_litestar_store
 from vertebra.utils.module_loader import ensure_module

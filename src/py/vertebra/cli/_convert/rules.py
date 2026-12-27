@@ -475,7 +475,16 @@ def _classify_convertible_litestar_symbol(module: str, name: str) -> tuple[_Impo
     if name == "Provide" and module in ("litestar.di", "litestar"):
         return _ImportRule(module="vertebra", target_name="Provider"), None
 
-    if name in ("Body", "Dependency") and module in ("litestar.params", "litestar"):
+    if name in ("Provider", "provide") and module in ("litestar.di", "litestar"):
+        return _ImportRule(module="vertebra"), None
+
+    if name in ("NamedDependency", "TypeDependency") and module in ("litestar.di", "litestar.params", "litestar"):
+        return _ImportRule(module="vertebra"), None
+
+    if name in ("Body", "Dependency", "FromPath", "FromQuery", "RequestBody") and module in (
+        "litestar.params",
+        "litestar",
+    ):
         return _ImportRule(module="vertebra"), None
 
     if name == "ImproperlyConfiguredException" and module in (

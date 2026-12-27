@@ -7,13 +7,13 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework.app import core, plugins
-from vertebra.framework.app.offload import _RouteLayers
-from vertebra.framework.di import (
+from vertebra.di import (
     DependencyKey,
     Provider,
     coerce_dependencies,
 )
+from vertebra.framework.app import core, plugins
+from vertebra.framework.app.offload import _RouteLayers
 from vertebra.framework.exceptions import (
     ExceptionHandler,
     NotFoundException,
@@ -188,9 +188,11 @@ def _websocket_authorization(request: Request) -> AuthorizationSnapshot:
 
 
 _WEBSOCKET_SECURITY_FALLBACKS: dict[DependencyKey, Provider] = {
-    SecurityContext: Provider(_websocket_security_context, key=SecurityContext, scope="request"),
-    Principal: Provider(_websocket_principal, key=Principal, scope="request"),
-    AuthorizationSnapshot: Provider(_websocket_authorization, key=AuthorizationSnapshot, scope="request"),
+    SecurityContext: Provider(_websocket_security_context, key=SecurityContext, scope="request", sync_to_thread=False),
+    Principal: Provider(_websocket_principal, key=Principal, scope="request", sync_to_thread=False),
+    AuthorizationSnapshot: Provider(
+        _websocket_authorization, key=AuthorizationSnapshot, scope="request", sync_to_thread=False
+    ),
 }
 
 

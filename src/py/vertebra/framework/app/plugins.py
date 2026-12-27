@@ -6,14 +6,14 @@ from typing import TYPE_CHECKING, Any, cast
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework.app import core, routing
-from vertebra.framework.config import AppConfig, CrossOriginIsolationPolicy
-from vertebra.framework.di import (
+from vertebra.di import (
     DependencyKey,
     DIRegistry,
     Provider,
     check_divergence,
 )
+from vertebra.framework.app import core, routing
+from vertebra.framework.config import AppConfig, CrossOriginIsolationPolicy
 from vertebra.framework.params import coerce_layer_parameters
 from vertebra.framework.plugins import (
     CLIPluginProtocol,
@@ -53,7 +53,7 @@ def build_app_registry(
     di_plugins: Sequence[Any],
 ) -> DIRegistry:
     """Build and freeze the root application DIRegistry with framework seeds and user overrides."""
-    registry = DIRegistry(scopes=scopes, di_plugins=di_plugins, name="app")
+    registry = DIRegistry(name="app", providers=(), scopes=scopes, di_plugins=di_plugins)
     if "app" in registry.scopes:
         registry.register_seed(core.Vertebra, scope="app")
         registry.register_seed(core.State, scope="app")
@@ -63,9 +63,14 @@ def build_app_registry(
         registry.register_seed(SecurityContext, scope="request")
         registry.register_seed(Principal, scope="request")
         registry.register_seed(AuthorizationSnapshot, scope="request")
-        registry.register(Provider(routing._websocket_from_state, key=WebSocket, scope="request"))
+        registry.register(Provider(routing._websocket_from_state, key=WebSocket, scope="request", sync_to_thread=False))
         registry.register(
-            Provider(routing._connect_authorization_from_state, key=WebSocketConnectAuthorization, scope="request")
+            Provider(
+                routing._connect_authorization_from_state,
+                key=WebSocketConnectAuthorization,
+                scope="request",
+                sync_to_thread=False,
+            )
         )
     if dependencies:
         registry.register_many(dependencies)
@@ -78,9 +83,9 @@ def check_app_divergence(app: "Vertebra", left: DIRegistry, right: DIRegistry) -
         return
     check_divergence(
         (left, right),
-        shared_scopes=("app",),
-        on_divergence=app._di_check_graph_divergence,
+        scopes=("app",),
         ignore=app._di_check_graph_divergence_ignore,
+        raise_on_divergence=app._di_check_graph_divergence == "raise",
     )
 
 

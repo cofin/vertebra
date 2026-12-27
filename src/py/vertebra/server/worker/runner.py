@@ -10,14 +10,16 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
+import msgspec
+
 from vertebra._vertebra import DISCOVERY_HANDLER_ID as _DISCOVERY_HANDLER_ID
 from vertebra._vertebra import Request as _NativeRequest
 from vertebra._vertebra import (
     RequestBatch,
     Response,
     _handle_webtransport_request,
+    cancel_and_clear_request_sleep,
     cancel_request_sleep,
-    clear_request_notification,
     drive_asgi_batch,
     drive_native_batch,
     drive_rsgi_batch,
@@ -117,6 +119,28 @@ _RESERVED_HANDLER_IDS = frozenset(
         _WEBTRANSPORT_HANDLER_ID,
     }
 )
+
+
+class _BatchDispatchConfig(msgspec.Struct, frozen=True):
+    """Immutable per-worker dispatch configuration reused across every polled batch."""
+
+    compiled_handlers: dict[int, HandlerSpec]
+    mount_runners: list[tuple[str, Any, str]]
+    mount_lookup: dict[str, tuple[Any, str]]
+    all_sync_native: bool
+    native_only: bool
+    can_use_drive_native: bool | None
+    loop_pool: EventLoopPool
+    executor: ThreadPoolExecutor | None
+    single_root_asgi: AsgiRunner | None
+    single_root_rsgi: RsgiAdapter | None
+    single_root_wsgi: WsgiAdapter | None
+    contexts_premerged: bool
+    app_middlewares: Any
+    app_middleware_pipeline: Any
+    inline_loop: bool
+
+
 _REALTIME_TASK_NAME = "vertebra.realtime.operation"
 _WEBSOCKET_TASK_NAME = "vertebra.websocket.operation"
 
@@ -336,42 +360,31 @@ class Worker:
 
     def _run_batch_loop(self, runtime: _WorkerRuntime) -> None:
         """Poll native request batches until shutdown and dispatch each non-empty batch."""
-        compiled_handlers = runtime.compiled_handlers
-        mount_runners = runtime.mount_runners
-        mount_lookup = runtime.mount_lookup
-        all_sync_native = runtime.all_sync_native
-        native_only = runtime.native_only
-        can_use_drive_native = runtime.can_use_drive_native
-        single_root_asgi = runtime.single_root_asgi
-        single_root_rsgi = runtime.single_root_rsgi
-        single_root_wsgi = runtime.single_root_wsgi
-        loop_pool = runtime.loop_pool
-        executor = runtime.executor
-        app_middlewares = runtime.app_middlewares
-        app_middleware_pipeline = runtime.app_middleware_pipeline
+        cfg = _BatchDispatchConfig(
+            compiled_handlers=runtime.compiled_handlers,
+            mount_runners=runtime.mount_runners,
+            mount_lookup=runtime.mount_lookup,
+            all_sync_native=runtime.all_sync_native,
+            native_only=runtime.native_only,
+            can_use_drive_native=runtime.can_use_drive_native,
+            loop_pool=runtime.loop_pool,
+            executor=runtime.executor,
+            single_root_asgi=runtime.single_root_asgi,
+            single_root_rsgi=runtime.single_root_rsgi,
+            single_root_wsgi=runtime.single_root_wsgi,
+            contexts_premerged=True,
+            app_middlewares=runtime.app_middlewares,
+            app_middleware_pipeline=runtime.app_middleware_pipeline,
+            inline_loop=False,
+        )
+        process_batch = self._make_batch_dispatcher(cfg)
+        timeout_ms = self._batch_timeout_ms
         batches_processed = 0
         while not self._should_stop(batches_processed):
-            batch = get_batch(self._batch_timeout_ms)
+            batch = get_batch(timeout_ms)
             if batch is None or len(batch) == 0:
                 continue
-
-            self._process_batch(
-                batch,
-                compiled_handlers=compiled_handlers,
-                mount_runners=mount_runners,
-                mount_lookup=mount_lookup,
-                all_sync_native=all_sync_native,
-                native_only=native_only,
-                can_use_drive_native=can_use_drive_native,
-                single_root_asgi=single_root_asgi,
-                single_root_rsgi=single_root_rsgi,
-                single_root_wsgi=single_root_wsgi,
-                loop_pool=loop_pool,
-                executor=executor,
-                contexts_premerged=True,
-                app_middlewares=app_middlewares,
-                app_middleware_pipeline=app_middleware_pipeline,
-            )
+            process_batch(batch)
             batch = None
             batches_processed += 1
 
@@ -385,12 +398,16 @@ class Worker:
         return worker_runtime._loop_telemetry_interval()
 
     def _should_stop(self, batches_processed: int) -> bool:
-        self._process_pending_sigterm()
-        if self._stop_event is not None and self._stop_event.is_set():
+        if self._sigterm_pending:
+            self._process_pending_sigterm()
+        stop_event = self._stop_event
+        if stop_event is not None and stop_event.is_set():
             return True
-        if self._lame_duck.is_draining and self._lame_duck.in_flight == 0:
+        lame_duck = self._lame_duck
+        if lame_duck.is_draining and lame_duck.in_flight == 0:
             return True
-        return self._max_batches is not None and batches_processed >= self._max_batches
+        max_batches = self._max_batches
+        return max_batches is not None and batches_processed >= max_batches
 
     def _run_inline_event_loop(
         self,
@@ -417,6 +434,38 @@ class Worker:
         batches_processed = 0
         watchdog_sec = max(0.01, min(0.1, timeout_sec))
         drain_handle: asyncio.Handle | None = None
+        use_local = self._bind_inline_counter(loop)
+        cfg = _BatchDispatchConfig(
+            compiled_handlers=compiled_handlers,
+            mount_runners=mount_runners,
+            mount_lookup=mount_lookup,
+            all_sync_native=all_sync_native,
+            native_only=native_only,
+            can_use_drive_native=can_use_drive_native,
+            loop_pool=loop_pool,
+            executor=executor,
+            single_root_asgi=single_root_asgi,
+            single_root_rsgi=single_root_rsgi,
+            single_root_wsgi=single_root_wsgi,
+            contexts_premerged=contexts_premerged,
+            app_middlewares=app_middlewares,
+            app_middleware_pipeline=app_middleware_pipeline,
+            inline_loop=True,
+        )
+        process_batch = self._make_batch_dispatcher(cfg, use_local=use_local, is_current_loop=True)
+        stop_event = self._stop_event
+        stop_event_is_set = stop_event.is_set if stop_event is not None else None
+        lame_duck = self._lame_duck
+        max_batches = self._max_batches
+
+        def _is_stopping() -> bool:
+            if self._sigterm_pending:
+                self._process_pending_sigterm()
+            if stop_event_is_set is not None and stop_event_is_set():
+                return True
+            if lame_duck.is_draining and lame_duck.in_flight == 0:
+                return True
+            return max_batches is not None and batches_processed >= max_batches
 
         def _schedule_drain() -> None:
             nonlocal drain_handle
@@ -430,8 +479,7 @@ class Worker:
 
         def _on_notify_readable() -> None:
             nonlocal drain_handle
-            cancel_request_sleep()
-            clear_request_notification()
+            cancel_and_clear_request_sleep()
             if drain_handle is not None:
                 drain_handle.cancel()
                 drain_handle = None
@@ -441,71 +489,34 @@ class Worker:
             nonlocal batches_processed
             drained = 0
             while drained < _INLINE_DRAIN_BUDGET:
-                if self._should_stop(batches_processed):
+                if _is_stopping():
                     cancel_request_sleep()
                     loop.stop()
                     return
                 batch = try_get_batch()
                 if batch is None or len(batch) == 0:
-                    if drained > 0:
-                        _schedule_drain()
-                        return
                     if not prepare_request_sleep():
                         cancel_request_sleep()
                         _schedule_drain()
-                    elif self._should_stop(batches_processed):
+                    elif _is_stopping():
                         cancel_request_sleep()
                         loop.stop()
                     return
-                self._process_batch(
-                    batch,
-                    compiled_handlers=compiled_handlers,
-                    mount_runners=mount_runners,
-                    mount_lookup=mount_lookup,
-                    all_sync_native=all_sync_native,
-                    native_only=native_only,
-                    can_use_drive_native=can_use_drive_native,
-                    single_root_asgi=single_root_asgi,
-                    single_root_rsgi=single_root_rsgi,
-                    single_root_wsgi=single_root_wsgi,
-                    loop_pool=loop_pool,
-                    executor=executor,
-                    contexts_premerged=contexts_premerged,
-                    app_middlewares=app_middlewares,
-                    app_middleware_pipeline=app_middleware_pipeline,
-                    inline_loop=True,
-                )
+                process_batch(batch)
                 batches_processed += 1
                 drained += 1
             _schedule_drain()
 
         def _watchdog() -> None:
             nonlocal batches_processed
-            if self._should_stop(batches_processed):
+            if _is_stopping():
                 cancel_request_sleep()
                 loop.stop()
                 return
             batch = try_get_batch()
             if batch is not None and len(batch) > 0:
                 cancel_request_sleep()
-                self._process_batch(
-                    batch,
-                    compiled_handlers=compiled_handlers,
-                    mount_runners=mount_runners,
-                    mount_lookup=mount_lookup,
-                    all_sync_native=all_sync_native,
-                    native_only=native_only,
-                    can_use_drive_native=can_use_drive_native,
-                    single_root_asgi=single_root_asgi,
-                    single_root_rsgi=single_root_rsgi,
-                    single_root_wsgi=single_root_wsgi,
-                    loop_pool=loop_pool,
-                    executor=executor,
-                    contexts_premerged=contexts_premerged,
-                    app_middlewares=app_middlewares,
-                    app_middleware_pipeline=app_middleware_pipeline,
-                    inline_loop=True,
-                )
+                process_batch(batch)
                 batches_processed += 1
                 _schedule_drain()
             loop.call_later(watchdog_sec, _watchdog)
@@ -522,6 +533,41 @@ class Worker:
             with suppress(Exception):
                 loop.remove_reader(notify_fd)
             asyncio.set_event_loop(None)
+
+    def _make_batch_dispatcher(
+        self,
+        cfg: _BatchDispatchConfig,
+        *,
+        use_local: bool | None = None,
+        is_current_loop: bool = False,
+    ) -> Callable[[Any], None]:
+        """Return a single-argument dispatcher avoiding per-batch keyword unpacking unless overridden."""
+        inst_dict = getattr(self, "__dict__", None)
+        if type(self)._process_batch is _DEFAULT_PROCESS_BATCH and (
+            inst_dict is None or "_process_batch" not in inst_dict
+        ):
+            resolved_local = use_local if use_local is not None else False
+            return lambda batch: self._process_batch_cfg(
+                batch, cfg, use_local=resolved_local, is_current_loop=is_current_loop
+            )
+        return lambda batch: self._process_batch(
+            batch,
+            compiled_handlers=cfg.compiled_handlers,
+            mount_runners=cfg.mount_runners,
+            mount_lookup=cfg.mount_lookup,
+            all_sync_native=cfg.all_sync_native,
+            native_only=cfg.native_only,
+            can_use_drive_native=cfg.can_use_drive_native,
+            single_root_asgi=cfg.single_root_asgi,
+            single_root_rsgi=cfg.single_root_rsgi,
+            single_root_wsgi=cfg.single_root_wsgi,
+            loop_pool=cfg.loop_pool,
+            executor=cfg.executor,
+            contexts_premerged=cfg.contexts_premerged,
+            app_middlewares=cfg.app_middlewares,
+            app_middleware_pipeline=cfg.app_middleware_pipeline,
+            inline_loop=cfg.inline_loop,
+        )
 
     def _process_batch(
         self,
@@ -543,34 +589,68 @@ class Worker:
         app_middleware_pipeline: "NextHandler | None" = None,
         inline_loop: bool = False,
     ) -> None:
-        batch_len = len(batch)
+        cfg = _BatchDispatchConfig(
+            compiled_handlers=compiled_handlers,
+            mount_runners=mount_runners,
+            mount_lookup=mount_lookup,
+            all_sync_native=all_sync_native,
+            native_only=native_only,
+            can_use_drive_native=can_use_drive_native,
+            loop_pool=loop_pool,
+            executor=executor,
+            single_root_asgi=single_root_asgi,
+            single_root_rsgi=single_root_rsgi,
+            single_root_wsgi=single_root_wsgi,
+            contexts_premerged=contexts_premerged,
+            app_middlewares=app_middlewares,
+            app_middleware_pipeline=app_middleware_pipeline,
+            inline_loop=inline_loop,
+        )
         use_local = inline_loop and self._bind_inline_counter(loop_pool.primary_loop)
+        self._process_batch_cfg(batch, cfg, use_local=use_local, is_current_loop=False)
+
+    def _process_batch_cfg(
+        self,
+        batch: Any,
+        cfg: _BatchDispatchConfig,
+        *,
+        use_local: bool,
+        is_current_loop: bool,
+    ) -> None:
+        batch_len = len(batch)
         if use_local:
             self._inline_in_flight.value += batch_len
         else:
             self._lame_duck.acquire_request(batch_len)
         try:
-            if self._app_obj is not None and isinstance(batch, RequestBatch):
+            is_native_batch = isinstance(batch, RequestBatch)
+            if self._app_obj is not None and is_native_batch:
                 batch._bind_app(self._app_obj)
-            if all_sync_native or native_only:
+            loop_pool = cfg.loop_pool
+            if cfg.all_sync_native or cfg.native_only:
                 self._process_native_batch(
                     batch,
-                    compiled_handlers,
-                    all_sync_native,
-                    can_use_drive_native,
+                    cfg.compiled_handlers,
+                    cfg.all_sync_native,
+                    cfg.can_use_drive_native,
                     loop_pool,
-                    contexts_premerged,
-                    app_middleware_pipeline=app_middleware_pipeline,
+                    cfg.contexts_premerged,
+                    app_middleware_pipeline=cfg.app_middleware_pipeline,
+                    is_native_batch=is_native_batch,
+                    is_current_loop=is_current_loop,
+                    use_local=use_local if is_current_loop else None,
                 )
                 return
 
-            is_native_batch = isinstance(batch, RequestBatch)
             if is_native_batch:
                 has_reserved = batch.has_reserved()
             elif batch_len == 1:
                 has_reserved = batch[0].handler_id in _RESERVED_HANDLER_IDS
             else:
                 has_reserved = any(req.handler_id in _RESERVED_HANDLER_IDS for req in batch)
+            single_root_asgi = cfg.single_root_asgi
+            single_root_rsgi = cfg.single_root_rsgi
+            single_root_wsgi = cfg.single_root_wsgi
             if (
                 (single_root_asgi is not None or single_root_rsgi is not None or single_root_wsgi is not None)
                 and is_native_batch
@@ -583,6 +663,7 @@ class Worker:
                         loop_obj=loop_pool.primary_loop,
                         root_path="",
                         lifespan_state=single_root_asgi.lifespan_state or None,
+                        is_current_loop=is_current_loop,
                     )
                 elif single_root_rsgi is not None:
                     drive_rsgi_batch(
@@ -613,18 +694,18 @@ class Worker:
                 batch = remaining
 
             partitioned = partition_batch(
-                batch, compiled_handlers, mount_runners, discovery_documents=self._discovery_documents
+                batch, cfg.compiled_handlers, cfg.mount_runners, discovery_documents=self._discovery_documents
             )
             dispatch_batch(
                 partitioned,
-                mount_runners,
+                cfg.mount_runners,
                 loop_pool,
-                mount_lookup=mount_lookup,
-                executor=executor,
+                mount_lookup=cfg.mount_lookup,
+                executor=cfg.executor,
                 exception_context=self._exception_context,
-                contexts_premerged=contexts_premerged,
-                app_middleware=app_middlewares or None,
-                app_middleware_pipeline=app_middleware_pipeline,
+                contexts_premerged=cfg.contexts_premerged,
+                app_middleware=cfg.app_middlewares or None,
+                app_middleware_pipeline=cfg.app_middleware_pipeline,
             )
         finally:
             if use_local:
@@ -642,9 +723,13 @@ class Worker:
         contexts_premerged: bool,
         *,
         app_middleware_pipeline: "NextHandler | None" = None,
+        is_native_batch: bool | None = None,
+        is_current_loop: bool = False,
+        use_local: bool | None = None,
     ) -> None:
         """Dispatch a native-only batch with inline sync-native handling and batched async scheduling."""
-        check_reserved = batch.has_reserved() if isinstance(batch, RequestBatch) else True
+        native_flag = isinstance(batch, RequestBatch) if is_native_batch is None else is_native_batch
+        check_reserved = batch.has_reserved() if native_flag else True
         if app_middleware_pipeline is not None:
             mw_coros: list[Coroutine[Any, Any, None]] = []
             for req in batch:
@@ -747,19 +832,33 @@ class Worker:
                 continue
             try:
                 raw = spec.invoker(req)
-                _dispatch_sync_native_result(
-                    raw,
-                    req,
-                    req_id,
-                    spec.status_code,
-                    spec.content_type,
-                    effective_ctx,
-                    raw_items,
-                    loop_pool,
-                    submit=submit_response,
-                    submit_raw=submit_response_raw,
-                    submit_batch=submit_batch_raw,
-                )
+                raw_type = type(raw)
+                if (raw_type is bytes or raw_type is str) and not (
+                    effective_ctx.has_mutating_before_send
+                    or effective_ctx.has_async_observation_before_send
+                    or effective_ctx.observation_before_send
+                ):
+                    body = raw if raw_type is bytes else raw.encode("utf-8")
+                    raw_header = spec.content_type.raw_header
+                    append_raw(
+                        (req_id, spec.status_code, body)
+                        if raw_header is None
+                        else (req_id, spec.status_code, body, raw_header)
+                    )
+                else:
+                    _dispatch_sync_native_result(
+                        raw,
+                        req,
+                        req_id,
+                        spec.status_code,
+                        spec.content_type,
+                        effective_ctx,
+                        raw_items,
+                        loop_pool,
+                        submit=submit_response,
+                        submit_raw=submit_response_raw,
+                        submit_batch=submit_batch_raw,
+                    )
             except Exception as exc:
                 logger.debug("Worker sync handler raised exception", exc_info=True)
                 if raw_items:
@@ -769,7 +868,12 @@ class Worker:
         if raw_items:
             submit_batch_raw(raw_items)
         if async_native_items:
-            self._drive_tracked_native_batch(loop_pool, async_native_items)
+            self._drive_tracked_native_batch(
+                loop_pool,
+                async_native_items,
+                is_current_loop=is_current_loop,
+                use_local=use_local,
+            )
         if async_coros:
             self._schedule_tracked_coros(loop_pool, async_coros)
 
@@ -792,20 +896,28 @@ class Worker:
         self,
         loop_pool: EventLoopPool,
         items: "list[tuple[int, Any, int, Any] | tuple[int, Any, int, Any, bytes | None, ResponseContentType]]",
+        *,
+        is_current_loop: bool = False,
+        use_local: bool | None = None,
     ) -> None:
         """Drive native async items without wrapper coroutines on inline shard loops, or batch-tracked otherwise."""
         primary_loop = loop_pool.primary_loop
-        running = ZPagesRegistry._running_loop_or_none()
-        is_inline = running is primary_loop or (loop_pool._inline_single and not primary_loop.is_running())
+        if is_current_loop:
+            is_inline = True
+        else:
+            running = ZPagesRegistry._running_loop_or_none()
+            is_inline = running is primary_loop or (loop_pool._inline_single and not primary_loop.is_running())
         if is_inline and loop_pool.has_active_shard_factory(0):
-            track_fn = (
-                self._track_inline_task if self._bind_inline_counter(primary_loop) else self._lame_duck.track_task
-            )
+            bound_local = self._bind_inline_counter(primary_loop) if use_local is None else use_local
+            track_fn = self._track_inline_task if bound_local else self._lame_duck.track_task
             hooks = loop_pool._stepped_task_hooks
             prev_hook = hooks[0]
             hooks[0] = track_fn
             try:
-                drive_native_batch(items, loop_obj=primary_loop)
+                if is_current_loop:
+                    drive_native_batch(items, loop_obj=primary_loop, is_current_loop=True)
+                else:
+                    drive_native_batch(items, loop_obj=primary_loop)
             except BaseException:
                 for item in items:
                     coro = item[1]
@@ -1083,6 +1195,9 @@ class Worker:
                 encode_json_bytes({"error": "zpages_internal_error"}),
                 _JSON_CONTENT_TYPE_COMPACT,
             )
+
+
+_DEFAULT_PROCESS_BATCH: Any = Worker._process_batch
 
 
 def run_worker(

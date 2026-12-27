@@ -3,7 +3,7 @@
 import functools
 import logging
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from vertebra.extensions.litestar.offload import (
@@ -110,6 +110,9 @@ def iter_app_plugins(app: Any) -> tuple[Any, ...]:
 
 def handler_has_dependencies_or_dto(handler: Any) -> bool:
     """Return True when the handler declares dependencies or data/return DTOs."""
+    setup = getattr(handler, "_injection_setup", None)
+    if setup is not None and getattr(setup, "fn_has_dependencies_to_resolve", False):
+        return True
     if _supports_v2_layer_resolution(handler):
         resolve_deps = getattr(handler, "resolve_dependencies", None)
         if callable(resolve_deps) and resolve_deps():
@@ -157,7 +160,11 @@ def handler_has_custom_response_metadata(handler: Any) -> bool:
         ("type_decoders", "resolve_type_decoders"),
     ):
         raw_codec = getattr(handler, codec_attr, None)
-        if not _is_empty_sentinel(raw_codec) and bool(raw_codec):
+        if (
+            not _is_empty_sentinel(raw_codec)
+            and bool(raw_codec)
+            and (v2_layers or _has_custom_litestar_app_codecs(handler, codec_attr))
+        ):
             return True
         if resolve_codec in getattr(handler, "__dict__", {}):
             return True
@@ -260,7 +267,7 @@ def _has_custom_litestar_app_codecs(layer: Any, codec_attr: str) -> bool:
     encoders = getattr(layer, "type_encoders", None) or {}
     if not encoders:
         return False
-    if not isinstance(encoders, dict):
+    if not isinstance(encoders, Mapping):
         return True
     for key, fn in encoders.items():
         if key not in default_encoders:

@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.framework.di import Provider
+from vertebra.di import Provider
 from vertebra.framework.plugins import InitPlugin
 
 if TYPE_CHECKING:
@@ -75,11 +75,21 @@ class DatabasePlugin(InitPlugin):
             sync_key = "db_sync_driver" if name == "default" else f"{name}_sync_driver"
             app_config.dependencies.setdefault(
                 async_key,
-                Provider(self._make_async_driver_provider(self._registry, name), key=async_key, scope="app"),
+                Provider(
+                    self._make_async_driver_provider(self._registry, name),
+                    key=async_key,
+                    scope="app",
+                    sync_to_thread=False,
+                ),
             )
             app_config.dependencies.setdefault(
                 sync_key,
-                Provider(self._make_sync_driver_provider(self._registry, name), key=sync_key, scope="app"),
+                Provider(
+                    self._make_sync_driver_provider(self._registry, name),
+                    key=sync_key,
+                    scope="app",
+                    sync_to_thread=False,
+                ),
             )
         app_config.on_shutdown.append(self.aclose)
         return app_config

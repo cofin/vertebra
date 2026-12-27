@@ -8,9 +8,9 @@ import pytest
 
 from vertebra.db import BaseDatabaseConfig, DatabaseRegistry
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
+from vertebra.di import DIContext, Provider
 from vertebra.framework import Vertebra
 from vertebra.framework.database import DatabasePlugin
-from vertebra.framework.di import DIContext, Provider
 
 
 @pytest.mark.parametrize(
@@ -313,13 +313,16 @@ async def test_database_plugin_preserves_existing_registry_and_dependency_overri
         registry=shared_registry,
     )
     app = Vertebra(
-        dependencies={"db_driver": lambda: sentinel_driver},
+        dependencies={"db_driver": Provider(lambda: sentinel_driver, sync_to_thread=False)},
         plugins=[plugin],
     )
 
     assert plugin.registry is shared_registry
     assert plugin.aliases == ("legacy", "default")
-    with DIContext(app.dependency_registry, "handler", parent=app.dependency_context) as ctx:
+    with (
+        DIContext(app.dependency_registry, "request", parent=app.dependency_context, allow_lazy_seeds=True) as req_ctx,
+        DIContext(app.dependency_registry, "handler", parent=req_ctx, allow_lazy_seeds=True) as ctx,
+    ):
         assert ctx.solve_sync("db_driver") is sentinel_driver
     assert app.dependency_context is not None
     assert isinstance(app.dependency_context.solve_sync("legacy_driver"), AsyncSQLiteDriver)

@@ -7,6 +7,7 @@ import pytest
 import vertebra
 import vertebra.framework
 import vertebra.typing
+import vertebra.utils.concurrency
 import vertebra.utils.uuids
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
 from vertebra.utils.module_loader import ensure_numpy, ensure_pandas
@@ -126,3 +127,40 @@ def test_root_lazy_exports_resolve_all_and_surface_server_hint(monkeypatch: pyte
     server_symbol = "Vertebra"
     with pytest.raises(ModuleNotFoundError, match="vertebra-server"):
         getattr(vertebra, server_symbol)
+
+
+@pytest.mark.parametrize(
+    ("import_stmt", "forbidden_modules"),
+    [
+        ("import vertebra.utils.module_loader", ("ast", "inspect", "pathlib")),
+        (
+            "import vertebra.utils.concurrency",
+            (
+                "vertebra.utils.concurrency._loops",
+                "vertebra.utils.concurrency._pool",
+                "vertebra.utils.concurrency._portal",
+                "vertebra.utils.concurrency._tasks",
+            ),
+        ),
+    ],
+    ids=["module-loader", "utils-concurrency"],
+)
+def test_utils_imports_remain_lazy(import_stmt: str, forbidden_modules: tuple[str, ...]) -> None:
+    """Verify module_loader and utils.concurrency defer heavy modules until first use."""
+    code = (
+        "import sys\n"
+        f"{import_stmt}\n"
+        f"forbidden = {forbidden_modules!r}\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "assert not loaded, f'Eagerly loaded: {loaded}'\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Subprocess failed:\n{res.stderr}\n{res.stdout}"
+
+
+def test_concurrency_lazy_exports_resolve_and_cache() -> None:
+    """Verify every exported concurrency symbol resolves and caches in module __dict__."""
+    for name in vertebra.utils.concurrency.__all__:
+        resolved = getattr(vertebra.utils.concurrency, name)
+        assert name in vertebra.utils.concurrency.__dict__
+        assert vertebra.utils.concurrency.__dict__[name] is resolved

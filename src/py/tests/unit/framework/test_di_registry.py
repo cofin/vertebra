@@ -8,8 +8,8 @@ from typing import Annotated, Any
 import msgspec
 import pytest
 
-from vertebra.framework.di import DIContext, DIScopeError
-from vertebra.framework.di.core import (
+from vertebra.di import DIContext, DIScopeError
+from vertebra.di.core import (
     DEFAULT_SCOPES,
     CaptiveDependencyError,
     CircularDependencyError,
@@ -21,11 +21,10 @@ from vertebra.framework.di.core import (
     NamedDependency,
     Provider,
     ProviderKind,
-    ScopeMismatchError,
     TypeDependency,
     provide,
 )
-from vertebra.framework.di.registry import (
+from vertebra.di.registry import (
     DIRegistry,
     ProviderPlan,
     ValueGraphDivergence,
@@ -135,12 +134,13 @@ async def _make_async_gen() -> AsyncGenerator[str, None]:
 
 def test_mapping_and_sequence_registration_and_topological_freeze() -> None:
     """Mapping and sequence declarations coerce and freeze in dependency-first topological order."""
-    mapping_reg = DIRegistry(
+    coerced = coerce_dependencies(
         {
-            "db": Provider(_make_db, scope="request"),
-            "config": Provider(_make_config, scope="app"),
+            "db": Provider(_make_db, scope="request", sync_to_thread=False),
+            "config": Provider(_make_config, scope="app", sync_to_thread=False),
         }
-    ).freeze()
+    )
+    mapping_reg = DIRegistry("mapping", coerced.values()).freeze()
 
     assert mapping_reg.is_frozen is True
     assert mapping_reg.scopes == DEFAULT_SCOPES
@@ -159,10 +159,11 @@ def test_mapping_and_sequence_registration_and_topological_freeze() -> None:
     assert db_plan.requires_thread is False
 
     seq_reg = DIRegistry(
+        "seq",
         [
-            Provider(_make_repo, scope="app"),
-            Provider(SampleService, scope="request"),
-        ]
+            Provider(_make_repo, kind="type", scope="app", sync_to_thread=False),
+            Provider(SampleService, kind="type", scope="request"),
+        ],
     ).freeze()
 
     assert seq_reg.topological_order.index(SampleRepo) < seq_reg.topological_order.index(SampleService)
@@ -174,19 +175,26 @@ def test_coerce_dependencies_mapping_sequence_and_errors() -> None:
     """coerce_dependencies normalizes None, mappings, and Provider sequences while rejecting invalid entries."""
     assert coerce_dependencies(None) == {}
 
-    from_map = coerce_dependencies({"a": _make_config, SampleRepo: Provider(_make_repo, scope="app")})
+    from_map = coerce_dependencies(
+        {
+            "a": Provider(_make_config, scope="app", sync_to_thread=False),
+            SampleRepo: Provider(_make_repo, kind="type", scope="app", sync_to_thread=False),
+        }
+    )
     assert set(from_map) == {"a", SampleRepo}
-    assert from_map["a"].resolved_key == "a"
+    assert from_map["a"].key == "a"
     assert from_map[SampleRepo].scope == "app"
 
-    from_seq = coerce_dependencies([Provider(_make_config, key="a", scope="app")])
+    from_seq = coerce_dependencies([Provider(_make_config, key="a", scope="app", sync_to_thread=False)])
     assert list(from_seq) == ["a"]
 
     bad_value_map: Any = {"a": 123}
     bad_seq: Any = [_make_config]
     bad_str: Any = "not-a-sequence"
     with pytest.raises(DIRegistrationError):
-        coerce_dependencies({"": _make_config})
+        coerce_dependencies({"a": _make_config})
+    with pytest.raises(DIRegistrationError):
+        coerce_dependencies({"": Provider(_make_config, sync_to_thread=False)})
     with pytest.raises(DIRegistrationError):
         coerce_dependencies(bad_value_map)
     with pytest.raises(DIRegistrationError):
@@ -196,15 +204,25 @@ def test_coerce_dependencies_mapping_sequence_and_errors() -> None:
 
 
 def test_register_variants_and_immutability_after_freeze() -> None:
-    """Register supports key+callable, Provider, class shorthand, and rejects mutation after freeze."""
-    reg = DIRegistry()
-    p_repo = reg.register(Provider(_make_repo), scope="app")
-    p_svc = reg.register(SampleService, scope="request")
-    p_named = reg.register("cfg", _make_config, scope="app")
-    assert p_repo.resolved_key is SampleRepo
-    assert p_repo.scope == "app"
-    assert p_svc.resolved_key is SampleService
-    assert p_named.resolved_key == "cfg"
+    """Register enforces override flag, register_callable wraps callables, and freeze locks mutation."""
+    reg = DIRegistry("variants", ())
+    repo_provider = Provider(_make_repo, kind="type", scope="app", sync_to_thread=False)
+    svc_provider = Provider(SampleService, kind="type", scope="request")
+    reg.register(repo_provider)
+    reg.register(svc_provider)
+    reg.register_callable(_make_config, key="cfg", scope="app", sync_to_thread=False)
+
+    assert reg.get_provider(SampleRepo) is repo_provider
+    assert reg.get_provider(SampleService) is svc_provider
+    cfg_provider = reg.get_provider("cfg")
+    assert cfg_provider is not None
+    assert cfg_provider.key == "cfg"
+
+    alt_repo = Provider(_make_alt_repo, kind="type", scope="app", sync_to_thread=False)
+    with pytest.raises(DIRegistrationError, match="override=True"):
+        reg.register(alt_repo)
+    reg.register(alt_repo, override=True)
+    assert reg.get_provider(SampleRepo) is alt_repo
 
     with pytest.raises(DIRegistrationError):
         reg.get_plan("cfg")
@@ -216,13 +234,17 @@ def test_register_variants_and_immutability_after_freeze() -> None:
     frozen = reg.freeze()
     assert frozen is reg
     assert reg.freeze() is reg
+    assert reg.predecessors_of(alt_repo) == frozenset()
+    assert reg.predecessors_of(svc_provider) == frozenset({alt_repo})
+    with pytest.raises(DIRegistrationError, match="does not declare"):
+        reg.predecessors_of(repo_provider)
 
     with pytest.raises(DIRegistrationError):
-        reg.register("other", _make_config)
+        reg.register(Provider(_make_config, key="other", sync_to_thread=False))
     with pytest.raises(DIRegistrationError):
         reg.register_seed(FakeRequest)
     with pytest.raises(DIRegistrationError):
-        reg.register_many({"other": _make_config})
+        reg.register_many({"other": Provider(_make_config, sync_to_thread=False)})
     with pytest.raises(MissingProviderError):
         reg.get_plan("does-not-exist")
 
@@ -239,23 +261,23 @@ def test_register_variants_and_immutability_after_freeze() -> None:
 def test_invalid_scopes_rejected(bad_scopes: Any) -> None:
     """Empty, duplicate, non-string, or string-as-sequence scopes raise DIRegistrationError."""
     with pytest.raises(DIRegistrationError):
-        DIRegistry(scopes=bad_scopes)
+        DIRegistry("bad", (), scopes=bad_scopes)
 
 
 def test_unknown_provider_scope_rejected() -> None:
     """Registering a provider or seed with a scope absent from registry scopes raises DIRegistrationError."""
-    reg = DIRegistry(scopes=("app", "job"))
+    reg = DIRegistry("custom", (), scopes=("app", "job"))
     with pytest.raises(DIRegistrationError):
-        reg.register("cfg", Provider(_make_config, scope="request"))
+        reg.register(Provider(_make_config, key="cfg", scope="request", sync_to_thread=False))
     with pytest.raises(DIRegistrationError):
         reg.register_seed(FakeRequest, scope="request")
     with pytest.raises(DIRegistrationError):
-        reg.register_many({"cfg": Provider(_make_config, scope="handler")})
+        reg.register_many({"cfg": Provider(_make_config, scope="handler", sync_to_thread=False)})
     assert len(reg.providers) == 0
 
 
 def test_cycle_detection_rejects_mutual_and_self_cycles() -> None:
-    """freeze() detects mutual and self cycles via TopologicalSorter and raises CircularDependencyError."""
+    """freeze() detects mutual and self cycles in reversed dependency order."""
 
     def prov_a(b: Annotated[str, Dependency("b")]) -> str:
         return b
@@ -263,12 +285,20 @@ def test_cycle_detection_rejects_mutual_and_self_cycles() -> None:
     def prov_b(a: Annotated[str, Dependency("a")]) -> str:
         return a
 
-    reg = DIRegistry({"a": prov_a, "b": prov_b})
+    reg = DIRegistry(
+        "cycle",
+        [
+            Provider(prov_a, key="a", sync_to_thread=False),
+            Provider(prov_b, key="b", sync_to_thread=False),
+        ],
+    )
     with pytest.raises(CircularDependencyError) as exc_info:
         reg.freeze()
 
-    assert "a" in exc_info.value.cycle
-    assert "b" in exc_info.value.cycle
+    assert exc_info.value.cycle[0] == exc_info.value.cycle[-1]
+    assert set(exc_info.value.cycle) == {"a", "b"}
+    assert len(exc_info.value.cycle) == 3
+    assert exc_info.value.registry_name == "cycle"
     assert "'a'" in str(exc_info.value)
     assert "'b'" in str(exc_info.value)
     assert reg.is_frozen is False
@@ -277,8 +307,8 @@ def test_cycle_detection_rejects_mutual_and_self_cycles() -> None:
         return me
 
     with pytest.raises(CircularDependencyError) as self_exc:
-        DIRegistry({"me": self_cycle}).freeze()
-    assert "me" in self_exc.value.cycle
+        DIRegistry("self_cycle", [Provider(self_cycle, key="me", sync_to_thread=False)]).freeze()
+    assert self_exc.value.cycle == ("me", "me")
 
 
 def test_missing_provider_with_and_without_default() -> None:
@@ -288,13 +318,13 @@ def test_missing_provider_with_and_without_default() -> None:
         return missing
 
     with pytest.raises(MissingProviderError) as exc_info:
-        DIRegistry({"consumer": needs_missing}).freeze()
+        DIRegistry("missing", [Provider(needs_missing, key="consumer", sync_to_thread=False)]).freeze()
     assert exc_info.value.key == "missing"
 
     def optional_missing(missing: NamedDependency[str] = "fallback") -> str:
         return missing
 
-    reg = DIRegistry({"consumer": optional_missing}).freeze()
+    reg = DIRegistry("optional", [Provider(optional_missing, key="consumer", sync_to_thread=False)]).freeze()
     plan = reg.get_plan("consumer")
     assert plan.dep_params == ()
     assert plan.default_params == (("missing", "fallback"),)
@@ -318,18 +348,17 @@ def test_captive_dependency_rejected(outer_scope: str, inner_scope: str) -> None
         return dep
 
     reg = DIRegistry(
-        {
-            "inner": Provider(inner, scope=inner_scope),
-            "outer": Provider(outer, scope=outer_scope),
-        }
+        "captive",
+        [
+            Provider(inner, key="inner", scope=inner_scope, sync_to_thread=False),
+            Provider(outer, key="outer", scope=outer_scope, sync_to_thread=False),
+        ],
     )
     with pytest.raises(CaptiveDependencyError) as exc_info:
         reg.freeze()
 
-    assert exc_info.value.provider_key == "outer"
-    assert exc_info.value.provider_scope == outer_scope
     assert exc_info.value.dependency_key == "inner"
-    assert exc_info.value.dependency_scope == inner_scope
+    assert exc_info.value.registry_name == "captive"
     assert outer_scope in str(exc_info.value)
     assert inner_scope in str(exc_info.value)
 
@@ -353,11 +382,11 @@ def test_app_scoped_provider_request_param_rejected_as_captive(annotation: Any) 
 
     bad_app_provider.__annotations__["value"] = annotation
 
-    reg = DIRegistry({"bad": Provider(bad_app_provider, scope="app")})
+    reg = DIRegistry("captive_req", [Provider(bad_app_provider, key="bad", scope="app", sync_to_thread=False)])
     with pytest.raises(CaptiveDependencyError) as exc_info:
         reg.freeze()
-    assert exc_info.value.provider_scope == "app"
-    assert exc_info.value.dependency_scope == "request"
+    assert "app" in str(exc_info.value)
+    assert "request" in str(exc_info.value)
 
 
 def test_app_scoped_provider_capturing_request_seed_rejected() -> None:
@@ -366,13 +395,14 @@ def test_app_scoped_provider_capturing_request_seed_rejected() -> None:
     def bad_app(req: FakeRequest) -> str:
         return str(req)
 
-    reg = DIRegistry({"bad": Provider(bad_app, scope="app")})
+    reg = DIRegistry("captive_seed", [Provider(bad_app, key="bad", scope="app", sync_to_thread=False)])
     reg.register_seed(FakeRequest, scope="request")
 
     with pytest.raises(CaptiveDependencyError) as exc_info:
         reg.freeze()
-    assert exc_info.value.provider_scope == "app"
-    assert exc_info.value.dependency_scope == "request"
+    assert exc_info.value.dependency_key is FakeRequest
+    assert "app" in str(exc_info.value)
+    assert "request" in str(exc_info.value)
 
 
 def test_provider_request_params_and_transitive_collection() -> None:
@@ -400,12 +430,13 @@ def test_provider_request_params_and_transitive_collection() -> None:
         return f"{auth}|{audit}"
 
     reg = DIRegistry(
-        {
-            "tenant": Provider(tenant_provider, scope="request"),
-            "auth": Provider(auth_provider, scope="request"),
-            "audit": Provider(audit_provider, scope="handler"),
-            "combined": Provider(combined_provider, scope="handler"),
-        }
+        "req_params",
+        [
+            Provider(tenant_provider, key="tenant", scope="request", sync_to_thread=False),
+            Provider(auth_provider, key="auth", scope="request", sync_to_thread=False),
+            Provider(audit_provider, key="audit", scope="handler", sync_to_thread=False),
+            Provider(combined_provider, key="combined", scope="handler", sync_to_thread=False),
+        ],
     ).freeze()
 
     tenant_plan = reg.get_plan("tenant")
@@ -421,7 +452,7 @@ def test_provider_request_params_and_transitive_collection() -> None:
 
 
 def test_variadic_and_implicit_name_rejection() -> None:
-    """Variadic signatures raise DIRegistrationError; unmarked parameters matching providers raise MissingProviderError."""
+    """Variadic signatures and unmarked provider parameters raise DIRegistrationError."""
 
     def bad_args(*args: int) -> int:
         return len(args)
@@ -430,23 +461,33 @@ def test_variadic_and_implicit_name_rejection() -> None:
         return len(kwargs)
 
     with pytest.raises(DIRegistrationError):
-        DIRegistry({"bad": bad_args}).freeze()
+        DIRegistry("bad_args", [Provider(bad_args, key="bad", sync_to_thread=False)]).freeze()
     with pytest.raises(DIRegistrationError):
-        DIRegistry({"bad": bad_kwargs}).freeze()
+        DIRegistry("bad_kwargs", [Provider(bad_kwargs, key="bad", sync_to_thread=False)]).freeze()
 
     def implicit_named(db: str) -> str:
         return db
 
-    with pytest.raises(MissingProviderError) as named_exc:
-        DIRegistry({"db": _make_config, "svc": implicit_named}).freeze()
-    assert named_exc.value.key == "db"
+    with pytest.raises(DIRegistrationError, match="not marked as a dependency"):
+        DIRegistry(
+            "implicit_named",
+            [
+                Provider(_make_config, key="db", sync_to_thread=False),
+                Provider(implicit_named, key="svc", sync_to_thread=False),
+            ],
+        ).freeze()
 
     def implicit_typed(repo: SampleRepo) -> SampleRepo:
         return repo
 
-    with pytest.raises(MissingProviderError) as typed_exc:
-        DIRegistry([Provider(_make_repo, scope="app"), Provider(implicit_typed, key="svc")]).freeze()
-    assert typed_exc.value.key == "repo"
+    with pytest.raises(DIRegistrationError, match="not marked as a dependency"):
+        DIRegistry(
+            "implicit_typed",
+            [
+                Provider(_make_repo, kind="type", scope="app", sync_to_thread=False),
+                Provider(implicit_typed, key="svc", sync_to_thread=False),
+            ],
+        ).freeze()
 
 
 def test_framework_seed_resolution_without_dependency_marker() -> None:
@@ -461,12 +502,13 @@ def test_framework_seed_resolution_without_dependency_marker() -> None:
         return (req, state, principal, explicit_req)
 
     reg = DIRegistry(
+        "seeds",
         [
             Provider.seed(FakeAppState, scope="app"),
             Provider.seed(FakeRequest, scope="request"),
             Provider.seed(FakePrincipal, scope="request"),
-            Provider(auth, key="auth", scope="request"),
-        ]
+            Provider(auth, key="auth", scope="request", sync_to_thread=False),
+        ],
     ).freeze()
 
     plan = reg.get_plan("auth")
@@ -482,10 +524,10 @@ def test_framework_seed_resolution_without_dependency_marker() -> None:
 
 def test_validate_scope_ordering_and_seed_ownership() -> None:
     """validate_scope returns scope index and rejects unknown scopes, bad parent ordering, and wrong-scope seeds."""
-    reg = DIRegistry()
+    reg = DIRegistry("scopes", ())
     reg.register_seed(FakeAppState, scope="app")
     reg.register_seed(FakeRequest, scope="request")
-    reg.register("cfg", _make_config, scope="app")
+    reg.register_callable(_make_config, key="cfg", scope="app", sync_to_thread=False)
     reg.freeze()
 
     assert reg.validate_scope("app", seed_keys=[FakeAppState]) == 0
@@ -493,17 +535,17 @@ def test_validate_scope_ordering_and_seed_ownership() -> None:
     assert reg.validate_scope("handler", parent_scope="request") == 2
     assert reg.validate_scope("handler", parent_scope="app") == 2
 
-    with pytest.raises(ScopeMismatchError):
+    with pytest.raises(DIScopeError):
         reg.validate_scope("unknown")
-    with pytest.raises(ScopeMismatchError):
+    with pytest.raises(DIScopeError):
         reg.validate_scope("request", parent_scope="unknown")
-    with pytest.raises(ScopeMismatchError):
+    with pytest.raises(DIScopeError):
         reg.validate_scope("app", parent_scope="request")
-    with pytest.raises(ScopeMismatchError):
+    with pytest.raises(DIScopeError):
         reg.validate_scope("request", parent_scope="request")
-    with pytest.raises(ScopeMismatchError):
+    with pytest.raises(DIRegistrationError):
         reg.validate_scope("app", seed_keys=[FakeRequest])
-    with pytest.raises(ScopeMismatchError):
+    with pytest.raises(DIRegistrationError):
         reg.validate_scope("request", seed_keys=[FakeAppState])
 
 
@@ -526,18 +568,19 @@ def test_subgraph_flags_and_is_pure_sync_no_gen() -> None:
         return val
 
     reg = DIRegistry(
-        {
-            "cfg": Provider(_make_config, scope="app"),
-            "sync_consumer": Provider(sync_consumer, scope="request"),
-            "async_val": Provider(_make_async_val, scope="request"),
-            "async_consumer": Provider(async_consumer, scope="handler"),
-            "sync_gen": Provider(_make_sync_gen, scope="request"),
-            "gen_consumer": Provider(gen_consumer, scope="handler"),
-            "async_gen": Provider(_make_async_gen, scope="request"),
-            "async_gen_consumer": Provider(async_gen_consumer, scope="handler"),
-            "threaded": provide(key="threaded", scope="request", sync_to_thread=True)(_make_config),
-            "thread_consumer": Provider(thread_consumer, scope="handler"),
-        }
+        "flags",
+        [
+            Provider(_make_config, key="cfg", scope="app", sync_to_thread=False),
+            Provider(sync_consumer, key="sync_consumer", scope="request", sync_to_thread=False),
+            Provider(_make_async_val, key="async_val", scope="request"),
+            Provider(async_consumer, key="async_consumer", scope="handler", sync_to_thread=False),
+            Provider(_make_sync_gen, key="sync_gen", scope="request"),
+            Provider(gen_consumer, key="gen_consumer", scope="handler", sync_to_thread=False),
+            Provider(_make_async_gen, key="async_gen", scope="request"),
+            Provider(async_gen_consumer, key="async_gen_consumer", scope="handler", sync_to_thread=False),
+            provide(key="threaded", scope="request", sync_to_thread=True)(_make_config),
+            Provider(thread_consumer, key="thread_consumer", scope="handler", sync_to_thread=False),
+        ],
     ).freeze()
 
     assert reg.is_pure_sync_no_gen([]) is True
@@ -558,83 +601,94 @@ def test_subgraph_flags_and_is_pure_sync_no_gen() -> None:
 
 
 def test_check_divergence_app_vs_request_scopes() -> None:
-    """shared_scopes=('app',) permits sibling request overrides while rejecting app-scope divergence."""
+    """check_divergence compares shared providers by predecessor sets across checked scopes."""
+    shared_repo = Provider(_make_repo, key=SampleRepo, scope="app", sync_to_thread=False)
+    shared_session = Provider(_make_session, key="session", scope="request", sync_to_thread=False)
     base = DIRegistry(
-        {
-            SampleRepo: Provider(_make_repo, scope="app"),
-            "session": Provider(_make_session, scope="request"),
-            "handler_dep": Provider(_make_config, scope="handler"),
-        }
+        "base",
+        [
+            shared_repo,
+            shared_session,
+            Provider(_make_config, key="handler_dep", scope="handler", sync_to_thread=False),
+        ],
     ).freeze()
 
-    route_a = base.merge({"session": Provider(_make_session, scope="request")}).freeze()
-    route_b = base.merge({"session": Provider(_make_alt_session, scope="request")}).freeze()
+    route_a = base.merge(
+        {"session": Provider(_make_session, key="session", scope="request", sync_to_thread=False)},
+        name="route_a",
+    ).freeze()
+    route_b = base.merge(
+        {"session": Provider(_make_alt_session, key="session", scope="request", sync_to_thread=False)},
+        name="route_b",
+    ).freeze()
 
-    route_a.check_divergence(route_b, shared_scopes=("app",))
+    check_divergence((route_a, route_b), scopes=("app",), raise_on_divergence=True)
 
-    with pytest.raises(DivergenceError) as req_div:
-        route_a.check_divergence(route_b)
-    assert req_div.value.provider_key == "session"
-    assert req_div.value.scope == "request"
-
-    route_c = base.merge({SampleRepo: Provider(_make_alt_repo, scope="app")}).freeze()
+    route_c = base.merge(
+        {SampleRepo: Provider(_make_alt_repo, key=SampleRepo, scope="app", sync_to_thread=False)},
+        name="route_c",
+    ).freeze()
     with pytest.raises(DivergenceError) as app_div:
-        route_a.check_divergence(route_c, shared_scopes=("app",))
-    assert app_div.value.provider_key is SampleRepo
-    assert app_div.value.scope == "app"
+        check_divergence((base, route_c), scopes=("request",), raise_on_divergence=True)
+    assert isinstance(app_div.value.finding, ValueGraphDivergence)
+    assert app_div.value.finding.key == "session"
+    assert app_div.value.finding.provider is shared_session
+    assert app_div.value.finding.first_registry == "base"
+    assert app_div.value.finding.registry == "route_c"
+    assert SampleRepo in app_div.value.finding.bindings
 
-    extended = base.merge({"new_app_dep": Provider(_make_config, scope="app")}).freeze()
-    extended.check_divergence(base, shared_scopes=("app",))
-
-    rescoped = base.merge({SampleRepo: Provider(_make_repo, scope="request")}).freeze()
-    with pytest.raises(DivergenceError):
-        base.check_divergence(rescoped, shared_scopes=("app",))
+    extended = base.merge(
+        {"new_app_dep": Provider(_make_config, key="new_app_dep", scope="app", sync_to_thread=False)},
+        name="extended",
+    ).freeze()
+    check_divergence((extended, base), scopes=("app",), raise_on_divergence=True)
 
 
 def test_check_divergence_transitive_and_validation_errors() -> None:
-    """Transitive app dependency divergence is detected; unfrozen or invalid shared_scopes raise."""
+    """Transitive app dependency divergence is detected; string scopes raise DIRegistrationError."""
 
     def app_wrapper(repo: TypeDependency[SampleRepo]) -> str:
         return type(repo).__name__
 
+    shared_wrapper = Provider(app_wrapper, key="wrapper", scope="app", sync_to_thread=False)
+    shared_req = Provider(_make_session, key="req", scope="request", sync_to_thread=False)
     reg_a = DIRegistry(
-        {
-            SampleRepo: Provider(_make_repo, scope="app"),
-            "wrapper": Provider(app_wrapper, scope="app"),
-            "req": Provider(_make_session, scope="request"),
-        }
-    ).freeze()
-
+        "reg_a",
+        [
+            Provider(_make_repo, key=SampleRepo, scope="app", sync_to_thread=False),
+            shared_wrapper,
+            shared_req,
+        ],
+    )
     reg_b = DIRegistry(
-        {
-            SampleRepo: Provider(_make_alt_repo, scope="app"),
-            "wrapper": Provider(app_wrapper, scope="app"),
-            "req": Provider(_make_session, scope="request"),
-        }
-    ).freeze()
+        "reg_b",
+        [
+            Provider(_make_alt_repo, key=SampleRepo, scope="app", sync_to_thread=False),
+            shared_wrapper,
+            shared_req,
+        ],
+    )
 
     with pytest.raises(DivergenceError) as exc_info:
-        reg_a.check_divergence(reg_b, shared_scopes=("request",))
-    assert exc_info.value.provider_key == "req"
-    assert exc_info.value.scope == "request"
+        check_divergence((reg_a, reg_b), scopes=("request",), raise_on_divergence=True)
+    assert exc_info.value.finding.key == "req"
+    assert exc_info.value.finding.provider is shared_req
 
-    unfrozen = DIRegistry()
-    with pytest.raises(DIRegistrationError):
-        reg_a.check_divergence(unfrozen)
+    assert reg_a.is_frozen is True
+    assert reg_b.is_frozen is True
+
     bad_shared: Any = "app"
     with pytest.raises(DIRegistrationError):
-        reg_a.check_divergence(reg_a, shared_scopes=bad_shared)
-    with pytest.raises(ScopeMismatchError):
-        reg_a.check_divergence(reg_a, shared_scopes=("nonexistent",))
+        check_divergence((reg_a, reg_b), scopes=bad_shared)
 
 
 def test_registry_name_get_provider_register_callable_check_target_and_module_divergence() -> None:
     """DIRegistry supports name, get_provider, register_callable, check_target, and module-level check_divergence."""
-    reg_a = DIRegistry(name="route_a")
+    reg_a = DIRegistry("route_a", ())
     assert reg_a.name == "route_a"
     assert reg_a.get_provider(SampleRepo) is None
-    reg_a.register_callable(_make_repo, scope="app")
-    reg_a.register_callable(_make_session, key="session", scope="request")
+    reg_a.register_callable(_make_repo, key=SampleRepo, scope="app", sync_to_thread=False)
+    reg_a.register_callable(_make_session, key="session", scope="request", sync_to_thread=False)
     assert reg_a.get_provider(SampleRepo) is not None
     reg_a.freeze()
 
@@ -644,40 +698,41 @@ def test_registry_name_get_provider_register_callable_check_target_and_module_di
     def bad_missing(missing: NamedDependency[str]) -> str:
         return missing
 
-    def bad_captive(session: NamedDependency[str]) -> str:
-        return session
-
-    checked = reg_a.check_target(good_handler, scope="handler")
-    assert len(checked.parameters) == 2
+    reg_a.check_target(good_handler)
     with pytest.raises(MissingProviderError):
-        reg_a.check_target(bad_missing, scope="handler")
-    with pytest.raises(CaptiveDependencyError):
-        reg_a.check_target(bad_captive, scope="app")
+        reg_a.check_target(bad_missing)
 
-    reg_b = DIRegistry({SampleRepo: Provider(_make_alt_repo, scope="app")}, name="route_b").freeze()
-    findings = check_divergence((reg_a, reg_b), shared_scopes=("app",))
-    assert len(findings) == 1
-    assert isinstance(findings[0], ValueGraphDivergence)
-    assert findings[0].left_registry == "route_a"
-    assert findings[0].right_registry == "route_b"
-    assert findings[0].key is SampleRepo
-    assert check_divergence((reg_a, reg_b), shared_scopes=("app",), ignore=(SampleRepo,)) == ()
+    shared_session = reg_a.get_provider("session")
+    assert shared_session is not None
+    reg_b = DIRegistry(
+        "route_b",
+        [
+            Provider(_make_alt_repo, key=SampleRepo, scope="app", sync_to_thread=False),
+            shared_session,
+        ],
+    ).freeze()
+
+    check_divergence((reg_a, reg_b), scopes=("request",), ignore=("session",), raise_on_divergence=True)
 
     with pytest.warns(DivergenceWarning):
-        check_divergence((reg_a, reg_b), shared_scopes=("app",), on_divergence="warn")
-    with pytest.raises(DivergenceError):
-        check_divergence((reg_a, reg_b), shared_scopes=("app",), on_divergence="raise")
+        check_divergence((reg_a, reg_b), scopes=("request",))
+    with pytest.raises(DivergenceError) as div_exc:
+        check_divergence((reg_a, reg_b), scopes=("request",), raise_on_divergence=True)
+    assert div_exc.value.finding.first_registry == "route_a"
+    assert div_exc.value.finding.registry == "route_b"
+    assert div_exc.value.finding.key == "session"
 
 
 def test_di_plugin_integration_and_merge_deduplication() -> None:
     """DIPlugin inspects msgspec.Struct providers during freeze and deduplicates across merge."""
     plugin = RecordingMsgspecDIPlugin()
     base = DIRegistry(
-        [Provider(_make_repo, scope="app")],
+        "base",
+        [Provider(_make_repo, kind="type", scope="app", sync_to_thread=False)],
         di_plugins=[plugin],
     )
     child = base.merge(
-        [Provider(StructConfig, scope="request")],
+        [Provider(StructConfig, kind="type", scope="request")],
         di_plugins=[plugin],
     ).freeze()
 
@@ -706,56 +761,53 @@ def test_mapping_and_keyed_registration_bind_anonymous_providers() -> None:
     repo = SampleRepo()
     callable_obj = CallableFactory()
 
-    reg = DIRegistry(
+    coerced = coerce_dependencies(
         {
-            "store": Provider(lambda: store, scope="app"),
-            "callable_obj": Provider(callable_obj, scope="request"),
-            "partial_val": Provider(functools.partial(lambda x: x * 2, 21), scope="app"),
-            "decorated": provide(scope="app")(lambda: "dec"),
-            SampleRepo: Provider(lambda: repo, scope="app"),
+            "store": Provider(lambda: store, scope="app", sync_to_thread=False),
+            "callable_obj": Provider(callable_obj, scope="request", sync_to_thread=False),
+            "partial_val": Provider(functools.partial(lambda x: x * 2, 21), scope="app", sync_to_thread=False),
+            "decorated": provide(scope="app", sync_to_thread=False)(lambda: "dec"),
+            SampleRepo: Provider(lambda: repo, scope="app", sync_to_thread=False),
         }
     )
-    assert reg.providers["store"].resolved_key == "store"
-    assert reg.providers["store"].resolved_kind is ProviderKind.NAMED
+    reg = DIRegistry("anon", coerced.values())
+    assert reg.providers["store"].key == "store"
+    assert reg.providers["store"].kind is ProviderKind.NAMED
     assert reg.providers["store"].scope == "app"
-    assert reg.providers["callable_obj"].resolved_key == "callable_obj"
-    assert reg.providers["callable_obj"].resolved_kind is ProviderKind.NAMED
+    assert reg.providers["callable_obj"].key == "callable_obj"
+    assert reg.providers["callable_obj"].kind is ProviderKind.NAMED
     assert reg.providers["callable_obj"].scope == "request"
-    assert reg.providers["partial_val"].resolved_key == "partial_val"
-    assert reg.providers["partial_val"].resolved_kind is ProviderKind.NAMED
-    assert reg.providers["decorated"].resolved_key == "decorated"
-    assert reg.providers["decorated"].resolved_kind is ProviderKind.NAMED
-    assert reg.providers[SampleRepo].resolved_key is SampleRepo
-    assert reg.providers[SampleRepo].resolved_kind is ProviderKind.TYPE
+    assert reg.providers["partial_val"].key == "partial_val"
+    assert reg.providers["partial_val"].kind is ProviderKind.NAMED
+    assert reg.providers["decorated"].key == "decorated"
+    assert reg.providers["decorated"].kind is ProviderKind.NAMED
+    assert reg.providers[SampleRepo].key is SampleRepo
+    assert reg.providers[SampleRepo].kind is ProviderKind.TYPE
     assert reg.providers[SampleRepo].scope == "app"
 
-    registered_named = reg.register("explicit", Provider(lambda: store, scope="app"))
-    assert registered_named.resolved_key == "explicit"
-    assert registered_named.resolved_kind is ProviderKind.NAMED
-    assert registered_named.scope == "app"
+    reg.register(Provider(lambda: store, key="explicit", scope="app", sync_to_thread=False))
+    explicit_provider = reg.get_provider("explicit")
+    assert explicit_provider is not None
+    assert explicit_provider.key == "explicit"
+    assert explicit_provider.kind is ProviderKind.NAMED
+    assert explicit_provider.scope == "app"
 
-    registered_rescoped = reg.register("rescoped", Provider(lambda: store, scope="handler"), scope="request")
-    assert registered_rescoped.resolved_key == "rescoped"
-    assert registered_rescoped.scope == "request"
+    reg.register_callable(lambda: store, key="via_callable", scope="app", sync_to_thread=False)
+    via_callable = reg.get_provider("via_callable")
+    assert via_callable is not None
+    assert via_callable.key == "via_callable"
+    assert via_callable.scope == "app"
 
-    registered_callable = reg.register_callable(lambda: store, key="via_callable", scope="app")
-    assert registered_callable.resolved_key == "via_callable"
-    assert registered_callable.scope == "app"
-
-    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
-        coerce_dependencies([Provider(lambda: 1)])
-    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
-        reg.register(Provider(lambda: 1))
-    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
-        reg.register(Provider(callable_obj, scope="request"))
-    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
-        reg.register(lambda: 1)
-    with pytest.raises(DIRegistrationError, match="Cannot infer named key for anonymous provider"):
-        reg.register_callable(lambda: 1)
+    with pytest.raises(DIRegistrationError, match="Cannot infer a name key"):
+        coerce_dependencies([Provider(lambda: 1, sync_to_thread=False)])
+    with pytest.raises(DIRegistrationError, match="Cannot infer a name key"):
+        reg.register(Provider(lambda: 1, sync_to_thread=False))
+    with pytest.raises(DIRegistrationError, match="Cannot infer a name key"):
+        reg.register(Provider(callable_obj, scope="request", sync_to_thread=False))
 
     reg.freeze()
     assert reg.get_plan("store").provider.scope == "app"
-    assert reg.get_plan(SampleRepo).provider.resolved_kind is ProviderKind.TYPE
+    assert reg.get_plan(SampleRepo).provider.kind is ProviderKind.TYPE
 
 
 async def test_provider_injects_di_context_sync_and_async() -> None:
@@ -771,11 +823,12 @@ async def test_provider_injects_di_context_sync_and_async() -> None:
         return di_context
 
     registry = DIRegistry(
+        "ctx",
         [
-            Provider(sync, key="sync", scope="request"),
+            Provider(sync, key="sync", scope="request", sync_to_thread=False),
             Provider(optional, key="optional", scope="request"),
-            Provider(explicit, key="explicit", scope="handler"),
-        ]
+            Provider(explicit, key="explicit", scope="handler", sync_to_thread=False),
+        ],
     ).freeze()
     for key in ("sync", "optional"):
         plan = registry.get_plan(key)
@@ -785,7 +838,11 @@ async def test_provider_injects_di_context_sync_and_async() -> None:
         assert not plan.dep_params
         assert not registry.is_pure_sync_no_gen([key])
     assert registry.get_plan("explicit").context_param is None
-    with DIContext(registry, "request") as request, request.enter_nested() as handler:
+    with (
+        DIContext(registry, "app") as app,
+        app.enter_nested() as request,
+        request.enter_nested() as handler,
+    ):
         assert handler.solve_sync("sync") is request
         assert handler.solve_sync("explicit") is request
         assert await handler.solve("optional") is request
@@ -801,10 +858,11 @@ def test_transitive_context_aware_flag_and_sync_fast_check() -> None:
         return value
 
     registry = DIRegistry(
+        "ctx_flag",
         [
-            Provider(leaf, key="leaf", scope="request"),
-            Provider(parent, key="parent", scope="request"),
-        ]
+            Provider(leaf, key="leaf", scope="request", sync_to_thread=False),
+            Provider(parent, key="parent", scope="request", sync_to_thread=False),
+        ],
     ).freeze()
     for key in ("leaf", "parent"):
         assert registry.get_plan(key).is_subgraph_context_aware
@@ -814,7 +872,7 @@ def test_transitive_context_aware_flag_and_sync_fast_check() -> None:
         )
         with pytest.raises(DIScopeError, match="DIContext-aware"):
             DIContext.solve_sync_fast(registry, 1, key)
-    with DIContext(registry, "request") as request:
+    with DIContext(registry, "app") as app, app.enter_nested() as request:
         assert request.solve_sync("parent") == "request"
 
 
@@ -825,4 +883,4 @@ def test_provider_with_two_di_context_parameters_is_rejected() -> None:
         return first.scope
 
     with pytest.raises(DIRegistrationError, match="more than one DIContext parameter"):
-        DIRegistry([Provider(ambiguous, key="ambiguous")]).freeze()
+        DIRegistry("ambig", [Provider(ambiguous, key="ambiguous", sync_to_thread=False)]).freeze()

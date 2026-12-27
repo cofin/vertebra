@@ -17,10 +17,10 @@ import msgspec
 import vertebra
 import vertebra._vertebra as _vertebra_native
 from tools.benchmarks.adapters.base import detect_gil_enabled
+from vertebra.di import Dependency
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteSyncConfig, SQLiteSyncDriver
 from vertebra.extensions.sqlspec.native import SQLSpecPlugin
 from vertebra.framework.app import Vertebra
-from vertebra.framework.di import Dependency
 from vertebra.framework.routing.router import get
 from vertebra.testing import SyncTestClient
 from vertebra.utils.serializers import decode_json, format_json

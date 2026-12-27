@@ -13,7 +13,7 @@ from uuid import UUID
 import msgspec
 from msgspec.inspect import is_struct_type
 
-from vertebra.framework.di.core import Dependency
+from vertebra.di.core import Dependency
 from vertebra.framework.params._multipart import is_multipart_upload_annotation
 from vertebra.framework.params.markers import (
     _DEFAULT_BODY_MEDIA_TYPE,

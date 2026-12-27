@@ -12,10 +12,10 @@ from typing import Any, cast
 import msgspec
 import pytest
 
+from vertebra import di as _framework_di
 from vertebra._vertebra import Request, Response
 from vertebra.agent.sessions.object_store import _object_store_supports_cas
 from vertebra.extensions.alchemy.storage import ObjectStoreBackend
-from vertebra.framework import di as _framework_di
 from vertebra.framework.app import Vertebra
 from vertebra.framework.config import AppConfig
 from vertebra.framework.exceptions import (

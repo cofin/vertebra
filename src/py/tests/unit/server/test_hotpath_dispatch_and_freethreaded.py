@@ -44,7 +44,7 @@ from vertebra._vertebra import (
     init_transport,
 )
 from vertebra._vertebra import TestResponseSink as NativeSink
-from vertebra.framework.di import DIRegistrationError
+from vertebra.di import DIRegistrationError
 from vertebra.framework.frontend.htmx import HTMXResponse
 from vertebra.framework.frontend.inertia import InertiaHttpResponse
 from vertebra.framework.params import FromHeader, RequestBody
@@ -483,7 +483,7 @@ def test_worker_native_only_mixed_sync_async_bypasses_partition_batch(monkeypatc
 
 
 def test_inline_event_loop_splits_notify_clear_and_grace_yield(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify Worker.run inline event loop skips clear_request_notification on call_soon turns and sleeps after grace yield."""
+    """Verify Worker.run inline event loop skips wakeup clear on call_soon turns and arms sleep when empty."""
     import vertebra.server.worker as worker_mod
 
     clear_calls = 0
@@ -527,7 +527,7 @@ def test_inline_event_loop_splits_notify_clear_and_grace_yield(monkeypatch: pyte
     monkeypatch.setattr(worker_mod.runtime, "get_request_notify_fd", lambda: r_fd)
     monkeypatch.setattr(worker_mod.runtime, "resolve_loop_shards", lambda **_kwargs: 1)
     monkeypatch.setattr(worker_mod.runner, "try_get_batch", fake_try_get_batch)
-    monkeypatch.setattr(worker_mod.runner, "clear_request_notification", fake_clear)
+    monkeypatch.setattr(worker_mod.runner, "cancel_and_clear_request_sleep", fake_clear)
     monkeypatch.setattr(worker_mod.runner, "cancel_request_sleep", fake_cancel)
     monkeypatch.setattr(worker_mod.runner, "prepare_request_sleep", fake_prepare)
     monkeypatch.setattr(worker_mod.runner, "submit_batch_raw", lambda items: processed_batches.append(len(items)))
@@ -625,7 +625,7 @@ def test_inline_event_loop_on_notify_readable_clears_eventfd_once(monkeypatch: p
     monkeypatch.setattr(worker_mod.runtime, "get_request_notify_fd", lambda: r_fd)
     monkeypatch.setattr(worker_mod.runtime, "resolve_loop_shards", lambda **_kwargs: 1)
     monkeypatch.setattr(worker_mod.runner, "try_get_batch", fake_try_get_batch)
-    monkeypatch.setattr(worker_mod.runner, "clear_request_notification", fake_clear)
+    monkeypatch.setattr(worker_mod.runner, "cancel_and_clear_request_sleep", fake_clear)
     monkeypatch.setattr(worker_mod.runner, "cancel_request_sleep", lambda: None)
     monkeypatch.setattr(worker_mod.runner, "prepare_request_sleep", fake_prepare)
     monkeypatch.setattr(worker_mod.runner, "submit_batch_raw", lambda items: processed_batches.append(len(items)))
@@ -1431,8 +1431,8 @@ def test_specialized_scoped_invokers_enforce_guards_and_close_scopes() -> None:
     from collections.abc import AsyncIterator, Iterator
     from typing import Annotated
 
+    from vertebra.di import Dependency, Provider
     from vertebra.framework.app import Vertebra
-    from vertebra.framework.di import Dependency, Provider
     from vertebra.framework.routing.router import get
     from vertebra.framework.security import PermissionDeniedError
 
@@ -1557,6 +1557,8 @@ async def test_lame_duck_tracks_async_batch_tasks_until_completion(
     use_drive_native: bool,
 ) -> None:
     """Verify LameDuckController keeps in_flight == 1 across yielding async dispatches until completion."""
+    if use_drive_native:
+        init_transport()
     submitted: list[Any] = []
     monkeypatch.setattr(worker_mod.runner, "submit_response", submitted.append)
     monkeypatch.setattr(worker_mod.runner, "submit_response_raw", lambda *args: submitted.append(args))

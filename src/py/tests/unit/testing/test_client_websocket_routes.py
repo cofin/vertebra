@@ -12,8 +12,8 @@ import vertebra.testing._common as common_mod
 import vertebra.testing._mounts as mounts_mod
 import vertebra.testing._websocket as ws_mod
 from vertebra._vertebra import Router
+from vertebra.di import Provider, TypeDependency
 from vertebra.framework.app import Vertebra
-from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.exceptions import PermissionDeniedException, WebSocketDisconnect
 from vertebra.framework.middleware.builtin import ProxyHeadersMiddleware
 from vertebra.framework.middleware.config import ProxyHeadersConfig

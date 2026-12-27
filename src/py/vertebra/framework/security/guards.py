@@ -7,8 +7,7 @@ from typing import Any, Final, Literal, get_origin
 import msgspec
 
 from vertebra._vertebra import Request
-from vertebra.framework.app import State, Vertebra
-from vertebra.framework.di import (
+from vertebra.di import (
     DependencyKey,
     DIContext,
     DIRegistrationError,
@@ -17,7 +16,8 @@ from vertebra.framework.di import (
     MissingProviderError,
     inspect_callable_bindings,
 )
-from vertebra.framework.di.core import unwrap_optional_type
+from vertebra.di.core import unwrap_optional_type
+from vertebra.framework.app import State, Vertebra
 from vertebra.framework.params import ParamDeclaration, extract_param_declaration
 from vertebra.framework.routing.router import Route
 from vertebra.framework.security import (
@@ -245,7 +245,8 @@ def _compile_callable_guard_plan(
                 raise DIRegistrationError(msg)
             raise MissingProviderError(
                 dep_key,
-                consumer=f"guard {guard_name!r} parameter {binding.name!r}",
+                registry_name=route_registry.name if route_registry is not None else None,
+                known_keys=route_registry.providers if route_registry is not None else (),
             )
 
         inner, allows_none = _unwrap_optional_type(binding.annotation)

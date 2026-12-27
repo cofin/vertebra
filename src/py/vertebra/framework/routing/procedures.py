@@ -1,5 +1,6 @@
 """Typed RPC procedures (@query, @mutation, @subscription) with DI, guards, and client codegen metadata."""
 
+import contextlib
 import dataclasses
 import functools
 import inspect
@@ -11,7 +12,7 @@ import msgspec
 from msgspec.inspect import is_struct_type
 
 from vertebra._vertebra import Request
-from vertebra.framework.di import (
+from vertebra.di import (
     DependencyBinding,
     DependencyKey,
     DIContext,
@@ -20,11 +21,12 @@ from vertebra.framework.di import (
     DIScopeError,
     MissingProviderError,
     Provider,
+    check_divergence,
     coerce_dependencies,
     inspect_callable_bindings,
 )
-from vertebra.framework.di.core import unwrap_optional_type
-from vertebra.framework.di.registry import _match_seed_key
+from vertebra.di.core import unwrap_optional_type
+from vertebra.di.registry import _match_seed_key
 from vertebra.framework.params import (
     ParamDeclaration,
     ParamKey,
@@ -413,7 +415,11 @@ class ProcedureRouter:
 
         active_app_ctx: DIContext | None
         if provided_app_ctx is not None:
-            proc_registry.check_divergence(provided_app_ctx.registry, shared_scopes=(provided_app_ctx.scope,))
+            check_divergence(
+                (proc_registry, provided_app_ctx.registry),
+                scopes=(provided_app_ctx.scope,),
+                raise_on_divergence=True,
+            )
             active_app_ctx = provided_app_ctx
         elif "app" in proc_registry.scopes and any(
             provider.scope == "app" for provider in proc_registry.providers.values()
@@ -427,14 +433,21 @@ class ProcedureRouter:
             guard_params.extract_and_validate(request) if (guard_params is not None and request is not None) else {}
         )
 
-        async with DIContext(
-            proc_registry,
-            "request",
-            parent=active_app_ctx,
-            seeds=req_seeds or None,
-            request_params=guard_validated or None,
-            allow_lazy_seeds=True,
-        ) as req_ctx:
+        async with contextlib.AsyncExitStack() as exit_stack:
+            if active_app_ctx is None and "app" in proc_registry.scopes:
+                active_app_ctx = await exit_stack.enter_async_context(
+                    DIContext(proc_registry, "app", allow_lazy_seeds=True)
+                )
+            req_ctx = await exit_stack.enter_async_context(
+                DIContext(
+                    proc_registry,
+                    "request",
+                    parent=active_app_ctx,
+                    seeds=req_seeds or None,
+                    request_params=guard_validated or None,
+                    allow_lazy_seeds=True,
+                )
+            )
             if guard_plans:
                 await _enforce_proc_guards(guard_plans, proc, request, req_ctx, guard_validated)
 
@@ -477,7 +490,8 @@ class ProcedureRouter:
                         else:
                             raise MissingProviderError(
                                 dep_key,
-                                consumer=f"procedure {proc.name!r} parameter {binding.name!r}",
+                                registry_name=proc_registry.name,
+                                known_keys=proc_registry.providers,
                             )
                         continue
 
@@ -636,7 +650,7 @@ class ProcedureRouter:
         merged = (
             base_registry.merge(name=f"procedure:{proc.name}")
             if base_registry is not None
-            else DIRegistry(name=f"procedure:{proc.name}")
+            else DIRegistry(name=f"procedure:{proc.name}", providers=())
         )
         if "request" in merged.scopes:
             if Request not in merged.providers:
@@ -669,7 +683,7 @@ class ProcedureRouter:
             return existing
         with self._lock:
             if self._owned_app_context is None:
-                self._owned_app_context = DIContext(registry, "app", allow_lazy_seeds=True)
+                self._owned_app_context = DIContext(registry, "app", allow_lazy_seeds=True).__enter__()
             return self._owned_app_context
 
     @staticmethod
@@ -738,7 +752,11 @@ class ProcedureRouter:
                             "declares a TypeDependency marker without a concrete type annotation"
                         )
                         raise DIRegistrationError(msg)
-                    raise MissingProviderError(dep_key, consumer=f"guard {guard_name!r} parameter {binding.name!r}")
+                    raise MissingProviderError(
+                        dep_key,
+                        registry_name=registry.name,
+                        known_keys=registry.providers,
+                    )
 
                 if inner is DIContext:
                     args.append(

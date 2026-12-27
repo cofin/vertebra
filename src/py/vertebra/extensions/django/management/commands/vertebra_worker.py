@@ -5,7 +5,7 @@ import logging
 import traceback
 from typing import TYPE_CHECKING, Any
 
-from vertebra.framework.di import DIRegistry
+from vertebra.di import DIRegistry
 from vertebra.framework.queues.base import TaskDef, TaskLane
 from vertebra.server.lanes import LaneConfig, WorkerRunner
 from vertebra.utils.concurrency import run_async
@@ -14,7 +14,7 @@ from vertebra.utils.module_loader import ensure_module, import_optional
 if TYPE_CHECKING:
     from django.core.management.base import BaseCommand as _BaseCommand
 
-    from vertebra.framework.di import DIContext
+    from vertebra.di import DIContext
 
 __all__ = ("Command",)
 
@@ -76,7 +76,7 @@ class Command(_BaseCommand):
         concurrency = options.get("concurrency", 1)
         once = options.get("once", False)
         burst = options.get("burst", False)
-        di_registry: DIRegistry = getattr(backend, "di_registry", None) or DIRegistry()
+        di_registry: DIRegistry = getattr(backend, "di_registry", None) or DIRegistry("django-worker", ())
         app_di_context: DIContext | None = getattr(backend, "app_di_context", None)
 
         run_async(

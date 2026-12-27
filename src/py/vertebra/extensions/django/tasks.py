@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from django.tasks.backends.base import BaseTaskBackend as _BaseTaskBackend
     from django.tasks.base import TaskError
 
-    from vertebra.framework.di import DIContext, DIRegistry
+    from vertebra.di import DIContext, DIRegistry
     from vertebra.framework.queues.base import TaskLane
 
 __all__ = ("DEFAULT_MAX_ALIASES", "DEFAULT_MAX_RESULTS", "TaskBackend", "clear_shared_results")

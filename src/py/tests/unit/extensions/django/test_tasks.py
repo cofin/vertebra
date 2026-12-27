@@ -13,6 +13,7 @@ from django.tasks import TaskResultStatus, task, task_backends
 
 import vertebra.extensions.django.tasks as tasks_mod
 from tests.unit.extensions.django._isolation import ensure_django_configured
+from vertebra.di import DIContext, DIRegistry, NamedDependency, Provider
 from vertebra.extensions.django import TaskBackend
 from vertebra.extensions.django.management.commands.vertebra_worker import Command as VertebraWorkerCommand
 from vertebra.extensions.django.tasks import (
@@ -22,7 +23,6 @@ from vertebra.extensions.django.tasks import (
     _TaskRecord,
     clear_shared_results,
 )
-from vertebra.framework.di import DIContext, DIRegistry, NamedDependency, Provider
 
 ensure_django_configured()
 
@@ -66,7 +66,7 @@ def test_django_tasks_backend_and_worker_command() -> None:
 
     default_backend = cast("TaskBackend", task_backends["default"])
     previous_registry = default_backend._di_registry
-    di_registry = DIRegistry([Provider.value(MultiplierService(), key="service")])
+    di_registry = DIRegistry("django-worker", [Provider.value(MultiplierService(), key="service")])
     default_backend._di_registry = di_registry
     try:
         res_async = asyncio.run(async_mult_task.aenqueue(6, 7))
@@ -84,7 +84,7 @@ def test_django_tasks_backend_and_worker_command() -> None:
 @pytest.mark.parametrize("provide_app_context", [False, True])
 async def test_django_task_backend_di_options_and_arun_next(provide_app_context: bool) -> None:
     """TaskBackend forwards di_registry and app_di_context options to QueueService and resolves task DI."""
-    registry = DIRegistry([Provider.value(MultiplierService(), key="service")])
+    registry = DIRegistry("django-backend", [Provider.value(MultiplierService(), key="service")])
     registry.freeze()
     app_ctx = DIContext(registry, "app") if provide_app_context else None
     options: dict[str, Any] = {"di_registry": registry}
@@ -181,7 +181,7 @@ def test_django_task_backend_lru_cap_persistence_and_burst_queue_filtering() -> 
             concurrency=1,
             once=False,
             burst=True,
-            di_registry=DIRegistry(),
+            di_registry=DIRegistry("django-burst", ()),
         )
     )
     assert burst_backend.get_result(res_target.id).status == TaskResultStatus.SUCCESSFUL

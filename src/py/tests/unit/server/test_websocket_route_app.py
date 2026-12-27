@@ -8,8 +8,8 @@ import pytest
 
 from tests._support.http import AsgiWebSocketPeer
 from vertebra._vertebra import Request
+from vertebra.di import Provider, TypeDependency
 from vertebra.framework.app import Vertebra
-from vertebra.framework.di import Provider, TypeDependency
 from vertebra.framework.exceptions import HTTPException, NotAuthorizedException, WebSocketException
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
@@ -27,7 +27,11 @@ def _adapter(app: Vertebra, path: str) -> WebSocketRouteApp:
 
 
 async def test_handler_gets_socket_path_param_and_dependency() -> None:
-    app = Vertebra(dependencies={_Greeting: Provider(lambda: _Greeting("hi"), key=_Greeting, scope="request")})
+    app = Vertebra(
+        dependencies={
+            _Greeting: Provider(lambda: _Greeting("hi"), key=_Greeting, scope="request", sync_to_thread=False)
+        }
+    )
 
     @app.websocket("/rooms/{room_id:int}")
     async def room(socket: WebSocket, room_id: int, greeting: TypeDependency[_Greeting]) -> None:

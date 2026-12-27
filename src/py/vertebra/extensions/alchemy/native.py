@@ -7,13 +7,13 @@ import threading
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast, get_args, get_origin
 
+from vertebra.di import Dependency, DependencyKey, DIContext, DIRegistry, Provider
 from vertebra.extensions.alchemy.config import (
     AlchemyConfig,
     AsyncAlchemyConfig,
     SyncAlchemyConfig,
 )
 from vertebra.extensions.alchemy.exceptions import create_repository_exception_handler
-from vertebra.framework.di import Dependency, DependencyKey, DIContext, DIRegistry, Provider
 from vertebra.framework.plugins import CLIPlugin, FieldDefinition, InitPlugin, OpenAPISchemaPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import import_string

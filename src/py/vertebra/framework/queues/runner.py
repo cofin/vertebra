@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from contextlib import AbstractAsyncContextManager
 
-    from vertebra.framework.di import DIContext, DIRegistry
+    from vertebra.di import DIContext, DIRegistry
     from vertebra.framework.queues.base import TaskEnvelope, TaskLane
     from vertebra.framework.queues.scheduler import CronScheduler
     from vertebra.framework.queues.service import QueueService

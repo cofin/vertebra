@@ -14,14 +14,7 @@ import msgspec
 from msgspec.inspect import is_struct_type, type_info
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
-from vertebra.framework._openapi_pydantic import (
-    SchemaMode,
-    build_pydantic_json_schemas,
-    is_pydantic_schema_type,
-)
-from vertebra.framework.app import State, Vertebra, _make_handler_id
-from vertebra.framework.app.routing import _join_mount_prefix, _join_route_path, _normalize_mount_prefix
-from vertebra.framework.di import (
+from vertebra.di import (
     DEFAULT_SCOPES,
     DependencyKey,
     DIContext,
@@ -31,6 +24,13 @@ from vertebra.framework.di import (
     coerce_dependencies,
     inspect_callable_bindings,
 )
+from vertebra.framework._openapi_pydantic import (
+    SchemaMode,
+    build_pydantic_json_schemas,
+    is_pydantic_schema_type,
+)
+from vertebra.framework.app import State, Vertebra, _make_handler_id
+from vertebra.framework.app.routing import _join_mount_prefix, _join_route_path, _normalize_mount_prefix
 from vertebra.framework.frontend.assets import escape_html_json
 from vertebra.framework.params import (
     BodyKwarg,
@@ -2193,7 +2193,7 @@ def _build_seed_di_registry(
     di_plugins: Sequence[DIPlugin] = (),
 ) -> DIRegistry:
     """Build and freeze a ``DIRegistry`` seeded with framework types and ``dependencies``."""
-    registry = DIRegistry(scopes=scopes, di_plugins=di_plugins, name="openapi")
+    registry = DIRegistry(name="openapi", providers=(), scopes=scopes, di_plugins=di_plugins)
     if "app" in registry.scopes:
         registry.register_seed(Vertebra, scope="app")
         registry.register_seed(State, scope="app")

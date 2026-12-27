@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final
 import msgspec
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework.di import NamedDependency
+from vertebra.di import NamedDependency
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.validation import FrozenDict
 

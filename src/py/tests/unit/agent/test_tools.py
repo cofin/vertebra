@@ -17,7 +17,7 @@ from vertebra.agent.core.schema import (
 from vertebra.agent.mcp.controllers import mcp_resource, mcp_tool, prompt, resource
 from vertebra.agent.mcp.models import MCPIcon
 from vertebra.agent.tools import build_tools
-from vertebra.framework.di import Dependency, DIContext, DIRegistry, NamedDependency, TypeDependency
+from vertebra.di import Dependency, DIContext, DIRegistry, NamedDependency, TypeDependency
 
 
 class _TypedToolProvider:

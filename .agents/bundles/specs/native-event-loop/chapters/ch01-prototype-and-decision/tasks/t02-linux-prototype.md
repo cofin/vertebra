@@ -24,7 +24,7 @@ files:
   - src/rs/vertebra-py/src/proto_loop.rs
 tests:
   - src/rs/vertebra-py/src/proto_loop.rs
-estimated_loc: 290
+estimated_loc: 750
 plan_revision: 2
 plan_commit: dd06fe1
 state_revision: 1
@@ -50,12 +50,20 @@ Implement a Linux-only compiled Rust `#[pyclass(subclass)]` event loop base clas
 
 Why a compiled `#[pyclass]` base class (mirroring `rloop`'s `class RLoop(_rloop.EventLoop, asyncio.AbstractEventLoop)`) instead of Python `SelectorEventLoop` overrides: Python overrides on `call_soon` and `_run_once` add frame and FFI overhead on every callback, biasing against C/Zig `uvloop`/`zuvloop`.
 
-Each wheel's completion queue is private. Establish single ownership of `BatchBridge` wakeups: dispatch the registered `notify_fd` reader callback directly without claiming a second `ConsumerSlotGuard` or mutating `sleeping`. Keep external storage/DB wheel eventfds in the `epoll` poll set and invoke their drainers directly without allocating a Python `Handle`.
+Each wheel's completion queue is private. Establish single ownership of `BatchBridge` wakeups: dispatch the registered `notify_fd` reader callback directly without claiming a second `ConsumerSlotGuard` or mutating `sleeping`. Keep external storage and DB wheel eventfds in the `epoll` poll set and invoke their drainers directly without allocating a Python `Handle`.
+
+**Architectural ceiling**: Keeping `BatchBridge` on `eventfd` without `CompletionRingCapsule` gives the prototype the same boundary as `rloop`. In the CPython 3.12 probe (`.agents/bundles/research/custom_event_loop_20261223.md`), `rloop` trailed `uvloop` by 20% on `storage_head_memory` burst64 (7,485 vs 6,217 ns wall; 7,219 vs 5,925 ns CPU) and gained only 5.4% on sequential wall time (23,349 vs 24,692 ns).
+
+**Size estimate and split points (600 to 900 LOC)**: Before claiming `t02`, split the work into separate reviewable units (or refine into dedicated sub-tasks via `/flow revise` if executing across multiple workers):
+1. Core `epoll` loop, wakeup `eventfd`, single-owner `BatchBridge` reader dispatch, and `close()` lifecycle (200 to 250 LOC).
+2. `ProtoHandle`, `ProtoTimerHandle`, timer heap, and cancellation lifecycle (150 to 200 LOC).
+3. `PyObject_Vectorcall` dispatch and `contextvars.Context` capture/enter/exit (150 to 220 LOC).
+4. Rust scheduler unit tests covering ready queue, timer cancel, `EPOLLIN`/`EPOLLOUT`, FD reuse, and `close()` (100 to 230 LOC).
 
 ## Bounded Read Manifest
-- `src/rs/vertebra-py/Cargo.toml:1-59` — existing features list.
-- `src/rs/vertebra-http/Cargo.toml:60-85` — forward `proto-loop = ["_vertebra?/proto-loop"]` so embedded `vertebra-server` builds include it.
-- `src/rs/vertebra-py/src/lib.rs:80-115` — conditional opt-in `_proto_loop` submodule registration (never altering default `_vertebra.pyi` surface).
+- `src/rs/vertebra-py/Cargo.toml:1-59`: existing features list.
+- `src/rs/vertebra-http/Cargo.toml:60-85`: forward `proto-loop = ["_vertebra?/proto-loop"]` so embedded `vertebra-server` builds include it.
+- `src/rs/vertebra-py/src/lib.rs:80-115`: conditional opt-in `_proto_loop` submodule registration (never altering default `_vertebra.pyi` surface).
 - `src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge` and `src/py/vertebra/server/worker/runner.py:415-515`.
 
 ## Contracts & Edge Cases

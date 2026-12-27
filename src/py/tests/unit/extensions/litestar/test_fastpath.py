@@ -2357,14 +2357,6 @@ async def test_dispatch_handler_direct_skips_exit_stack_and_upload_cleanup_when_
     compiled = compile_fastpath_routes(app, router_table=table)[entry.handler_id]
     assert compiled.has_injection_setup is False
 
-    exit_stack_calls = 0
-    real_exit_stack = contextlib.AsyncExitStack
-
-    def _spy_exit_stack() -> contextlib.AsyncExitStack:
-        nonlocal exit_stack_calls
-        exit_stack_calls += 1
-        return real_exit_stack()
-
     cleanup_calls = 0
     real_cleanup = cast("Any", fastpath_mod).close_scope_upload_files
 
@@ -2373,7 +2365,6 @@ async def test_dispatch_handler_direct_skips_exit_stack_and_upload_cleanup_when_
         cleanup_calls += 1
         await real_cleanup(scope)
 
-    monkeypatch.setattr(fastpath_mod, "contextlib", SimpleNamespace(AsyncExitStack=_spy_exit_stack))
     monkeypatch.setattr(fastpath_mod, "close_scope_upload_files", _spy_cleanup)
 
     async def noop_receive() -> dict[str, Any]:
@@ -2400,7 +2391,7 @@ async def test_dispatch_handler_direct_skips_exit_stack_and_upload_cleanup_when_
     assert res is not None
     assert res[0] == 200
     assert decode_json(res[2]) == {"direct": "ok"}
-    assert exit_stack_calls == 0
+    assert not hasattr(fastpath_mod, "contextlib")
     assert cleanup_calls == 0
 
     closed_uploads = 0
@@ -2419,3 +2410,456 @@ async def test_dispatch_handler_direct_skips_exit_stack_and_upload_cleanup_when_
     assert res_with_upload[0] == 200
     assert cleanup_calls == 1
     assert closed_uploads == 1
+
+
+@pytest.mark.parametrize(
+    ("needs_request_context", "dep_context", "dep_registry", "expected_events", "expects_error"),
+    [
+        pytest.param(False, "ctx-app", object(), [], False, id="skip-when-not-needed"),
+        pytest.param(True, None, None, ["enter:None", "exit"], False, id="enter-with-none-context-no-registry"),
+        pytest.param(True, "ctx-v3", object(), ["enter:ctx-v3", "exit"], False, id="enter-with-app-context"),
+        pytest.param(True, None, object(), [], True, id="raise-when-lifespan-not-running"),
+    ],
+)
+async def test_fastpath_v3_request_di_context_lifecycle(
+    needs_request_context: bool,
+    dep_context: Any,
+    dep_registry: Any,
+    expected_events: list[str],
+    expects_error: bool,
+) -> None:
+    """dispatch_handler_direct honors needs_request_context and dependency_registry lifespan rules."""
+    resp_mod = pytest.importorskip("litestar.response.base")
+    di_events: list[str] = []
+
+    setup = SimpleNamespace(
+        needs_request_context=needs_request_context,
+        fn_has_dependencies_to_resolve=False,
+        guards_take_dependencies=False,
+        connection_seed_keys=(),
+    )
+
+    class _ReqStub:
+        def __init__(self, scope: Any, receive: Any, send: Any) -> None:
+            _ = (scope, receive, send)
+
+    class _V3RouteHandler:
+        _injection_setup = setup
+
+        @contextlib.asynccontextmanager
+        async def _create_di_request_context(self, app_context: Any, scope: Any) -> Any:
+            _ = scope
+            di_events.append(f"enter:{app_context}")
+            try:
+                yield
+            finally:
+                di_events.append("exit")
+
+        async def _call_handler_function(self, request: Any, seeds: Any, handler_context: Any) -> Any:
+            _ = (request, seeds, handler_context)
+            return resp_mod.ASGIResponse(status_code=200, body=b"ok", media_type="text/plain")
+
+    handler = _V3RouteHandler()
+    entry = ExtractedRoute(
+        handler_id=101,
+        method="GET",
+        path_template="/v3-di",
+        matchit_path="/v3-di",
+        route=None,
+        route_handler=handler,
+        injection_setup=setup,
+        param_types={},
+    )
+    app_stub = SimpleNamespace(
+        request_class=_ReqStub,
+        dependency_context=dep_context,
+        dependency_registry=dep_registry,
+    )
+    compiled = compile_fastpath_routes(app_stub, router_table=RouterTable({101: entry}))[101]
+    assert compiled.has_injection_setup is needs_request_context
+    assert compiled.is_litestar_v3 is True
+    assert compiled.call_handler_takes_v3_args is True
+    assert compiled.injection_setup is setup
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/v3-di",
+        "headers": [],
+        "state": {},
+        "app": app_stub,
+        "litestar_app": app_stub,
+    }
+    if expects_error:
+        with pytest.raises(RuntimeError, match="the lifespan of the app is not running"):
+            await dispatch_handler_direct(compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send)
+    else:
+        res = await dispatch_handler_direct(compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send)
+        assert res is not None
+        assert res[0] == 200
+        assert res[2] == b"ok"
+    assert di_events == expected_events
+
+
+@pytest.mark.parametrize(
+    (
+        "fn_has_deps",
+        "guards_take_deps",
+        "has_guards",
+        "handler_guards",
+        "should_raise",
+        "expected_ctx_entered",
+        "expected_auth_calls",
+    ),
+    [
+        pytest.param(False, False, False, (), False, False, 0, id="no-handler-ctx-no-guards"),
+        pytest.param(True, False, True, (object(),), False, True, 0, id="handler-ctx-no-double-authorize"),
+        pytest.param(False, True, True, (), False, True, 1, id="guards-take-deps-empty-handler-guards"),
+        pytest.param(True, False, False, (), True, True, 0, id="resets-context-on-exception"),
+    ],
+)
+async def test_fastpath_v3_handler_invocation_seeds_context_guards_and_reset(
+    monkeypatch: pytest.MonkeyPatch,
+    fn_has_deps: bool,
+    guards_take_deps: bool,
+    has_guards: bool,
+    handler_guards: tuple[Any, ...],
+    should_raise: bool,
+    expected_ctx_entered: bool,
+    expected_auth_calls: int,
+) -> None:
+    """v3 _call_handler_function receives seeds and handler_context, avoids double authorize, and resets Empty."""
+    resp_mod = pytest.importorskip("litestar.response.base")
+    types_mod = pytest.importorskip("litestar.types")
+    litestar_empty = types_mod.Empty
+    events: list[str] = []
+    captured: dict[str, Any] = {}
+
+    class _V3ScopeState:
+        __slots__ = ("body", "handler_dependency_context")
+
+        def __init__(self) -> None:
+            self.body: Any = litestar_empty
+            self.handler_dependency_context: Any = litestar_empty
+
+        @classmethod
+        def from_scope(cls, target_scope: dict[str, Any]) -> "_V3ScopeState":
+            state = target_scope.setdefault("state", {})
+            existing = state.get("_ls_connection_state")
+            if existing is None:
+                existing = cls()
+                state["_ls_connection_state"] = existing
+            return cast("_V3ScopeState", existing)
+
+    monkeypatch.setattr(fastpath_mod, "_CACHED_SCOPE_STATE", _V3ScopeState)
+
+    setup = SimpleNamespace(
+        needs_request_context=False,
+        fn_has_dependencies_to_resolve=fn_has_deps,
+        guards_take_dependencies=guards_take_deps,
+        connection_seed_keys=("conn_key",),
+    )
+
+    class _ReqStub:
+        def __init__(self, scope: Any, receive: Any, send: Any) -> None:
+            _ = (receive, send)
+            self.scope = scope
+
+    class _V3Handler:
+        _injection_setup = setup
+        guards = handler_guards
+
+        async def authorize_connection(self, connection: Any) -> None:
+            _ = connection
+            events.append("authorize")
+
+        async def _validate_guard_request_parameters(self, request: Any) -> dict[Any, Any]:
+            _ = request
+            return {"guard_param": 7}
+
+        @contextlib.asynccontextmanager
+        async def _create_di_handler_context(self, request: Any, seeds: dict[Any, Any]) -> Any:
+            _ = (request, seeds)
+            events.append("handler_ctx_enter")
+            _V3ScopeState.from_scope(request.scope).handler_dependency_context = "active-handler-ctx"
+            try:
+                yield "ctx-token"
+            finally:
+                events.append("handler_ctx_exit")
+
+        async def _call_handler_function(
+            self,
+            request: Any,
+            seeds: dict[Any, Any],
+            handler_context: Any,
+        ) -> Any:
+            captured["request"] = request
+            captured["seeds"] = dict(seeds)
+            captured["handler_context"] = handler_context
+            if should_raise:
+                raise ValueError("boom")
+            return resp_mod.ASGIResponse(status_code=200, body=b"v3-invoked", media_type="text/plain")
+
+    handler = _V3Handler()
+    compiled = CompiledRoute(
+        handler_id=202,
+        method="GET",
+        path_template="/v3-invoke",
+        route=None,
+        route_handler=handler,
+        kwargs_model=None,
+        request_class=_ReqStub,
+        has_guards=has_guards,
+        has_middleware=False,
+        has_before_send=False,
+        after_response=None,
+        handler_owns_get_response=False,
+        handler_owns_call_handler=True,
+        has_injection_setup=False,
+        injection_setup=setup,
+        is_litestar_v3=True,
+        call_handler_takes_v3_args=True,
+    )
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/v3-invoke",
+        "headers": [],
+        "state": {},
+    }
+    conn_state = preseed_scope_body(scope, b"")
+    conn_state.handler_dependency_context = "stale-ctx"
+
+    if should_raise:
+        with pytest.raises(ValueError, match="boom"):
+            await dispatch_handler_direct(compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send)
+    else:
+        res = await dispatch_handler_direct(compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send)
+        assert res is not None
+        assert res[2] == b"v3-invoked"
+
+    req = captured["request"]
+    assert captured["seeds"] == {"guard_param": 7, "conn_key": req}
+    assert captured["handler_context"] == ("ctx-token" if expected_ctx_entered else None)
+    assert events.count("authorize") == expected_auth_calls
+    if expected_ctx_entered:
+        assert "handler_ctx_enter" in events
+        assert "handler_ctx_exit" in events
+        if expected_auth_calls:
+            assert events.index("handler_ctx_enter") < events.index("authorize")
+    else:
+        assert "handler_ctx_enter" not in events
+    assert conn_state.handler_dependency_context is litestar_empty
+
+
+async def test_fastpath_v2_call_handler_function_contract() -> None:
+    """v2 _call_handler_function(request=request) compiles as non-v3 and authorizes once."""
+    resp_mod = pytest.importorskip("litestar.response.base")
+    events: list[str] = []
+
+    class _ReqStub:
+        def __init__(self, scope: Any, receive: Any, send: Any) -> None:
+            _ = (scope, receive, send)
+
+    class _V2Handler:
+        guards = (object(),)
+
+        async def authorize_connection(self, connection: Any) -> None:
+            _ = connection
+            events.append("authorize")
+
+        async def _call_handler_function(self, *, request: Any) -> Any:
+            _ = request
+            events.append("call_v2")
+            return resp_mod.ASGIResponse(status_code=200, body=b"v2-ok", media_type="text/plain")
+
+    handler = _V2Handler()
+    entry = ExtractedRoute(
+        handler_id=303,
+        method="GET",
+        path_template="/v2-call",
+        matchit_path="/v2-call",
+        route=None,
+        route_handler=handler,
+        param_types={},
+    )
+    app_stub = SimpleNamespace(request_class=_ReqStub)
+    compiled = compile_fastpath_routes(app_stub, router_table=RouterTable({303: entry}))[303]
+    assert compiled.is_litestar_v3 is False
+    assert compiled.call_handler_takes_v3_args is False
+    assert compiled.has_injection_setup is False
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/v2-call",
+        "headers": [],
+        "state": {},
+    }
+    res = await dispatch_handler_direct(compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send)
+    assert res is not None
+    assert res[2] == b"v2-ok"
+    assert events == ["authorize", "call_v2"]
+
+
+@pytest.mark.parametrize(
+    ("is_v3", "path_template", "param_types", "param_name", "marker_kind", "expect_plan", "expected_body_param"),
+    [
+        pytest.param(
+            True, "/items/{item_id:int}", {"item_id": "int"}, "item_id", "plain_int", False, None, id="v3-unmarked-path"
+        ),
+        pytest.param(
+            True,
+            "/items/{item_id:int}",
+            {"item_id": "int"},
+            "item_id",
+            "from_query",
+            False,
+            None,
+            id="v3-query-marked-path",
+        ),
+        pytest.param(
+            True, "/items/{item_id:int}", {"item_id": "int"}, "item_id", "from_path", True, None, id="v3-from-path"
+        ),
+        pytest.param(
+            False, "/items/{item_id:int}", {"item_id": "int"}, "item_id", "plain_int", True, None, id="v2-unmarked-path"
+        ),
+        pytest.param(
+            True, "/submit", {}, "payload", "body_kwarg_default", True, "payload", id="v3-body-kwarg-default-payload"
+        ),
+        pytest.param(
+            True, "/submit", {}, "payload", "body_kwarg_json_str", True, "payload", id="v3-body-kwarg-json-str-payload"
+        ),
+        pytest.param(True, "/submit", {}, "payload", "json_body", True, "payload", id="v3-json-body-payload"),
+        pytest.param(True, "/submit", {}, "payload", "request_body", True, "payload", id="v3-request-body-payload"),
+        pytest.param(True, "/submit", {}, "payload", "msgpack_body", False, None, id="v3-msgpack-payload"),
+        pytest.param(True, "/submit", {}, "data", "msgpack_body", False, None, id="v3-msgpack-data"),
+        pytest.param(True, "/submit", {}, "payload", "multipart_body", False, None, id="v3-multipart-payload"),
+        pytest.param(True, "/submit", {}, "payload", "urlencoded_body", False, None, id="v3-urlencoded-payload"),
+        pytest.param(True, "/submit", {}, "payload", "raw_body", False, None, id="v3-raw-body-payload"),
+        pytest.param(True, "/submit", {}, "data", "raw_body", False, None, id="v3-raw-body-data"),
+        pytest.param(True, "/submit", {}, "payload", "skip_json_body", False, None, id="v3-skip-validation-json-body"),
+        pytest.param(
+            True,
+            "/items/{item_id:int}",
+            {"item_id": "int"},
+            "item_id",
+            "skip_from_path",
+            False,
+            None,
+            id="v3-skip-validation-from-path",
+        ),
+        pytest.param(True, "/search", {}, "limit", "skip_from_query", False, None, id="v3-skip-validation-from-query"),
+        pytest.param(True, "/search", {}, "data", "plain_int", True, None, id="v3-unmarked-data-is-query"),
+        pytest.param(False, "/submit", {}, "data", "plain_int", True, "data", id="v2-unmarked-data-is-body"),
+        pytest.param(
+            True, "/submit", {}, "payload", "body_kwarg_constrained", False, None, id="v3-body-kwarg-constrained"
+        ),
+    ],
+)
+def test_litestar_direct_plan_v3_and_v2_parameter_markers(
+    is_v3: bool,
+    path_template: str,
+    param_types: dict[str, str],
+    param_name: str,
+    marker_kind: str,
+    expect_plan: bool,
+    expected_body_param: str | None,
+) -> None:
+    """compile_direct_signature_plan enforces v3 explicit path markers, JSON body aliases, RawBody, and SkipValidation."""
+    params_mod = pytest.importorskip("litestar.params")
+    marker_map: dict[str, Any] = {
+        "plain_int": int,
+        "from_path": params_mod.FromPath[int],
+        "from_query": params_mod.FromQuery[int],
+        "body_kwarg_default": Annotated[CreateOrderPayload, params_mod.BodyKwarg()],
+        "body_kwarg_json_str": Annotated[CreateOrderPayload, params_mod.BodyKwarg(media_type="application/json")],
+        "body_kwarg_constrained": Annotated[CreateOrderPayload, params_mod.BodyKwarg(description="custom")],
+        "json_body": params_mod.JSONBody[CreateOrderPayload],
+        "request_body": params_mod.RequestBody[CreateOrderPayload],
+        "msgpack_body": params_mod.MsgPackBody[CreateOrderPayload],
+        "multipart_body": params_mod.MultipartBody[CreateOrderPayload],
+        "urlencoded_body": params_mod.URLEncodedBody[CreateOrderPayload],
+        "raw_body": params_mod.RawBody,
+        "skip_json_body": params_mod.SkipValidation[params_mod.JSONBody[CreateOrderPayload]],
+        "skip_from_path": params_mod.SkipValidation[params_mod.FromPath[int]],
+        "skip_from_query": params_mod.SkipValidation[params_mod.FromQuery[int]],
+    }
+    ann = marker_map[marker_kind]
+
+    async def dynamic_handler(**kwargs: Any) -> dict[str, Any]:
+        return {"ok": bool(kwargs)}
+
+    cast("Any", dynamic_handler).__signature__ = inspect.Signature(
+        parameters=[inspect.Parameter(param_name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=ann)],
+        return_annotation=dict[str, Any],
+    )
+    dynamic_handler.__annotations__ = {param_name: ann, "return": dict[str, Any]}
+
+    handler_ns = SimpleNamespace(
+        fn=dynamic_handler,
+        status_code=200,
+        media_type="application/json",
+        dependencies=None,
+        dto=None,
+        return_dto=None,
+        response_headers=None,
+        response_cookies=None,
+        type_encoders=None,
+        type_decoders=None,
+        etag=None,
+        cache_control=None,
+        background=None,
+        response_class=None,
+    )
+    entry = ExtractedRoute(
+        handler_id=505,
+        method="POST" if expected_body_param else "GET",
+        path_template=path_template,
+        matchit_path=path_template,
+        route=None,
+        route_handler=handler_ns,
+        param_types=param_types,
+    )
+    compiled = CompiledRoute(
+        handler_id=505,
+        method=entry.method,
+        path_template=path_template,
+        route=None,
+        route_handler=handler_ns,
+        kwargs_model=None,
+        request_class=None,
+        has_guards=False,
+        has_middleware=False,
+        has_before_send=False,
+        after_response=None,
+        handler_owns_get_response=False,
+        is_litestar_v3=is_v3,
+    )
+    plan = compile_direct_signature_plan(entry, compiled)
+    if expect_plan:
+        assert plan is not None
+        assert plan.body_param == expected_body_param
+        if param_name in param_types:
+            assert plan.path_param_names == (param_name,)
+    else:
+        assert plan is None

@@ -2,6 +2,7 @@
 
 from typing import TYPE_CHECKING
 
+from vertebra.di.core import register_param_extractor, register_skip_validation_marker
 from vertebra.framework.params._layers import (
     LayerParameters,
     apply_layer_parameters,
@@ -33,6 +34,7 @@ from vertebra.framework.params.markers import (
     RequestBody,
     SkipValidation,
     URLEncodedBody,
+    _SkipValidation,
 )
 from vertebra.framework.params.request import RequestParams, compile_request_params
 from vertebra.utils.module_loader import lazy_exports
@@ -80,3 +82,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __getattr__, __dir__ = lazy_exports(__name__, __all__, _LAZY_EXPORTS)
+
+register_param_extractor(extract_param_declaration)
+register_skip_validation_marker(_SkipValidation)

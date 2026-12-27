@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from vertebra.framework.di import DIContext
+from vertebra.di import DIContext
 from vertebra.framework.queues.background import QueuedBackgroundTask
 from vertebra.framework.queues.base import (
     DeadLetterEntry,
@@ -31,7 +31,7 @@ from vertebra.utils.module_loader import import_string
 if TYPE_CHECKING:
     import asyncio
 
-    from vertebra.framework.di import DIRegistry
+    from vertebra.di import DIRegistry
     from vertebra.framework.queues.base import QueueBackend
     from vertebra.framework.queues.scheduler import CronScheduler
     from vertebra.framework.queues.task import Task
