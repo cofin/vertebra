@@ -31,6 +31,7 @@ __all__ = (
     "DeadLetterEntry",
     "EnvelopeOutcome",
     "JobCancelledError",
+    "MaintenanceSweepResult",
     "NonRetryableError",
     "QueueBackend",
     "QueueBackendSettings",
@@ -63,6 +64,7 @@ __all__ = (
     "job_cancelled",
     "make_claim_id",
     "non_retryable",
+    "resolve_queue_retry_policy",
     "task",
 )
 
@@ -202,6 +204,19 @@ class CronSchedule(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
     timezone: str = "UTC"
 
 
+class MaintenanceSweepResult(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Summary emitted after a periodic worker maintenance sweep."""
+
+    kind: Literal["reap_stale", "purge_terminal"]
+    """Sweep category (`"reap_stale"` or `"purge_terminal"`)."""
+    count: int = 0
+    """Number of tasks reaped or purged during the sweep."""
+    queue: str | None = None
+    """Optional queue scope of the sweep, or ``None`` for cross-queue sweeps."""
+    duration_seconds: float = 0.0
+    """Wall-clock sweep duration in seconds."""
+
+
 class TaskDef(msgspec.Struct, frozen=True, kw_only=True):
     """Registered background task definition bound to a worker execution lane."""
 
@@ -221,6 +236,8 @@ class TaskDef(msgspec.Struct, frozen=True, kw_only=True):
     interval_seconds: float | None = None
     initial_delay_seconds: float = 0.0
     jitter_seconds: float = 0.0
+    explicit_retry_policy: bool = False
+    explicit_max_retries: bool = False
 
 
 class TaskEnvelope(msgspec.Struct, frozen=True, kw_only=True, array_like=True):
@@ -242,6 +259,7 @@ class TaskEnvelope(msgspec.Struct, frozen=True, kw_only=True, array_like=True):
     queue: str | None = None
     expires_at: float | None = None
     metadata: dict[str, Any] = msgspec.field(default_factory=dict)
+    retry_policy: TaskRetryPolicy | None = None
 
 
 class DeadLetterEntry(msgspec.Struct, frozen=True, kw_only=True, array_like=True):
@@ -391,6 +409,21 @@ class QueueBackendSettings(msgspec.Struct, frozen=True):
     on_drain: Callable[[], Awaitable[None] | None] | None = None
     """Optional sync or async callback invoked once when a worker begins lame-duck drain."""
 
+    heartbeat_miss_threshold: int = 2
+    """Consecutive missed heartbeats required before cancelling an in-flight task (clamped to >= 1)."""
+
+    retry_policy: TaskRetryPolicy | None = None
+    """Optional queue-wide default retry policy applied when neither the call nor task specifies one."""
+
+    retry_backoff: float | TaskRetryPolicy | None = None
+    """Optional queue-wide default initial backoff seconds or retry policy."""
+
+    error_sanitizer: Callable[[BaseException, TaskEnvelope], str] | None = None
+    """Optional callable sanitizing task failure messages before logging and persistence."""
+
+    on_maintenance_complete: Callable[[MaintenanceSweepResult], Awaitable[None] | None] | None = None
+    """Optional sync or async callback invoked after periodic stale-reap or terminal-purge sweeps."""
+
     capacity: int | None = None
     """Optional ring and record slot capacity for shared-memory queue backends."""
 
@@ -399,6 +432,18 @@ class QueueBackendSettings(msgspec.Struct, frozen=True):
 
     spill_dir: str | None = None
     """Optional directory path for oversized shared-memory payload spill files."""
+
+    def __post_init__(self) -> None:
+        """Clamp heartbeat_miss_threshold to at least one and validate numeric retry_backoff."""
+        if self.heartbeat_miss_threshold < 1:
+            msgspec.structs.force_setattr(self, "heartbeat_miss_threshold", 1)
+        raw_backoff: Any = self.retry_backoff
+        if isinstance(raw_backoff, bool):
+            msg = "retry_backoff must be a non-negative float, TaskRetryPolicy, or None"
+            raise ValueError(msg)
+        if isinstance(raw_backoff, (int, float)) and raw_backoff < 0:
+            msg = f"retry_backoff must be non-negative, got {raw_backoff!r}"
+            raise ValueError(msg)
 
     @property
     def backend_url(self) -> str:
@@ -422,8 +467,54 @@ class QueueConfig(msgspec.Struct, frozen=True, kw_only=True):
     stream_prefix: str = "vtb:queue"
     dlq_max_len: int = 10_000
     lease_ttl_seconds: float = 30.0
+    heartbeat_miss_threshold: int = 2
+    """Consecutive missed heartbeats required before cancelling an in-flight task (clamped to >= 1)."""
+    retry_policy: TaskRetryPolicy | None = None
+    """Optional queue-wide default retry policy applied when neither the call nor task specifies one."""
+    retry_backoff: float | TaskRetryPolicy | None = None
+    """Optional queue-wide default initial backoff seconds or retry policy."""
+    error_sanitizer: Callable[[BaseException, TaskEnvelope], str] | None = None
+    """Optional callable sanitizing task failure messages before logging and persistence."""
     on_drain: Callable[[], Awaitable[None] | None] | None = None
     """Optional sync or async callback invoked once when a worker begins lame-duck drain."""
+    on_maintenance_complete: Callable[[MaintenanceSweepResult], Awaitable[None] | None] | None = None
+    """Optional sync or async callback invoked after periodic stale-reap or terminal-purge sweeps."""
+
+    def __post_init__(self) -> None:
+        """Clamp heartbeat_miss_threshold to at least one and validate numeric retry_backoff."""
+        if self.heartbeat_miss_threshold < 1:
+            msgspec.structs.force_setattr(self, "heartbeat_miss_threshold", 1)
+        raw_backoff: Any = self.retry_backoff
+        if isinstance(raw_backoff, bool):
+            msg = "retry_backoff must be a non-negative float, TaskRetryPolicy, or None"
+            raise ValueError(msg)
+        if isinstance(raw_backoff, (int, float)) and raw_backoff < 0:
+            msg = f"retry_backoff must be non-negative, got {raw_backoff!r}"
+            raise ValueError(msg)
+
+
+def resolve_queue_retry_policy(config: QueueConfig | QueueBackendSettings) -> TaskRetryPolicy | None:
+    """Resolve the effective queue-level default ``TaskRetryPolicy`` from ``retry_policy`` and ``retry_backoff``."""
+    base_policy: TaskRetryPolicy | None = config.retry_policy
+    backoff: Any = config.retry_backoff
+    if base_policy is not None:
+        if isinstance(backoff, (int, float)) and not isinstance(backoff, bool):
+            initial = max(0.0, float(backoff))
+            return msgspec.structs.replace(
+                base_policy,
+                initial_backoff_seconds=initial,
+                max_backoff_seconds=max(base_policy.max_backoff_seconds, initial),
+            )
+        return base_policy
+    if isinstance(backoff, TaskRetryPolicy):
+        return backoff
+    if isinstance(backoff, (int, float)) and not isinstance(backoff, bool):
+        initial = max(0.0, float(backoff))
+        return TaskRetryPolicy(
+            initial_backoff_seconds=initial,
+            max_backoff_seconds=max(60.0, initial),
+        )
+    return None
 
 
 @runtime_checkable

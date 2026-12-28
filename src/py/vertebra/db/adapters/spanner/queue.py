@@ -446,7 +446,9 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
     def _plan_heartbeat_batch(
         self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
     ) -> list[tuple[str, Any]]:
-        locked_until = time.time() + float(lease_seconds)
+        now_s = time.time()
+        locked_until = now_s + float(lease_seconds)
+        heartbeat_at_ms = int(now_s * 1000)
         is_pg = self._is_pg
         return [
             _build_heartbeat_dml(
@@ -455,6 +457,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
                 task_id=jid,
                 worker_id=worker_id,
                 locked_until=locked_until,
+                heartbeat_at_ms=heartbeat_at_ms,
                 is_pg=is_pg,
             )
             for jid in job_ids
@@ -494,11 +497,13 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
         )
 
     def _renew_claims_sql(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> SqlStatement:
+        now_s = time.time()
         return _build_renew_claims_dml(
             self._table_name,
-            task_ids=list(job_ids),
+            task_ids=sorted(normalize_job_ids(job_ids)),
             worker_id=worker_id,
-            locked_until=time.time() + float(lease_seconds),
+            locked_until=now_s + float(lease_seconds),
+            heartbeat_at_ms=int(now_s * 1000),
             is_pg=self._is_pg,
         )
 
@@ -858,12 +863,13 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
 
     def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
         """Extend visibility leases for active ``(job_ids, worker_id)`` claims."""
-        if not job_ids:
+        ids = sorted(normalize_job_ids(job_ids))
+        if not ids:
             return 0
         return int(
             sum(
                 self._driver.execute_batch_dml(
-                    self._plan_heartbeat_batch(job_ids, worker_id=worker_id, lease_seconds=lease_seconds)
+                    self._plan_heartbeat_batch(ids, worker_id=worker_id, lease_seconds=lease_seconds)
                 )
             )
         )
@@ -874,7 +880,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
 
     def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
         """Renew leases for ``job_ids`` owned by ``worker_id`` and return renewed, missed, and cancel-requested IDs."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return QueueHeartbeatResult()
 
@@ -957,21 +963,23 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
 
     def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
         """Update ``heartbeat_at_ms`` for active claimed jobs and return updated count."""
+        ids = sorted(normalize_job_ids(job_ids))
         return (
             int(
                 sum(
                     self._driver.execute_batch_dml(
-                        self._plan_touch_heartbeat_batch(job_ids, heartbeat_at_ms=heartbeat_at_ms)
+                        self._plan_touch_heartbeat_batch(ids, heartbeat_at_ms=heartbeat_at_ms)
                     )
                 )
             )
-            if job_ids
+            if ids
             else 0
         )
 
     def null_heartbeats(self, job_ids: Sequence[str]) -> int:
         """Clear ``heartbeat_at_ms`` for the given ``job_ids`` and return updated count."""
-        return int(sum(self._driver.execute_batch_dml(self._plan_null_heartbeat_batch(job_ids)))) if job_ids else 0
+        ids = sorted(normalize_job_ids(job_ids))
+        return int(sum(self._driver.execute_batch_dml(self._plan_null_heartbeat_batch(ids)))) if ids else 0
 
     def expire_overdue(self, *, now_ms: int, limit: int | None = None) -> int:
         """Mark overdue jobs with ``expires_at_ms <= now_ms`` as expired up to ``limit``."""
@@ -1273,10 +1281,11 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
 
     async def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
         """Extend visibility leases asynchronously for active ``(job_ids, worker_id)`` claims."""
-        if not job_ids:
+        ids = sorted(normalize_job_ids(job_ids))
+        if not ids:
             return 0
         counts = await self._driver.execute_batch_dml(
-            self._plan_heartbeat_batch(job_ids, worker_id=worker_id, lease_seconds=lease_seconds)
+            self._plan_heartbeat_batch(ids, worker_id=worker_id, lease_seconds=lease_seconds)
         )
         return int(sum(counts))
 
@@ -1288,7 +1297,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
         self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
     ) -> QueueHeartbeatResult:
         """Renew leases asynchronously for ``job_ids`` owned by ``worker_id`` and report cancel requests."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return QueueHeartbeatResult()
 
@@ -1371,21 +1380,23 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
 
     async def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
         """Update ``heartbeat_at_ms`` asynchronously for active claimed jobs and return updated count."""
-        if not job_ids:
+        ids = sorted(normalize_job_ids(job_ids))
+        if not ids:
             return 0
         return int(
             sum(
                 await self._driver.execute_batch_dml(
-                    self._plan_touch_heartbeat_batch(job_ids, heartbeat_at_ms=heartbeat_at_ms)
+                    self._plan_touch_heartbeat_batch(ids, heartbeat_at_ms=heartbeat_at_ms)
                 )
             )
         )
 
     async def null_heartbeats(self, job_ids: Sequence[str]) -> int:
         """Clear ``heartbeat_at_ms`` asynchronously for the given ``job_ids`` and return updated count."""
-        if not job_ids:
+        ids = sorted(normalize_job_ids(job_ids))
+        if not ids:
             return 0
-        return int(sum(await self._driver.execute_batch_dml(self._plan_null_heartbeat_batch(job_ids))))
+        return int(sum(await self._driver.execute_batch_dml(self._plan_null_heartbeat_batch(ids))))
 
     async def expire_overdue(self, *, now_ms: int, limit: int | None = None) -> int:
         """Mark overdue jobs with ``expires_at_ms <= now_ms`` as expired asynchronously."""

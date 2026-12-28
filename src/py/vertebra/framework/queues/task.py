@@ -236,6 +236,8 @@ class Task[**P, T]:
         "_expires_at",
         "_fn",
         "_idempotency_key",
+        "_retries_override",
+        "_retry_policy_override",
         "_schedule",
         "_scheduled_at",
         "_signature",
@@ -251,6 +253,8 @@ class Task[**P, T]:
         expires_at: float | None = None,
         idempotency_key: str | None = None,
         bound_service: "QueueService | None" = None,
+        retry_policy_override: TaskRetryPolicy | None = None,
+        retries_override: int | None = None,
     ) -> None:
         self._definition = definition
         self._fn = definition.fn
@@ -260,6 +264,8 @@ class Task[**P, T]:
         self._expires_at = expires_at
         self._idempotency_key = idempotency_key
         self._bound_service = bound_service
+        self._retry_policy_override = retry_policy_override
+        self._retries_override = retries_override
         self._signature = inspect.signature(definition.fn)
         self.__wrapped__ = definition.fn
         self.__name__ = getattr(definition.fn, "__name__", definition.name)
@@ -424,8 +430,15 @@ class Task[**P, T]:
         """Return an immutable clone of this task with per-call enqueue or execution overrides."""
         cur = self._definition
         new_retry_policy = cur.retry_policy if retry_policy is _UNSET else retry_policy
+        new_retry_policy_override = self._retry_policy_override if retry_policy is _UNSET else retry_policy
+        new_retries_override = self._retries_override
+        new_explicit_retry_policy = cur.explicit_retry_policy or (retry_policy is not _UNSET)
+        new_explicit_max_retries = cur.explicit_max_retries or (retries is not _UNSET and retries is not None)
         if retries is not _UNSET and retries is not None:
             new_retry_policy = msgspec.structs.replace(new_retry_policy, max_retries=retries)
+            new_retries_override = retries
+            if new_retry_policy_override is not None:
+                new_retry_policy_override = msgspec.structs.replace(new_retry_policy_override, max_retries=retries)
 
         new_expires_in = cur.expires_in if expires_in is _UNSET else _to_seconds(expires_in)
         new_key = cur.key if key is _UNSET else key
@@ -441,6 +454,8 @@ class Task[**P, T]:
             unique_by=cur.unique_by if unique_by is _UNSET else unique_by,
             unique_until=cur.unique_until if unique_until is _UNSET else unique_until,
             sync_to_thread=cur.sync_to_thread if sync_to_thread is _UNSET else sync_to_thread,
+            explicit_retry_policy=new_explicit_retry_policy,
+            explicit_max_retries=new_explicit_max_retries,
         )
 
         new_delay = self._delay_seconds if delay_seconds is _UNSET else delay_seconds
@@ -471,6 +486,8 @@ class Task[**P, T]:
             expires_at=new_expires_at,
             idempotency_key=new_idem,
             bound_service=new_service,
+            retry_policy_override=new_retry_policy_override,
+            retries_override=new_retries_override,
         )
 
     async def enqueue(self, *args: Any, **kwargs: Any) -> TaskResult[T]:
@@ -535,10 +552,15 @@ class Task[**P, T]:
             "lane": self._definition.lane,
             "queue": self._definition.queue,
             "priority": self._definition.priority,
-            "retries": self._definition.retry_policy.max_retries,
             "unique_by": self._definition.unique_by,
             "unique_until": self._definition.unique_until,
         }
+        if self._retry_policy_override is not None:
+            opts["retry_policy"] = self._retry_policy_override
+        if self._retries_override is not None:
+            opts["retries"] = self._retries_override
+        elif self._definition.explicit_retry_policy or self._definition.explicit_max_retries:
+            opts["retries"] = self._definition.retry_policy.max_retries
         if self._delay_seconds is not None:
             opts["delay_seconds"] = self._delay_seconds
         if self._scheduled_at is not None:
@@ -676,6 +698,8 @@ def task(
     elif callable(fn_or_name):
         direct_fn = fn_or_name
 
+    has_explicit_retry_policy = retry_policy is not None or retry is not None
+    has_explicit_max_retries = retries is not None
     base_retry = retry_policy or retry or TaskRetryPolicy()
     if retries is not None:
         base_retry = msgspec.structs.replace(base_retry, max_retries=retries)
@@ -723,6 +747,8 @@ def task(
             interval_seconds=effective_interval,
             initial_delay_seconds=effective_initial_delay,
             jitter_seconds=effective_jitter,
+            explicit_retry_policy=has_explicit_retry_policy,
+            explicit_max_retries=has_explicit_max_retries,
         )
         wrapped: Task[Any, Any] = Task(definition, schedule=schedule_cfg)
         with _TASK_REGISTRY_LOCK:

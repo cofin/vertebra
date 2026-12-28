@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import msgspec
 
-from vertebra.framework.queues.base import QUEUE_SERVICE_STATE_KEY, JobCancelledError
+from vertebra.framework.queues.base import (
+    QUEUE_SERVICE_STATE_KEY,
+    JobCancelledError,
+    MaintenanceSweepResult,
+)
 from vertebra.telemetry.otel import SpanData, SpanExporter, TraceContext
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
@@ -102,6 +106,8 @@ class WorkerRunner:
         "_drain_hooks_done",
         "_envelope_tasks",
         "_heartbeat_interval_seconds",
+        "_heartbeat_miss_threshold",
+        "_heartbeat_misses",
         "_heartbeat_stop",
         "_heartbeat_task",
         "_in_flight",
@@ -113,6 +119,7 @@ class WorkerRunner:
         "_last_scheduler_tick_at",
         "_metrics",
         "_on_drain",
+        "_on_maintenance_complete",
         "_purge_interval_seconds",
         "_queue_service",
         "_reap_interval_seconds",
@@ -135,12 +142,14 @@ class WorkerRunner:
         di_registry: "DIRegistry | None" = None,
         app_di_context: "DIContext | None" = None,
         heartbeat_interval_seconds: float = 10.0,
+        heartbeat_miss_threshold: int | None = None,
         reap_interval_seconds: float = 60.0,
         scheduler_tick_interval_seconds: float = 1.0,
         purge_interval_seconds: float | None = None,
         terminal_retention_seconds: float | None = None,
         cancel_on_claim_loss: bool = True,
         on_drain: "Callable[[], Awaitable[None] | None] | None" = None,
+        on_maintenance_complete: "Callable[[MaintenanceSweepResult], Awaitable[None] | None] | None" = None,
     ) -> None:
         self._lanes: dict[str, LaneConfig] = {lane.queue_name: lane for lane in lanes}
         self._lane_counters: dict[str, itertools.count[int]] = {lane.queue_name: itertools.count(1) for lane in lanes}
@@ -161,6 +170,13 @@ class WorkerRunner:
         self._di_registry = di_registry
         self._app_di_context = app_di_context
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
+        if heartbeat_miss_threshold is not None:
+            self._heartbeat_miss_threshold = max(1, int(heartbeat_miss_threshold))
+        elif queue_service is not None and hasattr(queue_service.config, "heartbeat_miss_threshold"):
+            self._heartbeat_miss_threshold = max(1, int(queue_service.config.heartbeat_miss_threshold))
+        else:
+            self._heartbeat_miss_threshold = 2
+        self._heartbeat_misses: dict[str, int] = {}
         self._reap_interval_seconds = max(0.0, reap_interval_seconds)
         self._last_reap_at: float = 0.0
         self._scheduler_tick_interval_seconds = max(0.001, scheduler_tick_interval_seconds)
@@ -173,6 +189,10 @@ class WorkerRunner:
         if resolved_on_drain is None and queue_service is not None:
             resolved_on_drain = queue_service.config.on_drain
         self._on_drain = resolved_on_drain
+        resolved_on_maintenance = on_maintenance_complete
+        if resolved_on_maintenance is None and queue_service is not None:
+            resolved_on_maintenance = getattr(queue_service.config, "on_maintenance_complete", None)
+        self._on_maintenance_complete = resolved_on_maintenance
         self._metrics: dict[str, LaneMetrics] = {
             lane.queue_name: LaneMetrics(queue_name=lane.queue_name) for lane in lanes
         }
@@ -218,6 +238,11 @@ class WorkerRunner:
         return self._heartbeat_interval_seconds
 
     @property
+    def heartbeat_miss_threshold(self) -> int:
+        """Return the consecutive missed heartbeat count required before cancelling a task."""
+        return self._heartbeat_miss_threshold
+
+    @property
     def reap_interval_seconds(self) -> float:
         """Return the interval in seconds between stale-lease reap maintenance sweeps."""
         return self._reap_interval_seconds
@@ -246,6 +271,11 @@ class WorkerRunner:
     def on_drain(self) -> "Callable[[], Awaitable[None] | None] | None":
         """Return the configured drain callback, if any."""
         return self._on_drain
+
+    @property
+    def on_maintenance_complete(self) -> "Callable[[MaintenanceSweepResult], Awaitable[None] | None] | None":
+        """Return the configured maintenance sweep completion callback, if any."""
+        return self._on_maintenance_complete
 
     def submit(
         self,
@@ -801,7 +831,7 @@ class WorkerRunner:
         if store_hb is None and backend_hb is None:
             return
         lease_seconds = self._heartbeat_interval_seconds * 3
-        task_ids = [task_id for task_id, _ in snapshot]
+        task_ids = sorted(task_id for task_id, _ in snapshot)
         heartbeat = store_hb if store_hb is not None else backend_hb
         assert heartbeat is not None
         if store_hb is not None or _resolve_heartbeat_mode(heartbeat) == "task_ids":
@@ -853,19 +883,54 @@ class WorkerRunner:
         task_id: str,
         exec_task: asyncio.Task[Any],
     ) -> None:
-        """Cancel a specific active task when its claim is lost or cancellation is requested."""
+        """Cancel a specific active task after consecutive missed heartbeats or explicit cancel request."""
         if not self._cancel_on_claim_loss or self._queue_service is None or exec_task.done():
             return
         active = self._active_heartbeats.get(task_id)
         if active is None or active[1] is not exec_task:
             return
         signal_kind, cancel_reason = _detect_heartbeat_claim_loss(result, task_id)
-        if signal_kind == "claim_lost":
-            self._queue_service.mark_task_claim_lost(task_id, reason=cancel_reason)
-            exec_task.cancel()
-        elif signal_kind == "cancel_requested":
+        if signal_kind == "ok":
+            touched = getattr(result, "touched_job_ids", None)
+            if touched is None or task_id in touched:
+                self._heartbeat_misses.pop(task_id, None)
+            return
+        if signal_kind == "locked":
+            return
+        if signal_kind == "cancel_requested":
+            self._heartbeat_misses.pop(task_id, None)
             self._queue_service.mark_task_cancelled(task_id, reason=cancel_reason)
             exec_task.cancel()
+            return
+        misses = self._heartbeat_misses.get(task_id, 0) + 1
+        self._heartbeat_misses[task_id] = misses
+        if misses >= self._heartbeat_miss_threshold:
+            self._heartbeat_misses.pop(task_id, None)
+            self._queue_service.mark_task_claim_lost(task_id, reason=cancel_reason)
+            exec_task.cancel()
+        else:
+            log.warning(
+                "Heartbeat missed for task %s (%d/%d before cancellation)",
+                task_id,
+                misses,
+                self._heartbeat_miss_threshold,
+            )
+
+    async def _invoke_maintenance_hook(self, result: MaintenanceSweepResult) -> None:
+        """Invoke the optional post-maintenance callback, logging failures instead of raising."""
+        hook = self._on_maintenance_complete
+        if hook is None:
+            return
+        try:
+            outcome = hook(result)
+            if inspect.isawaitable(outcome):
+                await outcome
+        except Exception:
+            log.warning(
+                "WorkerRunner on_maintenance_complete callback failed for %s",
+                result.kind,
+                exc_info=True,
+            )
 
     async def _maybe_reap_stale(self, *, force: bool = False) -> int:
         """Run store.reap_stale() at most once per reap_interval_seconds maintenance window."""
@@ -880,12 +945,21 @@ class WorkerRunner:
             self._last_reap_at = now
             return 0
         self._last_reap_at = now
-        with contextlib.suppress(Exception):
+        started = time.monotonic()
+        try:
             res = cast("_ReapStaleFn", store.reap_stale)()
-            if inspect.isawaitable(res):
-                return int(await res)
-            return int(res)
-        return 0
+            reaped = int(await res) if inspect.isawaitable(res) else int(res)
+        except Exception:
+            log.warning("WorkerRunner stale lease reap sweep failed", exc_info=True)
+            return 0
+        await self._invoke_maintenance_hook(
+            MaintenanceSweepResult(
+                kind="reap_stale",
+                count=reaped,
+                duration_seconds=time.monotonic() - started,
+            )
+        )
+        return reaped
 
     async def _maybe_purge_terminal(self, *, force: bool = False) -> int:
         """Run ``QueueService.purge_terminal()`` at most once per ``purge_interval_seconds`` window."""
@@ -895,11 +969,22 @@ class WorkerRunner:
         if not force and self._last_purge_at > 0.0 and (now - self._last_purge_at) < self._purge_interval_seconds:
             return 0
         self._last_purge_at = now
-        with contextlib.suppress(Exception):
-            return await self._queue_service.purge_terminal(
+        started = time.monotonic()
+        try:
+            purged = await self._queue_service.purge_terminal(
                 older_than_seconds=self._terminal_retention_seconds,
             )
-        return 0
+        except Exception:
+            log.warning("WorkerRunner terminal purge sweep failed", exc_info=True)
+            return 0
+        await self._invoke_maintenance_hook(
+            MaintenanceSweepResult(
+                kind="purge_terminal",
+                count=purged,
+                duration_seconds=time.monotonic() - started,
+            )
+        )
+        return purged
 
     async def _process_envelope_guarded(
         self,
@@ -970,36 +1055,46 @@ class WorkerRunner:
                 active_entry = self._active_heartbeats.get(env.task_id)
                 if active_entry is not None and active_entry[1] is current_task:
                     self._active_heartbeats.pop(env.task_id, None)
+                    self._heartbeat_misses.pop(env.task_id, None)
                 if not self._active_heartbeats and self._heartbeat_stop is not None:
                     self._heartbeat_stop.set()
             if track_metric:
-                self._adjust_in_flight_metric(resolved_key, -1)
+                try:
+                    self._adjust_in_flight_metric(resolved_key, -1)
+                except Exception:
+                    log.warning("Failed to adjust in-flight metric during task teardown", exc_info=True)
             end_nano = time.time_ns()
-            TraceContext.reset_current(token)
+            try:
+                TraceContext.reset_current(token)
+            except Exception:
+                log.warning("Failed to reset TraceContext during task teardown", exc_info=True)
             if self._span_exporter is not None:
-                backend_scheme = self._queue_service.config.backend_url.split("://")[0]
-                attrs: dict[str, Any] = {
-                    "messaging.system": backend_scheme,
-                    "messaging.destination.name": resolved_key,
-                    "messaging.message.id": env.task_id,
-                    "messaging.operation": "process",
-                    "messaging.worker.lane": env.lane,
-                    "messaging.message.attempt": env.attempt,
-                    "status": status,
-                }
-                if err_str:
-                    attrs["error.message"] = err_str
-                span = SpanData(
-                    name=f"messaging.process {env.task_name}",
-                    trace_id=active_trace.trace_id,
-                    span_id=active_trace.span_id,
-                    parent_span_id=parent_ctx.span_id if parent_ctx else None,
-                    start_ns=start_nano,
-                    duration_ns=end_nano - start_nano,
-                    status_code=500 if status == "error" else 200,
-                    attributes=attrs,
-                )
-                self._span_exporter.record_span(span)
+                try:
+                    backend_scheme = self._queue_service.config.backend_url.split("://")[0]
+                    attrs: dict[str, Any] = {
+                        "messaging.system": backend_scheme,
+                        "messaging.destination.name": resolved_key,
+                        "messaging.message.id": env.task_id,
+                        "messaging.operation": "process",
+                        "messaging.worker.lane": env.lane,
+                        "messaging.message.attempt": env.attempt,
+                        "status": status,
+                    }
+                    if err_str:
+                        attrs["error.message"] = err_str
+                    span = SpanData(
+                        name=f"messaging.process {env.task_name}",
+                        trace_id=active_trace.trace_id,
+                        span_id=active_trace.span_id,
+                        parent_span_id=parent_ctx.span_id if parent_ctx else None,
+                        start_ns=start_nano,
+                        duration_ns=end_nano - start_nano,
+                        status_code=500 if status == "error" else 200,
+                        attributes=attrs,
+                    )
+                    self._span_exporter.record_span(span)
+                except Exception:
+                    log.warning("Failed to record telemetry span during task teardown", exc_info=True)
 
         return processed_count
 
@@ -1078,7 +1173,7 @@ def _invoke_backend_heartbeat(
 def _detect_heartbeat_claim_loss(
     result: Any,
     task_id: str,
-) -> tuple[Literal["ok", "claim_lost", "cancel_requested"], str]:
+) -> tuple[Literal["ok", "locked", "claim_lost", "cancel_requested"], str]:
     if isinstance(result, bool):
         return ("ok", "") if result else ("claim_lost", "Worker lost visibility claim")
     if isinstance(result, int):
@@ -1086,6 +1181,9 @@ def _detect_heartbeat_claim_loss(
     missed = getattr(result, "missed_job_ids", None)
     if missed is not None and task_id in missed:
         return "claim_lost", "Worker lost visibility claim"
+    locked = getattr(result, "locked_job_ids", None)
+    if locked is not None and task_id in locked:
+        return "locked", ""
     cancelled = getattr(result, "cancel_requested_job_ids", None)
     if cancelled is not None and task_id in cancelled:
         return "cancel_requested", "Cancellation requested by backend"

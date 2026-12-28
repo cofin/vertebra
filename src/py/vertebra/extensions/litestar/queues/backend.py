@@ -7,7 +7,7 @@ import logging
 import os
 import threading
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, cast, runtime_checkable
 from uuid import UUID, uuid4
 
 import msgspec
@@ -151,7 +151,14 @@ class StoreQueueBackendConfig(msgspec.Struct, frozen=True):
 class StoreQueueBackend(BaseQueueBackend):
     """Engine-neutral queue backend adapting any AsyncQueueStore and notification source."""
 
-    __slots__ = ("_claim_id", "_notification_source", "_store", "_terminal_ttl", "_wakeup_subscribed")
+    __slots__ = (
+        "_claim_id",
+        "_cleared_execution_refs",
+        "_notification_source",
+        "_store",
+        "_terminal_ttl",
+        "_wakeup_subscribed",
+    )
 
     def __init__(
         self,
@@ -176,6 +183,7 @@ class StoreQueueBackend(BaseQueueBackend):
         self._terminal_ttl = terminal_ttl
         self._wakeup_subscribed = False
         self._claim_id = f"worker:{os.getpid()}:{uuid4().hex[:8]}"
+        self._cleared_execution_refs: dict[str, str] = {}
 
     @property
     def claim_id(self) -> str:
@@ -290,7 +298,7 @@ class StoreQueueBackend(BaseQueueBackend):
         entry = await self._store.get_entry(target_id)
         if entry is None:
             return None
-        record = _entry_to_record(entry, store_status="claimed")
+        record = self._entry_to_record(entry, store_status="claimed")
         if record.worker_id is None:
             record.worker_id = worker_id
         return record
@@ -319,7 +327,7 @@ class StoreQueueBackend(BaseQueueBackend):
         entries = await self._store.claim(
             queues=target_queues, limit=limit, worker_id=self._claim_id, lease_seconds=30.0
         )
-        return [_entry_to_record(e, store_status="claimed") for e in entries]
+        return [self._entry_to_record(e, store_status="claimed") for e in entries]
 
     async def claim_task(
         self,
@@ -329,20 +337,28 @@ class StoreQueueBackend(BaseQueueBackend):
         expected_execution_ref: str | None = None,
     ) -> QueuedTaskRecord | None:
         """Claim a due task directly or release unrelated jobs from a batch claim."""
-        _ = expected_execution_ref
         target_id = str(task_id)
         expected_attempt = expected_retry_count + 1 if expected_retry_count is not None else None
+        existing: QueueEntry | None = None
+        if expected_execution_ref is not None:
+            existing = await self._store.get_entry(target_id)
+            if existing is None or (expected_attempt is not None and existing.attempt != expected_attempt):
+                return None
+            existing_status = await self._get_entry_status(target_id)
+            if self._entry_to_record(existing, store_status=existing_status).execution_ref != expected_execution_ref:
+                return None
         if isinstance(self._store, _ClaimJobStore):
             claimed_entry = await self._store.claim_job(
                 target_id, worker_id=self._claim_id, lease_seconds=30.0, expected_attempt=expected_attempt
             )
-            return _entry_to_record(claimed_entry, store_status="claimed") if claimed_entry is not None else None
+            return self._entry_to_record(claimed_entry, store_status="claimed") if claimed_entry is not None else None
 
         if not isinstance(self._store, AsyncQueueReleaseCapable):
             msg = "Targeted claims require a queue store with claim_job() or release() to preserve unrelated jobs"
             raise ImproperConfigurationError(msg)
 
-        existing = await self._store.get_entry(target_id)
+        if existing is None:
+            existing = await self._store.get_entry(target_id)
         if existing is None or (expected_attempt is not None and existing.attempt != expected_attempt):
             return None
         if existing.scheduled_at_ms is not None and existing.scheduled_at_ms > _now_ms():
@@ -360,7 +376,7 @@ class StoreQueueBackend(BaseQueueBackend):
                 matched = entry
             else:
                 await self._store.release(entry.job_id, attempt=entry.attempt, worker_id=self._claim_id)
-        return _entry_to_record(matched, store_status="claimed") if matched is not None else None
+        return self._entry_to_record(matched, store_status="claimed") if matched is not None else None
 
     async def claim_next(
         self,
@@ -387,7 +403,7 @@ class StoreQueueBackend(BaseQueueBackend):
             if existing is None:
                 return None
             existing_status = await self._get_entry_status(target_id)
-            existing_record = _entry_to_record(existing, store_status=existing_status)
+            existing_record = self._entry_to_record(existing, store_status=existing_status)
             if existing_record.status != "running" or existing_record.execution_ref != expected_execution_ref:
                 return None
         attempt = await self._resolve_attempt(target_id, expected_retry_count)
@@ -396,7 +412,7 @@ class StoreQueueBackend(BaseQueueBackend):
         entry = await self._store.get_entry(target_id)
         if entry is None:
             return None
-        record = _entry_to_record(entry, store_status="completed")
+        record = self._entry_to_record(entry, store_status="completed")
         if record.result is None and result is not None:
             record.result = result
         return record
@@ -415,18 +431,20 @@ class StoreQueueBackend(BaseQueueBackend):
         clear_execution_ref: bool = False,
     ) -> QueuedTaskRecord | None:
         """Record a failed task execution and schedule retry or immediate dead-lettering."""
-        _ = queued_at, clear_execution_ref
+        _ = queued_at
         target_id = str(task_id)
-        if expected_status == "unclaimed" or expected_execution_ref is not None:
+        existing_execution_ref: str | None = None
+        if expected_status == "unclaimed" or expected_execution_ref is not None or clear_execution_ref:
             existing = await self._store.get_entry(target_id)
             if existing is None:
                 return None
             existing_status = await self._get_entry_status(target_id)
-            existing_record = _entry_to_record(existing, store_status=existing_status)
+            existing_record = self._entry_to_record(existing, store_status=existing_status)
+            existing_execution_ref = existing_record.execution_ref
             if expected_status == "unclaimed":
                 if existing_record.status not in {"pending", "scheduled"}:
                     return None
-            elif existing_record.status != "running":
+            elif expected_execution_ref is not None and existing_record.status != "running":
                 return None
             if expected_execution_ref is not None and existing_record.execution_ref != expected_execution_ref:
                 return None
@@ -442,7 +460,19 @@ class StoreQueueBackend(BaseQueueBackend):
         nacked = await self._store.nack(
             target_id, attempt=attempt, error=str(error or "Task execution failed"), retry_delay_s=delay_s
         )
-        return await self.get_task(task_id) if nacked else None
+        if not nacked:
+            return None
+        updated = await self.get_task(task_id)
+        if (
+            clear_execution_ref
+            and retry
+            and existing_execution_ref is not None
+            and updated is not None
+            and updated.status in {"pending", "scheduled"}
+        ):
+            self._cleared_execution_refs[target_id] = existing_execution_ref
+            updated.execution_ref = None
+        return updated
 
     async def touch_heartbeats(
         self,
@@ -450,16 +480,17 @@ class StoreQueueBackend(BaseQueueBackend):
         *,
         worker_id: str | None = None,
     ) -> HeartbeatTouchResult:
-        """Extend visibility leases and heartbeat timestamps for in-flight tasks."""
+        """Extend visibility leases and heartbeat timestamps in sorted order via renew_claims when available."""
         if not touches:
             return HeartbeatTouchResult()
         now_ms = _now_ms()
         touched_ids: set[UUID] = set()
         missed_ids: set[UUID] = set()
-        by_worker: dict[str, list[str]] = {}
-        touched_job_ids: list[str] = []
-        for touch in touches:
+        by_worker: dict[str, list[HeartbeatTouch]] = {}
+        id_by_str: dict[str, UUID] = {}
+        for touch in sorted(touches, key=lambda item: str(item.task_id)):
             target_id = str(touch.task_id)
+            id_by_str[target_id] = touch.task_id
             entry = await self._store.get_entry(target_id)
             if entry is None or (
                 touch.expected_retry_count is not None and entry.attempt != touch.expected_retry_count + 1
@@ -470,13 +501,43 @@ class StoreQueueBackend(BaseQueueBackend):
             if store_status is not None and not _is_running_status(store_status):
                 missed_ids.add(touch.task_id)
                 continue
-            touched_ids.add(touch.task_id)
-            touched_job_ids.append(target_id)
-            by_worker.setdefault(entry.worker_id or worker_id or self._claim_id, []).append(target_id)
-        if touched_job_ids:
-            await self._store.touch_heartbeats(touched_job_ids, heartbeat_at_ms=now_ms)
-            for owner, job_ids in by_worker.items():
-                await self._store.heartbeat(job_ids, worker_id=owner, lease_seconds=30.0)
+            owner = entry.worker_id or worker_id or self._claim_id
+            by_worker.setdefault(owner, []).append(touch)
+
+        renew_fn: Any = getattr(self._store, "renew_claims", None)
+        for owner in sorted(by_worker):
+            job_ids = sorted(dict.fromkeys(str(item.task_id) for item in by_worker[owner]))
+            if callable(renew_fn):
+                renewal: Any = await cast("Any", renew_fn)(job_ids, worker_id=owner, lease_seconds=30.0)
+                confirmed: set[str] = set(getattr(renewal, "touched_job_ids", ()))
+                locked: set[str] = set(getattr(renewal, "locked_job_ids", ()))
+                missed: set[str] = set(getattr(renewal, "missed_job_ids", ()))
+                for jid in job_ids:
+                    uid = id_by_str[jid]
+                    if jid in confirmed or jid in locked:
+                        touched_ids.add(uid)
+                    elif jid in missed or jid not in confirmed:
+                        missed_ids.add(uid)
+                confirmed_sorted = sorted(jid for jid in job_ids if jid in confirmed)
+                if confirmed_sorted:
+                    await self._store.touch_heartbeats(confirmed_sorted, heartbeat_at_ms=now_ms)
+            else:
+                hb_count = int(await self._store.heartbeat(job_ids, worker_id=owner, lease_seconds=30.0))
+                if hb_count <= 0:
+                    for jid in job_ids:
+                        missed_ids.add(id_by_str[jid])
+                elif hb_count >= len(job_ids):
+                    await self._store.touch_heartbeats(job_ids, heartbeat_at_ms=now_ms)
+                    for jid in job_ids:
+                        touched_ids.add(id_by_str[jid])
+                else:
+                    for jid in job_ids:
+                        single = int(await self._store.heartbeat((jid,), worker_id=owner, lease_seconds=30.0))
+                        if single > 0:
+                            await self._store.touch_heartbeats((jid,), heartbeat_at_ms=now_ms)
+                            touched_ids.add(id_by_str[jid])
+                        else:
+                            missed_ids.add(id_by_str[jid])
         return HeartbeatTouchResult(touched_task_ids=touched_ids, missed_task_ids=missed_ids)
 
     async def null_heartbeats(
@@ -485,20 +546,21 @@ class StoreQueueBackend(BaseQueueBackend):
         *,
         expected_retry_count: int | None = None,
     ) -> None:
-        """Clear heartbeat timestamps for task IDs."""
+        """Clear heartbeat timestamps for task IDs in sorted order."""
         if not task_ids:
             return
+        ordered_ids = sorted(dict.fromkeys(str(tid) for tid in task_ids))
         if expected_retry_count is None:
-            await self._store.null_heartbeats([str(tid) for tid in task_ids])
+            await self._store.null_heartbeats(ordered_ids)
             return
         expected_attempt = expected_retry_count + 1
         matching_ids: list[str] = []
-        for tid in task_ids:
-            entry = await self._store.get_entry(str(tid))
+        for target_id in ordered_ids:
+            entry = await self._store.get_entry(target_id)
             if entry is not None and entry.attempt == expected_attempt:
                 matching_ids.append(entry.job_id)
         if matching_ids:
-            await self._store.null_heartbeats(matching_ids)
+            await self._store.null_heartbeats(sorted(matching_ids))
 
     async def requeue_stale_running(
         self,
@@ -506,9 +568,64 @@ class StoreQueueBackend(BaseQueueBackend):
         stale_after: timedelta = timedelta(seconds=300),
         limit: int | None = None,
     ) -> StaleTaskRecoveryResult:
-        """Reap abandoned in-flight claims back into ready status."""
-        _ = limit
-        return StaleTaskRecoveryResult(requeued=await self._store.reap_stale(lease_seconds=stale_after.total_seconds()))
+        """Reap abandoned in-flight claims back into ready status while honoring limit and clearing execution_ref."""
+        if limit is not None and limit <= 0:
+            return StaleTaskRecoveryResult()
+        now_ms = _now_ms()
+        cutoff_ms = now_ms - int(stale_after.total_seconds() * 1000)
+        fetch_limit = max(limit * 10, 1000) if limit is not None else 1000
+        claimed_entries = await self._list_all_store_entries(None, store_status="claimed", initial_limit=fetch_limit)
+        if limit is None:
+            refs_before = {
+                entry.job_id: rec.execution_ref
+                for entry in claimed_entries
+                if (rec := self._entry_to_record(entry, store_status="claimed")).execution_ref is not None
+            }
+            reaped = await self._store.reap_stale(lease_seconds=stale_after.total_seconds())
+            requeued_ids: list[UUID] = []
+            if reaped > 0 and refs_before:
+                for job_id, old_ref in refs_before.items():
+                    if await self._get_entry_status(job_id) == "ready":
+                        self._cleared_execution_refs[job_id] = old_ref
+                        requeued_ids.append(UUID(job_id))
+            return StaleTaskRecoveryResult(requeued=reaped, requeued_task_ids=requeued_ids)
+
+        stale_entries = [
+            entry
+            for entry in claimed_entries
+            if entry.lease_until_ms <= now_ms
+            or (entry.heartbeat_at_ms is not None and entry.heartbeat_at_ms < cutoff_ms)
+        ]
+        stale_entries.sort(key=lambda entry: (entry.heartbeat_at_ms or 0, entry.lease_until_ms, entry.job_id))
+        result = StaleTaskRecoveryResult()
+        for entry in stale_entries[:limit]:
+            rec = self._entry_to_record(entry, store_status="claimed")
+            if entry.attempt >= entry.max_attempts:
+                if await self._store.nack(
+                    entry.job_id,
+                    attempt=entry.attempt,
+                    error="Task heartbeat became stale",
+                    retry_delay_s=None,
+                    worker_id=entry.worker_id,
+                ):
+                    result.failed += 1
+                    result.failed_task_ids.append(UUID(entry.job_id))
+                else:
+                    result.skipped += 1
+            elif await self._store.nack(
+                entry.job_id,
+                attempt=entry.attempt,
+                error="Task heartbeat became stale",
+                retry_delay_s=0.0,
+                worker_id=entry.worker_id,
+            ):
+                if rec.execution_ref is not None:
+                    self._cleared_execution_refs[entry.job_id] = rec.execution_ref
+                result.requeued += 1
+                result.requeued_task_ids.append(UUID(entry.job_id))
+            else:
+                result.skipped += 1
+        return result
 
     async def expire_overdue(self, *, limit: int | None = None) -> list[QueuedTaskRecord]:
         """Transition overdue pending or scheduled records to expired."""
@@ -529,7 +646,7 @@ class StoreQueueBackend(BaseQueueBackend):
                 continue
             updated_status = await self._get_entry_status(candidate.job_id)
             if updated_status == "expired" or (updated_status is None and updated.completed_at_ms is not None):
-                expired_records.append(_entry_to_record(updated, store_status="expired"))
+                expired_records.append(self._entry_to_record(updated, store_status="expired"))
         return expired_records
 
     async def cleanup_terminal(self, before: datetime, *, limit: int | None = None) -> int:
@@ -547,7 +664,7 @@ class StoreQueueBackend(BaseQueueBackend):
             completed = await self._store.list_entries(entry.queue, status="completed", limit=100)
             if any(item.job_id == target_id for item in completed):
                 store_status = "completed"
-        return _entry_to_record(entry, store_status=store_status)
+        return self._entry_to_record(entry, store_status=store_status)
 
     async def get_tasks(self, task_ids: "Sequence[UUID]") -> list[QueuedTaskRecord]:
         """Retrieve multiple task records by UUID."""
@@ -569,7 +686,7 @@ class StoreQueueBackend(BaseQueueBackend):
             )
         if entry is None:
             return None
-        return _entry_to_record(entry, store_status=await self._get_entry_status(entry.job_id))
+        return self._entry_to_record(entry, store_status=await self._get_entry_status(entry.job_id))
 
     async def list_tasks(
         self,
@@ -597,7 +714,7 @@ class StoreQueueBackend(BaseQueueBackend):
         for store_status in store_statuses:
             entries = await self._list_all_store_entries(queue, store_status=store_status, initial_limit=initial_limit)
             for entry in entries:
-                record = _entry_to_record(entry, store_status=store_status)
+                record = self._entry_to_record(entry, store_status=store_status)
                 if record.id not in seen_ids and record_matches_filters(
                     record, statuses=status_set, queue=queue, task_name=task_name, key=key
                 ):
@@ -622,7 +739,7 @@ class StoreQueueBackend(BaseQueueBackend):
             store_status = await self._get_entry_status(target_id)
             if (
                 expected_execution_ref is not None
-                and _entry_to_record(entry, store_status=store_status).execution_ref != expected_execution_ref
+                and self._entry_to_record(entry, store_status=store_status).execution_ref != expected_execution_ref
             ):
                 return False
             if not include_running and (
@@ -655,7 +772,7 @@ class StoreQueueBackend(BaseQueueBackend):
         updated = await self._store.get_entry(target_id)
         if updated is None:
             return None
-        record = _entry_to_record(updated, store_status=await self._get_entry_status(target_id))
+        record = self._entry_to_record(updated, store_status=await self._get_entry_status(target_id))
         record.queued_at = _ensure_utc(queued_at)
         return record
 
@@ -674,7 +791,7 @@ class StoreQueueBackend(BaseQueueBackend):
             entries.extend(await self._store.list_entries(queue, status="claimed", limit=1000))
         cancelled = 0
         for entry in entries:
-            record = _entry_to_record(entry)
+            record = self._entry_to_record(entry)
             if record_matches_filters(
                 record, task_name=task_name, queue=queue, kwargs=kwargs, metadata=metadata
             ) and await self._store.cancel(entry.job_id):
@@ -693,7 +810,7 @@ class StoreQueueBackend(BaseQueueBackend):
             return []
         entries = await self._store.list_entries(queue, status="ready", limit=max(limit * 10, 100))
         return _filter_due_pending_records(
-            (_entry_to_record(entry, store_status="ready") for entry in entries),
+            (self._entry_to_record(entry, store_status="ready") for entry in entries),
             queue=queue,
             execution_backend=execution_backend,
             limit=limit,
@@ -711,18 +828,29 @@ class StoreQueueBackend(BaseQueueBackend):
             return []
         entries = await self._store.list_entries(queue=None, status="completed", limit=max(limit * 10, 1000))
         return _filter_completed_by_task(
-            (_entry_to_record(entry, store_status="completed") for entry in entries),
+            (self._entry_to_record(entry, store_status="completed") for entry in entries),
             task_name,
             since=since,
             limit=limit,
         )
 
     async def list_running_external(self, *, limit: int | None = None) -> list[QueuedTaskRecord]:
-        """List running tasks across all queues."""
-        entries = await self._store.list_entries(
-            queue=None, status="claimed", limit=limit if limit is not None else 1000
-        )
-        records = [_entry_to_record(entry, store_status="claimed") for entry in entries]
+        """List claimed tasks and pending or scheduled tasks carrying an external execution_ref."""
+        fetch_limit = max(limit * 10, 1000) if limit is not None else 1000
+        records: list[QueuedTaskRecord] = []
+        seen_ids: set[UUID] = set()
+        claimed_entries = await self._list_all_store_entries(None, store_status="claimed", initial_limit=fetch_limit)
+        for entry in claimed_entries:
+            rec = self._entry_to_record(entry, store_status="claimed")
+            if rec.id not in seen_ids:
+                seen_ids.add(rec.id)
+                records.append(rec)
+        ready_entries = await self._list_all_store_entries(None, store_status="ready", initial_limit=fetch_limit)
+        for entry in ready_entries:
+            rec = self._entry_to_record(entry, store_status="ready")
+            if rec.execution_ref is not None and rec.id not in seen_ids:
+                seen_ids.add(rec.id)
+                records.append(rec)
         return records[:limit] if limit is not None else records
 
     async def get_statistics(self, *, queue: str | None = None) -> QueueStatistics:
@@ -837,6 +965,16 @@ class StoreQueueBackend(BaseQueueBackend):
         if isinstance(self._store, _EntryStatusStore):
             return await self._store.get_entry_status(job_id)
         return None
+
+    def _entry_to_record(self, entry: QueueEntry, *, store_status: str | None = None) -> QueuedTaskRecord:
+        record = _entry_to_record(entry, store_status=store_status)
+        cleared_ref = self._cleared_execution_refs.get(entry.job_id)
+        if cleared_ref is not None:
+            if record.execution_ref == cleared_ref:
+                record.execution_ref = None
+            else:
+                self._cleared_execution_refs.pop(entry.job_id, None)
+        return record
 
 
 class DITaskDependencyProvider:

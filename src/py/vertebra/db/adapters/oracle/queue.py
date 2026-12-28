@@ -349,13 +349,15 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
         self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
     ) -> tuple[str, dict[str, Any]]:
         now_ms = self._now_ms()
-        in_clause = ", ".join(f":j{i}" for i in range(len(job_ids)))
-        params: dict[str, Any] = {f"j{i}": jid for i, jid in enumerate(job_ids)}
+        ordered_ids = sorted(dict.fromkeys(job_ids))
+        in_clause = ", ".join(f":j{i}" for i in range(len(ordered_ids)))
+        params: dict[str, Any] = {f"j{i}": jid for i, jid in enumerate(ordered_ids)}
         params["lease_until_ms"] = now_ms + int(lease_seconds * 1000)
         params["now_ms"] = now_ms
         params["worker_id"] = worker_id
         sql = (
-            f"UPDATE {self._table_name} SET lease_until_ms = :lease_until_ms, updated_at_ms = :now_ms "
+            f"UPDATE {self._table_name} SET lease_until_ms = :lease_until_ms, "
+            "heartbeat_at_ms = :now_ms, updated_at_ms = :now_ms "
             f"WHERE worker_id = :worker_id AND status = 'claimed' AND job_id IN ({in_clause})"
         )
         return sql, params
@@ -513,7 +515,7 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, BaseSyncSqlQueueStore):
 
     def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
         """Renew leases for (job_ids, worker_id) claims and report cancel-requested jobs in the same round trip."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return QueueHeartbeatResult()
         rows = self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
@@ -658,7 +660,7 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, BaseAsyncSqlQueueStore):
         self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
     ) -> QueueHeartbeatResult:
         """Renew leases for (job_ids, worker_id) claims and report cancel-requested jobs in the same round trip."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return QueueHeartbeatResult()
         rows = await self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))

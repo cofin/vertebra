@@ -95,6 +95,9 @@ class QueueHeartbeatResult(FrozenBaseStruct, frozen=True):
     touched_job_ids: frozenset[str] = msgspec.field(default_factory=frozenset)
     """Jobs whose lease was renewed."""
 
+    locked_job_ids: frozenset[str] = msgspec.field(default_factory=frozenset)
+    """Jobs still claimed by this worker that were temporarily row-locked and skipped."""
+
     missed_job_ids: frozenset[str] = msgspec.field(default_factory=frozenset)
     """Jobs that are no longer claimed by the worker."""
 

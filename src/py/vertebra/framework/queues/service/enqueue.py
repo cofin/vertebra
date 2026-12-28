@@ -16,8 +16,10 @@ from vertebra.framework.queues.base import (
     QueueConfig,
     TaskEnvelope,
     TaskLane,
+    TaskRetryPolicy,
     UniqueBy,
     UniqueUntil,
+    resolve_queue_retry_policy,
 )
 from vertebra.framework.queues.identity import arguments_identity, task_identity
 from vertebra.framework.queues.service import identity
@@ -125,9 +127,18 @@ def prepare_envelope(
     resolved_lane: TaskLane = options.get("lane") or tdef.lane
     resolved_queue: str | None = options["queue"] if options.get("queue") is not None else tdef.queue
     resolved_priority: int = int(options["priority"]) if options.get("priority") is not None else tdef.priority
-    resolved_retries: int = (
-        int(options["retries"]) if options.get("retries") is not None else tdef.retry_policy.max_retries
-    )
+    options_retry_policy: TaskRetryPolicy | None = options.get("retry_policy")
+    queue_retry_policy = resolve_queue_retry_policy(service._config)
+    if options.get("retries") is not None:
+        resolved_retries = int(options["retries"])
+    elif options_retry_policy is not None:
+        resolved_retries = options_retry_policy.max_retries
+    elif tdef.explicit_retry_policy or tdef.explicit_max_retries:
+        resolved_retries = tdef.retry_policy.max_retries
+    elif queue_retry_policy is not None:
+        resolved_retries = queue_retry_policy.max_retries
+    else:
+        resolved_retries = tdef.retry_policy.max_retries
 
     envelope = TaskEnvelope(
         task_id=uuid.uuid4().hex,
@@ -144,6 +155,7 @@ def prepare_envelope(
         priority=resolved_priority,
         queue=resolved_queue,
         expires_at=expires_at,
+        retry_policy=options_retry_policy,
     )
     return envelope, effective_unique_by, effective_unique_until
 

@@ -1,6 +1,7 @@
 """Unit tests for distributed queue workers, retry/DLQ lifecycle, cron scheduler, and Django tasks."""
 
 import asyncio
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterator, Sequence
@@ -9,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, cast
 
+import msgspec
 import pytest
 from litestar_queues import QueueConfig as LitestarQueueConfig
 from litestar_queues import QueueService as LitestarQueueService
@@ -40,12 +42,14 @@ from vertebra.framework.queues import (
     TASK_RELEASED,
     CronSchedule,
     JobCancelledError,
+    MaintenanceSweepResult,
     MemoryQueueBackend,
     NonRetryableError,
     PostgreSQLQueueBackend,
     QueueBackend,
     QueueBackendSettings,
     QueueConfig,
+    QueuePlugin,
     QueueService,
     SharedQueueBackend,
     TaskEnvelope,
@@ -1663,6 +1667,7 @@ async def test_worker_runner_lost_claim_fences_without_clobbering_reclaimed_or_c
         lanes=(LaneConfig(queue_name="io", concurrency=1),),
         queue_service=svc1,
         heartbeat_interval_seconds=0.05,
+        heartbeat_miss_threshold=1,
         reap_interval_seconds=60.0,
     )
     try:
@@ -1766,6 +1771,7 @@ async def test_worker_runner_lost_claim_heartbeat_shapes_fence_without_settling(
     runner = WorkerRunner(
         lanes=(LaneConfig(queue_name="io", concurrency=1),),
         queue_service=service,
+        heartbeat_miss_threshold=1,
     )
     try:
         env = await service.enqueue("cooperative_job")
@@ -2015,3 +2021,393 @@ async def test_fenced_unwind_skips_terminal_events_error_metrics_and_run_next_lo
     finally:
         await runner.stop()
         await service.close()
+
+
+@pytest.mark.parametrize(
+    ("configured_threshold", "expected_threshold"),
+    [
+        (None, 2),
+        (0, 1),
+        (-3, 1),
+        (3, 3),
+    ],
+)
+async def test_worker_runner_heartbeat_miss_threshold_and_locked_handling(
+    configured_threshold: int | None,
+    expected_threshold: int,
+) -> None:
+    """Consecutive heartbeat misses cancel only at threshold, reset on touched, and ignore locked rows."""
+    cfg = QueueConfig(
+        backend_url="memory://",
+        heartbeat_miss_threshold=2 if configured_threshold is None else configured_threshold,
+    )
+    assert cfg.heartbeat_miss_threshold == expected_threshold
+    service = QueueService(config=cfg)
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        queue_service=service,
+    )
+    assert runner.heartbeat_miss_threshold == expected_threshold
+
+    async def _sleep() -> None:
+        await asyncio.sleep(10.0)
+
+    exec_task = asyncio.create_task(_sleep())
+    try:
+        env = TaskEnvelope(task_id="hb-thr-1", task_name="t", lane="io")
+        runner._active_heartbeats[env.task_id] = (env, exec_task)
+        assert _detect_heartbeat_claim_loss(
+            QueueHeartbeatResult(locked_job_ids=frozenset({env.task_id})), env.task_id
+        ) == (
+            "locked",
+            "",
+        )
+
+        if expected_threshold > 1:
+            runner._apply_heartbeat_result(
+                QueueHeartbeatResult(missed_job_ids=frozenset({env.task_id})),
+                env.task_id,
+                exec_task,
+            )
+            assert not exec_task.cancelling()
+            runner._apply_heartbeat_result(
+                QueueHeartbeatResult(locked_job_ids=frozenset({env.task_id})),
+                env.task_id,
+                exec_task,
+            )
+            assert runner._heartbeat_misses[env.task_id] == 1
+            assert not exec_task.cancelling()
+            runner._apply_heartbeat_result(
+                QueueHeartbeatResult(touched_job_ids=frozenset({env.task_id})),
+                env.task_id,
+                exec_task,
+            )
+            assert env.task_id not in runner._heartbeat_misses
+
+        for _ in range(expected_threshold - 1):
+            runner._apply_heartbeat_result(
+                QueueHeartbeatResult(missed_job_ids=frozenset({env.task_id})),
+                env.task_id,
+                exec_task,
+            )
+            assert not exec_task.cancelling()
+
+        runner._apply_heartbeat_result(
+            QueueHeartbeatResult(missed_job_ids=frozenset({env.task_id})),
+            env.task_id,
+            exec_task,
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await exec_task
+
+        cancel_task = asyncio.create_task(_sleep())
+        env2 = TaskEnvelope(task_id="hb-thr-2", task_name="t", lane="io")
+        runner._active_heartbeats[env2.task_id] = (env2, cancel_task)
+        runner._apply_heartbeat_result(
+            QueueHeartbeatResult(cancel_requested_job_ids=frozenset({env2.task_id})),
+            env2.task_id,
+            cancel_task,
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await cancel_task
+    finally:
+        if not exec_task.done():
+            exec_task.cancel()
+            await asyncio.gather(exec_task, return_exceptions=True)
+        runner._active_heartbeats.clear()
+        await runner.stop()
+        await service.close()
+
+
+@pytest.mark.parametrize("failure_mode", ["runtime_error", "cancelled_error"])
+async def test_worker_runner_teardown_exception_preserves_primary_error(
+    failure_mode: Literal["runtime_error", "cancelled_error"],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Teardown errors in telemetry or metrics log warnings without replacing primary errors or cancellations."""
+    service = QueueService(QueueConfig(backend_url="memory://"))
+    started = asyncio.Event()
+
+    @task(lane="io", retry_policy=TaskRetryPolicy(max_retries=1, initial_backoff_seconds=0.0))
+    async def guarded_job() -> None:
+        started.set()
+        if failure_mode == "cancelled_error":
+            await asyncio.sleep(10.0)
+        msg = "primary failure"
+        raise RuntimeError(msg)
+
+    service.register(guarded_job)
+
+    class _ExplodingExporter(SpanExporter):
+        def record_span(self, span: Any) -> None:
+            _ = span
+            msg = "span sink offline"
+            raise OSError(msg)
+
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        queue_service=service,
+        span_exporter=_ExplodingExporter(),
+    )
+    try:
+        await service.enqueue("guarded_job")
+        claimed = (await service.backend.dequeue(["io"], batch_size=1))[0]
+        with caplog.at_level(logging.WARNING, logger="vertebra.framework.queues.runner"):
+            if failure_mode == "cancelled_error":
+                t = asyncio.create_task(runner._process_envelope_guarded(claimed, lane_key="io"))
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+                t.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await t
+            else:
+                with pytest.raises(RuntimeError, match="primary failure"):
+                    await runner._process_envelope_guarded(claimed, lane_key="io")
+        assert any("Failed to record telemetry span during task teardown" in rec.message for rec in caplog.records)
+    finally:
+        await runner.stop()
+        await service.close()
+
+
+@pytest.mark.parametrize(
+    ("config_kwargs", "task_explicit", "call_override", "expected_retries", "expected_delay"),
+    [
+        (
+            {"retry_policy": TaskRetryPolicy(max_retries=5, initial_backoff_seconds=4.0, jitter_ratio=0.0)},
+            None,
+            None,
+            5,
+            4.0,
+        ),
+        (
+            {"retry_backoff": 2.5},
+            None,
+            None,
+            3,
+            2.5,
+        ),
+        (
+            {"retry_policy": TaskRetryPolicy(max_retries=5, initial_backoff_seconds=4.0, jitter_ratio=0.0)},
+            TaskRetryPolicy(max_retries=4, initial_backoff_seconds=1.5, jitter_ratio=0.0),
+            None,
+            4,
+            1.5,
+        ),
+        (
+            {"retry_policy": TaskRetryPolicy(max_retries=5, initial_backoff_seconds=4.0, jitter_ratio=0.0)},
+            TaskRetryPolicy(max_retries=4, initial_backoff_seconds=1.5, jitter_ratio=0.0),
+            TaskRetryPolicy(max_retries=2, initial_backoff_seconds=0.25, jitter_ratio=0.0),
+            2,
+            0.25,
+        ),
+    ],
+)
+async def test_queue_retry_policy_precedence_and_envelope_wire_compat(
+    config_kwargs: dict[str, Any],
+    task_explicit: TaskRetryPolicy | None,
+    call_override: TaskRetryPolicy | None,
+    expected_retries: int,
+    expected_delay: float,
+) -> None:
+    """Retry policy resolves per-call > explicit @task > QueueConfig > default and keeps wire compatibility."""
+    with pytest.raises(ValueError, match="retry_backoff"):
+        QueueConfig(retry_backoff=-1.0)
+    with pytest.raises(ValueError, match="retry_backoff"):
+        QueueConfig(retry_backoff=cast("Any", True))
+
+    legacy_wire = msgspec.json.encode(
+        ["t1", "legacy", "io", [], {}, 1, 3, 0.0, None, None, None, None, 0, None, None, {}]
+    )
+    decoded_legacy = msgspec.json.decode(legacy_wire, type=TaskEnvelope)
+    assert decoded_legacy.retry_policy is None
+
+    cfg = QueueConfig(backend_url="memory://", **config_kwargs)
+    recorded_delays: list[float | None] = []
+
+    class _CapturingMemoryBackend(MemoryQueueBackend):
+        async def nack_with_status(
+            self,
+            envelope: TaskEnvelope,
+            *,
+            error: Exception | str,
+            delay_seconds: float | None = None,
+            send_to_dlq: bool = False,
+        ) -> tuple[bool, DeadLetterEntry | None]:
+            recorded_delays.append(delay_seconds)
+            return await super().nack_with_status(
+                envelope,
+                error=error,
+                delay_seconds=delay_seconds,
+                send_to_dlq=send_to_dlq,
+            )
+
+    service = QueueService(config=cfg, backend=_CapturingMemoryBackend(cfg))
+
+    @task(lane="io", retry_policy=task_explicit)
+    async def retry_target() -> None:
+        msg = "transient failure"
+        raise RuntimeError(msg)
+
+    service.register(retry_target)
+    try:
+        bound = retry_target.using(service=service)
+        if call_override is not None:
+            bound = bound.using(retry_policy=call_override)
+        result = await bound.enqueue()
+        claimed = (await service.backend.dequeue(["io"], batch_size=1))[0]
+        assert claimed.task_id == result.task_id
+        assert claimed.max_retries == expected_retries
+
+        with pytest.raises(RuntimeError, match="transient failure"):
+            await service.process_envelope(claimed)
+        assert recorded_delays and recorded_delays[0] is not None
+        if "retry_backoff" in config_kwargs and task_explicit is None and call_override is None:
+            assert expected_delay <= recorded_delays[0] <= expected_delay * 1.1 + 1e-6
+        else:
+            assert recorded_delays[0] == pytest.approx(expected_delay)
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("case", ["retry_default", "dlq_default", "non_retryable", "sanitized"])
+async def test_queue_failure_logging_exc_info_and_error_sanitizer(
+    case: Literal["retry_default", "dlq_default", "non_retryable", "sanitized"],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Failure logging emits WARNING/ERROR with exc_info control and error_sanitizer redacts sensitive text."""
+    sanitizer = (lambda exc, env: f"redacted({type(exc).__name__}:{env.task_name})") if case == "sanitized" else None
+    service = QueueService(QueueConfig(backend_url="memory://", error_sanitizer=sanitizer))
+
+    @task(
+        lane="io",
+        retry_policy=TaskRetryPolicy(
+            max_retries=2 if case in {"retry_default", "sanitized"} else 1,
+            initial_backoff_seconds=0.0,
+        ),
+    )
+    async def fail_job() -> None:
+        if case == "non_retryable":
+            msg = "bad input secret-token"
+            raise NonRetryableError(msg)
+        msg = "boom secret-token"
+        raise RuntimeError(msg)
+
+    service.register(fail_job)
+    try:
+        env = await service.enqueue("fail_job")
+        claimed = (await service.backend.dequeue(["io"], batch_size=1))[0]
+        with (
+            caplog.at_level(logging.WARNING, logger="vertebra.framework.queues"),
+            pytest.raises((NonRetryableError, RuntimeError)),
+        ):
+            await service.process_envelope(claimed)
+
+        records = [rec for rec in caplog.records if "fail_job" in rec.getMessage()]
+        assert len(records) == 1
+        rec = records[0]
+        if case == "retry_default":
+            assert rec.levelno == logging.WARNING
+            assert rec.exc_info is not None and rec.exc_info[0] is RuntimeError
+            assert getattr(rec, "queue_task_id", None) == env.task_id
+        elif case == "dlq_default":
+            assert rec.levelno == logging.ERROR
+            assert rec.exc_info is not None and rec.exc_info[0] is RuntimeError
+            assert getattr(rec, "queue_task_dead_lettered", False) is True
+        elif case == "non_retryable":
+            assert rec.levelno == logging.ERROR
+            assert rec.exc_info is None
+        else:
+            assert rec.levelno == logging.WARNING
+            assert rec.exc_info is None
+            assert "secret-token" not in rec.getMessage()
+            assert "redacted(RuntimeError:fail_job)" in rec.getMessage()
+            events = await service.list_events(env.task_id)
+            assert all("secret-token" not in str(evt.payload) for evt in events)
+            assert any("redacted(RuntimeError:fail_job)" in str(evt.payload) for evt in events)
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("hook_mode", ["sync", "async", "raising"])
+async def test_worker_runner_and_plugin_on_maintenance_complete_hook(
+    hook_mode: Literal["sync", "async", "raising"],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Maintenance sweeps invoke on_maintenance_complete via QueueConfig/QueuePlugin and log callback failures."""
+    seen: list[MaintenanceSweepResult] = []
+
+    def _sync_hook(res: MaintenanceSweepResult) -> None:
+        seen.append(res)
+
+    async def _async_hook(res: MaintenanceSweepResult) -> None:
+        seen.append(res)
+
+    def _raising_hook(res: MaintenanceSweepResult) -> None:
+        seen.append(res)
+        msg = "hook exploded"
+        raise RuntimeError(msg)
+
+    hook: Any = {"sync": _sync_hook, "async": _async_hook, "raising": _raising_hook}[hook_mode]
+
+    class _ReapStore:
+        async def reap_stale(self) -> int:
+            return 2
+
+    class _ReapBackend(MemoryQueueBackend):
+        @property
+        def store(self) -> Any:
+            return _ReapStore()
+
+    cfg = QueueConfig(backend_url="memory://", on_maintenance_complete=hook)
+    plugin = QueuePlugin(
+        queue_service=QueueService(config=cfg, backend=_ReapBackend(cfg)),
+        on_maintenance_complete=hook,
+        terminal_retention_seconds=60.0,
+        purge_interval_seconds=1.0,
+    )
+    assert plugin.on_maintenance_complete is hook
+    assert plugin.service.config.on_maintenance_complete is hook
+
+    plugin_from_cfg = QueuePlugin(config=QueueConfig(backend_url="memory://"), on_maintenance_complete=hook)
+    assert plugin_from_cfg.service.config.on_maintenance_complete is hook
+    await plugin_from_cfg.service.close()
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        queue_service=plugin.service,
+        reap_interval_seconds=0.0,
+        purge_interval_seconds=1.0,
+        terminal_retention_seconds=60.0,
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger="vertebra.framework.queues.runner"):
+            assert await runner._maybe_reap_stale(force=True) == 2
+            assert await runner._maybe_purge_terminal(force=True) == 0
+        assert [item.kind for item in seen] == ["reap_stale", "purge_terminal"]
+        assert seen[0].count == 2
+        assert seen[1].count == 0
+        if hook_mode == "raising":
+            assert sum(1 for rec in caplog.records if "on_maintenance_complete callback failed" in rec.message) == 2
+    finally:
+        await runner.stop()
+        await plugin.service.close()
+
+
+@pytest.mark.parametrize(
+    ("expr", "dt", "expected"),
+    [
+        ("0 9 * JAN MON", datetime(2026, 1, 5, 9, 0, tzinfo=UTC), True),
+        ("0 9 * JAN MON", datetime(2026, 2, 2, 9, 0, tzinfo=UTC), False),
+        ("30 14 * mar-may mon-fri", datetime(2026, 4, 15, 14, 30, tzinfo=UTC), True),
+        ("30 14 * mar-may mon-fri", datetime(2026, 4, 18, 14, 30, tzinfo=UTC), False),
+        ("0 0 * JAN,JUN,DEC SUN,SAT", datetime(2026, 6, 6, 0, 0, tzinfo=UTC), True),
+        ("0 0 * JAN/6 SUN", datetime(2026, 7, 5, 0, 0, tzinfo=UTC), True),
+    ],
+)
+def test_cron_expression_utc_tzdata_and_named_fields(expr: str, dt: datetime, expected: bool) -> None:
+    """CronExpression resolves UTC/Etc/UTC directly, suggests tzdata on missing zones, and parses month/weekday names."""
+    assert _get_zoneinfo("UTC") is UTC
+    assert _get_zoneinfo("Etc/UTC") is UTC
+    with pytest.raises(ValueError, match="tzdata"):
+        _get_zoneinfo("Mars/Olympus_Mons")
+
+    parsed = CronExpression.parse(expr)
+    assert parsed.matches(dt, "Etc/UTC") is expected

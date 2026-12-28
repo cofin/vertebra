@@ -800,3 +800,29 @@ async def test_oracle_queue_store_persists_and_decodes_metadata(mode: Literal["s
     null_entry = await settle(mode, plain_store.get_entry("ora-meta-2"))
     assert null_entry is not None
     assert null_entry.metadata == {}
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_queue_store_sorted_heartbeat_updates_heartbeat_at_ms(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify Oracle queue store sorts bulk heartbeat IDs and updates heartbeat_at_ms in heartbeat and renew_claims."""
+    if mode == "sync":
+        drv: Any = FakeSyncOracleDriver()
+        store: Any = SyncOracleQueueStore(drv, table_name="billing.jobs")
+    else:
+        drv = FakeAsyncOracleDriver()
+        store = AsyncOracleQueueStore(drv, table_name="billing.jobs")
+
+    await settle(mode, store.heartbeat(["ora-z", "ora-a", "ora-m"], worker_id="w-1", lease_seconds=30.0))
+    hb_sql, hb_params = drv.executed[-1]
+    assert "heartbeat_at_ms = :now_ms" in hb_sql
+    assert [hb_params["j0"], hb_params["j1"], hb_params["j2"]] == ["ora-a", "ora-m", "ora-z"]
+
+    drv.select_rows = [{"JOB_ID": "ora-a", "CANCEL_REQUESTED": 0}]
+    renewal = await settle(mode, store.renew_claims(["ora-z", "ora-a"], worker_id="w-1", lease_seconds=30.0))
+    renew_sql, renew_params = drv.executed[-1]
+    assert "heartbeat_at_ms = :now_ms" in renew_sql
+    assert [renew_params["j0"], renew_params["j1"]] == ["ora-a", "ora-z"]
+    assert renewal.touched_job_ids == frozenset({"ora-a"})
+    assert renewal.missed_job_ids == frozenset({"ora-z"})

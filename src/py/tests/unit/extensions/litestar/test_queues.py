@@ -1847,3 +1847,151 @@ def test_create_sqlspec_queue_config_forwards_016_options() -> None:
             sqlspec_config=primary_cfg,
             native_json_columns=cast("Any", b"metadata_json"),
         )
+
+
+async def test_shared_queue_backend_sorted_heartbeats_and_requeue_clears_execution_ref() -> None:
+    """Verify SharedQueueBackend sorts touch_heartbeats and clears execution_ref on stale requeue."""
+    ring_name = f"vertebra-lq-parity-{uuid4().hex[:12]}"
+    backend = SharedQueueBackend(ring_name=ring_name)
+    try:
+        r1 = await backend.enqueue("parity_job", queue="q", max_retries=2, execution_backend="cloud_run")
+        r2 = await backend.enqueue("parity_job", queue="q", max_retries=2)
+        reserved = await backend.reserve_scheduled_execution_ref(
+            r1.id,
+            "cloud_run",
+            "exec-stale-1",
+            expected_retry_count=0,
+            expected_execution_ref=None,
+        )
+        assert reserved is not None and reserved.execution_ref == "exec-stale-1"
+        claimed = await backend.claim_many(limit=2, queues=("q",))
+        assert len(claimed) == 2
+
+        touches = sorted([r1.id, r2.id], key=str, reverse=True)
+        hb_result = await backend.touch_heartbeats(
+            [HeartbeatTouch(task_id=tid, expected_retry_count=0) for tid in touches]
+        )
+        assert hb_result.touched_task_ids == {r1.id, r2.id}
+
+        recovery = await backend.requeue_stale_running(stale_after=timedelta(seconds=0))
+        assert recovery.requeued == 2
+        reloaded = await backend.get_task(r1.id)
+        assert reloaded is not None
+        assert reloaded.execution_ref is None
+    finally:
+        await backend.close()
+        SharedQueue.unlink(ring_name)
+
+
+async def test_store_queue_backend_renew_claims_limit_requeue_running_external_and_fencing() -> None:
+    """Verify StoreQueueBackend renew_claims locked classification, bounded requeue, external listing, and fencing."""
+
+    class _RenewAwareStore(InMemoryAsyncQueueStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.renew_calls: list[list[str]] = []
+            self.locked_ids: set[str] = set()
+
+        async def renew_claims(
+            self,
+            job_ids: Sequence[str],
+            *,
+            worker_id: str,
+            lease_seconds: float,
+        ) -> QueueHeartbeatResult:
+            _ = (worker_id, lease_seconds)
+            ids = list(job_ids)
+            self.renew_calls.append(ids)
+            touched = {jid for jid in ids if jid in self.claimed and jid not in self.locked_ids}
+            locked = {jid for jid in ids if jid in self.locked_ids}
+            missed = {jid for jid in ids if jid not in touched and jid not in locked}
+            return QueueHeartbeatResult(
+                touched_job_ids=frozenset(touched),
+                locked_job_ids=frozenset(locked),
+                missed_job_ids=frozenset(missed),
+            )
+
+    store = _RenewAwareStore()
+    backend = StoreQueueBackend(store=store)
+    r1 = await backend.enqueue("ext_task", queue="q", max_retries=2)
+    r2 = await backend.enqueue("ext_task", queue="q", max_retries=2)
+    r3 = await backend.enqueue("ext_task", queue="q", max_retries=2)
+
+    await backend.claim_task(r1.id)
+    await backend.claim_task(r2.id)
+    store.locked_ids.add(str(r2.id))
+    hb = await backend.touch_heartbeats(
+        [
+            HeartbeatTouch(task_id=r2.id, expected_retry_count=0),
+            HeartbeatTouch(task_id=r1.id, expected_retry_count=0),
+            HeartbeatTouch(task_id=r3.id, expected_retry_count=0),
+        ]
+    )
+    assert store.renew_calls[-1] == sorted([str(r1.id), str(r2.id)])
+    assert hb.touched_task_ids == {r1.id, r2.id}
+    assert hb.missed_task_ids == {r3.id}
+
+    payload_r3 = msgspec.json.decode(store.entries[str(r3.id)].payload)
+    payload_r3["execution_ref"] = "ext-ref-pending"
+    store.entries[str(r3.id)] = msgspec.structs.replace(
+        store.entries[str(r3.id)],
+        payload=msgspec.json.encode(payload_r3),
+    )
+    running_ext = await backend.list_running_external()
+    assert {rec.id for rec in running_ext} == {r1.id, r2.id, r3.id}
+
+    assert await backend.claim_task(r3.id, expected_execution_ref="wrong-ref") is None
+    claimed_r3 = await backend.claim_task(r3.id, expected_execution_ref="ext-ref-pending")
+    assert claimed_r3 is not None
+
+    assert await backend.fail_task(r3.id, error="boom", expected_execution_ref="wrong-ref") is None
+    failed_r3 = await backend.fail_task(
+        r3.id,
+        error="retryable",
+        retry=True,
+        expected_execution_ref="ext-ref-pending",
+        clear_execution_ref=True,
+    )
+    assert failed_r3 is not None and failed_r3.execution_ref is None
+    reloaded_r3 = await backend.get_task(r3.id)
+    assert reloaded_r3 is not None and reloaded_r3.execution_ref is None
+
+    for jid in (str(r1.id), str(r2.id)):
+        p = msgspec.json.decode(store.entries[jid].payload)
+        p["execution_ref"] = f"ref-{jid}"
+        store.entries[jid] = msgspec.structs.replace(
+            store.entries[jid],
+            payload=msgspec.json.encode(p),
+            lease_until_ms=1,
+            heartbeat_at_ms=1,
+        )
+    bounded = await backend.requeue_stale_running(stale_after=timedelta(seconds=1), limit=1)
+    assert bounded.requeued == 1
+    assert len(bounded.requeued_task_ids) == 1
+    requeued_rec = await backend.get_task(bounded.requeued_task_ids[0])
+    assert requeued_rec is not None and requeued_rec.execution_ref is None
+
+
+def test_create_sqlspec_queue_config_maintenance_coordination_and_native_uuid_id() -> None:
+    """Verify create_sqlspec_queue_config forwards maintenance_coordination and handles native_uuid_id."""
+    primary_cfg = _StubSQLSpecConfig()
+    cfg = create_sqlspec_queue_config(
+        sqlspec_config=primary_cfg,
+        maintenance_coordination="table",
+    )
+    assert isinstance(cfg.queue_backend, SQLSpecBackendConfig)
+    assert cfg.queue_backend.maintenance_coordination == "table"
+
+    with pytest.raises(QueueConfigurationError, match="advisory_lock"):
+        create_sqlspec_queue_config(
+            sqlspec_config=primary_cfg,
+            maintenance_coordination="advisory_lock",
+        )
+
+    if hasattr(SQLSpecBackendConfig, "native_uuid_id"):
+        cfg_uuid = create_sqlspec_queue_config(sqlspec_config=primary_cfg, native_uuid_id=True)
+        assert isinstance(cfg_uuid.queue_backend, SQLSpecBackendConfig)
+        assert cfg_uuid.queue_backend.native_uuid_id is True
+    else:
+        with pytest.raises(TypeError, match="native_uuid_id"):
+            create_sqlspec_queue_config(sqlspec_config=primary_cfg, native_uuid_id=True)

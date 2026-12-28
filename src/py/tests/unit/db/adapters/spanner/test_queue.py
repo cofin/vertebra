@@ -982,6 +982,7 @@ class _InMemorySpannerQueueWire:
                 locked_until = float(_p("locked_until", 1))
                 task_ids = {str(tid) for tid in _p("task_ids", 2)}
                 worker_id = str(_p("worker_id", 3))
+                heartbeat_at_ms = int(_p("heartbeat_at_ms", 4)) if "HEARTBEAT_AT_MS" in upper else None
                 returned: list[dict[str, Any]] = []
                 for job in jobs.values():
                     if (
@@ -990,6 +991,8 @@ class _InMemorySpannerQueueWire:
                         and job["status"] == "running"
                     ):
                         job["locked_until"] = locked_until
+                        if heartbeat_at_ms is not None:
+                            job["heartbeat_at_ms"] = heartbeat_at_ms
                         returned.append(
                             {
                                 "task_id": job["task_id"],
@@ -1001,9 +1004,12 @@ class _InMemorySpannerQueueWire:
             shard_id = int(_p("shard_id", 2))
             task_id = str(_p("task_id", 3))
             worker_id = str(_p("worker_id", 4))
+            heartbeat_at_ms = int(_p("heartbeat_at_ms", 5)) if "HEARTBEAT_AT_MS" in upper else None
             hb_job = jobs.get((shard_id, task_id))
             if hb_job is not None and hb_job["status"] == "running" and hb_job.get("consumer_name") == worker_id:
                 hb_job["locked_until"] = locked_until
+                if heartbeat_at_ms is not None:
+                    hb_job["heartbeat_at_ms"] = heartbeat_at_ms
                 return self._result_from_dicts([], row_count=1)
             return self._result_from_dicts([], row_count=0)
 
@@ -2077,5 +2083,68 @@ async def test_spanner_queue_stores_cancel_claimed_and_cancel_task_across_dialec
 
         assert await settle(mode, store.cancel_task("sp-cc-2", include_running=True)) is True
         assert wire.jobs[(store._shard_for("sp-cc-2"), "sp-cc-2")]["status"] == "cancelled"
+    finally:
+        await settle(mode, store.close() if mode == "sync" else store.aclose())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
+async def test_spanner_queue_stores_sorted_heartbeats_update_heartbeat_at_ms(
+    mode: Literal["sync", "async"],
+    dialect: Literal["googlesql", "spangres"],
+) -> None:
+    """Verify Spanner heartbeat and renew_claims sort job IDs and persist heartbeat_at_ms across dialects."""
+    wire = _InMemorySpannerQueueWire(dialect)
+    cfg = SpannerConfig(
+        project_id="p",
+        instance_id="i",
+        database_id="d",
+        dialect=dialect,
+        endpoint="http://localhost:9010",
+    )
+    if mode == "sync":
+        store: Any = SyncSpannerQueueStore(SyncSpannerDriver(cfg, client=wire.sync_client()), shard_count=8)
+    else:
+        store = AsyncSpannerQueueStore(AsyncSpannerDriver(cfg, client=wire.async_client()), shard_count=8)
+
+    try:
+        await settle(mode, store.ensure_schema())
+        await settle(
+            mode,
+            store.enqueue_many(
+                [
+                    QueueEntry(job_id="sp-hb-z", queue="q", task_name="t", payload=b"1"),
+                    QueueEntry(job_id="sp-hb-a", queue="q", task_name="t", payload=b"2"),
+                ]
+            ),
+        )
+        claimed = await settle(mode, store.claim(["q"], limit=2, worker_id="w-hb", lease_seconds=30.0))
+        assert len(claimed) == 2
+
+        wire.tx_statements.clear()
+        updated = await settle(mode, store.heartbeat(["sp-hb-z", "sp-hb-a"], worker_id="w-hb", lease_seconds=45.0))
+        assert updated == 2
+        hb_stmts = [
+            params
+            for _, sql, params in wire.tx_statements
+            if "UPDATE VERTEBRA_QUEUE_JOBS SET LOCKED_UNTIL" in sql.upper()
+        ]
+        hb_task_ids = [p["p3"] if dialect == "spangres" else p["task_id"] for p in hb_stmts]
+        assert hb_task_ids == ["sp-hb-a", "sp-hb-z"]
+        assert wire.jobs[(store._shard_for("sp-hb-a"), "sp-hb-a")]["heartbeat_at_ms"] is not None
+        assert wire.jobs[(store._shard_for("sp-hb-z"), "sp-hb-z")]["heartbeat_at_ms"] is not None
+
+        wire.jobs[(store._shard_for("sp-hb-a"), "sp-hb-a")]["heartbeat_at_ms"] = None
+        wire.tx_statements.clear()
+        renewal = await settle(
+            mode,
+            store.renew_claims(["sp-hb-z", "sp-hb-a", "sp-hb-missing"], worker_id="w-hb", lease_seconds=60.0),
+        )
+        assert renewal.touched_job_ids == frozenset({"sp-hb-a", "sp-hb-z"})
+        assert renewal.missed_job_ids == frozenset({"sp-hb-missing"})
+        renew_params = wire.tx_statements[-1][2]
+        renew_ids = renew_params["p2"] if dialect == "spangres" else renew_params["task_ids"]
+        assert renew_ids == ["sp-hb-a", "sp-hb-missing", "sp-hb-z"]
+        assert wire.jobs[(store._shard_for("sp-hb-a"), "sp-hb-a")]["heartbeat_at_ms"] is not None
     finally:
         await settle(mode, store.close() if mode == "sync" else store.aclose())

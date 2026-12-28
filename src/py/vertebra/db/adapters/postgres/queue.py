@@ -1,16 +1,17 @@
 """PostgreSQL-backed synchronous and asynchronous queue stores using SKIP LOCKED."""
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from vertebra.db.driver.capabilities import QueueEntry, QueueReservation
+from vertebra.db.driver.capabilities import QueueEntry, QueueHeartbeatResult, QueueReservation
 from vertebra.db.driver.sql_queue import (
     BaseAsyncSqlQueueStore,
     BaseSyncSqlQueueStore,
     SqlQueueDialect,
     SqlStatement,
     _BaseSqlQueueStore,
+    normalize_job_ids,
     parse_table_identifier,
     serialize_headers,
     serialize_metadata,
@@ -166,6 +167,76 @@ class _BasePostgresQueueStore(_BaseSqlQueueStore):
         """
         return sql, (self._now_ms() if now_ms is None else now_ms, limit)
 
+    def _heartbeat_sql(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> SqlStatement:
+        now_ms = self._now_ms()
+        sorted_ids = sorted(job_ids)
+        sql = f"""
+        WITH locked AS (
+            SELECT q.job_id
+            FROM {self._table_name} q
+            WHERE q.job_id = ANY($3)
+              AND q.worker_id = $4
+              AND q.status = 'claimed'
+            ORDER BY q.job_id
+            FOR NO KEY UPDATE OF q SKIP LOCKED
+        )
+        UPDATE {self._table_name} u
+        SET lease_until_ms = $1,
+            heartbeat_at_ms = $2,
+            updated_at_ms = $2
+        FROM locked
+        WHERE u.job_id = locked.job_id
+        """
+        return sql, (now_ms + int(lease_seconds * 1000), now_ms, sorted_ids, worker_id)
+
+    def _renew_claims_sql(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> SqlStatement:
+        sql, params = self._heartbeat_sql(job_ids, worker_id=worker_id, lease_seconds=lease_seconds)
+        return f"{sql} RETURNING u.job_id, u.cancel_requested", params
+
+    def _locked_claims_select_sql(self, job_ids: Sequence[str], *, worker_id: str) -> SqlStatement:
+        sorted_ids = sorted(job_ids)
+        sql = (
+            f"SELECT job_id FROM {self._table_name} "
+            "WHERE job_id = ANY($1) AND worker_id = $2 AND status = 'claimed' "
+            "ORDER BY job_id"
+        )
+        return sql, (sorted_ids, worker_id)
+
+    def _touch_heartbeats_sql(self, job_ids: Sequence[str], heartbeat_at_ms: int) -> SqlStatement:
+        sorted_ids = sorted(job_ids)
+        sql = f"""
+        WITH locked AS (
+            SELECT q.job_id
+            FROM {self._table_name} q
+            WHERE q.status = 'claimed'
+              AND q.job_id = ANY($3)
+            ORDER BY q.job_id
+            FOR NO KEY UPDATE OF q SKIP LOCKED
+        )
+        UPDATE {self._table_name} u
+        SET heartbeat_at_ms = $1,
+            updated_at_ms = $2
+        FROM locked
+        WHERE u.job_id = locked.job_id
+        """
+        return sql, (heartbeat_at_ms, self._now_ms(), sorted_ids)
+
+    def _classify_locked_rows(
+        self, base: QueueHeartbeatResult, locked_rows: Sequence[Mapping[str, Any]]
+    ) -> QueueHeartbeatResult:
+        locked = (
+            frozenset(str({k.lower(): v for k, v in row.items()}[self._sql_dialect.id_column]) for row in locked_rows)
+            & base.missed_job_ids
+        )
+        if not locked:
+            return base
+        return QueueHeartbeatResult(
+            touched_job_ids=base.touched_job_ids,
+            locked_job_ids=locked,
+            missed_job_ids=base.missed_job_ids - locked,
+            cancel_requested_job_ids=base.cancel_requested_job_ids,
+        )
+
     def _pop_dead_letter_sql(self, job_id: str) -> tuple[str, tuple[str]]:
         return (
             (
@@ -262,6 +333,19 @@ class SyncPostgresQueueStore(_BasePostgresQueueStore, BaseSyncSqlQueueStore):
         )
         return self._decode_entry(rows[0]) if rows else None
 
+    def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
+        """Renew leases in sorted job_id order, classifying skipped locked rows separately from missed claims."""
+        ids = sorted(normalize_job_ids(job_ids))
+        if not ids:
+            return QueueHeartbeatResult()
+        rows = self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
+        base = self._renewal_result(ids, rows)
+        omitted = [jid for jid in ids if jid not in base.touched_job_ids]
+        if not omitted:
+            return base
+        locked_rows = self._driver.select(*self._locked_claims_select_sql(omitted, worker_id=worker_id))
+        return self._classify_locked_rows(base, locked_rows)
+
     def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
         """Atomically remove and return a dead-lettered queue entry by job_id."""
         rows = self._driver.select(*self._pop_dead_letter_sql(job_id))
@@ -355,6 +439,21 @@ class AsyncPostgresQueueStore(_BasePostgresQueueStore, BaseAsyncSqlQueueStore):
             )
         )
         return self._decode_entry(rows[0]) if rows else None
+
+    async def renew_claims(
+        self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
+    ) -> QueueHeartbeatResult:
+        """Renew leases in sorted job_id order, classifying skipped locked rows separately from missed claims."""
+        ids = sorted(normalize_job_ids(job_ids))
+        if not ids:
+            return QueueHeartbeatResult()
+        rows = await self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
+        base = self._renewal_result(ids, rows)
+        omitted = [jid for jid in ids if jid not in base.touched_job_ids]
+        if not omitted:
+            return base
+        locked_rows = await self._driver.select(*self._locked_claims_select_sql(omitted, worker_id=worker_id))
+        return self._classify_locked_rows(base, locked_rows)
 
     async def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
         """Atomically remove and return a dead-lettered queue entry by job_id."""

@@ -7,6 +7,8 @@ import uuid
 from collections.abc import Sequence
 from typing import Any, cast
 
+import msgspec
+
 from vertebra._vertebra import SharedQueue
 from vertebra.db.driver.capabilities import QueueHeartbeatResult
 from vertebra.framework.queues.backends.memory import MemoryQueueBackend
@@ -33,6 +35,7 @@ from vertebra.framework.queues.base import (
     TaskLane,
     TaskRecord,
     TaskResultRecord,
+    TaskRetryPolicy,
 )
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -418,6 +421,7 @@ class SharedQueueBackend:
             queue=envelope.queue,
             expires_at=envelope.expires_at,
             metadata=dict(envelope.metadata),
+            retry_policy=envelope.retry_policy,
         )
         new_status = "scheduled" if has_delay else "ready"
         new_payload = self._envelope_to_dict(
@@ -512,6 +516,7 @@ class SharedQueueBackend:
             queue=envelope.queue,
             expires_at=envelope.expires_at,
             metadata=dict(envelope.metadata),
+            retry_policy=envelope.retry_policy,
         )
         new_status = "scheduled" if has_delay else "ready"
         new_payload = self._envelope_to_dict(
@@ -602,6 +607,7 @@ class SharedQueueBackend:
         if not isinstance(data, dict) or not isinstance(data.get("envelope"), dict):
             return None
         env_dict = data["envelope"]
+        raw_retry_policy = env_dict.get("retry_policy")
         replayed_env = TaskEnvelope(
             task_id=str(env_dict["task_id"]),
             task_name=str(env_dict["task_name"]),
@@ -619,6 +625,7 @@ class SharedQueueBackend:
             queue=env_dict.get("queue"),
             expires_at=env_dict.get("expires_at"),
             metadata=dict(env_dict.get("metadata") or {}),
+            retry_policy=msgspec.convert(raw_retry_policy, TaskRetryPolicy) if raw_retry_policy is not None else None,
         )
         payload = self._envelope_to_dict(replayed_env, status="ready", seq=time.time_ns())
         ring.put_record(f"task:{replayed_env.task_id}", encode_json_bytes(payload))
@@ -1143,6 +1150,9 @@ class SharedQueueBackend:
             "locked_until": locked_until,
             "expires_at": expires_at if expires_at is not None else envelope.expires_at,
             "metadata": dict(envelope.metadata),
+            "retry_policy": msgspec.structs.asdict(envelope.retry_policy)
+            if envelope.retry_policy is not None
+            else None,
             "cancel_requested": cancel_requested,
         }
 
@@ -1152,6 +1162,7 @@ class SharedQueueBackend:
     ) -> TaskEnvelope:
         lane_raw = str(data.get("lane", "io"))
         lane: TaskLane = cast("TaskLane", lane_raw if lane_raw in _VALID_LANES else "io")
+        raw_retry_policy = data.get("retry_policy")
         return TaskEnvelope(
             task_id=str(data["task_id"]),
             task_name=str(data["task_name"]),
@@ -1169,6 +1180,7 @@ class SharedQueueBackend:
             queue=data.get("queue"),
             expires_at=data.get("expires_at"),
             metadata=dict(data.get("metadata") or {}),
+            retry_policy=msgspec.convert(raw_retry_policy, TaskRetryPolicy) if raw_retry_policy is not None else None,
         )
 
     @classmethod

@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Any, Final
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import msgspec
 
@@ -35,6 +35,31 @@ CRON_ALIASES: Final[dict[str, str]] = {
     "@hourly": "0 * * * *",
 }
 
+_MONTH_NAMES: Final[dict[str, int]] = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
+
+_DOW_NAMES: Final[dict[str, int]] = {
+    "SUN": 0,
+    "MON": 1,
+    "TUE": 2,
+    "WED": 3,
+    "THU": 4,
+    "FRI": 5,
+    "SAT": 6,
+}
+
 
 class CronExpression(msgspec.Struct, frozen=True, kw_only=True, cache_hash=True):
     """Parsed 5-field cron expression representation supporting aliases and ``?`` wildcards."""
@@ -57,7 +82,7 @@ class CronExpression(msgspec.Struct, frozen=True, kw_only=True, cache_hash=True)
         """Evaluate if the provided datetime matches this cron expression in the target timezone."""
         if not dt.tzinfo:
             localized = dt.replace(tzinfo=UTC)
-        elif tz_name == "UTC":
+        elif tz_name in {"UTC", "Etc/UTC"}:
             localized = dt if dt.tzinfo is UTC else dt.astimezone(UTC)
         else:
             localized = dt.astimezone(_get_zoneinfo(tz_name))
@@ -82,8 +107,8 @@ class CronExpression(msgspec.Struct, frozen=True, kw_only=True, cache_hash=True)
         mins = cls._parse_field(fields[0], 0, 59)
         hrs = cls._parse_field(fields[1], 0, 23)
         dom = cls._parse_field(fields[2], 1, 31, allow_question=True)
-        mon = cls._parse_field(fields[3], 1, 12)
-        dow = cls._parse_field(fields[4], 0, 7, is_dow=True, allow_question=True)
+        mon = cls._parse_field(fields[3], 1, 12, names=_MONTH_NAMES)
+        dow = cls._parse_field(fields[4], 0, 7, is_dow=True, allow_question=True, names=_DOW_NAMES)
 
         return cls(
             minutes=mins,
@@ -101,13 +126,15 @@ class CronExpression(msgspec.Struct, frozen=True, kw_only=True, cache_hash=True)
         *,
         is_dow: bool = False,
         allow_question: bool = False,
+        names: Mapping[str, int] | None = None,
     ) -> frozenset[int]:
         """Parse a single cron field expression into a set of allowed integer values."""
         values: set[int] = set()
         parts = raw.strip().split(",")
         for part in parts:
             step = 1
-            if "/" in part:
+            has_step = "/" in part
+            if has_step:
                 subparts = part.split("/", 1)
                 step = int(subparts[1])
                 if step <= 0:
@@ -121,10 +148,15 @@ class CronExpression(msgspec.Struct, frozen=True, kw_only=True, cache_hash=True)
                 start_val, end_val = min_val, max_val
             elif "-" in range_expr:
                 start_s, end_s = range_expr.split("-", 1)
-                start_val = int(start_s)
-                end_val = int(end_s)
+                start_val = _parse_field_token(start_s, names, raw)
+                end_val = _parse_field_token(end_s, names, raw)
+            elif has_step:
+                start_val = _parse_field_token(range_expr, names, raw)
+                if is_dow and start_val == 7:
+                    start_val = 0
+                end_val = 6 if is_dow else max_val
             else:
-                val = int(range_expr)
+                val = _parse_field_token(range_expr, names, raw)
                 if is_dow and val == 7:
                     val = 0
                 if val < min_val or val > max_val:
@@ -448,9 +480,29 @@ class _RegisteredSchedule(msgspec.Struct, frozen=True, kw_only=True):
 
 @functools.lru_cache(maxsize=128)
 def _get_zoneinfo(tz_name: str) -> tzinfo:
-    if tz_name == "UTC":
+    if tz_name in {"UTC", "Etc/UTC"}:
         return UTC
-    return ZoneInfo(tz_name)
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError as exc:
+        msg = (
+            f"Unknown timezone {tz_name!r}; ensure the IANA timezone database "
+            "is available (install the 'tzdata' package on platforms without system zoneinfo)"
+        )
+        raise ValueError(msg) from exc
+
+
+def _parse_field_token(token: str, names: Mapping[str, int] | None, raw: str) -> int:
+    cleaned = token.strip()
+    if names is not None:
+        mapped = names.get(cleaned.upper())
+        if mapped is not None:
+            return mapped
+    try:
+        return int(cleaned)
+    except ValueError as exc:
+        msg = f"Invalid value {token!r} in cron field: {raw!r}"
+        raise ValueError(msg) from exc
 
 
 @functools.lru_cache(maxsize=512)
