@@ -3,7 +3,7 @@
 import functools
 import inspect
 import logging
-from collections.abc import AsyncIterable, Buffer, Callable, Coroutine
+from collections.abc import AsyncIterable, Buffer, Callable, Coroutine, Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import msgspec
@@ -100,6 +100,7 @@ __all__ = (
     "_await_async_item",
     "_build_route_exception_context",
     "_classify_return_type",
+    "_coerce_middleware_response",
     "_coerce_response",
     "_combine_raw_headers",
     "_direct_submit_status",
@@ -553,6 +554,68 @@ def _coerce_response(
             return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
         body = encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else _DEFAULT_JSON_ENCODE(raw)
     return Response(status=status_code, body=body, request_id=request_id)
+
+
+@prepare_response_coercer
+def _coerce_middleware_response(
+    raw: Any,
+    request_id: int,
+    *,
+    status_code: int = 200,
+    type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
+    background_tasks: list[Any] | None = None,
+    text_content_type: str | None = None,
+) -> Response:
+    """Convert a middleware, exception, or before_send result into a Response while collecting background tasks."""
+    if _is_background_response(raw):
+        if background_tasks is not None:
+            background_tasks.extend(raw.iter_tasks())
+        effective_status = raw.status_code if raw.status_code is not None else status_code
+        inner = _coerce_middleware_response(
+            raw.content,
+            request_id,
+            status_code=effective_status,
+            type_encoders=type_encoders,
+            background_tasks=background_tasks,
+            text_content_type=text_content_type,
+        )
+        return _apply_background_overrides(
+            inner,
+            status_code=raw.status_code,
+            headers=raw.headers,
+            request_id=request_id,
+        )
+    if isinstance(raw, Response):
+        if raw.request_id == 0 and request_id:
+            raw.request_id = request_id
+        return raw
+    if isinstance(raw, bytes):
+        return Response(status=status_code, body=raw, request_id=request_id)
+    if isinstance(raw, _RAW_BUFFER_TYPES):
+        return Response.from_buffer(status_code, raw, None, request_id)
+    if isinstance(raw, str):
+        headers = [("content-type", text_content_type)] if text_content_type is not None else None
+        return Response(status=status_code, body=raw.encode("utf-8"), headers=headers, request_id=request_id)
+    if raw is None and status_code in {204, 304}:
+        return Response(status=status_code, body=b"", request_id=request_id)
+    unary_tuple = _extract_unary_tuple_response(raw)
+    if unary_tuple is not None:
+        tup_status, tup_headers, tup_body = unary_tuple
+        return Response(status=tup_status, body=tup_body, headers=tup_headers or None, request_id=request_id)
+    special = serialize_fastpath_special_result(raw, default_status=status_code)
+    if special is not None:
+        sp_status, sp_headers, sp_body = special
+        sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
+        if isinstance(sp_body, memoryview):
+            return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
+        return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
+    body = encode_json_bytes_with_encoders(raw, type_encoders)
+    return Response(
+        status=status_code,
+        body=body,
+        headers=[("content-type", "application/json")],
+        request_id=request_id,
+    )
 
 
 def _direct_submit_status(raw: Any, default_status: int) -> int:

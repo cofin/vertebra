@@ -32,7 +32,6 @@ from vertebra.agent.core.context import (
     CallerIdentity,
     LoweredHeaders,
     current_agent_context,
-    enter_request_task,
 )
 from vertebra.agent.core.identity import IdentityRequest, resolve_caller_identity
 from vertebra.agent.core.jsonrpc import JSONRPCException
@@ -134,17 +133,8 @@ class A2AHttpHandler:
         async def resolve(
             request: Request, headers: dict[str, str], path: str, discovery: bool, rest: _RestRoute | None
         ) -> AgentContext | None:
-            """Enter a request task when needed and return the caller context for one native request."""
+            """Return the caller context for one native request."""
             current = AgentContext.current()
-            inline = discovery or (
-                rest is not None
-                and rest[3] == "1.0"
-                and inline_allowed
-                and _OPERATIONS[rest[0]].inline
-                and (current is not None or identity_source is None)
-            )
-            if not inline:
-                await enter_request_task()
             scope: Mapping[str, Any] | None = None
             if not discovery and current is None:
                 scope = cast("Mapping[str, Any]", request.asgi_scope())

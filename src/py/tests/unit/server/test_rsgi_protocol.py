@@ -23,6 +23,7 @@ from vertebra._vertebra import (
     RsgiHttpProtocol,
     RsgiScope,
     RsgiTransport,
+    _RequestTask,
     _set_stream_sink,
     drive_rsgi_batch,
     init_transport,
@@ -444,10 +445,13 @@ async def test_rsgi_http_protocol_direct_submit_and_drive_rsgi_batch() -> None:
             Request.from_parts("GET", "/slow", b"", request_id=814),
             Request.from_parts("GET", "/fail", b"", request_id=815),
         ]
+        before_tasks = asyncio.all_tasks(loop)
         inline_mixed = drive_rsgi_batch(app, mixed_reqs, loop_obj=loop)
         assert inline_mixed == 2
-        assert len(created_tasks) == 1
-        await asyncio.gather(*created_tasks)
+        assert len(created_tasks) == 0
+        pending = [t for t in cast("set[Any]", asyncio.all_tasks(loop) - before_tasks) if isinstance(t, _RequestTask)]
+        assert len(pending) == 1
+        await asyncio.gather(*pending)
     finally:
         setattr(loop, create_task_attr, orig_create_task)
         _set_stream_sink(None)

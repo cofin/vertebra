@@ -385,7 +385,7 @@ async def test_shared_queue_backend_enqueue_sync_roundtrip() -> None:
 
     try:
         assert backend.enqueue_sync(first) == first
-        assert backend.enqueue_sync(duplicate) == duplicate
+        assert backend.enqueue_sync(duplicate) == first
         claimed = await backend.dequeue(["io"], batch_size=2)
         assert [item.task_id for item in claimed] == [first.task_id]
         assert await backend.ack(claimed[0]) is True
@@ -1369,7 +1369,13 @@ async def test_shared_queue_backend_branches(monkeypatch: pytest.MonkeyPatch) ->
     now = time.time()
     e1 = _make_envelope(task_id="shm-1", lane="io", idempotency_key="shm-idem", priority=5, max_retries=2)
     assert backend.enqueue_sync(e1).task_id == "shm-1"
-    assert backend.enqueue_sync(_make_envelope(task_id="shm-dup", idempotency_key="shm-idem")).task_id == "shm-dup"
+    dup_returned = backend.enqueue_sync(
+        _make_envelope(task_id="shm-dup", lane="cpu", idempotency_key="shm-idem", priority=1, max_retries=9)
+    )
+    assert dup_returned.task_id == "shm-1"
+    assert dup_returned.lane == "io"
+    assert dup_returned.priority == 5
+    assert dup_returned.max_retries == 2
     await backend.enqueue(_make_envelope(task_id="shm-sched", lane="io", scheduled_at=now + 60.0))
     await backend.enqueue(_make_envelope(task_id="shm-exp", lane="io", expires_at=now - 5.0))
     assert await backend.expire_overdue(now=now) == 1

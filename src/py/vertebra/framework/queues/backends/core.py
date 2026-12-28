@@ -135,12 +135,22 @@ class SharedQueueBackend:
         """Synchronously enqueue an envelope into cross-process SHM storage, waking waiters when due."""
         ring = self.ring
         if envelope.idempotency_key:
+            idem_key = f"idem:{envelope.idempotency_key}"
             reserved = ring.cas_record(
-                f"idem:{envelope.idempotency_key}",
+                idem_key,
                 None,
                 envelope.task_id.encode("utf-8"),
             )
             if not reserved:
+                existing_id_raw = ring.get_record(idem_key)
+                if existing_id_raw is not None:
+                    existing_id = existing_id_raw.decode("utf-8")
+                    existing_raw = ring.get_record(f"task:{existing_id}")
+                    if existing_raw is not None:
+                        decoded = decode_json(existing_raw)
+                        if isinstance(decoded, dict):
+                            return self._dict_to_envelope(decoded)
+                    return msgspec.structs.replace(envelope, task_id=existing_id)
                 return envelope
 
         now = time.time()

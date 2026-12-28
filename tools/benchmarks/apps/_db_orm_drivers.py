@@ -28,7 +28,6 @@ from tools.benchmarks.apps.db.core import (
     POSTGRES_BENCH_INSTALL_HINT,
     WorldDriver,
     _LoopInitLocks,
-    ensure_task_context,
     mapping_to_world_row,
     normalize_sqlite_target,
     parse_item_tags,
@@ -482,8 +481,6 @@ class SQLSpecWorldDriver:
         return [record_to_item_row(rec) for rec in recs]
 
     async def fetch_world_async(self, row_id: int) -> WorldRow:
-        if self.flavor != "vertebra":
-            await ensure_task_context()
         cfg = await self._ensure_async_cfg()
         sql = self._select_sql(is_async=True)
         async with cfg.provide_session() as session:
@@ -493,8 +490,6 @@ class SQLSpecWorldDriver:
         return mapping_to_world_row(rec)
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
-        if self.flavor != "vertebra":
-            await ensure_task_context()
         cfg = await self._ensure_async_cfg()
         sql = self._select_sql(is_async=True)
         rows: list[WorldRow] = []
@@ -507,8 +502,6 @@ class SQLSpecWorldDriver:
         return rows
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
-        if self.flavor != "vertebra":
-            await ensure_task_context()
         cfg = await self._ensure_async_cfg()
         select_sql = self._select_sql(is_async=True)
         update_sql = self._update_sql(is_async=True)
@@ -528,8 +521,6 @@ class SQLSpecWorldDriver:
         return updated
 
     async def fetch_fortunes_async(self) -> list[FortuneRow]:
-        if self.flavor != "vertebra":
-            await ensure_task_context()
         cfg = await self._ensure_async_cfg()
         async with cfg.provide_session() as session:
             if self.is_memory:
@@ -541,8 +532,6 @@ class SQLSpecWorldDriver:
         resolved_limit = clamp_query_count(limit, default=50, maximum=50)
         if min_price > max_price:
             return []
-        if self.flavor != "vertebra":
-            await ensure_task_context()
         cfg = await self._ensure_async_cfg()
         sql = self._items_sql(is_async=True)
         async with cfg.provide_session() as session:
@@ -1081,7 +1070,6 @@ class AdvancedAlchemyWorldDriver:
             return [_item_model_to_row(model) for model in models]
 
     async def fetch_world_async(self, row_id: int) -> WorldRow:
-        await ensure_task_context()
         session_factory = await self._ensure_async_sessionmaker()
         async with session_factory() as session:
             service = self._async_service_cls(session=session)
@@ -1089,7 +1077,6 @@ class AdvancedAlchemyWorldDriver:
             return WorldRow(id=int(model.id), randomNumber=int(model.randomnumber))
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
-        await ensure_task_context()
         session_factory = await self._ensure_async_sessionmaker()
         rows: list[WorldRow] = []
         async with session_factory() as session:
@@ -1100,7 +1087,6 @@ class AdvancedAlchemyWorldDriver:
         return rows
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
-        await ensure_task_context()
         session_factory = await self._ensure_async_sessionmaker()
         updated: list[WorldRow] = []
         async with session_factory() as session:
@@ -1113,7 +1099,6 @@ class AdvancedAlchemyWorldDriver:
         return updated
 
     async def fetch_fortunes_async(self) -> list[FortuneRow]:
-        await ensure_task_context()
         session_factory = await self._ensure_async_sessionmaker()
         async with session_factory() as session:
             service = self._fortune_async_service_cls(session=session)
@@ -1124,7 +1109,6 @@ class AdvancedAlchemyWorldDriver:
         resolved_limit = clamp_query_count(limit, default=50, maximum=50)
         if min_price > max_price:
             return []
-        await ensure_task_context()
         session_factory = await self._ensure_async_sessionmaker()
         limit_filter = self._limit_offset_filter_cls(limit=resolved_limit, offset=0)
         async with session_factory() as session:

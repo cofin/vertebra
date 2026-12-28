@@ -933,3 +933,314 @@ def test_vertebra_server_shm_multi_worker_roundtrip(tmp_path: Path) -> None:
         assert len(observed_pids) == 2
         assert run.proc.pid not in observed_pids
         assert os.getpid() not in observed_pids
+
+
+_TASK_PRIMITIVES_NATIVE_MODULE = """\
+import asyncio
+from collections.abc import AsyncIterator
+import anyio
+
+from vertebra.framework import Vertebra
+
+app = Vertebra()
+STATE = {"disconnect_cancelled": False}
+
+
+@app.get("/health")
+def health() -> bytes:
+    return b"ok"
+
+
+@app.get("/primitives")
+async def primitives() -> dict[str, object]:
+    seen_task = asyncio.current_task() is not None
+    async with asyncio.timeout(5.0):
+        async with asyncio.TaskGroup() as tg:
+            child = tg.create_task(asyncio.sleep(0, result="tg-ok"))
+        with anyio.fail_after(5.0):
+            await asyncio.sleep(0)
+    self_cancel_ok = False
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel("probe")
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError:
+        task.uncancel()
+        self_cancel_ok = True
+    return {"task": seen_task, "child": child.result(), "cancel": self_cancel_ok}
+
+
+@app.get("/disconnect")
+async def disconnect_stream() -> tuple[int, dict[str, str], AsyncIterator[bytes]]:
+    async def _gen() -> AsyncIterator[bytes]:
+        try:
+            yield b"first-chunk\\n"
+            while True:
+                await asyncio.sleep(0.05)
+                yield b"tick\\n"
+        finally:
+            STATE["disconnect_cancelled"] = True
+
+    return (200, {"content-type": "text/plain"}, _gen())
+
+
+@app.get("/state")
+def state() -> dict[str, bool]:
+    return dict(STATE)
+"""
+
+
+_TASK_PRIMITIVES_RSGI_MODULE = """\
+import asyncio
+import json
+import anyio
+
+from vertebra.framework import Vertebra
+
+STATE = {"disconnect_cancelled": False}
+
+
+class _RsgiApp:
+    async def __rsgi__(self, scope, proto):
+        path = scope.path
+        if path == "/state":
+            proto.response_bytes(200, [(b"content-type", b"application/json")], json.dumps(STATE).encode())
+            return
+        if path == "/primitives":
+            seen_task = asyncio.current_task() is not None
+            async with asyncio.timeout(5.0):
+                async with asyncio.TaskGroup() as tg:
+                    child = tg.create_task(asyncio.sleep(0, result="tg-ok"))
+                with anyio.fail_after(5.0):
+                    await asyncio.sleep(0)
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel("probe")
+            self_cancel_ok = False
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                task.uncancel()
+                self_cancel_ok = True
+            payload = json.dumps({"task": seen_task, "child": child.result(), "cancel": self_cancel_ok}).encode()
+            proto.response_bytes(200, [(b"content-type", b"application/json")], payload)
+            return
+        if path == "/disconnect":
+            trx = proto.response_stream(200, [(b"content-type", b"text/plain")])
+            try:
+                await trx.send_bytes(b"first-chunk\\n")
+                while True:
+                    await asyncio.sleep(0.05)
+                    await trx.send_bytes(b"tick\\n")
+            except (ConnectionResetError, OSError):
+                pass
+            finally:
+                STATE["disconnect_cancelled"] = True
+            return
+        proto.response_bytes(404, [], b"not found")
+
+
+app = Vertebra()
+
+
+@app.get("/health")
+def health() -> bytes:
+    return b"ok"
+
+
+app.mount("/rsgi", _RsgiApp(), protocol="rsgi")
+"""
+
+
+_STARLETTE_BASE_MW_MODULE = """\
+import asyncio
+import anyio
+from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from starlette.routing import Route
+
+STATE = {"disconnect_cancelled": False}
+
+
+class AddHeaderMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        response = await call_next(request)
+        response.headers["x-mw"] = "starlette-base"
+        return response
+
+
+async def health(request):
+    _ = request
+    return PlainTextResponse("ok")
+
+
+async def primitives(request):
+    _ = request
+    seen_task = asyncio.current_task() is not None
+    async with asyncio.timeout(5.0):
+        async with asyncio.TaskGroup() as tg:
+            child = tg.create_task(asyncio.sleep(0, result="tg-ok"))
+        with anyio.fail_after(5.0):
+            await asyncio.sleep(0)
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel("probe")
+    self_cancel_ok = False
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError:
+        task.uncancel()
+        self_cancel_ok = True
+    return JSONResponse({"task": seen_task, "child": child.result(), "cancel": self_cancel_ok})
+
+
+async def disconnect_stream(request):
+    _ = request
+    async def _gen():
+        try:
+            yield b"first-chunk\\n"
+            while True:
+                await asyncio.sleep(0.05)
+                yield b"tick\\n"
+        finally:
+            STATE["disconnect_cancelled"] = True
+
+    return StreamingResponse(_gen(), media_type="text/plain")
+
+
+async def state(request):
+    _ = request
+    return JSONResponse(STATE)
+
+
+app = Starlette(
+    routes=[
+        Route("/health", health),
+        Route("/primitives", primitives),
+        Route("/disconnect", disconnect_stream),
+        Route("/state", state),
+    ]
+)
+app.add_middleware(AddHeaderMiddleware)
+"""
+
+
+_FASTAPI_HTTP_MW_MODULE = """\
+import asyncio
+import anyio
+from fastapi import FastAPI, Request
+from fastapi.responses import PlainTextResponse, StreamingResponse
+
+app = FastAPI()
+STATE = {"disconnect_cancelled": False}
+
+
+@app.middleware("http")
+async def add_header(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["x-mw"] = "fastapi-http"
+    return response
+
+
+@app.get("/health")
+async def health():
+    return PlainTextResponse("ok")
+
+
+@app.get("/primitives")
+async def primitives():
+    seen_task = asyncio.current_task() is not None
+    async with asyncio.timeout(5.0):
+        async with asyncio.TaskGroup() as tg:
+            child = tg.create_task(asyncio.sleep(0, result="tg-ok"))
+        with anyio.fail_after(5.0):
+            await asyncio.sleep(0)
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel("probe")
+    self_cancel_ok = False
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError:
+        task.uncancel()
+        self_cancel_ok = True
+    return {"task": seen_task, "child": child.result(), "cancel": self_cancel_ok}
+
+
+@app.get("/disconnect")
+async def disconnect_stream():
+    async def _gen():
+        try:
+            yield b"first-chunk\\n"
+            while True:
+                await asyncio.sleep(0.05)
+                yield b"tick\\n"
+        finally:
+            STATE["disconnect_cancelled"] = True
+
+    return StreamingResponse(_gen(), media_type="text/plain")
+
+
+@app.get("/state")
+async def state():
+    return STATE
+"""
+
+
+@pytest.mark.parametrize("topology", ["embedded", "shm"])
+@pytest.mark.parametrize(
+    ("app_kind", "module_source", "prefix", "expected_mw_header"),
+    [
+        ("native", _TASK_PRIMITIVES_NATIVE_MODULE, "", None),
+        ("rsgi", _TASK_PRIMITIVES_RSGI_MODULE, "/rsgi", None),
+        ("starlette", _STARLETTE_BASE_MW_MODULE, "", "starlette-base"),
+        ("fastapi", _FASTAPI_HTTP_MW_MODULE, "", "fastapi-http"),
+    ],
+    ids=["native", "rsgi", "starlette-base-mw", "fastapi-http-mw"],
+)
+def test_vertebra_server_request_task_primitives_and_middleware(
+    tmp_path: Path,
+    topology: str,
+    app_kind: str,
+    module_source: str,
+    prefix: str,
+    expected_mw_header: str | None,
+) -> None:
+    """Native, RSGI, Starlette BaseHTTPMiddleware, and FastAPI HTTP middleware run inside a current task."""
+    case_dir = tmp_path / f"{topology}_{app_kind}"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    with serve_vtb_run(
+        case_dir,
+        topology,
+        f"task_app_{app_kind}",
+        module_source,
+    ) as run:
+        assert run.healthy, (case_dir / "stderr.log").read_text(encoding="utf-8")
+
+        for _ in range(3):
+            status, headers, body, _ = http_request(run.port, "GET", f"{prefix}/primitives")
+            assert status == 200, f"{app_kind} ({topology}) returned {status}: {body!r}"
+            payload = json.loads(body)
+            assert payload == {"task": True, "child": "tg-ok", "cancel": True}
+            if expected_mw_header is not None:
+                assert headers.get("x-mw") == expected_mw_header
+
+        with socket.create_connection(("127.0.0.1", run.port), timeout=5.0) as cancel_sock:
+            cancel_sock.settimeout(5.0)
+            cancel_sock.sendall(
+                f"GET {prefix}/disconnect HTTP/1.1\r\nHost: 127.0.0.1:{run.port}\r\nConnection: close\r\n\r\n".encode()
+            )
+            first = _recv_until_contains(cancel_sock, b"first-chunk")
+            assert first.startswith(b"HTTP/1.1 200")
+
+        deadline = time.monotonic() + 2.0
+        cancelled_seen = False
+        while time.monotonic() < deadline:
+            status, _, state_body, _ = http_request(run.port, "GET", f"{prefix}/state")
+            if status == 200 and json.loads(state_body).get("disconnect_cancelled"):
+                cancelled_seen = True
+                break
+            time.sleep(0.02)
+        assert cancelled_seen, f"{app_kind} ({topology}) did not observe client disconnect"

@@ -5,8 +5,8 @@ pub mod batch;
 pub(crate) mod channel;
 pub mod finalize;
 pub mod protocol;
+pub mod request_task;
 pub mod scope;
-pub mod stepped;
 
 pub use awaitables::{EmptyAwaitable, ValueAwaitable, get_empty_awaitable};
 pub(crate) use batch::{
@@ -19,7 +19,9 @@ pub(crate) use finalize::{
 };
 pub use protocol::AsgiProtocol;
 pub(crate) use protocol::encode_py_headers_into;
+pub use request_task::{RequestTask, active_request_tasks};
+pub(crate) use request_task::{
+    RequestTaskScope, decrement_active_request_tasks, increment_active_request_tasks,
+};
 pub(crate) use scope::mark_immortal_if_supported;
 pub use scope::{AsgiScope, AsgiScopeIterator, KNOWN_KEYS, known_key_index};
-pub use stepped::SteppedCoroutine;
-pub(crate) use stepped::spawn_stepped_coroutine;

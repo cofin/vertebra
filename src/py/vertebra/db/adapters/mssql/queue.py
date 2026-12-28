@@ -2,7 +2,7 @@
 
 import uuid
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vertebra.db.driver.capabilities import (
     AsyncNotificationSource,
@@ -287,6 +287,35 @@ class _BaseMSSQLQueueStore(_BaseSqlQueueStore):
             f"WHERE {ids} AND worker_id = @worker_id AND status = 'claimed'"
         )
         return sql, dict(pairs)
+
+    def _replace_payload_sql(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> tuple[str, dict[str, Any]]:
+        status_predicate = {
+            "unfinished": "status IN ('ready', 'claimed')",
+            "unclaimed": "status = 'ready'",
+            "claimed": "status = 'claimed'",
+        }[status_scope]
+        sql = (
+            f"UPDATE {self._table_name} "
+            "SET payload = CAST(@payload AS VARBINARY(MAX)), updated_at_ms = @now_ms "
+            "WHERE job_id = @job_id AND attempt = @attempt "
+            "AND payload = CAST(@expected AS VARBINARY(MAX)) "
+            f"AND {status_predicate}"
+        )
+        return sql, {
+            "payload": payload,
+            "now_ms": self._now_ms(),
+            "job_id": job_id,
+            "attempt": attempt,
+            "expected": expected,
+        }
 
     def _maintenance_sql(
         self, operation: str, predicate: str, *, order_by: str, limit: int | None, **values: int

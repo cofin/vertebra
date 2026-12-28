@@ -23,6 +23,7 @@ from vertebra.server.responses.coercion import (
     _await_async_item,
     _build_route_exception_context,
     _classify_return_type,
+    _coerce_middleware_response,
     _coerce_response,
     _direct_submit_status,
     _dispatch_special_return,
@@ -54,6 +55,7 @@ from vertebra.server.responses.media import (
     _to_str_header_pairs,
 )
 from vertebra.server.responses.streaming import (
+    PendingStream,
     _extract_unary_tuple_response,
     _is_async_storage_response,
     _make_special_middleware_sentinel,
@@ -78,6 +80,7 @@ __all__ = (
     "_RETURN_KIND_RESPONSE",
     "_RETURN_KIND_STR",
     "_TEXT_MEDIA_TYPE",
+    "PendingStream",
     "ResponseContentType",
     "_AsyncErrorStub",
     "_apply_background_overrides",
@@ -86,6 +89,7 @@ __all__ = (
     "_build_response_content_type",
     "_build_route_exception_context",
     "_classify_return_type",
+    "_coerce_middleware_response",
     "_coerce_response",
     "_direct_submit_status",
     "_dispatch_special_return",

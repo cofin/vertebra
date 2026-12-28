@@ -12,12 +12,14 @@ from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQL
 from vertebra.db.adapters.sqlite.queue import AsyncSQLiteQueueStore, SyncSQLiteQueueStore
 from vertebra.db.driver.capabilities import (
     AsyncQueueCancelRequestCapable,
+    AsyncQueuePayloadCapable,
     AsyncQueueReleaseCapable,
     AsyncQueueStore,
     QueueEntry,
     QueueHeartbeatResult,
     QueueReservation,
     SyncQueueCancelRequestCapable,
+    SyncQueuePayloadCapable,
     SyncQueueReleaseCapable,
     SyncQueueStore,
 )
@@ -912,3 +914,91 @@ async def test_sqlite_queue_cancel_claimed_is_fenced_and_store_result_skips_non_
         assert res.result == {"ok": 7}
     finally:
         await backend.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_sqlite_replace_payload_ready_only_expire_and_reserve_identity_exhaustion(
+    mode: Literal["sync", "async"],
+    tmp_path: "Path",
+) -> None:
+    """Verify SQLite replace_payload CAS, ready-only expire_overdue, and RuntimeError on exhausted reserve_identity."""
+    cfg = SQLiteConfig(database=str(tmp_path / f"cas_{mode}.db"))
+    if mode == "sync":
+        driver: Any = SyncSQLiteDriver(cfg)
+        store: Any = SyncSQLiteQueueStore(driver)
+        assert isinstance(store, SyncQueuePayloadCapable)
+    else:
+        driver = AsyncSQLiteDriver(cfg)
+        store = AsyncSQLiteQueueStore(driver)
+        assert isinstance(store, AsyncQueuePayloadCapable)
+
+    try:
+        await settle(mode, store.ensure_schema())
+        now_ms = int(time.time() * 1000)
+        await settle(mode, store.enqueue(QueueEntry(job_id="sq-ready", queue="q1", task_name="t", payload=b"v1")))
+        await settle(
+            mode,
+            store.enqueue(
+                QueueEntry(job_id="sq-sched", queue="q1", task_name="t", payload=b"s1", scheduled_at_ms=now_ms + 60_000)
+            ),
+        )
+        await settle(
+            mode,
+            store.enqueue(
+                QueueEntry(job_id="sq-claim", queue="q2", task_name="t", payload=b"c1", expires_at_ms=now_ms + 60_000)
+            ),
+        )
+        claimed = await settle(mode, store.claim(["q2"], limit=1, worker_id="w-1", lease_seconds=30.0))
+        assert [c.job_id for c in claimed] == ["sq-claim"]
+        await settle(
+            mode,
+            store.enqueue(
+                QueueEntry(job_id="sq-exp", queue="q1", task_name="t", payload=b"e1", expires_at_ms=now_ms - 1000)
+            ),
+        )
+        await settle(
+            mode,
+            driver.execute(
+                f"UPDATE {store.table_name} SET expires_at_ms = ? WHERE task_id = ?",
+                (now_ms - 1000, "sq-claim"),
+            ),
+        )
+
+        assert await settle(mode, store.replace_payload("sq-ready", attempt=1, expected=b"bad", payload=b"v2")) is False
+        assert await settle(mode, store.replace_payload("sq-ready", attempt=2, expected=b"v1", payload=b"v2")) is False
+        assert await settle(mode, store.replace_payload("sq-ready", attempt=1, expected=b"v1", payload=b"v2")) is True
+        assert (await settle(mode, store.get_entry("sq-ready"))).payload == b"v2"
+        assert await settle(mode, store.replace_payload("sq-sched", attempt=1, expected=b"s1", payload=b"s2")) is True
+        assert (await settle(mode, store.get_entry("sq-sched"))).payload == b"s2"
+        assert await settle(mode, store.replace_payload("sq-claim", attempt=1, expected=b"c1", payload=b"c2")) is True
+        assert (await settle(mode, store.get_entry("sq-claim"))).payload == b"c2"
+
+        assert await settle(mode, store.expire_overdue(now_ms=now_ms)) == 1
+        assert await settle(mode, store.get_entry_status("sq-exp")) == "expired"
+        assert await settle(mode, store.get_entry_status("sq-claim")) == "claimed"
+
+        if mode == "sync":
+
+            class _ContendedSyncDriver:
+                def select(self, *_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+                    return []
+
+                def select_one_or_none(self, *_args: Any, **_kwargs: Any) -> None:
+                    return None
+
+            contended_store: Any = SyncSQLiteQueueStore(cast("Any", _ContendedSyncDriver()))
+        else:
+
+            class _ContendedAsyncDriver:
+                async def select(self, *_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+                    return []
+
+                async def select_one_or_none(self, *_args: Any, **_kwargs: Any) -> None:
+                    return None
+
+            contended_store = AsyncSQLiteQueueStore(cast("Any", _ContendedAsyncDriver()))
+
+        with pytest.raises(RuntimeError, match="Failed to resolve identity reservation"):
+            await settle(mode, contended_store.reserve_identity("contended-key", job_id="j-x", task_name="t"))
+    finally:
+        await settle(mode, store.close() if mode == "sync" else store.aclose())

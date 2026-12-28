@@ -15,7 +15,6 @@ from vertebra.agent.core.context import (
     LoweredHeaders,
     bind_agent_context,
     current_agent_context,
-    enter_request_task,
     reset_agent_context,
     sanitize_user_snapshot,
 )
@@ -141,13 +140,6 @@ def test_agent_context_from_headers_accepts_lowered_headers_and_metadata() -> No
     context = AgentContext.from_headers(headers, metadata={"mcp_http_scheme": "https"})
     assert context.identity.auth_scheme == "jwt"
     assert context.metadata == {"mcp_http_scheme": "https"}
-
-
-async def test_enter_request_task_returns_at_once_inside_a_task() -> None:
-    """Inside a running task the helper completes without suspending."""
-    coroutine = enter_request_task()
-    with pytest.raises(StopIteration):
-        coroutine.send(None)
 
 
 async def test_cancellation_token_wakes_waiters_and_returns_after_cancel() -> None:

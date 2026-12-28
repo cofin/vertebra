@@ -2261,7 +2261,7 @@ async def test_queue_retry_policy_precedence_and_envelope_wire_compat(
             await service.process_envelope(claimed)
         assert recorded_delays and recorded_delays[0] is not None
         if "retry_backoff" in config_kwargs and task_explicit is None and call_override is None:
-            assert expected_delay <= recorded_delays[0] <= expected_delay * 1.1 + 1e-6
+            assert recorded_delays[0] == pytest.approx(expected_delay, rel=0.1)
         else:
             assert recorded_delays[0] == pytest.approx(expected_delay)
     finally:
@@ -2389,6 +2389,40 @@ async def test_worker_runner_and_plugin_on_maintenance_complete_hook(
     finally:
         await runner.stop()
         await plugin.service.close()
+
+
+async def test_worker_runner_reap_stale_calls_backend_method_before_store() -> None:
+    """WorkerRunner._maybe_reap_stale prefers backend.reap_stale() so visibility_timeout_seconds and _ensure_ready apply."""
+    calls: list[str] = []
+
+    class _InnerStore:
+        async def reap_stale(self) -> int:
+            calls.append("store")
+            return 99
+
+    class _BackendWithReap(MemoryQueueBackend):
+        @property
+        def store(self) -> Any:
+            return _InnerStore()
+
+        async def reap_stale(self) -> int:
+            calls.append("backend")
+            return 3
+
+    cfg = QueueConfig(backend_url="memory://", visibility_timeout_seconds=12.5)
+    service = QueueService(config=cfg, backend=_BackendWithReap(cfg))
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        queue_service=service,
+        reap_interval_seconds=0.0,
+    )
+    try:
+        reaped = await runner._maybe_reap_stale(force=True)
+        assert reaped == 3
+        assert calls == ["backend"]
+    finally:
+        await runner.stop()
+        await service.close()
 
 
 @pytest.mark.parametrize(

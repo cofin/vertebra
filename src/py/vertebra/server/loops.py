@@ -8,7 +8,6 @@ import os
 import sys
 import threading
 import time
-import types
 import weakref
 from collections.abc import Callable, Coroutine, Iterable
 from contextlib import suppress
@@ -30,7 +29,6 @@ from vertebra.utils.concurrency import (
     run_async,
     unregister_loop_backend,
 )
-from vertebra.utils.module_loader import import_optional
 
 __all__ = (
     "LOOP_BACKEND_CHOICES",
@@ -57,11 +55,6 @@ _SHARD_START_TIMEOUT_SECONDS: float = 5.0
 _STOP_TIMEOUT_SECONDS: float = 5.0
 _TASKZ_PROBE_TASK_NAME: str = "vertebra.zpages.taskz_probe"
 _SYS_MODULES: dict[str, Any] = sys.modules
-_COROUTINE_TYPE: type[Any] = types.CoroutineType
-_VERTEBRA_MOD: Any = import_optional("vertebra._vertebra")
-_STEPPED_COROUTINE_TYPE: type[Any] | None = (
-    getattr(_VERTEBRA_MOD, "_SteppedCoroutine", None) if _VERTEBRA_MOD is not None else None
-)
 _LOOP_TASK_SETS_LOCK: threading.Lock = threading.Lock()
 _LOOP_TASK_SETS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, set[asyncio.Task[Any]]] = (
     weakref.WeakKeyDictionary()
@@ -221,7 +214,6 @@ class EventLoopPool:
         "_sampler_handles",
         "_shard_factories",
         "_size",
-        "_stepped_task_hooks",
         "_stopped",
         "_task_counters",
         "_task_naming_enabled",
@@ -260,7 +252,6 @@ class EventLoopPool:
         self._task_sets: list[set[asyncio.Task[Any]]] = []
         self._task_counters: list[itertools.count[int]] = []
         self._shard_factories: list[object | None] = [None] * self._size
-        self._stepped_task_hooks: list[Callable[[asyncio.Task[Any]], None] | None] = [None] * self._size
         self._counter = itertools.count()
         self._stopped = False
         self._close_on_exit = False
@@ -625,7 +616,6 @@ class EventLoopPool:
                 self._cancel_shard_sampler(shard_idx)
 
     def _install_shard_task_naming(self, shard_idx: int, loop: asyncio.AbstractEventLoop) -> None:
-        stepped_hooks = self._stepped_task_hooks
         naming_enabled = self._task_naming_enabled or self._loop_debug_enabled(loop)
 
         if not naming_enabled:
@@ -638,26 +628,20 @@ class EventLoopPool:
                 context: Any = None,
                 eager_start: bool | None = None,
             ) -> asyncio.Task[Any]:
-                coro_type = type(coro)
-                is_stepped = _is_stepped_coroutine_type(coro_type)
                 if eager_start is False:
                     start_eager = False
-                elif is_stepped or "anyio" not in _SYS_MODULES:
+                elif "anyio" not in _SYS_MODULES:
                     start_eager = True
                 else:
                     code = getattr(coro, "cr_code", None)
                     start_eager = not (code is not None and code.co_name == "_run_coro" and "anyio" in code.co_filename)
-                task = asyncio.Task(
+                return asyncio.Task(
                     coro,
                     loop=target_loop,
                     name=name,
                     context=context,
                     eager_start=start_eager,
                 )
-                hook = stepped_hooks[shard_idx]
-                if hook is not None and is_stepped and not task.done():
-                    hook(task)
-                return task
 
             try:
                 loop.set_task_factory(_fast_shard_task_factory)
@@ -679,41 +663,31 @@ class EventLoopPool:
             context: Any = None,
             eager_start: bool | None = None,
         ) -> asyncio.Task[Any]:
-            coro_type = type(coro)
-            is_stepped = _is_stepped_coroutine_type(coro_type)
-            if is_stepped:
-                resolved = name if name is not None else f"{prefix}{next(counter)}"
-                start_eager = eager_start is not False
+            need_name = name is None
+            need_anyio_check = eager_start is not False and "anyio" in _SYS_MODULES
+            code = getattr(coro, "cr_code", None) if (need_name or need_anyio_check) else None
+            if name is None:
+                if code is _CAPTURE_SNAPSHOTS_CODE:
+                    resolved = _TASKZ_PROBE_TASK_NAME
+                elif code is drain_code:
+                    resolved = drain_name
+                else:
+                    resolved = f"{prefix}{next(counter)}"
             else:
-                need_name = name is None
-                need_anyio_check = eager_start is not False and "anyio" in _SYS_MODULES
-                code = getattr(coro, "cr_code", None) if (need_name or need_anyio_check) else None
-                if name is None:
-                    if code is _CAPTURE_SNAPSHOTS_CODE:
-                        resolved = _TASKZ_PROBE_TASK_NAME
-                    elif code is drain_code:
-                        resolved = drain_name
-                    else:
-                        resolved = f"{prefix}{next(counter)}"
-                else:
-                    resolved = name
-                if eager_start is False:
-                    start_eager = False
-                elif need_anyio_check:
-                    start_eager = not (code is not None and code.co_name == "_run_coro" and "anyio" in code.co_filename)
-                else:
-                    start_eager = True
-            task = asyncio.Task(
+                resolved = name
+            if eager_start is False:
+                start_eager = False
+            elif need_anyio_check:
+                start_eager = not (code is not None and code.co_name == "_run_coro" and "anyio" in code.co_filename)
+            else:
+                start_eager = True
+            return asyncio.Task(
                 coro,
                 loop=target_loop,
                 name=resolved,
                 context=context,
                 eager_start=start_eager,
             )
-            hook = stepped_hooks[shard_idx]
-            if hook is not None and is_stepped and not task.done():
-                hook(task)
-            return task
 
         factory_installed = False
         try:
@@ -768,7 +742,7 @@ class EventLoopPool:
                 if name is not None:
                     resolved = name
                 else:
-                    code = None if _is_stepped_coroutine_type(type(coro)) else getattr(coro, "cr_code", None)
+                    code = getattr(coro, "cr_code", None)
                     if code is _CAPTURE_SNAPSHOTS_CODE:
                         resolved = _TASKZ_PROBE_TASK_NAME
                     elif code is drain_code:
@@ -944,20 +918,6 @@ class EventLoopPool:
         asyncio.set_event_loop(loop)
         loop.call_soon(ready.set)
         loop.run_forever()
-
-
-def _is_stepped_coroutine_type(coro_type: type[Any]) -> bool:
-    """Return True when ``coro_type`` is the native ``_SteppedCoroutine`` type, caching it on first match."""
-    global _STEPPED_COROUTINE_TYPE
-    stepped_type = _STEPPED_COROUTINE_TYPE
-    if stepped_type is not None:
-        return coro_type is stepped_type
-    if coro_type is _COROUTINE_TYPE:
-        return False
-    if coro_type.__name__ == "_SteppedCoroutine" and coro_type.__module__ in {"builtins", "vertebra._vertebra"}:
-        _STEPPED_COROUTINE_TYPE = coro_type
-        return True
-    return False
 
 
 def _register_loop_task_set(loop: asyncio.AbstractEventLoop, task_set: set[asyncio.Task[Any]]) -> None:

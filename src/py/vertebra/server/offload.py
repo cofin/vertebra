@@ -5,13 +5,16 @@ import contextvars
 import os
 import re
 from collections.abc import AsyncIterable, Iterable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 
 from vertebra._vertebra import Response
 from vertebra.telemetry.logger import RequestLoggingOffloadSpec
 from vertebra.utils.serializers import decode_json, encode_json
+
+if TYPE_CHECKING:
+    from vertebra.server.responses.streaming import PendingStream
 
 __all__ = (
     "AllowedHostsOffloadSpec",
@@ -31,8 +34,8 @@ __all__ = (
     "register_middleware_stream_response",
 )
 
-_WORKER_MW_SPECIAL: contextvars.ContextVar[list[tuple[Response, Any, int]] | None] = contextvars.ContextVar(
-    "_vertebra_worker_mw_special",
+_PENDING_STREAM: contextvars.ContextVar["PendingStream | None"] = contextvars.ContextVar(
+    "_vertebra_pending_stream",
     default=None,
 )
 
@@ -420,11 +423,10 @@ def register_middleware_stream_response(
 ) -> Response:
     """Register a streaming response with the active worker middleware pipeline or materialize it inline."""
     header_list = list(headers)
-    special_slot = _WORKER_MW_SPECIAL.get()
-    if special_slot is not None:
+    pending = _PENDING_STREAM.get()
+    if pending is not None:
         sentinel = Response(status, b"", header_list, request_id)
-        special_slot.append((sentinel, (status, header_list, chunks), status))
-        return sentinel
+        return pending.mark((status, header_list, chunks), sentinel, status_code=status)
     if isinstance(chunks, AsyncIterable):
         msg = "register_middleware_stream_response requires an active worker middleware slot for AsyncIterable chunks"
         raise TypeError(msg)

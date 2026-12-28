@@ -15,7 +15,7 @@ import msgspec
 from vertebra._vertebra import Request, Response, WsgiEnviron
 from vertebra.agent.a2a.routes import ResolvedIdentitySource, _scope_raw_path
 from vertebra.agent.core.awaitables import aclose_quietly
-from vertebra.agent.core.context import AgentContext, LoweredHeaders, enter_request_task
+from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.identity import resolve_caller_identity
 from vertebra.agent.core.schema import Tool, ToolExposure, ToolSpec
 from vertebra.agent.core.validation import cors_allow_origin
@@ -292,7 +292,6 @@ class MCPHttpHandler:
                 rejected = self.service.reject_early(method, lower)
                 if rejected is not None:
                     return rejected.status, rejected.headers, rejected.body
-                await enter_request_task()
                 context = await self.request_context(
                     cast("Mapping[str, Any]", request.asgi_scope()), lower, identity_source
                 )
@@ -828,8 +827,9 @@ class AsgiMCPApp:
                         if isinstance(event, Mapping) and event.get("type") == "http.disconnect":
                             tg.cancel()
                             return
-                        if not isinstance(event, Mapping) or event.get("type") == "http.request":
-                            return
+                        if isinstance(event, Mapping) and event.get("type") == "http.request":
+                            continue
+                        return
 
                 async def _pump_stream() -> None:
                     try:

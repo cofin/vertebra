@@ -22,7 +22,7 @@ from tools.benchmarks.apps._data_backend import (
     parse_async_db_params,
     render_fortunes_html,
 )
-from tools.benchmarks.apps.db.core import WorldDriver, aclose_loop_resources, ensure_task_context
+from tools.benchmarks.apps.db.core import WorldDriver, aclose_loop_resources
 from vertebra._vertebra import Response
 from vertebra.framework.app import Vertebra
 from vertebra.framework.params import FromPath, RequestBody
@@ -255,7 +255,6 @@ def _register_auxiliary_routes(
         """Perform an outbound GET against ``VTB_BENCH_UPSTREAM_URL`` using ``httpx2``."""
         if not upstream_url:
             return Response(503, b"VTB_BENCH_UPSTREAM_URL is not configured", text_headers)
-        await ensure_task_context()
         client = aux_clients.ensure_httpx_client(asyncio.get_running_loop())
         upstream_response = await client.get(upstream_url)
         return Response(upstream_response.status_code, bytes(upstream_response.content), text_headers)

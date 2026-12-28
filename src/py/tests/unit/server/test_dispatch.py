@@ -23,6 +23,7 @@ from vertebra._vertebra import (
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
+from vertebra.framework.queues.background import BackgroundResponse
 from vertebra.framework.routing.router import Router, get
 from vertebra.server import responses
 from vertebra.server import worker as worker_mod
@@ -30,8 +31,6 @@ from vertebra.server.discovery import DiscoveryDocument
 from vertebra.server.dispatch import batch as _dispatch
 from vertebra.server.dispatch.batch import (
     _MOUNT_HANDLER_MASK,
-    _WORKER_MW_BG_TASKS,
-    _WORKER_MW_SPECIAL,
     _compile_worker_middleware_pipeline,
     _run_worker_middleware_request,
     compile_flattened_mount_spec,
@@ -41,9 +40,11 @@ from vertebra.server.dispatch.batch import (
     strip_mount_prefix,
 )
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
-from vertebra.server.dispatch.handlers import compile_handler_table
+from vertebra.server.dispatch.handlers import compile_handler_spec, compile_handler_table
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
+from vertebra.server.responses import PendingStream
+from vertebra.server.responses import streaming as streaming_mod
 from vertebra.server.worker import Worker
 
 
@@ -1300,20 +1301,18 @@ async def test_compile_flattened_mount_spec_streams_with_and_without_root_pipeli
         assert collected == [b"one", b"two", b"three"]
 
 
-async def test_compile_flattened_mount_spec_ancestor_exception_clears_worker_mw_contextvars() -> None:
-    """When ancestor middleware raises, ``_WORKER_MW_SPECIAL`` and ``_WORKER_MW_BG_TASKS`` are cleared before exception handling."""
+async def test_compile_flattened_mount_spec_ancestor_exception_clears_pending_stream() -> None:
+    """When ancestor middleware raises, ``PendingStream`` entries and background tasks are cleared before exception handling."""
 
     class _BoomError(Exception):
         pass
 
     async def explode_after_populate(request: Request, call_next: NextHandler) -> Response:
         del request, call_next
-        bg = _WORKER_MW_BG_TASKS.get()
-        sp = _WORKER_MW_SPECIAL.get()
-        if bg is not None:
-            bg.append(lambda: None)
-        if sp is not None:
-            sp.append((Response(200, b"", None, 93), b"sentinel", 200))
+        pending = PendingStream.current()
+        if pending is not None:
+            pending.background_tasks.append(lambda: None)
+            pending.mark(b"sentinel", Response(200, b"", None, 93))
         raise _BoomError
 
     def handle_boom(request: Request, exc: _BoomError) -> Response:
@@ -1342,22 +1341,16 @@ async def test_compile_flattened_mount_spec_ancestor_exception_clears_worker_mw_
         ),
     )
 
-    bg_tasks: list[Any] = []
-    special_slot: list[tuple[Response, Any, int]] = []
-    bg_tok = _WORKER_MW_BG_TASKS.set(bg_tasks)
-    sp_tok = _WORKER_MW_SPECIAL.set(special_slot)
-    try:
+    pending = PendingStream()
+    with pending.activate():
         req = Request.from_parts("GET", "/sub/boom", request_id=93, handler_id=flat_id, app=root)
         response = await spec.invoker(req)
-    finally:
-        _WORKER_MW_SPECIAL.reset(sp_tok)
-        _WORKER_MW_BG_TASKS.reset(bg_tok)
 
     assert isinstance(response, Response)
     assert response.status == 418
     assert bytes(response.body) == b"/boom"
-    assert bg_tasks == []
-    assert special_slot == []
+    assert pending.background_tasks == []
+    assert not pending.has_entries()
 
 
 def test_raw_response_dispatch_preserves_wire_bytes() -> None:
@@ -1403,3 +1396,379 @@ async def test_middleware_awaits_mapping_subclasses_and_skips_plain_containers(m
         (), compile_handler_table({1: handler}), ExceptionDispatchContext(), None
     )
     assert bytes((await pipeline(make_request())).body) == b"awaited"
+
+
+def _make_stream_middleware(mode: str, header_name: str, header_value: str) -> MiddlewareCallable:
+    async def middleware(request: Request, call_next: NextHandler) -> Response:
+        resp = await call_next(request)
+        if mode == "rebuilt":
+            headers = [*resp.headers, (header_name.encode(), header_value.encode())]
+            return Response(resp.status, resp.body, headers, resp.request_id)
+        if mode == "replaced_empty":
+            return Response(202, b"", [("x-replaced", "empty")], resp.request_id)
+        if mode == "replaced_body":
+            return Response(202, b"replaced", [("x-replaced", "body")], resp.request_id)
+        if mode == "replaced_copied_headers":
+            return Response(200, b"override", list(resp.headers), resp.request_id)
+        msg = "stream middleware failure"
+        raise RuntimeError(msg)
+
+    return middleware
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["rebuilt", "replaced_empty", "replaced_body", "replaced_copied_headers", "raised"],
+)
+async def test_pending_stream_app_middleware_lifecycle(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """App middleware rebuilding, replacing, or failing on a stream owns and closes the generator."""
+    closed = False
+    frames: list[tuple[int, int, list[tuple[bytes, bytes]] | None, bytes]] = []
+    responses_out: list[Response] = []
+    created_gens: list[Any] = []
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal closed
+        try:
+            yield b"alpha-"
+            yield b"beta"
+        finally:
+            closed = True
+
+    def handler() -> tuple[int, list[tuple[str, str]], AsyncIterator[bytes]]:
+        gen = body()
+        created_gens.append(gen)
+        return (200, [("x-origin", "stream")], gen)
+
+    monkeypatch.setattr(
+        streaming_mod,
+        "submit_stream_frame",
+        lambda _req_id, status, flags, hdrs, chunk: frames.append((status, flags, hdrs, bytes(chunk))),
+    )
+    pipeline = _compile_worker_middleware_pipeline(
+        (_make_stream_middleware(mode, "x-app-mw", "1"),),
+        compile_handler_table({1: handler}),
+        ExceptionDispatchContext(),
+        None,
+    )
+    await _run_worker_middleware_request(
+        pipeline,
+        make_request(handler_id=1, request_id=701),
+        ExceptionDispatchContext(),
+        responses_out.append,
+    )
+
+    assert len(created_gens) == 1
+    assert created_gens[0].ag_frame is None
+    if mode == "rebuilt":
+        assert closed is True
+        assert responses_out == []
+        header_map = {k.lower(): v for k, v in (frames[0][2] or [])}
+        assert header_map[b"x-app-mw"] == b"1"
+        assert header_map[b"x-origin"] == b"stream"
+        assert streaming_mod._STREAM_SENTINEL_HEADER not in header_map
+        assert b"".join(frame[3] for frame in frames) == b"alpha-beta"
+    else:
+        assert frames == []
+        assert len(responses_out) == 1
+        sent = responses_out[0]
+        header_map = {k.lower(): v for k, v in sent.headers}
+        assert streaming_mod._STREAM_SENTINEL_HEADER not in header_map
+        expected_status = 500 if mode == "raised" else (200 if mode == "replaced_copied_headers" else 202)
+        assert sent.status == expected_status
+        if mode == "replaced_empty":
+            assert bytes(sent.body) == b""
+        elif mode == "replaced_body":
+            assert bytes(sent.body) == b"replaced"
+        elif mode == "replaced_copied_headers":
+            assert bytes(sent.body) == b"override"
+
+
+@pytest.mark.parametrize("mode", ["rebuilt", "replaced_empty", "replaced_body", "raised"])
+@pytest.mark.parametrize("with_app_mw", [False, True], ids=["standalone", "under-app-mw"])
+async def test_pending_stream_route_middleware_lifecycle(
+    mode: str,
+    with_app_mw: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Route middleware rebuilding, replacing, or failing on a stream closes unconsumed generators."""
+    closed = False
+    frames: list[tuple[int, int, list[tuple[bytes, bytes]] | None, bytes]] = []
+    responses_out: list[Response] = []
+    created_gens: list[Any] = []
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal closed
+        try:
+            yield b"route-"
+            yield b"ok"
+        finally:
+            closed = True
+
+    @get("/stream", middleware=[_make_stream_middleware(mode, "x-route-mw", "1")])
+    def stream_route() -> tuple[int, list[tuple[str, str]], AsyncIterator[bytes]]:
+        gen = body()
+        created_gens.append(gen)
+        return (200, [("x-origin", "route")], gen)
+
+    spec = compile_handler_spec(stream_route)
+    if with_app_mw:
+        monkeypatch.setattr(
+            streaming_mod,
+            "submit_stream_frame",
+            lambda _req_id, status, flags, hdrs, chunk: frames.append((status, flags, hdrs, bytes(chunk))),
+        )
+        pipeline = _compile_worker_middleware_pipeline(
+            (_make_stream_middleware("rebuilt", "x-app-mw", "1"),),
+            {1: spec},
+            ExceptionDispatchContext(),
+            None,
+        )
+        await _run_worker_middleware_request(
+            pipeline,
+            make_request(handler_id=1, request_id=702),
+            ExceptionDispatchContext(),
+            responses_out.append,
+        )
+        assert len(created_gens) == 1
+        assert created_gens[0].ag_frame is None
+        if mode == "rebuilt":
+            assert closed is True
+            assert responses_out == []
+            header_map = {k.lower(): v for k, v in (frames[0][2] or [])}
+            assert header_map[b"x-route-mw"] == b"1"
+            assert header_map[b"x-app-mw"] == b"1"
+            assert streaming_mod._STREAM_SENTINEL_HEADER not in header_map
+            assert b"".join(frame[3] for frame in frames) == b"route-ok"
+        else:
+            assert frames == []
+            assert len(responses_out) == 1
+            assert responses_out[0].status == (500 if mode == "raised" else 202)
+        return
+
+    req = make_request(handler_id=1, request_id=702)
+    if mode == "raised":
+        with pytest.raises(RuntimeError, match="stream middleware failure"):
+            await spec.invoker(req)
+        assert len(created_gens) == 1
+        assert created_gens[0].ag_frame is None
+        return
+
+    result = await spec.invoker(req)
+    assert len(created_gens) == 1
+    if mode == "rebuilt":
+        assert isinstance(result, tuple)
+        status, headers, stream_iter = result
+        assert status == 200
+        header_map = {k.lower(): v for k, v in headers}
+        assert header_map[b"x-route-mw"] == b"1"
+        assert streaming_mod._STREAM_SENTINEL_HEADER not in header_map
+        chunks = [chunk async for chunk in stream_iter]
+        assert chunks == [b"route-", b"ok"]
+        assert closed is True
+        assert created_gens[0].ag_frame is None
+    else:
+        assert isinstance(result, Response)
+        assert result.status == 202
+        assert created_gens[0].ag_frame is None
+        assert bytes(result.body) == (b"" if mode == "replaced_empty" else b"replaced")
+
+
+@pytest.mark.parametrize("mode", ["rebuilt", "replaced_empty", "replaced_body", "raised"])
+@pytest.mark.parametrize("with_app_mw", [False, True], ids=["standalone", "under-app-mw"])
+async def test_pending_stream_flattened_mount_lifecycle(
+    mode: str,
+    with_app_mw: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flattened mount middleware rebuilding, replacing, or failing on a stream closes unconsumed generators."""
+    closed = False
+    frames: list[tuple[int, int, list[tuple[bytes, bytes]] | None, bytes]] = []
+    responses_out: list[Response] = []
+    created_gens: list[Any] = []
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal closed
+        try:
+            yield b"flat-"
+            yield b"ok"
+        finally:
+            closed = True
+
+    @get("/stream")
+    def stream_leaf() -> tuple[int, list[tuple[str, str]], AsyncIterator[bytes]]:
+        gen = body()
+        created_gens.append(gen)
+        return (200, [("x-origin", "flat")], gen)
+
+    sub = Vertebra(
+        route_handlers=[stream_leaf],
+        middleware=[_make_stream_middleware(mode, "x-flat-mw", "1")],
+    )
+    root = Vertebra()
+    root.mount("/sub", sub)
+    _routes, _mounts, flattened = root.ingress_route_table()
+    flat_id, entry = next(iter(flattened.items()))
+    spec = compile_flattened_mount_spec(
+        entry,
+        resolve_middlewares=lambda app: worker_mod._resolve_app_middlewares(app, rust_offload_active=False),
+        build_exception_context=lambda app: worker_mod._build_exception_context(
+            app, getattr(app, "error_handler", None)
+        ),
+    )
+
+    if with_app_mw:
+        monkeypatch.setattr(
+            streaming_mod,
+            "submit_stream_frame",
+            lambda _req_id, status, flags, hdrs, chunk: frames.append((status, flags, hdrs, bytes(chunk))),
+        )
+        pipeline = _compile_worker_middleware_pipeline(
+            (_make_stream_middleware("rebuilt", "x-root-mw", "1"),),
+            {flat_id: spec},
+            ExceptionDispatchContext(),
+            None,
+        )
+        req = Request.from_parts("GET", "/sub/stream", request_id=703, handler_id=flat_id, app=root)
+        await _run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), responses_out.append)
+        assert len(created_gens) == 1
+        assert created_gens[0].ag_frame is None
+        if mode == "rebuilt":
+            assert closed is True
+            assert responses_out == []
+            header_map = {k.lower(): v for k, v in (frames[0][2] or [])}
+            assert header_map[b"x-flat-mw"] == b"1"
+            assert header_map[b"x-root-mw"] == b"1"
+            assert streaming_mod._STREAM_SENTINEL_HEADER not in header_map
+            assert b"".join(frame[3] for frame in frames) == b"flat-ok"
+        else:
+            assert frames == []
+            assert len(responses_out) == 1
+            assert responses_out[0].status == (500 if mode == "raised" else 202)
+        return
+
+    req = Request.from_parts("GET", "/sub/stream", request_id=703, handler_id=flat_id, app=root)
+    result = await spec.invoker(req)
+    assert len(created_gens) == 1
+    if mode == "rebuilt":
+        assert isinstance(result, tuple)
+        status, headers, stream_iter = result
+        assert status == 200
+        header_map = {k.lower(): v for k, v in headers}
+        assert header_map[b"x-flat-mw"] == b"1"
+        assert streaming_mod._STREAM_SENTINEL_HEADER not in header_map
+        chunks = [chunk async for chunk in stream_iter]
+        assert chunks == [b"flat-", b"ok"]
+        assert closed is True
+        assert created_gens[0].ag_frame is None
+    else:
+        assert isinstance(result, Response)
+        assert result.status == (500 if mode == "raised" else 202)
+        assert created_gens[0].ag_frame is None
+        if mode == "replaced_empty":
+            assert bytes(result.body) == b""
+        elif mode == "replaced_body":
+            assert bytes(result.body) == b"replaced"
+
+
+async def test_middleware_wrapping_stream_in_background_response_preserves_stream_and_runs_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Middleware wrapping a streaming sentinel in BackgroundResponse keeps the stream, headers, and background task."""
+    bg_ran: list[str] = []
+    frames: list[tuple[int, int, Any, bytes]] = []
+    responses_out: list[Response] = []
+
+    async def _gen() -> AsyncIterator[bytes]:
+        yield b"bg-"
+        yield b"stream"
+
+    async def _wrap_bg(request: Request, call_next: NextHandler) -> Any:
+        resp = await call_next(request)
+        return BackgroundResponse(
+            content=resp,
+            background=[lambda: bg_ran.append("mw-bg")],
+            status_code=201,
+            headers={"x-mw-bg": "yes"},
+        )
+
+    @get("/bg-stream", middleware=[_wrap_bg])
+    async def bg_stream_handler() -> Any:
+        return (200, [("x-origin", "stream")], _gen())
+
+    @get("/bg-stream")
+    async def plain_stream_handler() -> Any:
+        return (200, [("x-origin", "stream")], _gen())
+
+    app = Vertebra(route_handlers=[plain_stream_handler], middleware=[_wrap_bg])
+    spec = compile_handler_spec(bg_stream_handler)
+    req = Request.from_parts("GET", "/bg-stream", request_id=710, handler_id=0, app=app)
+    route_result = await spec.invoker(req)
+    assert isinstance(route_result, BackgroundResponse)
+    assert isinstance(route_result.content, tuple)
+    status, headers, stream_iter = route_result.content
+    assert status == 201
+    hdr_map = {k.lower(): v for k, v in headers}
+    assert hdr_map[b"x-mw-bg"] == b"yes"
+    assert streaming_mod._STREAM_SENTINEL_HEADER not in hdr_map
+    assert b"".join([chunk async for chunk in stream_iter]) == b"bg-stream"
+    for fn in route_result.iter_tasks():
+        fn()
+    assert bg_ran == ["mw-bg"]
+
+    bg_ran.clear()
+    monkeypatch.setattr(
+        streaming_mod,
+        "submit_stream_frame",
+        lambda _req_id, st, flags, hdrs, chunk: frames.append((st, flags, hdrs, bytes(chunk))),
+    )
+    plain_spec = compile_handler_spec(plain_stream_handler)
+    pipeline = _compile_worker_middleware_pipeline((_wrap_bg,), {0: plain_spec}, ExceptionDispatchContext(), None)
+    req2 = Request.from_parts("GET", "/bg-stream", request_id=711, handler_id=0, app=app)
+    await _run_worker_middleware_request(pipeline, req2, ExceptionDispatchContext(), responses_out.append)
+    assert responses_out == []
+    assert frames and frames[0][0] == 201
+    frame_hdrs = {k.lower(): v for k, v in (frames[0][2] or [])}
+    assert frame_hdrs[b"x-mw-bg"] == b"yes"
+    assert streaming_mod._STREAM_SENTINEL_HEADER not in frame_hdrs
+    assert b"".join(frame[3] for frame in frames) == b"bg-stream"
+    assert bg_ran == ["mw-bg"]
+
+
+async def test_nested_mount_middleware_replacing_stream_with_background_response_abandons_cleanly() -> None:
+    """Nested mount middleware returning a non-stream BackgroundResponse abandons the stream without AttributeError."""
+    closed = False
+
+    async def _gen() -> AsyncIterator[bytes]:
+        nonlocal closed
+        try:
+            yield b"ignored"
+        finally:
+            closed = True
+
+    @get("/stream")
+    async def leaf_stream() -> Any:
+        return (200, [("x-origin", "leaf")], _gen())
+
+    async def _replace_with_bg(request: Request, call_next: NextHandler) -> Any:
+        _ = await call_next(request)
+        return BackgroundResponse(content={"replaced": True}, background=[], status_code=202)
+
+    sub = Vertebra(route_handlers=[leaf_stream], middleware=[_replace_with_bg])
+    root = Vertebra()
+    root.mount("/sub", sub)
+    _routes, _mounts, flattened = root.ingress_route_table()
+    flat_id, entry = next(iter(flattened.items()))
+    spec = compile_flattened_mount_spec(
+        entry,
+        resolve_middlewares=lambda app: worker_mod._resolve_app_middlewares(app, rust_offload_active=False),
+        build_exception_context=lambda app: worker_mod._build_exception_context(
+            app, getattr(app, "error_handler", None)
+        ),
+    )
+    req = Request.from_parts("GET", "/sub/stream", request_id=712, handler_id=flat_id, app=root)
+    result = await spec.invoker(req)
+    assert isinstance(result, Response)
+    assert result.status == 202
+    assert closed is False
+    assert streaming_mod._STREAM_SENTINEL_HEADER not in {k.lower() for k, _ in result.headers}

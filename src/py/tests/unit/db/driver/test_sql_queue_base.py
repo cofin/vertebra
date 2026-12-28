@@ -3,7 +3,7 @@
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, Mock
 
 import msgspec
@@ -12,10 +12,12 @@ import pytest
 from tests._support import settle
 from vertebra.db.driver.capabilities import (
     AsyncQueueCancelRequestCapable,
+    AsyncQueuePayloadCapable,
     QueueEntry,
     QueueExtraColumn,
     QueueHeartbeatResult,
     SyncQueueCancelRequestCapable,
+    SyncQueuePayloadCapable,
 )
 from vertebra.db.driver.sql_queue import (
     BaseAsyncSqlQueueStore,
@@ -198,7 +200,8 @@ CREATE TABLE jobs (
 CREATE TABLE vertebra_queue_unique_keys (unique_key TEXT, job_id TEXT, task_name TEXT, created_at_ms INT, expires_at_ms INT);
 CREATE TABLE locks (lease_name TEXT, holder_id TEXT);
 INSERT INTO jobs (job_id) VALUES ('a'), ('b'), ('c'), ('d'), ('e'), ('f');
-UPDATE jobs SET expires_at_ms=2000 WHERE job_id='f';
+UPDATE jobs SET status='ready', expires_at_ms=2000 WHERE job_id='f';
+UPDATE jobs SET expires_at_ms=2000 WHERE job_id='a';
 UPDATE jobs SET metadata='{"region":"us-east","tenant":"ignored"}' WHERE job_id='b';
 INSERT INTO vertebra_queue_unique_keys VALUES ('keep','a','task',1,NULL), ('expire','b','task',2,1500);
 INSERT INTO locks VALUES ('cron','worker');
@@ -408,3 +411,77 @@ async def test_shared_queue_cancel_request_and_renew_claims(
         assert await settle(mode, store.ack("b", attempt=1, worker_id="worker")) is True
         flag_after_ack = db.execute("SELECT cancel_requested FROM jobs WHERE job_id = 'b'").fetchone()[0]
         assert flag_after_ack == 0
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("style", ["qmark", "at", "colon"])
+async def test_shared_queue_replace_payload_statistics_and_ready_only_expire(
+    mode: Literal["sync", "async"],
+    style: Literal["qmark", "at", "colon"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify replace_payload CAS, get_statistics grouping, and ready-only expire_overdue across bind styles."""
+    dialect = SqlQueueDialect("test", style, named_params=style != "qmark")
+    store_type: type[Any] = _SyncStore if mode == "sync" else _AsyncStore
+    protocol_cls = SyncQueuePayloadCapable if mode == "sync" else AsyncQueuePayloadCapable
+    monkeypatch.setattr(store_type, "_sql_dialect", dialect, raising=False)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript(_SCHEMA)
+        db.execute("UPDATE jobs SET payload = ?, status = 'ready', scheduled_at_ms = NULL WHERE job_id = 'c'", (b"v1",))
+        db.execute(
+            "UPDATE jobs SET payload = ?, status = 'ready', scheduled_at_ms = 5000 WHERE job_id = 'd'",
+            (b"sched",),
+        )
+        db.execute(
+            "UPDATE jobs SET payload = ?, status = 'claimed', expires_at_ms = 1500 WHERE job_id = 'a'", (b"run",)
+        )
+        db.execute("UPDATE jobs SET payload = ?, status = 'completed' WHERE job_id = 'b'", (b"done",))
+        db.execute("UPDATE jobs SET status = 'dead_letter', queue = 'other' WHERE job_id = 'e'")
+        db.execute("UPDATE jobs SET status = 'ready', expires_at_ms = 1500 WHERE job_id = 'f'")
+
+        driver = Mock() if mode == "sync" else AsyncMock()
+        driver.execute.side_effect = lambda sql, params: db.execute(sql, params).rowcount
+        driver.select.side_effect = lambda sql, params: [dict(row) for row in db.execute(sql, params)]
+        driver.select_one_or_none.side_effect = lambda sql, params: next(
+            (dict(row) for row in db.execute(sql, params)), None
+        )
+        store: Any = store_type(driver)
+        assert isinstance(cast("object", store), protocol_cls)
+
+        assert await settle(mode, store.replace_payload("c", attempt=1, expected=b"wrong", payload=b"v2")) is False
+        assert await settle(mode, store.replace_payload("c", attempt=2, expected=b"v1", payload=b"v2")) is False
+        assert await settle(mode, store.replace_payload("b", attempt=1, expected=b"done", payload=b"v2")) is False
+        assert await settle(mode, store.replace_payload("c", attempt=1, expected=b"v1", payload=b"v2")) is True
+        assert (await settle(mode, store.get_entry("c"))).payload == b"v2"
+        assert await settle(mode, store.replace_payload("a", attempt=1, expected=b"run", payload=b"run2")) is True
+        assert (await settle(mode, store.get_entry("a"))).payload == b"run2"
+
+        assert await settle(mode, store.expire_overdue(now_ms=2000, limit=5)) == 1
+        assert await settle(mode, store.get_entry_status("f")) == "expired"
+        assert await settle(mode, store.get_entry_status("a")) == "claimed"
+
+        all_stats = await settle(mode, store.get_statistics())
+        assert all_stats == {
+            "ready": 1,
+            "scheduled": 1,
+            "claimed": 1,
+            "completed": 1,
+            "dead_letter": 1,
+            "cancelled": 0,
+            "expired": 1,
+            "dlq": 1,
+            "total": 6,
+        }
+        io_stats = await settle(mode, store.get_statistics("io"))
+        assert io_stats == {
+            "ready": 1,
+            "scheduled": 1,
+            "claimed": 1,
+            "completed": 1,
+            "dead_letter": 0,
+            "cancelled": 0,
+            "expired": 1,
+            "dlq": 0,
+            "total": 5,
+        }

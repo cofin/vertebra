@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import datetime as dt
+import fnmatch
 import gc
 import hashlib
 import io
@@ -667,6 +668,38 @@ async def test_glob_zero_segment_doublestar_preserves_single_star(
         await _resolve(store.put(key, b"x"))
     matched = await _resolve(store.glob(pattern))
     assert sorted(meta.path for meta in matched) == expected
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_glob_zero_segment_doublestar_strips_python314_lowercase_z_suffix(
+    asynchronous: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    r"""Zero-segment `**` globs match when fnmatch.translate emits Python 3.14's `\z` anchor."""
+    real_translate = fnmatch.translate
+
+    def _py314_translate(segment: str) -> str:
+        translated = real_translate(segment)
+        return translated[:-2] + r"\z" if translated.endswith(r"\Z") else translated
+
+    monkeypatch.setattr(fnmatch, "translate", _py314_translate)
+    store = _bulk_store(asynchronous)
+    for key in ("a.parquet", "foo/bar.parquet", "foo/x/bar.parquet", "foo/x/y/bar.parquet", "foobar.parquet"):
+        await _resolve(store.put(key, b"x"))
+    matched = await _resolve(store.glob("foo/**/bar.parquet"))
+    assert sorted(meta.path for meta in matched) == [
+        "foo/bar.parquet",
+        "foo/x/bar.parquet",
+        "foo/x/y/bar.parquet",
+    ]
+    root_matched = await _resolve(store.glob("**/*.parquet"))
+    assert sorted(meta.path for meta in root_matched) == [
+        "a.parquet",
+        "foo/bar.parquet",
+        "foo/x/bar.parquet",
+        "foo/x/y/bar.parquet",
+        "foobar.parquet",
+    ]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

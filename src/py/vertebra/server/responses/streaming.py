@@ -5,7 +5,7 @@ import contextlib
 import dataclasses
 import inspect
 import logging
-from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 import msgspec
@@ -37,7 +37,14 @@ from vertebra.server.dispatch.exceptions import (
     apply_direct_before_send_sync,
     has_async_direct_before_send,
 )
-from vertebra.server.responses.media import _is_valid_response_headers, _normalize_header_pairs, _to_str_header_pairs
+from vertebra.server.offload import _PENDING_STREAM
+from vertebra.server.responses.background import _apply_background_overrides, _notify_direct_submit_async
+from vertebra.server.responses.media import (
+    _is_background_response,
+    _is_valid_response_headers,
+    _normalize_header_pairs,
+    _to_str_header_pairs,
+)
 from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.storage.streaming import StreamingStorageResponse
 
@@ -46,6 +53,7 @@ if TYPE_CHECKING:
     from vertebra.framework.exceptions import _AsyncErrorStub
 
 __all__ = (
+    "PendingStream",
     "_collect_async_stream_bytes",
     "_collect_sync_stream_bytes",
     "_dispatch_stream",
@@ -62,6 +70,308 @@ __all__ = (
 )
 _STREAM_SENTINEL_HEADER: Final[bytes] = b"x-vertebra-stream-sentinel"
 log = logging.getLogger(__name__)
+
+
+class PendingStream:
+    """Per-request owner for deferred streaming responses, direct hooks, and background tasks across middleware.
+
+    Endpoints and stream producers call ``mark`` or ``register_special`` to register a streaming
+    payload and receive a sentinel ``Response`` carrying the internal marker header. Middleware
+    layers may mutate or rebuild that response while keeping the marker header, replace it with
+    another response, or raise. ``claim`` and ``abandon`` close every unconsumed synchronous or
+    asynchronous generator and finalize recorded direct ``before_send`` hooks exactly once.
+    """
+
+    __slots__ = ("_entries", "_hook_contexts", "background_tasks")
+
+    def __init__(self) -> None:
+        self._entries: list[tuple[Response, Any, int]] = []
+        self._hook_contexts: dict[int, list[tuple[ExceptionDispatchContext, Any]]] = {}
+        self.background_tasks: list[Any] = []
+
+    @classmethod
+    def current(cls) -> "PendingStream | None":
+        """Return the active ``PendingStream`` in the current context, or ``None``."""
+        return _PENDING_STREAM.get()
+
+    @contextlib.contextmanager
+    def activate(self) -> Generator["PendingStream"]:
+        """Bind this ``PendingStream`` as the active contextvar owner for the enclosed block."""
+        token = _PENDING_STREAM.set(self)
+        try:
+            yield self
+        finally:
+            _PENDING_STREAM.reset(token)
+
+    def checkpoint(self) -> int:
+        """Return the current entry depth so a nested layer can scope matching and abandonment."""
+        return len(self._entries)
+
+    def has_entries(self, *, since: int = 0) -> bool:
+        """Return True when one or more pending streams were registered at or after ``since``."""
+        return len(self._entries) > since
+
+    def mark(self, raw: Any, response: Response, *, status_code: int | None = None) -> Response:
+        """Stamp ``response`` with this entry's sentinel marker, record ``raw``, and return ``response``."""
+        self._stamp_marker(response, response)
+        self._entries.append((response, raw, response.status if status_code is None else status_code))
+        return response
+
+    def register_special(
+        self,
+        raw: Any,
+        request_id: int,
+        *,
+        status_code: int = 200,
+    ) -> Response | None:
+        """Convert a streaming or special handler result (including ``BackgroundResponse``) into a marked sentinel."""
+        candidate = raw
+        eff_status = status_code
+        bg_headers: Any = None
+        is_bg = _is_background_response(raw)
+        if is_bg:
+            candidate = raw.content
+            if raw.status_code is not None:
+                eff_status = raw.status_code
+            bg_headers = raw.headers
+        sentinel = _make_special_middleware_sentinel(candidate, request_id, status_code=eff_status)
+        if sentinel is None:
+            return None
+        if is_bg:
+            self.background_tasks.extend(raw.iter_tasks())
+        if bg_headers:
+            sentinel = _apply_background_overrides(
+                sentinel,
+                status_code=eff_status,
+                headers=bg_headers,
+                request_id=request_id,
+            )
+        return self.mark(candidate, sentinel, status_code=eff_status)
+
+    def ensure_marker(self, response: Response, *, since: int = 0) -> None:
+        """Ensure ``response`` carries the latest sentinel marker registered at or after ``since``."""
+        if len(self._entries) <= since:
+            return
+        self._stamp_marker(response, self._entries[-1][0])
+
+    def matches(self, response: Any, *, since: int = 0) -> bool:
+        """Return True when ``response`` continues the latest pending stream registered at or after ``since``."""
+        if len(self._entries) <= since:
+            return False
+        return self._is_continuation(response, self._entries[-1][0])
+
+    def record_hook_context(self, ctx: ExceptionDispatchContext, request: Any, *, since: int = 0) -> None:
+        """Associate ``(ctx, request)`` whose direct header hooks ran with the latest pending sentinel."""
+        if not ctx.before_send or len(self._entries) <= since:
+            return
+        sentinel_resp = self._entries[-1][0]
+        self._hook_contexts.setdefault(id(sentinel_resp), []).append((ctx, request))
+
+    async def claim_for_dispatch(
+        self,
+        response: Any,
+        *,
+        since: int = 0,
+    ) -> tuple[Any, list[tuple[ExceptionDispatchContext, Any]]] | None:
+        """Claim a matching pending stream for direct dispatch, closing any earlier unused streams."""
+        if not self.matches(response, since=since):
+            return None
+        sentinel_resp, special_raw, _status = self._entries.pop()
+        if len(self._entries) > since:
+            await self.abandon(since=since, status_code=response.status)
+        hook_entries = self._hook_contexts.pop(id(sentinel_resp), [])
+        merged = _merge_special_response_headers(
+            special_raw,
+            status_code=response.status,
+            extra_headers=list(response.headers),
+        )
+        return merged, hook_entries
+
+    def unwrap_background(self, response: Any, request_id: int) -> Any:
+        """Unwrap nested ``BackgroundResponse`` layers wrapping a ``Response``, collecting their tasks and overrides."""
+        if not _is_background_response(response):
+            return response
+        layers: list[Any] = []
+        inner: Any = response
+        while _is_background_response(inner):
+            layers.append(inner)
+            inner = inner.content
+        if not isinstance(inner, Response):
+            return response
+        for layer in layers:
+            self.background_tasks.extend(layer.iter_tasks())
+        for layer in reversed(layers):
+            inner = _apply_background_overrides(
+                inner,
+                status_code=layer.status_code,
+                headers=layer.headers,
+                request_id=request_id,
+            )
+        return inner
+
+    @staticmethod
+    def status_code_for(response: Any) -> int:
+        """Return the HTTP status code represented by ``response``, defaulting to 500."""
+        if isinstance(response, Response):
+            return response.status
+        if _is_background_response(response) and response.status_code is not None:
+            return response.status_code
+        return 500
+
+    async def claim(self, response: Any, *, since: int = 0) -> Any:
+        """Claim a matching pending stream or abandon unconsumed streams and return ``response``."""
+        claimed = await self.claim_for_dispatch(response, since=since)
+        if claimed is not None:
+            merged, _hook_entries = claimed
+            return merged
+        status_code = self.status_code_for(response)
+        if len(self._entries) > since:
+            await self.abandon(since=since, status_code=status_code)
+        return self.strip_marker(response)
+
+    async def close_streams(self, *, since: int = 0) -> list[Response]:
+        """Close all pending stream iterables at or after ``since`` and return their sentinels."""
+        if len(self._entries) <= since:
+            return []
+        abandoned = self._entries[since:]
+        del self._entries[since:]
+        sentinels: list[Response] = []
+        for sentinel_resp, special_raw, _status in abandoned:
+            await self._close_stream(special_raw)
+            sentinels.append(sentinel_resp)
+        return sentinels
+
+    async def finalize_hooks(
+        self,
+        sentinels: Sequence[Response],
+        status_code: int,
+        *,
+        already_finalized_ctx: ExceptionDispatchContext | None = None,
+        already_finalized_req: Any = None,
+    ) -> None:
+        """Invoke ``on_direct_submit`` completion hooks for abandoned sentinels not yet finalized."""
+        already_hooks = set(already_finalized_ctx.before_send) if already_finalized_ctx is not None else set()
+        for sentinel_resp in sentinels:
+            entries = self._hook_contexts.pop(id(sentinel_resp), [])
+            for hook_ctx, hook_req in entries:
+                if already_finalized_req is not None and hook_req is already_finalized_req and already_hooks:
+                    remaining_hooks = tuple(h for h in hook_ctx.before_send if h not in already_hooks)
+                    if not remaining_hooks:
+                        continue
+                    await _notify_direct_submit_async(
+                        ExceptionDispatchContext(before_send=remaining_hooks),
+                        hook_req,
+                        status_code,
+                    )
+                    continue
+                await _notify_direct_submit_async(hook_ctx, hook_req, status_code)
+
+    async def abandon(
+        self,
+        *,
+        since: int = 0,
+        status_code: int = 500,
+        already_finalized_ctx: ExceptionDispatchContext | None = None,
+        already_finalized_req: Any = None,
+    ) -> None:
+        """Close all pending streams at or after ``since`` and finalize their recorded direct hooks."""
+        sentinels = await self.close_streams(since=since)
+        if sentinels:
+            await self.finalize_hooks(
+                sentinels,
+                status_code,
+                already_finalized_ctx=already_finalized_ctx,
+                already_finalized_req=already_finalized_req,
+            )
+
+    @staticmethod
+    def strip_marker(response: Any) -> Any:
+        """Return ``response`` with any internal stream sentinel header removed."""
+        if not isinstance(response, Response):
+            return response
+        raw_headers = response.headers
+        if not any(name.lower() == _STREAM_SENTINEL_HEADER for name, _ in raw_headers):
+            return response
+        cleaned = [(name, val) for name, val in raw_headers if name.lower() != _STREAM_SENTINEL_HEADER]
+        return Response(status=response.status, body=response.body, headers=cleaned, request_id=response.request_id)
+
+    @staticmethod
+    def build_error_target(
+        hook_entries: Sequence[tuple[ExceptionDispatchContext, Any]],
+    ) -> tuple[ExceptionDispatchContext | None, Any]:
+        """Return ``(ctx, request)`` suitable for ``_notify_direct_error`` across one or more hook layers."""
+        if not hook_entries:
+            return None, None
+        if len(hook_entries) == 1:
+            return hook_entries[0]
+        bound_hooks = tuple(
+            _BoundDirectErrorHook(hook, req)
+            for ctx, req in hook_entries
+            for hook in ctx.before_send
+            if getattr(hook, "on_direct_error", None) is not None
+        )
+        if not bound_hooks:
+            return None, None
+        return ExceptionDispatchContext(before_send=bound_hooks), hook_entries[-1][1]
+
+    @staticmethod
+    def _marker_value(sentinel_resp: Response) -> bytes:
+        return f"{id(sentinel_resp):x}".encode("ascii")
+
+    @classmethod
+    def _stamp_marker(cls, response: Response, sentinel_resp: Response) -> None:
+        marker = cls._marker_value(sentinel_resp)
+        for name, val in response.headers:
+            if name.lower() == _STREAM_SENTINEL_HEADER and val == marker:
+                return
+        response.append_header(_STREAM_SENTINEL_HEADER.decode("ascii"), marker.decode("ascii"))
+
+    @classmethod
+    def _is_continuation(cls, response: Any, sentinel_resp: Response) -> bool:
+        if response is sentinel_resp:
+            return True
+        if not isinstance(response, Response) or len(response.body) != 0:
+            return False
+        if response.status != sentinel_resp.status and not (200 <= response.status < 300 and response.status != 204):
+            return False
+        marker = cls._marker_value(sentinel_resp)
+        return any(name.lower() == _STREAM_SENTINEL_HEADER and value == marker for name, value in response.headers)
+
+    @staticmethod
+    async def _close_stream(special_raw: Any) -> None:
+        stream_match = _extract_streaming_response(special_raw)
+        target = stream_match[2] if stream_match is not None else special_raw
+        aclose_fn = getattr(target, "aclose", None)
+        if callable(aclose_fn):
+            with contextlib.suppress(Exception):
+                res = aclose_fn()
+                if inspect.isawaitable(res):
+                    await res
+            return
+        close_fn = getattr(target, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
+
+
+class _BoundDirectErrorHook:
+    """Adapter binding a ``before_send`` hook to its original request for multi-context stream error reporting."""
+
+    __slots__ = ("_hook", "_request")
+
+    def __init__(self, hook: Any, request: Any) -> None:
+        self._hook = hook
+        self._request = request
+
+    def __call__(self, response: Any, _request: Any) -> Any:
+        """Return ``response`` unchanged when evaluated as a callable hook."""
+        return response
+
+    def on_direct_error(self, _request: Any, exc: BaseException) -> None:
+        """Forward ``on_direct_error`` to the wrapped hook with its bound request."""
+        on_error = getattr(self._hook, "on_direct_error", None)
+        if on_error is not None:
+            on_error(self._request, exc)
 
 
 def _is_async_storage_response(raw: Any) -> TypeGuard[StreamingStorageResponse]:

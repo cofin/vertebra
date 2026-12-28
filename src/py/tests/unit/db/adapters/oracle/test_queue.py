@@ -20,6 +20,7 @@ from vertebra.db.driver import (
 )
 from vertebra.db.driver.capabilities import (
     AsyncQueueCancelRequestCapable,
+    AsyncQueuePayloadCapable,
     AsyncQueueReleaseCapable,
     AsyncQueueStore,
     QueueEntry,
@@ -27,6 +28,7 @@ from vertebra.db.driver.capabilities import (
     QueueHeartbeatResult,
     QueueReservation,
     SyncQueueCancelRequestCapable,
+    SyncQueuePayloadCapable,
     SyncQueueReleaseCapable,
     SyncQueueStore,
 )
@@ -130,7 +132,7 @@ def test_bounded_maintenance_rechecks_eligibility_on_write() -> None:
     store.cleanup_terminal(before_ms=30, limit=3)
     expected = (
         ("status = 'ready'", "scheduled_at_ms <= :now_ms", {"now_ms": 10, "limit_val": 1}),
-        ("status IN ('ready', 'claimed')", "expires_at_ms <= :now_ms", {"now_ms": 20, "limit_val": 2}),
+        ("status = 'ready'", "expires_at_ms <= :now_ms", {"now_ms": 20, "limit_val": 2}),
         (
             "status IN ('completed', 'cancelled', 'dead_letter', 'expired')",
             "COALESCE(completed_at_ms, updated_at_ms) < :before_ms",
@@ -826,3 +828,49 @@ async def test_oracle_queue_store_sorted_heartbeat_updates_heartbeat_at_ms(
     assert [renew_params["j0"], renew_params["j1"]] == ["ora-a", "ora-z"]
     assert renewal.touched_job_ids == frozenset({"ora-a"})
     assert renewal.missed_job_ids == frozenset({"ora-z"})
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_queue_store_replace_payload_statistics_and_reap_stale(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify Oracle replace_payload uses DBMS_LOB.COMPARE, get_statistics normalizes uppercase rows, and reap_stale sets error and completed_at_ms."""
+    driver_cls: Any = {"sync": FakeSyncOracleDriver, "async": FakeAsyncOracleDriver}[mode]
+    store_cls: Any = {"sync": SyncOracleQueueStore, "async": AsyncOracleQueueStore}[mode]
+    payload_proto: Any = {"sync": SyncQueuePayloadCapable, "async": AsyncQueuePayloadCapable}[mode]
+
+    drv = driver_cls()
+    store = store_cls(cast("Any", drv), table_name="billing.jobs")
+    assert isinstance(store, payload_proto)
+
+    assert await settle(mode, store.replace_payload("ora-1", attempt=2, expected=b"old", payload=b"new")) is True
+    rp_sql, rp_params = drv.executed[-1]
+    assert "DBMS_LOB.COMPARE(payload, :expected) = 0" in rp_sql
+    assert "status IN ('ready', 'claimed')" in rp_sql
+    assert rp_params["job_id"] == "ora-1"
+    assert rp_params["attempt"] == 2
+    assert rp_params["expected"] == b"old"
+    assert rp_params["payload"] == b"new"
+
+    await settle(mode, store.reap_stale())
+    reap_sql, _ = drv.executed[-1]
+    assert "error = CASE" in reap_sql
+    assert "completed_at_ms = CASE WHEN attempt >= max_attempts THEN :now_ms ELSE completed_at_ms END" in reap_sql
+
+    drv.select_rows = [
+        {"STATUS": "ready", "CNT": 5, "SCHEDULED_CNT": 2},
+        {"STATUS": "claimed", "CNT": 1, "SCHEDULED_CNT": 0},
+        {"STATUS": "dead_letter", "CNT": 3, "SCHEDULED_CNT": 0},
+    ]
+    stats = await settle(mode, store.get_statistics("critical"))
+    assert stats == {
+        "ready": 3,
+        "scheduled": 2,
+        "claimed": 1,
+        "completed": 0,
+        "dead_letter": 3,
+        "cancelled": 0,
+        "expired": 0,
+        "dlq": 3,
+        "total": 9,
+    }

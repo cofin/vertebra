@@ -3,17 +3,19 @@
 import base64
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from vertebra.db.driver.capabilities import (
     AsyncNotificationSource,
     AsyncQueueCancelRequestCapable,
+    AsyncQueuePayloadCapable,
     AsyncQueueStore,
     QueueEntry,
     QueueHeartbeatResult,
     QueueReservation,
     SyncNotificationSource,
     SyncQueueCancelRequestCapable,
+    SyncQueuePayloadCapable,
     SyncQueueStore,
 )
 from vertebra.utils.serializers import decode_json, encode_json
@@ -702,6 +704,82 @@ end
 return expired
 """
 
+_STORE_REPLACE_PAYLOAD_LUA: Final[str] = """
+local jobs_key = KEYS[1]
+local job_id = ARGV[1]
+local attempt = tonumber(ARGV[2])
+local expected_b64 = ARGV[3]
+local payload_b64 = ARGV[4]
+local now_ms = tonumber(ARGV[5])
+local scope = ARGV[6] or 'unfinished'
+local raw = redis.call('HGET', jobs_key, job_id)
+if not raw then
+    return 0
+end
+local data = cjson.decode(raw)
+local ok_status = false
+if scope == 'unclaimed' then
+    ok_status = (data.status == 'ready')
+elseif scope == 'claimed' then
+    ok_status = (data.status == 'claimed')
+else
+    ok_status = (data.status == 'ready' or data.status == 'claimed')
+end
+if not ok_status or tonumber(data.attempt) ~= attempt then
+    return 0
+end
+if data.payload_b64 ~= expected_b64 then
+    return 0
+end
+data.payload_b64 = payload_b64
+data.updated_at_ms = now_ms
+redis.call('HSET', jobs_key, job_id, cjson.encode(data))
+return 1
+"""
+
+_STORE_GET_STATISTICS_LUA: Final[str] = """
+local jobs_key = KEYS[1]
+local queue_filter = ARGV[1]
+local now_ms = tonumber(ARGV[2])
+local ready = 0
+local scheduled = 0
+local claimed = 0
+local completed = 0
+local dead_letter = 0
+local cancelled = 0
+local expired = 0
+local total = 0
+local vals = redis.call('HVALS', jobs_key)
+for _, raw in ipairs(vals) do
+    local data = cjson.decode(raw)
+    if queue_filter == '' or data.queue == queue_filter then
+        total = total + 1
+        local st = data.status
+        if st == 'ready' then
+            local sched = data.scheduled_at_ms
+            if sched ~= nil and sched ~= cjson.null and tonumber(sched) > now_ms then
+                scheduled = scheduled + 1
+            else
+                ready = ready + 1
+            end
+        elseif st == 'scheduled' then
+            scheduled = scheduled + 1
+        elseif st == 'claimed' then
+            claimed = claimed + 1
+        elseif st == 'completed' then
+            completed = completed + 1
+        elseif st == 'dead_letter' then
+            dead_letter = dead_letter + 1
+        elseif st == 'cancelled' or st == 'interrupted' then
+            cancelled = cancelled + 1
+        elseif st == 'expired' then
+            expired = expired + 1
+        end
+    end
+end
+return {ready, scheduled, claimed, completed, dead_letter, cancelled, expired, total}
+"""
+
 _STORE_ACQUIRE_LEASE_LUA: Final[str] = """
 local lease_key = KEYS[1]
 local owner_id = ARGV[1]
@@ -921,8 +999,28 @@ class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNoti
             cancel_requested_job_ids=cancel_requested,
         )
 
+    @staticmethod
+    def _decode_statistics(raw: Any) -> dict[str, int]:
+        counts = [int(v) for v in raw] if isinstance(raw, (list, tuple)) and len(raw) >= 8 else [0] * 8
+        return {
+            "ready": counts[0],
+            "scheduled": counts[1],
+            "claimed": counts[2],
+            "completed": counts[3],
+            "dead_letter": counts[4],
+            "cancelled": counts[5],
+            "expired": counts[6],
+            "dlq": counts[4],
+            "total": counts[7],
+        }
 
-class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueStore, SyncQueueCancelRequestCapable):
+
+class SyncRESPQueueStore(
+    RESPQueueStoreBase[SyncNotificationSource],
+    SyncQueueStore,
+    SyncQueueCancelRequestCapable,
+    SyncQueuePayloadCapable,
+):
     """Synchronous RESP queue store implementing the full SyncQueueStore capability protocol."""
 
     __slots__ = ()
@@ -1149,6 +1247,41 @@ class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueSt
         raw_records = self._driver.execute_command("HMGET", self._jobs_key, *str_ids)
         return self._filter_entries(raw_records, queue=queue, status=status, limit=limit)
 
+    def get_statistics(self, queue: str | None = None) -> dict[str, int]:
+        """Return aggregated per-status, DLQ, and total counts."""
+        now_ms = int(time.time() * 1000)
+        res = self._driver.eval_script(
+            _STORE_GET_STATISTICS_LUA,
+            keys=[self._jobs_key],
+            args=[queue or "", str(now_ms)],
+        )
+        return self._decode_statistics(res)
+
+    def replace_payload(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> bool:
+        """Atomically replace a job's payload when status scope, attempt, and expected bytes match."""
+        now_ms = int(time.time() * 1000)
+        res = self._driver.eval_script(
+            _STORE_REPLACE_PAYLOAD_LUA,
+            keys=[self._jobs_key],
+            args=[
+                job_id,
+                str(attempt),
+                base64.b64encode(expected).decode("ascii"),
+                base64.b64encode(payload).decode("ascii"),
+                str(now_ms),
+                status_scope,
+            ],
+        )
+        return int(res or 0) > 0
+
     def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
         """Delete terminal queue records completed before before_ms up to limit."""
         res = self._driver.eval_script(
@@ -1316,7 +1449,12 @@ class SyncRESPQueueStore(RESPQueueStoreBase[SyncNotificationSource], SyncQueueSt
         self._driver.close()
 
 
-class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueueStore, AsyncQueueCancelRequestCapable):
+class AsyncRESPQueueStore(
+    RESPQueueStoreBase[AsyncNotificationSource],
+    AsyncQueueStore,
+    AsyncQueueCancelRequestCapable,
+    AsyncQueuePayloadCapable,
+):
     """Asynchronous RESP queue store implementing the full AsyncQueueStore capability protocol."""
 
     __slots__ = ()
@@ -1542,6 +1680,41 @@ class AsyncRESPQueueStore(RESPQueueStoreBase[AsyncNotificationSource], AsyncQueu
         str_ids = [_decode_str(jid) for jid in ordered_ids]
         raw_records = await self._driver.execute_command("HMGET", self._jobs_key, *str_ids)
         return self._filter_entries(raw_records, queue=queue, status=status, limit=limit)
+
+    async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
+        """Return aggregated per-status, DLQ, and total counts."""
+        now_ms = int(time.time() * 1000)
+        res = await self._driver.eval_script(
+            _STORE_GET_STATISTICS_LUA,
+            keys=[self._jobs_key],
+            args=[queue or "", str(now_ms)],
+        )
+        return self._decode_statistics(res)
+
+    async def replace_payload(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> bool:
+        """Atomically replace a job's payload when status scope, attempt, and expected bytes match."""
+        now_ms = int(time.time() * 1000)
+        res = await self._driver.eval_script(
+            _STORE_REPLACE_PAYLOAD_LUA,
+            keys=[self._jobs_key],
+            args=[
+                job_id,
+                str(attempt),
+                base64.b64encode(expected).decode("ascii"),
+                base64.b64encode(payload).decode("ascii"),
+                str(now_ms),
+                status_scope,
+            ],
+        )
+        return int(res or 0) > 0
 
     async def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
         """Delete terminal queue records completed before before_ms up to limit."""

@@ -25,12 +25,14 @@ from vertebra.db.adapters.spanner.queue import (
 )
 from vertebra.db.driver.capabilities import (
     AsyncQueueCancelRequestCapable,
+    AsyncQueuePayloadCapable,
     AsyncQueueReleaseCapable,
     AsyncQueueStore,
     QueueEntry,
     QueueHeartbeatResult,
     QueueReservation,
     SyncQueueCancelRequestCapable,
+    SyncQueuePayloadCapable,
     SyncQueueReleaseCapable,
     SyncQueueStore,
 )
@@ -739,6 +741,7 @@ class _InMemorySpannerQueueWire:
                     job["status"] == "running"
                     and job["locked_until"] is not None
                     and float(job["locked_until"]) <= now_ts
+                    and int(job["attempt"]) < int(job["max_retries"])
                 )
                 if is_pending or is_expired:
                     cands.append({"shard_id": job["shard_id"], "task_id": job["task_id"], "attempt": job["attempt"]})
@@ -1013,8 +1016,9 @@ class _InMemorySpannerQueueWire:
                 return self._result_from_dicts([], row_count=1)
             return self._result_from_dicts([], row_count=0)
 
-        if upper.startswith("UPDATE VERTEBRA_QUEUE_JOBS SET STATUS = 'PENDING', LOCKED_UNTIL = NULL"):
-            now_ts = float(_p("now_ts", 1))
+        if upper.startswith("UPDATE VERTEBRA_QUEUE_JOBS SET STATUS = CASE WHEN ATTEMPT >= MAX_RETRIES"):
+            now_ms = int(_p("now_ms", 1))
+            now_ts = float(_p("now_ts", 2))
             reaped = 0
             for job in jobs.values():
                 if (
@@ -1022,7 +1026,14 @@ class _InMemorySpannerQueueWire:
                     and job["locked_until"] is not None
                     and float(job["locked_until"]) <= now_ts
                 ):
-                    job["status"] = "pending"
+                    if int(job["attempt"]) >= int(job["max_retries"]):
+                        job["status"] = "dead_letter"
+                        err = job.get("last_error") or "Visibility lease expired"
+                        job["last_error"] = err
+                        job["error"] = job.get("error") or err
+                        job["completed_at_ms"] = now_ms
+                    else:
+                        job["status"] = "pending"
                     job["locked_until"] = None
                     job["consumer_name"] = None
                     job["worker_id"] = None
@@ -1030,6 +1041,61 @@ class _InMemorySpannerQueueWire:
                     job["cancel_requested"] = False
                     reaped += 1
             return self._result_from_dicts([], row_count=reaped)
+
+        if upper.startswith("UPDATE VERTEBRA_QUEUE_JOBS SET PAYLOAD ="):
+            payload = str(_p("payload", 1))
+            shard_id = int(_p("shard_id", 2))
+            task_id = str(_p("task_id", 3))
+            expected = str(_p("expected", 4))
+            target = jobs.get((shard_id, task_id))
+            if target is not None and str(target["payload"]) == expected:
+                if "STATUS = 'PENDING'" in upper and "STATUS = 'RUNNING'" in upper:
+                    pending_attempt = int(_p("pending_attempt", 5))
+                    claimed_attempt = int(_p("claimed_attempt", 6))
+                    scope_matched = (target["status"] == "pending" and int(target["attempt"]) == pending_attempt) or (
+                        target["status"] == "running" and int(target["attempt"]) == claimed_attempt
+                    )
+                elif "STATUS = 'PENDING'" in upper:
+                    pending_attempt = int(_p("pending_attempt", 5))
+                    scope_matched = target["status"] == "pending" and int(target["attempt"]) == pending_attempt
+                else:
+                    claimed_attempt = int(_p("claimed_attempt", 5))
+                    scope_matched = target["status"] == "running" and int(target["attempt"]) == claimed_attempt
+                if scope_matched:
+                    target["payload"] = payload
+                    return self._result_from_dicts([], row_count=1)
+            return self._result_from_dicts([], row_count=0)
+
+        if upper.startswith("SELECT STATUS, COUNT(*) AS CNT"):
+            now_ts = float(_p("now_ts", 1))
+            lane_filter = str(_p("lane", 2)) if "WHERE LANE =" in upper else None
+            counts: dict[str, list[int]] = {}
+            for job in jobs.values():
+                if lane_filter is not None and job["lane"] != lane_filter:
+                    continue
+                st = str(job["status"])
+                pair = counts.setdefault(st, [0, 0])
+                pair[0] += 1
+                if st == "pending" and job.get("scheduled_at") is not None and float(job["scheduled_at"]) > now_ts:
+                    pair[1] += 1
+            rows = [{"status": st, "cnt": pair[0], "scheduled_cnt": pair[1]} for st, pair in counts.items()]
+            return self._result_from_dicts(rows)
+
+        if (
+            upper.startswith("SELECT SHARD_ID, TASK_ID FROM VERTEBRA_QUEUE_JOBS WHERE STATUS = 'PENDING'")
+            and "EXPIRES_AT_MS" in upper
+        ):
+            now_ms = int(_p("now_ms", 1))
+            lim = int(_p("limit", 2))
+            overdue = [
+                j
+                for j in jobs.values()
+                if j["status"] == "pending" and j.get("expires_at_ms") is not None and int(j["expires_at_ms"]) <= now_ms
+            ]
+            overdue.sort(key=lambda j: int(j["expires_at_ms"]))
+            return self._result_from_dicts(
+                [{"shard_id": j["shard_id"], "task_id": j["task_id"]} for j in overdue[:lim]]
+            )
 
         if upper.startswith("SELECT SHARD_ID, TASK_ID FROM VERTEBRA_QUEUE_JOBS WHERE STATUS = 'PENDING'"):
             now_ts = float(_p("now_ts", 1))
@@ -1066,20 +1132,22 @@ class _InMemorySpannerQueueWire:
                 [{"shard_id": j["shard_id"], "task_id": j["task_id"]} for j in term_rows[:lim]]
             )
 
-        if upper.startswith("SELECT SHARD_ID, TASK_ID FROM VERTEBRA_QUEUE_JOBS WHERE STATUS IN ('PENDING', 'RUNNING')"):
+        if upper.startswith("UPDATE VERTEBRA_QUEUE_JOBS SET STATUS = 'EXPIRED'") and "EXPIRES_AT_MS" in upper:
             now_ms = int(_p("now_ms", 1))
-            lim = int(_p("limit", 2))
-            overdue = [
-                j
-                for j in jobs.values()
-                if j["status"] in ("pending", "running")
-                and j.get("expires_at_ms") is not None
-                and int(j["expires_at_ms"]) <= now_ms
-            ]
-            overdue.sort(key=lambda j: int(j["expires_at_ms"]))
-            return self._result_from_dicts(
-                [{"shard_id": j["shard_id"], "task_id": j["task_id"]} for j in overdue[:lim]]
-            )
+            expired = 0
+            for j in jobs.values():
+                if (
+                    j["status"] == "pending"
+                    and j.get("expires_at_ms") is not None
+                    and int(j["expires_at_ms"]) <= now_ms
+                ):
+                    j["status"] = "expired"
+                    j["locked_until"] = None
+                    j["worker_id"] = None
+                    j["consumer_name"] = None
+                    j["completed_at_ms"] = now_ms
+                    expired += 1
+            return self._result_from_dicts([], row_count=expired)
 
         if upper.startswith("UPDATE VERTEBRA_QUEUE_JOBS SET SCHEDULED_AT = NULL"):
             shard_id = int(_p("shard_id", 1))
@@ -2146,5 +2214,166 @@ async def test_spanner_queue_stores_sorted_heartbeats_update_heartbeat_at_ms(
         renew_ids = renew_params["p2"] if dialect == "spangres" else renew_params["task_ids"]
         assert renew_ids == ["sp-hb-a", "sp-hb-missing", "sp-hb-z"]
         assert wire.jobs[(store._shard_for("sp-hb-a"), "sp-hb-a")]["heartbeat_at_ms"] is not None
+    finally:
+        await settle(mode, store.close() if mode == "sync" else store.aclose())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
+async def test_spanner_replace_payload_statistics_expire_and_max_retries(
+    mode: Literal["sync", "async"],
+    dialect: Literal["googlesql", "spangres"],
+) -> None:
+    """Verify Spanner replace_payload, get_statistics, ready-only expire_overdue, and max_retries enforcement."""
+    wire = _InMemorySpannerQueueWire(dialect)
+    cfg = SpannerConfig(
+        project_id="p",
+        instance_id="i",
+        database_id="d",
+        dialect=dialect,
+        endpoint="http://localhost:9010",
+    )
+    if mode == "sync":
+        store: Any = SyncSpannerQueueStore(
+            SyncSpannerDriver(cfg, client=wire.sync_client()), shard_count=8, cleanup_on_ack=False
+        )
+        assert isinstance(store, SyncQueuePayloadCapable)
+    else:
+        store = AsyncSpannerQueueStore(
+            AsyncSpannerDriver(cfg, client=wire.async_client()), shard_count=8, cleanup_on_ack=False
+        )
+        assert isinstance(store, AsyncQueuePayloadCapable)
+
+    try:
+        await settle(mode, store.ensure_schema())
+        now_ms = int(time.time() * 1000)
+        await settle(
+            mode,
+            store.enqueue(QueueEntry(job_id="sp-cas", queue="q1", task_name="t", payload=b"\x80raw", max_attempts=2)),
+        )
+        await settle(
+            mode,
+            store.enqueue(
+                QueueEntry(
+                    job_id="sp-sched",
+                    queue="q1",
+                    task_name="t",
+                    payload=b"sched",
+                    scheduled_at_ms=now_ms + 60_000,
+                )
+            ),
+        )
+        await settle(
+            mode,
+            store.enqueue(
+                QueueEntry(
+                    job_id="sp-exp-ready",
+                    queue="q1",
+                    task_name="t",
+                    payload=b"exp",
+                    expires_at_ms=now_ms - 1000,
+                )
+            ),
+        )
+        await settle(
+            mode,
+            store.enqueue(
+                QueueEntry(
+                    job_id="sp-exhaust",
+                    queue="q2",
+                    task_name="t",
+                    payload=b"exh",
+                    max_attempts=1,
+                    expires_at_ms=now_ms - 1000,
+                )
+            ),
+        )
+
+        assert (
+            await settle(mode, store.replace_payload("sp-cas", attempt=0, expected=b"\x80raw", payload=b"v2")) is False
+        )
+        assert await settle(mode, store.replace_payload("sp-cas", attempt=1, expected=b"bad", payload=b"v2")) is False
+        assert (
+            await settle(mode, store.replace_payload("sp-cas", attempt=2, expected=b"\x80raw", payload=b"v2")) is False
+        )
+        assert (
+            await settle(
+                mode,
+                store.replace_payload("sp-cas", attempt=1, expected=b"\x80raw", payload=b"v2", status_scope="claimed"),
+            )
+            is False
+        )
+        assert (
+            await settle(
+                mode,
+                store.replace_payload(
+                    "sp-cas", attempt=1, expected=b"\x80raw", payload=b"v2", status_scope="unclaimed"
+                ),
+            )
+            is True
+        )
+        assert (await settle(mode, store.get_entry("sp-cas"))).payload == b"v2"
+
+        claimed_exh = await settle(mode, store.claim(["q2"], limit=1, worker_id="w-exh", lease_seconds=0.0))
+        assert [c.job_id for c in claimed_exh] == ["sp-exhaust"]
+        assert (
+            await settle(
+                mode,
+                store.replace_payload(
+                    "sp-exhaust", attempt=1, expected=b"exh", payload=b"exh2", status_scope="unclaimed"
+                ),
+            )
+            is False
+        )
+        assert (
+            await settle(
+                mode,
+                store.replace_payload(
+                    "sp-exhaust", attempt=1, expected=b"exh", payload=b"exh2", status_scope="claimed"
+                ),
+            )
+            is True
+        )
+        assert (await settle(mode, store.get_entry("sp-exhaust"))).payload == b"exh2"
+
+        assert await settle(mode, store.expire_overdue(now_ms=now_ms, limit=5)) == 1
+        assert await settle(mode, store.get_entry_status("sp-exp-ready")) == "expired"
+        assert await settle(mode, store.get_entry_status("sp-exhaust")) == "running"
+
+        wire.jobs[(store._shard_for("sp-exhaust"), "sp-exhaust")]["locked_until"] = time.time() - 10.0
+        assert await settle(mode, store.claim(["q2"], limit=1, worker_id="w-other", lease_seconds=30.0)) == []
+        assert await settle(mode, store.reap_stale()) == 1
+        reaped_row = wire.jobs[(store._shard_for("sp-exhaust"), "sp-exhaust")]
+        assert reaped_row["status"] == "dead_letter"
+        assert reaped_row["error"] == "Visibility lease expired"
+        assert reaped_row["completed_at_ms"] is not None
+        assert (
+            await settle(mode, store.replace_payload("sp-exhaust", attempt=1, expected=b"exh2", payload=b"v3")) is False
+        )
+
+        stats_all = await settle(mode, store.get_statistics())
+        assert stats_all == {
+            "ready": 1,
+            "scheduled": 1,
+            "claimed": 0,
+            "completed": 0,
+            "dead_letter": 1,
+            "cancelled": 0,
+            "expired": 1,
+            "dlq": 1,
+            "total": 4,
+        }
+        stats_q1 = await settle(mode, store.get_statistics("q1"))
+        assert stats_q1 == {
+            "ready": 1,
+            "scheduled": 1,
+            "claimed": 0,
+            "completed": 0,
+            "dead_letter": 0,
+            "cancelled": 0,
+            "expired": 1,
+            "dlq": 0,
+            "total": 3,
+        }
     finally:
         await settle(mode, store.close() if mode == "sync" else store.aclose())

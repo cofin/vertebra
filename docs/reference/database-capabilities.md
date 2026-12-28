@@ -62,6 +62,18 @@ Pass a provider to [`build_tools`](agent/runtime.md#provider-tools) to expose ty
       members: false
       summary: false
 
+::: vertebra.db.driver.capabilities.SyncQueuePayloadCapable
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
+::: vertebra.db.driver.capabilities.AsyncQueuePayloadCapable
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+
 ::: vertebra.db.adapters.postgres.notify.SyncPostgresNotificationSource
     options:
       heading_level: 4

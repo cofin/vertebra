@@ -1,15 +1,19 @@
 """Unit tests for StdioMCPTransport non-blocking notification dispatch and re-entrant RPC safety."""
 
 import asyncio
+import io
 import logging
 import sys
 from collections.abc import AsyncIterator, Mapping
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
 from vertebra.agent.mcp.protocol import CLIENT_CAPABILITIES_META, CLIENT_INFO_META, PROTOCOL_VERSION_META
+from vertebra.agent.mcp.service import MCPCore
+from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.mcp.stdio_bridge import BridgeResponse, PooledBridgeTransport, StaticTokenSource, _StdioRelay
 from vertebra.agent.mcp.transports._mixin import MAX_SERVER_REQUEST_TASKS
 from vertebra.agent.mcp.transports.stdio import StdioMCPTransport
@@ -509,3 +513,55 @@ async def test_stdio_relay_tasks_result_does_not_block_stdin_and_handles_transpo
         assert eof_relay._active_posts == {}
     finally:
         eof_release.set()
+
+
+async def test_run_stdio_server_bounds_default_stdin_line_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default stdin reads cap each line at max_message_bytes and discard oversized tails."""
+    oversized = b'{"jsonrpc":"2.0","id":1,"method":"ping","pad":"' + (b"a" * 512) + b'"}\n'
+    valid = encode_json_bytes({"jsonrpc": "2.0", "id": 2, "method": "ping"}) + b"\n"
+    raw_stream = io.BytesIO(oversized + valid)
+    seen_limits: list[int | None] = []
+
+    class _BoundedRecordingStream:
+        def readline(self, size: int = -1) -> bytes:
+            seen_limits.append(size)
+            return raw_stream.readline(size)
+
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=_BoundedRecordingStream()))
+    outputs: list[dict[str, Any]] = []
+
+    async def _capture(payload: bytes) -> None:
+        outputs.append(decode_json(payload))
+
+    core = MCPCore()
+    try:
+        rc = await run_stdio_server(core, stdout=_capture, max_message_bytes=128)
+        assert rc == 0
+    finally:
+        await core.aclose()
+
+    assert seen_limits and all(limit is not None and limit > 0 for limit in seen_limits)
+    assert any(msg.get("error", {}).get("code") == -32600 for msg in outputs)
+    assert any(msg.get("id") == 2 and "result" in msg for msg in outputs)
+
+
+async def test_run_stdio_server_accepts_exact_max_bytes_crlf_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CRLF-terminated message whose stripped payload equals max_message_bytes is not truncated."""
+    payload = encode_json_bytes({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+    raw_stream = io.BytesIO(payload + b"\r\n")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=raw_stream))
+    outputs: list[dict[str, Any]] = []
+
+    async def _capture(data: bytes) -> None:
+        outputs.append(decode_json(data))
+
+    core = MCPCore()
+    try:
+        rc = await run_stdio_server(core, stdout=_capture, max_message_bytes=len(payload))
+        assert rc == 0
+    finally:
+        await core.aclose()
+
+    assert len(outputs) == 1
+    assert outputs[0].get("id") == 7
+    assert "result" in outputs[0]

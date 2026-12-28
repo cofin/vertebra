@@ -8,7 +8,6 @@ from typing import Any
 
 import pytest
 
-import vertebra.db.adapters.spanner as sp_pkg
 from vertebra._vertebra import (
     AsyncGcpTokenCache,
     BigQueryError,
@@ -175,7 +174,6 @@ def test_spanner_package_import_is_lazy() -> None:
         assert "vertebra.db.adapters.spanner.mutations" not in sys.modules
         assert "vertebra.db.adapters.spanner._native" not in sys.modules
         assert fresh_pkg.Mutation is importlib.import_module("vertebra.db.adapters.spanner.mutations").Mutation
-        assert sp_pkg.Mutation is importlib.import_module("vertebra.db.adapters.spanner.mutations").Mutation or True
     finally:
         for name in list(sys.modules):
             if name == "vertebra.db.adapters.spanner" or name.startswith("vertebra.db.adapters.spanner."):

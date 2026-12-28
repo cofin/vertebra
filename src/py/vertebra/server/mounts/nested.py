@@ -13,14 +13,8 @@ from vertebra.framework.exceptions import MethodNotAllowedException
 from vertebra.framework.middleware.pipeline import compile_middleware_chain
 from vertebra.server.discovery import find_document
 from vertebra.server.dispatch.batch import (
-    _WORKER_MW_BG_TASKS,
-    _WORKER_MW_SPECIAL,
-    _close_abandoned_stream,
     _compile_worker_middleware_pipeline,
     _discovery_response,
-    _finalize_abandoned_stream_hooks,
-    _is_stream_sentinel_continuation,
-    _record_stream_hook_context,
     _run_worker_middleware_request,
     split_mount_prefix_as_sent,
 )
@@ -31,7 +25,7 @@ from vertebra.server.dispatch.exceptions import (
     handle_exception_async,
     prepare_response_coercer,
 )
-from vertebra.server.dispatch.handlers import _coerce_middleware_response, compile_handler_table
+from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.server.mounts.middleware import (
     drive_asgi_mount,
     drive_rsgi_mount,
@@ -39,6 +33,7 @@ from vertebra.server.mounts.middleware import (
     mount_stream_scope,
 )
 from vertebra.server.mounts.spec import _AsgiMountRunner
+from vertebra.server.responses import PendingStream, _coerce_middleware_response
 
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra
@@ -193,60 +188,43 @@ class MountedAppRunner:
         root_path = request.state.get("root_path", "") + concrete
         if root_path:
             nested.state["root_path"] = root_path
-        special_slot = _WORKER_MW_SPECIAL.get()
-        slot_start = len(special_slot) if special_slot is not None else 0
+        pending = PendingStream.current()
+        checkpoint = pending.checkpoint() if pending is not None else 0
         try:
             response = await self._pipeline(nested)
         except asyncio.CancelledError:
-            if special_slot is not None and len(special_slot) > slot_start:
-                abandoned = special_slot[slot_start:]
-                del special_slot[slot_start:]
-                for abandoned_sentinel, special_raw, _status in abandoned:
-                    await _close_abandoned_stream(special_raw)
-                    await _finalize_abandoned_stream_hooks(abandoned_sentinel, 499)
+            if pending is not None:
+                await pending.abandon(since=checkpoint, status_code=499)
             raise
         except Exception as exc:
-            background_tasks = _WORKER_MW_BG_TASKS.get()
-            if background_tasks is not None:
-                background_tasks.clear()
-            abandoned_exc: list[tuple[Response, Any, int]] = []
-            if special_slot is not None and len(special_slot) > slot_start:
-                abandoned_exc = special_slot[slot_start:]
-                del special_slot[slot_start:]
-                for _abandoned_sentinel, special_raw, _status in abandoned_exc:
-                    await _close_abandoned_stream(special_raw)
+            if pending is not None:
+                pending.background_tasks.clear()
+            abandoned_exc = await pending.close_streams(since=checkpoint) if pending is not None else []
             response = cast(
                 "Response",
                 await handle_exception_async(exc, nested, self._context, coerce_response=self._coercer),
             )
-            for abandoned_sentinel, _special_raw, _status in abandoned_exc:
-                await _finalize_abandoned_stream_hooks(
-                    abandoned_sentinel,
+            if pending is not None and abandoned_exc:
+                await pending.finalize_hooks(
+                    abandoned_exc,
                     response.status,
                     already_finalized_ctx=self._context,
                     already_finalized_req=nested,
                 )
         else:
-            is_stream_sentinel = (
-                special_slot is not None
-                and len(special_slot) > slot_start
-                and _is_stream_sentinel_continuation(response, special_slot[-1][0])
-            )
-            if not is_stream_sentinel and special_slot is not None and len(special_slot) > slot_start:
-                abandoned = special_slot[slot_start:]
-                del special_slot[slot_start:]
-                for abandoned_sentinel, special_raw, _status in abandoned:
-                    await _close_abandoned_stream(special_raw)
-                    await _finalize_abandoned_stream_hooks(abandoned_sentinel, response.status)
-            elif is_stream_sentinel and special_slot is not None:
-                if self._inherit_before_send and self._parent_context.before_send:
-                    active_sentinel = special_slot[-1][0]
-                    response = cast(
-                        "Response",
-                        await apply_direct_before_send_async(response, request, self._parent_context.before_send),
-                    )
-                    _record_stream_hook_context(active_sentinel, self._parent_context, request)
-                return response
+            if pending is not None and pending.has_entries(since=checkpoint):
+                response = pending.unwrap_background(response, request.request_id)
+                if pending.matches(response, since=checkpoint):
+                    if self._inherit_before_send and self._parent_context.before_send:
+                        response = cast(
+                            "Response",
+                            await apply_direct_before_send_async(response, request, self._parent_context.before_send),
+                        )
+                        pending.record_hook_context(self._parent_context, request, since=checkpoint)
+                        pending.ensure_marker(response, since=checkpoint)
+                    return response
+                await pending.abandon(since=checkpoint, status_code=PendingStream.status_code_for(response))
+                response = PendingStream.strip_marker(response)
         if self._inherit_before_send and self._parent_context.before_send:
             response = cast(
                 "Response",

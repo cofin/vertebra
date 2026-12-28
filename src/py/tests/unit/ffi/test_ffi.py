@@ -2,7 +2,9 @@
 
 import asyncio
 import base64
+import contextvars
 import gc
+import io
 import sys
 import threading
 import time
@@ -39,11 +41,15 @@ from vertebra._vertebra import (
     TaskPanicError,
     WsgiEnviron,
     WsgiEnvironIterator,
+    _active_request_tasks,
+    _RequestTask,
     _set_stream_sink,
     _WsgiStartResponse,
     cancel_request_sleep,
     discovery_withdraw,
+    drive_asgi_batch,
     drive_native_batch,
+    drive_rsgi_batch,
     get_request_notify_fd,
     grpc_timeout_seconds,
     hydrate_one_vectorcall,
@@ -348,13 +354,13 @@ def test_msgspec_decoder_cache_collects_dynamic_struct_class() -> None:
     assert generic_req.decode_msgspec(list[int], "json") == [1, 2, 3]
 
 
-def test_stepped_coroutine_breaks_self_referential_cycle_on_gc() -> None:
-    """Verify SteppedCoroutine cyclic GC hooks collect unfinished self-referential tasks."""
+def test_request_task_breaks_self_referential_cycle_on_gc() -> None:
+    """Verify _RequestTask cyclic GC hooks collect unfinished self-referential tasks."""
 
     class _CycleMarker:
         coro: Any = None
 
-    def _spawn_cyclic_stepped_coroutine() -> weakref.ref[_CycleMarker]:
+    def _spawn_cyclic_request_task() -> weakref.ref[_CycleMarker]:
         loop = asyncio.new_event_loop()
         marker = _CycleMarker()
         marker_ref = weakref.ref(marker)
@@ -380,9 +386,246 @@ def test_stepped_coroutine_breaks_self_referential_cycle_on_gc() -> None:
             loop.close()
         return marker_ref
 
-    marker_ref = _spawn_cyclic_stepped_coroutine()
+    marker_ref = _spawn_cyclic_request_task()
     gc.collect()
     assert marker_ref() is None
+    assert _active_request_tasks() == 0
+
+
+async def test_request_task_full_asyncio_contract() -> None:
+    """Verify _RequestTask implements cancel before first wait, uncancel, await, stack inspection, callbacks, and repr."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    captured: list[Any] = []
+    callback_events: list[str] = []
+
+    async def _cancel_before_wait() -> bytes:
+        task: object = asyncio.current_task()
+        assert isinstance(task, _RequestTask)
+        captured.append(task)
+        assert task.get_loop() is loop
+        assert task.done() is False
+        assert task.cancelled() is False
+        with pytest.raises(asyncio.InvalidStateError):
+            task.result()
+        with pytest.raises(asyncio.InvalidStateError):
+            task.exception()
+        assert task.cancel("early-cancel") is True
+        assert task.cancelling() == 1
+        assert task.uncancel() == 0
+        assert task.cancelling() == 0
+        assert task.cancel("before-first-yield") is True
+        assert task.cancelling() == 1
+        try:
+            await gate.wait()
+        except asyncio.CancelledError as exc:
+            assert exc.args == ("before-first-yield",)
+            raise
+        return b"unreachable"
+
+    async def _inspect_and_finish() -> bytes:
+        task: object = asyncio.current_task()
+        assert isinstance(task, _RequestTask)
+        captured.append(task)
+        task.set_name(12345)
+        assert task.get_name() == "12345"
+        assert "12345" in repr(task)
+        assert weakref.ref(task)() is task
+
+        def _removable(_done: Any) -> None:
+            callback_events.append("removed")
+
+        task.add_done_callback(_removable)
+        assert task.remove_done_callback(_removable) == 1
+        task.add_done_callback(lambda _done: callback_events.append("done"))
+        started.set()
+        await gate.wait()
+        return b"ok"
+
+    before = asyncio.all_tasks(loop)
+    with _native.TestResponseSink() as sink:
+        drive_native_batch([(501, _cancel_before_wait(), 200), (502, _inspect_and_finish(), 200)], loop_obj=loop)
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        inspect_task = captured[1]
+        assert _active_request_tasks() >= 1
+        assert inspect_task in asyncio.all_tasks(loop) - before
+        stack = inspect_task.get_stack()
+        assert len(stack) >= 1
+        buf = io.StringIO()
+        inspect_task.print_stack(file=buf)
+        assert "12345" in buf.getvalue()
+        gate.set()
+        cancel_task = captured[0]
+        gathered = await asyncio.gather(cancel_task, return_exceptions=True)
+        assert isinstance(gathered[0], asyncio.CancelledError)
+        assert cancel_task.cancelled() is True
+        assert cancel_task._cancel_message == "before-first-yield"
+        assert await inspect_task == b"ok"
+        assert inspect_task.done() is True
+        assert inspect_task.exception() is None
+    await asyncio.sleep(0)
+    assert callback_events == ["done"]
+    assert _active_request_tasks() == 0
+    responses = sink.raw_responses
+    assert any(req_id == 502 and body == b"ok" for req_id, _, _, body in responses)
+
+
+def test_request_task_cancelled_cycle_is_collected_by_gc() -> None:
+    """Cancelled _RequestTask holding a local self-reference in its traceback frame is collected by GC."""
+    init_transport()
+
+    class _Marker:
+        pass
+
+    def _run_cancelled_cycle() -> tuple[weakref.ref[_Marker], weakref.ref[Any]]:
+        loop = asyncio.new_event_loop()
+        marker = _Marker()
+        marker_ref = weakref.ref(marker)
+        task_ref_box: list[weakref.ref[Any]] = []
+
+        async def _driver() -> None:
+            gate = asyncio.Event()
+
+            async def _handler() -> bytes:
+                self_task = asyncio.current_task()
+                assert self_task is not None
+                task_ref_box.append(weakref.ref(self_task))
+                _ = (marker, self_task)
+                await gate.wait()
+                return b"never"
+
+            with _native.TestResponseSink():
+                drive_native_batch([(901, _handler(), 200)], loop_obj=loop)
+                await asyncio.sleep(0)
+                t = task_ref_box[0]()
+                assert t is not None
+                t.cancel("gc-check")
+                await asyncio.gather(t, return_exceptions=True)
+
+        try:
+            loop.run_until_complete(_driver())
+        finally:
+            loop.close()
+        return marker_ref, task_ref_box[0]
+
+    marker_ref, task_ref = _run_cancelled_cycle()
+    gc.collect()
+    assert marker_ref() is None
+    assert task_ref() is None
+    assert _active_request_tasks() == 0
+
+
+async def test_request_task_self_await_callback_context_and_remove_safety() -> None:
+    """_RequestTask rejects self-await, preserves callback ContextVar, and survives __eq__ errors on removal."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    var: contextvars.ContextVar[str] = contextvars.ContextVar("req_cb_ctx", default="root")
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    self_await_errors: list[str] = []
+    cb_seen: list[tuple[str, str]] = []
+    captured: list[Any] = []
+
+    async def _self_awaiter() -> bytes:
+        current: object = asyncio.current_task()
+        assert isinstance(current, _RequestTask)
+        try:
+            await current
+        except RuntimeError as exc:
+            self_await_errors.append(str(exc))
+        return b"done"
+
+    async def _callback_holder() -> bytes:
+        current: object = asyncio.current_task()
+        assert isinstance(current, _RequestTask)
+        captured.append(current)
+        started.set()
+        await gate.wait()
+        return b"ok"
+
+    class _ExplodingEq:
+        def __call__(self, _done: Any) -> None:
+            cb_seen.append(("exploding", var.get()))
+
+        def __eq__(self, _other: object) -> bool:
+            raise ValueError("eq boom")
+
+    async def _inline_cancel() -> bytes:
+        current: object = asyncio.current_task()
+        assert isinstance(current, _RequestTask)
+        captured.append(current)
+        current.cancel("inline-stop")
+        return b"ignored"
+
+    with _native.TestResponseSink():
+        drive_native_batch([(902, _self_awaiter(), 200), (903, _callback_holder(), 200)], loop_obj=loop)
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        holder = captured[0]
+
+        ctx_token = var.set("caller-ctx")
+        try:
+            holder.add_done_callback(lambda _done: cb_seen.append(("first", var.get())))
+            holder.add_done_callback(_ExplodingEq())
+            holder.add_done_callback(lambda _done: cb_seen.append(("second", var.get())))
+        finally:
+            var.reset(ctx_token)
+
+        with pytest.raises(ValueError, match="eq boom"):
+            holder.remove_done_callback(object())
+
+        gate.set()
+        assert await holder == b"ok"
+        await asyncio.sleep(0)
+
+        drive_native_batch([(904, _inline_cancel(), 200)], loop_obj=loop)
+
+    assert len(self_await_errors) == 1
+    assert "Task cannot await on itself" in self_await_errors[0]
+    assert cb_seen == [("first", "caller-ctx"), ("exploding", "caller-ctx"), ("second", "caller-ctx")]
+    assert captured[1].cancelled() is True
+    assert _active_request_tasks() == 0
+
+
+def test_drive_batches_on_stopped_loop_provide_current_task() -> None:
+    """Stopped-loop calls to drive_native_batch, drive_asgi_batch, and drive_rsgi_batch run inside a task."""
+    init_transport()
+    loop = asyncio.new_event_loop()
+    observed: list[tuple[str, bool]] = []
+    try:
+
+        async def _native_handler() -> bytes:
+            async with asyncio.timeout(5.0):
+                observed.append(("native", asyncio.current_task() is not None))
+                await asyncio.sleep(0)
+            return b"native"
+
+        async def _asgi(scope: Any, _receive: Any, send: Any) -> None:
+            _ = scope
+            async with asyncio.timeout(5.0):
+                observed.append(("asgi", asyncio.current_task() is not None))
+                await asyncio.sleep(0)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"asgi"})
+
+        async def _rsgi(scope: Any, proto: Any) -> None:
+            _ = scope
+            async with asyncio.timeout(5.0):
+                observed.append(("rsgi", asyncio.current_task() is not None))
+                await asyncio.sleep(0)
+            proto.response_bytes(200, [], b"rsgi")
+
+        with _native.TestResponseSink() as sink:
+            drive_native_batch([(601, _native_handler(), 200)], loop_obj=loop)
+            drive_asgi_batch(_asgi, [Request.from_parts("GET", "/a", b"", request_id=602)], loop_obj=loop)
+            drive_rsgi_batch(_rsgi, [Request.from_parts("GET", "/r", b"", request_id=603)], loop_obj=loop)
+        bodies = {req_id: body for req_id, _, _, body in sink.raw_responses}
+        assert bodies == {601: b"native", 602: b"asgi", 603: b"rsgi"}
+        assert observed == [("native", True), ("asgi", True), ("rsgi", True)]
+        assert _active_request_tasks() == 0
+    finally:
+        loop.close()
 
 
 @pytest.mark.parametrize(

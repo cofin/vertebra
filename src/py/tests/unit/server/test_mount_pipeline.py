@@ -1450,3 +1450,77 @@ def test_middleware_mount_runner_spawn_batch_executes_on_idle_inline_loop(
     assert [resp.request_id for resp in submitted] == [881, 882]
     assert all(resp.status == 200 and bytes(resp.body) == b"inline-ok" for resp in submitted)
     assert all(_header(resp, "x-root") == "1" for resp in submitted)
+
+
+@pytest.mark.parametrize("mode", ["rebuilt", "replaced_empty", "replaced_body", "raised"])
+@pytest.mark.parametrize("layer", ["child", "parent"])
+async def test_nested_mount_pending_stream_middleware_lifecycle(
+    mode: str,
+    layer: str,
+    client: _Client,
+) -> None:
+    """MountedAppRunner middleware rebuilding, replacing, or failing on a stream closes unconsumed generators."""
+    closed = False
+    created_gens: list[Any] = []
+
+    async def body() -> AsyncGenerator[bytes, None]:
+        nonlocal closed
+        try:
+            yield b"nested-"
+            yield b"ok"
+        finally:
+            closed = True
+
+    @get("/stream")
+    def stream_handler() -> tuple[int, list[tuple[str, str]], AsyncGenerator[bytes, None]]:
+        gen = body()
+        created_gens.append(gen)
+        return (200, [("x-origin", "nested")], gen)
+
+    async def stream_mw(request: Request, call_next: NextHandler) -> Response:
+        resp = await call_next(request)
+        if mode == "rebuilt":
+            headers = [*resp.headers, (f"x-{layer}-mw".encode(), b"1")]
+            return Response(resp.status, resp.body, headers, resp.request_id)
+        if mode == "replaced_empty":
+            return Response(202, b"", [("x-replaced", "empty")], resp.request_id)
+        if mode == "replaced_body":
+            return Response(202, b"replaced", [("x-replaced", "body")], resp.request_id)
+        msg = "nested stream middleware failure"
+        raise RuntimeError(msg)
+
+    child_app = Vertebra(route_handlers=[stream_handler])
+    runner = MountedAppRunner(
+        child_app,
+        prefix="/sub",
+        joined_prefix="/sub",
+        context=ExceptionDispatchContext(),
+        middlewares=(stream_mw,) if layer == "child" else (),
+        children=(),
+        parent_middlewares=(stream_mw,) if layer == "parent" else (),
+        parent_context=ExceptionDispatchContext(),
+    )
+
+    await runner.run(Request.from_parts("GET", "/sub/stream", request_id=901), client.submit)
+
+    assert len(created_gens) == 1
+    assert created_gens[0].ag_frame is None
+    if mode == "rebuilt":
+        assert closed is True
+        assert client.responses == []
+        header_map = {k.lower(): v for k, v in (client.frames[0][2] or [])}
+        assert header_map[f"x-{layer}-mw".encode()] == b"1"
+        assert header_map[b"x-origin"] == b"nested"
+        assert streaming_mod._STREAM_SENTINEL_HEADER not in header_map
+        assert client.body == b"nested-ok"
+    else:
+        assert client.frames == []
+        assert len(client.responses) == 1
+        sent = client.responses[0]
+        header_map = {k.lower(): v for k, v in sent.headers}
+        assert streaming_mod._STREAM_SENTINEL_HEADER not in header_map
+        assert sent.status == (500 if mode == "raised" else 202)
+        if mode == "replaced_empty":
+            assert bytes(sent.body) == b""
+        elif mode == "replaced_body":
+            assert bytes(sent.body) == b"replaced"

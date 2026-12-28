@@ -72,13 +72,12 @@ _EVENT_MEMO_SIZE = 1024
 class _SettlementWake:
     """Settlement signal that interrupts one stream reader on the reader's event loop."""
 
-    __slots__ = ("fired", "loop", "scope", "task")
+    __slots__ = ("fired", "loop", "scope")
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
         self.fired = False
         self.scope: CancelScope | None = None
-        self.task: asyncio.Task[SseFrame] | None = None
 
     def notify(self, task: Task) -> None:
         """Schedule the wake on the reader's loop; callable from any thread."""
@@ -90,8 +89,6 @@ class _SettlementWake:
         self.fired = True
         if self.scope is not None:
             self.scope.cancel()
-        if self.task is not None and not self.task.done():
-            self.task.cancel()
 
 
 def resolve_hub_broker(service: "A2AService") -> HubStreamBroker | None:
@@ -257,25 +254,15 @@ async def follow_updates(
         if not wake.fired:
             frame: SseFrame | None = None
             try:
-                if asyncio.current_task() is not None:
-                    async with CancelScope() as scope:
-                        wake.scope = scope
-                        frame = await anext(subscription)
-                else:
-                    step_task: asyncio.Task[SseFrame] = asyncio.ensure_future(anext(subscription))
-                    wake.task = step_task
-                    try:
-                        frame = await step_task
-                    except asyncio.CancelledError:
-                        if not wake.fired:
-                            raise
+                async with CancelScope() as scope:
+                    wake.scope = scope
+                    frame = await anext(subscription)
             except StopAsyncIteration:
                 return
             except SseReplayGapError:
                 raise replay_window_error(service, task_id, owner_id) from None
             finally:
                 wake.scope = None
-                wake.task = None
             if frame is not None:
                 cursor = frame.id or cursor
                 update = decode_update(service, frame)

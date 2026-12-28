@@ -11,7 +11,7 @@ import threading
 import types
 import weakref
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import msgspec
 
@@ -31,7 +31,8 @@ from vertebra.framework.params.markers import ParamValidationError, _parse_msgsp
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils._weak_cache import WeakIdentityCache
 from vertebra.utils.concurrency import run_async
-from vertebra.utils.serializers import encode_json_bytes, encode_json_bytes_with_encoders
+from vertebra.utils.module_loader import import_module
+from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.server.responses import _AsyncErrorStub
@@ -1015,6 +1016,20 @@ def _coerce_with_callback(
     )
 
 
+class _MiddlewareCoercer(Protocol):
+    """Protocol matching ``vertebra.server.responses.coercion._coerce_middleware_response``."""
+
+    def __call__(
+        self,
+        raw: Any,
+        request_id: int,
+        *,
+        status_code: int = 200,
+        type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
+        text_content_type: str | None = None,
+    ) -> Response: ...
+
+
 def _default_coerce_response(
     raw: Any,
     request_id: int,
@@ -1023,27 +1038,16 @@ def _default_coerce_response(
     type_encoders: Mapping[Any, Callable[[Any], Any]] | None,
 ) -> Response:
     """Convert a Response, bytes, str, or JSON-serializable payload into a Response with request_id preserved."""
-    if isinstance(raw, Response):
-        if raw.request_id == 0 and request_id:
-            raw.request_id = request_id
-        return raw
-    if isinstance(raw, bytes):
-        return Response(status=status_code, body=raw, request_id=request_id)
-    if isinstance(raw, bytearray | memoryview):
-        return Response(status=status_code, body=bytes(raw), request_id=request_id)
-    if isinstance(raw, str):
-        return Response(
-            status=status_code,
-            body=raw.encode("utf-8"),
-            headers=[("content-type", "text/plain; charset=utf-8")],
-            request_id=request_id,
-        )
-    body = encode_json_bytes_with_encoders(raw, type_encoders)
-    return Response(
-        status=status_code,
-        body=body,
-        headers=[("content-type", "application/json")],
-        request_id=request_id,
+    coercer = cast(
+        "_MiddlewareCoercer",
+        import_module("vertebra.server.responses.coercion")._coerce_middleware_response,
+    )
+    return coercer(
+        raw,
+        request_id,
+        status_code=status_code,
+        type_encoders=type_encoders,
+        text_content_type="text/plain; charset=utf-8",
     )
 
 

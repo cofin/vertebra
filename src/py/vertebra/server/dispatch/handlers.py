@@ -66,7 +66,6 @@ from vertebra.server.dispatch.arguments import (
 from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     handle_exception_async,
-    prepare_response_coercer,
 )
 from vertebra.server.dispatch.guards import (
     _build_async_scoped_guarded,
@@ -83,28 +82,25 @@ from vertebra.server.responses import (
     _JSON_MEDIA_TYPE,
     _RAW_BUFFER_TYPES,
     _TEXT_MEDIA_TYPE,
+    PendingStream,
     ResponseContentType,
     _apply_background_overrides,
     _apply_content_type,
     _build_response_content_type,
     _build_route_exception_context,
+    _coerce_middleware_response,
     _direct_submit_status,
-    _extract_unary_tuple_response,
     _is_async_storage_response,
     _is_background_response,
-    _make_special_middleware_sentinel,
     _materialize_response,
     _media_type_content_type,
-    _merge_special_response_headers,
     _to_str_header_pairs,
     get_worker_executor,
 )
 from vertebra.server.responses.media import TypeEncoders
 from vertebra.server.responses.streaming import _extract_streaming_response
-from vertebra.server.routing.direct import serialize_fastpath_special_result
 from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import encode_json_bytes_with_encoders
 from vertebra.utils.type_guards import unwrap_type_alias
 
 __all__ = (
@@ -1264,16 +1260,6 @@ def _is_server_exception(exc: Exception) -> bool:
     return not isinstance(collapsed, (HTTPException, msgspec.ValidationError))
 
 
-_ROUTE_MW_BG_TASKS: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar(
-    "_vertebra_route_mw_bg_tasks",
-    default=None,
-)
-_ROUTE_MW_SPECIAL: contextvars.ContextVar[list[tuple[Response, Any, int]] | None] = contextvars.ContextVar(
-    "_vertebra_route_mw_special",
-    default=None,
-)
-
-
 _NON_AWAITABLE_TYPES = (dict, list, bytes, str, int, float, bool, type(None), Response)
 
 
@@ -1322,64 +1308,6 @@ async def _resolve_async_storage_for_middleware(
     return raw
 
 
-@prepare_response_coercer
-def _coerce_middleware_response(
-    raw: Any,
-    request_id: int,
-    *,
-    status_code: int = 200,
-    type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
-    background_tasks: list[Any] | None = None,
-) -> Response:
-    if _is_background_response(raw):
-        if background_tasks is not None:
-            background_tasks.extend(raw.iter_tasks())
-        effective_status = raw.status_code if raw.status_code is not None else status_code
-        inner = _coerce_middleware_response(
-            raw.content,
-            request_id,
-            status_code=effective_status,
-            type_encoders=type_encoders,
-            background_tasks=background_tasks,
-        )
-        return _apply_background_overrides(
-            inner,
-            status_code=raw.status_code,
-            headers=raw.headers,
-            request_id=request_id,
-        )
-    if isinstance(raw, Response):
-        if raw.request_id == 0:
-            raw.request_id = request_id
-        return raw
-    if isinstance(raw, bytes):
-        return Response(status=status_code, body=raw, request_id=request_id)
-    if isinstance(raw, _RAW_BUFFER_TYPES):
-        return Response.from_buffer(status_code, raw, None, request_id)
-    if isinstance(raw, str):
-        return Response(status=status_code, body=raw.encode("utf-8"), request_id=request_id)
-    if raw is None and status_code in {204, 304}:
-        return Response(status=status_code, body=b"", request_id=request_id)
-    unary_tuple = _extract_unary_tuple_response(raw)
-    if unary_tuple is not None:
-        tup_status, tup_headers, tup_body = unary_tuple
-        return Response(status=tup_status, body=tup_body, headers=tup_headers or None, request_id=request_id)
-    special = serialize_fastpath_special_result(raw, default_status=status_code)
-    if special is not None:
-        sp_status, sp_headers, sp_body = special
-        sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
-        if isinstance(sp_body, memoryview):
-            return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
-        return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
-    body = encode_json_bytes_with_encoders(raw, type_encoders)
-    return Response(
-        status=status_code,
-        body=body,
-        headers=[("content-type", "application/json")],
-        request_id=request_id,
-    )
-
-
 def _wrap_route_middleware_spec(
     spec: HandlerSpec,
     middlewares: tuple[Any, ...],
@@ -1396,7 +1324,9 @@ def _wrap_route_middleware_spec(
     content_type = spec.content_type
 
     async def _route_endpoint(request: Request) -> Response:
-        collected = _ROUTE_MW_BG_TASKS.get()
+        pending = PendingStream.current()
+        collected = pending.background_tasks if pending is not None else None
+        checkpoint = pending.checkpoint() if pending is not None else 0
         try:
             if base_is_async:
                 raw = await base_invoker(request)
@@ -1411,6 +1341,8 @@ def _wrap_route_middleware_spec(
                 raw = await raw
             raw = _apply_content_type(raw, request.request_id, status_code, content_type, type_encoders)
         except Exception as exc:
+            if pending is not None:
+                await pending.abandon(since=checkpoint, status_code=500)
             if raise_server_exceptions and _is_server_exception(exc):
                 raise
             return cast(
@@ -1429,28 +1361,9 @@ def _wrap_route_middleware_spec(
             )
         if _needs_storage_resolution(raw):
             raw = await _resolve_async_storage_for_middleware(raw, request.request_id, background_tasks=collected)
-        special_slot = _ROUTE_MW_SPECIAL.get()
-        if special_slot is not None:
-            candidate = raw
-            eff_status = status_code
-            bg_headers: Any = None
-            if _is_background_response(raw):
-                candidate = raw.content
-                if raw.status_code is not None:
-                    eff_status = raw.status_code
-                bg_headers = raw.headers
-            sentinel = _make_special_middleware_sentinel(candidate, request.request_id, status_code=eff_status)
+        if pending is not None:
+            sentinel = pending.register_special(raw, request.request_id, status_code=status_code)
             if sentinel is not None:
-                if _is_background_response(raw) and collected is not None:
-                    collected.extend(raw.iter_tasks())
-                if bg_headers:
-                    sentinel = _apply_background_overrides(
-                        sentinel,
-                        status_code=eff_status,
-                        headers=bg_headers,
-                        request_id=request.request_id,
-                    )
-                special_slot.append((sentinel, candidate, eff_status))
                 return sentinel
         return _coerce_middleware_response(
             raw,
@@ -1463,33 +1376,27 @@ def _wrap_route_middleware_spec(
     compiled_chain = compile_middleware_chain(middlewares, _route_endpoint)
 
     async def _invoke_route_middleware(request: Request) -> Any:
-        collected: list[Any] = []
-        special_slot: list[tuple[Response, Any, int]] = []
-        token = _ROUTE_MW_BG_TASKS.set(collected)
-        special_token = _ROUTE_MW_SPECIAL.set(special_slot)
-        try:
-            response: Any = await compiled_chain(request)
-            if special_slot and response is special_slot[-1][0]:
-                sentinel_resp, special_raw, _ = special_slot[-1]
-                response = _merge_special_response_headers(
-                    special_raw,
-                    status_code=sentinel_resp.status,
-                    extra_headers=list(sentinel_resp.headers),
-                )
-            elif _is_background_response(response):
-                response = _coerce_middleware_response(
-                    response,
-                    request.request_id,
-                    status_code=status_code,
-                    type_encoders=type_encoders,
-                    background_tasks=collected,
-                )
-        finally:
-            _ROUTE_MW_SPECIAL.reset(special_token)
-            _ROUTE_MW_BG_TASKS.reset(token)
-        if collected:
+        pending = PendingStream()
+        with pending.activate():
+            try:
+                response: Any = await compiled_chain(request)
+                response = pending.unwrap_background(response, request.request_id)
+                response = await pending.claim(response)
+                if _is_background_response(response):
+                    response = _coerce_middleware_response(
+                        response,
+                        request.request_id,
+                        status_code=status_code,
+                        type_encoders=type_encoders,
+                        background_tasks=pending.background_tasks,
+                    )
+                    response = PendingStream.strip_marker(response)
+            except BaseException:
+                await pending.abandon(status_code=500)
+                raise
+        if pending.background_tasks:
             bg_cls = ensure_module("vertebra.framework.queues.background").BackgroundResponse
-            return bg_cls(content=response, background=tuple(collected))
+            return bg_cls(content=response, background=tuple(pending.background_tasks))
         return response
 
     return msgspec.structs.replace(

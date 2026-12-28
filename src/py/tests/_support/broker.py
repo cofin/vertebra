@@ -6,13 +6,14 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import msgspec
 
 import vertebra.db.driver.resp_queue as resp_queue_mod
 from vertebra.db.driver.capabilities import (
     AsyncNotificationSource,
+    AsyncQueuePayloadCapable,
     AsyncQueueStore,
     NotificationEvent,
     QueueEntry,
@@ -1068,8 +1069,8 @@ def create_backend_by_url(url: str, config: QueueConfig) -> Any:
     raise ValueError(msg)
 
 
-class StatefulAsyncQueueStore(AsyncQueueStore):
-    """In-memory AsyncQueueStore implementing fenced attempts, reap_stale, claim_job, and pop_dead_letter."""
+class StatefulAsyncQueueStore(AsyncQueueStore, AsyncQueuePayloadCapable):
+    """In-memory AsyncQueueStore implementing fenced attempts, payload CAS, reap_stale, claim_job, and pop_dead_letter."""
 
     def __init__(self) -> None:
         self._rows: dict[str, tuple[QueueEntry, str, str | None]] = {}
@@ -1473,6 +1474,54 @@ class StatefulAsyncQueueStore(AsyncQueueStore):
             del self._leases[lease_key]
             return True
         return False
+
+    async def replace_payload(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> bool:
+        """Compare-and-swap stored job payload bytes when status scope, attempt, and expected match."""
+        item = self._rows.get(job_id)
+        allowed = (
+            ("ready", "scheduled")
+            if status_scope == "unclaimed"
+            else (("claimed",) if status_scope == "claimed" else ("ready", "scheduled", "claimed"))
+        )
+        if item is None or item[1] not in allowed:
+            return False
+        if item[0].attempt != attempt or item[0].payload != expected:
+            return False
+        self._rows[job_id] = (msgspec.structs.replace(item[0], payload=bytes(payload)), item[1], item[2])
+        return True
+
+    async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
+        """Return per-status job counts, DLQ count, and total count."""
+        now_ms = self._now_ms()
+        counts: dict[str, int] = {
+            "ready": 0,
+            "scheduled": 0,
+            "claimed": 0,
+            "completed": 0,
+            "dead_letter": 0,
+            "cancelled": 0,
+            "expired": 0,
+        }
+        total = 0
+        for entry, status, _ in self._rows.values():
+            if queue is not None and entry.queue != queue:
+                continue
+            if status == "ready" and entry.scheduled_at_ms is not None and entry.scheduled_at_ms > now_ms:
+                counts["scheduled"] += 1
+            elif status in counts:
+                counts[status] += 1
+            total += 1
+        counts["dlq"] = counts["dead_letter"]
+        counts["total"] = total
+        return counts
 
     async def aclose(self) -> None:
         """No-op async close for the in-memory store."""

@@ -1,4 +1,4 @@
-"""Shared UTC time, record codec, and query helpers for Litestar queue backends."""
+"""Shared UTC time, record codec, mutation, and query helpers for Litestar queue backends."""
 
 import functools
 from datetime import UTC, datetime
@@ -14,22 +14,29 @@ if TYPE_CHECKING:
     from litestar_queues.models import QueuedTaskRecord, TaskListPage, TaskStatus
 
 __all__ = (
-    "_VALID_STATUSES",
     "_build_task_record",
     "_bytes_to_record",
+    "_dispatch_repair_sort_key",
     "_dt_to_ms",
     "_ensure_utc",
+    "_expire_record",
     "_filter_completed_by_task",
     "_filter_due_pending_records",
     "_fmt_dt",
+    "_is_dispatch_repair_candidate",
     "_lq_base",
     "_lq_models",
     "_ms_to_dt",
+    "_mutate_fenced_execution_ref",
+    "_mutate_finalize_external_dispatch",
+    "_mutate_release_external_dispatch",
+    "_mutate_scheduled_execution_ref",
     "_now_ms",
     "_paginate_task_records",
     "_parse_dt",
     "_record_to_bytes",
     "_record_to_dict",
+    "_set_execution_fields",
     "_utc_now",
 )
 
@@ -283,3 +290,110 @@ def _filter_completed_by_task(
     ]
     matched.sort(key=lambda record: record.completed_at or record.created_at, reverse=True)
     return matched[:limit]
+
+
+def _expire_record(record: "QueuedTaskRecord", completed_at: datetime) -> None:
+    """Mark a queued task record expired in place."""
+    record.status = "expired"
+    record.completed_at = completed_at
+    record.heartbeat_at = None
+
+
+def _set_execution_fields(
+    record: "QueuedTaskRecord",
+    execution_backend: str,
+    execution_profile: str | None,
+    execution_ref: str | None,
+) -> bool:
+    """Update external execution routing fields on a queued task record."""
+    record.execution_backend = execution_backend
+    record.execution_profile = execution_profile
+    record.execution_ref = execution_ref
+    return True
+
+
+def _mutate_fenced_execution_ref(
+    record: "QueuedTaskRecord",
+    expected_retry_count: int,
+    expected_execution_ref: str,
+    execution_ref: str | None,
+) -> bool:
+    """Update ``execution_ref`` on a pending or scheduled record when retry count and reference match."""
+    if (
+        record.status not in {"pending", "scheduled"}
+        or record.retry_count != expected_retry_count
+        or record.execution_ref != expected_execution_ref
+    ):
+        return False
+    record.execution_ref = execution_ref
+    return True
+
+
+def _mutate_scheduled_execution_ref(
+    record: "QueuedTaskRecord",
+    execution_backend: str,
+    execution_ref: str,
+    *,
+    expected_retry_count: int,
+    expected_execution_ref: str | None,
+    now: datetime | None = None,
+) -> bool:
+    """Reserve an unexpired pending or scheduled record for an external execution backend."""
+    current = now or _utc_now()
+    if (
+        record.execution_backend != execution_backend
+        or record.retry_count != expected_retry_count
+        or record.execution_ref != expected_execution_ref
+        or record.status not in {"pending", "scheduled"}
+        or (record.expires_at is not None and record.expires_at <= current)
+    ):
+        return False
+    record.execution_ref = execution_ref
+    return True
+
+
+def _mutate_release_external_dispatch(
+    record: "QueuedTaskRecord",
+    reservation_ref: str,
+    execution_backend: str,
+    *,
+    execution_profile: str | None = None,
+) -> bool:
+    """Clear a matching provisional external-dispatch reservation on a task record."""
+    return record.execution_ref == reservation_ref and _set_execution_fields(
+        record, execution_backend, execution_profile, None
+    )
+
+
+def _mutate_finalize_external_dispatch(
+    record: "QueuedTaskRecord",
+    reservation_ref: str,
+    execution_backend: str,
+    execution_ref: str,
+    *,
+    execution_profile: str | None = None,
+) -> bool:
+    """Replace an owned provisional reservation with the concrete external execution reference."""
+    return (
+        record.execution_ref == reservation_ref
+        and record.status in {"pending", "scheduled"}
+        and _set_execution_fields(record, execution_backend, execution_profile, execution_ref)
+    )
+
+
+def _is_dispatch_repair_candidate(
+    record: "QueuedTaskRecord",
+    execution_backend: str,
+    now: datetime,
+) -> bool:
+    """Return True when ``record`` is eligible for external dispatch repair."""
+    return (
+        record.execution_backend == execution_backend
+        and record.status in {"pending", "scheduled"}
+        and (record.expires_at is None or record.expires_at > now)
+    )
+
+
+def _dispatch_repair_sort_key(record: "QueuedTaskRecord") -> tuple[datetime, str]:
+    """Return the fairness sort key for external dispatch repair selection."""
+    return (record.dispatch_checked_at or record.created_at, str(record.id))

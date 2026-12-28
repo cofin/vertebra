@@ -123,7 +123,6 @@ def test_mysql_core_driver_dictionary_events_and_litestar() -> None:
     mysql8_conn = RecordingSyncConn(scalar="8.4.3")
     mysql8_drv = MySQLSyncDriver(mysql8_conn)
     assert dict_sync.get_feature_flag(mysql8_drv, "supports_vector") is False
-    assert isinstance(MySQLAsyncDataDictionary(), MySQLAsyncDataDictionary)
 
     cfg = MySQLSyncConfig(url="mysql://user:pw@127.0.0.1:3306/app")
     ev_store = MySQLEventQueueStore(cfg)
@@ -142,6 +141,14 @@ async def test_mysql_async_driver_dispatch() -> None:
     selected = await driver.select("SELECT id FROM items WHERE id = ?", (9,))
     assert selected == [{"id": 9}]
     assert conn.calls[-1][2] == [9]
+
+    dict_async = MySQLAsyncDataDictionary()
+    maria_drv = MySQLAsyncDriver(RecordingAsyncConn(scalar="11.7.2-MariaDB"))
+    assert await dict_async.get_feature_flag(maria_drv, "supports_vector") is True
+    mysql8_drv = MySQLAsyncDriver(RecordingAsyncConn(scalar="8.4.3"))
+    assert await dict_async.get_feature_flag(mysql8_drv, "supports_vector") is False
+    mysql9_drv = MySQLAsyncDriver(RecordingAsyncConn(scalar="9.0.1"))
+    assert await dict_async.get_feature_flag(mysql9_drv, "supports_vector") is True
 
 
 async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(mode: Literal["sync", "async"]) -> None:

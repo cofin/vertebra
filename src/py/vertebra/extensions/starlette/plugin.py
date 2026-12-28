@@ -21,6 +21,7 @@ from vertebra.extensions.starlette.offload import (
 )
 from vertebra.extensions.starlette.openapi import mount_docs_routes
 from vertebra.extensions.starlette.router import RouterTable, extract_routes
+from vertebra.extensions.starlette.vite import ViteExtension
 from vertebra.extensions.web.asgi_headers import (
     append_missing_byte_headers,
     append_missing_headers,
@@ -335,6 +336,9 @@ class VertebraPlugin:
 
             if self._config.openapi_config is not None:
                 mount_docs_routes(app, self._config.openapi_config)
+
+            if self._config.vite_config is not None:
+                ViteExtension(config=self._config.vite_config).init_app(app)
 
             if self._config.webmcp_config is not None:
                 mount_mcp_routes(app, webmcp_config=self._config.webmcp_config)

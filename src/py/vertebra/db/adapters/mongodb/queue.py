@@ -4,12 +4,13 @@ import contextlib
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vertebra._vertebra import DatabaseError, IntegrityError
 from vertebra.db.driver.capabilities import (
     AsyncNotificationSource,
     AsyncQueueCancelRequestCapable,
+    AsyncQueuePayloadCapable,
     AsyncQueueReleaseCapable,
     AsyncQueueStore,
     QueueEntry,
@@ -17,10 +18,12 @@ from vertebra.db.driver.capabilities import (
     QueueReservation,
     SyncNotificationSource,
     SyncQueueCancelRequestCapable,
+    SyncQueuePayloadCapable,
     SyncQueueReleaseCapable,
     SyncQueueStore,
 )
 from vertebra.db.driver.sql_queue import (
+    build_queue_statistics,
     build_renewal_result,
     compute_next_due_delay,
     normalize_job_ids,
@@ -719,10 +722,86 @@ class _BaseMongoDBQueueStore:
             ],
         }
 
+    def _replace_payload_cmd(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> dict[str, Any]:
+        status_filter: Any = (
+            "ready"
+            if status_scope == "unclaimed"
+            else ("claimed" if status_scope == "claimed" else {"$in": ["ready", "claimed"]})
+        )
+        return {
+            "update": self._collection_name,
+            "updates": [
+                {
+                    "q": {
+                        "job_id": job_id,
+                        "attempt": attempt,
+                        "payload": bytes(expected),
+                        "status": status_filter,
+                    },
+                    "u": {"$set": {"payload": bytes(payload), "updated_at_ms": self._now_ms()}},
+                    "multi": False,
+                }
+            ],
+        }
+
+    def _statistics_cmd(self, queue: str | None, now_ms: int) -> dict[str, Any]:
+        pipeline: list[dict[str, Any]] = []
+        if queue is not None:
+            pipeline.append({"$match": {"queue": queue}})
+        pipeline.append(
+            {
+                "$group": {
+                    "_id": "$status",
+                    "cnt": {"$sum": 1},
+                    "scheduled_cnt": {
+                        "$sum": {
+                            "$cond": [
+                                {
+                                    "$and": [
+                                        {"$eq": ["$status", "ready"]},
+                                        {"$ne": ["$scheduled_at_ms", None]},
+                                        {"$gt": ["$scheduled_at_ms", now_ms]},
+                                    ]
+                                },
+                                1,
+                                0,
+                            ]
+                        }
+                    },
+                }
+            }
+        )
+        return {
+            "aggregate": self._collection_name,
+            "pipeline": pipeline,
+            "cursor": {},
+        }
+
+    @staticmethod
+    def _parse_statistics_docs(docs: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+        rows = [
+            {
+                "status": str(doc["_id"]),
+                "cnt": int(doc.get("cnt") or 0),
+                "scheduled_cnt": int(doc.get("scheduled_cnt") or 0),
+            }
+            for doc in docs
+            if doc.get("_id") is not None
+        ]
+        return build_queue_statistics(rows)
+
     @staticmethod
     def _expire_overdue_filter(now_ms: int) -> dict[str, Any]:
         return {
-            "status": {"$in": ["ready", "claimed"]},
+            "status": "ready",
             "expires_at_ms": {"$ne": None, "$lte": now_ms},
         }
 
@@ -832,6 +911,7 @@ class SyncMongoDBQueueStore(
     SyncQueueStore,
     SyncQueueReleaseCapable,
     SyncQueueCancelRequestCapable,
+    SyncQueuePayloadCapable,
 ):
     """Synchronous MongoDB queue store backed by atomic findAndModify claims."""
 
@@ -1058,6 +1138,27 @@ class SyncMongoDBQueueStore(
             limit=limit,
         )
         return [self._doc_to_entry(doc) for doc in docs]
+
+    def get_statistics(self, queue: str | None = None) -> dict[str, int]:
+        """Return aggregated per-status, DLQ, and total counts."""
+        docs = self._aggregate_docs(self._statistics_cmd(queue, self._now_ms()))
+        return self._parse_statistics_docs(docs)
+
+    def replace_payload(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> bool:
+        """Atomically replace a job's payload when status scope, attempt, and expected bytes match."""
+        return self._exec_bool(
+            self._replace_payload_cmd(
+                job_id, attempt=attempt, expected=expected, payload=payload, status_scope=status_scope
+            )
+        )
 
     def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
         """Delete terminal queue records completed before before_ms up to limit and prune expired unique keys."""
@@ -1306,12 +1407,30 @@ class SyncMongoDBQueueStore(
                     self._run_cmd({"killCursors": collection, "cursors": [cursor_id]})
         return docs[:limit] if limit is not None else docs
 
+    def _aggregate_docs(self, command: Mapping[str, Any]) -> list[dict[str, Any]]:
+        reply = self._exec_cmd(command)
+        cursor = reply.get("cursor") or {}
+        docs = [dict(doc) for doc in cursor.get("firstBatch") or ()]
+        cursor_id = cursor.get("id") or 0
+        try:
+            while cursor_id:
+                more = self._exec_cmd({"getMore": cursor_id, "collection": self._collection_name})
+                next_cursor = more.get("cursor") or {}
+                docs.extend(dict(doc) for doc in next_cursor.get("nextBatch") or ())
+                cursor_id = next_cursor.get("id") or 0
+        finally:
+            if cursor_id:
+                with contextlib.suppress(Exception):
+                    self._run_cmd({"killCursors": self._collection_name, "cursors": [cursor_id]})
+        return docs
+
 
 class AsyncMongoDBQueueStore(
     _BaseMongoDBQueueStore,
     AsyncQueueStore,
     AsyncQueueReleaseCapable,
     AsyncQueueCancelRequestCapable,
+    AsyncQueuePayloadCapable,
 ):
     """Asynchronous MongoDB queue store backed by atomic findAndModify claims."""
 
@@ -1551,6 +1670,27 @@ class AsyncMongoDBQueueStore(
             limit=limit,
         )
         return [self._doc_to_entry(doc) for doc in docs]
+
+    async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
+        """Return aggregated per-status, DLQ, and total counts."""
+        docs = await self._aggregate_docs(self._statistics_cmd(queue, self._now_ms()))
+        return self._parse_statistics_docs(docs)
+
+    async def replace_payload(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> bool:
+        """Atomically replace a job's payload when status scope, attempt, and expected bytes match."""
+        return await self._exec_bool(
+            self._replace_payload_cmd(
+                job_id, attempt=attempt, expected=expected, payload=payload, status_scope=status_scope
+            )
+        )
 
     async def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
         """Delete terminal queue records completed before before_ms up to limit and prune expired unique keys."""
@@ -1804,6 +1944,23 @@ class AsyncMongoDBQueueStore(
                 with contextlib.suppress(Exception):
                     await self._run_cmd({"killCursors": collection, "cursors": [cursor_id]})
         return docs[:limit] if limit is not None else docs
+
+    async def _aggregate_docs(self, command: Mapping[str, Any]) -> list[dict[str, Any]]:
+        reply = await self._exec_cmd(command)
+        cursor = reply.get("cursor") or {}
+        docs = [dict(doc) for doc in cursor.get("firstBatch") or ()]
+        cursor_id = cursor.get("id") or 0
+        try:
+            while cursor_id:
+                more = await self._exec_cmd({"getMore": cursor_id, "collection": self._collection_name})
+                next_cursor = more.get("cursor") or {}
+                docs.extend(dict(doc) for doc in next_cursor.get("nextBatch") or ())
+                cursor_id = next_cursor.get("id") or 0
+        finally:
+            if cursor_id:
+                with contextlib.suppress(Exception):
+                    await self._run_cmd({"killCursors": self._collection_name, "cursors": [cursor_id]})
+        return docs
 
 
 def _validate_collection_name(name: str, field_name: str) -> str:

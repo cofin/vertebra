@@ -35,7 +35,6 @@ __all__ = (
     "_LoopInitLocks",
     "aclose_loop_resources",
     "build_world_driver",
-    "ensure_task_context",
     "mapping_to_fortune_row",
     "mapping_to_item_row",
     "mapping_to_world_row",
@@ -108,16 +107,6 @@ class WorldDriver(Protocol):
     async def aclose(self) -> None:
         """Asynchronously release pooled connections and synchronous handles."""
         ...
-
-
-async def ensure_task_context() -> None:
-    """Yield once when stepped synchronously outside an ``asyncio.Task`` (e.g. ``PyIter_Send``).
-
-    Required before awaiting libraries such as SQLAlchemy ``AsyncAdaptedQueuePool`` or
-    ``asyncpg`` that invoke ``asyncio.timeout()`` internally.
-    """
-    if asyncio.current_task() is None:
-        await asyncio.sleep(0)
 
 
 def require_postgres_dsn(dsn: str) -> str:

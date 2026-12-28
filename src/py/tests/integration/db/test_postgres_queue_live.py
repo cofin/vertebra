@@ -55,6 +55,11 @@ async def test_postgres_queue_lifecycle(queue_config: PostgreSQLConfig, mode: Li
         entry = QueueEntry(job_id="job", queue="io", task_name="work", payload=b"data", headers={"key": "key"})
         assert await settle(mode, store.enqueue(entry)) == "job"
         assert await settle(mode, store.get_entry_by_key("key", queue="io")) == entry
+        assert await settle(mode, store.replace_payload("job", attempt=1, expected=b"wrong", payload=b"v2")) is False
+        assert await settle(mode, store.replace_payload("job", attempt=1, expected=b"data", payload=b"v2")) is True
+        assert (await settle(mode, store.get_entry("job"))).payload == b"v2"
+        stats = await settle(mode, store.get_statistics("io"))
+        assert stats["ready"] == 1 and stats["total"] == 1
         assert await settle(mode, store.reserve_identity("forever", job_id="job", task_name="work")) is None
         assert await settle(mode, store.reserve_unique_key("short", ttl_seconds=1))
         assert await settle(mode, store.acquire_lease("cron", owner_id="w1", ttl_seconds=60))

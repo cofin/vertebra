@@ -2,7 +2,7 @@
 
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from vertebra.db.driver.capabilities import (
     AsyncQueueCancelRequestCapable,
@@ -132,8 +132,28 @@ class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
             return sql + where, (now_ms, now_ms, job_id)
         return sql + ", error = ?" + where, (now_ms, now_ms, error, job_id)
 
+    def _replace_payload_sql(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> SqlStatement:
+        status_predicate = {
+            "unfinished": "status IN ('ready', 'scheduled', 'claimed')",
+            "unclaimed": "status IN ('ready', 'scheduled')",
+            "claimed": "status = 'claimed'",
+        }[status_scope]
+        sql = (
+            f"UPDATE {self._table_name} SET payload = ?, updated_at_ms = ? "
+            f"WHERE task_id = ? AND attempt = ? AND payload = ? AND {status_predicate}"
+        )
+        return sql, (payload, self._now_ms(), job_id, attempt, expected)
+
     def _expire_overdue_sql(self, now_ms: int, limit: int | None) -> SqlStatement:
-        predicate = "status IN ('ready', 'scheduled', 'claimed') AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?"
+        predicate = "status IN ('ready', 'scheduled') AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?"
         params: tuple[int, ...] = (now_ms, now_ms, now_ms)
         if limit is not None:
             predicate = f"task_id IN (SELECT task_id FROM {self._table_name} WHERE {predicate} ORDER BY expires_at_ms ASC LIMIT ?)"
@@ -1160,7 +1180,8 @@ class SyncSQLiteQueueStore(
             existing = self.get_reservation(key)
             if existing is not None:
                 return existing
-        return self.get_reservation(key)
+        msg = f"Failed to resolve identity reservation for key {key!r} after 5 attempts"
+        raise RuntimeError(msg)
 
     def has_identity(self, key: str) -> bool:
         """Return True if an active identity reservation exists for key."""
@@ -1495,7 +1516,8 @@ class AsyncSQLiteQueueStore(
             existing = await self.get_reservation(key)
             if existing is not None:
                 return existing
-        return await self.get_reservation(key)
+        msg = f"Failed to resolve identity reservation for key {key!r} after 5 attempts"
+        raise RuntimeError(msg)
 
     async def has_identity(self, key: str) -> bool:
         """Return True if an active identity reservation exists for key."""

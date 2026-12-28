@@ -5,7 +5,7 @@ import importlib
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -26,12 +26,14 @@ from vertebra.db.adapters.mongodb.queue import (
 )
 from vertebra.db.driver.capabilities import (
     AsyncQueueCancelRequestCapable,
+    AsyncQueuePayloadCapable,
     AsyncQueueReleaseCapable,
     AsyncQueueStore,
     QueueEntry,
     QueueHeartbeatResult,
     QueueReservation,
     SyncQueueCancelRequestCapable,
+    SyncQueuePayloadCapable,
     SyncQueueReleaseCapable,
     SyncQueueStore,
 )
@@ -79,14 +81,26 @@ def _eval_expr(doc: Mapping[str, Any], expr: Any) -> Any:
         return expr
     if "$lt" in expr:
         left, right = expr["$lt"]
-        return _eval_expr(doc, left) < _eval_expr(doc, right)
+        lval, rval = _eval_expr(doc, left), _eval_expr(doc, right)
+        return lval is not None and rval is not None and lval < rval
+    if "$gt" in expr:
+        left, right = expr["$gt"]
+        lval, rval = _eval_expr(doc, left), _eval_expr(doc, right)
+        return lval is not None and rval is not None and lval > rval
     if "$eq" in expr:
         left, right = expr["$eq"]
         return _eval_expr(doc, left) == _eval_expr(doc, right)
+    if "$ne" in expr:
+        left, right = expr["$ne"]
+        return _eval_expr(doc, left) != _eval_expr(doc, right)
+    if "$and" in expr:
+        return all(bool(_eval_expr(doc, item)) for item in expr["$and"])
     if "$add" in expr:
         return sum(_eval_expr(doc, item) for item in expr["$add"])
     if "$cond" in expr:
         cond = expr["$cond"]
+        if isinstance(cond, list):
+            return _eval_expr(doc, cond[1]) if _eval_expr(doc, cond[0]) else _eval_expr(doc, cond[2])
         if _eval_expr(doc, cond["if"]):
             return _eval_expr(doc, cond["then"])
         return _eval_expr(doc, cond["else"])
@@ -275,6 +289,26 @@ class _InMemoryMongoBackend:
                     self._cursors[cursor_id] = (coll, batch[self.find_batch_size :])
                     return {"cursor": {"firstBatch": first_batch, "id": cursor_id}, "ok": 1.0}
                 return {"cursor": {"firstBatch": batch, "id": 0}, "ok": 1.0}
+
+            if "aggregate" in cmd:
+                coll = str(cmd["aggregate"])
+                docs = list(self.collections.get(coll, []))
+                for stage in cmd.get("pipeline") or ():
+                    if "$match" in stage:
+                        docs = [doc for doc in docs if _matches_filter(doc, stage["$match"])]
+                    elif "$group" in stage:
+                        spec = stage["$group"]
+                        grouped: dict[Any, dict[str, Any]] = {}
+                        for doc in docs:
+                            group_key = _eval_expr(doc, spec["_id"])
+                            acc = grouped.setdefault(group_key, {"_id": group_key})
+                            for field_name, expr_spec in spec.items():
+                                if field_name == "_id":
+                                    continue
+                                if isinstance(expr_spec, Mapping) and "$sum" in expr_spec:
+                                    acc[field_name] = acc.get(field_name, 0) + int(_eval_expr(doc, expr_spec["$sum"]))
+                        docs = list(grouped.values())
+                return {"cursor": {"firstBatch": docs, "id": 0}, "ok": 1.0}
 
             if "getMore" in cmd:
                 cursor_id = int(cmd["getMore"])
@@ -931,5 +965,82 @@ async def test_mongodb_queue_store_unlimited_find_kill_cursors_unique_key_takeov
                 )
             finally:
                 backend_any.execute_command = orig_insert
+    finally:
+        await settle(mode, store.close() if mode == "sync" else store.aclose())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mongodb_replace_payload_statistics_and_ready_only_expire(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify MongoDB replace_payload CAS, get_statistics aggregation, and ready-only expire_overdue."""
+    store, _, backend = _build_store(mode)
+    payload_proto = SyncQueuePayloadCapable if mode == "sync" else AsyncQueuePayloadCapable
+    assert isinstance(cast("object", store), payload_proto)
+
+    try:
+        now_ms = int(time.time() * 1000)
+        await settle(mode, store.enqueue(QueueEntry(job_id="m-ready", queue="q1", task_name="t", payload=b"v1")))
+        await settle(
+            mode,
+            store.enqueue(
+                QueueEntry(job_id="m-sched", queue="q1", task_name="t", payload=b"s1", scheduled_at_ms=now_ms + 60_000)
+            ),
+        )
+        await settle(
+            mode,
+            store.enqueue(
+                QueueEntry(job_id="m-exp", queue="q1", task_name="t", payload=b"e1", expires_at_ms=now_ms - 1000)
+            ),
+        )
+        await settle(
+            mode,
+            store.enqueue(
+                QueueEntry(job_id="m-claimed", queue="q2", task_name="t", payload=b"c1", expires_at_ms=now_ms - 1000)
+            ),
+        )
+        await settle(mode, store.enqueue(QueueEntry(job_id="m-done", queue="q2", task_name="t", payload=b"d1")))
+
+        claimed_q2 = await settle(mode, store.claim(["q2"], limit=2, worker_id="w-1", lease_seconds=30.0))
+        assert [c.job_id for c in claimed_q2] == ["m-done"]
+        assert await settle(mode, store.ack("m-done", attempt=1, worker_id="w-1")) is True
+        claimed_doc = next(doc for doc in backend.collections["vertebra_queue_jobs"] if doc["job_id"] == "m-claimed")
+        claimed_doc["status"] = "claimed"
+        claimed_doc["worker_id"] = "w-1"
+
+        assert await settle(mode, store.replace_payload("m-ready", attempt=1, expected=b"bad", payload=b"v2")) is False
+        assert await settle(mode, store.replace_payload("m-ready", attempt=2, expected=b"v1", payload=b"v2")) is False
+        assert await settle(mode, store.replace_payload("m-done", attempt=1, expected=b"d1", payload=b"d2")) is False
+        assert await settle(mode, store.replace_payload("m-ready", attempt=1, expected=b"v1", payload=b"v2")) is True
+        assert (await settle(mode, store.get_entry("m-ready"))).payload == b"v2"
+        assert await settle(mode, store.replace_payload("m-claimed", attempt=1, expected=b"c1", payload=b"c2")) is True
+        assert (await settle(mode, store.get_entry("m-claimed"))).payload == b"c2"
+
+        assert await settle(mode, store.expire_overdue(now_ms=now_ms)) == 1
+        assert await settle(mode, store.get_entry_status("m-exp")) == "expired"
+        assert await settle(mode, store.get_entry_status("m-claimed")) == "claimed"
+
+        assert await settle(mode, store.get_statistics()) == {
+            "ready": 1,
+            "scheduled": 1,
+            "claimed": 1,
+            "completed": 1,
+            "dead_letter": 0,
+            "cancelled": 0,
+            "expired": 1,
+            "dlq": 0,
+            "total": 5,
+        }
+        assert await settle(mode, store.get_statistics("q1")) == {
+            "ready": 1,
+            "scheduled": 1,
+            "claimed": 0,
+            "completed": 0,
+            "dead_letter": 0,
+            "cancelled": 0,
+            "expired": 1,
+            "dlq": 0,
+            "total": 3,
+        }
     finally:
         await settle(mode, store.close() if mode == "sync" else store.aclose())

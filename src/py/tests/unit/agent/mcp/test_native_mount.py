@@ -9,7 +9,7 @@ import pytest
 
 from tests._support.http import NativeRoutes, init_mcp_session, stateless_mcp_json
 from tests.unit.agent._sse import FakeSharedStore, HubCapture, reset_shared_relay
-from vertebra.agent.core.context import AgentContext, CallerIdentity, enter_request_task
+from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.identity import IdentityRequest
 from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp import service as mcp_service_module
@@ -283,29 +283,21 @@ def test_skill_change_republishes_manifest(tmp_path: Path) -> None:
     ],
     ids=["disallowed-origin", "stateless-get", "stateless-delete"],
 )
-async def test_native_mount_rejects_early_without_entering_a_task(
+async def test_native_mount_rejects_early_without_building_context(
     monkeypatch: pytest.MonkeyPatch,
     method: str,
     extra: dict[str, str],
     expected_status: int,
     expected_allow: str | None,
 ) -> None:
-    """Origin and stateless-method rejections answer before the task yield and context build."""
-    import vertebra.agent.mcp.routes as routes_mod
-
-    entered: list[None] = []
+    """Origin and stateless-method rejections answer before building an AgentContext."""
     built: list[None] = []
-
-    async def counting_enter() -> None:
-        entered.append(None)
-
     original_init = AgentContext.__init__
 
     def counting_init(self: AgentContext, *args: Any, **kwargs: Any) -> None:
         built.append(None)
         original_init(self, *args, **kwargs)
 
-    monkeypatch.setattr(routes_mod, "enter_request_task", counting_enter)
     routes = NativeRoutes(AgentPlugin(AgentPluginConfig(mcp=MCPConfig())))
     monkeypatch.setattr(AgentContext, "__init__", counting_init)
     headers, body = stateless_mcp_json("tools/list", **extra)
@@ -313,30 +305,21 @@ async def test_native_mount_rejects_early_without_entering_a_task(
     assert status == expected_status
     if expected_allow is not None:
         assert response_headers["allow"] == expected_allow
-    assert entered == []
     assert built == []
 
 
 async def test_native_mount_builds_one_context_per_tool_call(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A dispatched tools/call constructs exactly one AgentContext and yields once into a task."""
-    import vertebra.agent.mcp.routes as routes_mod
-
+    """A dispatched tools/call constructs exactly one AgentContext inside the active task."""
     plugin = AgentPlugin(AgentPluginConfig(mcp=MCPConfig(), identity_source=HeaderIdentity()))
 
     async def who() -> str:
+        assert asyncio.current_task() is not None
         context = AgentContext.current()
         assert context is not None
         return str(context.identity.user_id)
 
     plugin.mcp_registry.register_tool(who)
     routes = NativeRoutes(plugin)
-    entered: list[None] = []
-    original_enter = enter_request_task
-
-    async def counting_enter() -> None:
-        entered.append(None)
-        await original_enter()
-
     built: list[None] = []
     original_init = AgentContext.__init__
 
@@ -344,7 +327,6 @@ async def test_native_mount_builds_one_context_per_tool_call(monkeypatch: pytest
         built.append(None)
         original_init(self, *args, **kwargs)
 
-    monkeypatch.setattr(routes_mod, "enter_request_task", counting_enter)
     monkeypatch.setattr(AgentContext, "__init__", counting_init)
     headers, body = stateless_mcp_json(
         "tools/call", {"name": "who", "arguments": {}}, **{"Mcp-Name": "who", "X-Test-Identity": "carol"}
@@ -353,7 +335,6 @@ async def test_native_mount_builds_one_context_per_tool_call(monkeypatch: pytest
     assert status == 200
     assert "carol" in raw.decode()
     assert len(built) == 1
-    assert len(entered) == 1
 
 
 @pytest.fixture

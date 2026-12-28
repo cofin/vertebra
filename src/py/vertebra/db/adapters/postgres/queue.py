@@ -50,7 +50,7 @@ class _BasePostgresQueueStore(_BaseSqlQueueStore):
         sql = f"""
         WITH overdue AS (
             SELECT job_id FROM {self._table_name}
-            WHERE status IN ('ready', 'claimed') AND expires_at_ms <= $1
+            WHERE status = 'ready' AND expires_at_ms <= $1
             ORDER BY expires_at_ms ASC
             LIMIT $2 FOR UPDATE SKIP LOCKED
         )

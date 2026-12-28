@@ -1,7 +1,7 @@
 """Runtime-checkable database engine capability protocols and wire value records."""
 
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, runtime_checkable
 
 import msgspec
 
@@ -17,6 +17,7 @@ __all__ = (
     "AsyncPipeline",
     "AsyncPipelineCapable",
     "AsyncQueueCancelRequestCapable",
+    "AsyncQueuePayloadCapable",
     "AsyncQueueReleaseCapable",
     "AsyncQueueStore",
     "EmbeddingPushdown",
@@ -30,6 +31,7 @@ __all__ = (
     "SyncPipeline",
     "SyncPipelineCapable",
     "SyncQueueCancelRequestCapable",
+    "SyncQueuePayloadCapable",
     "SyncQueueReleaseCapable",
     "SyncQueueStore",
 )
@@ -573,6 +575,40 @@ class AsyncQueueReleaseCapable(Protocol):
         delay_seconds: float | None = None,
     ) -> bool:
         """Return a claimed job to ready status without incrementing attempt."""
+        ...
+
+
+@runtime_checkable
+class SyncQueuePayloadCapable(Protocol):
+    """Optional capability protocol for synchronous queue stores supporting compare-and-swap payload updates."""
+
+    def replace_payload(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> bool:
+        """Atomically replace a job's payload when status scope, attempt, and expected bytes match."""
+        ...
+
+
+@runtime_checkable
+class AsyncQueuePayloadCapable(Protocol):
+    """Optional capability protocol for asynchronous queue stores supporting compare-and-swap payload updates."""
+
+    async def replace_payload(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> bool:
+        """Atomically replace a job's payload when status scope, attempt, and expected bytes match."""
         ...
 
 
