@@ -1,6 +1,6 @@
 """Unit tests for native PostgreSQL queue stores."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any, Literal, cast
 
 import pytest
@@ -697,7 +697,7 @@ async def test_postgres_queue_store_sorted_heartbeats_and_locked_classification(
     await settle(mode, store.null_heartbeats(["pg-z", "pg-a"]))
     assert drv.executed[-1][1][1] == ["pg-a", "pg-z"]
 
-    responses = iter(
+    responses: Iterator[list[dict[str, Any]]] = iter(
         [
             [{"job_id": "pg-a", "cancel_requested": False}],
             [{"job_id": "pg-m"}],
