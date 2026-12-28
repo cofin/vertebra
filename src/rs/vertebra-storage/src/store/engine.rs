@@ -1593,6 +1593,31 @@ impl ObjectStoreEngine {
         Ok(())
     }
 
+    fn remove_local_metadata_for_not_found(
+        &self,
+        chunk: &[StorePath],
+        reported_path: &str,
+        registry: &LocalMetadataRegistry,
+    ) {
+        let trimmed = reported_path.trim_matches('/');
+        let mut guard = registry.write().unwrap_or_else(|e| e.into_inner());
+        if chunk.iter().any(|loc| loc.as_ref() == trimmed) {
+            guard.remove(trimmed);
+            return;
+        }
+        if let Some(ref local_fs) = self.local_fs {
+            for loc in chunk {
+                if local_fs
+                    .path_to_filesystem(loc)
+                    .is_ok_and(|fs_path| fs_path.to_string_lossy() == reported_path)
+                {
+                    guard.remove(loc.as_ref());
+                    return;
+                }
+            }
+        }
+    }
+
     pub async fn delete_many(
         &self,
         paths: Vec<String>,
@@ -1617,6 +1642,7 @@ impl ObjectStoreEngine {
         let mut processed = 0usize;
         let mut failures: Vec<String> = Vec::new();
         for chunk in unique_locations.chunks(batch_size) {
+            let mut chunk_failures = 0usize;
             let owned_chunk: Vec<StorePath> = chunk.to_vec();
             let locations_stream: BoxStream<'static, object_store::Result<StorePath>> =
                 futures::stream::iter(owned_chunk.into_iter().map(Ok)).boxed();
@@ -1632,15 +1658,19 @@ impl ObjectStoreEngine {
                                 .remove(loc.as_ref());
                         }
                     }
-                    Err(object_store::Error::NotFound { .. }) => {
+                    Err(object_store::Error::NotFound { path, .. }) => {
                         processed += 1;
+                        if let Some(ref registry) = self.local_metadata {
+                            self.remove_local_metadata_for_not_found(chunk, &path, registry);
+                        }
                     }
                     Err(err) => {
+                        chunk_failures += 1;
                         failures.push(err.to_string());
                     }
                 }
             }
-            if failures.is_empty()
+            if chunk_failures == 0
                 && let Some(ref registry) = self.local_metadata
             {
                 let mut guard = registry.write().unwrap_or_else(|e| e.into_inner());
@@ -1661,6 +1691,48 @@ impl ObjectStoreEngine {
             }));
         }
         Ok(processed)
+    }
+
+    pub async fn delete_prefix(
+        &self,
+        prefix: &str,
+        batch_size: usize,
+    ) -> Result<usize, StorageError> {
+        if batch_size == 0 {
+            return Err(StorageError::InvalidInput(
+                "batch_size must be >= 1".to_string(),
+            ));
+        }
+        let trimmed = prefix.trim_matches('/');
+        let normalized_prefix = if trimmed.is_empty() {
+            None
+        } else {
+            let store_prefix = validate_object_path(trimmed)?;
+            Some(format!("{}/", store_prefix.as_ref()))
+        };
+        let mut cursor: Option<String> = None;
+        let mut total_deleted = 0usize;
+        loop {
+            let (page, next_cursor) = self
+                .list_page(normalized_prefix.as_deref(), cursor.as_deref(), batch_size)
+                .await?;
+            let keys: Vec<String> = page
+                .into_iter()
+                .filter(|meta| match normalized_prefix.as_deref() {
+                    Some(boundary) => meta.path.starts_with(boundary),
+                    None => true,
+                })
+                .map(|meta| meta.path)
+                .collect();
+            if !keys.is_empty() {
+                total_deleted += self.delete_many(keys, batch_size).await?;
+            }
+            if next_cursor.is_none() {
+                break;
+            }
+            cursor = next_cursor;
+        }
+        Ok(total_deleted)
     }
 
     /// Copy `src` to `dst`; with `if_not_exists`, fail with `AlreadyExists` when `dst` exists.
@@ -2163,6 +2235,234 @@ mod tests {
         }
         let meta_registry = engine.local_metadata.as_ref().expect("local metadata");
         assert!(meta_registry.read().expect("read").is_empty());
+    }
+
+    #[derive(Debug)]
+    struct PartialDeleteStore;
+
+    impl std::fmt::Display for PartialDeleteStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("PartialDeleteStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for PartialDeleteStore {
+        async fn put_opts(
+            &self,
+            _location: &StorePath,
+            _payload: PutPayload,
+            _opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            unimplemented!()
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            _location: &StorePath,
+            _opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            unimplemented!()
+        }
+
+        async fn get_opts(
+            &self,
+            _location: &StorePath,
+            _options: GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            unimplemented!()
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<StorePath>>,
+        ) -> BoxStream<'static, object_store::Result<StorePath>> {
+            locations
+                .map(|item| {
+                    let loc = item?;
+                    match loc.as_ref() {
+                        "a.txt" | "d.txt" => Ok(loc),
+                        "b.txt" => Err(object_store::Error::NotFound {
+                            path: "/b.txt".to_string(),
+                            source: Box::new(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                        }),
+                        "e.txt" => Err(object_store::Error::NotFound {
+                            path: "unrecognized-format-in-clean-chunk".to_string(),
+                            source: Box::new(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                        }),
+                        _ => Err(object_store::Error::Generic {
+                            store: "partial",
+                            source: Box::new(std::io::Error::other("simulated failure")),
+                        }),
+                    }
+                })
+                .boxed()
+        }
+
+        fn list(
+            &self,
+            _prefix: Option<&StorePath>,
+        ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            unimplemented!()
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            _prefix: Option<&StorePath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            unimplemented!()
+        }
+
+        async fn copy_opts(
+            &self,
+            _from: &StorePath,
+            _to: &StorePath,
+            _options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_many_evicts_ok_and_not_found_local_metadata_on_partial_chunk_failure() {
+        let registry: LocalMetadataRegistry = Arc::new(RwLock::new(HashMap::new()));
+        {
+            let mut guard = registry.write().expect("write");
+            for key in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+                guard.insert(
+                    key.to_string(),
+                    (Some("text/plain".to_string()), HashMap::new()),
+                );
+            }
+        }
+        let engine = ObjectStoreEngine {
+            inner: Arc::new(PartialDeleteStore),
+            local_fs: None,
+            scheme: "file".to_string(),
+            supports_atomic_rename: true,
+            local_metadata: Some(Arc::clone(&registry)),
+            gcs_compose: None,
+        };
+
+        let err = engine
+            .delete_many(
+                vec![
+                    "a.txt".to_string(),
+                    "b.txt".to_string(),
+                    "c.txt".to_string(),
+                    "d.txt".to_string(),
+                    "e.txt".to_string(),
+                ],
+                3,
+            )
+            .await
+            .expect_err("c.txt fails");
+        assert!(err.to_string().contains("after processing 4 key(s)"));
+
+        let guard = registry.read().expect("read");
+        assert!(!guard.contains_key("a.txt"));
+        assert!(!guard.contains_key("b.txt"));
+        assert!(guard.contains_key("c.txt"));
+        assert!(!guard.contains_key("d.txt"));
+        assert!(!guard.contains_key("e.txt"));
+    }
+
+    #[tokio::test]
+    async fn delete_prefix_enforces_boundary_pagination_and_validation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = ObjectStoreEngine::new(BackendConfig::Local {
+            root: dir.path().to_string_lossy().into_owned(),
+        })
+        .expect("local engine");
+
+        assert!(matches!(
+            engine.delete_prefix("foo", 0).await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            engine.delete_prefix("../escape", 10).await,
+            Err(StorageError::InvalidInput(_))
+        ));
+
+        for key in [
+            "foo/1.txt",
+            "foo/sub/2.txt",
+            "foo/sub/3.txt",
+            "foobar/x.txt",
+            "foobar_file",
+            "bar/y.txt",
+        ] {
+            engine
+                .put_opts(
+                    key,
+                    Bytes::from_static(b"data"),
+                    PutConditionalOptions {
+                        content_type: Some("text/plain".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("put object");
+        }
+
+        assert_eq!(engine.delete_prefix("foo", 2).await.expect("delete foo"), 3);
+        assert!(
+            engine
+                .exists("foobar/x.txt")
+                .await
+                .expect("foobar sibling survives")
+        );
+        assert!(
+            engine
+                .exists("foobar_file")
+                .await
+                .expect("foobar_file sibling survives")
+        );
+        assert!(engine.exists("bar/y.txt").await.expect("bar survives"));
+        assert!(!engine.exists("foo/1.txt").await.expect("1 deleted"));
+        assert!(!engine.exists("foo/sub/2.txt").await.expect("2 deleted"));
+        assert!(!engine.exists("foo/sub/3.txt").await.expect("3 deleted"));
+
+        let meta_registry = engine.local_metadata.as_ref().expect("local metadata");
+        {
+            let guard = meta_registry.read().expect("read");
+            assert!(!guard.contains_key("foo/1.txt"));
+            assert!(!guard.contains_key("foo/sub/2.txt"));
+            assert!(!guard.contains_key("foo/sub/3.txt"));
+            assert!(guard.contains_key("foobar/x.txt"));
+            assert!(guard.contains_key("foobar_file"));
+        }
+
+        assert_eq!(engine.delete_prefix("foo", 2).await.expect("idempotent"), 0);
+        assert_eq!(engine.delete_prefix("", 2).await.expect("delete root"), 3);
+        assert!(engine.list(None).await.expect("empty list").is_empty());
+
+        let mem_engine = ObjectStoreEngine::new(BackendConfig::Memory).expect("memory engine");
+        for key in ["foo", "foo/1.txt", "foobar/x.txt"] {
+            mem_engine
+                .put_opts(
+                    key,
+                    Bytes::from_static(b"data"),
+                    PutConditionalOptions::default(),
+                )
+                .await
+                .expect("put mem object");
+        }
+        assert_eq!(
+            mem_engine
+                .delete_prefix("foo", 2)
+                .await
+                .expect("delete mem foo"),
+            1
+        );
+        assert!(mem_engine.exists("foo").await.expect("exact foo survives"));
+        assert!(
+            mem_engine
+                .exists("foobar/x.txt")
+                .await
+                .expect("foobar sibling survives")
+        );
+        assert!(!mem_engine.exists("foo/1.txt").await.expect("foo/1 deleted"));
     }
 
     #[test]

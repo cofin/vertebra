@@ -298,7 +298,7 @@ _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     "  readonly query?: Readonly<Record<string, QueryValue>>;",
     "}",
     "",
-    "type RouteArgs<K extends RouteName> = [RouteParams[K][keyof RouteParams[K]]] extends [never]",
+    "type RouteArgs<K extends RouteName> = keyof RouteParams[K] extends never",
     "  ? [params?: RouteParams[K], options?: RouteOptions]",
     "  : [params: RouteParams[K], options?: RouteOptions];",
     "",
@@ -563,9 +563,7 @@ _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
 
 _WS_RUNTIME_HELPERS: tuple[str, ...] = (
     "",
-    "type WebSocketRouteArgs<K extends WebSocketRouteName> = [",
-    "  WebSocketRouteParams[K][keyof WebSocketRouteParams[K]],",
-    "] extends [never]",
+    "type WebSocketRouteArgs<K extends WebSocketRouteName> = keyof WebSocketRouteParams[K] extends never",
     "  ? [params?: WebSocketRouteParams[K], options?: RouteOptions]",
     "  : [params: WebSocketRouteParams[K], options?: RouteOptions];",
     "",
@@ -673,10 +671,10 @@ def _extract_route_path_params(path: str) -> list[tuple[str, str]]:
 
 
 def _render_route_params_type(path: str) -> str:
-    """Render the TypeScript parameter object type for ``path`` (or ``Record<string, never>``)."""
+    """Render the TypeScript parameter object type for ``path`` (or ``Record<never, never>``)."""
     params = _extract_route_path_params(path)
     if not params:
-        return "Record<string, never>"
+        return "Record<never, never>"
     fields = "; ".join(
         f"readonly {name if name.isidentifier() else encode_json(name)}: {ts_type}" for name, ts_type in params
     )

@@ -10,7 +10,7 @@ import msgspec
 from vertebra.agent.mcp.validator import validate_mcp_readiness
 from vertebra.agent.services import AgentServices
 from vertebra.build.config import BuildConfig
-from vertebra.build.executor import LOCKFILE_PRIORITY, PackageManager
+from vertebra.build.executor import LOCKFILE_PRIORITY, PackageManager, find_workspace_search_dirs
 from vertebra.build.tauri import TauriConfig, resolve_tauri_target
 from vertebra.cli.ai import find_mcp_target, verify_bot_adapters
 from vertebra.cli.errors import EXIT_USER_ERROR
@@ -102,7 +102,7 @@ class FrontendDoctor:
             build_config = BuildConfig()
             frontend_root = self.project_dir
 
-        tauri_config = self._check_tauri_target(build_config, issues)
+        tauri_config = self._check_tauri_target(build_config, raw_section, issues)
         self._check_lockfile_runtime_alignment(frontend_root, issues)
         self._check_manifest_presence(build_config, issues)
         self._check_protected_metadata_exposure(build_config, frontend_root, tauri_config, issues)
@@ -122,9 +122,10 @@ class FrontendDoctor:
     def _check_tauri_target(
         self,
         build_config: BuildConfig,
+        raw_section: dict[str, object],
         issues: list[DoctorIssue],
     ) -> TauriConfig | None:
-        """Validate Tauri configuration and ``tauri.conf.json`` when Tauri is present."""
+        """Validate Tauri configuration and configured ``conf_path`` when Tauri is present."""
         default_conf = self.project_dir / "src-tauri" / "tauri.conf.json"
         try:
             loaded = TauriConfig.load(self.project_dir)
@@ -143,12 +144,28 @@ class FrontendDoctor:
             return None
 
         effective_cfg = loaded if loaded is not None else TauriConfig()
-        dev_port = build_config.dev_port if build_config.dev_port is not None else 5173
+        try:
+            dev_scheme, dev_host, dev_port = _extract_tauri_dev_origin(raw_section, build_config)
+        except ValueError as exc:
+            issues.append(
+                DoctorIssue(
+                    check="tauri_target",
+                    severity="error",
+                    message=str(exc),
+                    fix_hint="Fix dev_scheme, dev_host, and dev_port in pyproject.toml.",
+                )
+            )
+            return effective_cfg
+
+        formatted_host = f"[{dev_host}]" if ":" in dev_host and not dev_host.startswith("[") else dev_host
+        expected_origin = f"{dev_scheme}://{formatted_host}:{dev_port}"
         try:
             resolve_tauri_target(
                 self.project_dir,
                 effective_cfg,
                 serve=True,
+                scheme=dev_scheme,
+                host=dev_host,
                 port=dev_port,
                 build_config=build_config,
             )
@@ -159,8 +176,9 @@ class FrontendDoctor:
                     severity="error",
                     message=str(exc),
                     fix_hint=(
-                        "Ensure src-tauri/tauri.conf.json defines a valid build.frontendDist "
-                        "matching [tool.vertebra.tauri].frontend_dist and a concrete build.devUrl."
+                        f"Ensure {effective_cfg.conf_path} defines a valid build.frontendDist "
+                        "matching [tool.vertebra.tauri].frontend_dist and a concrete build.devUrl "
+                        f"matching {expected_origin}."
                     ),
                 )
             )
@@ -171,15 +189,20 @@ class FrontendDoctor:
         frontend_root: Path,
         issues: list[DoctorIssue],
     ) -> None:
-        """Detect conflicting JS lockfiles and verify the active lockfile runtime is installed."""
-        detected: list[tuple[str, PackageManager]] = [
-            (filename, manager) for filename, manager in LOCKFILE_PRIORITY if (frontend_root / filename).is_file()
-        ]
+        """Detect conflicting JS lockfiles across workspace roots and verify the active runtime is installed."""
+        detected: list[tuple[Path, str, PackageManager]] = []
+        for directory in find_workspace_search_dirs(frontend_root):
+            for filename, manager in LOCKFILE_PRIORITY:
+                if (directory / filename).is_file():
+                    detected.append((directory, filename, manager))
         if not detected:
             return
 
         if len(detected) > 1:
-            names = ", ".join(filename for filename, _ in detected)
+            names = ", ".join(
+                _format_lockfile_label(directory, filename, frontend_root=frontend_root)
+                for directory, filename, _ in detected
+            )
             issues.append(
                 DoctorIssue(
                     check="lockfile_runtime_alignment",
@@ -189,7 +212,8 @@ class FrontendDoctor:
                 )
             )
 
-        primary_file, primary_manager = detected[0]
+        primary_dir, primary_file, primary_manager = detected[0]
+        primary_label = _format_lockfile_label(primary_dir, primary_file, frontend_root=frontend_root)
         binaries = _MANAGER_BINARIES[primary_manager]
         if not any(shutil.which(binary) for binary in binaries):
             issues.append(
@@ -197,9 +221,9 @@ class FrontendDoctor:
                     check="lockfile_runtime_alignment",
                     severity="error",
                     message=(
-                        f"Lockfile {primary_file!r} expects runtime {primary_manager!r}, which was not found on PATH."
+                        f"Lockfile {primary_label!r} expects runtime {primary_manager!r}, which was not found on PATH."
                     ),
-                    fix_hint=f"Install {primary_manager} or remove {primary_file} if unused.",
+                    fix_hint=f"Install {primary_manager} or remove {primary_label} if unused.",
                 )
             )
 
@@ -258,11 +282,17 @@ class FrontendDoctor:
                 if extra_public is not None and extra_public not in candidate_dirs:
                     candidate_dirs.append(extra_public)
 
+        protected_names = list(_PROTECTED_METADATA_FILES)
+        if tauri_config is not None:
+            conf_name = Path(tauri_config.conf_path).name
+            if conf_name and conf_name not in protected_names:
+                protected_names.append(conf_name)
+
         seen: set[Path] = set()
         for pub_dir in candidate_dirs:
             if not pub_dir.is_dir():
                 continue
-            for protected_name in _PROTECTED_METADATA_FILES:
+            for protected_name in protected_names:
                 for match in sorted(pub_dir.rglob(protected_name)):
                     if not match.is_file() or match in seen:
                         continue
@@ -438,6 +468,49 @@ def _collect_app_readiness_issues(app: Any) -> list[DoctorIssue]:
             )
 
     return issues
+
+
+def _extract_tauri_dev_origin(
+    raw_section: dict[str, object],
+    build_config: BuildConfig,
+) -> tuple[str, str, int]:
+    """Extract expected ``(scheme, host, port)`` for Tauri ``devUrl`` validation from project config."""
+    tauri_raw = raw_section.get("tauri")
+    tauri_tbl: dict[str, object] = tauri_raw if isinstance(tauri_raw, dict) else {}
+
+    def _pick_str(keys: tuple[str, ...], default: str) -> str:
+        for table in (tauri_tbl, raw_section):
+            for key in keys:
+                if key in table:
+                    value = table[key]
+                    if not isinstance(value, str) or not value.strip():
+                        msg = f"Tauri setting {key!r} must be a non-empty string"
+                        raise ValueError(msg)
+                    return value.strip()
+        return default
+
+    scheme = _pick_str(("dev_scheme", "dev-scheme"), "http").lower()
+    host = _pick_str(("dev_host", "dev-host"), "127.0.0.1")
+
+    port: int | None = None
+    for key in ("dev_port", "dev-port"):
+        if key in tauri_tbl:
+            raw_port = tauri_tbl[key]
+            if isinstance(raw_port, bool) or not isinstance(raw_port, int) or raw_port <= 0:
+                msg = f"[tool.vertebra.tauri].{key} must be a positive integer"
+                raise ValueError(msg)
+            port = raw_port
+            break
+    if port is None:
+        port = build_config.dev_port if build_config.dev_port is not None else 5173
+    return scheme, host, port
+
+
+def _format_lockfile_label(directory: Path, filename: str, *, frontend_root: Path) -> str:
+    """Format a lockfile label relative to *frontend_root* when located in a workspace ancestor."""
+    if directory == frontend_root:
+        return filename
+    return str(directory / filename)
 
 
 def _extract_ssr_bundle_setting(raw_section: dict[str, object]) -> tuple[str | None, bool]:

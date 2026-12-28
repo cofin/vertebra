@@ -488,13 +488,21 @@ def _build_heartbeat_dml(
     task_id: str,
     worker_id: str,
     locked_until: float,
+    heartbeat_at_ms: int,
     is_pg: bool,
 ) -> tuple[str, Any]:
     return _render_spanner_sql(
-        f"UPDATE {table_name} SET locked_until = @locked_until "
+        f"UPDATE {table_name} SET locked_until = @locked_until, heartbeat_at_ms = @heartbeat_at_ms "
         "WHERE shard_id = @shard_id AND task_id = @task_id AND consumer_name = @worker_id AND status = 'running'",
-        {"locked_until": locked_until, "shard_id": shard_id, "task_id": task_id, "worker_id": worker_id},
+        {
+            "locked_until": locked_until,
+            "heartbeat_at_ms": heartbeat_at_ms,
+            "shard_id": shard_id,
+            "task_id": task_id,
+            "worker_id": worker_id,
+        },
         is_pg=is_pg,
+        pg_order=("locked_until", "shard_id", "task_id", "worker_id", "heartbeat_at_ms"),
     )
 
 
@@ -508,14 +516,26 @@ def _build_request_cancel_dml(table_name: str, *, shard_id: int, task_id: str, i
 
 
 def _build_renew_claims_dml(
-    table_name: str, *, task_ids: list[str], worker_id: str, locked_until: float, is_pg: bool
+    table_name: str,
+    *,
+    task_ids: list[str],
+    worker_id: str,
+    locked_until: float,
+    heartbeat_at_ms: int,
+    is_pg: bool,
 ) -> tuple[str, Any]:
     return _render_spanner_sql(
-        f"UPDATE {table_name} SET locked_until = @locked_until "
+        f"UPDATE {table_name} SET locked_until = @locked_until, heartbeat_at_ms = @heartbeat_at_ms "
         "WHERE task_id IN UNNEST(@task_ids) AND consumer_name = @worker_id AND status = 'running' "
         "THEN RETURN task_id, cancel_requested",
-        {"locked_until": locked_until, "task_ids": task_ids, "worker_id": worker_id},
+        {
+            "locked_until": locked_until,
+            "heartbeat_at_ms": heartbeat_at_ms,
+            "task_ids": task_ids,
+            "worker_id": worker_id,
+        },
         is_pg=is_pg,
+        pg_order=("locked_until", "task_ids", "worker_id", "heartbeat_at_ms"),
     )
 
 

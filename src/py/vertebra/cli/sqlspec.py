@@ -1,6 +1,7 @@
 """Native ``vtb sqlspec`` Click command group wrapping SQLSpec migration commands."""
 
 import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -29,6 +30,8 @@ __all__ = (
     "register_sqlspec_cli",
     "sqlspec_group",
 )
+
+_SYS_PATH_LOCK = threading.Lock()
 
 
 class _SQLSpecCLIGroup(VertebraGroup):
@@ -101,25 +104,26 @@ def get_sqlspec_plugin(app: Any) -> "SQLSpecPlugin | None":
 def _resolve_config_paths(raw_paths: str) -> list[Any]:
     """Resolve comma-separated SQLSpec config import paths into a flat list of config instances."""
     cwd = str(Path.cwd())
-    cwd_added = False
-    if cwd not in sys.path:
-        sys.path.insert(0, cwd)
-        cwd_added = True
-    try:
-        configs: list[Any] = []
-        for segment in raw_paths.split(","):
-            cleaned = segment.strip()
-            if not cleaned:
-                continue
-            resolved: Any = resolve_config_sync(cleaned)
-            if isinstance(resolved, Sequence) and not isinstance(resolved, (str, bytes)):
-                configs.extend(resolved)
-            else:
-                configs.append(resolved)
-        return configs
-    finally:
-        if cwd_added and cwd in sys.path:
-            sys.path.remove(cwd)
+    with _SYS_PATH_LOCK:
+        cwd_added = False
+        if cwd not in sys.path:
+            sys.path.insert(0, cwd)
+            cwd_added = True
+        try:
+            configs: list[Any] = []
+            for segment in raw_paths.split(","):
+                cleaned = segment.strip()
+                if not cleaned:
+                    continue
+                resolved: Any = resolve_config_sync(cleaned)
+                if isinstance(resolved, Sequence) and not isinstance(resolved, (str, bytes)):
+                    configs.extend(resolved)
+                else:
+                    configs.append(resolved)
+            return configs
+        finally:
+            if cwd_added and cwd in sys.path:
+                sys.path.remove(cwd)
 
 
 @click.group(cls=_SQLSpecCLIGroup, name="sqlspec")

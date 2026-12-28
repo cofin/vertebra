@@ -1848,8 +1848,10 @@ class _MinimalFallbackSqlStore:
         self.closed = True
 
     def _heartbeat(self, task_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
-        _ = (task_ids, worker_id, lease_seconds)
+        _ = (worker_id, lease_seconds)
         assert self._heartbeat_return is not None
+        if len(task_ids) == 1 and self._heartbeat_return > 0:
+            return 1 if task_ids[0] in self.entries else 0
         return self._heartbeat_return
 
     def _pop_dlq(self, job_id: str) -> QueueEntry | None:

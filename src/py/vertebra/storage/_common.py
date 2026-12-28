@@ -794,9 +794,48 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             created_path.unlink(missing_ok=True)
 
     @staticmethod
-    def _glob_matches(items: Iterable[ObjectMeta], key_pattern: str) -> list[ObjectMeta]:
-        """Filter listed objects with case-sensitive `fnmatch`, skipping trailing-`/` directory placeholders."""
-        return [meta for meta in items if not meta.path.endswith("/") and fnmatch.fnmatchcase(meta.path, key_pattern)]
+    def _compile_glob_pattern(key_pattern: str) -> re.Pattern[str] | None:
+        """Compile a regex supporting zero-or-more path segments for ``**`` segments, or return ``None``."""
+        segments = key_pattern.split("/")
+        if "**" not in segments:
+            return None
+        collapsed: list[str] = []
+        for segment in segments:
+            if segment == "**" and collapsed and collapsed[-1] == "**":
+                continue
+            collapsed.append(segment)
+        parts: list[str] = [r"\A"]
+        last_idx = len(collapsed) - 1
+        for idx, segment in enumerate(collapsed):
+            if segment == "**":
+                if last_idx == 0:
+                    parts.append(".*")
+                elif idx == 0:
+                    parts.append("(?:.*/)?")
+                elif idx == last_idx:
+                    parts.append("/.+")
+                else:
+                    parts.append("/(?:.*/)?")
+            else:
+                if idx > 0 and collapsed[idx - 1] != "**":
+                    parts.append("/")
+                parts.append(fnmatch.translate(segment).removesuffix(r"\Z"))
+        parts.append(r"\Z")
+        return re.compile("".join(parts))
+
+    @classmethod
+    def _glob_matches(cls, items: Iterable[ObjectMeta], key_pattern: str) -> list[ObjectMeta]:
+        """Filter listed objects with case-sensitive glob matching and zero-segment ``**`` support.
+
+        Trailing-``/`` directory placeholders are skipped. Patterns without a ``**`` segment
+        delegate directly to ``fnmatch.fnmatchcase`` so single-``*`` behavior remains unchanged.
+        """
+        compiled = cls._compile_glob_pattern(key_pattern)
+        if compiled is None:
+            return [
+                meta for meta in items if not meta.path.endswith("/") and fnmatch.fnmatchcase(meta.path, key_pattern)
+            ]
+        return [meta for meta in items if not meta.path.endswith("/") and compiled.match(meta.path) is not None]
 
     @staticmethod
     def _parquet_writer_options(

@@ -180,7 +180,7 @@ class ProblemDetailsPlugin(InitPlugin):
             )
             log_traceback_opt_in(
                 mapped_handler,
-                log_traceback=(exc_type in self._config.log_traceback_for),
+                log_traceback=any(issubclass(exc_type, candidate) for candidate in self._config.log_traceback_for),
             )
             app_config.exception_handlers.setdefault(exc_type, mapped_handler)
 

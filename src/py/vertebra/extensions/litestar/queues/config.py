@@ -1,6 +1,7 @@
 """Configuration helpers for Vertebra queue backends."""
 
 import contextlib
+import inspect
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions.litestar.channels import ChannelsBackend
@@ -39,6 +40,8 @@ def create_sqlspec_queue_config(
     event_history_table_name: str = "queue_task_event_history",
     task_reservation_table_name: str = "queue_task_reservation",
     maintenance_table_name: str = "queue_maintenance",
+    maintenance_coordination: str = "table",
+    native_uuid_id: bool = False,
     worker_wakeups: Any = None,
     manage_schema: bool = False,
     migration_mode: str = "reconcile",
@@ -99,11 +102,18 @@ def create_sqlspec_queue_config(
         "event_history_table_name": event_history_table_name,
         "task_reservation_table_name": task_reservation_table_name,
         "maintenance_table_name": maintenance_table_name,
+        "maintenance_coordination": maintenance_coordination,
         "worker_wakeups": worker_wakeups,
         "manage_schema": manage_schema,
         "migration_mode": migration_mode,
         "event_history_extra_columns": event_history_extra_columns,
     }
+    config_params = inspect.signature(sqlspec_backend_mod.SQLSpecBackendConfig).parameters
+    if "native_uuid_id" in config_params:
+        backend_kwargs["native_uuid_id"] = native_uuid_id
+    elif native_uuid_id:
+        msg = "Installed litestar-queues SQLSpecBackendConfig does not support native_uuid_id"
+        raise TypeError(msg)
     if sqlspec is not None:
         backend_kwargs["sqlspec"] = sqlspec
     if terminal_ttl is not None:

@@ -102,6 +102,7 @@ def execute_worker_cli(
                 app_di_context = getattr(app, "dependency_context", None)
                 purge_interval = getattr(queue_plugin, "purge_interval_seconds", None)
                 terminal_retention = getattr(queue_plugin, "terminal_retention_seconds", None)
+                on_maintenance_complete = getattr(queue_plugin, "on_maintenance_complete", None)
                 runner = WorkerRunner(
                     lanes,
                     queue_service=queue_service,
@@ -111,6 +112,7 @@ def execute_worker_cli(
                     purge_interval_seconds=purge_interval,
                     terminal_retention_seconds=terminal_retention,
                     on_drain=queue_service.config.on_drain,
+                    on_maintenance_complete=on_maintenance_complete,
                 )
                 running_loop = asyncio.get_running_loop()
                 zpages.register_event_loop("worker", running_loop)

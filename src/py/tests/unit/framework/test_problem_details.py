@@ -254,6 +254,35 @@ def test_problem_details_plugin_domain_exception_mapping_and_traceback_flag() ->
     }
 
 
+def test_problem_details_plugin_log_traceback_matches_subclasses() -> None:
+    """Mapped exception subclasses inherit log_traceback_for matches from base classes."""
+
+    class _BaseStorageError(Exception):
+        pass
+
+    class _CorruptPageError(_BaseStorageError):
+        pass
+
+    class _ClientValidationError(Exception):
+        pass
+
+    class _MissingFieldError(_ClientValidationError):
+        pass
+
+    config = ProblemDetailsConfig(
+        exception_to_problem_detail_map={
+            _CorruptPageError: lambda exc: ProblemDetailsException(status_code=500, detail=str(exc)),
+            _MissingFieldError: lambda exc: ProblemDetailsException(status_code=400, detail=str(exc)),
+        },
+        log_traceback_for=frozenset({_BaseStorageError}),
+    )
+    app_config = AppConfig()
+    ProblemDetailsPlugin(config).on_app_init(app_config)
+
+    assert getattr(app_config.exception_handlers[_CorruptPageError], "__vertebra_log_traceback__", None) is True
+    assert getattr(app_config.exception_handlers[_MissingFieldError], "__vertebra_log_traceback__", None) is False
+
+
 def test_problem_details_plugin_preserves_user_overrides() -> None:
     """ProblemDetailsPlugin uses setdefault so explicit user exception handlers remain intact."""
 

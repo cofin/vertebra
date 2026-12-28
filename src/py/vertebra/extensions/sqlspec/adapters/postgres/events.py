@@ -2,6 +2,7 @@
 
 import collections
 import uuid
+import weakref
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -198,6 +199,12 @@ class _PostgresEventsBackendBase:
         msg.attempts += 1
         self._spilled_buffers[channel].append(msg)
 
+    def _is_closed(self) -> bool:
+        return self._closed
+
+    def _current_source(self) -> Any:
+        return self._source
+
     def _clear_pg_state(self) -> None:
         self._unacked.clear()
         self._spilled_buffers.clear()
@@ -231,15 +238,32 @@ class PostgresSyncEventsBackend(_PostgresEventsBackendBase, _SyncNotifyPumpMixin
         """Initialize the synchronous PostgreSQL LISTEN/NOTIFY + table-spill backend."""
         self._init_pg_backend(config, source=source, queue=queue)
         self._init_sync_pump()
+        register_hook = getattr(config, "register_pool_destroy_hook", None)
+        if callable(register_hook):
+            backend_ref = weakref.ref(self)
+
+            def _shutdown_on_pool_close() -> None:
+                instance = backend_ref()
+                if instance is not None:
+                    instance.shutdown()
+
+            register_hook(_shutdown_on_pool_close)
 
     def publish(self, channel: str, payload: dict[str, Any], metadata: dict[str, Any] | None = None) -> str:
         """Publish an event over `pg_notify`, spilling frames over `MAX_NOTIFY_BYTES` to `EventQueueStore`."""
-        norm_channel, event_id, encoded = self._prepare_publish(channel, payload, metadata)
+        with self._cond:
+            norm_channel, event_id, encoded = self._prepare_publish(channel, payload, metadata)
+            source = self._source
         if encoded is None:
             self._persist_spilled_row(event_id, norm_channel, payload, metadata)
             encoded = _encode_spill_wakeup(event_id)
-        if self._source is not None:
-            self._source.publish(norm_channel, encoded)
+        with self._cond:
+            if self._closed:
+                msg = f"{type(self).__name__} has been shut down"
+                raise RuntimeError(msg)
+            source = self._source
+        if source is not None:
+            source.publish(norm_channel, encoded)
         else:
             with self._config.provide_session() as driver:
                 driver.execute("SELECT pg_notify($1, $2)", norm_channel, encoded)
@@ -252,29 +276,42 @@ class PostgresSyncEventsBackend(_PostgresEventsBackendBase, _SyncNotifyPumpMixin
 
     def dequeue(self, channel: str, poll_interval: float) -> EventMessage | None:
         """Listen for notifications on `channel`, hydrating any table-spilled payloads."""
-        if self._closed:
-            return None
         norm_channel = normalize_event_channel_name(channel)
-        buffered = self._pop_buffered_spilled(norm_channel)
-        if buffered is not None:
-            return buffered
+        with self._cond:
+            if self._is_closed():
+                return None
+            buffered = self._pop_buffered_spilled(norm_channel)
+            if buffered is not None:
+                return buffered
+            need_subscribe = norm_channel not in self._subscribed
         source = self._ensure_source()
-        if norm_channel not in self._subscribed:
+        if need_subscribe:
             source.subscribe([norm_channel])
-            self._subscribed.add(norm_channel)
+            with self._cond:
+                if self._is_closed():
+                    return None
+                self._subscribed.add(norm_channel)
         event = self._pop_or_wait_sync_pump(source, norm_channel, poll_interval)
         if event is None:
             return None
         spill_id = _decode_spill_marker(event.payload)
         if spill_id is not None:
-            return self._record_dequeued(norm_channel, self._hydrate_spilled_row(spill_id, norm_channel), spilled=True)
-        return self._record_dequeued(
-            norm_channel, _decode_pg_notify_event(event.channel or norm_channel, event.payload), spilled=False
-        )
+            hydrated = self._hydrate_spilled_row(spill_id, norm_channel)
+            with self._cond:
+                if self._is_closed():
+                    return None
+                return self._record_dequeued(norm_channel, hydrated, spilled=True)
+        decoded_msg = _decode_pg_notify_event(event.channel or norm_channel, event.payload)
+        with self._cond:
+            if self._is_closed():
+                return None
+            return self._record_dequeued(norm_channel, decoded_msg, spilled=False)
 
     def ack(self, event_id: str) -> None:
         """Acknowledge delivery of `event_id` and mark any spilled queue row acknowledged."""
-        if not self._begin_ack(event_id):
+        with self._cond:
+            needs_db_ack = self._begin_ack(event_id)
+        if not needs_db_ack:
             return
         try:
             with self._config.provide_session() as driver:
@@ -286,24 +323,46 @@ class PostgresSyncEventsBackend(_PostgresEventsBackendBase, _SyncNotifyPumpMixin
 
     def nack(self, event_id: str) -> None:
         """Return an unacknowledged message to the channel queue for immediate redelivery."""
-        self._finish_nack(event_id)
+        with self._cond:
+            self._finish_nack(event_id)
 
     def shutdown(self) -> None:
         """Close owned PostgreSQL notification listeners and clear buffered deliveries."""
         with self._cond:
             self._closed = True
             self._pump_stop = True
+            source = self._source if self._owns_source else None
             self._cond.notify_all()
         try:
-            if self._source is not None and self._owns_source:
-                self._source.close()
+            if source is not None:
+                source.close()
         finally:
             self._join_and_clear_sync_pump()
             with self._cond:
                 self._clear_pg_state()
+                self._subscribed.clear()
 
     def _ensure_source(self) -> SyncPostgresNotificationSource:
-        return self._ensure_pg_source(SyncPostgresNotificationSource)
+        with self._cond:
+            if self._source is not None:
+                return cast("SyncPostgresNotificationSource", self._source)
+        direct_cfg = self._config.derive_direct_config()
+        candidate = SyncPostgresNotificationSource(direct_cfg._driver_cls(direct_cfg.driver_config))
+        close_candidate = False
+        with self._cond:
+            if self._is_closed():
+                close_candidate = True
+                active = candidate
+            elif (existing := self._current_source()) is not None:
+                close_candidate = True
+                active = cast("SyncPostgresNotificationSource", existing)
+            else:
+                self._source = candidate
+                self._owns_source = True
+                active = candidate
+        if close_candidate:
+            candidate.close()
+        return active
 
     def _persist_spilled_row(
         self, event_id: str, channel: str, payload: dict[str, Any], metadata: dict[str, Any] | None
@@ -345,6 +404,16 @@ class PostgresAsyncEventsBackend(_PostgresEventsBackendBase, _AsyncNotifyPumpMix
         """Initialize the asynchronous PostgreSQL LISTEN/NOTIFY + table-spill backend."""
         self._init_pg_backend(config, source=source, queue=queue)
         self._init_async_pump()
+        register_hook = getattr(config, "register_pool_destroy_hook", None)
+        if callable(register_hook):
+            backend_ref = weakref.ref(self)
+
+            async def _shutdown_on_pool_close() -> None:
+                instance = backend_ref()
+                if instance is not None:
+                    await instance.shutdown()
+
+            register_hook(_shutdown_on_pool_close)
 
     async def publish(self, channel: str, payload: dict[str, Any], metadata: dict[str, Any] | None = None) -> str:
         """Asynchronously publish an event via `pg_notify`, spilling oversized payloads."""

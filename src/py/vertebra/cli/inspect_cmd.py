@@ -824,7 +824,7 @@ def _build_openapi_document(app: Any) -> dict[str, Any]:
 
 
 def _build_asyncapi_document(app: Any) -> dict[str, Any]:
-    """Build the AsyncAPI 3.0.0 specification dictionary for ``app``."""
+    """Build the AsyncAPI 3.1.0 specification dictionary for ``app``."""
     for plugin in _iter_app_plugins(app):
         if isinstance(plugin, AsyncAPIPlugin):
             return plugin.builder.build()

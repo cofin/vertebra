@@ -99,7 +99,7 @@ One `QueuePlugin` instance serves one application; create a plugin for each app.
 
 - `await my_task.enqueue(...)` / `await my_task.aenqueue(...)` — async enqueue returning `TaskResult[T]`.
 - `my_task.enqueue_sync(...)` — sync enqueue for non-async callers.
-- `my_task.using(delay_seconds=..., priority=..., queue=..., lane=..., key=..., unique_by=...)` — returns a configured `Task` copy with per-call overrides.
+- `my_task.using(delay_seconds=..., priority=..., queue=..., lane=..., key=..., unique_by=..., retry_policy=...)` returns a configured `Task` copy with per-call overrides. Per-call `retry_policy` takes precedence over explicit `@task(retry_policy=...)`, which takes precedence over `QueueConfig.retry_policy` or `QueueConfig.retry_backoff`, falling back to `TaskRetryPolicy()`.
 - `my_task.defer(...)` — returns a `QueuedBackgroundTask` for post-response execution via `BackgroundResponse`.
 
 Tasks participate directly in Vertebra's DI container: declare `TypeDependency[T]` or `NamedDependency[T]` parameters on any `@task` function. `QueueService` resolves request- and app-scoped providers per attempt (including in `run_next()`), excludes DI parameters from serialized payloads and `unique_by="arguments"` deduplication hashes, and raises `TypeError` if a caller attempts to pass a DI parameter at enqueue time.
@@ -187,6 +187,16 @@ app = Vertebra(
 )
 ```
 
+### Heartbeat Resilience, Failure Logging, Maintenance Hooks & Cron Names
+
+`QueueConfig` and `QueueBackendSettings` provide worker reliability and observability controls:
+
+- **Heartbeat miss threshold (`heartbeat_miss_threshold=2`)**: `WorkerRunner` sorts bulk heartbeat IDs lexicographically, resets the miss count when a job is renewed (`touched_job_ids`), leaves the count unchanged when a row is temporarily skipped as locked (`locked_job_ids`, such as PostgreSQL `FOR NO KEY UPDATE SKIP LOCKED`), and cancels an in-flight task only after consecutive misses reach the configured threshold (clamped to at least `1`). Teardown metric and span recording failures log at `WARNING` level without replacing the active task exception or `CancelledError`.
+- **Queue-wide retry defaults (`retry_policy`, `retry_backoff`)**: Set a queue-level `TaskRetryPolicy` or initial backoff duration on `QueueConfig`. Per-call `Task.using(retry_policy=...)` overrides an explicit `@task(retry_policy=...)`, which in turn overrides the queue default.
+- **Failure logging and `error_sanitizer`**: Retried task failures log at `WARNING` and terminal/dead-letter failures log at `ERROR` with structured task metadata and `exc_info` (omitted for `NonRetryableError`). Configure `error_sanitizer=lambda exc, env: ...` on `QueueConfig` to redact exception text before logging, event emission, and result persistence.
+- **Post-maintenance sweep hook (`on_maintenance_complete`)**: Pass a sync or async callback on `QueueConfig`, `QueuePlugin`, or `WorkerRunner` to receive a `MaintenanceSweepResult(kind, count, queue, duration_seconds)` after periodic stale-lease reaping (`"reap_stale"`) and terminal record purging (`"purge_terminal"`).
+- **Cron timezones and names**: `CronExpression` and `CronScheduler` resolve `"UTC"` and `"Etc/UTC"` directly to `datetime.UTC`, raise a `ValueError` referencing `tzdata` when an IANA zone is unavailable, and accept standard 3-letter month (`JAN` to `DEC`) and weekday (`SUN` to `SAT`) names in values, lists, ranges, and steps.
+
 ### Application columns and cancel requests on the Oracle queue store
 
 When the jobs table carries columns of your own, declare them on `SyncOracleQueueStore` or `AsyncOracleQueueStore`. Each `QueueExtraColumn` is written from `QueueEntry.metadata` on `enqueue()` and returned in `QueueEntry.metadata` by `get_entry()`, `list_entries()`, `get_entry_by_key()`, and `claim()`. `source` names the metadata key and defaults to the column name.
@@ -231,7 +241,7 @@ for job_id in renewal.cancel_requested_job_ids:
     await store.cancel(job_id)
 ```
 
-`renew_claims()` renews the leases and reports `touched_job_ids`, `missed_job_ids`, and `cancel_requested_job_ids` in one round trip. `ensure_schema()` adds the flag column when it is missing. The request stays set until the job reaches a terminal status, so a job that is requeued reports it again to the next worker. `WorkerRunner` and the Litestar queue backend renew leases with `heartbeat()` and do not act on cancel requests; use `renew_claims()` from a worker that drives the store directly.
+`renew_claims()` renews the leases and reports `touched_job_ids`, `locked_job_ids`, `missed_job_ids`, and `cancel_requested_job_ids` in one round trip. `ensure_schema()` adds the flag column when it is missing. The request stays set until the job reaches a terminal status, so a job that is requeued reports it again to the next worker. `WorkerRunner` and `StoreQueueBackend` prefer `renew_claims()` when the store provides it, and `WorkerRunner` cancels running tasks flagged in `cancel_requested_job_ids`.
 
 ## LiveState & Pub/Sub Channels
 

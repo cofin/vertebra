@@ -676,7 +676,7 @@ def test_codegen_plugin_emit_all_with_csrf_inertia_and_asyncapi(tmp_path: Path) 
     assert 'declare module "@inertiajs/core"' in inertia_dts
 
     asyncapi_doc = decode_json(written["asyncapi"].read_text(encoding="utf-8"))
-    assert asyncapi_doc["asyncapi"] == "3.0.0"
+    assert asyncapi_doc["asyncapi"] == "3.1.0"
     assert asyncapi_doc["info"]["title"] == "Vertebra Live"
 
     channels_ts = written["channels"].read_text(encoding="utf-8")

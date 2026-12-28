@@ -306,14 +306,21 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         effective_worker_id = worker_id or self._claim_id
         effective_lease = lease_seconds if lease_seconds is not None else self._config.visibility_timeout_seconds
         renew_fn = getattr(store, "renew_claims", None)
-        if callable(renew_fn):
-            return cast(
-                "QueueHeartbeatResult",
-                await maybe_await(renew_fn(task_ids, worker_id=effective_worker_id, lease_seconds=effective_lease)),
-            )
-        unique_ids = tuple(tid for tid in dict.fromkeys(task_ids) if tid)
+        unique_ids = tuple(sorted(tid for tid in dict.fromkeys(task_ids) if tid))
         if not unique_ids:
             return QueueHeartbeatResult()
+        if callable(renew_fn):
+            renewed = await maybe_await(
+                renew_fn(unique_ids, worker_id=effective_worker_id, lease_seconds=effective_lease)
+            )
+            if isinstance(renewed, QueueHeartbeatResult):
+                return renewed
+            return QueueHeartbeatResult(
+                touched_job_ids=frozenset(getattr(renewed, "touched_job_ids", ())),
+                locked_job_ids=frozenset(getattr(renewed, "locked_job_ids", ())),
+                missed_job_ids=frozenset(getattr(renewed, "missed_job_ids", ())),
+                cancel_requested_job_ids=frozenset(getattr(renewed, "cancel_requested_job_ids", ())),
+            )
         hb_fn: Any = getattr(store, "heartbeat", None)
         if not callable(hb_fn):
             return QueueHeartbeatResult(missed_job_ids=frozenset(unique_ids))
@@ -324,9 +331,17 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
             return QueueHeartbeatResult(missed_job_ids=frozenset(unique_ids))
         if touched_count >= len(unique_ids):
             return QueueHeartbeatResult(touched_job_ids=frozenset(unique_ids))
+        touched: set[str] = set()
+        missed: set[str] = set()
+        for tid in unique_ids:
+            single = int(await maybe_await(hb_fn((tid,), worker_id=effective_worker_id, lease_seconds=effective_lease)))
+            if single > 0:
+                touched.add(tid)
+            else:
+                missed.add(tid)
         return QueueHeartbeatResult(
-            touched_job_ids=frozenset(unique_ids[:touched_count]),
-            missed_job_ids=frozenset(unique_ids[touched_count:]),
+            touched_job_ids=frozenset(touched),
+            missed_job_ids=frozenset(missed),
         )
 
     async def release(self, envelope: TaskEnvelope, *, delay_seconds: float | None = None) -> bool:

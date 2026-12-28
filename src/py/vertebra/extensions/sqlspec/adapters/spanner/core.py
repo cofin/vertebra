@@ -93,6 +93,39 @@ def sqlspec_dialect_name(value: Any) -> Literal["spanner", "spangres"]:
     return "spangres" if normalize_spanner_dialect(value) == "spangres" else "spanner"
 
 
+def _coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Tag declared JSON and JSONB values so Spanner encodes them as JSON parameters."""
+    _ = declared_type
+    if isinstance(value, TypedParameter):
+        return value
+    return TypedParameter(value, type(value), "JSON")
+
+
+_SPANNER_DESCRIPTOR_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "ARRAY",
+        "BOOL",
+        "BYTEA",
+        "BYTES",
+        "DATE",
+        "FLOAT32",
+        "FLOAT64",
+        "INT64",
+        "INTERVAL",
+        "JSON",
+        "JSONB",
+        "NUMERIC",
+        "PG_JSONB",
+        "PG_NUMERIC",
+        "STRING",
+        "STRUCT",
+        "TIMESTAMP",
+        "UUID",
+    }
+)
+_SPANNER_DESCRIPTOR_KEYS: Final[frozenset[str]] = frozenset({"array_type", "fields", "type", "value"})
+
+
 def default_statement_config(dialect: str = "googlesql") -> StatementConfig:
     """Construct the SQLSpec ``StatementConfig`` for Cloud Spanner GoogleSQL or Spangres."""
     public_dialect = sqlspec_dialect_name(dialect)
@@ -108,6 +141,7 @@ def default_statement_config(dialect: str = "googlesql") -> StatementConfig:
                 ParameterStyle.NAMED_COLON,
             },
             supported_execution_styles={ParameterStyle.NUMERIC},
+            declared_json_coercer=_coerce_declared_json,
         )
     return native_statement_config(
         "spanner",
@@ -120,6 +154,7 @@ def default_statement_config(dialect: str = "googlesql") -> StatementConfig:
             ParameterStyle.NAMED_COLON,
         },
         supported_execution_styles={ParameterStyle.NAMED_AT},
+        declared_json_coercer=_coerce_declared_json,
     )
 
 
@@ -154,7 +189,13 @@ def encode_typed_spanner_value(value: Any) -> Any:
     if isinstance(value, date):
         return {"type": "DATE", "value": value.isoformat()}
     if isinstance(value, Mapping):
-        if "type" in value and "value" in value:
+        raw_type = value.get("type")
+        if (
+            isinstance(raw_type, str)
+            and "value" in value
+            and set(value).issubset(_SPANNER_DESCRIPTOR_KEYS)
+            and raw_type.strip().upper() in _SPANNER_DESCRIPTOR_TYPES
+        ):
             return dict(value)
         return {"type": "JSON", "value": encode_json(dict(value))}
     if isinstance(value, (list, tuple)):

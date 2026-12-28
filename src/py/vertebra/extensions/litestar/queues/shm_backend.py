@@ -701,7 +701,7 @@ class _SharedQueueBackendImpl:
             return result
         ring = self.ring
         now = _utc_now()
-        for touch in touches:
+        for touch in sorted(touches, key=lambda item: str(item.task_id)):
             rec_key = f"task:{touch.task_id}"
             raw = ring.get_record(rec_key)
             if raw is None:
@@ -767,6 +767,7 @@ class _SharedQueueBackendImpl:
                 record.priority = base_mod.stale_requeue_priority(record.priority, policy)
                 record.started_at = None
                 record.heartbeat_at = None
+                record.execution_ref = None
                 record.error = base_mod.stale_requeue_error(record.error)
                 record.retry_count += 1
                 if ring.cas_record(rec_key, raw, _record_to_bytes(record)):

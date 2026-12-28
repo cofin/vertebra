@@ -588,6 +588,88 @@ async def test_glob_skips_trailing_slash_directory_placeholders(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        (
+            "**/*.parquet",
+            [
+                "a.parquet",
+                "foo/bar.parquet",
+                "foo/x/bar.parquet",
+                "foo/x/y/bar.parquet",
+                "foobar.parquet",
+                "runs/2026/part-00.parquet",
+                "x/y/a.parquet",
+            ],
+        ),
+        (
+            "foo/**/bar.parquet",
+            ["foo/bar.parquet", "foo/x/bar.parquet", "foo/x/y/bar.parquet"],
+        ),
+        (
+            "foo/**/**/bar.parquet",
+            ["foo/bar.parquet", "foo/x/bar.parquet", "foo/x/y/bar.parquet"],
+        ),
+        (
+            "dir/**",
+            ["dir/a.txt", "dir/sub/b.txt"],
+        ),
+        (
+            "**/dir/**",
+            ["dir/a.txt", "dir/sub/b.txt", "top/dir/c.txt"],
+        ),
+        (
+            "runs/*",
+            ["runs/2026/part-00.parquet"],
+        ),
+        (
+            "**",
+            [
+                "a.parquet",
+                "dir",
+                "dir/a.txt",
+                "dir/sub/b.txt",
+                "dir_other/d.txt",
+                "foo/bar.parquet",
+                "foo/x/bar.parquet",
+                "foo/x/y/bar.parquet",
+                "foobar.parquet",
+                "runs/2026/part-00.parquet",
+                "top/dir/c.txt",
+                "x/y/a.parquet",
+                "xdir/e.txt",
+            ],
+        ),
+    ],
+)
+async def test_glob_zero_segment_doublestar_preserves_single_star(
+    asynchronous: bool, pattern: str, expected: list[str]
+) -> None:
+    """Double-star segments match zero or more path segments while single `*` retains fnmatch semantics."""
+    store = _bulk_store(asynchronous)
+    keys = [
+        "a.parquet",
+        "dir",
+        "dir/a.txt",
+        "dir/sub/b.txt",
+        "dir_other/d.txt",
+        "foo/bar.parquet",
+        "foo/x/bar.parquet",
+        "foo/x/y/bar.parquet",
+        "foobar.parquet",
+        "runs/2026/part-00.parquet",
+        "top/dir/c.txt",
+        "x/y/a.parquet",
+        "xdir/e.txt",
+    ]
+    for key in keys:
+        await _resolve(store.put(key, b"x"))
+    matched = await _resolve(store.glob(pattern))
+    assert sorted(meta.path for meta in matched) == expected
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 async def test_compose_concatenates_sources_and_rejects_empty(asynchronous: bool) -> None:
     """Compose writes the concatenation of its sources and rejects an empty source list before I/O."""
     store = _bulk_store(asynchronous)

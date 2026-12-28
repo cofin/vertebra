@@ -661,11 +661,65 @@ async def test_postgres_queue_store_request_cancel_and_renew_claims(mode: Litera
         missed_job_ids=frozenset({"pg-c3"}),
         cancel_requested_job_ids=frozenset({"pg-c1"}),
     )
-    renew_sql, renew_params = drv.executed[-1]
-    assert renew_sql.startswith("UPDATE billing.jobs SET lease_until_ms = $1, heartbeat_at_ms = $2, updated_at_ms = $2")
-    assert (
-        "WHERE job_id = ANY($3) AND worker_id = $4 AND status = 'claimed' RETURNING job_id, cancel_requested"
-        in renew_sql
-    )
+    renew_sql, renew_params = drv.executed[-2]
+    assert "FOR NO KEY UPDATE OF q SKIP LOCKED" in renew_sql
+    assert "ORDER BY q.job_id" in renew_sql
+    assert "SET lease_until_ms = $1," in renew_sql
+    assert "heartbeat_at_ms = $2," in renew_sql
+    assert "RETURNING u.job_id, u.cancel_requested" in renew_sql
     assert renew_params[2] == ["pg-c1", "pg-c2", "pg-c3"]
     assert renew_params[3] == "w-1"
+    locked_select_sql, locked_select_params = drv.executed[-1]
+    assert locked_select_sql == (
+        "SELECT job_id FROM billing.jobs WHERE job_id = ANY($1) AND worker_id = $2 AND status = 'claimed' ORDER BY job_id"
+    )
+    assert locked_select_params == (["pg-c3"], "w-1")
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_postgres_queue_store_sorted_heartbeats_and_locked_classification(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify PostgreSQL queue stores sort bulk heartbeat IDs and classify locked rows separately from missed claims."""
+    drv: Any = _QUEUE_DRIVER_FAKES[mode]()
+    store: Any = _QUEUE_STORE_CLASSES[mode](cast("Any", drv), table_name="billing.jobs")
+
+    await settle(mode, store.heartbeat(["pg-z", "pg-a", "pg-m"], worker_id="w-1", lease_seconds=30.0))
+    hb_sql, hb_params = drv.executed[-1]
+    assert "FOR NO KEY UPDATE OF q SKIP LOCKED" in hb_sql
+    assert hb_params[2] == ["pg-a", "pg-m", "pg-z"]
+
+    await settle(mode, store.touch_heartbeats(["pg-z", "pg-a"], heartbeat_at_ms=1_700_000_000_000))
+    touch_sql, touch_params = drv.executed[-1]
+    assert "FOR NO KEY UPDATE OF q SKIP LOCKED" in touch_sql
+    assert touch_params[2] == ["pg-a", "pg-z"]
+
+    await settle(mode, store.null_heartbeats(["pg-z", "pg-a"]))
+    assert drv.executed[-1][1][1] == ["pg-a", "pg-z"]
+
+    responses = iter(
+        [
+            [{"job_id": "pg-a", "cancel_requested": False}],
+            [{"job_id": "pg-m"}],
+        ]
+    )
+
+    if mode == "sync":
+        drv.select = lambda sql, params=None: (drv.executed.append((sql, params)), next(responses))[1]
+    else:
+
+        async def _async_select(sql: str, params: Any = None) -> list[dict[str, Any]]:
+            drv.executed.append((sql, params))
+            return next(responses)
+
+        drv.select = _async_select
+
+    renewal = await settle(mode, store.renew_claims(["pg-z", "pg-a", "pg-m"], worker_id="w-1", lease_seconds=30.0))
+    assert renewal == QueueHeartbeatResult(
+        touched_job_ids=frozenset({"pg-a"}),
+        locked_job_ids=frozenset({"pg-m"}),
+        missed_job_ids=frozenset({"pg-z"}),
+        cancel_requested_job_ids=frozenset(),
+    )
+    assert drv.executed[-2][1][2] == ["pg-a", "pg-m", "pg-z"]
+    assert drv.executed[-1][1] == (["pg-m", "pg-z"], "w-1")

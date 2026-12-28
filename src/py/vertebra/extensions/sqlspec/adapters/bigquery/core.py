@@ -112,6 +112,14 @@ def build_profile() -> DriverParameterProfile:
     return driver_profile()
 
 
+def _coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Tag declared JSON and JSONB values so BigQuery emits a JSON query parameter."""
+    _ = declared_type
+    if isinstance(value, TypedParameter):
+        return value
+    return TypedParameter(value, type(value), "JSON")
+
+
 def build_statement_config(
     *,
     json_serializer: Callable[[Any], str] | None = None,
@@ -123,6 +131,7 @@ def build_statement_config(
         driver_profile,
         json_serializer=json_serializer,
         json_deserializer=json_deserializer,
+        declared_json_coercer=_coerce_declared_json,
     )
 
 

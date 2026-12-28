@@ -144,11 +144,15 @@ class _SyncNotifyPumpMixin:
 
     def _pop_or_wait_sync_pump(self, source: Any, channel: str, poll_interval: float) -> Any | None:
         with self._cond:
+            if getattr(self, "_closed", False):
+                return None
             raw_q = self._raw_queues[channel]
             if raw_q:
                 return raw_q.popleft()
             self._raise_pending_pump_error()
             if self._pump_thread is None or self._pump_done or not self._pump_thread.is_alive():
+                if getattr(self, "_closed", False):
+                    return None
                 self._pump_done = False
                 self._pump_stop = False
                 self._pump_error = None
@@ -156,11 +160,11 @@ class _SyncNotifyPumpMixin:
                 self._pump_thread = thread
                 thread.start()
             if poll_interval <= 0:
-                if not raw_q and not self._pump_done and not self._pump_stop:
+                if not raw_q and not self._pump_done and not self._pump_stop and not getattr(self, "_closed", False):
                     self._cond.wait(timeout=0.01)
             else:
                 deadline = time.monotonic() + float(poll_interval)
-                while not raw_q and not self._pump_done and not self._pump_stop:
+                while not raw_q and not self._pump_done and not self._pump_stop and not getattr(self, "_closed", False):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
@@ -238,11 +242,15 @@ class _AsyncNotifyPumpMixin:
             raise err
 
     async def _pop_or_wait_async_pump(self, source: Any, channel: str, poll_interval: float) -> Any | None:
+        if getattr(self, "_closed", False):
+            return None
         q = self._channel_queues.setdefault(channel, asyncio.Queue())
         if not q.empty():
             return q.get_nowait()
         if self._pump_task is None or self._pump_task.done():
             self._raise_pending_pump_error()
+            if getattr(self, "_closed", False):
+                return None
             self._pump_stop = False
             self._pump_task = asyncio.create_task(self._pump_async_stream(source))
         if poll_interval <= 0:

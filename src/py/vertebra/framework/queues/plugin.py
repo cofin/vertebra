@@ -1,11 +1,18 @@
 """Application initialization plugin for Vertebra background task queues."""
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
+
+import msgspec
 
 from vertebra.di import Provider
 from vertebra.framework.plugins import InitPlugin
-from vertebra.framework.queues.base import QUEUE_SERVICE_STATE_KEY, QueueConfig, TaskDef
+from vertebra.framework.queues.base import (
+    QUEUE_SERVICE_STATE_KEY,
+    MaintenanceSweepResult,
+    QueueConfig,
+    TaskDef,
+)
 from vertebra.framework.queues.service import QueueService
 from vertebra.framework.queues.task import (
     get_task_registry,
@@ -41,6 +48,7 @@ class QueuePlugin(InitPlugin):
         "_bound_registry",
         "_default_service_token",
         "_dependency_key",
+        "_on_maintenance_complete",
         "_purge_interval_seconds",
         "_run_app_lifespan",
         "_running_service",
@@ -62,6 +70,7 @@ class QueuePlugin(InitPlugin):
         worker_placement: WorkerPlacement = "external",
         terminal_retention_seconds: float | None = None,
         purge_interval_seconds: float | None = None,
+        on_maintenance_complete: Callable[[MaintenanceSweepResult], Awaitable[None] | None] | None = None,
         run_app_lifespan: bool = True,
         state_key: str = QUEUE_SERVICE_STATE_KEY,
         dependency_key: str = "queue_service",
@@ -71,6 +80,11 @@ class QueuePlugin(InitPlugin):
             self._service = queue_service
         else:
             resolved_config: QueueConfig | QueueBackendSettings = config if config is not None else QueueConfig()
+            if on_maintenance_complete is not None and resolved_config.on_maintenance_complete is None:
+                resolved_config = msgspec.structs.replace(
+                    resolved_config,
+                    on_maintenance_complete=on_maintenance_complete,
+                )
             self._service = QueueService(config=resolved_config)
 
         self._task_modules: tuple[str, ...] = tuple(task_modules)
@@ -78,6 +92,11 @@ class QueuePlugin(InitPlugin):
         self._worker_placement: WorkerPlacement = worker_placement
         self._terminal_retention_seconds = terminal_retention_seconds
         self._purge_interval_seconds = purge_interval_seconds
+        self._on_maintenance_complete = (
+            on_maintenance_complete
+            if on_maintenance_complete is not None
+            else getattr(self._service.config, "on_maintenance_complete", None)
+        )
         self._run_app_lifespan = run_app_lifespan
         self._state_key = state_key
         self._dependency_key = dependency_key
@@ -133,6 +152,11 @@ class QueuePlugin(InitPlugin):
     def purge_interval_seconds(self) -> float | None:
         """Optional interval in seconds between periodic terminal purge sweeps."""
         return self._purge_interval_seconds
+
+    @property
+    def on_maintenance_complete(self) -> Callable[[MaintenanceSweepResult], Awaitable[None] | None] | None:
+        """Optional callback invoked after periodic stale-reap or terminal-purge sweeps."""
+        return self._on_maintenance_complete
 
     @property
     def run_app_lifespan(self) -> bool:

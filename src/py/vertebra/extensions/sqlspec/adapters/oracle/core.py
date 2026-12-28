@@ -115,6 +115,11 @@ class OracleVersionCache:
             self.is_autonomous = is_autonomous
             self.resolved = True
 
+    def snapshot(self) -> tuple[bool, VersionInfo | None, int | None, bool]:
+        """Return a thread-safe snapshot of ``(resolved, version, compatible_major, is_autonomous)``."""
+        with self._lock:
+            return (self.resolved, self.version, self.compatible_major, self.is_autonomous)
+
     def clear(self) -> None:
         """Invalidate cached version metadata."""
         with self._lock:
@@ -183,7 +188,16 @@ def build_oracle_statement_config(statement_config: StatementConfig | None = Non
         preserve_parameter_format=False,
         allow_mixed_parameter_styles=True,
         type_coercion_map={TypedParameter: _unwrap_typed_parameter},
+        declared_json_coercer=_coerce_declared_json,
     )
+
+
+def _coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Serialize non-string declared JSON and JSONB values for Oracle parameter binding."""
+    _ = declared_type
+    if value is None or isinstance(value, str):
+        return value
+    return encode_json(value)
 
 
 def map_oracle_exception(exc: BaseException) -> Exception | None:

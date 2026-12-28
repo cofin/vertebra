@@ -2,7 +2,7 @@
 
 import contextlib
 import threading
-from collections.abc import AsyncIterable, AsyncIterator, Buffer, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Buffer, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, overload
 from urllib.parse import unquote, urlparse
@@ -277,20 +277,38 @@ class ObjectStoreBackend(ObjectStoreBase):
     def delete_sync(self, path: str | Path, *, recursive: bool = False, **kwargs: Any) -> None:
         """Delete an object or key prefix synchronously."""
         qualified = self._qualify(path).rstrip("/")
+        dir_prefix = f"{qualified}/" if qualified else ""
         if recursive:
-            items = self._sync_store.list(qualified)
-            keys = [item.path for item in items]
+            try:
+                items = self._sync_store.list(dir_prefix)
+            except NotADirectoryError:
+                items = []
+            keys = [item.path for item in items if not dir_prefix or item.path.startswith(dir_prefix)]
             if qualified and self._sync_store.exists(qualified):
                 keys.append(qualified)
             if keys:
                 self._sync_store.delete_many(keys)
             return
         is_exact = bool(qualified) and self._sync_store.exists(qualified)
-        if not is_exact and self._has_prefix_sync(qualified):
+        if not is_exact and self._has_prefix_sync(dir_prefix):
             msg = f"Cannot delete directory without recursive=True: {path}"
             raise IsADirectoryError(msg)
         if qualified:
             self._sync_store.delete(qualified)
+
+    def delete_many_sync(self, paths: Sequence[str | Path], *, batch_size: int = 1000) -> int:
+        """Delete multiple qualified object keys in batches synchronously."""
+        if isinstance(paths, (str, bytes, bytearray, Path)):
+            msg = "delete_many_sync paths must be a sequence of object keys, not a single str, bytes, or Path"
+            raise TypeError(msg)
+        qualified = [self._qualify(path) for path in paths]
+        return self._sync_store.delete_many(qualified, batch_size=batch_size)
+
+    def delete_prefix_sync(self, prefix: str | Path, *, batch_size: int = 1000) -> int:
+        """Delete objects under a qualified segment-aligned prefix in batches synchronously."""
+        qualified = self._qualify(prefix).rstrip("/")
+        boundary = f"{qualified}/" if qualified else ""
+        return self._sync_store.delete_prefix(boundary, batch_size=batch_size)
 
     def copy_sync(self, source: str | Path, destination: str | Path, **kwargs: Any) -> None:
         """Copy an object within the store synchronously."""
@@ -302,7 +320,10 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     def list_objects_sync(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> list[str]:
         """List relative object keys matching the optional prefix synchronously."""
-        items = self._sync_store.list(self._list_prefix(prefix))
+        try:
+            items = self._sync_store.list(self._list_prefix(prefix))
+        except NotADirectoryError:
+            return []
         return self._format_listed_objects(items, prefix=prefix, recursive=recursive)
 
     def glob_sync(self, pattern: str, **kwargs: Any) -> list[str]:
@@ -313,7 +334,11 @@ class ObjectStoreBackend(ObjectStoreBase):
         """
         if not pattern.strip():
             return []
-        return [self._unqualify(meta.path) for meta in self._sync_store.glob(self._qualify(pattern))]
+        try:
+            matches = self._sync_store.glob(self._qualify(pattern))
+        except NotADirectoryError:
+            return []
+        return [self._unqualify(meta.path) for meta in matches]
 
     def is_object_sync(self, path: str | Path) -> bool:
         """Return True when `path` points to a stored object."""
@@ -491,24 +516,45 @@ class ObjectStoreBackend(ObjectStoreBase):
     async def delete_async(self, path: str | Path, *, recursive: bool = False, **kwargs: Any) -> None:
         """Delete an object or key prefix asynchronously."""
         qualified = self._qualify(path).rstrip("/")
+        dir_prefix = f"{qualified}/" if qualified else ""
         if recursive:
-            items = await self._async_store.list(qualified)
-            keys = [item.path for item in items]
+            try:
+                items = await self._async_store.list(dir_prefix)
+            except NotADirectoryError:
+                items = []
+            keys = [item.path for item in items if not dir_prefix or item.path.startswith(dir_prefix)]
             if qualified and await self._async_store.exists(qualified):
                 keys.append(qualified)
             if keys:
                 await self._async_store.delete_many(keys)
             return
         is_exact = bool(qualified) and await self._async_store.exists(qualified)
-        if not is_exact and await self._has_prefix_async(qualified):
+        if not is_exact and await self._has_prefix_async(dir_prefix):
             msg = f"Cannot delete directory without recursive=True: {path}"
             raise IsADirectoryError(msg)
         if qualified:
             await self._async_store.delete(qualified)
 
+    async def delete_many_async(self, paths: Sequence[str | Path], *, batch_size: int = 1000) -> int:
+        """Delete multiple qualified object keys in batches asynchronously."""
+        if isinstance(paths, (str, bytes, bytearray, Path)):
+            msg = "delete_many_async paths must be a sequence of object keys, not a single str, bytes, or Path"
+            raise TypeError(msg)
+        qualified = [self._qualify(path) for path in paths]
+        return await self._async_store.delete_many(qualified, batch_size=batch_size)
+
+    async def delete_prefix_async(self, prefix: str | Path, *, batch_size: int = 1000) -> int:
+        """Delete objects under a qualified segment-aligned prefix in batches asynchronously."""
+        qualified = self._qualify(prefix).rstrip("/")
+        boundary = f"{qualified}/" if qualified else ""
+        return await self._async_store.delete_prefix(boundary, batch_size=batch_size)
+
     async def list_objects_async(self, prefix: str = "", recursive: bool = True, **kwargs: Any) -> list[str]:
         """List relative object keys matching the optional prefix asynchronously."""
-        items = await self._async_store.list(self._list_prefix(prefix))
+        try:
+            items = await self._async_store.list(self._list_prefix(prefix))
+        except NotADirectoryError:
+            return []
         return self._format_listed_objects(items, prefix=prefix, recursive=recursive)
 
     async def copy_async(self, source: str | Path, destination: str | Path, **kwargs: Any) -> None:
@@ -567,7 +613,11 @@ class ObjectStoreBackend(ObjectStoreBase):
         """
         if not pattern.strip():
             return []
-        return [self._unqualify(meta.path) for meta in await self._async_store.glob(self._qualify(pattern))]
+        try:
+            matches = await self._async_store.glob(self._qualify(pattern))
+        except NotADirectoryError:
+            return []
+        return [self._unqualify(meta.path) for meta in matches]
 
     def get_stream_async(self, path: str | Path, *, chunk_size: int | None = None) -> "AsyncIterator[StorageBuffer]":
         """Return an asynchronous native buffer iterator."""
@@ -669,12 +719,12 @@ class ObjectStoreBackend(ObjectStoreBase):
             return await self._async_store.presign_put(qualified, expires_in_secs=expires_in)
         return await self._async_store.presign_get(qualified, expires_in_secs=expires_in)
 
-    def _strip_matching_uri_prefix(self, raw_path_or_pattern: str) -> str:
-        """Strip a scheme/bucket prefix when `raw_path_or_pattern` is a full URI matching `self.store_uri`."""
+    def _strip_matching_uri_prefix(self, raw_path_or_pattern: str) -> tuple[str, bool]:
+        """Strip a matching store URI prefix and report whether one was removed."""
         self._reject_traversal(raw_path_or_pattern)
         stripped = raw_path_or_pattern.strip()
         if "://" not in stripped:
-            return stripped
+            return stripped, False
         parsed_in = urlparse(stripped)
         parsed_store = self._parsed_store_uri
         in_proto = self._normalize_protocol(parsed_in.scheme)
@@ -685,12 +735,12 @@ class ObjectStoreBackend(ObjectStoreBase):
             authority = parsed_in.netloc if parsed_in.netloc.lower() != "localhost" else ""
             local_path = unquote(authority + parsed_in.path)
             self._reject_traversal(local_path)
-            return local_path
+            return local_path, True
         if in_proto == "memory":
             if parsed_store.netloc and parsed_in.netloc and parsed_in.netloc != parsed_store.netloc:
                 msg = f"Memory store authority {parsed_in.netloc!r} does not match {self.store_uri!r}"
                 raise ValueError(msg)
-            return parsed_in.path.lstrip("/")
+            return parsed_in.path.lstrip("/"), True
         if parsed_in.netloc != parsed_store.netloc:
             msg = f"URI bucket {parsed_in.netloc!r} does not match store URI {self.store_uri!r}"
             raise ValueError(msg)
@@ -700,16 +750,24 @@ class ObjectStoreBackend(ObjectStoreBase):
             rel_path = rel_path[len(store_prefix) + 1 :]
         elif store_prefix and rel_path == store_prefix:
             rel_path = ""
-        return rel_path
+        return rel_path, True
 
     def _has_prefix_sync(self, prefix: str) -> bool:
         """Return True when at least one object exists under `prefix` using single-item paging."""
-        items, _ = self._sync_store.list_page(prefix, limit=1)
+        dir_prefix = f"{prefix.rstrip('/')}/" if prefix.strip("/") else ""
+        try:
+            items, _ = self._sync_store.list_page(dir_prefix, limit=1)
+        except NotADirectoryError:
+            return False
         return bool(items)
 
     async def _has_prefix_async(self, prefix: str) -> bool:
         """Return True when at least one object exists under `prefix` asynchronously using single-item paging."""
-        items, _ = await self._async_store.list_page(prefix, limit=1)
+        dir_prefix = f"{prefix.rstrip('/')}/" if prefix.strip("/") else ""
+        try:
+            items, _ = await self._async_store.list_page(dir_prefix, limit=1)
+        except NotADirectoryError:
+            return False
         return bool(items)
 
     def _list_prefix(self, prefix: str) -> str:
@@ -743,22 +801,22 @@ class ObjectStoreBackend(ObjectStoreBase):
 
     def _resolve_pattern_matches_sync(self, pattern: str) -> list[str]:
         """Resolve either a glob wildcard pattern or an exact object key."""
-        normalized = self._strip_matching_uri_prefix(pattern)
+        normalized, _ = self._strip_matching_uri_prefix(pattern)
         if self._is_glob_pattern(normalized):
-            return self.glob_sync(normalized)
-        return [normalized] if self.exists_sync(normalized) else []
+            return self.glob_sync(pattern)
+        return [self._unqualify(self._qualify(pattern))] if self.exists_sync(pattern) else []
 
     async def _resolve_pattern_matches_async(self, pattern: str) -> list[str]:
         """Resolve URI-aware patterns through native asynchronous listing and metadata."""
-        normalized = self._strip_matching_uri_prefix(pattern)
+        normalized, _ = self._strip_matching_uri_prefix(pattern)
         if self._is_glob_pattern(normalized):
-            return await self.glob_async(normalized)
-        return [normalized] if await self.exists_async(normalized) else []
+            return await self.glob_async(pattern)
+        return [self._unqualify(self._qualify(pattern))] if await self.exists_async(pattern) else []
 
     def _qualify(self, path: str | Path) -> str:
         """Normalize a relative, URI-qualified, or local-root-qualified path into an ObjectStore key."""
         raw_str = path.as_posix() if isinstance(path, Path) else str(path)
-        raw_str = self._strip_matching_uri_prefix(raw_str)
+        raw_str, uri_prefix_stripped = self._strip_matching_uri_prefix(raw_str)
         local_root = self._local_root
         if local_root is not None:
             candidate = Path(raw_str)
@@ -776,7 +834,7 @@ class ObjectStoreBackend(ObjectStoreBase):
             return cleaned
         if not cleaned:
             return self._base_path
-        if cleaned == self._base_path or cleaned.startswith(f"{self._base_path}/"):
+        if uri_prefix_stripped and (cleaned == self._base_path or cleaned.startswith(f"{self._base_path}/")):
             return cleaned
         return f"{self._base_path}/{cleaned}"
 
@@ -951,8 +1009,9 @@ class ObjectStoreRegistry(StorageRegistry):
 
     def clear(self) -> None:
         """Clear registered aliases, cached instances, and custom backends, keeping `"vertebra"`."""
-        super().clear()
-        self._register_native_backend(self)
+        with _REGISTRY_LOCK:
+            super().clear()
+            self._register_native_backend(self)
 
     def get(
         self,
@@ -1011,15 +1070,20 @@ class ObjectStoreRegistry(StorageRegistry):
             return cast("StorageBackendFactory", ObjectStoreBackend)
 
 
+def _get_object_store_registry_locked(reg_mod: Any) -> ObjectStoreRegistry:
+    """Return or initialize the shared `ObjectStoreRegistry` while holding `_REGISTRY_LOCK`."""
+    global _OBJECT_STORE_REGISTRY
+    ObjectStoreRegistry._register_native_backend(reg_mod.storage_registry)
+    if _OBJECT_STORE_REGISTRY is None:
+        _OBJECT_STORE_REGISTRY = ObjectStoreRegistry(fallback_registry=reg_mod.storage_registry)
+    return _OBJECT_STORE_REGISTRY
+
+
 def get_object_store_registry() -> ObjectStoreRegistry:
     """Return the shared `ObjectStoreRegistry` delegating global aliases to SQLSpec's `storage_registry`."""
-    global _OBJECT_STORE_REGISTRY
     reg_mod = ensure_module("sqlspec.storage.registry", package="sqlspec")
     with _REGISTRY_LOCK:
-        ObjectStoreRegistry._register_native_backend(reg_mod.storage_registry)
-        if _OBJECT_STORE_REGISTRY is None:
-            _OBJECT_STORE_REGISTRY = ObjectStoreRegistry(fallback_registry=reg_mod.storage_registry)
-        return _OBJECT_STORE_REGISTRY
+        return _get_object_store_registry_locked(reg_mod)
 
 
 def register_storage_alias(
@@ -1039,43 +1103,52 @@ def register_storage_alias(
     so signing keys, credentials, endpoints, and in-memory state are preserved.
     """
     reg_mod = ensure_module("sqlspec.storage.registry", package="sqlspec")
-    ObjectStoreRegistry._register_native_backend(reg_mod.storage_registry)
+    with _REGISTRY_LOCK:
+        ObjectStoreRegistry._register_native_backend(reg_mod.storage_registry)
 
-    targets = [registry] if registry is not None else [get_object_store_registry(), reg_mod.storage_registry]
+        targets = (
+            [registry]
+            if registry is not None
+            else [_get_object_store_registry_locked(reg_mod), reg_mod.storage_registry]
+        )
 
-    if isinstance(uri_or_store, ObjectStoreBackend):
-        if backend is not None and backend is not uri_or_store:
-            msg = "Cannot supply a conflicting `backend` alongside a pre-configured `ObjectStoreBackend` instance."
-            raise ImproperConfigurationError(msg)
-        if base_path or kwargs:
-            msg = (
-                f"Storage alias {alias!r} is registered as a pre-configured instance "
-                "and does not accept base_path or keyword arguments."
-            )
-            raise ImproperConfigurationError(msg)
-        instance = cast("ObjectStoreProtocol", uri_or_store)
-        for target in targets:
-            target.register_alias(alias, backend=instance)
-        return
-
-    if isinstance(uri_or_store, (SyncObjectStore, AsyncObjectStore)):
-        if backend is None or (isinstance(backend, str) and backend.strip().lower() == "vertebra"):
-            wrapped = cast("ObjectStoreProtocol", ObjectStoreBackend(store=uri_or_store, base_path=base_path, **kwargs))
+        if isinstance(uri_or_store, ObjectStoreBackend):
+            if backend is not None and backend is not uri_or_store:
+                msg = "Cannot supply a conflicting `backend` alongside a pre-configured `ObjectStoreBackend` instance."
+                raise ImproperConfigurationError(msg)
+            if base_path or kwargs:
+                msg = (
+                    f"Storage alias {alias!r} is registered as a pre-configured instance "
+                    "and does not accept base_path or keyword arguments."
+                )
+                raise ImproperConfigurationError(msg)
+            instance = cast("ObjectStoreProtocol", uri_or_store)
             for target in targets:
-                target.register_alias(alias, uri_or_store.url, backend=wrapped)
+                target.register_alias(alias, backend=instance)
             return
-        uri = uri_or_store.url
-    else:
-        uri = uri_or_store
 
-    if registry is not None:
-        if isinstance(backend, str) and backend.strip().lower() == "vertebra":
-            ObjectStoreRegistry._register_native_backend(registry)
-        registry.register_alias(alias, uri, backend=cast("Any", backend), base_path=base_path, **kwargs)
-        return
-    get_object_store_registry().register_alias(alias, uri, backend=cast("Any", backend), base_path=base_path, **kwargs)
-    with contextlib.suppress(SQLSpecMissingDependencyError):
-        reg_mod.storage_registry.register_alias(alias, uri, backend=cast("Any", backend), base_path=base_path, **kwargs)
+        if isinstance(uri_or_store, (SyncObjectStore, AsyncObjectStore)):
+            if backend is None or (isinstance(backend, str) and backend.strip().lower() == "vertebra"):
+                wrapped = cast(
+                    "ObjectStoreProtocol", ObjectStoreBackend(store=uri_or_store, base_path=base_path, **kwargs)
+                )
+                for target in targets:
+                    target.register_alias(alias, uri_or_store.url, backend=wrapped)
+                return
+            uri = uri_or_store.url
+        else:
+            uri = uri_or_store
+
+        if registry is not None:
+            if isinstance(backend, str) and backend.strip().lower() == "vertebra":
+                ObjectStoreRegistry._register_native_backend(registry)
+            registry.register_alias(alias, uri, backend=cast("Any", backend), base_path=base_path, **kwargs)
+            return
+        targets[0].register_alias(alias, uri, backend=cast("Any", backend), base_path=base_path, **kwargs)
+        with contextlib.suppress(SQLSpecMissingDependencyError):
+            reg_mod.storage_registry.register_alias(
+                alias, uri, backend=cast("Any", backend), base_path=base_path, **kwargs
+            )
 
 
 _NATIVE_ONLY_SCHEMES: frozenset[str] = frozenset({"memory", "oci", "r2"})

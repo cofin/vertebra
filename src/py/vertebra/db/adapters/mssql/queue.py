@@ -277,7 +277,7 @@ class _BaseMSSQLQueueStore(_BaseSqlQueueStore):
         d = self._sql_dialect
         now_ms = self._now_ms()
         pairs: list[tuple[str, Any]] = [("lease_until_ms", now_ms + int(lease_seconds * 1000)), ("now_ms", now_ms)]
-        ids, jobs = d.in_clause(d.id_column, job_ids, start_index=len(pairs) + 1, name_prefix="j")
+        ids, jobs = d.in_clause(d.id_column, sorted(job_ids), start_index=len(pairs) + 1, name_prefix="j")
         pairs.extend(jobs)
         pairs.append(("worker_id", worker_id))
         sql = (
@@ -470,7 +470,7 @@ class SyncMSSQLQueueStore(_BaseMSSQLQueueStore, BaseSyncSqlQueueStore):
 
     def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
         """Renew leases for ``job_ids`` and report renewed, missed, and cancel-requested jobs in one round trip."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return QueueHeartbeatResult()
         rows = self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
@@ -569,7 +569,7 @@ class AsyncMSSQLQueueStore(_BaseMSSQLQueueStore, BaseAsyncSqlQueueStore):
         self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
     ) -> QueueHeartbeatResult:
         """Renew leases for ``job_ids`` and report renewed, missed, and cancel-requested jobs in one round trip."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return QueueHeartbeatResult()
         rows = await self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))

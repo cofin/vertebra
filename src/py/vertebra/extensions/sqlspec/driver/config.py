@@ -121,6 +121,36 @@ class _AdapterLifecycleMixin:
         _cached_pool_ref: Any
         _cached_pool_mode: int
 
+    def register_pool_destroy_hook(self, hook: Callable[[], Any]) -> None:
+        """Register a callback invoked before closing the underlying database pool."""
+        hooks: list[Callable[[], Any]] | None = getattr(self, "_pool_destroy_hooks", None)
+        if hooks is not None and hook not in hooks:
+            hooks.append(hook)
+
+    def _run_pool_destroy_hooks_sync(self) -> None:
+        """Invoke and clear registered synchronous pool teardown hooks."""
+        hooks: list[Callable[[], Any]] | None = getattr(self, "_pool_destroy_hooks", None)
+        if not hooks:
+            return
+        pending = list(hooks)
+        hooks.clear()
+        for hook in pending:
+            with contextlib.suppress(Exception):
+                hook()
+
+    async def _run_pool_destroy_hooks_async(self) -> None:
+        """Invoke and clear registered asynchronous or synchronous pool teardown hooks."""
+        hooks: list[Callable[[], Any]] | None = getattr(self, "_pool_destroy_hooks", None)
+        if not hooks:
+            return
+        pending = list(hooks)
+        hooks.clear()
+        for hook in pending:
+            with contextlib.suppress(Exception):
+                res = hook()
+                if isinstance(res, Awaitable):
+                    await res
+
     def _on_pool_close(self) -> None:
         """Clear adapter-specific per-pool tracking state before releasing or closing the pool."""
         initialized = getattr(self, "_initialized_conns", None)
@@ -697,6 +727,7 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
         "__weakref__",
         "_cached_pool_mode",
         "_cached_pool_ref",
+        "_pool_destroy_hooks",
         "_pool_finalizer",
         "_pool_is_shared",
         "arrow_threshold_rows",
@@ -740,6 +771,7 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
         self.arrow_threshold_rows = arrow_threshold_rows
         self._pool_is_shared: bool = False
         self._pool_finalizer: weakref.finalize[Any, Any] | None = None
+        self._pool_destroy_hooks: list[Callable[[], Any]] = []
 
         self.driver_config: ConfigT = cast(
             "ConfigT",
@@ -872,6 +904,7 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
 
     def _close_pool(self) -> None:
         """Release the synchronous pool reference and close owned or unreferenced native drivers."""
+        self._run_pool_destroy_hooks_sync()
         self._on_pool_close()
         fin = self._pool_finalizer
         self._pool_finalizer = None
@@ -901,6 +934,7 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
         "__weakref__",
         "_cached_pool_mode",
         "_cached_pool_ref",
+        "_pool_destroy_hooks",
         "_pool_finalizer",
         "_pool_is_shared",
         "arrow_threshold_rows",
@@ -944,6 +978,7 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
         self.arrow_threshold_rows = arrow_threshold_rows
         self._pool_is_shared: bool = False
         self._pool_finalizer: weakref.finalize[Any, Any] | None = None
+        self._pool_destroy_hooks: list[Callable[[], Any]] = []
 
         self.driver_config: ConfigT = cast(
             "ConfigT",
@@ -1097,6 +1132,7 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
 
     async def _close_pool(self) -> None:
         """Release the async pool reference and close owned or unreferenced native drivers."""
+        await self._run_pool_destroy_hooks_async()
         self._on_pool_close()
         fin = self._pool_finalizer
         self._pool_finalizer = None

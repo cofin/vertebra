@@ -20,7 +20,7 @@ class ManifestGenerator:
 
     def generate(self, routes: "Iterable[RouteMetadata]") -> str:
         """Render the version 2 route manifest as formatted JSON."""
-        visible_routes = [route for route in routes if route.include_in_schema]
+        visible_routes = [route for route in routes if route.include_in_schema or route.codegen_opt_in]
         normalized_routes = normalize_components(visible_routes)
         route_entries: dict[str, dict[str, Any]] = {}
         ws_entries: dict[str, dict[str, Any]] = {}

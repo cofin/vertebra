@@ -729,7 +729,7 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelR
 
     def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
         """Extend active claims held by this worker."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return 0
         sql, params = self._heartbeat_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds)
@@ -741,7 +741,7 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelR
 
     def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
         """Renew leases for ``job_ids`` and report renewed, missed, and cancel-requested jobs."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return QueueHeartbeatResult()
         if self._sql_dialect.supports_returning:
@@ -832,14 +832,14 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelR
 
     def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
         """Update heartbeat times for active claims."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return 0
         return int(self._driver.execute(*self._touch_heartbeats_sql(ids, heartbeat_at_ms)))
 
     def null_heartbeats(self, job_ids: Sequence[str]) -> int:
         """Clear heartbeat times for the given jobs."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return 0
         return int(self._driver.execute(*self._null_heartbeats_sql(ids)))
@@ -922,7 +922,7 @@ class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCanc
 
     async def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
         """Extend active claims held by this worker."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return 0
         sql, params = self._heartbeat_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds)
@@ -936,7 +936,7 @@ class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCanc
         self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
     ) -> QueueHeartbeatResult:
         """Renew leases for ``job_ids`` and report renewed, missed, and cancel-requested jobs."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return QueueHeartbeatResult()
         if self._sql_dialect.supports_returning:
@@ -1029,14 +1029,14 @@ class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCanc
 
     async def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
         """Update heartbeat times for active claims."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return 0
         return int(await self._driver.execute(*self._touch_heartbeats_sql(ids, heartbeat_at_ms)))
 
     async def null_heartbeats(self, job_ids: Sequence[str]) -> int:
         """Clear heartbeat times for the given jobs."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return 0
         return int(await self._driver.execute(*self._null_heartbeats_sql(ids)))

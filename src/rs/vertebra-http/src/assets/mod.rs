@@ -90,6 +90,8 @@ pub struct ManifestEntry {
     pub imports: Option<Vec<String>>,
     pub css: Option<Vec<String>>,
     pub assets: Option<Vec<String>>,
+    pub integrity: Option<String>,
+    pub crossorigin: Option<String>,
 }
 
 /// Parsed Vite manifest mapping source paths to build outputs.
@@ -235,7 +237,7 @@ impl AssetManager {
                 StatusCode::NOT_FOUND,
                 HeaderMap::new(),
                 AssetBody::Empty,
-                "application/octet-stream",
+                "text/plain; charset=utf-8",
             ));
         }
         let range = req_headers
@@ -272,8 +274,20 @@ impl AssetManager {
             let mut headers = HeaderMap::with_capacity(4);
             headers.insert(header::ETAG, target.etag);
             headers.insert(header::CACHE_CONTROL, target.cache_control);
-            if self.config.precompressed {
-                headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+            match (self.config.precompressed, target.is_index) {
+                (true, true) => {
+                    headers.insert(
+                        header::VARY,
+                        HeaderValue::from_static("Accept-Encoding, Accept"),
+                    );
+                }
+                (true, false) => {
+                    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                }
+                (false, true) => {
+                    headers.insert(header::VARY, HeaderValue::from_static("Accept"));
+                }
+                (false, false) => {}
             }
             return Some(StaticAssetResponse::new(
                 StatusCode::NOT_MODIFIED,
@@ -426,7 +440,14 @@ impl AssetManager {
                 headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
                 headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
                 headers.insert(header::CACHE_CONTROL, target.cache_control);
-                headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                headers.insert(
+                    header::VARY,
+                    if target.is_index {
+                        HeaderValue::from_static("Accept-Encoding, Accept")
+                    } else {
+                        HeaderValue::from_static("Accept-Encoding")
+                    },
+                );
                 if self.config.etag {
                     headers.insert(header::ETAG, etag);
                 }
@@ -453,16 +474,43 @@ fn preload_links(manifest: &Manifest) -> Vec<HeaderValue> {
     let Some(entry) = manifest.get("index.html") else {
         return Vec::new();
     };
+    let entries_by_file: HashMap<&str, &ManifestEntry> = manifest
+        .values()
+        .map(|item| (item.file.as_str(), item))
+        .collect();
+    fn resolve_cors<'a>(cors: Option<&'a str>, integrity: Option<&str>) -> Option<&'a str> {
+        if let Some(raw) = cors {
+            let trimmed = raw.trim();
+            return Some(if trimmed.is_empty() {
+                "anonymous"
+            } else {
+                trimmed
+            });
+        }
+        if integrity.is_some_and(|val| !val.trim().is_empty()) {
+            return Some("anonymous");
+        }
+        None
+    }
     let mut links = Vec::new();
-    let mut push = |file: &str, kind: &str| {
-        if let Ok(value) = HeaderValue::try_from(format!("</{file}>; rel=preload; as={kind}")) {
+    let mut push = |file: &str, rel: &str, kind: &str, cors: Option<&str>| {
+        let formatted = match cors {
+            Some(mode) => format!("</{file}>; rel={rel}; as={kind}; crossorigin={mode}"),
+            None => format!("</{file}>; rel={rel}; as={kind}"),
+        };
+        if let Ok(value) = HeaderValue::try_from(formatted) {
             links.push(value);
         }
     };
     let mut visited: HashSet<&str> = HashSet::new();
     let mut css_seen: HashSet<&str> = HashSet::new();
     let mut script_seen: HashSet<&str> = HashSet::from([entry.file.as_str()]);
-    push(&entry.file, "script");
+    push(
+        &entry.file,
+        "modulepreload",
+        "script",
+        resolve_cors(entry.crossorigin.as_deref(), entry.integrity.as_deref()),
+    );
     let mut stack: Vec<&str> = vec!["index.html"];
     while let Some(key) = stack.pop() {
         if !visited.insert(key) {
@@ -472,11 +520,25 @@ fn preload_links(manifest: &Manifest) -> Vec<HeaderValue> {
             continue;
         };
         if script_seen.insert(chunk.file.as_str()) {
-            push(&chunk.file, "script");
+            push(
+                &chunk.file,
+                "modulepreload",
+                "script",
+                resolve_cors(chunk.crossorigin.as_deref(), chunk.integrity.as_deref()),
+            );
         }
         for css in chunk.css.iter().flatten() {
             if css_seen.insert(css.as_str()) {
-                push(css, "style");
+                let css_entry = manifest
+                    .get(css.as_str())
+                    .or_else(|| entries_by_file.get(css.as_str()).copied());
+                let css_cors = resolve_cors(
+                    css_entry
+                        .and_then(|item| item.crossorigin.as_deref())
+                        .or(chunk.crossorigin.as_deref()),
+                    css_entry.and_then(|item| item.integrity.as_deref()),
+                );
+                push(css, "preload", "style", css_cors);
             }
         }
         stack.extend(chunk.imports.iter().flatten().map(String::as_str));

@@ -780,9 +780,15 @@ def _type_key_owners(
 
 
 def _resolve_concrete_type(cfg: Any, attr: str) -> type[Any] | None:
-    """Return a concrete class attribute on ``cfg`` when present and not ``Any`` or ``object``."""
+    """Return a concrete class attribute on ``cfg`` when not ``None``, ``NoneType``, ``Any``, ``object``, or a union."""
     candidate: object = getattr(cfg, attr, None)
-    if candidate is Any or not isinstance(candidate, type) or candidate is object:
+    if (
+        candidate is None
+        or candidate is Any
+        or candidate is object
+        or candidate is type(None)
+        or not isinstance(candidate, type)
+    ):
         return None
     return cast("type[Any]", candidate)
 

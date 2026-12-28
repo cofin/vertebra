@@ -1,4 +1,4 @@
-"""AsyncAPI 3.0.0 specification generator for WebSocket, SSE, and pub/sub channels."""
+"""AsyncAPI 3.1.0 specification generator for WebSocket, SSE, and pub/sub channels."""
 
 import inspect
 import re
@@ -17,6 +17,7 @@ from collections.abc import (
 )
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, get_args, get_origin
+from urllib.parse import quote
 from uuid import UUID
 
 import msgspec
@@ -43,7 +44,7 @@ __all__ = (
 
 
 class AsyncServerDef(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """AsyncAPI 3.0.0 server definition describing a realtime broker or WebSocket/SSE host."""
+    """AsyncAPI 3.1.0 server definition describing a realtime broker or WebSocket/SSE host."""
 
     host: str
     """Hostname and optional port serving the realtime protocol (for example ``localhost:8000``)."""
@@ -58,7 +59,7 @@ class AsyncServerDef(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 class AsyncOperationDef(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """AsyncAPI 3.0.0 operation definition binding a ``send`` or ``receive`` action to a channel."""
+    """AsyncAPI 3.1.0 operation definition binding a ``send`` or ``receive`` action to a channel."""
 
     action: Literal["send", "receive"]
     """Direction of the operation from the application's perspective (``send`` or ``receive``)."""
@@ -70,10 +71,12 @@ class AsyncOperationDef(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Detailed human-readable description of the operation."""
     messages: tuple[str, ...] = ()
     """Optional message keys inside the target channel referenced by this operation."""
+    reply: dict[str, Any] | None = None
+    """Optional AsyncAPI 3.1 ``reply`` object defining the request-reply target channel and messages."""
 
 
 class AsyncChannelDef(msgspec.Struct, frozen=True, kw_only=True):
-    """AsyncAPI 3.0.0 channel definition for WebSocket, SSE, or pub/sub topics."""
+    """AsyncAPI 3.1.0 channel definition for WebSocket, SSE, or pub/sub topics."""
 
     address: str
     """Channel route or topic address, optionally containing ``{param}`` placeholders."""
@@ -92,20 +95,20 @@ class AsyncChannelDef(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class AsyncAPIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """AsyncAPI 3.0.0 document configuration."""
+    """AsyncAPI 3.1.0 document configuration."""
 
     title: str = "Vertebra Realtime API"
     """Document title placed in ``info.title``."""
     version: str = "0.1.0"
     """Document API version placed in ``info.version``."""
-    asyncapi_version: str = "3.0.0"
+    asyncapi_version: str = "3.1.0"
     """AsyncAPI specification version string."""
     schema_path: str = "/asyncapi.json"
     """HTTP GET path mounted by ``AsyncAPIPlugin`` to serve the live specification."""
 
 
 class AsyncAPISpecBuilder:
-    """Constructs AsyncAPI 3.0.0 specifications from registered servers, channels, and operations."""
+    """Constructs AsyncAPI 3.1.0 specifications from registered servers, channels, and operations."""
 
     __slots__ = ("_channels", "_config", "_operations", "_servers")
 
@@ -118,7 +121,7 @@ class AsyncAPISpecBuilder:
 
     @property
     def config(self) -> AsyncAPIConfig:
-        """Active AsyncAPI 3.0.0 specification configuration."""
+        """Active AsyncAPI 3.1.0 specification configuration."""
         return self._config
 
     @property
@@ -158,7 +161,7 @@ class AsyncAPISpecBuilder:
         self._operations[name] = operation
 
     def build(self) -> dict[str, Any]:
-        """Return the complete AsyncAPI 3.0.0 specification dictionary."""
+        """Return the complete AsyncAPI 3.1.0 specification dictionary."""
         doc: dict[str, Any] = {
             "asyncapi": self._config.asyncapi_version,
             "info": {
@@ -205,7 +208,7 @@ class AsyncAPISpecBuilder:
         return doc
 
     def to_json(self) -> str:
-        """Serialize the complete AsyncAPI 3.0.0 specification dictionary to formatted JSON."""
+        """Serialize the complete AsyncAPI 3.1.0 specification dictionary to formatted JSON."""
         return format_json(self.build())
 
     def _build_operations(self, channel_messages: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
@@ -215,9 +218,10 @@ class AsyncAPISpecBuilder:
 
         for op_name, op in self._operations.items():
             declared_pairs.add((op.channel, op.action))
+            escaped_op_ch = _escape_json_pointer_fragment_token(op.channel)
             op_entry: dict[str, Any] = {
                 "action": op.action,
-                "channel": {"$ref": f"#/channels/{op.channel}"},
+                "channel": {"$ref": f"#/channels/{escaped_op_ch}"},
             }
             if op.summary:
                 op_entry["summary"] = op.summary
@@ -225,8 +229,11 @@ class AsyncAPISpecBuilder:
                 op_entry["description"] = op.description
             if op.messages:
                 op_entry["messages"] = [
-                    {"$ref": f"#/channels/{op.channel}/messages/{msg_key}"} for msg_key in op.messages
+                    {"$ref": f"#/channels/{escaped_op_ch}/messages/{_escape_json_pointer_fragment_token(msg_key)}"}
+                    for msg_key in op.messages
                 ]
+            if op.reply is not None:
+                op_entry["reply"] = dict(op.reply)
             operations_obj[op_name] = op_entry
 
         for ch_name, ch in self._channels.items():
@@ -235,6 +242,7 @@ class AsyncAPISpecBuilder:
                 actions: tuple[Literal["send", "receive"], ...] = ("send",)
             else:
                 actions = ("receive", "send")
+            escaped_ch = _escape_json_pointer_fragment_token(ch_name)
             for action in actions:
                 if (ch_name, action) in declared_pairs:
                     continue
@@ -244,15 +252,17 @@ class AsyncAPISpecBuilder:
                 msg_key = action if action in msgs else next(iter(msgs), "default")
                 operations_obj[op_name] = {
                     "action": action,
-                    "channel": {"$ref": f"#/channels/{ch_name}"},
-                    "messages": [{"$ref": f"#/channels/{ch_name}/messages/{msg_key}"}],
+                    "channel": {"$ref": f"#/channels/{escaped_ch}"},
+                    "messages": [
+                        {"$ref": f"#/channels/{escaped_ch}/messages/{_escape_json_pointer_fragment_token(msg_key)}"}
+                    ],
                 }
 
         return operations_obj
 
 
 class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
-    """First-party plugin managing AsyncAPI 3.0.0 channel discovery and schema route mounting."""
+    """First-party plugin managing AsyncAPI 3.1.0 channel discovery and schema route mounting."""
 
     __slots__ = (
         "_builder",
@@ -289,7 +299,7 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
 
     @property
     def config(self) -> AsyncAPIConfig:
-        """Active AsyncAPI 3.0.0 configuration."""
+        """Active AsyncAPI 3.1.0 configuration."""
         return self._config
 
     @property
@@ -340,7 +350,10 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
             return
         method_upper = route.method.upper()
         lowered_tags = {tag.lower() for tag in route.tags}
-        if method_upper not in _REALTIME_METHODS and not (lowered_tags & _REALTIME_TAGS):
+        is_sse_route = (
+            "sse" in lowered_tags or _is_sse_media_type(route.media_type) or _is_sse_return_annotation(route.handler)
+        )
+        if method_upper not in _REALTIME_METHODS and not (lowered_tags & _REALTIME_TAGS) and not is_sse_route:
             return
 
         normalized_address, path_params = _extract_address_parameters(route.path)
@@ -348,7 +361,7 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         if channel_name in self._explicit_channels:
             return
 
-        protocol: Literal["ws", "sse"] = "sse" if "sse" in lowered_tags else "ws"
+        protocol: Literal["ws", "sse"] = "sse" if is_sse_route else "ws"
         description = inspect.getdoc(route.handler) or ""
         receive_schema, send_schema, enriched_params = _inspect_handler_schemas(route.handler, path_params)
         options = route.websocket
@@ -430,6 +443,53 @@ _STREAM_ORIGINS: tuple[Any, ...] = (
 )
 _IGNORED_PARAM_NAMES: frozenset[str] = frozenset({"self", "cls", "request", "ws", "websocket", "socket"})
 _DI_MARKER_NAMES: frozenset[str] = frozenset({"Dependency", "Provide"})
+_SSE_RESPONSE_TYPE_NAMES: frozenset[str] = frozenset({"ServerSentEvent", "EventSourceResponse"})
+
+
+def _escape_json_pointer_fragment_token(token: str) -> str:
+    """Escape a JSON Pointer token per RFC 6901 and percent-encode URI fragment delimiters."""
+    escaped = token.replace("~", "~0").replace("/", "~1")
+    return quote(escaped, safe="-._~!$&'()*+,;=:@")
+
+
+def _is_sse_media_type(media_type: str | None) -> bool:
+    """Return True when ``media_type`` specifies ``text/event-stream`` (ignoring parameters)."""
+    if not isinstance(media_type, str):
+        return False
+    return media_type.split(";", 1)[0].strip().lower() == "text/event-stream"
+
+
+def _is_sse_return_annotation(handler: Any) -> bool:
+    """Return True when ``handler`` is annotated as returning ``ServerSentEvent`` or ``EventSourceResponse``."""
+    if not callable(handler):
+        return False
+    try:
+        hints = typing.get_type_hints(handler, include_extras=True)
+    except (NameError, TypeError, AttributeError, ValueError):
+        hints = getattr(handler, "__annotations__", {}) or {}
+    ann = hints.get("return")
+    if ann is None:
+        try:
+            ann = inspect.signature(handler).return_annotation
+        except (TypeError, ValueError):
+            return False
+    while ann is not None:
+        origin = get_origin(ann)
+        if origin is Annotated:
+            args = get_args(ann)
+            ann = args[0] if args else None
+            continue
+        if origin is Coroutine:
+            args = get_args(ann)
+            ann = args[2] if len(args) == 3 else None
+            continue
+        if isinstance(ann, str):
+            base = ann.strip().split("[", 1)[0].strip().rsplit(".", 1)[-1]
+            return base in _SSE_RESPONSE_TYPE_NAMES
+        if getattr(ann, "__name__", "") in _SSE_RESPONSE_TYPE_NAMES:
+            return True
+        return getattr(origin, "__name__", "") in _SSE_RESPONSE_TYPE_NAMES
+    return False
 
 
 def _protocol_bindings(protocol: str) -> dict[str, dict[str, Any]]:

@@ -238,11 +238,13 @@ class AsyncPostgresNotificationSource(
                     return
                 if self._listening:
                     if listener is not None and listener.closed and self._ready_event.is_set():
-                        await listener.subscribe(target_channels)
-                        return
-                    ready_event = self._ready_event
-                    listen_generation = self._generation
-                else:
+                        self._listener = None
+                        self._listening = False
+                        self._ready_event.clear()
+                    else:
+                        ready_event = self._ready_event
+                        listen_generation = self._generation
+                if ready_event is None:
                     self._listener = None
                     await self._drain_pending_closes()
                     if self._close_generation != close_gen:
@@ -487,10 +489,14 @@ class SyncPostgresNotificationSource(
                     return
                 if listening:
                     if listener is not None and listener.closed and ready_is_set:
-                        listener.subscribe(target_channels)
-                        return
-                    ready_event = self._ready_event
-                else:
+                        with self._state_lock:
+                            if self._listener is listener:
+                                self._listener = None
+                            self._listening = False
+                            self._ready_event.clear()
+                    else:
+                        ready_event = self._ready_event
+                if ready_event is None:
                     with self._state_lock:
                         if self._close_generation != close_gen:
                             return

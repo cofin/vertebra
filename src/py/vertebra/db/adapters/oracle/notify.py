@@ -418,6 +418,8 @@ class AsyncOracleNotificationSource(
         return bytes(res)
 
     async def _get_or_open_listener(self, queue_name: str, consumer_name: str | None) -> "AsyncOracleListener":
+        if self._is_closed():
+            raise InterfaceError("AsyncOracleNotificationSource has been closed")
         existing = self._active_listeners.get(queue_name)
         if existing is not None and not existing.is_closed:
             return existing
@@ -428,6 +430,10 @@ class AsyncOracleNotificationSource(
             consumer_name=consumer_name,
             wait_timeout_seconds=self._config.wait_timeout_seconds,
         )
+        if self._is_closed():
+            with suppress(Exception):
+                await listener.close()
+            raise InterfaceError("AsyncOracleNotificationSource was closed while opening a listener")
         self._active_listeners[queue_name] = listener
         return listener
 

@@ -945,6 +945,8 @@ mod tests {
         let ft_default = WsgiPoolConfig::from_lookup(true, 4, lookup_map(&[]));
         assert_eq!(ft_default.mode, WsgiExecutionMode::Concurrent);
         assert_eq!(ft_default.threads, 64);
+        assert_eq!(ft_default.stall_threshold_us, 2_000);
+        assert_eq!(ft_default.hysteresis_us, 2_000_000);
 
         let many_cpus = WsgiPoolConfig::from_lookup(false, 64, lookup_map(&[]));
         assert_eq!(many_cpus.threads, 128);

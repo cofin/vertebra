@@ -35,6 +35,7 @@ from sqlspec.utils.text import quote_identifier, split_qualified_identifier
 from vertebra.db.adapters.duckdb.config import DuckDBConfig
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.serializers import encode_json
 
 __all__ = (
     "ARROW_MIN_ROWS",
@@ -101,9 +102,27 @@ def build_profile() -> DriverParameterProfile:
 driver_profile: DriverParameterProfile = build_profile()
 
 
+def _coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Serialize non-string declared JSON and JSONB values for DuckDB parameter binding."""
+    _ = declared_type
+    if value is None or isinstance(value, str):
+        return value
+    return encode_json(value)
+
+
 def build_statement_config(*, json_serializer: Callable[[Any], str] | None = None) -> StatementConfig:
     """Construct a DuckDB `StatementConfig` targeting SQLGlot dialect `'duckdb'`."""
-    return build_cached_statement_config("duckdb", build_profile, json_serializer=json_serializer)
+    coercer = (
+        _coerce_declared_json
+        if json_serializer is None
+        else lambda value, _declared_type: value if value is None or isinstance(value, str) else json_serializer(value)
+    )
+    return build_cached_statement_config(
+        "duckdb",
+        build_profile,
+        json_serializer=json_serializer,
+        declared_json_coercer=coercer,
+    )
 
 
 def default_statement_config() -> StatementConfig:
@@ -260,6 +279,11 @@ def map_duckdb_exception(exc: BaseException) -> Exception | None:
             mapped = CheckViolationError(msg)
         else:
             mapped = IntegrityError(msg)
+        mapped.__cause__ = exc
+        return mapped
+
+    if "io error" in lower or "out of memory" in lower:
+        mapped = OperationalError(msg)
         mapped.__cause__ = exc
         return mapped
 

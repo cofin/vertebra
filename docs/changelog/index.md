@@ -2,6 +2,35 @@
 
 All notable changes to Vertebra are documented on this page.
 
+## Unreleased
+
+### Added
+
+- Added `SyncObjectStore.delete_prefix`, `AsyncObjectStore.delete_prefix`, and `ObjectStoreBackend` batch/prefix delete methods (`delete_many_sync`, `delete_many_async`, `delete_prefix_sync`, `delete_prefix_async`).
+- Exported `installPreloadErrorRecovery`, `DEFAULT_PRELOAD_ERROR_STORAGE_KEY`, `DEFAULT_PRELOAD_ERROR_COOLDOWN_MS`, `PreloadErrorRecoveryOptions`, and `PreloadErrorRecoveryDisposer` from `@vertebra/client` and `@vertebra/client/vite`, plus opt-in `SPAConfig.preload_error_recovery` for manifest-rendered HTML shells.
+- Added typed SSE channel detection and generated `connectSse`, `connectWs`, and `createTypedChannels` helpers in AsyncAPI TypeScript codegen.
+- Added `QueueHeartbeatResult.locked_job_ids`, `QueueConfig.heartbeat_miss_threshold` (default `2`), `QueueConfig.retry_policy`, `QueueConfig.retry_backoff`, `QueueConfig.error_sanitizer`, `MaintenanceSweepResult`, and `on_maintenance_complete` callbacks on `QueueConfig`, `QueuePlugin`, and `WorkerRunner`.
+- Exposed `maintenance_coordination` and `native_uuid_id` in `create_sqlspec_queue_config`.
+- Added 3-letter month (`JAN` to `DEC`) and weekday (`SUN` to `SAT`) name parsing in `CronExpression` alongside direct `UTC` and `Etc/UTC` resolution and `tzdata` error guidance.
+
+### Changed
+
+- Updated AsyncAPI schema generation and codegen defaults to AsyncAPI `3.1.0`, adding Draft-07 tuple `items`, boolean schemas, `MultiFormatSchema`, `op.reply` message resolution, and RFC 6901 URI fragment escaping.
+- Updated generated TypeScript route and channel helpers to emit `Record<never, never>` and `keyof ... extends never` checks so parameterless calls compile with `noUncheckedIndexedAccess: true`.
+- Forwarded `declared_json_coercer` and `PgJSON` wrapper registration (feature-detected) across SQLSpec statement configuration and all 12 SQLSpec adapters, and updated `vertebra-postgres` to encode Python booleans, integers, floats, tuples, and empty lists as JSON/JSONB payloads for `JSON`/`JSONB` target OIDs.
+- Sorted bulk heartbeat, touch, and clear job IDs lexicographically across SQL, Spanner, MongoDB, shared-memory, and Litestar queue backends, updated PostgreSQL queue lease renewals to use `FOR NO KEY UPDATE OF q SKIP LOCKED` with locked-row classification, and updated Oracle and Spanner heartbeat statements to maintain `heartbeat_at_ms`.
+- Added structured `WARNING` and `ERROR` task failure logging with `exc_info` (omitted for `NonRetryableError` or when `error_sanitizer` is configured) in `QueueService`.
+
+### Fixed
+
+- Stabilized `test_auto_mode_zero_io_fastpath_and_shared_server_config` under shared-runner jitter and added a Rust unit test asserting the `2_000` microsecond `VERTEBRA_WSGI_STALL_US` default ([#677](https://github.com/cofin/vertebra/issues/677)).
+- Matched exception subclasses in `ProblemDetailsPlugin` `log_traceback_for` checks using `issubclass()`.
+- Fixed SQLSpec native plugin type resolution to reject `NoneType`, preserved `declared_parameters` in filtered `execute_many`, tightened Spanner typed-descriptor detection against user dicts containing `type` and `value`, prioritized DuckDB `IO Error` and `Out of Memory` as `OperationalError`, and guarded event hub notify pumps, pool destroy hooks, `ChannelBus.aclose()`, `OracleVersionCache`, `ObjectStoreRegistry`, and CLI `sys.path` updates.
+- Fixed object storage `_qualify` relative keys repeating `base_path`, zero-or-more segment `**` glob matching, trailing `/` prefix delete boundaries, `NotADirectoryError` normalization, and partial-chunk `local_metadata` eviction in Rust `delete_many`.
+- Aligned Python and Rust SPA fallback negotiation (`Accept` specificity on `/`, `Vary: Accept`, `Content-Type: text/plain; charset=utf-8` on Rust static 404 responses, discovery exclusions on `/.well-known/*`, `/robots.txt`, and `/sitemap.xml`, and CSS/module `crossorigin` and `integrity` attributes on HTML tags and `Link` headers).
+- Fixed workspace-hoisted `node_modules`/`.bin`/lockfile resolution, `include_in_schema=False` opt-in codegen (`opt["vertebra_route"]` and `opt["type_gen"]`), Litestar `ASGIMiddleware` offload checks, and Tauri `localhost`/`127.0.0.1` host matching and `vtb doctor` configuration checks.
+- Fixed `Task.using(retry_policy=...)` forwarding, worker teardown exception masking, `_SqlQueueBackendBase.heartbeat` per-ID fallback probing, and Litestar `StoreQueueBackend` / `SharedQueueBackend` stale `execution_ref` clearing, bounded `requeue_stale_running`, `list_running_external` pending/scheduled inclusion, and `expected_execution_ref` fencing.
+
 ## 0.13.0
 
 ### Added

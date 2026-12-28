@@ -947,6 +947,8 @@ def test_spanner_encode_parameters_googlesql_and_spangres() -> None:
             "@id": 42,
             "raw": b"payload",
             "meta": {"a": 1},
+            "event_doc": {"type": "click", "value": 99},
+            "empty_json": TypedParameter([], list, semantic_name="JSON"),
             "ts": ts,
             "wrapped": TypedParameter("ok", str, semantic_name="STRING"),
             "nums": TypedParameter([1, 2], list, semantic_name="ARRAY<INT64>"),
@@ -956,6 +958,8 @@ def test_spanner_encode_parameters_googlesql_and_spangres() -> None:
     assert google_encoded["id"] == 42
     assert google_encoded["raw"] == {"type": "BYTES", "value": "cGF5bG9hZA=="}
     assert google_encoded["meta"] == {"type": "JSON", "value": '{"a":1}'}
+    assert google_encoded["event_doc"] == {"type": "JSON", "value": '{"type":"click","value":99}'}
+    assert google_encoded["empty_json"] == {"type": "JSON", "value": "[]"}
     assert google_encoded["ts"] == {"type": "TIMESTAMP", "value": "2026-11-16T01:02:03Z"}
     assert google_encoded["wrapped"] == {"type": "STRING", "value": "ok"}
     assert google_encoded["nums"] == {"type": "ARRAY", "array_type": "INT64", "value": [1, 2]}

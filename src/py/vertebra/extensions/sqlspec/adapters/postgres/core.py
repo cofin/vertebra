@@ -17,17 +17,20 @@ from sqlspec.exceptions import (
     UniqueViolationError,
 )
 
+from vertebra.db.adapters.postgres.types import PgJSON
 from vertebra.extensions.sqlspec.driver._helpers import (
     ensure_utc,
     map_native_database_exception,
 )
 from vertebra.extensions.sqlspec.statement import native_statement_config
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
     "POSTGRES_JSON_FALLBACK",
     "build_postgres_statement_config",
+    "coerce_postgres_json_casts",
     "compile_postgres_numeric_transport",
     "is_pg_table_missing",
     "is_pg_unique_violation",
@@ -104,7 +107,29 @@ def build_postgres_statement_config(statement_config: StatementConfig | None = N
         preserve_parameter_format=False,
         allow_mixed_parameter_styles=True,
         type_coercion_map={TypedParameter: _unwrap_typed_parameter},
+        declared_json_coercer=_coerce_declared_json,
     )
+
+
+def coerce_postgres_json_casts(
+    parameters: Any,
+    parameter_casts: Mapping[int, str] | None,
+    *,
+    is_many: bool = False,
+) -> Any:
+    """Wrap positional bind values targeted by SQL ``::json`` or ``::jsonb`` casts in ``PgJSON``."""
+    if not parameter_casts or not parameters:
+        return parameters
+    json_positions = {
+        idx for idx, cast_type in parameter_casts.items() if str(cast_type).strip().upper() in _PG_JSON_CAST_TYPES
+    }
+    if not json_positions:
+        return parameters
+    if is_many:
+        if isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes, bytearray)):
+            return [_coerce_pg_json_row(row, json_positions) for row in parameters]
+        return parameters
+    return _coerce_pg_json_row(parameters, json_positions)
 
 
 def compile_postgres_numeric_transport(
@@ -123,6 +148,12 @@ def compile_postgres_numeric_transport(
         kwargs=kwargs,
     )
     compiled_sql, bound = prepared.compile()
+    processed_state = (
+        prepared.get_processed_state() if callable(getattr(prepared, "get_processed_state", None)) else None
+    )
+    parameter_casts = getattr(processed_state, "parameter_casts", None)
+    if parameter_casts:
+        bound = coerce_postgres_json_casts(bound, parameter_casts, is_many=bool(getattr(prepared, "is_many", False)))
     return prepared, compiled_sql, bound
 
 
@@ -258,9 +289,68 @@ _PG_STORAGE_FLOAT_OPTIONS: Final[tuple[tuple[str, str, float, float], ...]] = (
 )
 
 
+_PG_JSON_CAST_TYPES: Final[frozenset[str]] = frozenset({"JSON", "JSONB"})
+
+
+def _coerce_pg_json_value(value: Any) -> Any:
+    """Wrap Python JSON containers and scalars in ``PgJSON`` while keeping SQL NULL and raw strings intact."""
+    if value is None or isinstance(value, (PgJSON, str)):
+        return value
+    if isinstance(value, (dict, list, tuple, bool, int, float)):
+        return PgJSON(value)
+    return value
+
+
+def _coerce_pg_json_row(row: Any, json_positions: set[int]) -> Any:
+    """Apply ``PgJSON`` wrapping to 1-indexed JSON/JSONB cast positions within a positional parameter row."""
+    if not isinstance(row, (list, tuple)):
+        return row
+    row_len = len(row)
+    updated: list[Any] | None = None
+    for pos in json_positions:
+        if pos < 1 or pos > row_len:
+            continue
+        original = row[pos - 1]
+        coerced = _coerce_pg_json_value(original)
+        if coerced is not original:
+            if updated is None:
+                updated = list(row)
+            updated[pos - 1] = coerced
+    if updated is None:
+        return row
+    return tuple(updated) if isinstance(row, tuple) else updated
+
+
+def _coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Wrap declared ``json`` or ``jsonb`` parameter values in ``PgJSON`` while preserving raw JSON strings."""
+    _ = declared_type
+    return _coerce_pg_json_value(value)
+
+
+def _unwrap_pg_json(value: PgJSON) -> Any:
+    """Return the underlying Python payload carried by a ``PgJSON`` wrapper."""
+    return value.value
+
+
 def _unwrap_typed_parameter(value: TypedParameter) -> Any:
-    """Unwrap nested `TypedParameter` wrappers during SQLSpec parameter coercion."""
+    """Unwrap nested ``TypedParameter`` wrappers, preserving JSON and JSONB semantic hints via ``PgJSON``."""
+    semantic = str(getattr(value, "semantic_name", None) or "").strip().lower()
     unwrapped: Any = value
     while isinstance(unwrapped, TypedParameter):
+        if not semantic:
+            semantic = str(getattr(unwrapped, "semantic_name", None) or "").strip().lower()
         unwrapped = unwrapped.value
+    if semantic in {"json", "jsonb"}:
+        return _coerce_pg_json_value(unwrapped)
     return unwrapped
+
+
+def _register_postgres_param_wrappers() -> None:
+    """Register ``PgJSON`` with SQLSpec's declared-parameter wrapper registry when supported."""
+    declared_mod = import_optional("sqlspec.core.parameters._declared")
+    register_fn = getattr(declared_mod, "register_param_wrapper", None)
+    if callable(register_fn):
+        register_fn(("json", "jsonb"), PgJSON, unwrap=_unwrap_pg_json)
+
+
+_register_postgres_param_wrappers()

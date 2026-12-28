@@ -1756,3 +1756,81 @@ def test_spa_disk_shell_cache_reuses_bytes_and_invalidates_on_edit(
         assert r3.content == b"<!doctype html><div id='app'>version-2</div>"
         assert r3.headers["etag"] != r1.headers["etag"]
         assert open_count == 2
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected_status"),
+    [
+        ({}, 200),
+        ({"Accept": "text/html"}, 200),
+        ({"Accept": "text/*"}, 200),
+        ({"Accept": "*/*"}, 200),
+        ({"Accept": "application/json"}, 404),
+        ({"Accept": "text/html;q=0, */*;q=0.8"}, 404),
+        ({"Accept": "text/html;Q=0"}, 404),
+        ({"Sec-Fetch-Dest": "empty", "Accept": "text/html"}, 404),
+    ],
+)
+def test_spa_root_accept_negotiation_and_vary_accept(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+    expected_status: int,
+) -> None:
+    """Root SPA responses honor RFC 9110 Accept specificity and emit Vary: Accept."""
+    spa_dir = tmp_path / "spa"
+    spa_dir.mkdir()
+    (spa_dir / "index.html").write_bytes(b"<!doctype html><div id='app'>root</div>")
+    monkeypatch.setenv("VERTEBRA_RUST_OFFLOAD", "0")
+
+    app = Vertebra(plugins=[SPAPlugin(SPAConfig(directory=spa_dir, path="/"))])
+    with SyncTestClient(app) as client:
+        resp = client.get("/", headers=headers)
+        assert resp.status_code == expected_status
+        if expected_status == 200:
+            vary_tokens = {token.strip().lower() for token in resp.headers.get("vary", "").split(",")}
+            assert "accept" in vary_tokens
+
+
+def test_spa_preload_error_recovery_and_css_crossorigin_alignment(tmp_path: Path) -> None:
+    """Manifest SPA shells support opt-in preload_error_recovery and aligned CSS crossorigin Link headers."""
+    spa_dir = tmp_path / "dist"
+    spa_dir.mkdir()
+    manifest = AssetManifest.from_dict(
+        {
+            "index.html": {
+                "file": "assets/app-12345678.js",
+                "isEntry": True,
+                "integrity": "sha384-app",
+                "css": ["assets/app-12345678.css"],
+            },
+            "assets/app-12345678.css": {
+                "file": "assets/app-12345678.css",
+                "integrity": "sha384-css",
+                "crossorigin": "anonymous",
+            },
+        }
+    )
+    plugin = SPAPlugin(
+        SPAConfig(
+            directory=spa_dir,
+            path="/",
+            manifest=manifest,
+            entry="index.html",
+            preload_error_recovery=True,
+        )
+    )
+    html_bytes, hints = plugin.render_shell(csp_nonce="nonce-abc")
+    html_text = html_bytes.decode("utf-8")
+    assert "vite:preloadError" in html_text
+    assert "<script nonce=\"nonce-abc\">window.addEventListener('vite:preloadError'" in html_text
+    assert 'integrity="sha384-css" crossorigin="anonymous"' in html_text
+    assert "</assets/app-12345678.css>; rel=preload; as=style; crossorigin=anonymous" in hints.links
+    assert "</assets/app-12345678.js>; rel=modulepreload; as=script; crossorigin=anonymous" in hints.links
+
+    app = Vertebra(plugins=[plugin])
+    with SyncTestClient(app) as client:
+        assert client.get("/", headers={"Accept": "application/json"}).status_code == 404
+        ok_resp = client.get("/", headers={"Accept": "text/html"})
+        assert ok_resp.status_code == 200
+        assert "accept" in {token.strip().lower() for token in ok_resp.headers.get("vary", "").split(",")}

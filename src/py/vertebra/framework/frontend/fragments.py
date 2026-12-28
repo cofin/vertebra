@@ -151,13 +151,39 @@ class FragmentEngine:
         _dfs(root_key)
         return tuple(css_seen)
 
-    def generate_component_css_tags(self, component: str, *, csp_nonce: str | None = None) -> str:
+    def generate_component_css_tags(
+        self,
+        component: str,
+        *,
+        csp_nonce: str | None = None,
+        crossorigin: str | None = None,
+    ) -> str:
         """Return ``<link rel="stylesheet">`` tags for ``component`` and its transitive imports."""
         urls = self.get_component_css_urls(component)
         if not urls:
             return ""
+        prefix = self._asset_url.rstrip("/")
+        entries = self._manifest.entries if self._manifest is not None else {}
+        entries_by_file = {entry.file: entry for entry in entries.values()}
         nonce_attr = f' nonce="{html.escape(csp_nonce, quote=True)}"' if csp_nonce else ""
-        return "\n".join(f'<link rel="stylesheet" href="{html.escape(url, quote=True)}"{nonce_attr}>' for url in urls)
+        tags: list[str] = []
+        for url in urls:
+            rel_file = url[len(prefix) + 1 :] if prefix and url.startswith(f"{prefix}/") else url.lstrip("/")
+            css_entry = entries.get(rel_file) or entries_by_file.get(rel_file)
+            sri = css_entry.integrity if css_entry is not None else None
+            raw_cors = (
+                css_entry.crossorigin if (css_entry is not None and css_entry.crossorigin is not None) else crossorigin
+            )
+            effective_cors = (
+                (raw_cors.strip() or "anonymous") if raw_cors is not None else ("anonymous" if sri else None)
+            )
+            extra = ""
+            if sri:
+                extra += f' integrity="{html.escape(sri, quote=True)}"'
+            if effective_cors:
+                extra += f' crossorigin="{html.escape(effective_cors, quote=True)}"'
+            tags.append(f'<link rel="stylesheet" href="{html.escape(url, quote=True)}"{extra}{nonce_attr}>')
+        return "\n".join(tags)
 
     async def render_fragment(
         self,

@@ -113,6 +113,40 @@ def test_manifest_emits_parameters_aliases_component_and_websocket_directions() 
     assert ws_entry["parameters"] == [{"location": "path", "name": "room", "required": True}]
 
 
+@pytest.mark.parametrize(
+    ("opt", "expected_present"),
+    [
+        ({}, False),
+        ({"type_gen": True}, True),
+        ({"vertebra_route": "internal:hook"}, True),
+        ({"exclude_from_schema": True, "type_gen": True}, True),
+        ({"vertebra_route": "   "}, False),
+    ],
+)
+def test_manifest_honors_explicit_opt_in_for_hidden_routes(opt: dict[str, object], expected_present: bool) -> None:
+    """ManifestGenerator includes hidden routes only when explicitly opted in via vertebra_route or type_gen=True."""
+    app = Vertebra()
+
+    def hidden_endpoint() -> str:
+        return "ok"
+
+    app.add_route(
+        Route(
+            method="POST",
+            path="/internal/hook",
+            handler=hidden_endpoint,
+            name="internal.hook",
+            include_in_schema=False,
+            opt=opt,
+        )
+    )
+
+    routes = RouteCollector().collect(app)
+    data = decode_json(ManifestGenerator().generate(routes))
+    expected_key = str(opt["vertebra_route"]) if opt.get("vertebra_route") == "internal:hook" else "internal.hook"
+    assert (expected_key in data["routes"]) is expected_present
+
+
 def test_manifest_rejects_duplicate_operation_and_channel_keys() -> None:
     def h1() -> str:
         return "a"

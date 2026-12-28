@@ -1881,3 +1881,14 @@ def test_bigquery_connection_and_query_job_branches(monkeypatch: pytest.MonkeyPa
         conn._after_query({})
 
     assert "connect" in calls and "close" in calls
+
+
+@pytest.mark.parametrize("raw_value", [[], (1, 2), True, 42, {"k": "v"}])
+def test_bigquery_declared_json_coercer_encodes_json_descriptor(raw_value: Any) -> None:
+    """BigQuery declared JSON coercion tags values as JSON rather than untyped ARRAY<STRING>."""
+    coerced = bq_core._coerce_declared_json(raw_value, "json")
+    assert isinstance(coerced, TypedParameter)
+    assert coerced.semantic_name == "JSON"
+    encoded = bq_core.encode_typed_bigquery_parameters({"payload": coerced})
+    assert encoded["payload"]["type"] == "JSON"
+    assert isinstance(encoded["payload"]["value"], str)

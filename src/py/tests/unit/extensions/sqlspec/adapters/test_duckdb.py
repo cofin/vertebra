@@ -15,6 +15,7 @@ from sqlspec.core.hashing import hash_optimized_expression
 from sqlspec.exceptions import (
     ImproperConfigurationError as SQLSpecImproperConfigurationError,
 )
+from sqlspec.exceptions import OperationalError
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.utils.schema import to_schema as sqlspec_to_schema
 
@@ -46,6 +47,7 @@ from vertebra.extensions.sqlspec.adapters.duckdb import (
 from vertebra.extensions.sqlspec.adapters.duckdb import (
     reconcile as duckdb_reconcile,
 )
+from vertebra.extensions.sqlspec.adapters.duckdb.core import map_duckdb_exception
 from vertebra.typing import ImproperConfigurationError
 
 
@@ -739,3 +741,19 @@ def test_duckdb_prebuilt_config_share_pool_defaults(cfg_cls: type[Any]) -> None:
     assert cfg_cls(DuckDBConfig(database=":memory:"), share_pool=True).share_pool is True
     assert cfg_cls(DuckDBConfig(database="/tmp/x.duckdb")).share_pool is True
     assert cfg_cls(DuckDBConfig(path="/tmp/x.duckdb")).share_pool is True
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "IO Error: No files found that match the pattern; table does not exist",
+        "IO Error: Permission denied opening /data/file.parquet",
+        "IO Error: Connection reset while reading remote file",
+        "Out of Memory Error: failed to allocate buffer (out of range)",
+        "Out of Memory Error: invalid input buffer size",
+    ],
+)
+def test_duckdb_io_and_oom_errors_take_precedence_over_substring_mappings(message: str) -> None:
+    """IO Error and Out of Memory map to OperationalError even when secondary keywords appear."""
+    mapped = map_duckdb_exception(RuntimeError(message))
+    assert isinstance(mapped, OperationalError)

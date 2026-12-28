@@ -20,6 +20,7 @@ from vertebra.extensions.litestar.mcp.a2a import LitestarA2AMount
 from vertebra.extensions.litestar.mcp.plugin import configure_app_mcp
 from vertebra.extensions.litestar.offload import (
     OffloadPlan,
+    _has_app_blocking_middleware,
     offload_middlewares,
 )
 from vertebra.extensions.litestar.router import _claim_autowire_plugins, extract_routes
@@ -167,10 +168,12 @@ class VertebraPlugin:
         app_config.state["vertebra_config"] = self._config
         app_config.state["vertebra_plugin"] = self
 
+        blocked_by_middleware = _has_app_blocking_middleware(app_config)
         if (
             self._config.offload_compression
             and app_config.compression_config is not None
             and not app_config.before_send
+            and not blocked_by_middleware
         ):
             backend = str(getattr(app_config.compression_config, "backend", "gzip") or "gzip").strip().lower()
             if backend in {"gzip", "brotli", "br", "zstd"}:
@@ -178,7 +181,7 @@ class VertebraPlugin:
                 if is_rust_offload_active():
                     app_config.compression_config = None
 
-        if self._config.offload_cors and app_config.cors_config is not None:
+        if self._config.offload_cors and app_config.cors_config is not None and not blocked_by_middleware:
             cors_cfg = app_config.cors_config
             allow_origins = tuple(str(x) for x in getattr(cors_cfg, "allow_origins", ()))
             allow_credentials = bool(getattr(cors_cfg, "allow_credentials", False))

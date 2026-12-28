@@ -964,7 +964,7 @@ class SyncMongoDBQueueStore(
 
     def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
         """Extend the visibility lease for active (job_ids, worker_id) claims."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         return (
             self._exec_count(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds)) if ids else 0
         )
@@ -975,7 +975,7 @@ class SyncMongoDBQueueStore(
 
     def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
         """Renew leases for job_ids and report renewed, missed, and cancel-requested jobs."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return QueueHeartbeatResult()
         if self._exec_count(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds)) <= 0:
@@ -1157,12 +1157,12 @@ class SyncMongoDBQueueStore(
 
     def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
         """Update heartbeat_at_ms for active claimed jobs and return updated count."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         return self._exec_count(self._touch_heartbeats_cmd(ids, heartbeat_at_ms=heartbeat_at_ms)) if ids else 0
 
     def null_heartbeats(self, job_ids: Sequence[str]) -> int:
         """Clear heartbeat_at_ms for the given job_ids and return updated count."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         return self._exec_count(self._null_heartbeats_cmd(ids)) if ids else 0
 
     def interrupt_task(self, job_id: str, *, error: str | None = None) -> bool:
@@ -1448,7 +1448,7 @@ class AsyncMongoDBQueueStore(
 
     async def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
         """Extend the visibility lease for active (job_ids, worker_id) claims."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return 0
         return await self._exec_count(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds))
@@ -1461,7 +1461,7 @@ class AsyncMongoDBQueueStore(
         self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
     ) -> QueueHeartbeatResult:
         """Renew leases for job_ids and report renewed, missed, and cancel-requested jobs."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return QueueHeartbeatResult()
         if await self._exec_count(self._heartbeat_cmd(ids, worker_id=worker_id, lease_seconds=lease_seconds)) <= 0:
@@ -1652,14 +1652,14 @@ class AsyncMongoDBQueueStore(
 
     async def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
         """Update heartbeat_at_ms for active claimed jobs and return updated count."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return 0
         return await self._exec_count(self._touch_heartbeats_cmd(ids, heartbeat_at_ms=heartbeat_at_ms))
 
     async def null_heartbeats(self, job_ids: Sequence[str]) -> int:
         """Clear heartbeat_at_ms for the given job_ids and return updated count."""
-        ids = normalize_job_ids(job_ids)
+        ids = sorted(normalize_job_ids(job_ids))
         return await self._exec_count(self._null_heartbeats_cmd(ids)) if ids else 0
 
     async def interrupt_task(self, job_id: str, *, error: str | None = None) -> bool:

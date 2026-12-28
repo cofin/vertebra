@@ -180,7 +180,7 @@ Read methods also accept `expected_sha256`:
 ## Files and bulk transfers
 
 - **Single files**: `put_file` streams files larger than 8 MiB via multipart upload. `get_file` creates parent directories, downloads to a sibling temporary file, and renames it into place once complete.
-- **Batch transfers**: `upload_many` and `download_many` run with bounded concurrency (16 by default). Duplicate target filenames raise `ValueError` before any transfer starts.
+- **Batch transfers and deletes**: `upload_many`, `download_many`, and `delete_many` run with bounded concurrency (16 by default). Duplicate target filenames raise `ValueError` before any transfer starts. `delete_prefix(prefix, *, batch_size=1000)` enforces a trailing `/` boundary and deletes matching keys in chunks.
 - **Staged scratch files**: `staged_download` downloads objects into a temporary directory (preferring `/dev/shm` when writable) and deletes them when exiting the context manager. Passing a destination directory keeps that directory and removes only the staged files.
 
 ```python
@@ -200,7 +200,7 @@ Output: 10.
 - `list` returns every object under a prefix.
 - `list_page` returns a page of objects and the next cursor (None when done), defaulting to 1,000 items.
 - `list_with_delimiter` returns direct objects and immediate child prefixes.
-- `glob` matches shell wildcards against full keys. Wildcards match slashes as well, so `runs/*` matches `runs/a/b.json`. Add literal path segments to narrow a pattern, or use `list_with_delimiter` for a single directory level.
+- `glob` matches shell wildcards against full keys. Wildcards match slashes as well, so `runs/*` matches `runs/a/b.json`, and `**` segments match zero or more directories (`**/*.parquet` matches `a.parquet` and `sub/a.parquet`). Add literal path segments to narrow a pattern, or use `list_with_delimiter` for a single directory level.
 
 ## Compose objects
 

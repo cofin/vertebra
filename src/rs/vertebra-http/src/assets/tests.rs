@@ -237,16 +237,46 @@ async fn preload_links_are_built_once_and_deduplicated() {
         .iter()
         .map(|value| value.to_str().unwrap().to_owned())
         .collect();
-    assert_eq!(links[0], "</assets/index-a1.js>; rel=preload; as=script");
+    assert_eq!(
+        links[0],
+        "</assets/index-a1.js>; rel=modulepreload; as=script"
+    );
     links.sort();
     assert_eq!(
         links,
         [
             "</assets/index-a1.css>; rel=preload; as=style",
-            "</assets/index-a1.js>; rel=preload; as=script",
+            "</assets/index-a1.js>; rel=modulepreload; as=script",
             "</assets/router-c3.css>; rel=preload; as=style",
-            "</assets/router-c3.js>; rel=preload; as=script",
-            "</assets/vendor-b2.js>; rel=preload; as=script",
+            "</assets/router-c3.js>; rel=modulepreload; as=script",
+            "</assets/vendor-b2.js>; rel=modulepreload; as=script",
+        ]
+    );
+
+    let cors_manifest: Manifest = serde_json::from_str(
+        r#"{
+            "index.html": {
+                "file": "assets/index-a1.js",
+                "integrity": "sha384-entry",
+                "css": ["assets/index-a1.css"]
+            },
+            "assets/index-a1.css": {
+                "file": "assets/index-a1.css",
+                "crossorigin": "anonymous"
+            }
+        }"#,
+    )
+    .unwrap();
+    let mut cors_links: Vec<String> = preload_links(&cors_manifest)
+        .iter()
+        .map(|value| value.to_str().unwrap().to_owned())
+        .collect();
+    cors_links.sort();
+    assert_eq!(
+        cors_links,
+        [
+            "</assets/index-a1.css>; rel=preload; as=style; crossorigin=anonymous",
+            "</assets/index-a1.js>; rel=modulepreload; as=script; crossorigin=anonymous",
         ]
     );
 
