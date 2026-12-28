@@ -13,3 +13,4 @@ Durable architectural decisions governing cross-language boundaries, runtime top
 - **[ADR-009: Flattened Native Routing & Unified Discovery](adr-009-flattened-native-routing.md)** — Share route matching and discovery semantics across ingress, mounted applications and workers.
 - **[ADR-010: Direct DB-to-HTTP Data Plane](adr-010-direct-db-to-http-data-plane.md)** — Encode database results in the requested wire format and transfer the resulting buffer to HTTP.
 - **[ADR-011: Route-Scoped SQLSpec Session Teardown](adr-011-route-scoped-sqlspec-plugin.md)** — Resolve transaction policy per route and release sessions through the request DI context.
+- **[ADR-012: Keep External Asyncio Event Loops and Defer a Custom Loop](adr-012-custom-event-loop-decision.md)** — Keep `uvloop` and defer building a custom Rust event loop or `vertebra-loop` package after release measurements showed loop scheduling below 15% of worker CPU.

@@ -14,6 +14,9 @@ generated:
   by: agent:antigravity
   at: "2026-12-27T16:15:00Z"
 verified:
+  - by: agent:antigravity
+    at: "2026-12-28T00:50:00Z"
+    commit: "53c05ed27"
   - by: agent:bb-learn
     at: "2026-12-27T18:35:00Z"
     commit: "0951962c6"
@@ -91,7 +94,7 @@ sources:
 - `vtb run`, `vtb dev`, and `litestar run` previously defaulted `--loop` to `"auto"` and `.lower()`-ed it; `free-threaded-worker-loops` changed `--loop` to default to `None` and preserved `module:Factory` casing.[^cli-launch]
 - Each of the 16 async-capable `cdylib` wheels links its own `tokio` copy and lazy `SHARED_RUNTIME`, starting on first async use. Sharing a `tokio::runtime::Handle` across separately linked `cdylib` wheels is unsound under ADR-004; cross-wheel contracts require `#[repr(C)]` vtable capsules. Inside embedded `vertebra-server`, `vertebra-http` statically links `vertebra-py` as an `rlib`, so `vertebra-server` now shares its multi-thread `vtb-http` runtime handle when `worker_threads > 1`.[^py-async-bridge][^adr-004][^broker-capsule]
 - Blocking-only drivers (`vertebra-sqlite`, `vertebra-duckdb`) previously spawned 16 async Tokio reactor workers each; `native-completion-bridge` (`ch01`) added `configure_runtime` setting `default_workers = 1` for `sqlite` and `duckdb`, switched `duckdb::__aenter__` to `ready_ok`, and lowered async-IO defaults to `available_cpus.clamp(2, 4)`.[^duckdb-client]
-- A local CPython 3.12 probe puts `uvloop` scheduling at 2.8 to 3.4 microseconds (`rloop` at 2.0 to 3.1 microseconds). Under `uvloop`, `storage.head` takes 19 to 57 microseconds wall, and `sqlite SELECT 1` takes 27 to 46 microseconds of loop-thread CPU (`rloop` takes 27 to 48 microseconds). A custom loop is not yet justified and waits on release-build measurements.
+- Release measurements from `native-event-loop:ch01:t01` (2026-12-28, Python 3.12.16 and 3.15.3t) put loop-scheduling CPU at 0.8% to 10.3% burst64 of worker-thread CPU across SQLite, Redis, and PostgreSQL. That triggers the under-15% early exit without building a prototype, recorded in [ADR-012](../knowledge/decisions/adr-012-custom-event-loop-decision.md).
 <!-- truth: end -->
 
 ## Question & Scope
@@ -155,7 +158,7 @@ Key takeaway: loop-only scheduling is a small fraction of a native await. Under 
 | Conditional `CompletionRing` lookup cache (hooked loops only) | Deferred (`ch01:t03`) | Lookup measured 0.4% to 0.9% of sequential await CPU (max 1.6% burst64), below the 5% threshold | Low |
 | Shared `#[repr(C)]` `CompletionRingCapsule` owned by `vertebra._vertebra` | Deferred (`ch01:t03`) | Loop-thread sequential drain measured 3.0% to 7.0% (0.6% to 1.4% burst64), below the 10% threshold | Medium |
 | Evolve `TaskAwaitable` in-place to full `asyncio` future protocol | Deferred (`ch01:t03`) | Allocation measured 1.7% to 5.8% sequentially (max 8.2% burst64), below the 10% threshold | Medium |
-| Compiled PyO3 `#[pyclass]` Linux prototype (`proto-loop` forwarded through `vertebra-http`) | Waits on `t03` + `zuvloop` baseline | Avoids Python-subclass false-negative bias; skips straight to no-go ADR if loop scheduling is under 15% of per-request CPU | High (may end in no-go) |
+| Compiled PyO3 `#[pyclass]` Linux prototype (`proto-loop` forwarded through `vertebra-http`) | Skipped / No-go (ADR-012) | `ch01:t01` release measurements placed loop-scheduling CPU at 0.8% to 10.3% of worker-thread CPU across SQLite, Redis, and PostgreSQL, below the 15% early-exit threshold | Low (no prototype added) |
 | Python `SelectorEventLoop` subclass prototype | Rejected | Python `call_soon`/`_run_once` overrides and pure-Python socket transports create a guaranteed false negative against `uvloop`/`zuvloop` | High |
 | Shared `tokio::runtime::Handle` capsule across separate `cdylib` wheels | Rejected | Unsound across separately linked `cdylib` wheels with private `tokio_thread_local!` state and unstable Rust ABI | Fatal (UB / crashes) |
 | Non-`asyncio` work-stealing runtime (like `tonio`) | Rejected | Breaks ASGI and third-party Python ecosystem compatibility | High |
@@ -222,9 +225,76 @@ Measured on `vtb-data-embedded-native-1w` (`-c 64`, 5 s duration, 2 s warmup, Py
 | 8 | 27,275 (-8.2%) | 7.259 ms (+21.9%) | 5,759 (+2.0%) | 25.752 ms (-6.2%) | 52,201 (+2.2%) | 1.924 ms (-1.0%) |
 | 16 | 29,716 (base) | 5.956 ms (base) | 5,647 (base) | 27.446 ms (base) | 51,074 (base) | 1.944 ms (base) |
 
-- Selected default: `available_cpus.clamp(2, 4)` (4 async-IO workers on 4+ CPU hosts, down from 16), because 4 is the smallest count within 5% of 16 on both throughput and p99 across all three backends (`-1.9%` RPS and `+4.7%` p99 on `redis_get`; faster on both `object_get_4k` and `async_db`). A follow-up `redis_get` confirmation run at c=64 measured 52,884 RPS / 1.94 ms p99 (4 workers), 51,637 RPS / 2.01 ms p99 (8 workers), and 52,931 RPS / 1.94 ms p99 (16 workers).
+- Selected default: `available_cpus.clamp(2, 4)` (4 async-IO workers on 4+ CPU hosts, down from 16). It is the smallest count within 5% of 16 on throughput and p99 across all three backends (`-1.9%` RPS and `+4.7%` p99 on `redis_get`; faster on `object_get_4k` and `async_db`). A follow-up `redis_get` run at c=64 measured 52,884 RPS / 1.94 ms p99 (4 workers), 51,637 RPS / 2.01 ms p99 (8 workers), and 52,931 RPS / 1.94 ms p99 (16 workers).
 - Saved sweep JSONL files under `tools/benchmarks/baselines/tokio-workers-{2,4,8,16}.jsonl`.
 - Note: Tokio's blocking pool shares the wheel thread name, so total `vtb-<label>` threads include blocking workers alongside async reactor workers.
+
+## Measured Spec 3 ch01:t01 Event Loop Matrix (2026-12-28)
+
+Measured on post-`#675` release binaries (`_vertebra`, `vertebra-server`, `vertebra-storage`, `vertebra-sqlite`, `vertebra-postgres`, `vertebra-redis`) for Python 3.12.16 (`.venv`) and Python 3.15.3t (`.venv-ft`). `uvloop` 0.24.0, `rloop` 0.5.0, `zuvloop` 0.0.22, `httpx2` 2.18.2, and `asyncpg` 0.32.0 all installed from prebuilt wheels on Python 3.15.3t and kept `sys._is_gil_enabled() == False`. `zuvloop` is unavailable on Python 3.12 (`python_version >= '3.14'`). `py_async.rs` and `notify.rs` had no diff since `0951962c6`, so the Spec 2 `ch01:t03` `bridge_stage_costs` figures remain valid.
+
+### Release Async-Bridge Micro-Probe (`--require-release --iterations 1000`)
+
+| Python | Backend | Verified Loop Class | `future_call_soon` seq (wall / CPU ns) | `future_call_soon` burst64 (wall / CPU ns) | `storage_head_memory` seq (wall / CPU ns) | `sqlite_select_1` seq (wall / CPU ns) | `sqlite_select_1` burst64 (wall / CPU ns) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 3.12.16 | `asyncio` | `asyncio.unix_events._UnixSelectorEventLoop` | 5,543.8 / 5,540.1 | 2,491.8 / 2,489.1 | 990.1 / 987.7 | 22,503.7 / 16,146.4 | 14,431.7 / 14,421.0 |
+| 3.12.16 | `uvloop` | `uvloop.Loop` | 2,569.2 / 2,566.7 | 1,420.5 / 1,418.2 | 1,031.6 / 1,029.1 | 18,295.1 / 11,986.0 | 9,446.1 / 9,416.6 |
+| 3.12.16 | `rloop` | `rloop.loop.RLoop` | 1,127.4 / 1,124.6 | 1,343.1 / 1,340.8 | 973.0 / 970.7 | 19,747.0 / 11,680.1 | 11,053.3 / 11,004.1 |
+| 3.12.16 | `zuvloop` | unavailable (`python_version >= '3.14'`) | n/a | n/a | n/a | n/a | n/a |
+| 3.15.3t | `asyncio` | `asyncio.unix_events._UnixSelectorEventLoop` | 4,601.3 / 4,599.1 | 2,891.7 / 2,889.8 | 941.8 / 940.1 | 28,551.9 / 17,518.6 | 13,806.9 / 13,755.9 |
+| 3.15.3t | `uvloop` | `uvloop.Loop` | 2,854.8 / 2,851.6 | 1,928.2 / 1,926.1 | 1,211.5 / 1,209.4 | 17,132.3 / 11,178.9 | 10,145.2 / 10,111.7 |
+| 3.15.3t | `rloop` | `rloop.loop.RLoop` | 1,286.8 / 1,273.9 | 1,890.9 / 1,888.4 | 1,017.0 / 1,014.3 | 17,145.9 / 10,240.2 | 10,439.6 / 10,398.2 |
+| 3.15.3t | `zuvloop` | `zuvloop._loop.EventLoop` | 1,143.3 / 1,140.5 | 1,639.2 / 1,636.7 | 947.8 / 945.6 | 16,945.4 / 11,524.0 | 9,681.8 / 9,678.8 |
+
+Note: `storage_head_memory` sequential wall time dropped from 24,692 ns to 1,031.6 ns on 3.12 `uvloop` (1,211.5 ns on 3.15t `uvloop`, 947.8 ns on 3.15t `zuvloop`). PR `#675` added the `now_or_never()` `ReadyAwaitable` path in `vertebra-storage`.
+
+### 5-Repeat HTTP Matrix (`-c 64 -d 3 -w 1`, 175 runs, 0 errors)
+
+Targets: `vtb-data-embedded-native-1w` (3.12.16) and `vtb-ft-data-native-1t` (3.15.3t, `VERTEBRA_THREADS=1`, `VERTEBRA_LOOP_SHARDS` unset -> 1 inline loop). Each cell truncated `-o` before each run and verified the active loop class via `/health`. Backends: ephemeral `postgres:17-alpine` (with `sslmode=disable` because `rloop` 0.5.0 raises `NotImplementedError: TCPTransport protocol cannot be changed` during `asyncpg`'s default `ssl=prefer` upgrade), `redis:7-alpine`, and a local keep-alive HTTP/1.1 echo server on `127.0.0.1:8199`. `httpx2` and `httpcore2` loggers were raised to `WARNING` in `tools/benchmarks/apps/data_native.py` so per-request `INFO` lines do not fill `ServerRunner`'s undrained `stderr` pipe.
+
+| Python | Scenario | `asyncio` med RPS (p99 ms, spread / IQR) | `uvloop` med RPS (p99 ms, spread / IQR) | `rloop` med RPS (vs `uvloop`, p99 ms, spread / IQR) | `zuvloop` med RPS (vs `uvloop`, p99 ms, spread / IQR) |
+| --- | --- | --- | --- | --- | --- |
+| 3.12.16 | `db` | 36,748 (3.40, 27.6% / 4.8%) | 43,848 (2.54, 24.5% / 10.1%) | 45,505 (+3.8%, 2.58, 6.1% / 5.9%) | unavailable |
+| 3.12.16 | `async_db` | 5,177 (29.69, 38.4% / 21.5%) | 5,521 (28.65, 10.5% / 2.1%) | 4,968 (-10.0%, 35.70, 27.3% / 25.3%) | unavailable |
+| 3.12.16 | `redis_get` | 37,492 (4.83, 53.4% / 24.9%) | 48,768 (2.37, 25.8% / 5.2%) | 47,934 (-1.7%, 2.38, 57.6% / 8.5%) | unavailable |
+| 3.12.16 | `httpx_get` | 1,573 (71.07, 24.5% / 20.9%) | 1,674 (61.29, 17.4% / 9.1%) | 1,735 (+3.6%, 82.17, 30.8% / 11.4%) | unavailable |
+| 3.12.16 | `asyncpg_get` | 8,714 (14.53, 11.5% / 7.1%) | 10,229 (11.37, 21.6% / 7.8%) | 9,401 (-8.1%, 10.90, 17.0% / 3.1%) | unavailable |
+| 3.15.3t | `db` | 36,408 (2.28, 46.8% / 3.5%) | 38,654 (2.09, 6.7% / 3.8%) | 37,731 (-2.4%, 2.16, 8.3% / 2.8%) | 33,165 (-14.2%, 2.96, 23.3% / 5.2%) |
+| 3.15.3t | `async_db` | 5,950 (15.34, 4.9% / 2.3%) | 6,028 (15.84, 6.7% / 3.9%) | 6,021 (-0.1%, 14.70, 46.4% / 12.1%) | 4,654 (-22.8%, 24.01, 72.4% / 12.0%) |
+| 3.15.3t | `redis_get` | 35,042 (2.64, 8.6% / 2.1%) | 38,046 (2.32, 8.6% / 4.2%) | 33,914 (-10.9%, 3.74, 83.4% / 18.1%) | 28,557 (-24.9%, 5.01, 40.0% / 13.3%) |
+| 3.15.3t | `httpx_get` | 1,791 (55.71, 13.0% / 3.1%) | 1,877 (44.65, 10.1% / 2.8%) | 1,929 (+2.7%, 54.32, 33.7% / 30.5%) | 1,546 (-17.6%, 63.20, 28.0% / 12.6%) |
+| 3.15.3t | `asyncpg_get` | 9,530 (9.47, 31.7% / 10.8%) | 11,247 (8.00, 36.7% / 5.4%) | 9,789 (-13.0%, 10.43, 28.4% / 17.4%) | 9,952 (-11.5%, 11.06, 30.5% / 3.4%) |
+
+Shared-host spread caveat: min-to-max spread (`(max - min) / median`) exceeded 3% on every cell because this 48-CPU workstation runs shared background services (load average fluctuated during the 15-minute run). Under R1, spread above 3% is inconclusive for proving a throughput gain.
+
+### Worker-Thread CPU Profile and Early-Exit Share (`-c 64 -d 10 -w 2`, `/proc/<pid>/task/*/stat`)
+
+| Python | Backend | Scenario | RPS | Worker CPU (ns/req) | Total CPU (ns/req) | `future_call_soon` burst64 / worker | `future_call_soon` seq / worker | `(burst64 + 84 ns drain)` / worker | burst64 / total |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 3.12.16 | `uvloop` | `db` | 48,278 | 20,334.5 | 52,348.0 | 7.0% | 12.6% | 7.4% | 2.7% |
+| 3.12.16 | `uvloop` | `async_db` | 5,638 | 177,155.9 | 225,745.2 | 0.8% | 1.4% | 0.8% | 0.6% |
+| 3.12.16 | `uvloop` | `redis_get` | 55,213 | 17,799.7 | 63,557.4 | 8.0% | 14.4% | 8.4% | 2.2% |
+| 3.12.16 | `rloop` | `db` | 45,728 | 21,075.0 | 53,146.6 | 6.4% | 5.3% | 6.8% | 2.5% |
+| 3.12.16 | `rloop` | `async_db` | 5,742 | 174,125.0 | 218,178.7 | 0.8% | 0.6% | 0.8% | 0.6% |
+| 3.12.16 | `rloop` | `redis_get` | 48,575 | 18,750.3 | 65,307.0 | 7.2% | 6.0% | 7.6% | 2.1% |
+| 3.15.3t | `uvloop` | `db` | 24,309 | 26,692.0 | 67,326.4 | 7.2% | 10.7% | 7.5% | 2.9% |
+| 3.15.3t | `uvloop` | `async_db` | 4,176 | 239,605.5 | 287,957.5 | 0.8% | 1.2% | 0.8% | 0.7% |
+| 3.15.3t | `uvloop` | `redis_get` | 30,103 | 19,960.6 | 71,340.1 | 9.6% | 14.3% | 10.1% | 2.7% |
+| 3.15.3t | `zuvloop` | `db` | 39,027 | 17,344.0 | 46,370.2 | 9.4% | 6.6% | 9.9% | 3.5% |
+| 3.15.3t | `zuvloop` | `async_db` | 6,092 | 164,128.2 | 199,908.1 | 1.0% | 0.7% | 1.0% | 0.8% |
+| 3.15.3t | `zuvloop` | `redis_get` | 37,983 | 15,872.1 | 59,566.6 | 10.3% | 7.2% | 10.8% | 2.7% |
+| 3.15.3t | `rloop` | `db` | 36,510 | 18,648.0 | 49,262.6 | 10.1% | 6.8% | 10.6% | 3.8% |
+| 3.15.3t | `rloop` | `async_db` | 3,737 | 257,123.7 | 318,127.1 | 0.7% | 0.5% | 0.8% | 0.6% |
+| 3.15.3t | `rloop` | `redis_get` | 36,513 | 16,374.2 | 61,252.8 | 11.5% | 7.8% | 12.0% | 3.1% |
+
+Note on the 3.15.3t `uvloop` CPU probe: throughput dipped during that single window (`24,309` RPS on `db` vs `38,654` median in the 5-repeat run). Even substituting `zuvloop`'s tighter worker CPU (`17,344` ns `db`, `15,872` ns `redis_get`, `164,128` ns `async_db`) with `uvloop`'s burst64 `1,926.1` ns gives 11.1%, 12.1%, and 1.2%, all below 15%.
+
+Additional observations from the thread tick breakdown:
+
+- On 3.15.3t (`vtb-ft-data-native-1t`, `VERTEBRA_THREADS=1`), `vtb-py-worker-0` ran at 60% to 68% CPU on `db` and `redis_get` while `vertebra-server` (current-thread Tokio) ran at 52% to 61%. On 3.12 (`vtb-data-embedded-native-1w`), worker utilization hit 98% beside 91% to 110% multi-thread `vtb-http`.
+- `async_db` saturated `vtb-py-worker-0` at 96% to 100% (164 to 177 µs/req in clean windows), while `vtb-postgres` used only 2% to 5% of one core, leaving 50-row Python materialization and JSON encoding as the primary bottleneck.
+
+Decision (`ch01:t03`): early exit triggered (`< 15%` loop-scheduling CPU across SQLite, Redis, and PostgreSQL on both 3.12 and 3.15.3t, with `CompletionRingCapsule` and evolved `TaskAwaitable` unshipped). Skipped `ch01:t02` and `ch01:t04`, archived `ch02` and `ch03`, and recorded [ADR-012](../knowledge/decisions/adr-012-custom-event-loop-decision.md).
 
 ## Skipped Subtrees & Open Risks
 

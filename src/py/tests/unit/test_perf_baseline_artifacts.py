@@ -1,6 +1,7 @@
 """Schema validation and comparator tests for benchmark baseline artifacts."""
 
 import argparse
+import asyncio
 import importlib
 import importlib.util
 import math
@@ -28,7 +29,8 @@ from tools.benchmarks.adapters.base import (
     parse_adapter_report_bytes,
 )
 from tools.benchmarks.apps import _data_backend as data_backend_mod
-from tools.benchmarks.apps.data_native import create_native_data_app
+from tools.benchmarks.apps import data_native as data_native_mod
+from tools.benchmarks.apps.data_native import _assert_expected_loop, create_native_data_app
 from tools.benchmarks.apps.vertebra_app import native_app as bench_native_app
 from tools.benchmarks.baseline import (
     DEFAULT_BUILD_PROFILE,
@@ -938,6 +940,7 @@ async def test_data_backend_seeds_fixtures_and_wires_redis_cache_driver(monkeypa
 
     monkeypatch.setattr(data_backend_mod, "ensure_module", _fake_ensure_module)
 
+    monkeypatch.delenv("VERTEBRA_LOOP", raising=False)
     redis_cfg = data_backend_mod.DataBackendConfig(
         storage_backend="memory",
         storage_bucket="test-seed-redis",
@@ -976,3 +979,109 @@ async def test_data_backend_seeds_fixtures_and_wires_redis_cache_driver(monkeypa
     await mem_app.startup()
     assert await mem_backend.get_cache_key("bench:key") == b"ok"
     await mem_app.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("requested", "should_raise"),
+    [
+        ("", False),
+        ("auto", False),
+        ("asyncio", False),
+        ("uvloop", True),
+        ("zuvloop", True),
+        ("rloop", True),
+        ("tools.benchmarks.proto_loop:new_event_loop", True),
+    ],
+)
+def test_data_native_assert_expected_loop_detects_fallback(requested: str, should_raise: bool) -> None:
+    """Reject silent fallback when VERTEBRA_LOOP pins a backend other than the running loop."""
+    loop = asyncio.new_event_loop()
+    try:
+        if should_raise:
+            with pytest.raises(RuntimeError, match="Expected event loop matching VERTEBRA_LOOP"):
+                _assert_expected_loop(loop, requested)
+        else:
+            name = _assert_expected_loop(loop, requested)
+            assert type(loop).__module__ in name
+    finally:
+        loop.close()
+
+
+async def test_data_native_registers_httpx_asyncpg_and_loop_health(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Expose /httpx-get, /asyncpg-get, scenarios, and JSON /health reporting the active loop."""
+    assert SCENARIOS["httpx_get"].path == "/httpx-get"
+    assert SCENARIOS["asyncpg_get"].path == "/asyncpg-get"
+    monkeypatch.delenv("VERTEBRA_LOOP", raising=False)
+    monkeypatch.delenv("VTB_BENCH_UPSTREAM_URL", raising=False)
+
+    unconfigured = create_native_data_app(data_backend_mod.DataBackend(data_backend_mod.DataBackendConfig()))
+    unconfigured_routes = {(route.method, route.path): route.handler for route in unconfigured.routes}
+    assert {("GET", "/httpx-get"), ("GET", "/asyncpg-get"), ("GET", "/health")} <= set(unconfigured_routes)
+    assert (await unconfigured_routes[("GET", "/httpx-get")]()).status == 503
+    assert (await unconfigured_routes[("GET", "/asyncpg-get")]()).status == 503
+    health_resp = await unconfigured_routes[("GET", "/health")]()
+    assert health_resp.status == 200
+    health_payload = decode_json(bytes(health_resp.body))
+    assert health_payload["status"] == "ok"
+    assert type(asyncio.get_running_loop()).__module__ in health_payload["loop"]
+
+    if importlib.util.find_spec("vertebra.storage._native") is None:
+        pytest.skip("requires built vertebra.storage._native")
+
+    closed_clients: list[bool] = []
+    closed_drivers: list[bool] = []
+    seen_urls: list[str] = []
+
+    class _FakeHttpResponse:
+        status_code = 200
+        content = b"pong"
+
+    class _FakeAsyncClient:
+        def __init__(self, *, trust_env: bool, limits: Any) -> None:
+            assert trust_env is False
+            assert limits.max_connections == 128
+
+        async def get(self, url: str) -> _FakeHttpResponse:
+            seen_urls.append(url)
+            return _FakeHttpResponse()
+
+        async def aclose(self) -> None:
+            closed_clients.append(True)
+
+    class _FakeAsyncpgDriver:
+        def __init__(self, config: data_backend_mod.DataBackendConfig, *, pool_size: int) -> None:
+            assert config.db_dsn == "postgresql://postgres:bench@127.0.0.1:5432/bench"
+            assert pool_size == 40
+
+        async def fetch_world_async(self, row_id: int) -> data_backend_mod.WorldRow:
+            return data_backend_mod.WorldRow(id=row_id, randomNumber=7)
+
+        async def aclose(self) -> None:
+            closed_drivers.append(True)
+
+    def _fake_ensure_module(name: str) -> object:
+        if name == "httpx2":
+            return SimpleNamespace(
+                AsyncClient=_FakeAsyncClient,
+                Limits=SimpleNamespace,
+            )
+        if name == "tools.benchmarks.apps.db.postgres":
+            return SimpleNamespace(AsyncpgWorldDriver=_FakeAsyncpgDriver)
+        return importlib.import_module(name)
+
+    monkeypatch.setattr(data_native_mod, "ensure_module", _fake_ensure_module)
+    monkeypatch.setenv("VTB_BENCH_UPSTREAM_URL", "http://127.0.0.1:8199/ok")
+    cfg = data_backend_mod.DataBackendConfig(db_dsn="postgresql://postgres:bench@127.0.0.1:5432/bench")
+    app = create_native_data_app(data_backend_mod.DataBackend(cfg))
+    routes = {(route.method, route.path): route.handler for route in app.routes}
+    await app.startup()
+    httpx_resp = await routes[("GET", "/httpx-get")]()
+    assert httpx_resp.status == 200
+    assert bytes(httpx_resp.body) == b"pong"
+    assert seen_urls == ["http://127.0.0.1:8199/ok"]
+    asyncpg_resp = await routes[("GET", "/asyncpg-get")]()
+    assert asyncpg_resp.status == 200
+    assert decode_json(bytes(asyncpg_resp.body))["randomNumber"] == 7
+    await app.shutdown()
+    assert closed_clients == [True]
+    assert closed_drivers == [True]

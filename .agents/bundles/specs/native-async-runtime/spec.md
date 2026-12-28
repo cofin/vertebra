@@ -29,6 +29,9 @@ sources:
   - id: adr-004
     resource: repo:.agents/bundles/knowledge/decisions/adr-004-optional-driver-wheels-and-shm-ownership.md
     title: "ADR-004: Optional driver wheels and shared-memory ownership"
+  - id: adr-012
+    resource: repo:.agents/bundles/knowledge/decisions/adr-012-custom-event-loop-decision.md
+    title: "ADR-012: Keep External Asyncio Event Loops and Defer a Custom Loop"
   - id: server-main
     resource: repo:src/rs/vertebra-http/src/main.rs::spawn_python_workers
     title: "Embedded Tokio runtime and free-threaded Python worker spawner"
@@ -57,7 +60,7 @@ sources:
 <!-- truth: start -->
 - This PRD coordinates three ordered child specs: `free-threaded-worker-loops`, `native-completion-bridge`, and `native-event-loop`.[^research-dossier]
 - Live checks on Python 3.15t release `vertebra-server` confirm `VERTEBRA_THREADS=4` spawns 193 `vertebra-event-` threads (202 total) and `VERTEBRA_THREADS=1` spawns 48 (50 total).[^research-dossier]
-- `free-threaded-worker-loops` (archived) and `native-completion-bridge` (`ch01-runtime-footprint`, with `t02` deferred on `t03`) are complete. `native-event-loop:ch01:t01` is `pending` after `runtime-perf-di-and-litestar3:ch01`; downstream chapters wait on release-build measurements.[^research-dossier]
+- `free-threaded-worker-loops` (archived), `native-completion-bridge` (`ch01-runtime-footprint` complete; `t02`, `ch02`, and `ch03` deferred on `t03`), and `native-event-loop` (closed via `< 15%` early exit in ADR-012; no prototype or `vertebra-loop` package added) have all completed their measurement checks.[^research-dossier][^adr-012]
 - Sharing a `tokio::runtime::Handle` across separately linked `cdylib` wheels is rejected as unsound under ADR-004; cross-wheel sharing uses `#[repr(C)]` vtable capsules only. Inside embedded `vertebra-server`, sharing `vertebra-server`'s handle with statically linked `vertebra-py` is safe.[^adr-004][^broker-capsule][^gcp-token-capsule]
 - Building a custom event loop is not yet justified. `native-event-loop` exits early if loop scheduling is under 15% of per-request CPU; if it proceeds, it uses a compiled PyO3 `#[pyclass]` base class rather than a Python `SelectorEventLoop` subclass.[^research-dossier]
 <!-- truth: end -->
@@ -95,7 +98,7 @@ Under `uvloop`, loop-only scheduling takes 2.8 to 3.4 microseconds. A `storage.h
 | --- | --- | --- | --- |
 | 1 | `free-threaded-worker-loops` | Completed and archived (`e75b06428`, `7f6da5869`) | Release baselines (`/hello-async`, `/yield0`), GIL-1/FT-N `BatchBridge` wakeups, `loop_shards=1` for all embedded workers (`==1` and `>1`), `vtb run` `--loop` fix, sequenced RAII `contextvars.Context` isolation (`t05`), docs |
 | 2 | `native-completion-bridge` | `ch01` completed (`0951962c6`, `5426e6d69`); `t02`, `ch02`, and `ch03` deferred on measurements | Profile `bridge_stage_costs` (`--features pyo3`), `configure_runtime` (blocking-only `worker_threads(1)`, `vtb-http` naming, embedded handle sharing), seeded async-IO worker sweep (`clamp(2, 4)`), conditional ring lookup cache; `CompletionRingCapsule` and in-place `TaskAwaitable` future wait on `t03` |
-| 3 | `native-event-loop` | `ch01` prerequisites met (`ch01:t01` ready to unblock); `ch02` and `ch03` wait on measurements | `zuvloop` vs `uvloop` release baseline with `< 15%` early exit; compiled PyO3 `#[pyclass]` Linux prototype forwarded through `vertebra-http` if justified; strict go/no-go rule |
+| 3 | `native-event-loop` | Closed via ADR-012 (`< 15%` early exit) | Release 3.12 and 3.15t matrix (`asyncio`, `uvloop`, `rloop`, `zuvloop`) showed 0.8% to 10.3% burst64 worker-thread CPU in loop scheduling; skipped `t02`/`t04` and archived `ch02`/`ch03` |
 
 ### Requirements
 
@@ -163,6 +166,6 @@ Under `uvloop`, loop-only scheduling takes 2.8 to 3.4 microseconds. A `storage.h
 ## 6. Current State & Remaining Plan Snapshot
 
 - Status: `stable` (`plan_revision: 2`). Three child specs are ordered: `free-threaded-worker-loops` -> `native-completion-bridge` -> `native-event-loop`.
-- Completed: `free-threaded-worker-loops` (archived) and `native-completion-bridge` `ch01-runtime-footprint` (`t02` deferred on `t03`).
-- Next: `native-event-loop:ch01:t01` is `pending` (sequenced after `runtime-perf-di-and-litestar3:ch01`).
-- Waiting on measurements: `native-completion-bridge` `ch02`/`ch03` and `native-event-loop` `ch01:t02`/`t04`/`ch02`/`ch03`.
+- Completed: `free-threaded-worker-loops` (archived), `native-completion-bridge` `ch01-runtime-footprint` (`t02` deferred on `t03`), and `native-event-loop` (closed via ADR-012 `< 15%` early exit; `ch01:t02`/`t04` skipped, `ch02`/`ch03` archived).[^adr-012]
+- Next: verify `native-async-runtime:t01` once `native-completion-bridge` is archived or kept with deferred `ch02`/`ch03`.
+- Deferred on measurements: `native-completion-bridge` `ch02`/`ch03` (loop-thread drain 3.0% to 7.0%; allocation 1.7% to 5.8%, both under 10%).
