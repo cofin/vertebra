@@ -19,7 +19,7 @@ planning_quality: standard
 plan_revision: 1
 plan_commit: 6c2bf6a
 state_revision: 3
-last_reviewed_commit: null
+last_reviewed_commit: "210343e74"
 generated:
   by: agent:antigravity
   at: "2026-12-28T15:15:00Z"
@@ -94,8 +94,8 @@ Profiling confirms external event loops remain 1-10% of worker CPU (ADR-012 stay
 
 ## 5. Implementation Plan
 
-- [x] ch01-tasks-and-queues — Requests in tasks, correct queues, and green CI (chapters/ch01-tasks-and-queues/spec.md)
-- [x] ch02-hot-paths — Faster database and cache routes (chapters/ch02-hot-paths/spec.md)
+- [x] [167052e] ch01-tasks-and-queues — Requests in tasks, correct queues, and green CI (chapters/ch01-tasks-and-queues/spec.md)
+- [x] [210343e] ch02-hot-paths — Faster database and cache routes (chapters/ch02-hot-paths/spec.md)
 - [ ] ch03-python-modules — Fewer Python modules (chapters/ch03-python-modules/spec.md)
 - [ ] ch04-rust-ts-tools-ci — Less duplicate Rust, TypeScript, tools, and CI (chapters/ch04-rust-ts-tools-ci/spec.md)
 - [ ] ch05-test-consolidation — Smaller, faster tests (chapters/ch05-test-consolidation/spec.md)

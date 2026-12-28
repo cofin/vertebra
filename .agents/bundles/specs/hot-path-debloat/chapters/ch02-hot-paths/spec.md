@@ -16,7 +16,7 @@ plan_revision: 1
 plan_commit: 6c2bf6a
 state_revision: 2
 current_task: null
-last_reviewed_commit: null
+last_reviewed_commit: "210343e74"
 generated:
   by: agent:antigravity
   at: "2026-12-28T15:15:00Z"
@@ -58,8 +58,8 @@ Depends on `ch01-tasks-and-queues` merging first.[^py-async]
 
 ## 5. Implementation Plan
 
-- [x] ch02:t01 — Implement Future-free TaskAwaitable, blocking_lane, row/HTTP/worker optimizations, and ADR-012 update (tasks/t01-hot-paths-and-adr.md)
+- [x] [210343e] ch02:t01 — Implement Future-free TaskAwaitable, blocking_lane, row/HTTP/worker optimizations, and ADR-012 update (tasks/t01-hot-paths-and-adr.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- Completed on branch `feat/hot-path-debloat-ch02`.
+- Completed on branch `feat/hot-path-debloat-ch02` (`210343e74`, PR [#684](https://github.com/cofin/vertebra/pull/684)).

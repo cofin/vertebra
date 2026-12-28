@@ -61,4 +61,4 @@ Depends on `ch02-hot-paths`.[^wire-encode]
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- Waiting on `ch02-hot-paths`.
+- Ready once stacked after `ch03-python-modules` (`ch02-hot-paths` is completed in `210343e74`).

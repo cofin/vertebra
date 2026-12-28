@@ -60,4 +60,4 @@ Depends on `ch01-tasks-and-queues`.[^sqlspec-config]
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- Waiting on `ch01-tasks-and-queues`.
+- Active on stacked branch `feat/hot-path-debloat-ch03` (depends on `ch01-tasks-and-queues`, completed in `167052ec0`).
