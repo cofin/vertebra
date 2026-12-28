@@ -90,12 +90,76 @@ fn static_asset_response(
     Response::from_parts(parts, body)
 }
 
-fn accepts_spa_fallback(path: &str, headers: &http::HeaderMap) -> bool {
-    if path == "/" {
+fn parse_accept_q(range: &str) -> Option<f32> {
+    for parameter in range.split(';').skip(1) {
+        let trimmed = parameter.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("q=")
+            .or_else(|| trimmed.strip_prefix("Q="))
+        {
+            return rest.trim().parse::<f32>().ok();
+        }
+    }
+    Some(1.0)
+}
+
+fn accepts_html_root(headers: &http::HeaderMap) -> bool {
+    let mut has_any_range = false;
+    let mut best_specificity: i8 = -1;
+    let mut best_q: f32 = 0.0;
+    for value in headers.get_all(header::ACCEPT) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for range in raw.split(',') {
+            let trimmed = range.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            has_any_range = true;
+            let media = trimmed.split(';').next().unwrap_or("").trim();
+            let specificity = if media.eq_ignore_ascii_case("text/html") {
+                2
+            } else if media.eq_ignore_ascii_case("text/*") {
+                1
+            } else if media == "*/*" {
+                0
+            } else {
+                continue;
+            };
+            let Some(q) = parse_accept_q(trimmed) else {
+                continue;
+            };
+            if specificity > best_specificity || (specificity == best_specificity && q > best_q) {
+                best_specificity = specificity;
+                best_q = q;
+            }
+        }
+    }
+    if !has_any_range {
         return true;
     }
-    if path
-        .trim_end_matches('/')
+    best_specificity >= 0 && best_q > 0.0
+}
+
+fn accepts_spa_fallback(path: &str, headers: &http::HeaderMap) -> bool {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        if let Some(destination) = headers
+            .get("sec-fetch-dest")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && !(destination.eq_ignore_ascii_case("document")
+                || destination.eq_ignore_ascii_case("frame")
+                || destination.eq_ignore_ascii_case("iframe")
+                || destination.eq_ignore_ascii_case("navigate"))
+        {
+            return false;
+        }
+        return accepts_html_root(headers);
+    }
+    if trimmed
         .rsplit('/')
         .next()
         .is_some_and(|name| name.contains('.'))
@@ -106,21 +170,31 @@ fn accepts_spa_fallback(path: &str, headers: &http::HeaderMap) -> bool {
         .get("sec-fetch-dest")
         .and_then(|value| value.to_str().ok())
     {
-        return matches!(destination, "document" | "frame" | "iframe");
+        let dest = destination.trim();
+        return dest.eq_ignore_ascii_case("document")
+            || dest.eq_ignore_ascii_case("frame")
+            || dest.eq_ignore_ascii_case("iframe");
     }
-    headers.get_all(header::ACCEPT).iter().any(|value| {
-        value.to_str().is_ok_and(|value| {
-            value.split(',').any(|range| {
-                let mut parameters = range.split(';');
-                parameters
-                    .next()
-                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/html"))
-                    && !parameters
-                        .filter_map(|parameter| parameter.trim().strip_prefix("q="))
-                        .any(|quality| quality.parse::<f32>().is_ok_and(|quality| quality <= 0.0))
-            })
-        })
-    })
+    let mut has_positive_html = false;
+    for value in headers.get_all(header::ACCEPT) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for range in raw.split(',') {
+            let media = range.split(';').next().unwrap_or("").trim();
+            if !media.eq_ignore_ascii_case("text/html") {
+                continue;
+            }
+            let Some(q) = parse_accept_q(range) else {
+                continue;
+            };
+            if q <= 0.0 {
+                return false;
+            }
+            has_positive_html = true;
+        }
+    }
+    has_positive_html
 }
 
 pub(super) fn is_pprof_request(req_path: &str, state: &ServerState) -> bool {
@@ -587,6 +661,7 @@ pub(super) async fn try_intercept_static_mounts<'r>(
             let confine_to_root = !mount.follow_symlinks;
             let is_mount_root = rel_path.trim_matches('/').is_empty();
             let allow_spa_fallback = mount.html_mode
+                && !crate::discovery::is_excluded_from_spa_fallback(req_path)
                 && accepts_spa_fallback(rel_path, &parts.headers)
                 && match cached_route
                     .get_or_insert_with(|| resolve_route(state, &parts.method, req_path))
@@ -648,13 +723,16 @@ pub(super) async fn handle_not_found_fallback(
     state: &ServerState,
 ) -> HttpResponse {
     let policy = &state.config.cross_origin_isolation;
+    let spa_excluded = crate::discovery::is_excluded_from_spa_fallback(path);
     if let Some(proxy) = state.frontend_dev_proxy.as_ref()
         && let Some(relative) = policy.relative_path(path)
         && let Some(asset) = proxy
             .serve(
                 parts,
                 relative,
-                !policy.is_shared(path) && accepts_spa_fallback(relative, &parts.headers),
+                !spa_excluded
+                    && !policy.is_shared(path)
+                    && accepts_spa_fallback(relative, &parts.headers),
                 policy,
             )
             .await
@@ -668,7 +746,9 @@ pub(super) async fn handle_not_found_fallback(
             .serve_static_representation(
                 relative,
                 &parts.headers,
-                !policy.is_shared(path) && accepts_spa_fallback(relative, &parts.headers),
+                !spa_excluded
+                    && !policy.is_shared(path)
+                    && accepts_spa_fallback(relative, &parts.headers),
                 true,
                 parts.method == Method::HEAD,
             )
@@ -762,6 +842,7 @@ fn circuit_state_str(state: CircuitState) -> &'static str {
 pub(super) fn error_response(status: StatusCode, msg: &'static str) -> HttpResponse {
     Response::builder()
         .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(full_body(Bytes::from_static(msg.as_bytes())))
         .unwrap()
 }
@@ -1067,5 +1148,49 @@ mod tests {
             .unwrap()
             .into_parts();
         assert!(!is_grpc_request(&get_parts));
+    }
+
+    #[test]
+    fn test_accepts_spa_fallback_and_error_response_media_type() {
+        let mut empty = http::HeaderMap::new();
+        assert!(accepts_spa_fallback("/", &empty));
+        assert!(!accepts_spa_fallback("/dashboard", &empty));
+
+        let mut json_only = http::HeaderMap::new();
+        json_only.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        assert!(!accepts_spa_fallback("/", &json_only));
+        assert!(!accepts_spa_fallback("/dashboard", &json_only));
+
+        let mut excluded_html = http::HeaderMap::new();
+        excluded_html.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/html;Q=0, */*;q=0.8"),
+        );
+        assert!(!accepts_spa_fallback("/", &excluded_html));
+        assert!(!accepts_spa_fallback("/dashboard", &excluded_html));
+
+        let mut text_wildcard = http::HeaderMap::new();
+        text_wildcard.insert(header::ACCEPT, HeaderValue::from_static("text/*"));
+        assert!(accepts_spa_fallback("/", &text_wildcard));
+        assert!(!accepts_spa_fallback("/dashboard", &text_wildcard));
+
+        empty.insert("sec-fetch-dest", HeaderValue::from_static("DOCUMENT"));
+        assert!(accepts_spa_fallback("/dashboard", &empty));
+
+        let mut fetch_dest = http::HeaderMap::new();
+        fetch_dest.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
+        fetch_dest.insert(header::ACCEPT, HeaderValue::from_static("text/html"));
+        assert!(!accepts_spa_fallback("/", &fetch_dest));
+        assert!(!accepts_spa_fallback("/dashboard", &fetch_dest));
+
+        let not_found = error_response(StatusCode::NOT_FOUND, "Not Found");
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            not_found
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
     }
 }

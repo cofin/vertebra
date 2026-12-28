@@ -12,6 +12,8 @@ from typing import Annotated, Any
 import msgspec
 import pytest
 
+from vertebra.build.codegen._ir import ArrayType, PrimitiveType, RawType, TupleType, UnknownType
+from vertebra.build.codegen._json_schema import json_schema_to_type_node
 from vertebra.build.codegen.asyncapi import AsyncAPIGenerator, render_channels_ts
 from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.framework.app import Vertebra
@@ -359,3 +361,209 @@ def test_render_channels_ts_escaped_refs_recursion_allof_directions_and_paths(tm
     )
     proc = subprocess.run([bun_bin, "run", str(runtime)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"bun failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_asyncapi_31_draft07_boolean_multiformat_reply_and_fragment_refs(tmp_path: Path) -> None:
+    """Draft-07 tuple items, boolean schemas, MultiFormatSchema, op.reply, and percent-encoded RFC 6901 refs work."""
+    assert json_schema_to_type_node(True) == UnknownType()
+    assert json_schema_to_type_node(False) == RawType("never")
+    assert json_schema_to_type_node({"type": "array", "items": [{"type": "string"}, {"type": "integer"}]}) == TupleType(
+        (PrimitiveType("string"), PrimitiveType("number", format="integer"))
+    )
+    assert json_schema_to_type_node({"type": "array", "items": False}) == ArrayType(RawType("never"))
+    assert json_schema_to_type_node(
+        {
+            "$defs": {"Key / 1~2": {"type": "string"}},
+            "$ref": "#/$defs/Key%20~1%201~02",
+        }
+    ) == PrimitiveType("string")
+
+    doc: dict[str, Any] = {
+        "components": {
+            "schemas": {
+                "Pair": {"type": "array", "items": [{"type": "string"}, {"type": "number"}]},
+                "NeverField": False,
+                "AnyField": True,
+                "Key / 1~2": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
+            },
+            "messages": {
+                "AskMsg": {
+                    "payload": {
+                        "schemaFormat": "application/schema+json;version=draft-07",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "pair": {"$ref": "#/components/schemas/Pair"},
+                                "any_val": {"$ref": "#/components/schemas/AnyField"},
+                                "never_val": {"$ref": "#/components/schemas/NeverField"},
+                            },
+                            "required": ["pair"],
+                        },
+                    }
+                },
+                "AvroMsg": {
+                    "payload": {
+                        "schemaFormat": "application/vnd.apache.avro+json;version=1.9.0",
+                        "schema": {"type": "record", "name": "Ignored"},
+                    }
+                },
+                "ReplyMsg": {
+                    "payload": {"$ref": "#/components/schemas/Key%20~1%201~02"},
+                },
+            },
+        },
+        "channels": {
+            "requests": {
+                "address": "/ws/requests",
+                "bindings": {"ws": {}},
+                "messages": {"ask": {"$ref": "#/components/messages/AskMsg"}},
+            },
+            "replies": {
+                "address": "/ws/replies",
+                "bindings": {"ws": {}},
+                "messages": {"reply": {"$ref": "#/components/messages/ReplyMsg"}},
+            },
+            "avro_feed": {
+                "address": "/ws/avro",
+                "bindings": {"ws": {}},
+                "messages": {"msg": {"$ref": "#/components/messages/AvroMsg"}},
+            },
+            "sse_feed": {
+                "address": "/events/ticks",
+                "bindings": {"http": {}},
+                "messages": {
+                    "send": {"payload": {"type": "object", "properties": {"v": {"type": "integer"}}, "required": ["v"]}}
+                },
+            },
+        },
+        "operations": {
+            "handle_request": {
+                "action": "receive",
+                "channel": {"$ref": "#/channels/requests"},
+                "messages": [{"$ref": "#/channels/requests/messages/ask"}],
+                "reply": {
+                    "channel": {"$ref": "#/channels/replies"},
+                    "messages": [{"$ref": "#/channels/replies/messages/reply"}],
+                },
+            },
+            "send_avro": {
+                "action": "send",
+                "channel": {"$ref": "#/channels/avro_feed"},
+                "messages": [{"$ref": "#/channels/avro_feed/messages/msg"}],
+            },
+            "stream_ticks": {
+                "action": "send",
+                "channel": {"$ref": "#/channels/sse_feed"},
+                "messages": [{"$ref": "#/channels/sse_feed/messages/send"}],
+            },
+        },
+    }
+
+    ts_code = render_channels_ts(doc)
+    assert "export type Pair = [string, number];" in ts_code
+    assert '"requests": { readonly receive: never; readonly send: {' in ts_code
+    assert "readonly any_val?: unknown;" in ts_code
+    assert "readonly never_val?: never;" in ts_code
+    assert '"replies": { readonly receive: Key_1_2; readonly send: never };' in ts_code
+    assert '"avro_feed": { readonly receive: unknown; readonly send: never };' in ts_code
+    assert "export function connectWs<" in ts_code
+    assert "export function connectSse<" in ts_code
+    assert "connectWs<" in ts_code
+    assert "connectSse<" in ts_code
+
+    tsc_bin = _find_tsc_bin()
+    if tsc_bin is None:
+        pytest.skip("Requires local tsc in src/ts/vertebra-client/node_modules")
+    channels_file = tmp_path / "channels.ts"
+    channels_file.write_text(ts_code, encoding="utf-8")
+    consumer = tmp_path / "consumer.ts"
+    consumer.write_text(
+        textwrap.dedent(
+            """
+            import { connectSse, connectWs, createTypedChannels } from "./channels";
+
+            const client = createTypedChannels({ baseUrl: "https://api.example.com" });
+            const wsHandle = connectWs("requests", undefined, { baseUrl: "https://api.example.com" });
+            wsHandle.send({ pair: ["a", 1] });
+            const unsubWs = wsHandle.onMessage((msg) => {
+              const _x: never = msg;
+              void _x;
+            });
+            unsubWs();
+            wsHandle.close();
+
+            const sseHandle = connectSse("sse_feed", undefined, { withCredentials: true });
+            const unsubSse = sseHandle.onMessage((msg) => {
+              const _v: number = msg.v;
+              void _v;
+            });
+            unsubSse();
+            sseHandle.close();
+
+            const replyHandle = client.connectWs("replies");
+            replyHandle.onMessage((msg) => {
+              const _ok: boolean = msg.ok;
+              void _ok;
+            });
+            client.connectSse("sse_feed").close();
+            """
+        ),
+        encoding="utf-8",
+    )
+    tsc_proc = subprocess.run(
+        [
+            str(tsc_bin),
+            "--noEmit",
+            "--strict",
+            "--noUncheckedIndexedAccess",
+            "--noUnusedLocals",
+            "--noUnusedParameters",
+            "--noImplicitReturns",
+            "--target",
+            "ES2022",
+            "--module",
+            "ESNext",
+            "--moduleResolution",
+            "Bundler",
+            str(channels_file),
+            str(consumer),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tsc_proc.returncode == 0, f"tsc failed:\n{tsc_proc.stdout}\n{tsc_proc.stderr}"
+
+
+def test_asyncapi_detects_sse_by_media_type_and_response_classes() -> None:
+    """AsyncAPIGenerator detects SSE endpoints via text/event-stream media_type, ServerSentEvent, and EventSourceResponse."""
+
+    class ServerSentEvent:
+        pass
+
+    class EventSourceResponse:
+        pass
+
+    app = Vertebra()
+
+    @app.get("/sse/media", media_type="text/event-stream; charset=utf-8")
+    def sse_media() -> AlertEvent:
+        return AlertEvent(code=1, message="ok")
+
+    @app.get("/sse/class")
+    def sse_class() -> ServerSentEvent:
+        return ServerSentEvent()
+
+    @app.get("/sse/event-source")
+    def sse_event_source() -> EventSourceResponse:
+        return EventSourceResponse()
+
+    doc = AsyncAPIGenerator().generate(RouteCollector().collect(app), app=app)
+    assert doc["asyncapi"] == "3.1.0"
+    addresses = {ch["address"]: ch for ch in doc["channels"].values()}
+    assert "/sse/media" in addresses
+    assert "/sse/class" in addresses
+    assert "/sse/event-source" in addresses
+    assert addresses["/sse/media"]["bindings"] == {"http": {}}
+    assert addresses["/sse/class"]["bindings"] == {"http": {}}
+    assert addresses["/sse/event-source"]["bindings"] == {"http": {}}

@@ -489,6 +489,15 @@ _SPA_SHELL_CACHE_MAX_BYTES = 512 * 1024
 _SPA_SHELL_CACHE: CopyOnWriteBoundedCache[tuple[Path, int, int, int, int, str | None], tuple[bytes, str]] = (
     CopyOnWriteBoundedCache(maxsize=_SPA_SHELL_CACHE_MAX)
 )
+_PRELOAD_ERROR_RECOVERY_SCRIPT: Final[str] = (
+    "window.addEventListener('vite:preloadError',function(e){"
+    "var k='__vertebra_preload_reload_at',n=Date.now(),l=0;"
+    "try{l=Number(sessionStorage.getItem(k)||'0');}catch(_){}"
+    "if(!l||n-l>10000){"
+    "try{sessionStorage.setItem(k,String(n));}catch(_){}"
+    "e.preventDefault();window.location.reload();"
+    "}});"
+)
 
 
 def _build_static_headers(
@@ -499,6 +508,7 @@ def _build_static_headers(
     content_encoding: str | None,
     *,
     allow_immutable: bool,
+    vary_accept: bool = False,
 ) -> dict[str, str]:
     """Assemble response headers for a static asset or cached SPA index shell."""
     if allow_immutable and is_fingerprinted_asset(rel_path):
@@ -516,6 +526,9 @@ def _build_static_headers(
     }
     if config.precompressed:
         header_map["vary"] = "Accept-Encoding"
+    if vary_accept:
+        existing_vary = header_map.get("vary")
+        header_map["vary"] = _append_vary_token(existing_vary, "Accept") if existing_vary else "Accept"
     if content_encoding is not None:
         header_map["content-encoding"] = content_encoding
     if isinstance(config, StaticFilesConfig) and config.send_as_attachment:
@@ -526,8 +539,13 @@ def _build_static_headers(
         lower_name = raw_name.strip().lower()
         if not lower_name:
             continue
-        if lower_name == "vary" and config.precompressed:
-            header_map["vary"] = _append_vary_token(raw_value, "Accept-Encoding")
+        if lower_name == "vary":
+            merged_vary = raw_value
+            if config.precompressed:
+                merged_vary = _append_vary_token(merged_vary, "Accept-Encoding")
+            if vary_accept:
+                merged_vary = _append_vary_token(merged_vary, "Accept")
+            header_map["vary"] = merged_vary
         else:
             header_map[lower_name] = raw_value
     return header_map
@@ -550,6 +568,7 @@ def _build_file_response(
     canonical_root: Path,
     allow_immutable: bool = True,
     cache_small_body: bool = False,
+    vary_accept: bool = False,
 ) -> Response:
     """Build a 200, 206, 304, or 416 HTTP response for a resolved static asset.
 
@@ -604,6 +623,7 @@ def _build_file_response(
         etag,
         content_encoding,
         allow_immutable=allow_immutable,
+        vary_accept=vary_accept,
     )
 
     if_none_match = request.headers.get("if-none-match")
@@ -733,6 +753,7 @@ def _serve_disk_spa_index(
         canonical_root=canonical_root,
         allow_immutable=False,
         cache_small_body=True,
+        vary_accept=True,
     )
 
 
@@ -838,6 +859,7 @@ class SPAConfig(msgspec.Struct, frozen=True, kw_only=True):
     csp_nonce: str | Callable[[Request], str | None] | None = None
     emit_early_hints: bool = True
     preload_dynamic: bool = False
+    preload_error_recovery: bool = False
 
     def __post_init__(self) -> None:
         """Validate path prefixes, index file, root id, cache durations, and coerce directory."""
@@ -888,36 +910,73 @@ def _header_values(headers: Mapping[str, str] | Headers, name: str) -> list[str]
     return [value for key, value in headers.items() if key.lower() == target]
 
 
+def _parse_accept_q(segments: list[str]) -> float | None:
+    """Parse an RFC 9110 ``q`` parameter from a media-range parameter slice."""
+    for param in segments[1:]:
+        trimmed = param.strip()
+        if len(trimmed) >= 2 and trimmed[0] in ("q", "Q") and trimmed[1] == "=":
+            try:
+                return float(trimmed[2:].strip())
+            except ValueError:
+                return None
+    return 1.0
+
+
+def _accepts_html_root(accept_values: list[str]) -> bool:
+    """Return True when root ``/`` accepts HTML per RFC 9110 specificity (`text/html` > `text/*` > `*/*`)."""
+    raw_ranges = [part.strip() for value in accept_values for part in value.split(",") if part.strip()]
+    if not raw_ranges:
+        return True
+    best_specificity = -1
+    best_q = 0.0
+    for media_range in raw_ranges:
+        segments = media_range.split(";")
+        media_type = segments[0].strip().lower()
+        if media_type == "text/html":
+            specificity = 2
+        elif media_type == "text/*":
+            specificity = 1
+        elif media_type == "*/*":
+            specificity = 0
+        else:
+            continue
+        q_val = _parse_accept_q(segments)
+        if q_val is None:
+            continue
+        if specificity > best_specificity or (specificity == best_specificity and q_val > best_q):
+            best_specificity = specificity
+            best_q = q_val
+    return best_specificity >= 0 and best_q > 0.0
+
+
 def _accepts_spa_fallback(cleaned_rel: str, headers: Mapping[str, str] | Headers) -> bool:
     """Return True when a request path and headers qualify for HTML SPA fallback, matching Rust ingress."""
     trimmed = cleaned_rel.strip("/")
+    sec_fetch_values = _header_values(headers, "sec-fetch-dest")
     if not trimmed:
-        return True
+        if sec_fetch_values:
+            dest = sec_fetch_values[0].strip().lower()
+            if dest and dest not in {"document", "frame", "iframe", "navigate"}:
+                return False
+        return _accepts_html_root(_header_values(headers, "accept"))
     last_segment = trimmed.rsplit("/", 1)[-1]
     if "." in last_segment:
         return False
-    sec_fetch_values = _header_values(headers, "sec-fetch-dest")
     if sec_fetch_values:
         return sec_fetch_values[0].strip().lower() in {"document", "frame", "iframe"}
+    has_positive_html = False
     for accept_value in _header_values(headers, "accept"):
         for media_range in accept_value.split(","):
             segments = media_range.split(";")
             if segments[0].strip().lower() != "text/html":
                 continue
-            rejected = False
-            for param in segments[1:]:
-                trimmed_param = param.strip()
-                if len(trimmed_param) >= 2 and trimmed_param[0] in ("q", "Q") and trimmed_param[1] == "=":
-                    try:
-                        q_value = float(trimmed_param[2:].strip())
-                    except ValueError:
-                        continue
-                    if q_value <= 0.0:
-                        rejected = True
-                        break
-            if not rejected:
-                return True
-    return False
+            q_val = _parse_accept_q(segments)
+            if q_val is None:
+                continue
+            if q_val <= 0.0:
+                return False
+            has_positive_html = True
+    return has_positive_html
 
 
 class _SPAMiddleware:
@@ -1087,7 +1146,11 @@ class SPAPlugin(InitPlugin):
             preload_dynamic=self._config.preload_dynamic,
         )
         tags_html = resolved.to_html()
-        head_tags = f"\n{tags_html}" if tags_html else ""
+        recovery_tag = ""
+        if self._config.preload_error_recovery:
+            nonce_attr = f' nonce="{html.escape(csp_nonce, quote=True)}"' if csp_nonce else ""
+            recovery_tag = f"\n<script{nonce_attr}>{_PRELOAD_ERROR_RECOVERY_SCRIPT}</script>"
+        head_tags = f"{recovery_tag}\n{tags_html}" if tags_html else recovery_tag
         doc = (
             "<!doctype html>\n"
             '<html lang="en">\n'
@@ -1144,7 +1207,7 @@ class SPAPlugin(InitPlugin):
         cleaned, _ = matched
 
         is_manifest_index = self._manifest is not None and cleaned == self._config.index_file
-        if cleaned != "" and not is_manifest_index and not _accepts_spa_fallback(cleaned, request.headers):
+        if not is_manifest_index and not _accepts_spa_fallback(cleaned, request.headers):
             raise NotFoundException
 
         if self._manifest is not None:
@@ -1154,10 +1217,15 @@ class SPAPlugin(InitPlugin):
             header_map: dict[str, str] = {
                 "content-type": "text/html; charset=utf-8",
                 "cache-control": "public, max-age=0, must-revalidate",
+                "vary": "Accept",
             }
             for raw_name, raw_value in self._config.headers.items():
                 lower_name = raw_name.strip().lower()
-                if lower_name:
+                if not lower_name:
+                    continue
+                if lower_name == "vary":
+                    header_map["vary"] = _append_vary_token(raw_value, "Accept")
+                else:
                     header_map[lower_name] = raw_value
             if self._config.emit_early_hints and early_hints.links:
                 header_map["link"] = early_hints.to_link_header()

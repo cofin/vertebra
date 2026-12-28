@@ -520,7 +520,7 @@ def test_named_routes_typed_params_and_hidden_opt_in_filtering() -> None:
     assert all(r.path not in {"/hidden-only", "/hidden-blank-opt"} for r in routes)
 
     routes_ts = render_routes_ts(routes)
-    assert '"health.check": Record<string, never>;' in routes_ts
+    assert '"health.check": Record<never, never>;' in routes_ts
     assert '"users.detail": { readonly id: number };' in routes_ts
     assert (
         '"metrics.sample": { readonly count: number; readonly offset: number; readonly ratio: number; readonly score: number };'
@@ -728,7 +728,7 @@ def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path
     assert 'export const CSRF_COOKIE_NAME = "app_csrf";' in populated_ts
     assert 'export const CSRF_HEADER_NAME = "x-app-csrf";' in populated_ts
     assert '"legacy.detail": { readonly id: string };' in populated_ts
-    assert '"api.custom": Record<string, never>;' in populated_ts
+    assert '"api.custom": Record<never, never>;' in populated_ts
     assert '"proto.key": { readonly toString: string };' in populated_ts
     empty_ts = render_routes_ts([])
     assert 'export const CSRF_COOKIE_NAME = "vtb_csrf";' in empty_ts

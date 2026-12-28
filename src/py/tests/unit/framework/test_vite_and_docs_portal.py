@@ -101,7 +101,10 @@ def test_asset_manifest_cycle_safe_recursive_resolution_and_early_hints() -> Non
 
     asgi_event = resolved.early_hints.to_asgi_event()
     assert asgi_event["type"] == "http.response.early_hint"
-    assert b"</static/assets/index-AbCd1234.js>; rel=modulepreload; as=script" in asgi_event["links"]
+    assert (
+        b"</static/assets/index-AbCd1234.js>; rel=modulepreload; as=script; crossorigin=anonymous"
+        in asgi_event["links"]
+    )
     assert b"</static/assets/vendor-55667788.css>; rel=preload; as=style" in asgi_event["links"]
 
 

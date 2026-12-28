@@ -212,6 +212,13 @@ export {
 export { createSessionStore, SessionStore, store } from "./store/index";
 export { TraceContext } from "./telemetry";
 export {
+  DEFAULT_PRELOAD_ERROR_COOLDOWN_MS,
+  DEFAULT_PRELOAD_ERROR_STORAGE_KEY,
+  installPreloadErrorRecovery,
+  type PreloadErrorRecoveryDisposer,
+  type PreloadErrorRecoveryOptions,
+} from "./vite/preload_recovery";
+export {
   WASM_MAGIC_BYTES,
   WASMClient,
   type WASMClientOptions,

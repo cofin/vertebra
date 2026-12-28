@@ -407,3 +407,71 @@ def test_doctor_with_app_checks_mcp_and_bots_and_enforces_strict(
     assert strict_fail.exit_code == 1
     strict_payload = decode_json(strict_fail.output.encode("utf-8"))
     assert strict_payload["ok"] is False
+
+
+def test_doctor_checks_configured_tauri_conf_path_scheme_host_and_port(tmp_path: Path) -> None:
+    """FrontendDoctor validates custom conf_path, scheme, host (including localhost), and port."""
+    desktop_dir = tmp_path / "desktop"
+    desktop_dir.mkdir()
+    conf_file = desktop_dir / "app-tauri.conf.json"
+    (tmp_path / "pyproject.toml").write_text(
+        (
+            '[project]\nname = "custom-tauri"\n\n'
+            "[tool.vertebra.tauri]\n"
+            'conf_path = "desktop/app-tauri.conf.json"\n'
+            'frontend_dist = "desktop-dist"\n'
+            'dev_scheme = "https"\n'
+            'dev_host = "127.0.0.1"\n'
+            "dev_port = 8443\n"
+        ),
+        encoding="utf-8",
+    )
+    conf_file.write_text(
+        encode_json({"build": {"frontendDist": "../desktop-dist", "devUrl": "https://localhost:8443"}}),
+        encoding="utf-8",
+    )
+    good = FrontendDoctor(tmp_path).run()
+    assert good.ok is True
+    assert good.issues == ()
+
+    conf_file.write_text(
+        encode_json({"build": {"frontendDist": "../desktop-dist", "devUrl": "http://127.0.0.1:5173"}}),
+        encoding="utf-8",
+    )
+    public_dir = tmp_path / "public"
+    public_dir.mkdir()
+    (public_dir / "app-tauri.conf.json").write_text("{}", encoding="utf-8")
+
+    bad = FrontendDoctor(tmp_path).run()
+    assert bad.ok is False
+    tauri_issues = [item for item in bad.issues if item.check == "tauri_target"]
+    assert len(tauri_issues) == 1
+    assert "desktop/app-tauri.conf.json" in tauri_issues[0].fix_hint
+    assert "https://127.0.0.1:8443" in tauri_issues[0].fix_hint
+    assert any(
+        item.check == "protected_metadata_exposure" and "app-tauri.conf.json" in item.message for item in bad.issues
+    )
+
+
+def test_doctor_lockfile_alignment_searches_hoisted_workspace_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FrontendDoctor detects hoisted workspace lockfiles and flags nested + root lockfile conflicts."""
+    root = tmp_path / "workspace"
+    app_dir = root / "apps" / "api"
+    app_dir.mkdir(parents=True)
+    (root / "pnpm-workspace.yaml").write_text("packages:\n  - apps/*\n", encoding="utf-8")
+    (root / "pnpm-lock.yaml").write_text("", encoding="utf-8")
+    monkeypatch.setattr("vertebra.cli.doctor.shutil.which", lambda _name: None)
+
+    report = FrontendDoctor(app_dir).run()
+    checks = [(item.check, item.severity) for item in report.issues]
+    assert ("lockfile_runtime_alignment", "error") in checks
+    assert any("pnpm" in item.message for item in report.issues if item.check == "lockfile_runtime_alignment")
+
+    (app_dir / "bun.lock").write_text("", encoding="utf-8")
+    conflict = FrontendDoctor(app_dir).run()
+    conflict_checks = [(item.check, item.severity) for item in conflict.issues]
+    assert ("lockfile_runtime_alignment", "warning") in conflict_checks
+    assert ("lockfile_runtime_alignment", "error") in conflict_checks

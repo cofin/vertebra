@@ -6,7 +6,7 @@ import inspect
 import re
 import types
 import typing
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -142,6 +142,10 @@ class RouteMetadata(msgspec.Struct, frozen=True):
     """Whether ``operation_id`` came from an explicit route name or ``opt['vertebra_route']``."""
     component: str | None = None
     """Optional Inertia page component name declared via ``opt['component']`` or ``opt['page']``."""
+    codegen_opt_in: bool = False
+    """Whether route options explicitly opted into codegen via ``vertebra_route`` or ``type_gen=True``."""
+    media_type: str | None = None
+    """Optional response media type declared by the route or handler."""
 
 
 class RouteCollector:
@@ -233,15 +237,16 @@ class RouteCollector:
         return result
 
     def _collect_vertebra(self, app: Vertebra, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
-        selected_routes: list[tuple[Route, bool, str | None]] = []
+        selected_routes: list[tuple[Route, bool, str | None, bool]] = []
         for route in (*app.routes, *app.websocket_routes):
             if _is_type_gen_disabled(route.opt):
                 continue
             is_schema_hidden = (not route.include_in_schema) or bool(route.opt.get("exclude_from_schema"))
             opt_name = _extract_opt_route_name(route.opt)
-            if is_schema_hidden and not opt_name:
+            opted_in = _is_type_gen_opted_in(route.opt)
+            if is_schema_hidden and not opted_in:
                 continue
-            selected_routes.append((route, not is_schema_hidden, opt_name))
+            selected_routes.append((route, not is_schema_hidden, opt_name, opted_in))
         collected: list[RouteMetadata] = [
             self._from_route(
                 route,
@@ -250,8 +255,9 @@ class RouteCollector:
                 allocator=allocator,
                 include_in_schema=include_in_schema,
                 opt_name=opt_name,
+                codegen_opt_in=opted_in,
             )
-            for route, include_in_schema, opt_name in selected_routes
+            for route, include_in_schema, opt_name, opted_in in selected_routes
         ]
         ws_routes = getattr(app, "ws_routes", None) or getattr(app, "_ws_routes", None) or ()
         for ws_route in ws_routes:
@@ -259,9 +265,10 @@ class RouteCollector:
             if _is_type_gen_disabled(opt):
                 continue
             ws_include = getattr(ws_route, "include_in_schema", True)
-            is_schema_hidden = (not ws_include) or (isinstance(opt, dict) and bool(opt.get("exclude_from_schema")))
+            is_schema_hidden = (not ws_include) or (isinstance(opt, Mapping) and bool(opt.get("exclude_from_schema")))
             opt_name = _extract_opt_route_name(opt)
-            if is_schema_hidden and not opt_name:
+            opted_in = _is_type_gen_opted_in(opt)
+            if is_schema_hidden and not opted_in:
                 continue
             handler = getattr(ws_route, "handler", ws_route)
             handler_name = getattr(handler, "__name__", getattr(handler, "__qualname__", "ws_handler"))
@@ -269,7 +276,7 @@ class RouteCollector:
                 continue
             path = getattr(ws_route, "path", "/ws")
             ws_name = getattr(ws_route, "name", None)
-            preferred_name = opt_name if is_schema_hidden else (opt_name or ws_name)
+            preferred_name = opt_name or ws_name
             collected.append(
                 self._from_websocket_handler(
                     path,
@@ -278,6 +285,7 @@ class RouteCollector:
                     preferred_name=preferred_name,
                     include_in_schema=not is_schema_hidden,
                     explicit_name=bool(preferred_name),
+                    codegen_opt_in=opted_in,
                 )
             )
         return collected
@@ -292,20 +300,31 @@ class RouteCollector:
                 handler_obj = getattr(route, "route_handler", None)
                 fn = getattr(handler_obj, "fn", handler_obj)
                 fn_name = getattr(fn, "__name__", getattr(handler_obj, "name", "ws_handler"))
-                opt = getattr(handler_obj, "opt", {}) or {}
+                opt = getattr(handler_obj, "opt", None)
+                opt_map: Mapping[str, Any] = opt if isinstance(opt, Mapping) else {}
+                include_in_schema = bool(getattr(handler_obj, "include_in_schema", True))
+                is_schema_hidden = (not include_in_schema) or bool(opt_map.get("exclude_from_schema"))
+                opted_in = _is_type_gen_opted_in(opt_map)
                 if (
                     fn_name in _INTERNAL_WS_HANDLER_NAMES
-                    or _is_type_gen_disabled(opt)
-                    or opt.get("exclude_from_schema")
-                    or opt.get("_internal_ws")
+                    or _is_type_gen_disabled(opt_map)
+                    or opt_map.get("_internal_ws")
+                    or (is_schema_hidden and not opted_in)
                 ):
                     continue
+                raw_name = getattr(handler_obj, "name", None)
+                explicit_handler_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else None
+                opt_name = _extract_opt_route_name(opt_map)
+                preferred_name = opt_name or explicit_handler_name
                 collected.append(
                     self._from_websocket_handler(
                         route_path,
                         fn,
                         allocator=allocator,
-                        preferred_name=getattr(handler_obj, "name", None),
+                        preferred_name=preferred_name,
+                        include_in_schema=not is_schema_hidden,
+                        explicit_name=bool(preferred_name),
+                        codegen_opt_in=opted_in,
                     )
                 )
                 continue
@@ -317,21 +336,46 @@ class RouteCollector:
                     if method_str == "HEAD":
                         continue
                     handler_opt = getattr(handler_obj, "opt", None)
-                    if _is_type_gen_disabled(handler_opt):
+                    opt_map = handler_opt if isinstance(handler_opt, Mapping) else {}
+                    include_in_schema = bool(getattr(handler_obj, "include_in_schema", True))
+                    is_schema_hidden = (not include_in_schema) or bool(opt_map.get("exclude_from_schema"))
+                    opted_in = _is_type_gen_opted_in(opt_map)
+                    if _is_type_gen_disabled(opt_map) or (is_schema_hidden and not opted_in):
                         continue
+                    raw_name = getattr(handler_obj, "name", None)
+                    explicit_handler_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else None
+                    opt_name = _extract_opt_route_name(opt_map)
+                    explicit_id = opt_name or explicit_handler_name
                     fn = getattr(handler_obj, "fn", handler_obj)
                     if method_str == "WEBSOCKET":
                         fn_name = getattr(fn, "__name__", "ws_handler")
-                        if fn_name in _INTERNAL_WS_HANDLER_NAMES:
+                        if fn_name in _INTERNAL_WS_HANDLER_NAMES or opt_map.get("_internal_ws"):
                             continue
-                        collected.append(self._from_websocket_handler(route_path, fn, allocator=allocator))
+                        collected.append(
+                            self._from_websocket_handler(
+                                route_path,
+                                fn,
+                                allocator=allocator,
+                                preferred_name=explicit_id,
+                                include_in_schema=not is_schema_hidden,
+                                explicit_name=bool(explicit_id),
+                                codegen_opt_in=opted_in,
+                            )
+                        )
                     else:
+                        raw_media = getattr(handler_obj, "media_type", None)
+                        media_val = getattr(raw_media, "value", raw_media) if raw_media is not None else None
+                        media_type = str(media_val) if media_val is not None else None
                         collected.append(
                             self._from_generic_http_handler(
                                 method_str,
                                 route_path,
                                 fn,
-                                component=_extract_opt_component(handler_opt),
+                                component=_extract_opt_component(opt_map),
+                                explicit_id=explicit_id,
+                                include_in_schema=not is_schema_hidden,
+                                codegen_opt_in=opted_in,
+                                media_type=media_type,
                             )
                         )
         return collected
@@ -426,15 +470,19 @@ class RouteCollector:
         allocator: ChannelKeyAllocator | None = None,
         include_in_schema: bool | None = None,
         opt_name: str | None = None,
+        codegen_opt_in: bool | None = None,
     ) -> RouteMetadata:
         resolved_opt_name = opt_name if opt_name is not None else _extract_opt_route_name(route.opt)
+        resolved_opt_in = _is_type_gen_opted_in(route.opt) if codegen_opt_in is None else codegen_opt_in
         is_schema_hidden = (
             (not route.include_in_schema) or bool(route.opt.get("exclude_from_schema"))
             if include_in_schema is None
             else not include_in_schema
         )
         if route.method.upper() in ("WS", "WEBSOCKET"):
-            preferred_name = resolved_opt_name if is_schema_hidden else (resolved_opt_name or route.name)
+            preferred_name = (
+                resolved_opt_name if (is_schema_hidden and not resolved_opt_in) else (resolved_opt_name or route.name)
+            )
             return self._from_websocket_handler(
                 route.path,
                 route.handler,
@@ -449,6 +497,7 @@ class RouteCollector:
                     di_plugins=di_plugins,
                     extra_seed_types=(WebSocket, WebSocketConnectAuthorization),
                 ),
+                codegen_opt_in=resolved_opt_in,
             )
         handler = route.handler
         params, return_type = self._extractor.extract(handler)
@@ -459,7 +508,9 @@ class RouteCollector:
         handler_name = getattr(handler, "__name__", getattr(handler, "__qualname__", "handler"))
         source_file = self._safe_source_file(handler)
 
-        explicit_id = resolved_opt_name if is_schema_hidden else (resolved_opt_name or route.name)
+        explicit_id = (
+            resolved_opt_name if (is_schema_hidden and not resolved_opt_in) else (resolved_opt_name or route.name)
+        )
         operation_id = explicit_id or self._operation_id(route.method, route.path)
 
         return RouteMetadata(
@@ -475,6 +526,8 @@ class RouteCollector:
             include_in_schema=not is_schema_hidden,
             explicit_name=bool(explicit_id),
             component=_extract_opt_component(route.opt),
+            codegen_opt_in=resolved_opt_in,
+            media_type=route.media_type,
         )
 
     def _from_generic_http_handler(
@@ -485,6 +538,9 @@ class RouteCollector:
         *,
         component: str | None = None,
         explicit_id: str | None = None,
+        include_in_schema: bool = True,
+        codegen_opt_in: bool = False,
+        media_type: str | None = None,
     ) -> RouteMetadata:
         params, return_type = self._extractor.extract(handler)
         excluded_names: set[str] = {"request", "req", "self", "cls", "_controller_self", "socket", "ws", "websocket"}
@@ -501,8 +557,11 @@ class RouteCollector:
             method=method.upper(),
             handler_name=handler_name,
             protocol="http",
+            include_in_schema=include_in_schema,
             explicit_name=bool(explicit_id),
             component=component,
+            codegen_opt_in=codegen_opt_in,
+            media_type=media_type,
         )
 
     def _from_websocket_handler(
@@ -516,6 +575,7 @@ class RouteCollector:
         explicit_name: bool = False,
         options: WebSocketRouteOptions | None = None,
         injected_names: frozenset[str] = frozenset(),
+        codegen_opt_in: bool = False,
     ) -> RouteMetadata:
         params, return_type = self._extractor.extract(handler)
         excluded_names = {"request", "req", "self", "cls", "_controller_self", "socket", "ws", "websocket"}
@@ -569,6 +629,7 @@ class RouteCollector:
             send_schema=send_schema,
             include_in_schema=include_in_schema,
             explicit_name=explicit_name,
+            codegen_opt_in=codegen_opt_in,
         )
 
     @staticmethod
@@ -918,7 +979,7 @@ def _is_external_framework_seed(annotation: Any) -> bool:
 
 def _extract_opt_route_name(opt: Any) -> str | None:
     """Return a non-blank explicit route name from ``opt['vertebra_route']``, or None."""
-    if not isinstance(opt, dict):
+    if not isinstance(opt, Mapping):
         return None
     raw = opt.get("vertebra_route")
     if isinstance(raw, str) and raw.strip():
@@ -928,7 +989,7 @@ def _extract_opt_route_name(opt: Any) -> str | None:
 
 def _extract_opt_component(opt: Any) -> str | None:
     """Return a non-blank Inertia component name from ``opt['component']`` or ``opt['page']``."""
-    if not isinstance(opt, dict):
+    if not isinstance(opt, Mapping):
         return None
     raw = opt.get("component") or opt.get("page")
     if isinstance(raw, str) and raw.strip():
@@ -938,7 +999,14 @@ def _extract_opt_component(opt: Any) -> str | None:
 
 def _is_type_gen_disabled(opt: Any) -> bool:
     """Return True when route options explicitly set ``opt['type_gen'] = False``."""
-    return isinstance(opt, dict) and opt.get("type_gen") is False
+    return isinstance(opt, Mapping) and opt.get("type_gen") is False
+
+
+def _is_type_gen_opted_in(opt: Any) -> bool:
+    """Return True when route options explicitly opt into codegen via ``vertebra_route`` or ``type_gen=True``."""
+    if not isinstance(opt, Mapping):
+        return False
+    return bool(_extract_opt_route_name(opt)) or opt.get("type_gen") is True
 
 
 def _matches_pattern(candidate: str, pattern: str) -> bool:

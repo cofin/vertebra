@@ -25,7 +25,7 @@ from vertebra.build import (
     validate_tauri_dev_url,
 )
 from vertebra.build._vite import DevServerProcess, run_vite_build
-from vertebra.build.executor import build_node_path_env
+from vertebra.build.executor import build_node_path_env, find_node_modules_dirs, find_workspace_search_dirs
 from vertebra.utils.serializers import decode_json, encode_json
 
 
@@ -80,6 +80,9 @@ def test_validate_tauri_dev_url_accepts_valid_and_rejects_unsafe_urls() -> None:
     """Verify validate_tauri_dev_url enforces scheme, host, port, root path, and concrete bind IP."""
     assert validate_tauri_dev_url("http://127.0.0.1:5173") == "http://127.0.0.1:5173"
     assert validate_tauri_dev_url("http://127.0.0.1:5173/") == "http://127.0.0.1:5173"
+    assert validate_tauri_dev_url("http://localhost:5173", host="127.0.0.1") == "http://localhost:5173"
+    assert validate_tauri_dev_url("http://127.0.0.1:5173", host="localhost") == "http://127.0.0.1:5173"
+    assert validate_tauri_dev_url("http://localhost:5173", host="::1") == "http://localhost:5173"
     assert validate_tauri_dev_url("https://[::1]:8443", scheme="https", host="::1", port=8443) == "https://[::1]:8443"
 
     for bad_url, kwargs in (
@@ -92,7 +95,7 @@ def test_validate_tauri_dev_url_accepts_valid_and_rejects_unsafe_urls() -> None:
         ("http://127.0.0.1:5173\\evil", {}),
         (" http://127.0.0.1:5173", {}),
         ("https://127.0.0.1:5173", {"scheme": "http"}),
-        ("http://localhost:5173", {"host": "127.0.0.1"}),
+        ("http://evil.example.com:5173", {"host": "127.0.0.1"}),
         ("http://127.0.0.1:3000", {"port": 5173}),
     ):
         with pytest.raises(ValueError):
@@ -664,3 +667,55 @@ def test_vite_runners_propagate_node_path_and_runtime_env(
     finally:
         dev_server.stop()
     assert os.environ.get("NODE_PATH") == caller_extra
+
+
+@pytest.mark.parametrize(
+    ("marker_kind", "lockfile", "expected_manager"),
+    [
+        ("git", "bun.lock", "bun"),
+        ("pnpm_workspace", "pnpm-lock.yaml", "pnpm"),
+        ("pkg_workspaces", "yarn.lock", "yarn"),
+    ],
+)
+def test_workspace_hoisted_lookup_for_lockfiles_bins_and_node_path(
+    tmp_path: Path,
+    marker_kind: str,
+    lockfile: str,
+    expected_manager: str,
+) -> None:
+    """Hoisted workspace roots supply lockfiles, node_modules/.bin, and NODE_PATH without leaking outside."""
+    root = tmp_path / "monorepo"
+    app_dir = root / "apps" / "web"
+    app_dir.mkdir(parents=True)
+
+    if marker_kind == "git":
+        (root / ".git").mkdir()
+    elif marker_kind == "pnpm_workspace":
+        (root / "pnpm-workspace.yaml").write_text("packages:\n  - apps/*\n", encoding="utf-8")
+    else:
+        (root / "package.json").write_text(encode_json({"workspaces": ["apps/*"]}), encoding="utf-8")
+
+    (root / lockfile).write_text("", encoding="utf-8")
+    hoisted_nm = root / "node_modules"
+    hoisted_bin = hoisted_nm / ".bin"
+    hoisted_bin.mkdir(parents=True)
+    hoisted_vite = hoisted_bin / "vite"
+    hoisted_vite.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hoisted_vite.chmod(0o755)
+    local_nm = app_dir / "node_modules"
+    local_nm.mkdir()
+
+    assert find_workspace_search_dirs(app_dir) == (app_dir.resolve(), (root / "apps").resolve(), root.resolve())
+    assert find_node_modules_dirs(app_dir) == (local_nm.resolve(), hoisted_nm.resolve())
+    assert detect_package_manager(app_dir) == expected_manager
+    assert resolve_local_bin(app_dir, "vite") == hoisted_vite.resolve()
+
+    env = build_node_path_env(app_dir, base_env={"NODE_PATH": "/caller/nm"})
+    assert env is not None
+    assert env["NODE_PATH"].split(os.pathsep) == [str(local_nm.resolve()), str(hoisted_nm.resolve()), "/caller/nm"]
+
+    isolated_parent = tmp_path / "isolated"
+    isolated_child = isolated_parent / "sub"
+    isolated_child.mkdir(parents=True)
+    (isolated_parent / "bun.lock").write_text("", encoding="utf-8")
+    assert find_workspace_search_dirs(isolated_child) == (isolated_child.resolve(),)

@@ -17,6 +17,8 @@ __all__ = (
     "build_node_path_env",
     "build_vite_argv",
     "detect_package_manager",
+    "find_node_modules_dirs",
+    "find_workspace_search_dirs",
     "resolve_local_bin",
 )
 
@@ -41,6 +43,56 @@ _MANAGER_BINARIES: tuple[tuple[PackageManager, tuple[str, ...]], ...] = (
     ("deno", ("deno",)),
     ("npm", ("npx", "npm")),
 )
+_MAX_WORKSPACE_ANCESTORS: int = 8
+_VCS_ROOT_MARKERS: tuple[str, ...] = (".git", ".hg", ".jj", ".svn")
+_WORKSPACE_ROOT_MARKERS: tuple[str, ...] = (
+    "pnpm-workspace.yaml",
+    "turbo.json",
+    "nx.json",
+    "lerna.json",
+    "rush.json",
+)
+
+
+def find_workspace_search_dirs(
+    start_dir: Path,
+    *,
+    max_depth: int = _MAX_WORKSPACE_ANCESTORS,
+) -> tuple[Path, ...]:
+    """Return directories from *start_dir* upward through its nearest workspace or VCS root.
+
+    Stops inclusively at the nearest ancestor containing a workspace manifest or VCS marker.
+    When no workspace or VCS boundary exists within *max_depth* levels, returns only the
+    resolved *start_dir* so lookups never leak outside standalone directories.
+    """
+    resolved = start_dir.resolve()
+    if max_depth <= 0 or _is_workspace_or_vcs_root(resolved):
+        return (resolved,)
+
+    chain: list[Path] = [resolved]
+    cursor = resolved
+    for _ in range(max_depth):
+        parent = cursor.parent
+        if parent == cursor:
+            break
+        chain.append(parent)
+        if _is_workspace_or_vcs_root(parent):
+            return tuple(chain)
+        cursor = parent
+    return (resolved,)
+
+
+def find_node_modules_dirs(
+    start_dir: Path,
+    *,
+    max_depth: int = _MAX_WORKSPACE_ANCESTORS,
+) -> tuple[Path, ...]:
+    """Return existing ``node_modules`` directories ordered from *start_dir* up to the workspace root."""
+    return tuple(
+        node_modules
+        for directory in find_workspace_search_dirs(start_dir, max_depth=max_depth)
+        if (node_modules := directory / "node_modules").is_dir()
+    )
 
 
 def detect_package_manager(
@@ -80,21 +132,21 @@ def detect_package_manager(
 
 
 def resolve_local_bin(project_dir: Path, command: str) -> Path | None:
-    """Resolve an executable from ``<project_dir>/node_modules/.bin/<command>`` if present."""
+    """Resolve an executable from ``node_modules/.bin/<command>`` across workspace ancestor directories."""
     clean = command.strip()
     if not clean or "/" in clean or "\\" in clean or ".." in clean:
         return None
 
     frontend_dir = _resolve_frontend_dir(project_dir)
-    bin_dir = frontend_dir / "node_modules" / ".bin"
-    if not bin_dir.is_dir():
-        return None
-
     suffixes: tuple[str, ...] = (".cmd", ".exe", ".bat", ".ps1", "") if sys.platform == "win32" else ("",)
-    for suffix in suffixes:
-        candidate = bin_dir / f"{clean}{suffix}"
-        if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
-            return candidate
+    for directory in find_workspace_search_dirs(frontend_dir):
+        bin_dir = directory / "node_modules" / ".bin"
+        if not bin_dir.is_dir():
+            continue
+        for suffix in suffixes:
+            candidate = bin_dir / f"{clean}{suffix}"
+            if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
+                return candidate
     return None
 
 
@@ -216,15 +268,16 @@ def build_node_path_env(
         and ``extra_env`` is ``None``.
     """
     resolved_root = _resolve_frontend_dir(frontend_root)
-    node_modules = resolved_root / "node_modules"
-    has_node_modules = node_modules.is_dir()
+    node_modules_dirs = find_node_modules_dirs(resolved_root)
+    has_node_modules = bool(node_modules_dirs)
     if not has_node_modules and extra_env is None:
         return None
     env = dict(base_env if base_env is not None else os.environ)
     if has_node_modules:
-        node_modules_str = str(node_modules)
-        existing = [item for item in env.get("NODE_PATH", "").split(os.pathsep) if item and item != node_modules_str]
-        env["NODE_PATH"] = os.pathsep.join([node_modules_str, *existing])
+        new_entries = [str(node_modules) for node_modules in node_modules_dirs]
+        new_set = set(new_entries)
+        existing = [item for item in env.get("NODE_PATH", "").split(os.pathsep) if item and item not in new_set]
+        env["NODE_PATH"] = os.pathsep.join([*new_entries, *existing])
     if extra_env is not None:
         env.update(extra_env)
     return env
@@ -238,32 +291,61 @@ def _resolve_frontend_dir(project_dir: Path) -> Path:
     return root
 
 
-def _detect_from_project_files(project_dir: Path) -> PackageManager | None:
-    """Detect package manager strictly from lockfiles or ``package.json`` ``packageManager``."""
-    for filename, manager in LOCKFILE_PRIORITY:
-        if (project_dir / filename).is_file():
-            return manager
-
-    package_json = project_dir / "package.json"
+def _is_workspace_or_vcs_root(directory: Path) -> bool:
+    """Return True when *directory* contains a VCS root marker or JS workspace root manifest."""
+    if any((directory / marker).exists() for marker in _VCS_ROOT_MARKERS):
+        return True
+    if any((directory / marker).is_file() for marker in _WORKSPACE_ROOT_MARKERS):
+        return True
+    package_json = directory / "package.json"
     if package_json.is_file():
         try:
             raw = decode_json(package_json.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return None
+            return False
         if isinstance(raw, dict):
-            field = raw.get("packageManager")
-            if isinstance(field, str):
-                name = field.split("@", 1)[0].strip().lower()
-                if name == "bun":
-                    return "bun"
-                if name == "pnpm":
-                    return "pnpm"
-                if name == "yarn":
-                    return "yarn"
-                if name == "deno":
-                    return "deno"
-                if name == "npm":
-                    return "npm"
+            workspaces = raw.get("workspaces")
+            if isinstance(workspaces, list) and workspaces:
+                return True
+            if isinstance(workspaces, dict) and isinstance(workspaces.get("packages"), list):
+                return True
+    return False
+
+
+def _read_package_manager_field(package_json: Path) -> PackageManager | None:
+    """Parse the ``packageManager`` field from *package_json* when present and supported."""
+    if not package_json.is_file():
+        return None
+    try:
+        raw = decode_json(package_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(raw, dict):
+        field = raw.get("packageManager")
+        if isinstance(field, str):
+            name = field.split("@", 1)[0].strip().lower()
+            if name == "bun":
+                return "bun"
+            if name == "pnpm":
+                return "pnpm"
+            if name == "yarn":
+                return "yarn"
+            if name == "deno":
+                return "deno"
+            if name == "npm":
+                return "npm"
+    return None
+
+
+def _detect_from_project_files(project_dir: Path) -> PackageManager | None:
+    """Detect package manager from lockfiles or ``package.json`` ``packageManager`` up to the workspace root."""
+    for directory in find_workspace_search_dirs(project_dir):
+        for filename, manager in LOCKFILE_PRIORITY:
+            if (directory / filename).is_file():
+                return manager
+        declared = _read_package_manager_field(directory / "package.json")
+        if declared is not None:
+            return declared
     return None
 
 

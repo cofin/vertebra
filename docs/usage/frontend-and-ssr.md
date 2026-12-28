@@ -192,18 +192,18 @@ app = Vertebra(
 A request for an existing file serves that file. An unmatched request falls
 back to `index.html` only when it is a browser navigation: the last path
 segment has no extension, and the request sends `Accept: text/html` or
-`Sec-Fetch-Dest: document`. JSON clients get the app's normal 404. Requests
-under an excluded prefix never fall back, so `GET /api/missing` from a browser
-returns the API's 404. With `ProblemDetailsPlugin`, that 404 is
-`application/problem+json`. `exclude_prefixes` defaults to `()`. The example
-lists the recommended prefixes for an app that also serves an API, WebSockets,
-live state, agents, or well-known files. Prefixes match at path-segment
-boundaries, so `/api` excludes `/api/users` but not `/apiary`.
+`Sec-Fetch-Dest: document`. Root `/` follows RFC 9110 `Accept` specificity
+(`text/html` > `text/*` > `*/*`), returning 404 for `Accept: application/json`,
+and SPA HTML responses emit `Vary: Accept`. Requests under an excluded prefix
+never fall back (`GET /api/missing` returns 404, or `application/problem+json`
+with `ProblemDetailsPlugin`). `exclude_prefixes` defaults to `()` and matches
+at path-segment boundaries (`/api` excludes `/api/users`, not `/apiary`).
 
 To render the HTML shell from a build manifest instead of a disk
-`index.html`, pass `manifest`. The plugin injects the entry's script and
-stylesheet tags, stamps a CSP nonce on them, and sends the entry's preloads as
-a `Link` header for `103 Early Hints`:
+`index.html`, pass `manifest`. The plugin injects script and stylesheet tags
+with a CSP nonce, aligns `crossorigin` on tags and `Link` preload headers
+(`103 Early Hints`), and injects `vite:preloadError` reload recovery when
+`preload_error_recovery=True`:
 
 ```python
 from vertebra import Vertebra

@@ -552,7 +552,7 @@ def test_schema_asyncapi_modes(
     use_state_builder: bool,
     expected_channel: str | None,
 ) -> None:
-    """Verify ``vtb schema --type asyncapi`` with plugin, state builder, and empty 3.0.0 skeleton."""
+    """Verify ``vtb schema --type asyncapi`` with plugin, state builder, and empty 3.1.0 skeleton."""
     app = _build_sample_app(with_openapi=False, with_asyncapi=with_plugin)
     if use_state_builder:
         builder = AsyncAPISpecBuilder()
@@ -564,7 +564,7 @@ def test_schema_asyncapi_modes(
     assert result.exit_code == 0, result.output
 
     doc = json.loads(result.output)
-    assert doc["asyncapi"] == "3.0.0"
+    assert doc["asyncapi"] == "3.1.0"
     if expected_channel is not None:
         assert expected_channel in doc["channels"]
     else:

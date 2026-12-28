@@ -226,7 +226,7 @@ def validate_tauri_dev_url(
     if _is_unspecified_host(actual_host_norm):
         msg = f"Tauri devUrl host must not be an unspecified address: {actual_host!r}"
         raise ValueError(msg)
-    if actual_host_norm != expected_host:
+    if not _hosts_match(actual_host_norm, expected_host):
         msg = f"Tauri devUrl host {actual_host!r} does not match expected {host!r}"
         raise ValueError(msg)
 
@@ -394,6 +394,23 @@ def _normalize_host(raw_host: str) -> str:
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1]
     return cleaned
+
+
+def _is_loopback_ip(host: str) -> bool:
+    """Return True when *host* parses as a loopback IPv4 or IPv6 literal such as ``127.0.0.1`` or ``::1``."""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _hosts_match(actual: str, expected: str) -> bool:
+    """Return True when normalized hosts are equal or pair ``localhost`` with a loopback IP address."""
+    if actual == expected:
+        return True
+    if actual == "localhost" and _is_loopback_ip(expected):
+        return True
+    return expected == "localhost" and _is_loopback_ip(actual)
 
 
 def _is_unspecified_host(host: str) -> bool:

@@ -712,3 +712,77 @@ def test_extract_static_mounts_propagates_allow_symlinks_and_bare_handler(
     mounts = _extract_static_mounts(app)
     assert len(mounts) == 1
     assert mounts[0].follow_symlinks is expected_follow
+
+
+@pytest.mark.parametrize("scope_mode", ["http", "websocket_only", "define_middleware"])
+def test_asgi_middleware_guards_compression_cors_and_static_offload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scope_mode: str,
+) -> None:
+    """HTTP app middleware (including ASGIMiddleware) prevents offload from bypassing it."""
+    from litestar.enums import ScopeType
+    from litestar.middleware import ASGIMiddleware, DefineMiddleware
+
+    from vertebra.extensions.litestar.plugin import VertebraPlugin
+
+    class _HttpGuardMiddleware(ASGIMiddleware):
+        scopes = (ScopeType.HTTP,)
+
+        async def handle(self, scope: Any, receive: Any, send: Any, next_app: Any) -> None:
+            _ = scope
+            await next_app(scope, receive, send)
+
+    class _WsOnlyMiddleware(ASGIMiddleware):
+        scopes = (ScopeType.WEBSOCKET,)
+
+        async def handle(self, scope: Any, receive: Any, send: Any, next_app: Any) -> None:
+            _ = scope
+            await next_app(scope, receive, send)
+
+    class _RawFactoryMiddleware:
+        def __init__(self, app: Any) -> None:
+            self.app = app
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            await self.app(scope, receive, send)
+
+    assets_dir = tmp_path / "static"
+    assets_dir.mkdir()
+    (assets_dir / "file.txt").write_text("hi", encoding="utf-8")
+
+    @get("/data", sync_to_thread=False)
+    def data_route() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    mw: Any
+    if scope_mode == "http":
+        mw = _HttpGuardMiddleware()
+    elif scope_mode == "websocket_only":
+        mw = _WsOnlyMiddleware()
+    else:
+        mw = DefineMiddleware(_RawFactoryMiddleware)
+
+    monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "1")
+    plugin = VertebraPlugin()
+    app = Litestar(
+        route_handlers=[data_route, create_static_files_router(path="/static", directories=[assets_dir])],
+        compression_config=CompressionConfig(backend="gzip", minimum_size=128),
+        cors_config=CORSConfig(allow_origins=["https://app.example.com"]),
+        middleware=[mw],
+        plugins=[plugin],
+    )
+
+    plan = offload_middlewares(app)
+    if scope_mode == "websocket_only":
+        assert plan.compression is not None
+        assert plan.cors is not None
+        assert len(plan.static_mounts) == 1
+        assert app.compression_config is None
+        assert app.cors_config is None
+    else:
+        assert plan.compression is None
+        assert plan.cors is None
+        assert plan.static_mounts == ()
+        assert app.compression_config is not None
+        assert app.cors_config is not None

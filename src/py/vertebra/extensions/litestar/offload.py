@@ -58,24 +58,27 @@ def offload_middlewares(
     enable_static = True if cfg is None else cfg.offload_static_files
     enable_openapi = True if cfg is None else cfg.offload_openapi
 
-    compression_spec = _extract_compression_config(app) if enable_compression else None
+    blocked_by_middleware = _has_app_blocking_middleware(app)
+    compression_spec = _extract_compression_config(app) if enable_compression and not blocked_by_middleware else None
     should_rebuild = False
     if (
         strip_python_middleware
         and enable_compression
         and compression_spec is not None
+        and not blocked_by_middleware
         and not getattr(app, "before_send", None)
         and getattr(app, "compression_config", None) is not None
     ):
         app.compression_config = None
         should_rebuild = True
 
-    cors_spec = _extract_cors_config(app) if enable_cors else None
+    cors_spec = _extract_cors_config(app) if enable_cors and not blocked_by_middleware else None
     if (
         strip_python_middleware
         and enable_cors
         and cors_spec is not None
         and is_rust_offload_active()
+        and not blocked_by_middleware
         and not getattr(app, "before_send", None)
         and getattr(app, "cors_config", None) is not None
     ):
@@ -83,7 +86,7 @@ def offload_middlewares(
         should_rebuild = True
     if should_rebuild:
         _rebuild_litestar_routing_trie(app)
-    static_mounts = _extract_static_mounts(app) if enable_static else ()
+    static_mounts = _extract_static_mounts(app) if enable_static and not blocked_by_middleware else ()
     openapi_spec = _extract_openapi_schema_payload(app) if enable_openapi else None
     return OffloadPlan(
         compression=compression_spec,
@@ -309,8 +312,37 @@ def _extract_closure_dict(fn: Any) -> dict[str, Any]:
     return result
 
 
+def _middleware_targets_http(middleware: Any) -> bool:
+    """Return True unless a middleware explicitly restricts ``scopes`` to non-HTTP traffic."""
+    target = getattr(middleware, "middleware", middleware)
+    scopes = getattr(target, "scopes", None)
+    if scopes is None:
+        return True
+    try:
+        scope_items = tuple(scopes)
+    except TypeError:
+        return True
+    if not scope_items:
+        return False
+    return any(str(getattr(scope, "value", scope)).strip().lower() == "http" for scope in scope_items)
+
+
+def _has_app_blocking_middleware(app: Any) -> bool:
+    """Return True when app-level HTTP middleware (including ``ASGIMiddleware``) could be bypassed by offload."""
+    raw_middleware = getattr(app, "middleware", None)
+    if _is_empty_sentinel(raw_middleware) or not raw_middleware:
+        return False
+    try:
+        items = tuple(raw_middleware)
+    except TypeError:
+        return True
+    return any(_middleware_targets_http(item) for item in items)
+
+
 def _has_app_static_blocking_hooks(app: Any) -> bool:
-    """Return True when app-level request or send hooks must execute for static file requests."""
+    """Return True when app-level request, send hooks, or HTTP middleware must execute for static file requests."""
+    if _has_app_blocking_middleware(app):
+        return True
     for attr in ("before_request", "after_request", "before_send"):
         val = getattr(app, attr, None)
         if not _is_empty_sentinel(val) and bool(val):
@@ -337,7 +369,7 @@ def _extract_static_mounts(app: Any) -> tuple[StaticMountOffloadSpec, ...]:
             continue
         if (
             getattr(cfg, "guards", None)
-            or getattr(cfg, "middleware", None)
+            or any(_middleware_targets_http(mw) for mw in (getattr(cfg, "middleware", None) or ()))
             or getattr(cfg, "before_request", None)
             or getattr(cfg, "after_request", None)
         ):
@@ -363,7 +395,7 @@ def _extract_static_mounts(app: Any) -> tuple[StaticMountOffloadSpec, ...]:
             handler, _ = _unpack_route_handler_map_entry(raw_entry)
             if (
                 _get_handler_guards(handler)
-                or _get_handler_middleware(handler)
+                or any(_middleware_targets_http(mw) for mw in _get_handler_middleware(handler))
                 or (not _is_empty_sentinel(getattr(handler, "before_request", None)) and bool(handler.before_request))
                 or (not _is_empty_sentinel(getattr(handler, "after_request", None)) and bool(handler.after_request))
             ):

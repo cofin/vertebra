@@ -1,6 +1,7 @@
 """JSON Schema to TypeNode conversion and parameter marker resolution."""
 
 from typing import Any
+from urllib.parse import unquote
 
 import msgspec
 
@@ -12,6 +13,7 @@ from vertebra.build.codegen._ir import (
     NamedTypeRef,
     ObjectType,
     PrimitiveType,
+    RawType,
     TupleType,
     TypeNode,
     UnionType,
@@ -78,8 +80,8 @@ def _decode_json_pointer_token(token: str) -> str:
     return token.replace("~1", "/").replace("~0", "~")
 
 
-def _resolve_local_ref(ref: str, root: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    """Resolve a local JSON Pointer *ref* against *root* and return ``(target_schema, ref_name)``."""
+def _resolve_local_ref(ref: str, root: dict[str, Any]) -> tuple[dict[str, Any] | bool, str]:
+    """Resolve a local URI-fragment JSON Pointer *ref* against *root* per RFC 6901."""
     if not ref.startswith("#"):
         msg = f"External JSON Schema $ref is not supported: {ref!r}"
         raise ValueError(msg)
@@ -90,7 +92,7 @@ def _resolve_local_ref(ref: str, root: dict[str, Any]) -> tuple[dict[str, Any], 
         msg = f"Malformed local JSON Schema $ref: {ref!r}"
         raise ValueError(msg)
     raw_tokens = ref[2:].split("/")
-    tokens = [_decode_json_pointer_token(tok) for tok in raw_tokens]
+    tokens = [_decode_json_pointer_token(unquote(tok)) for tok in raw_tokens]
     cursor: Any = root
     for token in tokens:
         if isinstance(cursor, dict) and token in cursor:
@@ -100,8 +102,8 @@ def _resolve_local_ref(ref: str, root: dict[str, Any]) -> tuple[dict[str, Any], 
         else:
             msg = f"Unresolvable JSON Schema $ref: {ref!r}"
             raise ValueError(msg)
-    if not isinstance(cursor, dict):
-        msg = f"JSON Schema $ref {ref!r} does not resolve to a schema object"
+    if not isinstance(cursor, (dict, bool)):
+        msg = f"JSON Schema $ref {ref!r} does not resolve to a schema object or boolean schema"
         raise ValueError(msg)
     return cursor, tokens[-1]
 
@@ -189,13 +191,16 @@ def _merge_object_types(branches: list[ObjectType], *, name: str | None) -> Obje
 
 
 def json_schema_to_type_node(
-    schema: dict[str, Any],
+    schema: dict[str, Any] | bool,
     *,
     name: str | None = None,
     root: dict[str, Any] | None = None,
     _active_refs: frozenset[str] = frozenset(),
 ) -> TypeNode:
-    """Convert a JSON Schema dict into a TypeNode IR node with optional constraints."""
+    """Convert a JSON Schema dict or boolean schema into a TypeNode IR node with optional constraints."""
+    if isinstance(schema, bool):
+        return UnknownType() if schema else RawType("never")
+
     doc_root = root if root is not None else schema
 
     for unsupported in _UNSUPPORTED_SCHEMA_KEYWORDS:
@@ -230,8 +235,8 @@ def json_schema_to_type_node(
             raise ValueError(msg)
         resolved_branches: list[TypeNode] = []
         for branch in all_of:
-            if not isinstance(branch, dict):
-                msg = "JSON Schema allOf entries must be schema objects"
+            if not isinstance(branch, (dict, bool)):
+                msg = "JSON Schema allOf entries must be schema objects or booleans"
                 raise ValueError(msg)
             resolved_branches.append(json_schema_to_type_node(branch, root=doc_root, _active_refs=_active_refs))
         if "properties" in schema or "required" in schema or "additionalProperties" in schema:
@@ -270,7 +275,7 @@ def json_schema_to_type_node(
                 tuple(
                     json_schema_to_type_node(v, root=doc_root, _active_refs=_active_refs)
                     for v in variants
-                    if isinstance(v, dict)
+                    if isinstance(v, (dict, bool))
                 )
             )
 
@@ -307,27 +312,34 @@ def json_schema_to_type_node(
                 tuple(
                     json_schema_to_type_node(i, root=doc_root, _active_refs=_active_refs)
                     for i in prefix_items
-                    if isinstance(i, dict)
+                    if isinstance(i, (dict, bool))
                 )
             )
         else:
             items = schema.get("items")
-            item_node = (
-                json_schema_to_type_node(items, root=doc_root, _active_refs=_active_refs)
-                if isinstance(items, dict)
-                else UnknownType()
-            )
-            base_node = ArrayType(item_node)
+            if isinstance(items, list):
+                base_node = TupleType(
+                    tuple(
+                        json_schema_to_type_node(i, root=doc_root, _active_refs=_active_refs)
+                        for i in items
+                        if isinstance(i, (dict, bool))
+                    )
+                )
+            elif isinstance(items, (dict, bool)):
+                base_node = ArrayType(json_schema_to_type_node(items, root=doc_root, _active_refs=_active_refs))
+            else:
+                base_node = ArrayType(UnknownType())
     elif schema_type == "object" or "properties" in schema:
         props = schema.get("properties")
-        closed = schema.get("additionalProperties") is False
+        additional_props = schema.get("additionalProperties")
+        closed = additional_props is False
         if isinstance(props, dict):
             req_set = set(schema.get("required", ()))
             fields: dict[str, TypeNode] = {}
             opt_fields: set[str] = set()
             defaults: dict[str, object] = {}
             for prop_name, prop_schema in props.items():
-                if isinstance(prop_schema, dict):
+                if isinstance(prop_schema, (dict, bool)):
                     fields[prop_name] = json_schema_to_type_node(
                         prop_schema,
                         root=doc_root,
@@ -335,7 +347,7 @@ def json_schema_to_type_node(
                     )
                     if prop_name not in req_set:
                         opt_fields.add(prop_name)
-                    if "default" in prop_schema:
+                    if isinstance(prop_schema, dict) and "default" in prop_schema:
                         defaults[prop_name] = prop_schema["default"]
             base_node = ObjectType(
                 fields=fields,
@@ -344,9 +356,9 @@ def json_schema_to_type_node(
                 defaults=defaults,
                 closed=closed,
             )
-        elif isinstance(schema.get("additionalProperties"), dict):
+        elif isinstance(additional_props, dict):
             val_node = json_schema_to_type_node(
-                schema["additionalProperties"],
+                additional_props,
                 root=doc_root,
                 _active_refs=_active_refs,
             )

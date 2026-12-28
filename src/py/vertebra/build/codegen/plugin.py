@@ -91,7 +91,7 @@ class CodegenConfig(msgspec.Struct, frozen=True, gc=False):
     enable_inertia_types: bool = False
     """Emit Inertia page prop definitions (``inertia-pages.json``, ``page-props.ts``, and ``inertia.d.ts``)."""
     enable_asyncapi: bool = False
-    """Emit a normalized AsyncAPI 3.0.0 specification (``asyncapi.json``)."""
+    """Emit a normalized AsyncAPI 3.1.0 specification (``asyncapi.json``)."""
     enable_channels: bool = False
     """Emit typed AsyncAPI channel helpers (``channels.ts``)."""
     only_routes: tuple[str, ...] = ()

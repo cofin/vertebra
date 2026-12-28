@@ -1,4 +1,4 @@
-"""AsyncAPI 3.0.0 normalization, specification generation, and typed ``channels.ts`` codegen."""
+"""AsyncAPI 3.1.0 normalization, specification generation, and typed ``channels.ts`` codegen."""
 
 import copy
 import inspect
@@ -6,12 +6,13 @@ import re
 import typing
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping, Sequence
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from vertebra.build.codegen._emitter import allocate_safe_ts_identifier
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import (
     AnnotatedType,
+    PrimitiveType,
     StreamType,
     TypeNode,
     UnknownType,
@@ -30,7 +31,7 @@ __all__ = (
 
 
 class AsyncAPIGenerator:
-    """Generate normalized AsyncAPI 3.0.0 documents by merging plugin state with realtime routes."""
+    """Generate normalized AsyncAPI 3.1.0 documents by merging plugin state with realtime routes."""
 
     __slots__ = ()
 
@@ -42,7 +43,7 @@ class AsyncAPIGenerator:
         title: str = "Vertebra Realtime API",
         version: str = "1.0.0",
     ) -> dict[str, Any]:
-        """Build a normalized AsyncAPI 3.0.0 document from ``app`` plugin state and realtime ``routes``."""
+        """Build a normalized AsyncAPI 3.1.0 document from ``app`` plugin state and realtime ``routes``."""
         plugin_doc = _extract_app_asyncapi_spec(app)
         if plugin_doc is not None:
             doc = copy.deepcopy(plugin_doc)
@@ -52,7 +53,7 @@ class AsyncAPIGenerator:
                 info.setdefault("version", version)
         else:
             doc = {
-                "asyncapi": "3.0.0",
+                "asyncapi": "3.1.0",
                 "info": {"title": title, "version": version},
                 "channels": {},
                 "operations": {},
@@ -194,7 +195,7 @@ class AsyncAPIGenerator:
                 channels[ch_key] = ch_entry
                 channel_by_identity[identity] = ch_key
 
-            escaped_ch = _escape_json_pointer_token(ch_key)
+            escaped_ch = _escape_json_pointer_fragment_token(ch_key)
             for action in new_actions:
                 op_name = f"{action}_{ch_key}"
                 if op_name in operations:
@@ -206,7 +207,9 @@ class AsyncAPIGenerator:
                 operations[op_name] = {
                     "action": action,
                     "channel": {"$ref": f"#/channels/{escaped_ch}"},
-                    "messages": [{"$ref": f"#/channels/{escaped_ch}/messages/{_escape_json_pointer_token(msg_key)}"}],
+                    "messages": [
+                        {"$ref": f"#/channels/{escaped_ch}/messages/{_escape_json_pointer_fragment_token(msg_key)}"}
+                    ],
                 }
                 covered_ops[(normalized_addr, method, protocol, action)] = (
                     ch_key,
@@ -223,14 +226,14 @@ class AsyncAPIGenerator:
         title: str = "Vertebra Realtime API",
         version: str = "1.0.0",
     ) -> str:
-        """Render the normalized AsyncAPI 3.0.0 document as formatted JSON."""
+        """Render the normalized AsyncAPI 3.1.0 document as formatted JSON."""
         return format_json(self.generate(routes, app=app, title=title, version=version), indent=2)
 
 
 def normalize_asyncapi_document(document: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize AsyncAPI 3.0.0 channel keys, protocol bindings, and RFC 6901 ``$ref`` pointers."""
+    """Normalize AsyncAPI 3.1.0 channel keys, protocol bindings, and RFC 6901 ``$ref`` pointers."""
     doc: dict[str, Any] = copy.deepcopy(dict(document))
-    doc.setdefault("asyncapi", "3.0.0")
+    doc.setdefault("asyncapi", "3.1.0")
 
     raw_servers = doc.get("servers")
     if isinstance(raw_servers, Mapping):
@@ -280,7 +283,7 @@ def normalize_asyncapi_document(document: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def extract_ws_server_url(asyncapi_schema: Mapping[str, Any] | None) -> str:
-    """Extract the primary WebSocket base URL from an AsyncAPI 3.0.0 schema, or return ``""``."""
+    """Extract the primary WebSocket base URL from an AsyncAPI 3.1.0 schema, or return ``""``."""
     if not isinstance(asyncapi_schema, Mapping):
         return ""
     servers = asyncapi_schema.get("servers")
@@ -310,7 +313,7 @@ def extract_ws_server_url(asyncapi_schema: Mapping[str, Any] | None) -> str:
 
 
 def render_channels_ts(asyncapi_schema: Mapping[str, Any]) -> str:
-    """Render self-contained typed ``channels.ts`` helpers from an AsyncAPI 3.0.0 schema."""
+    """Render self-contained typed ``channels.ts`` helpers from an AsyncAPI 3.1.0 schema."""
     normalized = normalize_asyncapi_document(asyncapi_schema)
     ws_server_url = extract_ws_server_url(normalized)
     raw_channels = normalized.get("channels")
@@ -401,9 +404,51 @@ _CHANNELS_RUNTIME_TEMPLATE: tuple[str, ...] = (
     "  readonly query?: Readonly<Record<string, string | number | boolean | null | undefined>>;",
     "}",
     "",
-    "type ChannelArgs<K extends ChannelName> = [ChannelParams[K][keyof ChannelParams[K]]] extends [never]",
+    "type ChannelArgs<K extends ChannelName> = keyof ChannelParams[K] extends never",
     "  ? [params?: ChannelParams[K], options?: ChannelUrlOptions]",
     "  : [params: ChannelParams[K], options?: ChannelUrlOptions];",
+    "",
+    "export type WsChannelName = {",
+    '  [K in ChannelName]: (typeof channels)[K]["protocol"] extends "ws" ? K : never;',
+    "}[ChannelName];",
+    "",
+    "export type SseChannelName = {",
+    '  [K in ChannelName]: (typeof channels)[K]["protocol"] extends "http" ? K : never;',
+    "}[ChannelName];",
+    "",
+    "export interface ConnectWsOptions extends ChannelUrlOptions {",
+    "  readonly protocols?: string | string[];",
+    "  readonly parse?: (raw: string) => unknown;",
+    "}",
+    "",
+    "export interface TypedWebSocketHandle<K extends WsChannelName> {",
+    "  readonly url: string;",
+    "  readonly socket: WebSocket;",
+    '  send(data: ChannelMessages[K]["send"]): void;',
+    '  onMessage(listener: (message: ChannelMessages[K]["receive"], event: MessageEvent) => void): () => void;',
+    "  close(code?: number, reason?: string): void;",
+    "}",
+    "",
+    "export interface ConnectSseOptions extends ChannelUrlOptions {",
+    "  readonly withCredentials?: boolean;",
+    "  readonly event?: string;",
+    "  readonly parse?: (raw: string) => unknown;",
+    "}",
+    "",
+    "export interface TypedSseHandle<K extends SseChannelName> {",
+    "  readonly url: string;",
+    "  readonly source: EventSource;",
+    '  onMessage(listener: (message: ChannelMessages[K]["receive"], event: MessageEvent) => void): () => void;',
+    "  close(): void;",
+    "}",
+    "",
+    "type WsChannelArgs<K extends WsChannelName> = keyof ChannelParams[K] extends never",
+    "  ? [params?: ChannelParams[K], options?: ConnectWsOptions]",
+    "  : [params: ChannelParams[K], options?: ConnectWsOptions];",
+    "",
+    "type SseChannelArgs<K extends SseChannelName> = keyof ChannelParams[K] extends never",
+    "  ? [params?: ChannelParams[K], options?: ConnectSseOptions]",
+    "  : [params: ChannelParams[K], options?: ConnectSseOptions];",
     "",
     "const CHANNEL_PARAM_PATTERN = /\\{(\\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\\}|<([A-Za-z0-9_]+:)?([A-Za-z_][A-Za-z0-9_]*)>|:([A-Za-z_][A-Za-z0-9_]*)(?=\\/|$)|\\*([A-Za-z_][A-Za-z0-9_]*)(?=\\/|$)/g;",
     "",
@@ -542,6 +587,14 @@ _CHANNELS_RUNTIME_TEMPLATE: tuple[str, ...] = (
     "  return appendChannelQuery(`${wsBase}${path}`, options?.query);",
     "}",
     "",
+    "function defaultParseMessage(raw: string): unknown {",
+    "  try {",
+    "    return JSON.parse(raw);",
+    "  } catch {",
+    "    return raw;",
+    "  }",
+    "}",
+    "",
     "export function channelUrl<K extends ChannelName>(name: K, ...args: ChannelArgs<K>): string {",
     "  const [params, options] = args;",
     "  return resolveChannelUrl(",
@@ -549,6 +602,65 @@ _CHANNELS_RUNTIME_TEMPLATE: tuple[str, ...] = (
     "    params as Readonly<Record<string, string | number | boolean>> | undefined,",
     "    options,",
     "  );",
+    "}",
+    "",
+    "export function connectWs<K extends WsChannelName>(name: K, ...args: WsChannelArgs<K>): TypedWebSocketHandle<K> {",
+    "  const [params, options] = args;",
+    "  const url = resolveChannelUrl(",
+    "    name,",
+    "    params as Readonly<Record<string, string | number | boolean>> | undefined,",
+    "    options,",
+    "  );",
+    "  const socket = options?.protocols !== undefined ? new WebSocket(url, options.protocols) : new WebSocket(url);",
+    "  const parse = options?.parse ?? defaultParseMessage;",
+    "  return {",
+    "    url,",
+    "    socket,",
+    '    send(data: ChannelMessages[K]["send"]): void {',
+    '      socket.send(typeof data === "string" ? data : JSON.stringify(data));',
+    "    },",
+    '    onMessage(listener: (message: ChannelMessages[K]["receive"], event: MessageEvent) => void): () => void {',
+    "      const handler = (event: MessageEvent): void => {",
+    '        const decoded = typeof event.data === "string" ? parse(event.data) : event.data;',
+    '        listener(decoded as ChannelMessages[K]["receive"], event);',
+    "      };",
+    '      socket.addEventListener("message", handler);',
+    '      return () => socket.removeEventListener("message", handler);',
+    "    },",
+    "    close(code?: number, reason?: string): void {",
+    "      socket.close(code, reason);",
+    "    },",
+    "  };",
+    "}",
+    "",
+    "export function connectSse<K extends SseChannelName>(name: K, ...args: SseChannelArgs<K>): TypedSseHandle<K> {",
+    "  const [params, options] = args;",
+    "  const url = resolveChannelUrl(",
+    "    name,",
+    "    params as Readonly<Record<string, string | number | boolean>> | undefined,",
+    "    options,",
+    "  );",
+    "  const init: EventSourceInit | undefined =",
+    "    options?.withCredentials !== undefined ? { withCredentials: options.withCredentials } : undefined;",
+    "  const source = new EventSource(url, init);",
+    "  const parse = options?.parse ?? defaultParseMessage;",
+    '  const eventName = options?.event ?? "message";',
+    "  return {",
+    "    url,",
+    "    source,",
+    '    onMessage(listener: (message: ChannelMessages[K]["receive"], event: MessageEvent) => void): () => void {',
+    "      const handler = (event: Event): void => {",
+    "        const msgEvent = event as MessageEvent;",
+    '        const decoded = typeof msgEvent.data === "string" ? parse(msgEvent.data) : msgEvent.data;',
+    '        listener(decoded as ChannelMessages[K]["receive"], msgEvent);',
+    "      };",
+    "      source.addEventListener(eventName, handler);",
+    "      return () => source.removeEventListener(eventName, handler);",
+    "    },",
+    "    close(): void {",
+    "      source.close();",
+    "    },",
+    "  };",
     "}",
     "",
     "export function createTypedChannels(options?: { readonly baseUrl?: string }) {",
@@ -567,6 +679,16 @@ _CHANNELS_RUNTIME_TEMPLATE: tuple[str, ...] = (
     "        params as Readonly<Record<string, string | number | boolean>> | undefined,",
     "        mergeOptions(callOptions),",
     "      );",
+    "    },",
+    "    connectWs<K extends WsChannelName>(name: K, ...args: WsChannelArgs<K>): TypedWebSocketHandle<K> {",
+    "      const [params, callOptions] = args;",
+    "      const merged = mergeOptions(callOptions) as ConnectWsOptions | undefined;",
+    "      return connectWs(name, ...([params, merged] as WsChannelArgs<K>));",
+    "    },",
+    "    connectSse<K extends SseChannelName>(name: K, ...args: SseChannelArgs<K>): TypedSseHandle<K> {",
+    "      const [params, callOptions] = args;",
+    "      const merged = mergeOptions(callOptions) as ConnectSseOptions | undefined;",
+    "      return connectSse(name, ...([params, merged] as SseChannelArgs<K>));",
     "    },",
     "    getChannel<K extends ChannelName>(name: K): (typeof channels)[K] {",
     "      return channels[name];",
@@ -587,9 +709,37 @@ def _escape_json_pointer_token(token: str) -> str:
     return token.replace("~", "~0").replace("/", "~1")
 
 
+def _escape_json_pointer_fragment_token(token: str) -> str:
+    """Escape an RFC 6901 JSON Pointer token and percent-encode URI fragment delimiters."""
+    return quote(_escape_json_pointer_token(token), safe="-._~!$&'()*+,;=:@")
+
+
 def _unescape_json_pointer_token(token: str) -> str:
     """Decode RFC 6901 JSON Pointer escape sequences ``~1`` and ``~0``."""
     return token.replace("~1", "/").replace("~0", "~")
+
+
+def _is_json_schema_format(schema_format: str) -> bool:
+    """Return True when a MultiFormatSchema ``schemaFormat`` carries a JSON Schema payload."""
+    lowered = schema_format.strip().lower()
+    return any(token in lowered for token in ("schema+json", "asyncapi", "openapi", "json-schema"))
+
+
+def _unwrap_multi_format_payload(payload: Any) -> Any:
+    """Unwrap an AsyncAPI ``MultiFormatSchema`` message payload when it uses a JSON Schema format."""
+    if isinstance(payload, Mapping) and "schemaFormat" in payload and "schema" in payload:
+        fmt = payload.get("schemaFormat")
+        if not isinstance(fmt, str) or not _is_json_schema_format(fmt):
+            return None
+        return payload.get("schema")
+    return payload
+
+
+def _is_sse_media_type(media_type: str | None) -> bool:
+    """Return True when ``media_type`` specifies ``text/event-stream`` (ignoring parameters)."""
+    if not isinstance(media_type, str):
+        return False
+    return media_type.split(";", 1)[0].strip().lower() == "text/event-stream"
 
 
 def _preferred_channel_key(old_key: str, address: str) -> str | None:
@@ -636,22 +786,24 @@ def _normalize_bindings(raw_bindings: Any, raw_protocol: Any) -> dict[str, Any]:
 
 
 def _rewrite_channel_ref(ref: str, key_map: Mapping[str, str]) -> str:
-    """Rewrite a ``#/channels/...`` RFC 6901 JSON Pointer using ``key_map``."""
+    """Rewrite a ``#/channels/...`` URI-fragment RFC 6901 JSON Pointer using ``key_map``."""
     prefix = "#/channels/"
     if not ref.startswith(prefix):
         return ref
     rest = ref[len(prefix) :]
     token, sep, suffix = rest.partition("/")
-    unescaped = _unescape_json_pointer_token(token)
+    unescaped = _unescape_json_pointer_token(unquote(token))
     if unescaped in key_map:
-        new_token = _escape_json_pointer_token(key_map[unescaped])
+        new_token = _escape_json_pointer_fragment_token(key_map[unescaped])
         return f"{prefix}{new_token}{sep}{suffix}"
+    unquoted_rest = unquote(rest)
     for old_key in sorted(key_map, key=len, reverse=True):
-        if rest == old_key:
-            return f"{prefix}{_escape_json_pointer_token(key_map[old_key])}"
-        if rest.startswith(f"{old_key}/"):
-            tail = rest[len(old_key) :]
-            return f"{prefix}{_escape_json_pointer_token(key_map[old_key])}{tail}"
+        for candidate in (rest, unquoted_rest):
+            if candidate == old_key:
+                return f"{prefix}{_escape_json_pointer_fragment_token(key_map[old_key])}"
+            if candidate.startswith(f"{old_key}/"):
+                tail = candidate[len(old_key) :]
+                return f"{prefix}{_escape_json_pointer_fragment_token(key_map[old_key])}{tail}"
     return ref
 
 
@@ -690,7 +842,7 @@ def _format_server_ws_url(server: Mapping[str, Any]) -> str:
 
 
 def _extract_app_asyncapi_spec(app: Any) -> dict[str, Any] | None:
-    """Extract an AsyncAPI 3.0.0 spec dictionary from ``AsyncAPIPlugin`` attached to ``app``."""
+    """Extract an AsyncAPI 3.1.0 spec dictionary from ``AsyncAPIPlugin`` attached to ``app``."""
     if app is None:
         return None
     candidates: list[Any] = []
@@ -829,7 +981,7 @@ def _extract_operation_first_payload(op: Mapping[str, Any], doc: Mapping[str, An
     if isinstance(ref, str) and ref.startswith("#/"):
         target = _try_resolve_local_pointer(doc, ref)
         if isinstance(target, Mapping):
-            return target.get("payload")
+            return _unwrap_multi_format_payload(target.get("payload"))
     channels = doc.get("channels")
     if isinstance(channels, Mapping) and isinstance(channels.get(ch_key), Mapping):
         msgs = channels[ch_key].get("messages")
@@ -837,7 +989,7 @@ def _extract_operation_first_payload(op: Mapping[str, Any], doc: Mapping[str, An
             action = str(op.get("action", "")).strip().lower()
             entry = msgs.get(action)
             if isinstance(entry, Mapping):
-                return entry.get("payload")
+                return _unwrap_multi_format_payload(entry.get("payload"))
     return None
 
 
@@ -882,6 +1034,9 @@ def _payloads_compatible(existing: Any, discovered: Any, doc: Mapping[str, Any])
     return False
 
 
+_SSE_RESPONSE_TYPE_NAMES: frozenset[str] = frozenset({"ServerSentEvent", "EventSourceResponse"})
+
+
 def _extract_sse_stream_item(route: RouteMetadata) -> TypeNode | None:
     """Return the streamed item ``TypeNode`` when ``route`` represents an SSE streaming endpoint."""
     cursor = route.return_type
@@ -890,34 +1045,54 @@ def _extract_sse_stream_item(route: RouteMetadata) -> TypeNode | None:
     if isinstance(cursor, StreamType):
         return cursor.item
     handler = route.handler_fn
-    if not callable(handler):
-        return None
-    try:
-        hints = typing.get_type_hints(handler, include_extras=True)
-    except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
-        hints = getattr(handler, "__annotations__", {}) or {}
-    raw_return = hints.get("return")
-    if raw_return is None:
+    if callable(handler):
         try:
-            raw_return = inspect.signature(handler).return_annotation
-        except (TypeError, ValueError):
-            return None
-    while typing.get_origin(raw_return) is typing.Annotated:
-        ann_args = typing.get_args(raw_return)
-        raw_return = ann_args[0] if ann_args else None
-    origin = typing.get_origin(raw_return)
-    if origin in {
-        AsyncIterator,
-        AsyncIterable,
-        AsyncGenerator,
-        typing.AsyncIterator,
-        typing.AsyncIterable,
-        typing.AsyncGenerator,
-    }:
-        args = typing.get_args(raw_return)
-        item_ann = args[0] if args else Any
-        return TypeExtractor().from_hint(item_ann)
+            hints = typing.get_type_hints(handler, include_extras=True)
+        except (NameError, TypeError, AttributeError, ValueError, SyntaxError):
+            hints = getattr(handler, "__annotations__", {}) or {}
+        raw_return = hints.get("return")
+        if raw_return is None:
+            try:
+                raw_return = inspect.signature(handler).return_annotation
+            except (TypeError, ValueError):
+                raw_return = None
+        while typing.get_origin(raw_return) is typing.Annotated:
+            ann_args = typing.get_args(raw_return)
+            raw_return = ann_args[0] if ann_args else None
+        origin = typing.get_origin(raw_return)
+        if origin in {
+            AsyncIterator,
+            AsyncIterable,
+            AsyncGenerator,
+            typing.AsyncIterator,
+            typing.AsyncIterable,
+            typing.AsyncGenerator,
+        }:
+            args = typing.get_args(raw_return)
+            item_ann = args[0] if args else Any
+            return TypeExtractor().from_hint(item_ann)
+        if (
+            getattr(raw_return, "__name__", "") in _SSE_RESPONSE_TYPE_NAMES
+            or getattr(origin, "__name__", "") in _SSE_RESPONSE_TYPE_NAMES
+            or _is_sse_type_name_string(raw_return)
+        ):
+            args = typing.get_args(raw_return)
+            if args:
+                return TypeExtractor().from_hint(args[0])
+            return UnknownType()
+    if _is_sse_media_type(route.media_type):
+        if isinstance(cursor, UnknownType) or (isinstance(cursor, PrimitiveType) and cursor.kind == "null"):
+            return UnknownType()
+        return cursor
     return None
+
+
+def _is_sse_type_name_string(annotation: Any) -> bool:
+    """Return True when a stringified return annotation names ``ServerSentEvent`` or ``EventSourceResponse``."""
+    if not isinstance(annotation, str):
+        return False
+    base = annotation.strip().split("[", 1)[0].strip().rsplit(".", 1)[-1]
+    return base in _SSE_RESPONSE_TYPE_NAMES
 
 
 def _normalize_address_template(path: str) -> str:
@@ -1049,7 +1224,7 @@ def _render_channel_params_type(channel: Mapping[str, Any]) -> str:
             ordered_params[name] = _channel_param_ts_type(params_meta.get(name), "string")
 
     if not ordered_params:
-        return "Record<string, never>"
+        return "Record<never, never>"
     fields = "; ".join(
         f"readonly {name if name.isidentifier() else encode_json(name)}: {ts_type}"
         for name, ts_type in ordered_params.items()
@@ -1119,11 +1294,22 @@ class _AsyncAPITsContext:
             "WS_SERVER_URL",
             "channels",
             "ChannelName",
+            "WsChannelName",
+            "SseChannelName",
             "ChannelParams",
             "ChannelMessages",
             "ChannelUrlOptions",
+            "ConnectWsOptions",
+            "ConnectSseOptions",
+            "TypedWebSocketHandle",
+            "TypedSseHandle",
             "ChannelArgs",
+            "WsChannelArgs",
+            "SseChannelArgs",
+            "defaultParseMessage",
             "channelUrl",
+            "connectWs",
+            "connectSse",
             "createTypedChannels",
         }
         self._declarations: list[str] = []
@@ -1153,6 +1339,8 @@ class _AsyncAPITsContext:
         """Resolve a schema ``$ref`` and hoist named declarations to preserve recursive references."""
         tokens = _decode_json_pointer(ref)
         target = self.resolve_pointer(ref, local_root=local_root)
+        if isinstance(target, bool):
+            return "unknown" if target else "never"
         if not isinstance(target, Mapping):
             msg = f"AsyncAPI $ref {ref!r} does not point to a schema object"
             raise ValueError(msg)
@@ -1177,11 +1365,14 @@ class _AsyncAPITsContext:
 
     def schema_to_ts(
         self,
-        schema: Mapping[str, Any],
+        schema: Mapping[str, Any] | bool,
         *,
         local_root: Mapping[str, Any] | None = None,
     ) -> str:
-        """Render a JSON Schema mapping into a TypeScript type expression."""
+        """Render a JSON Schema mapping or boolean schema into a TypeScript type expression."""
+        if isinstance(schema, bool):
+            return "unknown" if schema else "never"
+
         ref = schema.get("$ref")
         if isinstance(ref, str):
             return self.render_named_ref(ref, local_root=local_root)
@@ -1190,7 +1381,7 @@ class _AsyncAPITsContext:
         if isinstance(all_of, list) and all_of:
             parts: list[str] = []
             for branch in all_of:
-                if not isinstance(branch, Mapping):
+                if not isinstance(branch, (Mapping, bool)):
                     continue
                 rendered = self.schema_to_ts(branch, local_root=local_root)
                 if " | " in rendered and not (rendered.startswith("(") and rendered.endswith(")")):
@@ -1213,7 +1404,9 @@ class _AsyncAPITsContext:
         for union_key in ("anyOf", "oneOf"):
             variants = schema.get(union_key)
             if isinstance(variants, list) and variants:
-                parts = [self.schema_to_ts(v, local_root=local_root) for v in variants if isinstance(v, Mapping)]
+                parts = [
+                    self.schema_to_ts(v, local_root=local_root) for v in variants if isinstance(v, (Mapping, bool))
+                ]
                 return " | ".join(parts) if parts else "unknown"
 
         schema_type = schema.get("type")
@@ -1233,11 +1426,22 @@ class _AsyncAPITsContext:
             prefix_items = schema.get("prefixItems")
             if isinstance(prefix_items, list):
                 items_ts = [
-                    self.schema_to_ts(item, local_root=local_root) for item in prefix_items if isinstance(item, Mapping)
+                    self.schema_to_ts(item, local_root=local_root)
+                    for item in prefix_items
+                    if isinstance(item, (Mapping, bool))
                 ]
                 return f"[{', '.join(items_ts)}]"
             items = schema.get("items")
-            item_ts = self.schema_to_ts(items, local_root=local_root) if isinstance(items, Mapping) else "unknown"
+            if isinstance(items, list):
+                items_ts = [
+                    self.schema_to_ts(item, local_root=local_root)
+                    for item in items
+                    if isinstance(item, (Mapping, bool))
+                ]
+                return f"[{', '.join(items_ts)}]"
+            item_ts = (
+                self.schema_to_ts(items, local_root=local_root) if isinstance(items, (Mapping, bool)) else "unknown"
+            )
             return f"({item_ts})[]" if " | " in item_ts or " & " in item_ts else f"{item_ts}[]"
         if schema_type == "object" or "properties" in schema:
             props = schema.get("properties")
@@ -1249,7 +1453,7 @@ class _AsyncAPITsContext:
                     prop_schema = props[prop_name]
                     prop_ts = (
                         self.schema_to_ts(prop_schema, local_root=local_root)
-                        if isinstance(prop_schema, Mapping)
+                        if isinstance(prop_schema, (Mapping, bool))
                         else "unknown"
                     )
                     key_str = str(prop_name)
@@ -1261,8 +1465,33 @@ class _AsyncAPITsContext:
             if isinstance(add_props, Mapping):
                 val_ts = self.schema_to_ts(add_props, local_root=local_root)
                 return f"Record<string, {val_ts}>"
+            if add_props is False:
+                return "Record<never, never>"
             return "Record<string, unknown>"
         return "unknown"
+
+
+def _ref_matches_channel(ref: str, ch_name: str, exact_ref: str) -> bool:
+    """Return True when an AsyncAPI channel ``$ref`` resolves to ``ch_name``."""
+    if ref == exact_ref:
+        return True
+    if not ref.startswith("#/"):
+        return False
+    tokens = _decode_json_pointer(ref)
+    return len(tokens) == 2 and tokens[0] == "channels" and tokens[1] == ch_name
+
+
+def _resolve_op_messages(raw_messages: Any, ctx: _AsyncAPITsContext) -> list[Any]:
+    """Resolve message references or inline message objects declared on an operation or reply."""
+    if not isinstance(raw_messages, list):
+        return []
+    resolved: list[Any] = []
+    for item in raw_messages:
+        if not isinstance(item, Mapping):
+            continue
+        ref = item.get("$ref")
+        resolved.append(ctx.resolve_pointer(ref) if isinstance(ref, str) else item)
+    return resolved
 
 
 def _resolve_channel_message_types(
@@ -1280,36 +1509,33 @@ def _resolve_channel_message_types(
     server_send_msgs: list[Any] = []
     server_receive_msgs: list[Any] = []
     has_channel_ops = False
-    escaped_ch = _escape_json_pointer_token(ch_name)
-    ch_ref = f"#/channels/{escaped_ch}"
+    ch_ref = f"#/channels/{_escape_json_pointer_fragment_token(ch_name)}"
 
     for op in operations.values():
         if not isinstance(op, Mapping):
             continue
-        op_channel = op.get("channel")
-        if not isinstance(op_channel, Mapping):
-            continue
-        op_ch_ref = op_channel.get("$ref")
-        if not isinstance(op_ch_ref, str):
-            continue
-        if op_ch_ref != ch_ref:
-            tokens = _decode_json_pointer(op_ch_ref)
-            if len(tokens) != 2 or tokens[0] != "channels" or tokens[1] != ch_name:
-                continue
-        has_channel_ops = True
         action = str(op.get("action", "")).lower()
-        op_msgs = op.get("messages")
-        if not isinstance(op_msgs, list):
-            continue
-        for item in op_msgs:
-            if not isinstance(item, Mapping):
-                continue
-            ref = item.get("$ref")
-            resolved_msg = ctx.resolve_pointer(ref) if isinstance(ref, str) else item
+        op_channel = op.get("channel")
+        op_ch_ref = op_channel.get("$ref") if isinstance(op_channel, Mapping) else None
+        if isinstance(op_ch_ref, str) and _ref_matches_channel(op_ch_ref, ch_name, ch_ref):
+            has_channel_ops = True
+            msgs = _resolve_op_messages(op.get("messages"), ctx)
             if action == "send":
-                server_send_msgs.append(resolved_msg)
+                server_send_msgs.extend(msgs)
             elif action == "receive":
-                server_receive_msgs.append(resolved_msg)
+                server_receive_msgs.extend(msgs)
+
+        reply = op.get("reply")
+        if isinstance(reply, Mapping) and action in {"send", "receive"}:
+            reply_channel = reply.get("channel")
+            reply_ch_ref = reply_channel.get("$ref") if isinstance(reply_channel, Mapping) else op_ch_ref
+            if isinstance(reply_ch_ref, str) and _ref_matches_channel(reply_ch_ref, ch_name, ch_ref):
+                has_channel_ops = True
+                reply_msgs = _resolve_op_messages(reply.get("messages"), ctx)
+                if action == "send":
+                    server_receive_msgs.extend(reply_msgs)
+                else:
+                    server_send_msgs.extend(reply_msgs)
 
     if not has_channel_ops:
         if "send" in messages_map:
@@ -1355,7 +1581,9 @@ def _message_obj_to_ts(message_obj: Any, *, ctx: _AsyncAPITsContext) -> str:
             msg = f"AsyncAPI message $ref {ref!r} does not point to a message object"
             raise ValueError(msg)
         resolved = target
-    payload = resolved.get("payload")
+    payload = _unwrap_multi_format_payload(resolved.get("payload"))
+    if isinstance(payload, bool):
+        return "unknown" if payload else "never"
     if not isinstance(payload, Mapping) or not payload:
         return "unknown"
     return ctx.schema_to_ts(payload, local_root=payload)

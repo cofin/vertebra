@@ -173,6 +173,7 @@ class ManifestEntry(
     css: tuple[str, ...] = ()
     assets: tuple[str, ...] = ()
     integrity: str | None = None
+    crossorigin: str | None = None
     target: ManifestTarget | None = None
     """Configured target of a standalone worker or service-worker bundle; ``None`` for browser graph chunks."""
 
@@ -264,6 +265,7 @@ class AssetManifest(msgspec.Struct, frozen=True):
         asset_url: str = "/static/",
         csp_nonce: str | None = None,
         preload_dynamic: bool = False,
+        crossorigin: str | None = None,
     ) -> ResolvedAssetTags:
         """Resolve an entrypoint with cycle-safe recursive imports and CSS collection."""
         root = self.entries.get(entry_name)
@@ -271,7 +273,7 @@ class AssetManifest(msgspec.Struct, frozen=True):
             raise KeyError(f"Asset manifest entry not found: {entry_name!r}")
 
         entries = self.entries
-        cache_key = (id(entries), entry_name, asset_url, preload_dynamic)
+        cache_key = (id(entries), entry_name, asset_url, preload_dynamic, crossorigin)
         hit = _RESOLVE_CACHE.get(cache_key)
         cached: _CachedEntryResolution | None = None
         if hit is not None:
@@ -280,7 +282,7 @@ class AssetManifest(msgspec.Struct, frozen=True):
                 cached = candidate
 
         if cached is None:
-            deps, cached = self._build_entry_resolution(entry_name, root, asset_url, preload_dynamic)
+            deps, cached = self._build_entry_resolution(entry_name, root, asset_url, preload_dynamic, crossorigin)
             _RESOLVE_CACHE.set(cache_key, (deps, cached))
 
         if not csp_nonce:
@@ -302,15 +304,17 @@ class AssetManifest(msgspec.Struct, frozen=True):
         root: ManifestEntry,
         asset_url: str,
         preload_dynamic: bool,
+        crossorigin: str | None,
     ) -> "tuple[tuple[tuple[str, ManifestEntry | None], ...], _CachedEntryResolution]":
         prefix = asset_url.rstrip("/")
         visited_imports: set[str] = {entry_name}
         visited_dynamic: set[str] = set()
         observed: dict[str, ManifestEntry | None] = {entry_name: root}
-        css_seen: dict[str, None] = dict.fromkeys(root.css)
-        preload_seen: dict[str, str | None] = {}
-        dynamic_seen: dict[str, str | None] = {}
+        css_seen: dict[str, str | None] = dict.fromkeys(root.css, root.crossorigin)
+        preload_seen: dict[str, tuple[str | None, str | None]] = {}
+        dynamic_seen: dict[str, tuple[str | None, str | None]] = {}
         asset_seen: dict[str, None] = dict.fromkeys(root.assets)
+        entries_by_file: dict[str, ManifestEntry] = {entry.file: entry for entry in self.entries.values()}
 
         def _walk_static(chunk_key: str) -> None:
             if chunk_key in visited_imports:
@@ -320,8 +324,9 @@ class AssetManifest(msgspec.Struct, frozen=True):
             observed[chunk_key] = chunk
             if chunk is None:
                 return
-            preload_seen.setdefault(chunk.file, chunk.integrity)
-            css_seen.update(dict.fromkeys(chunk.css))
+            preload_seen.setdefault(chunk.file, (chunk.integrity, chunk.crossorigin))
+            for css_file in chunk.css:
+                css_seen.setdefault(css_file, chunk.crossorigin)
             asset_seen.update(dict.fromkeys(chunk.assets))
             for sub_key in chunk.imports:
                 _walk_static(sub_key)
@@ -337,8 +342,9 @@ class AssetManifest(msgspec.Struct, frozen=True):
             observed[chunk_key] = chunk
             if chunk is None:
                 return
-            dynamic_seen.setdefault(chunk.file, chunk.integrity)
-            css_seen.update(dict.fromkeys(chunk.css))
+            dynamic_seen.setdefault(chunk.file, (chunk.integrity, chunk.crossorigin))
+            for css_file in chunk.css:
+                css_seen.setdefault(css_file, chunk.crossorigin)
             asset_seen.update(dict.fromkeys(chunk.assets))
             for sub_key in chunk.imports:
                 _walk_dynamic(sub_key)
@@ -351,26 +357,39 @@ class AssetManifest(msgspec.Struct, frozen=True):
 
         tag_parts: list[tuple[str, str]] = []
         entry_href = f"{prefix}/{root.file.lstrip('/')}"
-        links: list[str] = [f"<{entry_href}>; rel=modulepreload; as=script"]
+        root_cors = _resolve_crossorigin(root.crossorigin, crossorigin, root.integrity)
+        links: list[str] = [_format_link_header(entry_href, "modulepreload", "script", root_cors)]
 
-        for css_file in css_seen:
+        for css_file, owner_cors in css_seen.items():
             href = f"{prefix}/{css_file.lstrip('/')}"
-            tag_parts.append((f'<link rel="stylesheet" href="{html.escape(href, quote=True)}"', ">"))
-            links.append(f"<{href}>; rel=preload; as=style")
+            css_entry = self.entries.get(css_file) or entries_by_file.get(css_file)
+            css_sri = css_entry.integrity if css_entry is not None else None
+            css_cors = _resolve_crossorigin(
+                css_entry.crossorigin if css_entry is not None else owner_cors,
+                crossorigin,
+                css_sri,
+            )
+            css_attrs = _format_sri_and_cors_attrs(css_sri, css_cors)
+            tag_parts.append((f'<link rel="stylesheet" href="{html.escape(href, quote=True)}"{css_attrs}', ">"))
+            links.append(_format_link_header(href, "preload", "style", css_cors))
 
-        for preload_file, preload_sri in preload_seen.items():
+        for preload_file, (preload_sri, preload_entry_cors) in preload_seen.items():
             href = f"{prefix}/{preload_file.lstrip('/')}"
-            sri_attr = _format_sri_attr(preload_sri)
-            tag_parts.append((f'<link rel="modulepreload" href="{html.escape(href, quote=True)}"{sri_attr}', ">"))
-            links.append(f"<{href}>; rel=modulepreload; as=script")
+            preload_cors = _resolve_crossorigin(preload_entry_cors, crossorigin, preload_sri)
+            attrs = _format_sri_and_cors_attrs(preload_sri, preload_cors)
+            tag_parts.append((f'<link rel="modulepreload" href="{html.escape(href, quote=True)}"{attrs}', ">"))
+            links.append(_format_link_header(href, "modulepreload", "script", preload_cors))
 
-        for dyn_file, dyn_sri in dynamic_seen.items():
+        for dyn_file, (dyn_sri, dyn_entry_cors) in dynamic_seen.items():
             href = f"{prefix}/{dyn_file.lstrip('/')}"
-            sri_attr = _format_sri_attr(dyn_sri)
-            tag_parts.append((f'<link rel="modulepreload" href="{html.escape(href, quote=True)}"{sri_attr}', ">"))
+            dyn_cors = _resolve_crossorigin(dyn_entry_cors, crossorigin, dyn_sri)
+            attrs = _format_sri_and_cors_attrs(dyn_sri, dyn_cors)
+            tag_parts.append((f'<link rel="modulepreload" href="{html.escape(href, quote=True)}"{attrs}', ">"))
 
-        root_sri = _format_sri_attr(root.integrity)
-        tag_parts.append((f'<script type="module" src="{html.escape(entry_href, quote=True)}"{root_sri}', "></script>"))
+        root_attrs = _format_sri_and_cors_attrs(root.integrity, root_cors)
+        tag_parts.append(
+            (f'<script type="module" src="{html.escape(entry_href, quote=True)}"{root_attrs}', "></script>")
+        )
 
         css_files = tuple(f"{prefix}/{c.lstrip('/')}" for c in css_seen)
         preload_files = tuple(f"{prefix}/{p.lstrip('/')}" for p in preload_seen)
@@ -414,14 +433,40 @@ class _CachedEntryResolution(msgspec.Struct, frozen=True, gc=False):
 
 _RESOLVE_CACHE_MAX = 256
 _RESOLVE_CACHE: CopyOnWriteBoundedCache[
-    tuple[int, str, str, bool],
+    tuple[int, str, str, bool, str | None],
     tuple[tuple[tuple[str, ManifestEntry | None], ...], _CachedEntryResolution],
 ] = CopyOnWriteBoundedCache(maxsize=_RESOLVE_CACHE_MAX)
 
 
-def _format_sri_attr(sri: str | None) -> str:
-    """Format an optional SRI integrity and crossorigin attribute pair."""
-    return f' integrity="{html.escape(sri, quote=True)}" crossorigin="anonymous"' if sri else ""
+def _resolve_crossorigin(
+    entry_crossorigin: str | None,
+    default_crossorigin: str | None,
+    integrity: str | None,
+) -> str | None:
+    """Resolve effective HTML/Link crossorigin keyword from entry metadata, default option, or SRI."""
+    raw = entry_crossorigin if entry_crossorigin is not None else default_crossorigin
+    if raw is not None:
+        cleaned = raw.strip()
+        return cleaned or "anonymous"
+    return "anonymous" if integrity else None
+
+
+def _format_sri_and_cors_attrs(sri: str | None, crossorigin: str | None) -> str:
+    """Format optional SRI integrity and crossorigin HTML attribute pairs."""
+    parts: list[str] = []
+    if sri:
+        parts.append(f' integrity="{html.escape(sri, quote=True)}"')
+    if crossorigin:
+        parts.append(f' crossorigin="{html.escape(crossorigin, quote=True)}"')
+    return "".join(parts)
+
+
+def _format_link_header(href: str, rel: str, as_kind: str, crossorigin: str | None) -> str:
+    """Format an HTTP Link preload header matching the HTML tag's crossorigin mode."""
+    base = f"<{href}>; rel={rel}; as={as_kind}"
+    if crossorigin:
+        return f"{base}; crossorigin={crossorigin}"
+    return base
 
 
 def _client_package_json_candidates() -> tuple[Path, ...]:

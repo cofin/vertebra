@@ -30,6 +30,7 @@ from vertebra.build.codegen.metadata import (
     _extract_opt_component,
     _extract_opt_route_name,
     _is_type_gen_disabled,
+    _is_type_gen_opted_in,
     _matches_route_patterns,
 )
 from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaResponse
@@ -84,7 +85,8 @@ def extract_inertia_pages(
     by_triple: dict[tuple[str, str, str], InertiaPageMetadata] = {}
 
     for method, path, opt, explicit_name, handler, include_in_schema in candidates:
-        if not include_in_schema or _is_type_gen_disabled(opt) or _is_schema_excluded(opt):
+        is_schema_hidden = (not include_in_schema) or _is_schema_excluded(opt)
+        if _is_type_gen_disabled(opt) or (is_schema_hidden and not _is_type_gen_opted_in(opt)):
             continue
         component = _extract_opt_component(opt)
         if component is None:
@@ -287,7 +289,11 @@ def _extract_pages_from_routes(
     """Derive InertiaPageMetadata entries from already-collected RouteMetadata."""
     by_triple: dict[tuple[str, str, str], InertiaPageMetadata] = {}
     for route in routes:
-        if route.protocol != "http" or not route.component or not route.include_in_schema:
+        if (
+            route.protocol != "http"
+            or not route.component
+            or (not route.include_in_schema and not route.codegen_opt_in)
+        ):
             continue
         if only_routes and not _matches_route_patterns((route.operation_id, route.path, route.component), only_routes):
             continue

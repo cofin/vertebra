@@ -5,6 +5,7 @@ import subprocess
 import textwrap
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import msgspec
@@ -696,3 +697,107 @@ def test_inertia_shared_page_routes_ordering_hidden_exclusion_and_recursion(tmp_
         check=False,
     )
     assert proc.returncode == 0, f"tsc failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_inertia_and_litestar_collector_honor_opt_in_and_handler_names() -> None:
+    """Hidden routes with vertebra_route or type_gen=True are collected, and Litestar handler names are preserved."""
+
+    class Litestar:
+        def __init__(self, routes: list[Any]) -> None:
+            self.routes = routes
+
+    def visible_fn() -> str:
+        return "ok"
+
+    def opted_in_fn() -> dict[str, str]:
+        return {"page": "ok"}
+
+    def hidden_fn() -> str:
+        return "secret"
+
+    def ws_fn() -> None:
+        return None
+
+    fake_app = Litestar(
+        [
+            SimpleNamespace(
+                path="/users",
+                route_handler_map={
+                    "GET": SimpleNamespace(
+                        fn=visible_fn,
+                        name="users.list",
+                        opt={"component": "Users/Index"},
+                        include_in_schema=True,
+                        media_type="application/json",
+                    )
+                },
+            ),
+            SimpleNamespace(
+                path="/internal/page",
+                route_handler_map={
+                    "GET": SimpleNamespace(
+                        fn=opted_in_fn,
+                        name="internal.page",
+                        opt={"component": "Internal/Page", "type_gen": True},
+                        include_in_schema=False,
+                        media_type="application/json",
+                    )
+                },
+            ),
+            SimpleNamespace(
+                path="/internal/named",
+                route_handler_map={
+                    "POST": SimpleNamespace(
+                        fn=opted_in_fn,
+                        name="ignored.name",
+                        opt={"vertebra_route": "internal:named"},
+                        include_in_schema=False,
+                        media_type=None,
+                    )
+                },
+            ),
+            SimpleNamespace(
+                path="/internal/hidden",
+                route_handler_map={
+                    "GET": SimpleNamespace(
+                        fn=hidden_fn,
+                        name="internal.hidden",
+                        opt={"component": "Internal/Hidden"},
+                        include_in_schema=False,
+                        media_type=None,
+                    )
+                },
+            ),
+            SimpleNamespace(
+                path="/ws/hidden-opt-in",
+                route_handler_map={
+                    "WEBSOCKET": SimpleNamespace(
+                        fn=ws_fn,
+                        name="ws.hidden",
+                        opt={"type_gen": True},
+                        include_in_schema=False,
+                    )
+                },
+            ),
+        ]
+    )
+
+    collected = RouteCollector().collect(fake_app)
+    by_op = {r.operation_id: r for r in collected}
+    assert set(by_op) == {"users.list", "internal.page", "internal:named", "ws.hidden"}
+    assert by_op["internal.page"].include_in_schema is False
+    assert by_op["internal.page"].codegen_opt_in is True
+    assert by_op["internal:named"].codegen_opt_in is True
+    assert by_op["ws.hidden"].protocol == "websocket"
+    assert by_op["ws.hidden"].codegen_opt_in is True
+
+    pages_from_app = extract_inertia_pages(fake_app)
+    assert [(p.component, p.route_path) for p in pages_from_app] == [
+        ("Internal/Page", "/internal/page"),
+        ("Users/Index", "/users"),
+    ]
+    pages_from_routes = extract_inertia_pages(collected)
+    assert [(p.component, p.route_path) for p in pages_from_routes] == [
+        ("Internal/Page", "/internal/page"),
+        ("Users/Index", "/users"),
+    ]

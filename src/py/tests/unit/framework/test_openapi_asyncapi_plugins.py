@@ -368,7 +368,7 @@ def test_asyncapi_plugin_discovers_realtime_routes_and_ignores_http_routes(
     assert schema_id in app.handler_index
     doc = app._handlers[schema_id]()
 
-    assert doc["asyncapi"] == "3.0.0"
+    assert doc["asyncapi"] == "3.1.0"
     assert doc["info"] == {"title": "Realtime API", "version": "1.2.0"}
     assert "health" not in doc["channels"]
     assert "asyncapi.json" not in doc["channels"]
@@ -467,7 +467,7 @@ class ItemSchema(msgspec.Struct, frozen=True, gc=False):
 
 
 def test_htmx_ssr_openapi_and_asyncapi() -> None:
-    """Verify HTMXRequest/HTMXResponse, SSRFrame, OpenAPI 3.1.0, and AsyncAPI 3.0.0 builders."""
+    """Verify HTMXRequest/HTMXResponse, SSRFrame, OpenAPI 3.1.0, and AsyncAPI 3.1.0 builders."""
     hx_req = HTMXRequest.from_headers({"HX-Request": "true", "HX-Target": "main-panel"})
     assert hx_req.is_htmx is True
     assert hx_req.target == "main-panel"
@@ -489,7 +489,7 @@ def test_htmx_ssr_openapi_and_asyncapi() -> None:
     aa = AsyncAPISpecBuilder()
     aa.add_channel("orders", AsyncChannelDef(address="/ws/orders", protocol="ws"))
     aa_doc = aa.build()
-    assert aa_doc["asyncapi"] == "3.0.0"
+    assert aa_doc["asyncapi"] == "3.1.0"
     assert aa_doc["channels"]["orders"]["address"] == "/ws/orders"
 
 
@@ -524,14 +524,14 @@ def test_openapi_spec_builder_from_app_and_enable_docs(docs_path: str) -> None:
 
 
 def test_asyncapi_spec_builder_from_channels() -> None:
-    """Verify AsyncAPISpecBuilder.from_channels constructs valid AsyncAPI 3.0.0 documents."""
+    """Verify AsyncAPISpecBuilder.from_channels constructs valid AsyncAPI 3.1.0 documents."""
     bus = ChannelBus()
     bus._subscribed_channels.add("telemetry")
     bus._subscribed_channels.add("alerts")
 
     builder = AsyncAPISpecBuilder.from_channels(bus)
     doc = builder.build()
-    assert doc["asyncapi"] == "3.0.0"
+    assert doc["asyncapi"] == "3.1.0"
     assert "telemetry" in doc["channels"]
     assert "alerts" in doc["channels"]
     assert doc["channels"]["telemetry"]["address"] == "/channels/telemetry"
@@ -1458,3 +1458,53 @@ def test_openapi_query_method_version_gating(openapi_version: str, expect_query:
             }
         else:
             assert "/search" not in spec["paths"]
+
+
+def test_asyncapi_plugin_detects_sse_media_type_and_escapes_refs_with_reply() -> None:
+    """AsyncAPIPlugin detects SSE routes via media_type or ServerSentEvent and emits RFC 6901 refs with reply."""
+
+    class ServerSentEvent:
+        pass
+
+    class EventSourceResponse:
+        pass
+
+    @get("/sse-media", media_type="text/event-stream; charset=utf-8")
+    def sse_media() -> str:
+        return "data: hi\n\n"
+
+    @get("/sse-type")
+    def sse_type() -> ServerSentEvent:
+        return ServerSentEvent()
+
+    @get("/sse-esr")
+    def sse_esr() -> EventSourceResponse:
+        return EventSourceResponse()
+
+    plugin = AsyncAPIPlugin(
+        channels={
+            "events/v1~beta": AsyncChannelDef(
+                address="/events/v1",
+                protocol="sse",
+                send_schema={"type": "string"},
+            )
+        },
+        operations={
+            "ask": AsyncOperationDef(
+                action="send",
+                channel="events/v1~beta",
+                messages=("msg/1 ~a",),
+                reply={"channel": {"$ref": "#/channels/events~1v1~0beta"}},
+            )
+        },
+    )
+    Vertebra(route_handlers=[sse_media, sse_type, sse_esr], plugins=[plugin])
+    doc = plugin.builder.build()
+    assert doc["asyncapi"] == "3.1.0"
+    assert doc["channels"]["sse-media"]["bindings"] == {"http": {}}
+    assert doc["channels"]["sse-type"]["bindings"] == {"http": {}}
+    assert doc["channels"]["sse-esr"]["bindings"] == {"http": {}}
+    ask_op = doc["operations"]["ask"]
+    assert ask_op["channel"]["$ref"] == "#/channels/events~1v1~0beta"
+    assert ask_op["messages"][0]["$ref"] == "#/channels/events~1v1~0beta/messages/msg~11%20~0a"
+    assert ask_op["reply"] == {"channel": {"$ref": "#/channels/events~1v1~0beta"}}

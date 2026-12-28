@@ -1,6 +1,14 @@
 import type { Plugin, ViteDevServer } from "vite";
 import { combineSignals } from "../internal/abort";
 
+export {
+  DEFAULT_PRELOAD_ERROR_COOLDOWN_MS,
+  DEFAULT_PRELOAD_ERROR_STORAGE_KEY,
+  installPreloadErrorRecovery,
+  type PreloadErrorRecoveryDisposer,
+  type PreloadErrorRecoveryOptions,
+} from "./preload_recovery";
+
 export interface VitePluginOptions {
   /**
    * Base URL of the Vertebra Python server.
