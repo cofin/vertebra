@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self, TypeGuar
 
 import msgspec
 
-from vertebra._vertebra import InterfaceError, LeaseBroker, PoolExhaustedError, hydrate_rows_vectorcall
+from vertebra._vertebra import InterfaceError, LeaseBroker, NotFoundError, PoolExhaustedError, hydrate_rows_vectorcall
 from vertebra.db.arrow import (
     _hydrate_rows_with_schema,
     _table_to_rows_and_cols,
@@ -21,7 +21,7 @@ from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, ToolPolicyError
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
+from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema, to_value_type
 from vertebra.utils.text import quote_dialect_identifier, validate_identifier
 from vertebra.utils.type_guards import is_coroutine_callable, is_msgspec_struct_type
 
@@ -163,6 +163,7 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
     __slots__ = ("_broker", "_broker_kind", "_closed", "config")
 
     dialect_tag: ClassVar[int] = 0
+    _cursor_backed: ClassVar[bool] = False
 
     def __init__(self, config: ConfigT, *, broker: DriverBroker | None = None) -> None:
         self.config: ConfigT = config
@@ -193,6 +194,22 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
     ) -> list[Any]:
         """Hydrate tabular rows into dictionaries or typed `schema_type` instances."""
         return _hydrate_rows_with_schema(rows, columns, schema_type)
+
+    def _no_row_error(self) -> NotFoundError:
+        """Return the exception raised when a single-row read matches 0 rows."""
+        return NotFoundError("Query returned no rows")
+
+    def _coerce_scalar(self, value: Any, value_type: type[Any] | None) -> Any:
+        """Coerce a scalar result value to `value_type` when requested."""
+        if value_type is not None and value is not None:
+            return to_value_type(value, value_type)
+        return value
+
+    @staticmethod
+    def _build_limit_count_sql(sql: str) -> str | None:
+        """Return a companion `COUNT(*)` query for limited `SELECT` statements, if supported."""
+        _ = sql
+        return None
 
     def _acquire_broker_lease(self, timeout_ms: int | None = None, bind_key_hash: int = 0) -> Any:
         """Acquire a connection lease from the shared-memory broker, waiting up to the acquire timeout.

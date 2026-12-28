@@ -1,6 +1,5 @@
 """Oracle 26ai-backed synchronous and asynchronous queue stores using FOR UPDATE SKIP LOCKED."""
 
-import uuid
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -8,20 +7,16 @@ from vertebra.db.driver import NotSupportedError
 from vertebra.db.driver.capabilities import (
     QueueEntry,
     QueueExtraColumn,
-    QueueHeartbeatResult,
-    QueueReservation,
 )
 from vertebra.db.driver.sql_queue import (
-    BaseAsyncSqlQueueStore,
-    BaseSyncSqlQueueStore,
+    AsyncClaimableSqlQueueStore,
     SqlQueueDialect,
+    SyncClaimableSqlQueueStore,
     _BaseSqlQueueStore,
-    normalize_job_ids,
     parse_table_identifier,
     row_to_queue_entry,
     serialize_headers,
     serialize_metadata,
-    validate_positive_limit,
 )
 from vertebra.utils.text import validate_identifier
 
@@ -43,6 +38,16 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
 
     __slots__ = ("_cancel_request_column", "_entry_columns", "_extra_columns", "_joined_entry_columns")
     _sql_dialect = SqlQueueDialect("oracle", "colon", named_params=True, limit_style="fetch_next")
+    _claim_mode = "select_update"
+    _renew_claims_returns_rows = True
+    _identity_max_retries = 1
+
+    @staticmethod
+    def _is_ignored_ddl_error(exc: Exception) -> bool:
+        return _is_ignored_ddl_error(exc)
+
+    def _wakeup_channel(self, entry: QueueEntry) -> str:
+        return entry.queue
 
     _extra_columns: tuple[QueueExtraColumn, ...]
     _cancel_request_column: str | None
@@ -314,7 +319,7 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
         return sql, params
 
     def _claim_update_sql(
-        self, row: dict[str, Any], *, worker_id: str, lease_until_ms: int, now_ms: int
+        self, row: Mapping[str, Any], *, worker_id: str, lease_until_ms: int, now_ms: int
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
         lowered = {k.lower(): v for k, v in row.items()}
         next_attempt = int(lowered["attempt"]) + 1 if str(lowered["status"]) == "claimed" else int(lowered["attempt"])
@@ -414,6 +419,18 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
         """
         return sql, {"now_ms": self._now_ms()}
 
+    def _reserve_identity_sql(
+        self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None
+    ) -> tuple[str, dict[str, Any]]:
+        return _reserve_identity_sql_and_params(
+            key,
+            job_id,
+            task_name,
+            ttl_seconds,
+            self._now_ms(),
+            unique_keys_table_name=self._unique_keys_table_name,
+        )
+
     def _reserve_unique_key_sql(self, key: str, ttl_seconds: float) -> tuple[str, dict[str, Any]]:
         now_ms = self._now_ms()
         sql = f"""
@@ -448,7 +465,7 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
         }
 
 
-class SyncOracleQueueStore(_BaseOracleQueueStore, BaseSyncSqlQueueStore):
+class SyncOracleQueueStore(_BaseOracleQueueStore, SyncClaimableSqlQueueStore):
     """Synchronous Oracle queue store backed by FOR UPDATE SKIP LOCKED and MERGE leases."""
 
     __slots__ = ()
@@ -487,111 +504,8 @@ class SyncOracleQueueStore(_BaseOracleQueueStore, BaseSyncSqlQueueStore):
             cancel_request_column=cancel_request_column,
         )
 
-    def ensure_schema(self) -> None:
-        """Idempotently create queue, lease, and uniqueness tables and indexes."""
-        for stmt in self._ddl_statements():
-            try:
-                self._driver.execute(stmt)
-            except Exception as exc:
-                if _is_ignored_ddl_error(exc):
-                    continue
-                raise
 
-    def enqueue(self, entry: QueueEntry) -> str:
-        """Enqueue a single queue entry and emit an optional TxEventQ notification wakeup."""
-        jid = entry.job_id or uuid.uuid4().hex
-        self._driver.execute(*self._enqueue_sql(entry, jid, self._now_ms()))
-        if self._notification_source is not None:
-            self._notification_source.publish(entry.queue, f"wakeup:{jid}")
-        return jid
-
-    def claim(
-        self, queues: Sequence[str], *, limit: int = 1, worker_id: str, lease_seconds: float = 30.0
-    ) -> list[QueueEntry]:
-        """Atomically claim up to limit ready jobs under a visibility lease via FOR UPDATE SKIP LOCKED."""
-        validate_positive_limit(limit)
-        if not queues:
-            return []
-        now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        results: list[QueueEntry] = []
-        with self._driver.transaction():
-            for row in self._driver.select(*self._claim_select_sql(queues, now_ms=now_ms, limit=limit)):
-                upd_sql, upd_params, lowered = self._claim_update_sql(
-                    row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
-                )
-                self._driver.execute(upd_sql, upd_params)
-                results.append(self._decode_entry(lowered))
-        return results
-
-    def claim_job(
-        self, job_id: str, *, worker_id: str, lease_seconds: float = 30.0, expected_attempt: int | None = None
-    ) -> QueueEntry | None:
-        """Atomically claim a specific ready job by job_id under a visibility lease."""
-        now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        with self._driver.transaction():
-            row = self._driver.select_one_or_none(*self._claim_job_select_sql(job_id, now_ms))
-            if row is None:
-                return None
-            upd_sql, upd_params, lowered = self._claim_update_sql(
-                row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
-            )
-            if expected_attempt is not None and lowered["attempt"] != expected_attempt:
-                return None
-            self._driver.execute(upd_sql, upd_params)
-            return self._decode_entry(lowered)
-
-    def request_cancel(self, job_id: str) -> bool:
-        """Flag a claimed job as cancel-requested, leaving the claim with its worker until it settles the job."""
-        return bool(self._driver.execute(*self._request_cancel_sql(job_id)) > 0)
-
-    def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
-        """Renew leases for (job_ids, worker_id) claims and report cancel-requested jobs in the same round trip."""
-        ids = sorted(normalize_job_ids(job_ids))
-        if not ids:
-            return QueueHeartbeatResult()
-        rows = self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
-        return self._renewal_result(ids, rows)
-
-    def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
-        """Atomically remove and return a dead-lettered queue entry by job_id."""
-        select_sql, select_params = self._dead_letter_select_sql(job_id)
-        with self._driver.transaction():
-            row = self._driver.select_one_or_none(select_sql, select_params)
-            if row is None:
-                return None
-            self._driver.execute(
-                f"DELETE FROM {self._table_name} WHERE job_id = :job_id AND status = 'dead_letter'", {"job_id": job_id}
-            )
-            return self._decode_entry(row)
-
-    def reserve_identity(
-        self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
-    ) -> QueueReservation | None:
-        """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        affected = self._driver.execute(
-            *_reserve_identity_sql_and_params(
-                key,
-                job_id,
-                task_name,
-                ttl_seconds,
-                self._now_ms(),
-                unique_keys_table_name=self._unique_keys_table_name,
-            )
-        )
-        return None if affected > 0 else self.get_reservation(key)
-
-    def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
-        """Reserve an idempotency key for ttl_seconds."""
-        return bool(self._driver.execute(*self._reserve_unique_key_sql(key, ttl_seconds)) > 0)
-
-    def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
-        """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
-        return bool(self._driver.execute(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds)) > 0)
-
-
-class AsyncOracleQueueStore(_BaseOracleQueueStore, BaseAsyncSqlQueueStore):
+class AsyncOracleQueueStore(_BaseOracleQueueStore, AsyncClaimableSqlQueueStore):
     """Asynchronous Oracle queue store backed by FOR UPDATE SKIP LOCKED and MERGE leases."""
 
     __slots__ = ()
@@ -629,111 +543,6 @@ class AsyncOracleQueueStore(_BaseOracleQueueStore, BaseAsyncSqlQueueStore):
             extra_columns=extra_columns,
             cancel_request_column=cancel_request_column,
         )
-
-    async def ensure_schema(self) -> None:
-        """Idempotently create queue, lease, and uniqueness tables and indexes."""
-        for stmt in self._ddl_statements():
-            try:
-                await self._driver.execute(stmt)
-            except Exception as exc:
-                if _is_ignored_ddl_error(exc):
-                    continue
-                raise
-
-    async def enqueue(self, entry: QueueEntry) -> str:
-        """Enqueue a single queue entry and emit an optional TxEventQ notification wakeup."""
-        jid = entry.job_id or uuid.uuid4().hex
-        await self._driver.execute(*self._enqueue_sql(entry, jid, self._now_ms()))
-        if self._notification_source is not None:
-            await self._notification_source.publish(entry.queue, f"wakeup:{jid}")
-        return jid
-
-    async def claim(
-        self, queues: Sequence[str], *, limit: int = 1, worker_id: str, lease_seconds: float = 30.0
-    ) -> list[QueueEntry]:
-        """Atomically claim up to limit ready jobs under a visibility lease via FOR UPDATE SKIP LOCKED."""
-        validate_positive_limit(limit)
-        if not queues:
-            return []
-        now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        results: list[QueueEntry] = []
-        async with self._driver.transaction():
-            for row in await self._driver.select(*self._claim_select_sql(queues, now_ms=now_ms, limit=limit)):
-                upd_sql, upd_params, lowered = self._claim_update_sql(
-                    row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
-                )
-                await self._driver.execute(upd_sql, upd_params)
-                results.append(self._decode_entry(lowered))
-        return results
-
-    async def claim_job(
-        self, job_id: str, *, worker_id: str, lease_seconds: float = 30.0, expected_attempt: int | None = None
-    ) -> QueueEntry | None:
-        """Atomically claim a specific ready job by job_id under a visibility lease."""
-        now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        async with self._driver.transaction():
-            row = await self._driver.select_one_or_none(*self._claim_job_select_sql(job_id, now_ms))
-            if row is None:
-                return None
-            upd_sql, upd_params, lowered = self._claim_update_sql(
-                row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
-            )
-            if expected_attempt is not None and lowered["attempt"] != expected_attempt:
-                return None
-            await self._driver.execute(upd_sql, upd_params)
-            return self._decode_entry(lowered)
-
-    async def request_cancel(self, job_id: str) -> bool:
-        """Flag a claimed job as cancel-requested, leaving the claim with its worker until it settles the job."""
-        return bool((await self._driver.execute(*self._request_cancel_sql(job_id))) > 0)
-
-    async def renew_claims(
-        self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
-    ) -> QueueHeartbeatResult:
-        """Renew leases for (job_ids, worker_id) claims and report cancel-requested jobs in the same round trip."""
-        ids = sorted(normalize_job_ids(job_ids))
-        if not ids:
-            return QueueHeartbeatResult()
-        rows = await self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
-        return self._renewal_result(ids, rows)
-
-    async def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
-        """Atomically remove and return a dead-lettered queue entry by job_id."""
-        select_sql, select_params = self._dead_letter_select_sql(job_id)
-        async with self._driver.transaction():
-            row = await self._driver.select_one_or_none(select_sql, select_params)
-            if row is None:
-                return None
-            await self._driver.execute(
-                f"DELETE FROM {self._table_name} WHERE job_id = :job_id AND status = 'dead_letter'", {"job_id": job_id}
-            )
-            return self._decode_entry(row)
-
-    async def reserve_identity(
-        self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
-    ) -> QueueReservation | None:
-        """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        affected = await self._driver.execute(
-            *_reserve_identity_sql_and_params(
-                key,
-                job_id,
-                task_name,
-                ttl_seconds,
-                self._now_ms(),
-                unique_keys_table_name=self._unique_keys_table_name,
-            )
-        )
-        return None if affected > 0 else await self.get_reservation(key)
-
-    async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
-        """Reserve an idempotency key for ttl_seconds."""
-        return bool((await self._driver.execute(*self._reserve_unique_key_sql(key, ttl_seconds))) > 0)
-
-    async def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
-        """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
-        return bool((await self._driver.execute(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds))) > 0)
 
 
 _ENTRY_SELECT_COLUMNS = (

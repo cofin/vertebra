@@ -16,6 +16,7 @@ from vertebra.db.adapters.redis.notify import (
 )
 from vertebra.db.driver import REDIS_DIALECT_TAG
 from vertebra.db.driver.resp import _AsyncRESPDriverBase, _SyncRESPDriverBase
+from vertebra.db.driver.resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -32,7 +33,9 @@ if TYPE_CHECKING:
 
 __all__ = (
     "AsyncRedisDriver",
+    "AsyncRedisQueueStore",
     "SyncRedisDriver",
+    "SyncRedisQueueStore",
 )
 
 
@@ -386,3 +389,35 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
     async def _close_client(cls, client: "AsyncRedisClient") -> None:
         """Close an asynchronous Redis client handle."""
         client.close()
+
+
+class SyncRedisQueueStore(SyncRESPQueueStore):
+    """Synchronous Redis queue store implementing SyncQueueStore over RESP3 Lua scripts."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        driver: SyncRedisDriver,
+        *,
+        notification_source: SyncRedisNotificationSource | None = None,
+        key_prefix: str = "vtb:queue",
+    ) -> None:
+        """Initialize the Redis synchronous queue store."""
+        super().__init__(driver, notification_source=notification_source, key_prefix=key_prefix)
+
+
+class AsyncRedisQueueStore(AsyncRESPQueueStore):
+    """Asynchronous Redis queue store implementing AsyncQueueStore over RESP3 Lua scripts."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        driver: AsyncRedisDriver,
+        *,
+        notification_source: AsyncRedisNotificationSource | None = None,
+        key_prefix: str = "vtb:queue",
+    ) -> None:
+        """Initialize the Redis asynchronous queue store."""
+        super().__init__(driver, notification_source=notification_source, key_prefix=key_prefix)

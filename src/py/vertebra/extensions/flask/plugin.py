@@ -4,10 +4,11 @@ import contextlib
 import weakref
 from typing import TYPE_CHECKING, Any, cast
 
+import msgspec
+
 from vertebra._vertebra import Request, Response, WsgiEnviron, run_wsgi_callable
 from vertebra.extensions.flask import json_provider as flask_json_provider
 from vertebra.extensions.flask import sessions as flask_sessions
-from vertebra.extensions.flask.config import VertebraConfig
 from vertebra.extensions.flask.fastpath import DirectRouteDispatcher
 from vertebra.extensions.flask.mcp import ToolRegistry, WsgiMCPApp, attach_mcp_routes
 from vertebra.extensions.flask.offload import offload_middlewares
@@ -22,13 +23,33 @@ if TYPE_CHECKING:
 
     from flask import Flask
 
+    from vertebra.extensions.flask.mcp import MCPConfig
     from vertebra.extensions.flask.offload import OffloadPlan
+    from vertebra.extensions.flask.openapi import OpenAPIConfig
     from vertebra.extensions.flask.router import CompiledRouter
+    from vertebra.extensions.flask.vite import ViteConfig
 
 __all__ = (
     "FlaskPluginState",
+    "VertebraConfig",
     "VertebraPlugin",
 )
+
+
+class VertebraConfig(msgspec.Struct, frozen=True):
+    """Configuration for the Vertebra Flask extension."""
+
+    compile_routes: bool = True
+    enable_fastpath: bool = True
+    offload_middlewares: bool = True
+    use_msgspec_json: bool = True
+    session_store: Any | None = None
+    static_url_path: str | None = None
+    static_folder: str | None = None
+    openapi: "OpenAPIConfig | None" = None
+    mcp: "MCPConfig | None" = None
+    vite: "ViteConfig | None" = None
+    app_attribute: str = "vertebra"
 
 
 class FlaskPluginState:

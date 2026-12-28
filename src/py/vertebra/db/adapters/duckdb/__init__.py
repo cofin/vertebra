@@ -11,9 +11,10 @@ if TYPE_CHECKING:
         duckdb_bootstrap_statements,
     )
     from vertebra.db.adapters.duckdb.core import DUCKDB_DIALECT_TAG, DuckDBCore
-    from vertebra.db.adapters.duckdb.driver import AsyncDuckDBDriver, SyncDuckDBDriver
-    from vertebra.db.adapters.duckdb.pipeline import (
+    from vertebra.db.adapters.duckdb.driver import (
+        AsyncDuckDBDriver,
         AsyncDuckDBPipeline,
+        SyncDuckDBDriver,
         SyncDuckDBPipeline,
     )
     from vertebra.db.adapters.duckdb.queue import (
@@ -47,7 +48,6 @@ __lazy_modules__ = [
     "vertebra.db.adapters.duckdb.config",
     "vertebra.db.adapters.duckdb.core",
     "vertebra.db.adapters.duckdb.driver",
-    "vertebra.db.adapters.duckdb.pipeline",
     "vertebra.db.adapters.duckdb.queue",
     "vertebra.db.arrow",
 ]
@@ -56,13 +56,13 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "DUCKDB_DIALECT_TAG": ("vertebra.db.adapters.duckdb.core", "DUCKDB_DIALECT_TAG"),
     "ArrowCursor": ("vertebra.db.arrow", "ArrowCursor"),
     "AsyncDuckDBDriver": ("vertebra.db.adapters.duckdb.driver", "AsyncDuckDBDriver"),
-    "AsyncDuckDBPipeline": ("vertebra.db.adapters.duckdb.pipeline", "AsyncDuckDBPipeline"),
+    "AsyncDuckDBPipeline": ("vertebra.db.adapters.duckdb.driver", "AsyncDuckDBPipeline"),
     "AsyncDuckDBQueueStore": ("vertebra.db.adapters.duckdb.queue", "AsyncDuckDBQueueStore"),
     "DuckDBConfig": ("vertebra.db.adapters.duckdb.config", "DuckDBConfig"),
     "DuckDBCore": ("vertebra.db.adapters.duckdb.core", "DuckDBCore"),
     "DuckDBSecretConfig": ("vertebra.db.adapters.duckdb.config", "DuckDBSecretConfig"),
     "SyncDuckDBDriver": ("vertebra.db.adapters.duckdb.driver", "SyncDuckDBDriver"),
-    "SyncDuckDBPipeline": ("vertebra.db.adapters.duckdb.pipeline", "SyncDuckDBPipeline"),
+    "SyncDuckDBPipeline": ("vertebra.db.adapters.duckdb.driver", "SyncDuckDBPipeline"),
     "SyncDuckDBQueueStore": ("vertebra.db.adapters.duckdb.queue", "SyncDuckDBQueueStore"),
     "duckdb_bootstrap_statements": ("vertebra.db.adapters.duckdb.config", "duckdb_bootstrap_statements"),
     "read_arrow_shm": ("vertebra.db.arrow", "read_arrow_shm"),

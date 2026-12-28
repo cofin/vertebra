@@ -7,7 +7,6 @@ from vertebra.db.driver.resp import (
     NON_KEY_COMMANDS,
     ClusterRedirect,
     PubSubMessage,
-    is_resp_auth_rejection,
 )
 from vertebra.db.driver.resp import (
     crc16_xmodem as _shared_crc16_xmodem,
@@ -35,7 +34,6 @@ __all__ = (
     "build_redis_client_kwargs",
     "crc16_xmodem",
     "hash_slot",
-    "is_redis_auth_rejection",
     "parse_cluster_redirect",
 )
 
@@ -57,11 +55,6 @@ class RedisCore:
     def parse_cluster_redirect(error_message: str | bytes) -> ClusterRedirect | None:
         """Parse a Redis Cluster MOVED or ASK redirection error."""
         return _shared_parse_cluster_redirect(error_message, native_module="vertebra.db.adapters.redis._native")
-
-
-def is_redis_auth_rejection(exc: BaseException) -> bool:
-    """Return True when `exc` represents a Redis authentication rejection."""
-    return is_resp_auth_rejection(exc)
 
 
 def build_redis_client_kwargs(

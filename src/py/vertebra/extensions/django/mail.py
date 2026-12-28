@@ -1,7 +1,5 @@
 """Django EMAIL_BACKEND implementation with synchronous and asynchronous delivery."""
 
-import asyncio
-import concurrent.futures
 from collections.abc import Iterable, Mapping
 from email.message import Message as StdlibEmailMessage
 from email.mime.base import MIMEBase
@@ -9,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from vertebra.extensions.web.sync_bridge import run_coro_sync
 from vertebra.framework.email import (
     EmailAttachment,
     EmailBackendType,
@@ -17,12 +16,9 @@ from vertebra.framework.email import (
     EmailService,
     SMTPEmailTransport,
 )
-from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
-
     from django.core.mail.backends.base import BaseEmailBackend as _BaseEmailBackend
 
 __all__ = (
@@ -170,14 +166,14 @@ class EmailBackend(_BaseEmailBackend):
     def close(self) -> None:
         """Close the active email transport connections."""
         self._is_open = False
-        _run_sync(self._service.close())
+        run_coro_sync(self._service.close())
 
     def send_messages(self, email_messages: Iterable[Any]) -> int:
         """Synchronously send a batch of Django ``EmailMessage`` objects inside one event loop run."""
         batch = list(email_messages)
         if not batch:
             return 0
-        return _run_sync(self.asend_messages(batch))
+        return run_coro_sync(self.asend_messages(batch))
 
     async def asend_messages(self, email_messages: Iterable[Any]) -> int:
         """Asynchronously send a batch of Django ``EmailMessage`` objects and return the count sent."""
@@ -288,16 +284,6 @@ def __getattr__(name: str) -> Any:
         return ensure_module("django.core.mail.backends.base", package="django").BaseEmailBackend
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
-
-
-def _run_sync[T](coro: "Coroutine[Any, Any, T]") -> T:
-    """Execute an async email coroutine synchronously even inside an active event loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return run_async(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(run_async, coro).result()
 
 
 def _configured_django_settings() -> Any | None:

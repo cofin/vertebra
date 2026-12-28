@@ -1,6 +1,5 @@
 """DuckDB-backed synchronous and asynchronous SQL queue stores."""
 
-import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -8,7 +7,6 @@ from vertebra._vertebra import DatabaseError, SerializationFailure
 from vertebra.db.driver.capabilities import (
     AsyncNotificationSource,
     QueueEntry,
-    QueueReservation,
     SyncNotificationSource,
 )
 from vertebra.db.driver.sql_queue import (
@@ -51,6 +49,8 @@ class _BaseDuckDBQueueStore(_BaseSqlQueueStore):
         supports_returning=True,
         boolean_cancel_flag=True,
     )
+    _ddl_in_transaction = True
+    _identity_max_retries = _IDENTITY_MAX_RETRIES
 
     def _ddl_statements(self) -> tuple[str, ...]:
         _, bare_table = parse_table_identifier(self._table_name, "table_name")
@@ -189,7 +189,7 @@ class _BaseDuckDBQueueStore(_BaseSqlQueueStore):
         """
         return sql, (*self._sql_dialect.bind(pairs), now_ms, now_ms, limit)
 
-    def _claim_job_select_sql(self, job_id: str, *, now_ms: int) -> SqlStatement:
+    def _claim_job_select_by_id_sql(self, job_id: str, *, now_ms: int) -> SqlStatement:
         sql = f"""
         SELECT job_id, status, attempt
         FROM {self._table_name}
@@ -201,7 +201,7 @@ class _BaseDuckDBQueueStore(_BaseSqlQueueStore):
         """
         return sql, (job_id, now_ms, now_ms)
 
-    def _claim_update_sql(
+    def _claim_returning_update_sql(
         self,
         job_id: str,
         *,
@@ -243,8 +243,8 @@ class _BaseDuckDBQueueStore(_BaseSqlQueueStore):
         job_id: str,
         task_name: str,
         ttl_seconds: float | None,
-        now_ms: int,
     ) -> SqlStatement:
+        now_ms = self._now_ms()
         expires_at_ms = now_ms + int(ttl_seconds * 1000) if ttl_seconds is not None else None
         sql = f"""
         INSERT INTO {self._unique_keys_table_name} (unique_key, job_id, task_name, expires_at_ms, created_at_ms)
@@ -313,20 +313,6 @@ class SyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseSyncSqlQueueStore):
             unique_keys_table_name=unique_keys_table_name,
         )
 
-    def ensure_schema(self) -> None:
-        """Idempotently create queue, lease, and uniqueness tables and indexes."""
-        with self._driver.transaction():
-            for stmt in self._ddl_statements():
-                self._driver.execute(stmt)
-
-    def enqueue(self, entry: QueueEntry) -> str:
-        """Enqueue a single queue entry and emit an optional wakeup notification."""
-        jid = entry.job_id or uuid.uuid4().hex
-        self._driver.execute(*self._enqueue_sql(entry, jid, self._now_ms()))
-        if self._notification_source is not None:
-            self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
-        return jid
-
     def claim(
         self,
         queues: Sequence[str],
@@ -348,7 +334,7 @@ class SyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseSyncSqlQueueStore):
                     candidates = self._driver.select(*self._claim_select_sql(queues, now_ms=now_ms, limit=limit))
                     for candidate in candidates:
                         rows = self._driver.select(
-                            *self._claim_update_sql(
+                            *self._claim_returning_update_sql(
                                 str(candidate["job_id"]),
                                 worker_id=worker_id,
                                 lease_until_ms=lease_until_ms,
@@ -376,7 +362,7 @@ class SyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseSyncSqlQueueStore):
         now_ms = self._now_ms()
         lease_until_ms = now_ms + int(lease_seconds * 1000)
         with self._driver.transaction():
-            candidate = self._driver.select_one_or_none(*self._claim_job_select_sql(job_id, now_ms=now_ms))
+            candidate = self._driver.select_one_or_none(*self._claim_job_select_by_id_sql(job_id, now_ms=now_ms))
             if candidate is None:
                 return None
             next_attempt = (
@@ -385,7 +371,7 @@ class SyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseSyncSqlQueueStore):
             if expected_attempt is not None and next_attempt != expected_attempt:
                 return None
             rows = self._driver.select(
-                *self._claim_update_sql(
+                *self._claim_returning_update_sql(
                     job_id,
                     worker_id=worker_id,
                     lease_until_ms=lease_until_ms,
@@ -393,46 +379,6 @@ class SyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseSyncSqlQueueStore):
                 )
             )
             return self._decode_entry(rows[0]) if rows else None
-
-    def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
-        """Atomically remove and return a dead-lettered queue entry by job_id."""
-        rows = self._driver.select(*self._pop_dead_letter_sql(job_id))
-        return self._decode_entry(rows[0]) if rows else None
-
-    def reserve_identity(
-        self,
-        key: str,
-        *,
-        job_id: str,
-        task_name: str,
-        ttl_seconds: float | None = None,
-    ) -> QueueReservation | None:
-        """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        for _ in range(_IDENTITY_MAX_RETRIES):
-            rows = self._driver.select(
-                *self._reserve_identity_sql(
-                    key,
-                    job_id=job_id,
-                    task_name=task_name,
-                    ttl_seconds=ttl_seconds,
-                    now_ms=self._now_ms(),
-                )
-            )
-            if rows:
-                return None
-            existing = self.get_reservation(key)
-            if existing is not None:
-                return existing
-        msg = f"Failed to resolve identity reservation for key {key!r} after {_IDENTITY_MAX_RETRIES} attempts"
-        raise RuntimeError(msg)
-
-    def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
-        """Reserve an idempotency key for ttl_seconds."""
-        return len(self._driver.select(*self._reserve_unique_key_sql(key, ttl_seconds))) > 0
-
-    def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
-        """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
-        return len(self._driver.select(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds))) > 0
 
 
 class AsyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseAsyncSqlQueueStore):
@@ -460,20 +406,6 @@ class AsyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseAsyncSqlQueueStore):
             unique_keys_table_name=unique_keys_table_name,
         )
 
-    async def ensure_schema(self) -> None:
-        """Idempotently create queue, lease, and uniqueness tables and indexes."""
-        async with self._driver.transaction():
-            for stmt in self._ddl_statements():
-                await self._driver.execute(stmt)
-
-    async def enqueue(self, entry: QueueEntry) -> str:
-        """Enqueue a single queue entry and emit an optional wakeup notification."""
-        jid = entry.job_id or uuid.uuid4().hex
-        await self._driver.execute(*self._enqueue_sql(entry, jid, self._now_ms()))
-        if self._notification_source is not None:
-            await self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
-        return jid
-
     async def claim(
         self,
         queues: Sequence[str],
@@ -495,7 +427,7 @@ class AsyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseAsyncSqlQueueStore):
                     candidates = await self._driver.select(*self._claim_select_sql(queues, now_ms=now_ms, limit=limit))
                     for candidate in candidates:
                         rows = await self._driver.select(
-                            *self._claim_update_sql(
+                            *self._claim_returning_update_sql(
                                 str(candidate["job_id"]),
                                 worker_id=worker_id,
                                 lease_until_ms=lease_until_ms,
@@ -523,7 +455,7 @@ class AsyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseAsyncSqlQueueStore):
         now_ms = self._now_ms()
         lease_until_ms = now_ms + int(lease_seconds * 1000)
         async with self._driver.transaction():
-            candidate = await self._driver.select_one_or_none(*self._claim_job_select_sql(job_id, now_ms=now_ms))
+            candidate = await self._driver.select_one_or_none(*self._claim_job_select_by_id_sql(job_id, now_ms=now_ms))
             if candidate is None:
                 return None
             next_attempt = (
@@ -532,7 +464,7 @@ class AsyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseAsyncSqlQueueStore):
             if expected_attempt is not None and next_attempt != expected_attempt:
                 return None
             rows = await self._driver.select(
-                *self._claim_update_sql(
+                *self._claim_returning_update_sql(
                     job_id,
                     worker_id=worker_id,
                     lease_until_ms=lease_until_ms,
@@ -540,46 +472,6 @@ class AsyncDuckDBQueueStore(_BaseDuckDBQueueStore, BaseAsyncSqlQueueStore):
                 )
             )
             return self._decode_entry(rows[0]) if rows else None
-
-    async def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
-        """Atomically remove and return a dead-lettered queue entry by job_id."""
-        rows = await self._driver.select(*self._pop_dead_letter_sql(job_id))
-        return self._decode_entry(rows[0]) if rows else None
-
-    async def reserve_identity(
-        self,
-        key: str,
-        *,
-        job_id: str,
-        task_name: str,
-        ttl_seconds: float | None = None,
-    ) -> QueueReservation | None:
-        """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        for _ in range(_IDENTITY_MAX_RETRIES):
-            rows = await self._driver.select(
-                *self._reserve_identity_sql(
-                    key,
-                    job_id=job_id,
-                    task_name=task_name,
-                    ttl_seconds=ttl_seconds,
-                    now_ms=self._now_ms(),
-                )
-            )
-            if rows:
-                return None
-            existing = await self.get_reservation(key)
-            if existing is not None:
-                return existing
-        msg = f"Failed to resolve identity reservation for key {key!r} after {_IDENTITY_MAX_RETRIES} attempts"
-        raise RuntimeError(msg)
-
-    async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
-        """Reserve an idempotency key for ttl_seconds."""
-        return len(await self._driver.select(*self._reserve_unique_key_sql(key, ttl_seconds))) > 0
-
-    async def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
-        """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
-        return len(await self._driver.select(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds))) > 0
 
 
 def _is_duckdb_conflict_error(exc: BaseException) -> bool:

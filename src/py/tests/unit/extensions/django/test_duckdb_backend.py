@@ -22,12 +22,12 @@ from vertebra.extensions.django.db.backends.duckdb.base import (
     DuckDBCreation,
     DuckDBCursorWrapper,
     DuckDBFeatures,
+    DuckDBIntrospection,
+    DuckDBOperations,
+    DuckDBSchemaEditor,
     DuckDBValidation,
     _format_to_qmark,
 )
-from vertebra.extensions.django.db.backends.duckdb.introspection import DuckDBIntrospection
-from vertebra.extensions.django.db.backends.duckdb.operations import DuckDBOperations
-from vertebra.extensions.django.db.backends.duckdb.schema import DuckDBSchemaEditor
 
 if TYPE_CHECKING:
     from pathlib import Path

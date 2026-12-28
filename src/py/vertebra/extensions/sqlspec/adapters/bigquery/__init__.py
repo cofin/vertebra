@@ -5,18 +5,16 @@ from typing import TYPE_CHECKING
 from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
+    from vertebra.extensions.sqlspec.adapters.bigquery.config import (
+        BigQueryAsyncConfig,
         BigQueryAsyncConnectionContext,
         BigQueryAsyncSessionContext,
         BigQueryConnectionParams,
         BigQueryDriverFeatures,
         BigQueryPoolParams,
+        BigQuerySyncConfig,
         BigQuerySyncConnectionContext,
         BigQuerySyncSessionContext,
-    )
-    from vertebra.extensions.sqlspec.adapters.bigquery.config import (
-        BigQueryAsyncConfig,
-        BigQuerySyncConfig,
     )
     from vertebra.extensions.sqlspec.adapters.bigquery.core import (
         BIGQUERY_STATEMENT_CONFIG,
@@ -79,16 +77,17 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
     __name__,
     __all__,
     {
-        "._typing": (
+        ".config": (
+            "BigQueryAsyncConfig",
             "BigQueryAsyncConnectionContext",
             "BigQueryAsyncSessionContext",
             "BigQueryConnectionParams",
             "BigQueryDriverFeatures",
             "BigQueryPoolParams",
+            "BigQuerySyncConfig",
             "BigQuerySyncConnectionContext",
             "BigQuerySyncSessionContext",
         ),
-        ".config": ("BigQueryAsyncConfig", "BigQuerySyncConfig"),
         ".core": (
             "BIGQUERY_STATEMENT_CONFIG",
             "BigQueryConnection",

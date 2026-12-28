@@ -5,8 +5,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from vertebra.extensions.django.checks import register_django_checks
-from vertebra.extensions.django.config import VertebraConfig
-from vertebra.extensions.django.plugin import VertebraPlugin
+from vertebra.extensions.django.plugin import VertebraConfig, VertebraPlugin
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:

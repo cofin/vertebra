@@ -29,6 +29,11 @@ __all__ = (
     "RevocationUnavailableError",
     "SQLSpecAccessTokenRevocationStore",
     "SecurityEpochStore",
+    "_decode_b64url",
+    "_is_strict_claim_text",
+    "_new_event_id",
+    "_new_id",
+    "_read_entropy",
 )
 
 

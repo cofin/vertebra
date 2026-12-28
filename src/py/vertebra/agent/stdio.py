@@ -19,6 +19,8 @@ type RequestIdKey = tuple[type[str | int], str | int]
 
 __all__ = (
     "RequestIdKey",
+    "_extract_request_key",
+    "_read_bounded_text_line",
     "is_acp_initialize_frame",
     "is_litestar_mcp_app",
     "run_agent_stdio",

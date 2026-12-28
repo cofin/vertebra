@@ -22,18 +22,16 @@ from tests._support.sql import (
 from vertebra.db.adapters.databricks import DatabricksConfig
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import NotSupportedError
-from vertebra.extensions.sqlspec.adapters.databricks._typing import (
+from vertebra.extensions.sqlspec.adapters.databricks.config import (
+    DatabricksAsyncConfig,
     DatabricksAsyncConnectionContext,
     DatabricksAsyncSessionContext,
     DatabricksConnectionParams,
     DatabricksDriverFeatures,
     DatabricksPoolParams,
+    DatabricksSyncConfig,
     DatabricksSyncConnectionContext,
     DatabricksSyncSessionContext,
-)
-from vertebra.extensions.sqlspec.adapters.databricks.config import (
-    DatabricksAsyncConfig,
-    DatabricksSyncConfig,
 )
 from vertebra.extensions.sqlspec.adapters.databricks.core import (
     build_connection_config,

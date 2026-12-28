@@ -2,7 +2,8 @@
 
 import re
 import time
-from collections.abc import Mapping, Sequence
+import uuid
+from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 from typing import Any, ClassVar, Literal
 
@@ -25,10 +26,12 @@ from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.text import validate_identifier
 
 __all__ = (
+    "AsyncClaimableSqlQueueStore",
     "BaseAsyncSqlQueueStore",
     "BaseSyncSqlQueueStore",
     "SqlQueueDialect",
     "SqlStatement",
+    "SyncClaimableSqlQueueStore",
     "build_queue_statistics",
     "build_renewal_result",
     "compute_next_due_delay",
@@ -350,6 +353,11 @@ class _BaseSqlQueueStore:
     _unique_keys_table_name: str
     _sql_dialect: ClassVar[SqlQueueDialect]
     _statistics_status_map: ClassVar[Mapping[str, str] | None] = None
+    _ddl_in_transaction: ClassVar[bool] = False
+    _claim_mode: ClassVar[Literal["single", "select_update", "custom"]] = "custom"
+    _renew_claims_returns_rows: ClassVar[bool] = False
+    _pop_dl_returns_rows: ClassVar[bool] = False
+    _identity_max_retries: ClassVar[int] = 1
 
     @property
     def table_name(self) -> str:
@@ -752,6 +760,62 @@ class _BaseSqlQueueStore:
     def _release_unique_key_sql(self, key: str) -> SqlStatement:
         return self._reset_identity_sql(key, None)
 
+    def _ddl_statements(self) -> tuple[str, ...]:
+        raise NotImplementedError
+
+    @staticmethod
+    def _is_ignored_ddl_error(exc: Exception) -> bool:
+        _ = exc
+        return False
+
+    def _wakeup_channel(self, entry: QueueEntry) -> str:
+        return f"vtb:queue:{entry.queue}"
+
+    def _enqueue_sql(self, entry: QueueEntry, job_id: str, now_ms: int) -> SqlStatement:
+        raise NotImplementedError
+
+    def _claim_sql(self, queues: Sequence[str], *, limit: int, worker_id: str, lease_seconds: float) -> SqlStatement:
+        raise NotImplementedError
+
+    def _claim_job_sql(
+        self, job_id: str, *, worker_id: str, lease_seconds: float, expected_attempt: int | None
+    ) -> SqlStatement:
+        raise NotImplementedError
+
+    def _claim_select_sql(self, queues: Sequence[str], *, now_ms: int, limit: int) -> SqlStatement:
+        raise NotImplementedError
+
+    def _claim_job_select_sql(self, job_id: str, now_ms: int) -> SqlStatement:
+        raise NotImplementedError
+
+    def _claim_update_sql(
+        self, row: Mapping[str, Any], *, worker_id: str, lease_until_ms: int, now_ms: int
+    ) -> tuple[str, tuple[Any, ...] | dict[str, Any], dict[str, Any]]:
+        raise NotImplementedError
+
+    def _pop_dead_letter_sql(self, job_id: str) -> SqlStatement:
+        raise NotImplementedError
+
+    def _dead_letter_select_sql(self, job_id: str) -> SqlStatement:
+        raise NotImplementedError
+
+    def _dead_letter_delete_sql(self, job_id: str) -> SqlStatement:
+        return self._sql_dialect.statement(
+            f"DELETE FROM {self._table_name} WHERE {self._sql_dialect.id_column} = :job_id AND status = 'dead_letter'",
+            job_id=job_id,
+        )
+
+    def _reserve_identity_sql(
+        self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None
+    ) -> SqlStatement:
+        raise NotImplementedError
+
+    def _reserve_unique_key_sql(self, key: str, ttl_seconds: float) -> SqlStatement:
+        raise NotImplementedError
+
+    def _acquire_lease_sql(self, lease_key: str, owner_id: str, ttl_seconds: float) -> SqlStatement:
+        raise NotImplementedError
+
     def _release_lease_sql(self, lease_key: str, *, owner_id: str) -> SqlStatement:
         d = self._sql_dialect
         return d.statement(
@@ -765,6 +829,115 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelR
     """Execute common synchronous queue operations with adapter-specific SQL hooks."""
 
     __slots__ = ()
+
+    def _execute_write_won(self, sql: str, params: Any) -> bool:
+        if self._sql_dialect.supports_returning:
+            return len(self._driver.select(sql, params)) > 0
+        return bool(self._driver.execute(sql, params) > 0)
+
+    def _reserve_identity_with(self, key: str, build_sql: Callable[[], SqlStatement]) -> QueueReservation | None:
+        if self._identity_max_retries <= 1:
+            if self._execute_write_won(*build_sql()):
+                return None
+            return self.get_reservation(key)
+        for _ in range(self._identity_max_retries):
+            if self._execute_write_won(*build_sql()):
+                return None
+            existing = self.get_reservation(key)
+            if existing is not None:
+                return existing
+        msg = f"Failed to resolve identity reservation for key {key!r} after {self._identity_max_retries} attempts"
+        raise RuntimeError(msg)
+
+    def ensure_schema(self) -> None:
+        """Idempotently create queue, lease, and uniqueness tables and indexes."""
+        stmts = self._ddl_statements()
+        if self._ddl_in_transaction:
+            with self._driver.transaction():
+                for stmt in stmts:
+                    self._driver.execute(stmt)
+            return
+        for stmt in stmts:
+            try:
+                self._driver.execute(stmt)
+            except Exception as exc:
+                if self._is_ignored_ddl_error(exc):
+                    continue
+                raise
+
+    def enqueue(self, entry: QueueEntry) -> str:
+        """Enqueue a single queue entry and emit an optional notification wakeup."""
+        jid = entry.job_id or uuid.uuid4().hex
+        self._driver.execute(*self._enqueue_sql(entry, jid, self._now_ms()))
+        if self._notification_source is not None:
+            self._notification_source.publish(self._wakeup_channel(entry), f"wakeup:{jid}")
+        return jid
+
+    def claim(
+        self,
+        queues: Sequence[str],
+        *,
+        limit: int = 1,
+        worker_id: str,
+        lease_seconds: float = 30.0,
+    ) -> list[QueueEntry]:
+        """Atomically claim up to limit ready jobs under a visibility lease."""
+        if self._claim_mode == "custom":
+            raise NotImplementedError
+        validate_positive_limit(limit)
+        if not queues:
+            return []
+        if self._claim_mode == "single":
+            rows = self._driver.select(
+                *self._claim_sql(queues, limit=limit, worker_id=worker_id, lease_seconds=lease_seconds)
+            )
+            return [self._decode_entry(row) for row in rows]
+        now_ms = self._now_ms()
+        lease_until_ms = now_ms + int(lease_seconds * 1000)
+        results: list[QueueEntry] = []
+        with self._driver.transaction():
+            for row in self._driver.select(*self._claim_select_sql(queues, now_ms=now_ms, limit=limit)):
+                upd_sql, upd_params, lowered = self._claim_update_sql(
+                    row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
+                )
+                self._driver.execute(upd_sql, upd_params)
+                results.append(self._decode_entry(lowered))
+        return results
+
+    def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
+        """Atomically remove and return a dead-lettered queue entry by job_id."""
+        if self._sql_dialect.supports_returning or self._pop_dl_returns_rows:
+            rows = self._driver.select(*self._pop_dead_letter_sql(job_id))
+            return self._decode_entry(rows[0]) if rows else None
+        select_sql, select_params = self._dead_letter_select_sql(job_id)
+        with self._driver.transaction():
+            row = self._driver.select_one_or_none(select_sql, select_params)
+            if row is None:
+                return None
+            self._driver.execute(*self._dead_letter_delete_sql(job_id))
+            return self._decode_entry(row)
+
+    def reserve_identity(
+        self,
+        key: str,
+        *,
+        job_id: str,
+        task_name: str,
+        ttl_seconds: float | None = None,
+    ) -> QueueReservation | None:
+        """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
+        return self._reserve_identity_with(
+            key,
+            lambda: self._reserve_identity_sql(key, job_id=job_id, task_name=task_name, ttl_seconds=ttl_seconds),
+        )
+
+    def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
+        """Reserve an idempotency key for ttl_seconds."""
+        return self._execute_write_won(*self._reserve_unique_key_sql(key, ttl_seconds))
+
+    def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
+        """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
+        return self._execute_write_won(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds))
 
     def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
         """Enqueue each entry and return its assigned identifier in input order."""
@@ -822,7 +995,7 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelR
         ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return QueueHeartbeatResult()
-        if self._sql_dialect.supports_returning:
+        if self._sql_dialect.supports_returning or self._renew_claims_returns_rows:
             rows = self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
             return self._renewal_result(ids, rows)
         affected = int(
@@ -981,6 +1154,115 @@ class BaseAsyncSqlQueueStore(
 
     __slots__ = ()
 
+    async def _execute_write_won(self, sql: str, params: Any) -> bool:
+        if self._sql_dialect.supports_returning:
+            return len(await self._driver.select(sql, params)) > 0
+        return bool((await self._driver.execute(sql, params)) > 0)
+
+    async def _reserve_identity_with(self, key: str, build_sql: Callable[[], SqlStatement]) -> QueueReservation | None:
+        if self._identity_max_retries <= 1:
+            if await self._execute_write_won(*build_sql()):
+                return None
+            return await self.get_reservation(key)
+        for _ in range(self._identity_max_retries):
+            if await self._execute_write_won(*build_sql()):
+                return None
+            existing = await self.get_reservation(key)
+            if existing is not None:
+                return existing
+        msg = f"Failed to resolve identity reservation for key {key!r} after {self._identity_max_retries} attempts"
+        raise RuntimeError(msg)
+
+    async def ensure_schema(self) -> None:
+        """Idempotently create queue, lease, and uniqueness tables and indexes."""
+        stmts = self._ddl_statements()
+        if self._ddl_in_transaction:
+            async with self._driver.transaction():
+                for stmt in stmts:
+                    await self._driver.execute(stmt)
+            return
+        for stmt in stmts:
+            try:
+                await self._driver.execute(stmt)
+            except Exception as exc:
+                if self._is_ignored_ddl_error(exc):
+                    continue
+                raise
+
+    async def enqueue(self, entry: QueueEntry) -> str:
+        """Enqueue a single queue entry and emit an optional notification wakeup."""
+        jid = entry.job_id or uuid.uuid4().hex
+        await self._driver.execute(*self._enqueue_sql(entry, jid, self._now_ms()))
+        if self._notification_source is not None:
+            await self._notification_source.publish(self._wakeup_channel(entry), f"wakeup:{jid}")
+        return jid
+
+    async def claim(
+        self,
+        queues: Sequence[str],
+        *,
+        limit: int = 1,
+        worker_id: str,
+        lease_seconds: float = 30.0,
+    ) -> list[QueueEntry]:
+        """Atomically claim up to limit ready jobs under a visibility lease."""
+        if self._claim_mode == "custom":
+            raise NotImplementedError
+        validate_positive_limit(limit)
+        if not queues:
+            return []
+        if self._claim_mode == "single":
+            rows = await self._driver.select(
+                *self._claim_sql(queues, limit=limit, worker_id=worker_id, lease_seconds=lease_seconds)
+            )
+            return [self._decode_entry(row) for row in rows]
+        now_ms = self._now_ms()
+        lease_until_ms = now_ms + int(lease_seconds * 1000)
+        results: list[QueueEntry] = []
+        async with self._driver.transaction():
+            for row in await self._driver.select(*self._claim_select_sql(queues, now_ms=now_ms, limit=limit)):
+                upd_sql, upd_params, lowered = self._claim_update_sql(
+                    row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
+                )
+                await self._driver.execute(upd_sql, upd_params)
+                results.append(self._decode_entry(lowered))
+        return results
+
+    async def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
+        """Atomically remove and return a dead-lettered queue entry by job_id."""
+        if self._sql_dialect.supports_returning or self._pop_dl_returns_rows:
+            rows = await self._driver.select(*self._pop_dead_letter_sql(job_id))
+            return self._decode_entry(rows[0]) if rows else None
+        select_sql, select_params = self._dead_letter_select_sql(job_id)
+        async with self._driver.transaction():
+            row = await self._driver.select_one_or_none(select_sql, select_params)
+            if row is None:
+                return None
+            await self._driver.execute(*self._dead_letter_delete_sql(job_id))
+            return self._decode_entry(row)
+
+    async def reserve_identity(
+        self,
+        key: str,
+        *,
+        job_id: str,
+        task_name: str,
+        ttl_seconds: float | None = None,
+    ) -> QueueReservation | None:
+        """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
+        return await self._reserve_identity_with(
+            key,
+            lambda: self._reserve_identity_sql(key, job_id=job_id, task_name=task_name, ttl_seconds=ttl_seconds),
+        )
+
+    async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
+        """Reserve an idempotency key for ttl_seconds."""
+        return await self._execute_write_won(*self._reserve_unique_key_sql(key, ttl_seconds))
+
+    async def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
+        """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
+        return await self._execute_write_won(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds))
+
     async def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
         """Enqueue each entry and return its assigned identifier in input order."""
         return [await self.enqueue(entry) for entry in entries]
@@ -1039,7 +1321,7 @@ class BaseAsyncSqlQueueStore(
         ids = sorted(normalize_job_ids(job_ids))
         if not ids:
             return QueueHeartbeatResult()
-        if self._sql_dialect.supports_returning:
+        if self._sql_dialect.supports_returning or self._renew_claims_returns_rows:
             rows = await self._driver.select(
                 *self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds)
             )
@@ -1191,6 +1473,84 @@ class BaseAsyncSqlQueueStore(
     async def aclose(self) -> None:
         """Close the backing driver."""
         await self._driver.close()
+
+
+class SyncClaimableSqlQueueStore(BaseSyncSqlQueueStore):
+    """Synchronous SQL queue store base adding targeted ``claim_job`` support."""
+
+    def claim_job(
+        self,
+        job_id: str,
+        *,
+        worker_id: str,
+        lease_seconds: float = 30.0,
+        expected_attempt: int | None = None,
+    ) -> QueueEntry | None:
+        """Atomically claim a specific ready job by job_id under a visibility lease."""
+        if self._claim_mode == "custom":
+            raise NotImplementedError
+        if self._claim_mode == "single":
+            rows = self._driver.select(
+                *self._claim_job_sql(
+                    job_id,
+                    worker_id=worker_id,
+                    lease_seconds=lease_seconds,
+                    expected_attempt=expected_attempt,
+                )
+            )
+            return self._decode_entry(rows[0]) if rows else None
+        now_ms = self._now_ms()
+        lease_until_ms = now_ms + int(lease_seconds * 1000)
+        with self._driver.transaction():
+            row = self._driver.select_one_or_none(*self._claim_job_select_sql(job_id, now_ms))
+            if row is None:
+                return None
+            upd_sql, upd_params, lowered = self._claim_update_sql(
+                row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
+            )
+            if expected_attempt is not None and lowered["attempt"] != expected_attempt:
+                return None
+            self._driver.execute(upd_sql, upd_params)
+            return self._decode_entry(lowered)
+
+
+class AsyncClaimableSqlQueueStore(BaseAsyncSqlQueueStore):
+    """Asynchronous SQL queue store base adding targeted ``claim_job`` support."""
+
+    async def claim_job(
+        self,
+        job_id: str,
+        *,
+        worker_id: str,
+        lease_seconds: float = 30.0,
+        expected_attempt: int | None = None,
+    ) -> QueueEntry | None:
+        """Atomically claim a specific ready job by job_id under a visibility lease."""
+        if self._claim_mode == "custom":
+            raise NotImplementedError
+        if self._claim_mode == "single":
+            rows = await self._driver.select(
+                *self._claim_job_sql(
+                    job_id,
+                    worker_id=worker_id,
+                    lease_seconds=lease_seconds,
+                    expected_attempt=expected_attempt,
+                )
+            )
+            return self._decode_entry(rows[0]) if rows else None
+        now_ms = self._now_ms()
+        lease_until_ms = now_ms + int(lease_seconds * 1000)
+        async with self._driver.transaction():
+            row = await self._driver.select_one_or_none(*self._claim_job_select_sql(job_id, now_ms))
+            if row is None:
+                return None
+            upd_sql, upd_params, lowered = self._claim_update_sql(
+                row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
+            )
+            if expected_attempt is not None and lowered["attempt"] != expected_attempt:
+                return None
+            await self._driver.execute(upd_sql, upd_params)
+            return self._decode_entry(lowered)
 
 
 @lru_cache(maxsize=256)

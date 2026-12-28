@@ -4,7 +4,6 @@ from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Self
 
-from vertebra._vertebra import NotFoundError
 from vertebra.db.arrow import (
     ARROW_SHM_THRESHOLD_ROWS,
     ArrowCursor,
@@ -14,7 +13,6 @@ from vertebra.db.driver._common import (
     CommonDriverMixin,
     prepare_tabular_insert,
 )
-from vertebra.utils.schema import to_value_type
 
 __all__ = ("SyncDatabaseDriver",)
 
@@ -118,6 +116,14 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
             total += self.execute(sql, params, **kwargs)
         return total
 
+    def _execute_cursor(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+    ) -> Any:
+        """Execute `sql` and return an open native cursor for cursor-backed drivers."""
+        raise NotImplementedError
+
     def execute_tuples(
         self,
         sql: str,
@@ -125,6 +131,12 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         **kwargs: Any,
     ) -> list[tuple[Any, ...]]:
         """Execute a query and return unboxed tuple rows."""
+        if self._cursor_backed:
+            cur = self._execute_cursor(sql, parameters)
+            if cur.description is None:
+                return []
+            rows: list[tuple[Any, ...]] = cur.fetchall()
+            return rows
         rows, _ = self.execute_with_description(sql, parameters, **kwargs)
         return rows
 
@@ -135,6 +147,14 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         **kwargs: Any,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         """Execute a query and return `(tuple_rows, column_names)`."""
+        if self._cursor_backed:
+            cur = self._execute_cursor(sql, parameters)
+            description = cur.description
+            if description is None:
+                return [], ()
+            names = tuple(col[0] for col in description)
+            rows: list[tuple[Any, ...]] = cur.fetchall()
+            return rows, names
         raise NotImplementedError
 
     def select(
@@ -158,10 +178,17 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
+        if self._cursor_backed:
+            cur = self._execute_cursor(sql, parameters)
+            description = cur.description
+            row = cur.fetchone() if description is not None else None
+            if row is None or description is None:
+                raise self._no_row_error()
+            names = tuple(col[0] for col in description)
+            return self.hydrate_rows((row,), names, schema_type)[0]
         rows, cols = self.execute_with_description(sql, parameters, **kwargs)
         if not rows:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
+            raise self._no_row_error()
         return self.hydrate_rows((rows[0],), cols, schema_type)[0]
 
     def select_one_or_none(
@@ -173,10 +200,39 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         **kwargs: Any,
     ) -> Any | None:
         """Execute a query and return the first row or `None` when empty."""
+        if self._cursor_backed:
+            cur = self._execute_cursor(sql, parameters)
+            description = cur.description
+            row = cur.fetchone() if description is not None else None
+            if row is None or description is None:
+                return None
+            names = tuple(col[0] for col in description)
+            return self.hydrate_rows((row,), names, schema_type)[0]
         rows, cols = self.execute_with_description(sql, parameters, **kwargs)
         if not rows:
             return None
         return self.hydrate_rows((rows[0],), cols, schema_type)[0]
+
+    def select_many(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        size: int = 100,
+        schema_type: type[Any] | None = None,
+        **kwargs: Any,
+    ) -> list[Any]:
+        """Execute a `SELECT` query and return at most `size` rows."""
+        if self._cursor_backed:
+            cur = self._execute_cursor(sql, parameters)
+            description = cur.description
+            if description is None:
+                return []
+            rows = cur.fetchmany(size)
+            names = tuple(col[0] for col in description)
+            return self.hydrate_rows(rows, names, schema_type)
+        rows, cols = self.execute_with_description(sql, parameters, **kwargs)
+        return self.hydrate_rows(rows[:size], cols, schema_type)
 
     def select_value(
         self,
@@ -187,16 +243,54 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         **kwargs: Any,
     ) -> Any:
         """Execute a query and return the first scalar column, raising `NotFoundError` when 0 rows match."""
+        if self._cursor_backed:
+            cur = self._execute_cursor(sql, parameters)
+            row = cur.fetchone() if cur.description is not None else None
+            if row is None:
+                raise self._no_row_error()
+            return self._coerce_scalar(row[0] if row else None, value_type)
         rows, _ = self.execute_with_description(sql, parameters, **kwargs)
         if not rows:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
+            raise self._no_row_error()
         if not rows[0]:
             return None
-        val = rows[0][0]
-        if value_type is not None and val is not None:
-            return to_value_type(val, value_type)
-        return val
+        return self._coerce_scalar(rows[0][0], value_type)
+
+    def select_value_or_none(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        value_type: type[Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute a `SELECT` query and return the first scalar value or `None` when empty."""
+        if self._cursor_backed:
+            cur = self._execute_cursor(sql, parameters)
+            row = cur.fetchone() if cur.description is not None else None
+            if row is None:
+                return None
+            return self._coerce_scalar(row[0] if row else None, value_type)
+        rows, _ = self.execute_with_description(sql, parameters, **kwargs)
+        if not rows or not rows[0]:
+            return None
+        return self._coerce_scalar(rows[0][0], value_type)
+
+    def select_with_total(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        schema_type: type[Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[list[Any], int]:
+        """Execute a `SELECT` query and return `(rows, total_count)`."""
+        rows = self.select(sql, parameters, schema_type=schema_type, **kwargs)
+        count_sql = self._build_limit_count_sql(sql)
+        if count_sql is not None:
+            total_val = self.select_value(count_sql, parameters)
+            return rows, int(total_val or 0)
+        return rows, len(rows)
 
     def select_to_arrow(
         self,

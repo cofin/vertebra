@@ -57,9 +57,7 @@ __all__ = (
     "escape_oracle_literal",
     "extract_duality_view_etag",
     "inject_duality_view_etag",
-    "is_oracle_already_exists",
     "is_oracle_table_missing",
-    "is_oracle_unique_violation",
     "map_native_database_exception",
     "map_oracle_exception",
     "native_statement_config",
@@ -224,16 +222,6 @@ def map_oracle_exception(exc: BaseException) -> Exception | None:
 def is_oracle_table_missing(exc: BaseException) -> bool:
     """Return True when an Oracle exception indicates `ORA-00942` missing table or view."""
     return _extract_ora_code(exc) == ORACLE_TABLE_NOT_FOUND_ERROR or "ORA-00942" in str(exc)
-
-
-def is_oracle_already_exists(exc: BaseException) -> bool:
-    """Return True when an Oracle exception indicates `ORA-00955` name already in use."""
-    return _extract_ora_code(exc) == ORACLE_ALREADY_EXISTS_ERROR or "ORA-00955" in str(exc)
-
-
-def is_oracle_unique_violation(exc: BaseException) -> bool:
-    """Return True when an Oracle exception indicates `ORA-00001` unique constraint violation."""
-    return isinstance(exc, UniqueViolationError) or _extract_ora_code(exc) == ORACLE_DUPLICATE_KEY_ERROR
 
 
 def oracle_row_value(row: Any, key: str, index: int = 0) -> Any:

@@ -5,20 +5,18 @@ from typing import TYPE_CHECKING
 from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.adapters.spanner._typing import (
+    from vertebra.extensions.sqlspec.adapters.spanner.config import (
+        SpangresAsyncConfig,
+        SpangresSyncConfig,
+        SpannerAsyncConfig,
         SpannerAsyncConnectionContext,
         SpannerAsyncSessionContext,
         SpannerConnectionParams,
         SpannerDriverFeatures,
         SpannerPoolParams,
+        SpannerSyncConfig,
         SpannerSyncConnectionContext,
         SpannerSyncSessionContext,
-    )
-    from vertebra.extensions.sqlspec.adapters.spanner.config import (
-        SpangresAsyncConfig,
-        SpangresSyncConfig,
-        SpannerAsyncConfig,
-        SpannerSyncConfig,
     )
     from vertebra.extensions.sqlspec.adapters.spanner.core import (
         ADAPTER_NAME,
@@ -99,16 +97,19 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
     __name__,
     __all__,
     {
-        "._typing": (
+        ".config": (
+            "SpangresAsyncConfig",
+            "SpangresSyncConfig",
+            "SpannerAsyncConfig",
             "SpannerAsyncConnectionContext",
             "SpannerAsyncSessionContext",
             "SpannerConnectionParams",
             "SpannerDriverFeatures",
             "SpannerPoolParams",
+            "SpannerSyncConfig",
             "SpannerSyncConnectionContext",
             "SpannerSyncSessionContext",
         ),
-        ".config": ("SpangresAsyncConfig", "SpangresSyncConfig", "SpannerAsyncConfig", "SpannerSyncConfig"),
         ".core": (
             "ADAPTER_NAME",
             "DEFAULT_SPANNER_SCOPES",

@@ -6,7 +6,6 @@ import hmac
 import logging
 import math
 import threading
-import uuid
 import weakref
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -22,7 +21,7 @@ from vertebra.framework.security.events import (
     emit_security_event,
 )
 from vertebra.framework.security.policy import VerificationUnavailable
-from vertebra.framework.security.revocation import _aware_utc, _is_strict_text, _utc_now
+from vertebra.framework.security.revocation import _aware_utc, _is_strict_text, _new_event_id, _utc_now
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.validation import FrozenDict
@@ -61,6 +60,7 @@ __all__ = (
     "RateLimitUnavailable",
     "RateLimited",
     "UnlimitedRateLimiter",
+    "_check_rate_limit",
 )
 
 LOGIN = "local.login"
@@ -451,11 +451,6 @@ _MAXIMUM_KEY_TEXT = 512
 _OUTCOME_RATE_LIMITED = "rate_limited"
 _SUBJECT_DIGEST_LABEL = b"vertebra:rate-limit:subject\x00"
 _logger = logging.getLogger(__name__)
-
-
-def _new_event_id() -> str:
-    """Return a fresh opaque hex event identifier."""
-    return uuid.uuid4().hex
 
 
 class _AsyncLockEntry:

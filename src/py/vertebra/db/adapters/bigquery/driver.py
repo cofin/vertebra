@@ -25,15 +25,12 @@ from vertebra.db.adapters.bigquery.object_tables import (
     ObjectRef,
     ObjectTableConfig,
 )
-from vertebra.db.adapters.bigquery.pipeline import (
-    AsyncBigQueryPipeline,
-    SyncBigQueryPipeline,
-)
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, is_arrow_bulk_input
 from vertebra.db.driver import DatabaseError
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
+from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
 from vertebra.db.staging import ObjectStoreStaging
 from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.utils.concurrency import shield_cleanup
@@ -47,9 +44,11 @@ __all__ = (
     "AsyncBigQueryClientProtocol",
     "AsyncBigQueryCursorProtocol",
     "AsyncBigQueryDriver",
+    "AsyncBigQueryPipeline",
     "SyncBigQueryClientProtocol",
     "SyncBigQueryCursorProtocol",
     "SyncBigQueryDriver",
+    "SyncBigQueryPipeline",
 )
 
 
@@ -738,7 +737,7 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         finally:
             self._in_transaction = False
 
-    def pipeline(self, *, transaction: bool = False) -> SyncBigQueryPipeline:
+    def pipeline(self, *, transaction: bool = False) -> "SyncBigQueryPipeline":
         """Create a synchronous query pipeline bound to this driver."""
         return SyncBigQueryPipeline(self, transaction=transaction)
 
@@ -1432,7 +1431,7 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         finally:
             self._in_transaction = False
 
-    def pipeline(self, *, transaction: bool = False) -> AsyncBigQueryPipeline:
+    def pipeline(self, *, transaction: bool = False) -> "AsyncBigQueryPipeline":
         """Create an asynchronous query pipeline bound to this driver."""
         return AsyncBigQueryPipeline(self, transaction=transaction)
 
@@ -1646,3 +1645,39 @@ def _client_supports_create_session(client: Any) -> bool:
         return "create_session" in sig.parameters or any(
             param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
         )
+
+
+class SyncBigQueryPipeline(_SyncSQLPipelineBase[SyncBigQueryDriver]):
+    """Synchronous query pipeline batching operations on ``SyncBigQueryDriver``."""
+
+    __slots__ = ()
+
+    _lazy_scope = False
+    _supports_savepoint = False
+    _rollback_on_results_error = False
+    _default_transaction = False
+    _pass_schema_type = True
+
+    _driver: SyncBigQueryDriver
+
+    def __init__(self, driver: SyncBigQueryDriver, *, transaction: bool = False) -> None:
+        """Initialize a pipeline bound to the given BigQuery driver."""
+        super().__init__(driver, transaction=transaction)
+
+
+class AsyncBigQueryPipeline(_AsyncSQLPipelineBase[AsyncBigQueryDriver]):
+    """Asynchronous query pipeline batching operations on ``AsyncBigQueryDriver``."""
+
+    __slots__ = ()
+
+    _lazy_scope = False
+    _supports_savepoint = False
+    _rollback_on_results_error = False
+    _default_transaction = False
+    _pass_schema_type = True
+
+    _driver: AsyncBigQueryDriver
+
+    def __init__(self, driver: AsyncBigQueryDriver, *, transaction: bool = False) -> None:
+        """Initialize a pipeline bound to the given BigQuery driver."""
+        super().__init__(driver, transaction=transaction)

@@ -34,7 +34,7 @@ sources:
     resource: repo:src/py/vertebra/db/driver/sql_queue.py::SqlQueueDialect
     title: SQL queue dialects
   - id: shm-queues
-    resource: repo:src/py/vertebra/framework/queues/backends/shm.py
+    resource: repo:src/py/vertebra/framework/queues/backends/core.py
     title: Ring notifications and fencing
   - id: queue-kv
     resource: repo:src/py/vertebra/cache/_async.py::AsyncCacheStore
@@ -43,7 +43,7 @@ sources:
     resource: repo:src/py/vertebra/cache/backends.py
     title: Backend dispatch
   - id: queue-query
-    resource: repo:src/py/vertebra/framework/queues/service/queries.py
+    resource: repo:src/py/vertebra/framework/queues/service/core.py
     title: Task envelope decoding
   - id: src-framework-queues-init-py
     resource: repo:src/py/vertebra/framework/queues/__init__.py
@@ -109,10 +109,10 @@ sources:
     resource: repo:src/py/vertebra/framework/queues/backends/valkey.py::ValkeyQueueBackend
     title: "Valkey Streams queue backend over vertebra.db.adapters.valkey._native"
   - id: src-db-redis-queue-py
-    resource: repo:src/py/vertebra/db/adapters/redis/queue.py
+    resource: repo:src/py/vertebra/db/adapters/redis/driver.py::SyncRedisQueueStore
     title: "SyncRedisQueueStore and AsyncRedisQueueStore"
   - id: src-db-valkey-queue-py
-    resource: repo:src/py/vertebra/db/adapters/valkey/queue.py
+    resource: repo:src/py/vertebra/db/adapters/valkey/driver.py::SyncValkeyQueueStore
     title: "SyncValkeyQueueStore and AsyncValkeyQueueStore"
   - id: src-framework-queues-oracle-py
     resource: repo:src/py/vertebra/framework/queues/backends/oracle.py::OracleQueueBackend
@@ -127,7 +127,7 @@ sources:
     resource: repo:src/py/vertebra/framework/realtime/channels.py
     title: "ChannelsBackend and create_channels_backend across 5 backends"
   - id: src-framework-queues-enqueue-py
-    resource: repo:src/py/vertebra/framework/queues/service/enqueue.py
+    resource: repo:src/py/vertebra/framework/queues/service/core.py::enqueue_sync_with_options
     title: "Queue backend routing, enqueue_sync_with_options, and _enqueue_via_store async bridge"
   - id: src-framework-queues-sql-py
     resource: repo:src/py/vertebra/framework/queues/backends/sql.py
@@ -182,14 +182,14 @@ sources:
 - `WorkerRunner` (`server/lanes.py`) enters `Container.scope()` per task attempt with cached task DI plans, maintains sorted lease heartbeats with configurable `heartbeat_miss_threshold` (default `2`, ignoring `locked_job_ids` and resetting on `touched_job_ids`), guards teardown metrics/tracing so primary exceptions and `CancelledError` are preserved, emits `MaintenanceSweepResult` to `on_maintenance_complete` callbacks after stale reaping and terminal purging, supports queue-wide default `retry_policy`/`retry_backoff`, per-call `Task.using(retry_policy=...)`, structured `WARNING`/`ERROR` failure logging with `exc_info` and `error_sanitizer`, invokes idempotent timeout-bounded `on_drain` hooks once on shutdown, and handles `TaskReleasedError` / `TASK_RELEASED`, `cancel_requested_job_ids`, and `asyncio.CancelledError` claim release alongside throttled `CronScheduler` slot-keyed leader election (`UTC`/`Etc/UTC` direct resolution and 3-letter month/weekday names) [^src-server-lanes-py] [^src-framework-queues-service-py].
 - `ChannelsBackend` (`create_channels_backend`) bridges `SyncNotificationSource`/`AsyncNotificationSource` across Memory, Redis, Valkey, PostgreSQL, and Oracle with origin-node deduplication, while `ValkeyStore` (`vertebra.db.adapters.valkey._native`) and `RedisStore` (`vertebra.db.adapters.redis._native`) provide RESP3 `CLIENT TRACKING` L1 invalidation and prefix-scoped `SCAN` + `UNLINK` [^src-framework-channels-py] [^src-framework-stores-py].
 - `EmailService` sends transactional email across `MemoryEmailTransport`, `SMTPEmailTransport`, and pooled `AsyncHttpClient` REST transports (`ResendEmailTransport`, `SendGridEmailTransport`, `MailgunEmailTransport` with MIME header sanitization, `SESEmailTransport` sending SES v2 `Content.Raw` MIME when `attachments` or `headers` are present else `Content.Simple`, `PostmarkEmailTransport`, `BrevoEmailTransport`, `SparkPostEmailTransport`) with concurrent `send_batch` dispatch behind the `EmailTransport` protocol [^src-framework-email-init-py] [^src-framework-email-base-py] [^src-framework-email-ses-py] [^src-framework-email-providers-py].
-- `framework/queues/backends/shm.py` centralizes wakeups and fenced compare-and-swap operations. SQL stores select a `SqlQueueDialect` for binding and pagination [^shm-queues][^queue-dialect].
+- `framework/queues/backends/core.py` centralizes wakeups and fenced compare-and-swap operations. SQL stores select a `SqlQueueDialect` for binding and pagination [^shm-queues][^queue-dialect].
 - `AsyncCacheStore` routes key-value operations through `cache/backends.py`. The Litestar queue integration delegates backend operations to the framework [^queue-kv][^queue-kv-backends].
 - The queue service decodes envelopes once with `decode_json(raw_payload, type=TaskEnvelope)`. `EmailService.send` returns an `EmailReceipt` [^queue-query].
 <!-- truth: end -->
 
 Vertebra provides pluggable distributed background task queues, multi-process cron scheduling, worker execution lanes, distributed channels, RESP3 key-value stores, and transactional email dispatch through [`vertebra.framework.queues`](../../../../../src/py/vertebra/framework/queues/__init__.py)[^src-framework-queues-init-py], [`vertebra.server.lanes`](../../../../../src/py/vertebra/server/lanes.py)[^src-server-lanes-py], [`vertebra.framework.realtime.channels`](../../../../../src/py/vertebra/framework/realtime/channels.py)[^src-framework-channels-py], [`vertebra.framework.stores`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py], and [`vertebra.framework.email`](../../../../../src/py/vertebra/framework/email/__init__.py)[^src-framework-email-init-py]. See [Framework Extension Limitations](framework-extension-limitations.md) for `SharedQueue` capacity and host extra boundaries.
 
-The SQLite, DuckDB, PostgreSQL, MySQL/MariaDB, MSSQL, Oracle, and Spanner stores share statement binding, `metadata` JSON serialization, `cancel_requested` flags, and row conversion in [the SQL queue base](../../../../../src/py/vertebra/db/driver/sql_queue.py). Each engine owns its atomic claim and enqueue transactions. The framework and Litestar queue backends use the same [ring wakeups and ownership checks](../../../../../src/py/vertebra/framework/queues/backends/shm.py).
+The SQLite, DuckDB, PostgreSQL, MySQL/MariaDB, MSSQL, Oracle, and Spanner stores share statement binding, `metadata` JSON serialization, `cancel_requested` flags, and row conversion in [the SQL queue base](../../../../../src/py/vertebra/db/driver/sql_queue.py). Each engine owns its atomic claim and enqueue transactions. The framework and Litestar queue backends use the same [ring wakeups and ownership checks](../../../../../src/py/vertebra/framework/queues/backends/core.py).
 
 ## 1. Distributed Queue Backends (`framework/queues/` & `db/adapters/*/queue.py`)
 
@@ -257,18 +257,18 @@ Provenance sources: [^src-vertebra-storage-src-lib-rs], [^src-tests-unit-framewo
 [^src-framework-queues-postgres-py]: `src/py/vertebra/framework/queues/backends/postgres.py::PostgreSQLQueueBackend` — PostgreSQL queue backend over `SyncPostgresQueueStore` and `AsyncPostgresQueueStore`.
 [^src-framework-queues-redis-py]: `src/py/vertebra/framework/queues/backends/redis.py::RedisQueueBackend` — Redis Streams queue backend over `vertebra.db.adapters.redis._native`.
 [^src-framework-queues-valkey-py]: `src/py/vertebra/framework/queues/backends/valkey.py::ValkeyQueueBackend` — Valkey Streams queue backend over `vertebra.db.adapters.valkey._native`.
-[^src-db-redis-queue-py]: `src/py/vertebra/db/adapters/redis/queue.py` — `SyncRedisQueueStore` and `AsyncRedisQueueStore`.
-[^src-db-valkey-queue-py]: `src/py/vertebra/db/adapters/valkey/queue.py` — `SyncValkeyQueueStore` and `AsyncValkeyQueueStore`.
+[^src-db-redis-queue-py]: `src/py/vertebra/db/adapters/redis/driver.py::SyncRedisQueueStore` — `SyncRedisQueueStore` and `AsyncRedisQueueStore`.
+[^src-db-valkey-queue-py]: `src/py/vertebra/db/adapters/valkey/driver.py::SyncValkeyQueueStore` — `SyncValkeyQueueStore` and `AsyncValkeyQueueStore`.
 [^src-framework-queues-oracle-py]: `src/py/vertebra/framework/queues/backends/oracle.py::OracleQueueBackend` — Oracle queue backend over `SyncOracleQueueStore` and `AsyncOracleQueueStore`.
 [^src-framework-queues-spanner-py]: `src/py/vertebra/framework/queues/backends/spanner.py::SpannerQueueBackend` — Spanner queue backend.
 [^src-framework-stores-py]: `src/py/vertebra/framework/stores.py` — `ValkeyStore`, `RedisStore`, `MemoryStore`, and `KeyValueStore`.
 [^src-framework-channels-py]: `src/py/vertebra/framework/realtime/channels.py` — `ChannelsBackend` and `create_channels_backend` across 5 backends.
 [^queue-dialect]: `src/py/vertebra/db/driver/sql_queue.py::SqlQueueDialect` — SQL queue dialects.
-[^shm-queues]: `src/py/vertebra/framework/queues/backends/shm.py` — Ring notifications and fencing.
+[^shm-queues]: `src/py/vertebra/framework/queues/backends/core.py` — Ring notifications and fencing.
 [^queue-kv]: `src/py/vertebra/cache/_async.py::AsyncCacheStore` — Asynchronous KV store.
 [^queue-kv-backends]: `src/py/vertebra/cache/backends.py` — Backend dispatch.
-[^queue-query]: `src/py/vertebra/framework/queues/service/queries.py` — Task envelope decoding.
-[^src-framework-queues-enqueue-py]: `src/py/vertebra/framework/queues/service/enqueue.py` — Queue backend routing, `enqueue_sync_with_options`, and `_enqueue_via_store` async bridge.
+[^queue-query]: `src/py/vertebra/framework/queues/service/core.py` — Task envelope decoding.
+[^src-framework-queues-enqueue-py]: `src/py/vertebra/framework/queues/service/core.py::enqueue_sync_with_options` — Queue backend routing, `enqueue_sync_with_options`, and `_enqueue_via_store` async bridge.
 [^src-framework-queues-sql-py]: `src/py/vertebra/framework/queues/backends/sql.py` — Shared `_SqlQueueBackendBase`, metadata conversion, and `cancel_task` delegation.
 [^src-framework-queues-sqlite-py]: `src/py/vertebra/framework/queues/backends/sqlite.py::SQLiteQueueBackend` — SQLite queue backend over `SyncSQLiteQueueStore` and `AsyncSQLiteQueueStore`.
 [^src-framework-queues-mysql-py]: `src/py/vertebra/framework/queues/backends/mysql.py::MySQLQueueBackend` — MySQL and MariaDB queue backend over `SyncMySQLQueueStore` and `AsyncMySQLQueueStore`.

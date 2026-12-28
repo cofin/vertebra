@@ -1,22 +1,13 @@
-"""Apache DataFusion synchronous and asynchronous SQLSpec adapter configurations."""
+"""Apache DataFusion synchronous and asynchronous SQLSpec adapter configuration, schemas, and contexts."""
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypedDict, cast
 
 from sqlspec.core import StatementConfig
 
-from vertebra.db.adapters.datafusion.config import DataFusionConfig, TableRegistration
+from vertebra.db.adapters.datafusion.config import DataFusionConfig, DataFusionMode, TableRegistration
 from vertebra.db.adapters.datafusion.driver import DataFusionEngine
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
-from vertebra.extensions.sqlspec.adapters.datafusion._typing import (
-    DataFusionAsyncConnectionContext,
-    DataFusionAsyncSessionContext,
-    DataFusionConnectionParams,
-    DataFusionDriverFeatures,
-    DataFusionPoolParams,
-    DataFusionSyncConnectionContext,
-    DataFusionSyncSessionContext,
-)
 from vertebra.extensions.sqlspec.adapters.datafusion.core import (
     build_connection_config,
     build_statement_config,
@@ -29,16 +20,129 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
+    _AdapterAsyncConnectionContext,
+    _AdapterAsyncSessionContext,
     _AdapterLifecycleMixin,
+    _AdapterSyncConnectionContext,
+    _AdapterSyncSessionContext,
 )
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
 
+if TYPE_CHECKING:
+    _SyncConnectionBase = _AdapterSyncConnectionContext[DataFusionEngine]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[DataFusionEngine]
+    _SyncSessionBase = _AdapterSyncSessionContext[Any]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[Any]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
+
 __all__ = (
     "DataFusionAsyncConfig",
+    "DataFusionAsyncConnectionContext",
+    "DataFusionAsyncSessionContext",
+    "DataFusionConnectionParams",
+    "DataFusionDriverFeatures",
+    "DataFusionPoolParams",
     "DataFusionSyncConfig",
+    "DataFusionSyncConnectionContext",
+    "DataFusionSyncSessionContext",
 )
+
+
+class DataFusionConnectionParams(TypedDict, total=False):
+    """Typed connection parameters accepted by `DataFusionSyncConfig` and `DataFusionAsyncConfig`."""
+
+    dsn: NotRequired[str]
+    """DataFusion connection DSN string."""
+    url: NotRequired[str]
+    """DataFusion `datafusion://` connection URL string."""
+    mode: NotRequired[DataFusionMode]
+    """Execution topology (`in_process`)."""
+    target_partitions: NotRequired[int]
+    """Target query execution parallelism across CPU partitions."""
+    memory_limit_mb: NotRequired[int]
+    """Per-context DataFusion execution memory pool cap in megabytes."""
+    tables: NotRequired[
+        Sequence[TableRegistration | Mapping[str, Any]] | Mapping[str, str | TableRegistration | Mapping[str, Any]]
+    ]
+    """File or remote table sources registered on engine creation."""
+    arrow_tables: NotRequired[Mapping[str, Any]]
+    """In-memory PyArrow tables registered on engine creation."""
+    object_stores: NotRequired[Mapping[str, SyncObjectStore]]
+    """Object-store backends bound to URI prefixes for remote table reads."""
+    extra: NotRequired[dict[str, Any]]
+    """Additional backend-specific keyword parameters."""
+
+
+class DataFusionPoolParams(DataFusionConnectionParams, total=False):
+    """Typed pool parameters extending `DataFusionConnectionParams`."""
+
+    min_size: NotRequired[int]
+    """Accepted for interface parity; ignored by embedded DataFusion."""
+    max_size: NotRequired[int]
+    """Accepted for interface parity; ignored by embedded DataFusion."""
+    share_pool: NotRequired[bool]
+    """Accepted for interface parity; embedded DataFusion engines are unpooled."""
+
+
+class DataFusionDriverFeatures(TypedDict, total=False):
+    """Typed feature flags and lifecycle callbacks for DataFusion SQLSpec adapters."""
+
+    json_serializer: NotRequired[Callable[[Any], str]]
+    """Custom JSON serializer callable for parameter encoding."""
+    json_deserializer: NotRequired[Callable[[str], Any]]
+    """Custom JSON deserializer callable for result decoding."""
+    on_connection_create: NotRequired[Callable[[Any], Any]]
+    """Hook invoked with each newly established DataFusion engine."""
+    reset_session_on_release: NotRequired[bool]
+    """Accepted for interface parity with pooled adapters."""
+    tables: NotRequired[
+        Sequence[TableRegistration | Mapping[str, Any]] | Mapping[str, str | TableRegistration | Mapping[str, Any]]
+    ]
+    """File or remote table sources registered on engine creation."""
+    arrow_tables: NotRequired[Mapping[str, Any]]
+    """In-memory PyArrow tables registered on engine creation."""
+    object_stores: NotRequired[Mapping[str, SyncObjectStore]]
+    """Object-store backends bound to URI prefixes for remote table reads."""
+    enable_events: NotRequired[bool]
+    """Enable SQLSpec event channel storage and dispatch."""
+    events_backend: NotRequired[Literal["poll_queue"]]
+    """Event channel backend implementation identifier."""
+
+
+class DataFusionSyncConnectionContext(_SyncConnectionBase):
+    """Synchronous connection context manager yielding a configured `DataFusionEngine`."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "DataFusion"
+
+
+class DataFusionAsyncConnectionContext(_AsyncConnectionBase):
+    """Asynchronous connection context manager yielding a configured `DataFusionEngine`."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "DataFusion"
+
+
+class DataFusionSyncSessionContext(_SyncSessionBase):
+    """Synchronous session context manager building a fresh `DataFusionSyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = DataFusionSyncConnectionContext
+    _engine_label: ClassVar[str] = "DataFusion"
+
+
+class DataFusionAsyncSessionContext(_AsyncSessionBase):
+    """Asynchronous session context manager building a fresh `DataFusionAsyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = DataFusionAsyncConnectionContext
+    _engine_label: ClassVar[str] = "DataFusion"
 
 
 class _DataFusionConfigMixin(_AdapterLifecycleMixin):
@@ -66,6 +170,7 @@ class _DataFusionConfigMixin(_AdapterLifecycleMixin):
         "DataFusionPoolParams": DataFusionPoolParams,
     }
     _POOL_ONLY_KEYS: ClassVar[frozenset[str]] = frozenset({"min_size", "max_size", "share_pool"})
+    _EXTRA_DEFAULT_FEATURES: ClassVar[Mapping[str, Any]] = {"autocommit": True}
     _REGISTRATION_KEYS: ClassVar[frozenset[str]] = frozenset({"tables", "arrow_tables", "object_stores"})
     _DATAFUSION_URL_KEYS: ClassVar[tuple[str, ...]] = ("url", "dsn")
     _URL_RESET_KEYS: ClassVar[tuple[str, ...]] = ("url", "dsn", "mode", "target_partitions", "memory_limit_mb")
@@ -103,28 +208,42 @@ class _DataFusionConfigMixin(_AdapterLifecycleMixin):
             msg = "DataFusion does not support read replicas"
             raise ImproperConfigurationError(msg)
 
-        (
-            resolved_cfg,
-            normalized_conn,
-            features,
-            resolved_stmt_cfg,
-            tables,
-            arrow_tables,
-            object_stores,
-        ) = self._prepare_setup(
-            config,
-            connection_config=connection_config,
-            driver_features=driver_features,
-            statement_config=statement_config,
-            reset_session_on_release=reset_session_on_release,
-            kwargs=kwargs,
+        reg_source: dict[str, Any] = dict(connection_config) if isinstance(connection_config, Mapping) else {}
+        if isinstance(config, Mapping):
+            reg_source.update(config)
+        reg_kwargs = dict(kwargs)
+        feat_map = dict(driver_features) if isinstance(driver_features, Mapping) else {}
+        self._tables = coerce_table_registrations(_pop_registration_option(reg_kwargs, reg_source, feat_map, "tables"))
+        self._arrow_tables = _normalize_mapping_option(
+            "arrow_tables", _pop_registration_option(reg_kwargs, reg_source, feat_map, "arrow_tables")
         )
-        self._tables = tables
-        self._arrow_tables = arrow_tables
-        self._object_stores = object_stores
-        self._initialized_conns = InitializedConnections()
-        self._user_connection_hook = features.pop("on_connection_create", None)
-        cast("Any", super()).__init__(
+        self._object_stores = cast(
+            "dict[str, SyncObjectStore]",
+            _normalize_mapping_option(
+                "object_stores", _pop_registration_option(reg_kwargs, reg_source, feat_map, "object_stores")
+            ),
+        )
+        resolved_cfg, _, _, normalized_conn, features, _ = self._prepare_adapter_setup(
+            config,
+            build_fn=build_connection_config,
+            share_pool=False,
+            broker=None,
+            connection_config=reg_source,
+            driver_features=driver_features,
+            reset_session_on_release=reset_session_on_release,
+            kwargs=reg_kwargs,
+            force_unpooled=True,
+            extra_build_exclude=self._REGISTRATION_KEYS,
+        )
+        resolved_stmt_cfg = statement_config
+        json_ser = features.get("json_serializer")
+        json_deser = features.get("json_deserializer")
+        if resolved_stmt_cfg is None and (callable(json_ser) or callable(json_deser)):
+            resolved_stmt_cfg = build_statement_config(
+                json_serializer=cast("Any", json_ser) if callable(json_ser) else None,
+                json_deserializer=cast("Any", json_deser) if callable(json_deser) else None,
+            )
+        self._init_adapter_mixin(
             resolved_cfg,
             bind_key=bind_key,
             broker=None,
@@ -140,8 +259,6 @@ class _DataFusionConfigMixin(_AdapterLifecycleMixin):
             replicas=None,
             is_replica=is_replica,
         )
-        if self._user_connection_hook is not None:
-            self.driver_features["on_connection_create"] = self._user_connection_hook
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this DataFusion configuration with non-mutating connection or feature overrides."""
@@ -225,87 +342,6 @@ class _DataFusionConfigMixin(_AdapterLifecycleMixin):
         """Reject read-replica configuration because embedded DataFusion has no replica topology."""
         msg = "DataFusion does not support read replicas"
         raise ImproperConfigurationError(msg)
-
-    @classmethod
-    def _prepare_setup(
-        cls,
-        config: DataFusionConfig | DataFusionConnectionParams | str | None,
-        *,
-        connection_config: DataFusionConnectionParams | DataFusionPoolParams | Mapping[str, Any] | None,
-        driver_features: DataFusionDriverFeatures | Mapping[str, Any] | None,
-        statement_config: StatementConfig | None,
-        reset_session_on_release: bool | None,
-        kwargs: Mapping[str, Any],
-    ) -> tuple[
-        DataFusionConfig,
-        dict[str, Any],
-        dict[str, Any],
-        StatementConfig | None,
-        tuple[TableRegistration, ...],
-        dict[str, Any],
-        dict[str, SyncObjectStore],
-    ]:
-        """Normalize DataFusion connection settings, source registrations, features, and statement config."""
-        raw_conn: dict[str, Any] = dict(connection_config) if isinstance(connection_config, Mapping) else {}
-        if isinstance(config, Mapping):
-            raw_conn.update(config)
-        elif isinstance(config, str) and config.strip():
-            raw_conn.setdefault("url", config.strip())
-
-        features: dict[str, Any] = dict(driver_features) if isinstance(driver_features, Mapping) else {}
-        features.setdefault("autocommit", True)
-        if reset_session_on_release is not None:
-            features["reset_session_on_release"] = bool(reset_session_on_release)
-
-        filtered_kwargs: dict[str, Any] = {}
-        for key, value in kwargs.items():
-            if key == "reset_session_on_release":
-                features.setdefault("reset_session_on_release", bool(value))
-            elif key in cls._POOL_ONLY_KEYS:
-                raw_conn[key] = value
-            else:
-                filtered_kwargs[key] = value
-                raw_conn[key] = value
-
-        tables = coerce_table_registrations(_pop_registration_option(filtered_kwargs, raw_conn, features, "tables"))
-        arrow_tables = _normalize_mapping_option(
-            "arrow_tables", _pop_registration_option(filtered_kwargs, raw_conn, features, "arrow_tables")
-        )
-        object_stores = cast(
-            "dict[str, SyncObjectStore]",
-            _normalize_mapping_option(
-                "object_stores", _pop_registration_option(filtered_kwargs, raw_conn, features, "object_stores")
-            ),
-        )
-
-        build_conn = {
-            k: v for k, v in raw_conn.items() if k not in cls._POOL_ONLY_KEYS and k not in cls._REGISTRATION_KEYS
-        }
-        build_overrides = {
-            k: v for k, v in filtered_kwargs.items() if k not in cls._POOL_ONLY_KEYS and k not in cls._REGISTRATION_KEYS
-        }
-
-        explicit_cfg = config if isinstance(config, DataFusionConfig) else None
-        resolved_cfg, _ = cls._resolve_engine_config(
-            explicit_cfg,
-            build_fn=build_connection_config,
-            share_pool=False,
-            broker=None,
-            connection_config=build_conn,
-            driver_features=features,
-            kwargs=build_overrides,
-        )
-
-        resolved_stmt_cfg = statement_config
-        json_ser = features.get("json_serializer")
-        json_deser = features.get("json_deserializer")
-        if resolved_stmt_cfg is None and (callable(json_ser) or callable(json_deser)):
-            resolved_stmt_cfg = build_statement_config(
-                json_serializer=cast("Any", json_ser) if callable(json_ser) else None,
-                json_deserializer=cast("Any", json_deser) if callable(json_deser) else None,
-            )
-
-        return resolved_cfg, raw_conn, features, resolved_stmt_cfg, tables, arrow_tables, object_stores
 
 
 class DataFusionSyncConfig(

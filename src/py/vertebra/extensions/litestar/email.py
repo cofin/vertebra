@@ -1,42 +1,28 @@
-"""Amazon SES email backend using the Rust SigV4 signer and the native HTTP transport by default."""
+"""Vertebra email extension using the Rust SigV4 signer and native HTTP transport by default."""
 
-import email.utils
+import threading
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
-import msgspec
-
-from vertebra._vertebra import AsyncHttpClient, HttpConnectError, HttpResponse, HttpTimeoutError
-from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from types import TracebackType
 
+    import msgspec
     from litestar_email.backends.base import BaseEmailBackend
     from litestar_email.message import EmailMessage
     from litestar_email.transports.base import HTTPTransport
+
+    from vertebra._vertebra import HttpResponse
 
 __all__ = (
     "SESEmailBackend",
     "SESEmailConfig",
 )
 
-
-class SESEmailConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """Configuration for the Amazon SES email backend.
-
-    Requests are signed with the native Rust SigV4 signer. `http_transport="native"` sends them on
-    the native pooled client; `"httpx"` and `"aiohttp"` select those `litestar-email` transports.
-    """
-
-    region: str = "us-east-1"
-    aws_access_key_id: str | None = None
-    aws_secret_access_key: str | None = None
-    aws_session_token: str | None = None
-    timeout: int = 30
-    http_transport: Literal["native", "httpx", "aiohttp"] = "native"
+_BIND_LOCK = threading.Lock()
+_HOST_BINDER: "tuple[Any, Any] | None" = None
 
 
 class _HttpClientResponse:
@@ -44,7 +30,7 @@ class _HttpClientResponse:
 
     __slots__ = ("_response",)
 
-    def __init__(self, response: HttpResponse) -> None:
+    def __init__(self, response: "HttpResponse") -> None:
         self._response = response
 
     @property
@@ -65,7 +51,7 @@ class _HttpClientTransport:
     """`litestar_email` HTTP transport on the native pooled client; sends JSON or raw bytes."""
 
     def __init__(self) -> None:
-        self._client: AsyncHttpClient | None = None
+        self._client: Any = None
 
     async def open(
         self,
@@ -75,7 +61,9 @@ class _HttpClientTransport:
         base_url: str | None = None,
     ) -> None:
         """Create the client with default headers and a whole-request timeout."""
-        self._client = AsyncHttpClient(timeout_s=timeout, default_headers=headers)
+        _ = (auth, base_url)
+        native_mod = ensure_module("vertebra._vertebra")
+        self._client = native_mod.AsyncHttpClient(timeout_s=timeout, default_headers=headers)
 
     async def close(self) -> None:
         """Close the client."""
@@ -104,11 +92,13 @@ class _HttpClientTransport:
         request_headers = dict(headers or {})
         body = content
         if body is None and json is not None:
-            body = encode_json_bytes(json)
+            serializers = ensure_module("vertebra.utils.serializers")
+            body = serializers.encode_json_bytes(json)
             request_headers.setdefault("Content-Type", "application/json")
+        native_mod = ensure_module("vertebra._vertebra")
         try:
             response = await self._client.request("POST", url, headers=request_headers, body=body)
-        except (HttpConnectError, HttpTimeoutError) as exc:
+        except (native_mod.HttpConnectError, native_mod.HttpTimeoutError) as exc:
             raise exc_mod.EmailConnectionError(str(exc)) from exc
         return _HttpClientResponse(response)
 
@@ -129,7 +119,7 @@ class _SESEmailBackendImpl:
 
     def __init__(
         self,
-        config: SESEmailConfig | None = None,
+        config: "SESEmailConfig | None" = None,
         *,
         fail_silently: bool = False,
         default_from_email: str | None = None,
@@ -143,11 +133,17 @@ class _SESEmailBackendImpl:
             default_from_email=default_from_email,
             default_from_name=default_from_name,
         )
-        self._config = config if config is not None else SESEmailConfig()
+        cfg_cls = cast(
+            "type[SESEmailConfig]",
+            globals()["SESEmailConfig"]
+            if "SESEmailConfig" in globals()
+            else globals()["__getattr__"]("SESEmailConfig"),
+        )
+        self._config = config if config is not None else cfg_cls()
         self._transport: HTTPTransport | None = None
 
     @property
-    def config(self) -> SESEmailConfig:
+    def config(self) -> "SESEmailConfig":
         """Active SESEmailConfig."""
         return self._config
 
@@ -247,7 +243,8 @@ class _SESEmailBackendImpl:
             payload["ReplyToAddresses"] = list(message.reply_to)
 
         url = self._endpoint()
-        body = encode_json_bytes(payload)
+        serializers = ensure_module("vertebra.utils.serializers")
+        body = serializers.encode_json_bytes(payload)
 
         headers = {name: value for name, value in self._sign_request(url, body).items() if name.lower() != "host"}
         headers.setdefault("content-type", "application/json")
@@ -306,8 +303,9 @@ def _parse_retry_after(value: str | None) -> int | None:
         return max(0, int(stripped))
     except ValueError:
         pass
+    email_utils = ensure_module("email.utils")
     try:
-        parsed_dt = email.utils.parsedate_to_datetime(stripped)
+        parsed_dt = email_utils.parsedate_to_datetime(stripped)
     except (TypeError, ValueError):
         return None
     if parsed_dt.tzinfo is None:
@@ -315,22 +313,89 @@ def _parse_retry_after(value: str | None) -> int | None:
     return max(0, int((parsed_dt - datetime.now(UTC)).total_seconds()))
 
 
+def _get_host_binder() -> tuple[Any, Any]:
+    global _HOST_BINDER
+    binder = _HOST_BINDER
+    if binder is not None:
+        return binder
+    with _BIND_LOCK:
+        binder = _HOST_BINDER
+        if binder is None:
+            host_bind = ensure_module("vertebra.extensions.web.host_bind")
+            binder = host_bind.make_host_binder(
+                __name__,
+                {
+                    "SESEmailBackend": host_bind.HostBindingSpec(
+                        impl_cls=_SESEmailBackendImpl,
+                        host_module="litestar_email.backends.base",
+                        host_attr="BaseEmailBackend",
+                        package="litestar-email",
+                        slots=(),
+                    ),
+                },
+                exports=__all__,
+            )
+            _HOST_BINDER = binder
+        return binder
+
+
 if TYPE_CHECKING:
+
+    class SESEmailConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+        """Configuration for the Amazon SES email backend."""
+
+        region: str = "us-east-1"
+        aws_access_key_id: str | None = None
+        aws_secret_access_key: str | None = None
+        aws_session_token: str | None = None
+        timeout: int = 30
+        http_transport: Literal["native", "httpx", "aiohttp"] = "native"
 
     class SESEmailBackend(_SESEmailBackendImpl, BaseEmailBackend):
         """Amazon SES email backend using Rust sign_aws_sigv4_headers with zero botocore dependency."""
 
+else:
 
-__getattr__, __dir__ = make_host_binder(
-    __name__,
-    {
-        "SESEmailBackend": HostBindingSpec(
-            impl_cls=_SESEmailBackendImpl,
-            host_module="litestar_email.backends.base",
-            host_attr="BaseEmailBackend",
-            package="litestar-email",
-            slots=(),
-        ),
-    },
-    exports=__all__,
-)
+    def _get_ses_email_config_cls() -> type[Any]:
+        cached = globals().get("SESEmailConfig")
+        if isinstance(cached, type):
+            return cached
+        with _BIND_LOCK:
+            cached = globals().get("SESEmailConfig")
+            if isinstance(cached, type):
+                return cached
+            msgspec_mod = ensure_module("msgspec")
+
+            class SESEmailConfig(msgspec_mod.Struct, frozen=True, gc=False, kw_only=True):
+                """Configuration for the Amazon SES email backend.
+
+                Requests are signed with the native Rust SigV4 signer. `http_transport="native"` sends them on
+                the native pooled client; `"httpx"` and `"aiohttp"` select those `litestar-email` transports.
+                """
+
+                region: str = "us-east-1"
+                aws_access_key_id: str | None = None
+                aws_secret_access_key: str | None = None
+                aws_session_token: str | None = None
+                timeout: int = 30
+                http_transport: Literal["native", "httpx", "aiohttp"] = "native"
+
+            SESEmailConfig.__module__ = __name__
+            SESEmailConfig.__qualname__ = "SESEmailConfig"
+            globals()["SESEmailConfig"] = SESEmailConfig
+            return SESEmailConfig
+
+    def __getattr__(name: str) -> Any:
+        """Lazily resolve ``SESEmailConfig`` and host-bound ``SESEmailBackend``."""
+        if name == "SESEmailConfig":
+            return _get_ses_email_config_cls()
+        if name == "SESEmailBackend":
+            binder_getattr, _ = _get_host_binder()
+            return binder_getattr(name)
+        msg = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(msg)
+
+
+def __dir__() -> list[str]:
+    """Include lazy exports in module directory listings."""
+    return sorted(set(globals()) | set(__all__))

@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import Any
 
-from vertebra.extensions.django.vite import get_active_vite_bridge
+from vertebra.framework.frontend.vite import get_active_vite_bridge
 from vertebra.utils.module_loader import import_optional
 
 __all__ = (

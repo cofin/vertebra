@@ -21,12 +21,12 @@ from vertebra.extensions.django.db.backends.bigquery.base import (
     BigQueryCreation,
     BigQueryCursorWrapper,
     BigQueryFeatures,
+    BigQueryIntrospection,
+    BigQueryOperations,
+    BigQuerySchemaEditor,
     BigQueryValidation,
     _format_to_bigquery,
 )
-from vertebra.extensions.django.db.backends.bigquery.introspection import BigQueryIntrospection
-from vertebra.extensions.django.db.backends.bigquery.operations import BigQueryOperations
-from vertebra.extensions.django.db.backends.bigquery.schema import BigQuerySchemaEditor
 from vertebra.typing import ImproperConfigurationError
 
 ensure_django_configured()

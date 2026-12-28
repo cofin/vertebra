@@ -5,16 +5,27 @@ import threading
 import time
 from collections import OrderedDict
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, overload
 
-from vertebra.cache import SyncCacheStore
+from vertebra.cache import AsyncCacheStore, CacheStats, SyncCacheStore
+from vertebra.extensions.web.state import set_state_item
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig, SyncRedisDriver
+    from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver, ValkeyConfig
+
 __all__ = (
+    "AsyncCacheStore",
+    "CacheStats",
+    "CacheStore",
+    "FastAPICacheStore",
     "LockedCacheStoreAdapter",
+    "SyncCacheStore",
+    "attach_cache_store",
     "resolve_cache_ttl",
     "ttl_to_milliseconds",
 )
@@ -62,11 +73,13 @@ class LockedCacheStoreAdapter:
     """TTL cache store delegating driverless entries to ``vertebra.cache`` with locked L1 LRU for remote drivers."""
 
     __slots__ = (
+        "_async_cache",
         "_async_driver",
         "_entries",
         "_key_prefix",
         "_lock",
         "_max_entries",
+        "_neutral_mode",
         "_sync_cache",
         "_sync_driver",
     )
@@ -79,6 +92,9 @@ class LockedCacheStoreAdapter:
         key_prefix: str = "vertebra",
         url: str | None = None,
         max_entries: int = 4096,
+        include_sync: bool = True,
+        async_store: AsyncCacheStore | None = None,
+        sync_store: SyncCacheStore | None = None,
     ) -> None:
         """Initialize store with optional remote drivers or neutral cache URL."""
         if max_entries < 1:
@@ -90,11 +106,32 @@ class LockedCacheStoreAdapter:
         self._entries: OrderedDict[str, tuple[bytes, float | None]] = OrderedDict()
         self._async_driver = async_driver
         self._sync_driver = sync_driver
-        self._sync_cache: SyncCacheStore | None = (
-            SyncCacheStore(url or "memory://", capacity=max_entries, key_prefix=f"{self._key_prefix}:")
-            if async_driver is None and sync_driver is None
-            else None
-        )
+        self._neutral_mode = async_driver is None and sync_driver is None
+        if self._neutral_mode:
+            resolved_url = url or "memory://"
+            prefixed = f"{self._key_prefix}:"
+            if resolved_url == "memory://" and sync_store is None and async_store is None:
+                mem_sync = SyncCacheStore("memory://", capacity=max_entries, key_prefix=prefixed)
+                self._sync_cache: SyncCacheStore | None = mem_sync
+                self._async_cache: AsyncCacheStore | None = AsyncCacheStore.from_sync(mem_sync)
+            else:
+                self._sync_cache = (
+                    sync_store
+                    if sync_store is not None
+                    else (
+                        SyncCacheStore(resolved_url, capacity=max_entries, key_prefix=prefixed)
+                        if include_sync
+                        else None
+                    )
+                )
+                self._async_cache = (
+                    async_store
+                    if async_store is not None
+                    else AsyncCacheStore(resolved_url, capacity=max_entries, key_prefix=prefixed)
+                )
+        else:
+            self._sync_cache = None
+            self._async_cache = None
         add_listener = getattr(async_driver, "add_invalidation_listener", None)
         if callable(add_listener):
             add_listener(self._on_driver_invalidate)
@@ -111,7 +148,9 @@ class LockedCacheStoreAdapter:
 
     def get_sync(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
         """Synchronously retrieve bytes for ``key`` if present and unexpired."""
-        if self._sync_cache is not None:
+        if self._neutral_mode:
+            if self._sync_cache is None:
+                return None
             if renew_for is None:
                 return self._sync_cache.get(key)
             return self._get_and_renew_sync_cache(key, renew_for)
@@ -135,6 +174,14 @@ class LockedCacheStoreAdapter:
         expires_in: int | timedelta | None = None,
     ) -> None:
         """Synchronously store ``value`` under ``key`` with an optional expiration duration."""
+        if self._neutral_mode:
+            if self._sync_cache is None:
+                return
+            raw = value.encode("utf-8") if isinstance(value, str) else (value if type(value) is bytes else bytes(value))
+            ttl_ms = ttl_to_milliseconds(expires_in)
+            ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
+            self._sync_cache.set(key, raw, ttl=ttl_s)
+            return
         raw = value.encode("utf-8") if isinstance(value, str) else (value if type(value) is bytes else bytes(value))
         full_key = self._make_key(key)
         ttl_ms = ttl_to_milliseconds(expires_in)
@@ -145,6 +192,10 @@ class LockedCacheStoreAdapter:
 
     def delete_sync(self, key: str) -> None:
         """Synchronously delete ``key`` from the store."""
+        if self._neutral_mode:
+            if self._sync_cache is not None:
+                self._sync_cache.delete(key)
+            return
         full_key = self._make_key(key)
         self._remove_local(key, full_key)
         if self._sync_driver is not None:
@@ -152,10 +203,14 @@ class LockedCacheStoreAdapter:
 
     async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
         """Asynchronously retrieve bytes for ``key`` if present and unexpired."""
-        if self._sync_cache is not None:
-            if renew_for is None:
-                return self._sync_cache.get(key)
-            return self._get_and_renew_sync_cache(key, renew_for)
+        if self._async_cache is not None:
+            value = await self._async_cache.get(key)
+            if value is not None and renew_for is not None:
+                ttl_ms = ttl_to_milliseconds(renew_for)
+                ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
+                if not await self._async_cache.touch(key, ttl=ttl_s):
+                    return None
+            return value
         full_key = self._make_key(key)
         found, value = self._get_local(full_key)
         if not found:
@@ -177,15 +232,21 @@ class LockedCacheStoreAdapter:
     ) -> None:
         """Asynchronously store ``value`` under ``key`` with an optional expiration duration."""
         raw = value.encode("utf-8") if isinstance(value, str) else (value if type(value) is bytes else bytes(value))
-        full_key = self._make_key(key)
         ttl_ms = ttl_to_milliseconds(expires_in)
         ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
+        if self._async_cache is not None:
+            await self._async_cache.set(key, raw, ttl=ttl_s)
+            return
+        full_key = self._make_key(key)
         self._store_local(key, full_key, raw, ttl_s)
         if self._async_driver is not None:
             await self._async_driver.set(full_key, raw, px=ttl_ms)
 
     async def delete(self, key: str) -> None:
         """Asynchronously delete ``key`` from the store."""
+        if self._async_cache is not None:
+            await self._async_cache.delete(key)
+            return
         full_key = self._make_key(key)
         self._remove_local(key, full_key)
         if self._async_driver is not None:
@@ -193,11 +254,11 @@ class LockedCacheStoreAdapter:
 
     async def delete_all(self) -> None:
         """Delete every key under this store's ``key_prefix`` with ``SCAN`` + ``UNLINK``."""
-        if self._sync_cache is not None:
-            self._sync_cache.clear()
-        else:
-            with self._lock:
-                self._entries.clear()
+        if self._async_cache is not None:
+            await self._async_cache.clear()
+            return
+        with self._lock:
+            self._entries.clear()
         if self._async_driver is None:
             return
         pattern = f"{self._key_prefix}:*"
@@ -211,6 +272,9 @@ class LockedCacheStoreAdapter:
 
     async def get_many(self, keys: "Sequence[str]") -> dict[str, bytes | None]:
         """Retrieve multiple keys in a single batch dictionary."""
+        if self._async_cache is not None:
+            found = await self._async_cache.get_many(keys)
+            return {k: found.get(k) for k in keys}
         return {k: await self.get(k) for k in keys}
 
     async def set_many(
@@ -219,11 +283,22 @@ class LockedCacheStoreAdapter:
         expires_in: int | timedelta | None = None,
     ) -> None:
         """Store multiple key-value pairs with an optional shared expiration."""
+        if self._async_cache is not None:
+            ttl_ms = ttl_to_milliseconds(expires_in)
+            ttl_s = None if ttl_ms is None else ttl_ms / 1000.0
+            encoded = {
+                k: v.encode("utf-8") if isinstance(v, str) else (v if type(v) is bytes else bytes(v))
+                for k, v in mapping.items()
+            }
+            await self._async_cache.set_many(encoded, ttl=ttl_s)
+            return
         for k, v in mapping.items():
             await self.set(k, v, expires_in=expires_in)
 
     async def close(self) -> None:
         """Close any underlying remote drivers or neutral cache stores."""
+        if self._async_cache is not None:
+            await self._async_cache.aclose()
         if self._sync_cache is not None:
             self._sync_cache.close()
         if self._async_driver is not None:
@@ -319,3 +394,101 @@ class LockedCacheStoreAdapter:
             for key in keys:
                 str_key = key.decode("utf-8") if isinstance(key, bytes) else str(key)
                 self._entries.pop(str_key, None)
+
+
+class CacheStore(LockedCacheStoreAdapter):
+    """TTL cache store delegating local entries to ``vertebra.cache`` with optional Valkey/Redis drivers."""
+
+    __slots__ = ()
+    _DEFAULT_INCLUDE_SYNC: ClassVar[bool] = False
+
+    def __init__(
+        self,
+        url: str | None = None,
+        *,
+        include_sync: bool = True,
+        async_driver: "AsyncValkeyDriver | AsyncRedisDriver | None" = None,
+        sync_driver: "SyncValkeyDriver | SyncRedisDriver | None" = None,
+        async_store: AsyncCacheStore | None = None,
+        sync_store: SyncCacheStore | None = None,
+        key_prefix: str = "vertebra",
+        max_entries: int = 4096,
+    ) -> None:
+        """Initialize store with optional Valkey/Redis backing drivers or neutral cache URL."""
+        super().__init__(
+            async_driver=async_driver,
+            sync_driver=sync_driver,
+            key_prefix=key_prefix,
+            url=url,
+            max_entries=max_entries,
+            include_sync=include_sync,
+            async_store=async_store,
+            sync_store=sync_store,
+        )
+
+    @classmethod
+    def from_valkey(
+        cls,
+        config_or_url: "ValkeyConfig | str",
+        *,
+        include_sync: bool | None = None,
+        key_prefix: str = "vertebra",
+        max_entries: int = 4096,
+    ) -> Self:
+        """Create a ``CacheStore`` backed by Valkey with RESP3 client-side invalidation tracking."""
+        use_sync = cls._DEFAULT_INCLUDE_SYNC if include_sync is None else include_sync
+        valkey_mod = ensure_module("vertebra.db.adapters.valkey")
+        cfg = valkey_mod.ValkeyConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
+        return cls(
+            async_driver=valkey_mod.AsyncValkeyDriver(cfg),
+            sync_driver=valkey_mod.SyncValkeyDriver(cfg) if use_sync else None,
+            key_prefix=key_prefix,
+            max_entries=max_entries,
+        )
+
+    @classmethod
+    def from_redis(
+        cls,
+        config_or_url: "RedisConfig | str",
+        *,
+        include_sync: bool | None = None,
+        key_prefix: str = "vertebra",
+        max_entries: int = 4096,
+    ) -> Self:
+        """Create a ``CacheStore`` backed by Redis."""
+        use_sync = cls._DEFAULT_INCLUDE_SYNC if include_sync is None else include_sync
+        redis_mod = ensure_module("vertebra.db.adapters.redis")
+        cfg = redis_mod.RedisConfig(url=config_or_url) if isinstance(config_or_url, str) else config_or_url
+        return cls(
+            async_driver=redis_mod.AsyncRedisDriver(cfg),
+            sync_driver=redis_mod.SyncRedisDriver(cfg) if use_sync else None,
+            key_prefix=key_prefix,
+            max_entries=max_entries,
+        )
+
+
+class FastAPICacheStore(CacheStore):
+    """FastAPI ``CacheStore`` defaulting ``from_valkey`` and ``from_redis`` to include a sync driver."""
+
+    __slots__ = ()
+    _DEFAULT_INCLUDE_SYNC: ClassVar[bool] = True
+
+
+@overload
+def attach_cache_store(app: Any, store: None = None) -> CacheStore: ...
+
+
+@overload
+def attach_cache_store[StoreT: CacheStore | SyncCacheStore | AsyncCacheStore](app: Any, store: StoreT) -> StoreT: ...
+
+
+def attach_cache_store(
+    app: Any,
+    store: CacheStore | SyncCacheStore | AsyncCacheStore | None = None,
+) -> CacheStore | SyncCacheStore | AsyncCacheStore:
+    """Attach a ``CacheStore`` or neutral cache store instance to ``app.state.cache``."""
+    resolved = store if store is not None else CacheStore()
+    state = getattr(app, "state", None)
+    if state is not None:
+        set_state_item(state, "cache", resolved)
+    return resolved

@@ -4,12 +4,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
 from msgspec.inspect import is_struct
 
-from vertebra.extensions.starlette.offload import has_non_offloadable_middleware
-from vertebra.extensions.starlette.router import (
-    RouterTable,
-    extract_routes,
-)
 from vertebra.extensions.web.asgi_headers import set_content_length
+from vertebra.extensions.web.asgi_plugin import AsgiRouterTable as RouterTable
+from vertebra.extensions.web.asgi_plugin import extract_starlette_routes as extract_routes
 from vertebra.extensions.web.fastpath_base import (
     AsgiDirectRouteBase,
     get_buffered_response_types,
@@ -17,6 +14,7 @@ from vertebra.extensions.web.fastpath_base import (
     preseed_request_body,
     serialize_buffered_response,
 )
+from vertebra.extensions.web.offload import has_non_offloadable_starlette_middleware as has_non_offloadable_middleware
 from vertebra.extensions.web.threadpool import run_asgi_sync
 from vertebra.server.routing.compiled import (
     CompiledRouteBase,

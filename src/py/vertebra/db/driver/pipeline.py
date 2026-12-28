@@ -75,9 +75,11 @@ class _SQLPipelineBase[DriverT]:
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        schema_type: type[Any] | None = None,
     ) -> None:
         """Queue a row-returning ``SELECT`` statement for ordered pipeline execution."""
-        self._ops.append(("select", sql, parameters, None))
+        self._ops.append(("select", sql, parameters, schema_type if self._pass_schema_type else None))
 
     def _reset_scope_state(self) -> None:
         """Reset transient scope tracking flags when entering a pipeline context."""

@@ -89,10 +89,10 @@ sources:
     resource: repo:pyproject.toml
     title: SQLSpec >=0.77.0 PyPI dependency floor without upstream git pins
   - id: src-sqlspec-mysql-dict
-    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/mysql/driver.py::MySQLSyncDataDictionary
     title: MySQL data dictionary subclassing upstream sqlspec.data_dictionary.dialects.mysql.dictionary
   - id: src-sqlspec-pg-dict
-    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/postgres/data_dictionary.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/postgres/driver.py::PostgresSyncDataDictionary
     title: PostgreSQL data dictionary subclassing upstream sqlspec.data_dictionary.dialects.postgres.dictionary
   - id: src-sqlspec-oracle-driver
     resource: repo:src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py
@@ -107,16 +107,16 @@ sources:
     resource: repo:src/py/vertebra/extensions/sqlspec/adapters/oracle/events.py
     title: Oracle AQ and TxEventQ dequeue-commit and nack republish behavior
   - id: src-sqlspec-bigquery-typing
-    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/_typing.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/bigquery/config.py
     title: BigQuery reset_session_on_release and stateless REST no-op behavior
   - id: src-sqlspec-spanner-typing
-    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/_typing.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/spanner/config.py
     title: Spanner reset_session_on_release local flag cleanup
   - id: src-sqlspec-duckdb-typing
-    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/duckdb/_typing.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/duckdb/config.py
     title: DuckDB reset_session_on_release temporary object cleanup and baseline pragma restoration
   - id: src-sqlspec-mssql-typing
-    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/_typing.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/mssql/config.py
     title: MSSQL reset_session_on_release EXEC sp_reset_connection batch fallback
   - id: src-sqlspec-storage
     resource: repo:src/py/vertebra/extensions/sqlspec/storage.py
@@ -155,7 +155,7 @@ sources:
     resource: repo:src/py/vertebra/extensions/sqlspec/adapters/__init__.py
     title: 12-engine SQLSpec adapters facade
   - id: src-sqlspec-db2-dict
-    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/db2/data_dictionary.py
+    resource: repo:src/py/vertebra/extensions/sqlspec/adapters/db2/driver.py::DB2SyncDataDictionary
     title: Db2 data dictionary subclassing upstream sqlspec.data_dictionary.dialects.db2.dictionary
   - id: src-sqlspec-sybase-dict
     resource: repo:src/py/vertebra/extensions/sqlspec/adapters/sybase/data_dictionary.py
@@ -233,16 +233,16 @@ SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `se
 ### Schema Normalization & Data Dictionaries
 
 - **Nested `msgspec.Struct` Defaults**: Driver `to_schema` and Vertebra's row hydrators (`_hydrate_rows_with_schema`, `BigQueryCore.hydrate_query_rows`, `SpannerCore.hydrate_query_rows`) default to `normalize_nested=True` (opt-out with `False`), whereas standalone `to_schema` helpers default to `False` [^src-pyproject].
-- **Upstream Data Dictionaries & Reconcilers**: Nine of the 12 adapters (`postgres`, `sqlite`, `mysql`, `oracle`, `mssql`, `duckdb`, `bigquery`, `spanner`, `db2`) inherit both sync and async upstream dialect dictionaries ([`mysql/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py)[^src-sqlspec-mysql-dict], [`postgres/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/postgres/data_dictionary.py)[^src-sqlspec-pg-dict], [`db2/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/db2/data_dictionary.py)[^src-sqlspec-db2-dict]). `SybaseSyncDataDictionary` and `DatabricksSyncDataDictionary` subclass upstream sync bases, while `SybaseAsyncDataDictionary` ([`sybase/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/sybase/data_dictionary.py)[^src-sqlspec-sybase-dict]), `DatabricksAsyncDataDictionary` ([`databricks/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/databricks/data_dictionary.py)[^src-sqlspec-databricks-dict]), and `DataFusionSyncDataDictionary`/`DataFusionAsyncDataDictionary` ([`datafusion/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/datafusion/data_dictionary.py)[^src-sqlspec-datafusion-dict]) subclass `SyncDataDictionaryBase`/`AsyncDataDictionaryBase` directly. All 12 `reconcile.py` modules declare an `AdapterReconcilerSpec` delegating to [`reconcile.py`](../../../../../src/py/vertebra/extensions/sqlspec/reconcile.py)[^src-sqlspec-reconcile], which reconciles Litestar and Events schemas using public `sqlspec.extensions.events.resolve_backend_name`, `sqlspec.migrations.schema`, and `sqlspec.utils.adapters` helpers with zero private imports.
+- **Upstream Data Dictionaries & Reconcilers**: Nine of the 12 adapters (`postgres`, `sqlite`, `mysql`, `oracle`, `mssql`, `duckdb`, `bigquery`, `spanner`, `db2`) inherit both sync and async upstream dialect dictionaries ([`mysql/driver.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/mysql/driver.py)[^src-sqlspec-mysql-dict], [`postgres/driver.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/postgres/driver.py)[^src-sqlspec-pg-dict], [`db2/driver.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/db2/driver.py)[^src-sqlspec-db2-dict]). `SybaseSyncDataDictionary` and `DatabricksSyncDataDictionary` subclass upstream sync bases, while `SybaseAsyncDataDictionary` ([`sybase/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/sybase/data_dictionary.py)[^src-sqlspec-sybase-dict]), `DatabricksAsyncDataDictionary` ([`databricks/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/databricks/data_dictionary.py)[^src-sqlspec-databricks-dict]), and `DataFusionSyncDataDictionary`/`DataFusionAsyncDataDictionary` ([`datafusion/data_dictionary.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/datafusion/data_dictionary.py)[^src-sqlspec-datafusion-dict]) subclass `SyncDataDictionaryBase`/`AsyncDataDictionaryBase` directly. All 12 `reconcile.py` modules declare an `AdapterReconcilerSpec` delegating to [`reconcile.py`](../../../../../src/py/vertebra/extensions/sqlspec/reconcile.py)[^src-sqlspec-reconcile], which reconciles Litestar and Events schemas using public `sqlspec.extensions.events.resolve_backend_name`, `sqlspec.migrations.schema`, and `sqlspec.utils.adapters` helpers with zero private imports.
 
 ### Engine Session Reset, Oracle & Tenant Guards
 
 - **Oracle 26ai Sessionless & `TXN_PRIORITY` Bounds**: [`OracleSyncDriver`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py)[^src-sqlspec-oracle-driver] and `OracleAsyncDriver` expose `begin/resume/suspend_sessionless_transaction`, `set_transaction_priority` (`apply_oracle_transaction_priority` on sync and `await apply_oracle_transaction_priority_async` on async), and `suspend_on_success=True`, and `vertebra.db.adapters.oracle._native` exposes the native hooks across `SyncOracleClient`, `AsyncOracleClient`, `SyncOracleCursor`, and `AsyncOracleCursor` [^src-sqlspec-oracle-core] [^src-oracle-native-driver]. Live Oracle 26ai server round-trips for sessionless transactions and `TXN_PRIORITY` remain unverified without a running Oracle 26ai instance.
 - **`reset_session_on_release=True` per Engine**:
-  - **BigQuery** ([`bigquery/_typing.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/bigquery/_typing.py)[^src-sqlspec-bigquery-typing]): Calls `reset_session()`/`reset()` if present or `CALL BQ.ABORT_SESSION(@session_id)` when a session is active; no remote call on stateless REST.
-  - **Spanner** ([`spanner/_typing.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/spanner/_typing.py)[^src-sqlspec-spanner-typing]): Calls `reset_session()`/`reset()` if present and clears local `_active_transaction`/`_in_transaction` flags (Spanner has no `RESET ALL`).
-  - **DuckDB** ([`duckdb/_typing.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/duckdb/_typing.py)[^src-sqlspec-duckdb-typing]): Drops temporary objects in `temp.main`, detaches non-baseline databases, and re-applies baseline pragmas; permanent file-backed tables persist. Plain `:memory:` stays isolated per config, while `:memory:<name>` shares named catalogs within a single process only.
-  - **SQL Server** ([`mssql/_typing.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/mssql/_typing.py)[^src-sqlspec-mssql-typing]): Calls native `reset_session()`, which arms the TDS `0x08` (`RESETCONNECTION`) header flag on plaintext and pre-login strict TLS (`encryption="strict"` / Cloud SQL) streams and executes `EXEC sp_reset_connection` when `tiberius` manages TLS above the transport (`encryption="required"`).
+  - **BigQuery** ([`bigquery/config.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/bigquery/config.py)[^src-sqlspec-bigquery-typing]): Calls `reset_session()`/`reset()` if present or `CALL BQ.ABORT_SESSION(@session_id)` when a session is active; no remote call on stateless REST.
+  - **Spanner** ([`spanner/config.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/spanner/config.py)[^src-sqlspec-spanner-typing]): Calls `reset_session()`/`reset()` if present and clears local `_active_transaction`/`_in_transaction` flags (Spanner has no `RESET ALL`).
+  - **DuckDB** ([`duckdb/config.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/duckdb/config.py)[^src-sqlspec-duckdb-typing]): Drops temporary objects in `temp.main`, detaches non-baseline databases, and re-applies baseline pragmas; permanent file-backed tables persist. Plain `:memory:` stays isolated per config, while `:memory:<name>` shares named catalogs within a single process only.
+  - **SQL Server** ([`mssql/config.py`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/mssql/config.py)[^src-sqlspec-mssql-typing]): Calls native `reset_session()`, which arms the TDS `0x08` (`RESETCONNECTION`) header flag on plaintext and pre-login strict TLS (`encryption="strict"` / Cloud SQL) streams and executes `EXEC sp_reset_connection` when `tiberius` manages TLS above the transport (`encryption="required"`).
 - **Oracle TxEventQ & Cloud Tenant Guards**: [`OracleSyncEventsBackend`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/oracle/events.py)[^src-sqlspec-oracle-events] and `OracleAsyncEventsBackend` commit the active AQ session on `ack()` and roll back on `nack()`, falling back to republishing when no transactional AQ session is attached. [`Spanner`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/spanner/driver.py)[^src-sqlspec-spanner-driver] rejects `tenant_predicate` and `tenant_id` with `NotSupportedError` before initialization. [`BigQuery`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/bigquery/driver.py)[^src-sqlspec-bigquery-driver] rejects `tenant_predicate` everywhere, rejects `tenant_id` on stateless connections (`session_enabled=False` and no active `session_id`), and rejects `tenant_id` on `dry_run` because dry runs are metadata-only and cannot execute `DECLARE`/`SET` session statements; when `session_enabled=True` or a session is active, `BigQuerySyncDriver` and `BigQueryAsyncDriver` emit `DECLARE <key> STRING DEFAULT @tenant_id` once per session and `SET <key> = @tenant_id` on subsequent tenant switches (verified against local HTTP mock servers rather than live GCP BigQuery; `execute_many` with a pre-constructed `SQL` object bypasses `prepare_statement` in `sqlspec`).
 - **BigQuery Direct Cursor Identity**: [`SyncBigQueryDriver.cursor`](../../../../../src/py/vertebra/db/adapters/bigquery/driver.py) and `AsyncBigQueryDriver.cursor` return the native Rust cursor directly (preserving `isinstance(..., SyncBigQueryCursor)`), so standalone cursor `execute()` calls update the cursor's `query_metadata` without updating `driver.session_id` unless routed through driver execution, SQLSpec `_record_cursor_metadata`, or `driver._after_query(cursor.query_metadata)`.
 - **DataFusion 55 In-Process Caveats**: [`DataFusionSyncConfig` / `DataFusionAsyncConfig`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/datafusion/config.py)[^src-sqlspec-datafusion-config] and [`DataFusionSyncDriver` / `DataFusionAsyncDriver`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/datafusion/driver.py)[^src-sqlspec-datafusion-driver] expose `dialect = "datafusion"` while compiling SQLGlot ASTs with the `"postgres"` dialect and `ParameterStyle.NUMERIC` (`$1`), reject read replicas with `ImproperConfigurationError`, and set `supports_transactions = False` (transactions and savepoints raise `DialectNotSupportedError`, with `autocommit = True`). [`enable_information_schema`](../../../../../src/py/vertebra/extensions/sqlspec/adapters/datafusion/core.py)[^src-sqlspec-datafusion-core] runs `SET datafusion.catalog.information_schema = true` on the active `SessionContext`. DataFusion 55 `MemTable` lacks PK/UNIQUE constraint enforcement and `MemTable::delete_from` deletes all rows on `LeftSemi Join` subqueries (`IN`/`EXISTS`), so store upserts and deletes must use scalar predicates.
@@ -256,16 +256,16 @@ SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `se
 
 [^src-sqlspec-driver]: `src/py/vertebra/extensions/sqlspec/driver/base.py` — `BaseSyncDriver` and `BaseAsyncDriver` native cursor dispatch and statement config pass-through.
 [^src-pyproject]: `pyproject.toml` — SQLSpec `>=0.77.0` PyPI dependency floor without upstream git pins.
-[^src-sqlspec-mysql-dict]: `src/py/vertebra/extensions/sqlspec/adapters/mysql/data_dictionary.py` — MySQL data dictionary subclassing `sqlspec.data_dictionary.dialects.mysql.dictionary`.
-[^src-sqlspec-pg-dict]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/data_dictionary.py` — PostgreSQL data dictionary subclassing `sqlspec.data_dictionary.dialects.postgres.dictionary`.
+[^src-sqlspec-mysql-dict]: `src/py/vertebra/extensions/sqlspec/adapters/mysql/driver.py::MySQLSyncDataDictionary` — MySQL data dictionary subclassing `sqlspec.data_dictionary.dialects.mysql.dictionary`.
+[^src-sqlspec-pg-dict]: `src/py/vertebra/extensions/sqlspec/adapters/postgres/driver.py::PostgresSyncDataDictionary` — PostgreSQL data dictionary subclassing `sqlspec.data_dictionary.dialects.postgres.dictionary`.
 [^src-sqlspec-oracle-driver]: `src/py/vertebra/extensions/sqlspec/adapters/oracle/driver.py` — Oracle SQLSpec driver sessionless transaction and priority hooks.
 [^src-sqlspec-oracle-core]: `src/py/vertebra/extensions/sqlspec/adapters/oracle/core.py::apply_oracle_transaction_priority` — Synchronous `set_transaction_priority` helper.
 [^src-oracle-native-driver]: `src/py/vertebra/db/adapters/oracle/driver.py::AsyncOracleDriver.set_transaction_priority` — Async native Oracle driver `set_transaction_priority` coroutine.
 [^src-sqlspec-oracle-events]: `src/py/vertebra/extensions/sqlspec/adapters/oracle/events.py` — Oracle AQ and TxEventQ dequeue-commit and `nack()` republish behavior.
-[^src-sqlspec-bigquery-typing]: `src/py/vertebra/extensions/sqlspec/adapters/bigquery/_typing.py` — BigQuery `reset_session_on_release` and stateless REST no-op behavior.
-[^src-sqlspec-spanner-typing]: `src/py/vertebra/extensions/sqlspec/adapters/spanner/_typing.py` — Spanner `reset_session_on_release` local flag cleanup.
-[^src-sqlspec-duckdb-typing]: `src/py/vertebra/extensions/sqlspec/adapters/duckdb/_typing.py` — DuckDB `reset_session_on_release` temporary object cleanup and baseline pragma restoration.
-[^src-sqlspec-mssql-typing]: `src/py/vertebra/extensions/sqlspec/adapters/mssql/_typing.py` — MSSQL `reset_session_on_release` `EXEC sp_reset_connection` batch fallback.
+[^src-sqlspec-bigquery-typing]: `src/py/vertebra/extensions/sqlspec/adapters/bigquery/config.py` — BigQuery `reset_session_on_release` and stateless REST no-op behavior.
+[^src-sqlspec-spanner-typing]: `src/py/vertebra/extensions/sqlspec/adapters/spanner/config.py` — Spanner `reset_session_on_release` local flag cleanup.
+[^src-sqlspec-duckdb-typing]: `src/py/vertebra/extensions/sqlspec/adapters/duckdb/config.py` — DuckDB `reset_session_on_release` temporary object cleanup and baseline pragma restoration.
+[^src-sqlspec-mssql-typing]: `src/py/vertebra/extensions/sqlspec/adapters/mssql/config.py` — MSSQL `reset_session_on_release` `EXEC sp_reset_connection` batch fallback.
 [^src-sqlspec-storage]: `src/py/vertebra/extensions/sqlspec/storage.py` — `ObjectStoreRegistry`, `StorageRegistry.register_alias` delegation, and direct `ObjectStoreBackend` construction.
 [^src-sqlspec-reconcile]: `src/py/vertebra/extensions/sqlspec/reconcile.py` — Shared extension schema reconciler factory over public `sqlspec` helpers.
 [^src-sqlspec-bigquery-driver]: `src/py/vertebra/extensions/sqlspec/adapters/bigquery/driver.py` — BigQuery `tenant_predicate` rejection, stateless `tenant_id` guard, and session-scoped `DECLARE`/`SET` tenant propagation.
@@ -278,7 +278,7 @@ SQLSpec 0.76.1 allocates its stream registry on first use. Open streams with `se
 [^src-sqlspec-native-plugin]: `src/py/vertebra/extensions/sqlspec/native.py::SQLSpecPlugin` — Native `SQLSpecPlugin` DI keys, replica pools, and request routing middleware.
 [^src-sqlspec-proxy-config]: `src/py/vertebra/extensions/sqlspec/plugin.py::ProxyAsyncConfig` — Brokered proxy config forwarding the wrapped config's `driver_type`.
 [^src-sqlspec-adapters-init]: `src/py/vertebra/extensions/sqlspec/adapters/__init__.py` — 12-engine SQLSpec adapters facade.
-[^src-sqlspec-db2-dict]: `src/py/vertebra/extensions/sqlspec/adapters/db2/data_dictionary.py` — Db2 data dictionary subclassing upstream `sqlspec.data_dictionary.dialects.db2.dictionary`.
+[^src-sqlspec-db2-dict]: `src/py/vertebra/extensions/sqlspec/adapters/db2/driver.py::DB2SyncDataDictionary` — Db2 data dictionary subclassing upstream `sqlspec.data_dictionary.dialects.db2.dictionary`.
 [^src-sqlspec-sybase-dict]: `src/py/vertebra/extensions/sqlspec/adapters/sybase/data_dictionary.py` — Sybase sync upstream dictionary and `SybaseAsyncDataDictionary` over `AsyncDataDictionaryBase`.
 [^src-sqlspec-databricks-dict]: `src/py/vertebra/extensions/sqlspec/adapters/databricks/data_dictionary.py` — Databricks sync upstream dictionary and `DatabricksAsyncDataDictionary` over `AsyncDataDictionaryBase`.
 [^src-sqlspec-datafusion-config]: `src/py/vertebra/extensions/sqlspec/adapters/datafusion/config.py` — `DataFusionSyncConfig` and `DataFusionAsyncConfig` with `supports_transactions=False`.

@@ -57,7 +57,7 @@ from vertebra.db.driver.resp import BaseRESPConfig
 from vertebra.db.driver.resp import ClusterRedirect as SharedClusterRedirect
 from vertebra.db.driver.resp import RESP3Error as SharedRESP3Error
 from vertebra.extensions.litestar.store import MemoryStore
-from vertebra.extensions.starlette.store import CacheStore
+from vertebra.extensions.starlette import CacheStore
 from vertebra.framework.stores import KeyValueStore
 from vertebra.typing import (
     ImproperConfigurationError,

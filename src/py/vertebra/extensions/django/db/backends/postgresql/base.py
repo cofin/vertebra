@@ -9,9 +9,7 @@ from vertebra.db.adapters.postgres import PoolerMode, PostgreSQLConfig
 from vertebra.db.dbapi import SyncDBAPIModule
 from vertebra.extensions.django.db.backends import DatabaseWrapperMixin
 from vertebra.extensions.django.db.backends._common import (
-    CASE_INSENSITIVE_LOOKUPS,
     STANDARD_OPERATORS,
-    STRING_PATTERN_LOOKUPS,
     BaseDatabaseCreation,
     BaseDatabaseFeatures,
     BaseDatabaseIntrospection,
@@ -24,6 +22,7 @@ from vertebra.extensions.django.db.backends._common import (
     build_field_info,
     make_constraint_entry,
     quote_double,
+    render_lookup_cast,
 )
 from vertebra.utils.module_loader import ensure_module
 
@@ -242,14 +241,7 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
 
     def lookup_cast(self, lookup_type: str, internal_type: str | None = None) -> str:
         """Cast non-text columns to ``text`` for string pattern lookups and uppercase for ``i*`` lookups."""
-        lookup = "%s"
-        if internal_type in {"IPAddressField", "GenericIPAddressField", "UUIDField"}:
-            lookup = "HOST(%s)" if internal_type != "UUIDField" else "%s::text"
-        if lookup_type in CASE_INSENSITIVE_LOOKUPS:
-            return f"UPPER({lookup}::text)"
-        if lookup_type in STRING_PATTERN_LOOKUPS:
-            return f"{lookup}::text"
-        return lookup
+        return render_lookup_cast(lookup_type, internal_type, pg_style=True)
 
     def date_extract_sql(self, lookup_type: str, sql: str, params: "Sequence[Any]") -> tuple[str, tuple[Any, ...]]:
         """Render ``EXTRACT(...)`` SQL for PostgreSQL date lookups."""

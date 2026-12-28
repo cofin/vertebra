@@ -16,10 +16,10 @@ from vertebra.db.adapters.valkey import (
     AsyncValkeyQueueStore,
     SyncValkeyQueueStore,
 )
-from vertebra.db.adapters.valkey.queue import (
+from vertebra.db.adapters.valkey.driver import (
     AsyncValkeyQueueStore as DirectAsyncValkeyQueueStore,
 )
-from vertebra.db.adapters.valkey.queue import (
+from vertebra.db.adapters.valkey.driver import (
     SyncValkeyQueueStore as DirectSyncValkeyQueueStore,
 )
 from vertebra.db.driver import (

@@ -1,10 +1,15 @@
-"""DuckDB synchronous and asynchronous SQLSpec driver adapters over `vertebra.db.adapters.duckdb._native`."""
+"""DuckDB synchronous and asynchronous SQLSpec drivers and data dictionaries."""
 
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlspec.core import ParameterStyle, StatementConfig
-from sqlspec.driver import validate_savepoint_name
+from sqlspec.data_dictionary.dialects.duckdb.dictionary import (
+    DuckDBAsyncDataDictionary as _UpstreamDuckDBAsyncDataDictionary,
+)
+from sqlspec.data_dictionary.dialects.duckdb.dictionary import (
+    DuckDBSyncDataDictionary as _UpstreamDuckDBSyncDataDictionary,
+)
 
 from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     build_duckdb_copy_sql,
@@ -14,13 +19,47 @@ from vertebra.extensions.sqlspec.adapters.duckdb.core import (
     map_duckdb_exception,
     order_duckdb_copy_parameters,
 )
-from vertebra.extensions.sqlspec.adapters.duckdb.data_dictionary import (
-    DuckDBAsyncDataDictionary,
-    DuckDBSyncDataDictionary,
-)
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
-__all__ = ("DuckDBAsyncDriver", "DuckDBSyncDriver")
+if TYPE_CHECKING:
+    from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase
+
+__all__ = (
+    "DuckDBAsyncDataDictionary",
+    "DuckDBAsyncDriver",
+    "DuckDBSyncDataDictionary",
+    "DuckDBSyncDriver",
+)
+
+
+class DuckDBSyncDataDictionary(_UpstreamDuckDBSyncDataDictionary):
+    """Synchronous DuckDB data dictionary backed by SQLSpec's shared dialect base."""
+
+    __slots__ = ()
+
+    dialect: ClassVar[str] = "duckdb"
+
+    def resolve_connection_schema(self, driver: "SyncDriverAdapterBase", schema: str | None) -> str | None:
+        """Resolve an explicit schema or query DuckDB's `current_schema()`."""
+        if schema is not None:
+            return self.resolve_schema(schema)
+        current_schema = driver.select_value_or_none("SELECT current_schema()")
+        return str(current_schema) if current_schema else self.get_dialect_config().default_schema
+
+
+class DuckDBAsyncDataDictionary(_UpstreamDuckDBAsyncDataDictionary):
+    """Asynchronous DuckDB data dictionary backed by SQLSpec's shared dialect base."""
+
+    __slots__ = ()
+
+    dialect: ClassVar[str] = "duckdb"
+
+    async def resolve_connection_schema(self, driver: "AsyncDriverAdapterBase", schema: str | None) -> str | None:
+        """Resolve an explicit schema or query DuckDB's `current_schema()` asynchronously."""
+        if schema is not None:
+            return self.resolve_schema(schema)
+        current_schema = await driver.select_value_or_none("SELECT current_schema()")
+        return str(current_schema) if current_schema else self.get_dialect_config().default_schema
 
 
 class _DuckDBDriverMixin:
@@ -100,15 +139,6 @@ class DuckDBSyncDriver(_DuckDBDriverMixin, BaseSyncDriver):
 
     _data_dictionary_cls = DuckDBSyncDataDictionary
 
-    def create_savepoint(self, name: str) -> None:
-        """Create a DuckDB transactional savepoint."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "savepoint", None)
-        if callable(fn):
-            fn(valid)
-            return
-        self.connection.execute(f"SAVEPOINT {valid}")
-
 
 class DuckDBAsyncDriver(_DuckDBDriverMixin, BaseAsyncDriver):
     """Asynchronous DuckDB SQLSpec driver backed by Vertebra `AsyncDuckDBDriver`."""
@@ -116,12 +146,3 @@ class DuckDBAsyncDriver(_DuckDBDriverMixin, BaseAsyncDriver):
     __slots__ = ()
 
     _data_dictionary_cls = DuckDBAsyncDataDictionary
-
-    async def create_savepoint(self, name: str) -> None:
-        """Create a DuckDB transactional savepoint asynchronously."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "savepoint", None)
-        if callable(fn):
-            await cast("Any", fn)(valid)
-            return
-        await self.connection.execute(f"SAVEPOINT {valid}")

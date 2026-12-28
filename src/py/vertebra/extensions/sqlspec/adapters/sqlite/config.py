@@ -1,35 +1,294 @@
-"""SQLite synchronous and asynchronous SQLSpec adapter configurations."""
+"""SQLite synchronous and asynchronous SQLSpec adapter configuration, schemas, and contexts."""
 
-from collections.abc import Mapping
+import inspect
+import logging
+from collections.abc import Callable, Mapping, Sequence
+from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypedDict, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlspec.core import StatementConfig
 
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
-from vertebra.extensions.sqlspec.adapters.sqlite._typing import (
-    SQLiteAsyncConnectionContext,
-    SQLiteAsyncSessionContext,
-    SQLiteConnectionParams,
-    SQLiteDriverFeatures,
-    SQLitePoolParams,
-    SQLiteSyncConnectionContext,
-    SQLiteSyncSessionContext,
+from vertebra.extensions.sqlspec.adapters.sqlite.core import (
+    apply_pragmas_async,
+    apply_pragmas_sync,
+    build_connection_config,
+    render_pragmas,
 )
-from vertebra.extensions.sqlspec.adapters.sqlite.core import build_connection_config
 from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver, SQLiteSyncDriver
 from vertebra.extensions.sqlspec.driver import (
     AsyncAdapterConfig,
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
+    _AdapterAsyncConnectionContext,
+    _AdapterAsyncSessionContext,
     _AdapterLifecycleMixin,
+    _AdapterSyncConnectionContext,
+    _AdapterSyncSessionContext,
+    _is_unopened_native_driver,
+    _record_exit_exception,
 )
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import shield_cleanup
 
-__all__ = ("SQLiteAsyncConfig", "SQLiteSyncConfig")
+if TYPE_CHECKING:
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncSQLiteDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncSQLiteDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[SQLiteSyncDriver]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[SQLiteAsyncDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
+
+__all__ = (
+    "SQLiteAsyncConfig",
+    "SQLiteAsyncConnectionContext",
+    "SQLiteAsyncSessionContext",
+    "SQLiteConnectionParams",
+    "SQLiteDriverFeatures",
+    "SQLitePoolParams",
+    "SQLiteSyncConfig",
+    "SQLiteSyncConnectionContext",
+    "SQLiteSyncSessionContext",
+)
+
+_logger = logging.getLogger(__name__)
+_TEMP_OBJECT_DROP_ORDER: tuple[str, ...] = ("view", "trigger", "index", "table")
+_SQLITE_TEMP_OBJECTS_SQL = "SELECT type, name FROM temp.sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+
+
+class SQLiteConnectionParams(TypedDict, total=False):
+    """Typed connection parameters accepted by `SQLiteSyncConfig` and `SQLiteAsyncConfig`."""
+
+    database: NotRequired[str | PathLike[str]]
+    """Target database name, catalog, or file path."""
+    uri: NotRequired[bool]
+    """Interpret the SQLite path as an RFC 3986 URI."""
+    timeout: NotRequired[float]
+    """Connection or lock acquisition timeout in seconds."""
+    detect_types: NotRequired[int]
+    """SQLite declared/column type parsing flags."""
+    isolation_level: NotRequired[Literal["DEFERRED", "IMMEDIATE", "EXCLUSIVE"] | None]
+    """SQLite transaction isolation level."""
+    check_same_thread: NotRequired[bool]
+    """Enforce single-thread connection affinity checks."""
+    cached_statements: NotRequired[int]
+    """Maximum prepared statements retained per SQLite connection."""
+    path: NotRequired[str | PathLike[str]]
+    """Filesystem path to the local database file."""
+    url: NotRequired[str]
+    """SQLite connection URL string."""
+    dsn: NotRequired[str]
+    """SQLite connection DSN string."""
+    query_only: NotRequired[bool]
+    """Issue ``PRAGMA query_only = ON`` on connection checkout."""
+    enable_optimizations: NotRequired[bool]
+    """Apply performance tuning PRAGMAs on SQLite startup."""
+    enable_foreign_keys: NotRequired[bool]
+    """Issue ``PRAGMA foreign_keys = ON`` on SQLite connections."""
+    wal_mode: NotRequired[bool]
+    """Configure SQLite WAL journal mode on connection checkout."""
+    synchronous: NotRequired[str]
+    """SQLite ``PRAGMA synchronous`` durability mode."""
+    mmap_size: NotRequired[int]
+    """SQLite memory-mapped I/O window size in bytes."""
+    busy_timeout_ms: NotRequired[int]
+    """SQLite lock busy timeout in milliseconds."""
+    max_readers: NotRequired[int]
+    """Maximum concurrent SQLite reader leases permitted."""
+    foreign_keys: NotRequired[bool]
+    """Default SQLite foreign key enforcement toggle."""
+    enable_jsonb: NotRequired[bool]
+    """Enable SQLite JSONB binary serialization helpers."""
+    extra: NotRequired[dict[str, Any]]
+    """Additional backend-specific keyword parameters."""
+
+
+class SQLitePoolParams(SQLiteConnectionParams, total=False):
+    """Typed pool and registry-broker parameters extending `SQLiteConnectionParams`."""
+
+    min_size: NotRequired[int]
+    """Minimum warm connections retained in the pool."""
+    max_size: NotRequired[int]
+    """Maximum concurrent connections allowed in the pool."""
+    pool_recycle: NotRequired[int]
+    """Maximum connection lifetime in seconds before recycling."""
+    share_pool: NotRequired[bool]
+    """Share connection leases through the Vertebra SHM registry broker."""
+
+
+class SQLiteDriverFeatures(TypedDict, total=False):
+    """Typed feature flags, callbacks, and PRAGMA settings for SQLite SQLSpec adapters."""
+
+    json_serializer: NotRequired[Callable[[Any], str]]
+    """Custom JSON serializer callable for parameter encoding."""
+    json_deserializer: NotRequired[Callable[[str], Any]]
+    """Custom JSON deserializer callable for result decoding."""
+    enable_custom_adapters: NotRequired[bool]
+    """Register custom SQLite value adapters."""
+    custom_functions: NotRequired[Sequence[Any]]
+    """User-defined scalar SQL functions to register in SQLite."""
+    collations: NotRequired[Sequence[Any]]
+    """Custom collation callables to register in SQLite."""
+    aggregates: NotRequired[Sequence[Any]]
+    """User-defined aggregate classes to register in SQLite."""
+    window_functions: NotRequired[Sequence[Any]]
+    """User-defined window function classes to register in SQLite."""
+    pragmas: NotRequired[Mapping[str, str | int | bool]]
+    """Explicit SQLite PRAGMA key-value overrides."""
+    on_connection_create: NotRequired[Callable[[Any], Any]]
+    """Hook invoked with each newly established connection."""
+    reset_session_on_release: NotRequired[bool]
+    """Reset session state automatically when returning a connection."""
+    default_transaction_mode: NotRequired[Literal["DEFERRED", "IMMEDIATE", "EXCLUSIVE"]]
+    """Default SQLite ``BEGIN`` transaction mode."""
+
+
+class SQLiteSyncConnectionContext(_SyncConnectionBase):
+    """Synchronous connection context manager acquiring native SQLite drivers/leases and applying PRAGMAs."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "SQLite"
+
+    def _on_first_acquire(self, conn: Any) -> None:
+        statements = _build_connection_pragmas(self._config)
+        if statements and callable(getattr(conn, "execute", None)):
+            apply_pragmas_sync(conn, statements)
+
+    def _reset_conn(self, conn: Any) -> None:
+        self._reset_sqlite_connection_sync(conn, self._config)
+
+    @staticmethod
+    def _reset_sqlite_connection_sync(conn: Any, config: Any) -> None:
+        """Drop temp objects, detach extra DBs, optimize, and restore PRAGMAs synchronously."""
+        primary_exc: BaseException | None = None
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            try:
+                reset_fn()
+            except BaseException as exc:
+                _logger.debug("SQLite session reset hook failed", exc_info=True)
+                primary_exc = _record_exit_exception(primary_exc, exc, "SQLite session reset hook failed")
+        if callable(getattr(conn, "execute", None)) and not _is_unopened_native_driver(conn, check_closed=True):
+            if callable(getattr(conn, "select", None)):
+                try:
+                    for stmt in _collect_detach_statements(conn.select("PRAGMA database_list")):
+                        conn.execute(stmt)
+                except BaseException as exc:
+                    _logger.debug("SQLite database detach failed", exc_info=True)
+                    primary_exc = _record_exit_exception(primary_exc, exc, "SQLite database detach failed")
+                try:
+                    temp_rows = conn.select(_SQLITE_TEMP_OBJECTS_SQL)
+                    for stmt in _collect_temp_drop_statements(temp_rows):
+                        conn.execute(stmt)
+                except BaseException as exc:
+                    _logger.debug("SQLite temp object cleanup failed", exc_info=True)
+                    primary_exc = _record_exit_exception(primary_exc, exc, "SQLite temp object cleanup failed")
+            try:
+                conn.execute("PRAGMA optimize")
+            except BaseException as exc:
+                _logger.debug("SQLite PRAGMA optimize failed", exc_info=True)
+                primary_exc = _record_exit_exception(primary_exc, exc, "SQLite PRAGMA optimize failed")
+            for stmt in _build_baseline_reset_pragmas(config):
+                try:
+                    conn.execute(stmt)
+                except BaseException as exc:
+                    _logger.debug("SQLite reset PRAGMA failed (%s)", stmt, exc_info=True)
+                    primary_exc = _record_exit_exception(primary_exc, exc, f"SQLite reset PRAGMA failed ({stmt})")
+        if primary_exc is not None:
+            raise primary_exc
+
+
+class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
+    """Asynchronous connection context manager acquiring native SQLite drivers/leases and applying PRAGMAs."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "SQLite"
+
+    async def _on_first_acquire(self, conn: Any) -> None:
+        statements = _build_connection_pragmas(self._config)
+        if statements and callable(getattr(conn, "execute", None)):
+            await apply_pragmas_async(conn, statements)
+
+    async def _reset_conn(self, conn: Any) -> None:
+        await self._reset_sqlite_connection_async(conn, self._config)
+
+    @staticmethod
+    async def _reset_sqlite_connection_async(conn: Any, config: Any) -> None:
+        """Asynchronously drop temp objects, detach extra DBs, optimize, and restore PRAGMAs."""
+        primary_exc: BaseException | None = None
+        reset_fn = getattr(conn, "reset_session", None) or getattr(conn, "reset", None)
+        if callable(reset_fn):
+            try:
+                res = reset_fn()
+                if inspect.isawaitable(res):
+                    await shield_cleanup(res)
+            except BaseException as exc:
+                _logger.debug("SQLite async session reset hook failed", exc_info=True)
+                primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async session reset hook failed")
+        if callable(getattr(conn, "execute", None)) and not _is_unopened_native_driver(conn, check_closed=True):
+            if callable(getattr(conn, "select", None)):
+                try:
+                    db_rows = conn.select("PRAGMA database_list")
+                    if inspect.isawaitable(db_rows):
+                        db_rows = await shield_cleanup(db_rows)
+                    for stmt in _collect_detach_statements(db_rows):
+                        exec_res = conn.execute(stmt)
+                        if inspect.isawaitable(exec_res):
+                            await shield_cleanup(exec_res)
+                except BaseException as exc:
+                    _logger.debug("SQLite async database detach failed", exc_info=True)
+                    primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async database detach failed")
+                try:
+                    temp_rows = conn.select(_SQLITE_TEMP_OBJECTS_SQL)
+                    if inspect.isawaitable(temp_rows):
+                        temp_rows = await shield_cleanup(temp_rows)
+                    for stmt in _collect_temp_drop_statements(temp_rows):
+                        exec_res = conn.execute(stmt)
+                        if inspect.isawaitable(exec_res):
+                            await shield_cleanup(exec_res)
+                except BaseException as exc:
+                    _logger.debug("SQLite async temp object cleanup failed", exc_info=True)
+                    primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async temp object cleanup failed")
+            try:
+                opt_res = conn.execute("PRAGMA optimize")
+                if inspect.isawaitable(opt_res):
+                    await shield_cleanup(opt_res)
+            except BaseException as exc:
+                _logger.debug("SQLite async PRAGMA optimize failed", exc_info=True)
+                primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async PRAGMA optimize failed")
+            for stmt in _build_baseline_reset_pragmas(config):
+                try:
+                    stmt_res = conn.execute(stmt)
+                    if inspect.isawaitable(stmt_res):
+                        await shield_cleanup(stmt_res)
+                except BaseException as exc:
+                    _logger.debug("SQLite async reset PRAGMA failed (%s)", stmt, exc_info=True)
+                    primary_exc = _record_exit_exception(primary_exc, exc, f"SQLite async reset PRAGMA failed ({stmt})")
+        if primary_exc is not None:
+            raise primary_exc
+
+
+class SQLiteSyncSessionContext(_SyncSessionBase):
+    """Synchronous session context manager building a fresh `SQLiteSyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = SQLiteSyncConnectionContext
+    _engine_label: ClassVar[str] = "SQLite"
+
+
+class SQLiteAsyncSessionContext(_AsyncSessionBase):
+    """Asynchronous session context manager building a fresh `SQLiteAsyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = SQLiteAsyncConnectionContext
+    _engine_label: ClassVar[str] = "SQLite"
 
 
 class _SQLiteConfigMixin(_AdapterLifecycleMixin):
@@ -55,7 +314,9 @@ class _SQLiteConfigMixin(_AdapterLifecycleMixin):
         "SQLiteDriverFeatures": SQLiteDriverFeatures,
         "SQLitePoolParams": SQLitePoolParams,
     }
-    _POOL_PARAM_KEYS: ClassVar[frozenset[str]] = frozenset({"min_size", "max_size", "pool_recycle", "share_pool"})
+    _POOL_ONLY_KEYS: ClassVar[frozenset[str]] = frozenset({"min_size", "max_size", "pool_recycle", "share_pool"})
+    _EXTRA_FEATURE_KEYS: ClassVar[frozenset[str]] = frozenset({"default_transaction_mode"})
+    _STRIP_SETUP_KEYS: ClassVar[tuple[str, ...]] = ("query_only",)
     _VALID_TRANSACTION_MODES: ClassVar[frozenset[str]] = frozenset({"DEFERRED", "IMMEDIATE", "EXCLUSIVE"})
 
     if TYPE_CHECKING:
@@ -85,22 +346,66 @@ class _SQLiteConfigMixin(_AdapterLifecycleMixin):
         **kwargs: Any,
     ) -> None:
         """Initialize SQLite SQLSpec configuration supporting URLs, replicas, and session reset."""
-        resolved_cfg, resolved_broker, resolved_share_pool, normalized_conn, features, is_read_only = (
-            self._prepare_setup(
-                config,
-                share_pool=share_pool,
-                broker=broker,
-                connection_config=connection_config,
-                driver_features=driver_features,
-                reset_session_on_release=reset_session_on_release,
-                kwargs=kwargs,
-            )
+        effective_share_pool = share_pool
+        if effective_share_pool is None and isinstance(config, SQLiteConfig):
+            preview_conn = dict(connection_config) if isinstance(connection_config, Mapping) else {}
+            preview_conn.update({k: v for k, v in kwargs.items() if k in self._POOL_ONLY_KEYS})
+            if (
+                "database" not in preview_conn
+                and "path" not in preview_conn
+                and not any(k in preview_conn for k in self._URL_ALIAS_KEYS)
+            ):
+                effective_share_pool = self._resolve_share_pool(
+                    None,
+                    {**preview_conn, "database": str(config.database or config.path), "path": str(config.path)},
+                )
+        normalized_input = dict(connection_config) if isinstance(connection_config, Mapping) else {}
+        normalized_kwargs = dict(kwargs)
+        for source in (normalized_input, normalized_kwargs):
+            url_val = source.get("url")
+            if isinstance(url_val, str) and url_val.startswith("file:"):
+                source.pop("url", None)
+                source["database"] = url_val
+                source["uri"] = True
+        resolved_cfg, resolved_broker, resolved_share_pool, normalized_conn, features, _ = self._prepare_adapter_setup(
+            config,
+            build_fn=build_connection_config,
+            share_pool=effective_share_pool,
+            broker=broker,
+            connection_config=normalized_input,
+            driver_features=driver_features,
+            reset_session_on_release=reset_session_on_release,
+            kwargs=normalized_kwargs,
         )
-        self._initialized_conns = InitializedConnections()
+        if (
+            "database" not in normalized_conn
+            and "path" not in normalized_conn
+            and not any(k in normalized_conn for k in self._URL_ALIAS_KEYS)
+        ):
+            normalized_conn["database"] = str(resolved_cfg.database or resolved_cfg.path)
+            normalized_conn["path"] = str(resolved_cfg.path)
+        elif "database" in normalized_conn and "path" not in normalized_conn:
+            normalized_conn["path"] = str(resolved_cfg.path)
+        elif "path" in normalized_conn and "database" not in normalized_conn:
+            normalized_conn["database"] = str(resolved_cfg.database or resolved_cfg.path)
+
+        is_read_only = self._is_read_only_sqlite(resolved_cfg, normalized_conn)
+        tx_mode = features.get("default_transaction_mode")
+        if tx_mode is not None:
+            normalized_mode = str(tx_mode).upper()
+            if normalized_mode not in self._VALID_TRANSACTION_MODES:
+                msg = f"Invalid SQLite default_transaction_mode: {tx_mode!r}"
+                raise ImproperConfigurationError(msg)
+            if is_read_only and normalized_mode != "DEFERRED":
+                msg = "Read-only SQLite connections require DEFERRED transaction mode"
+                raise ImproperConfigurationError(msg)
+            features["default_transaction_mode"] = normalized_mode
+        elif is_read_only:
+            features["default_transaction_mode"] = "DEFERRED"
+
         self._is_read_only = is_read_only
         self._serialize_writes = False
-        self._user_connection_hook = features.pop("on_connection_create", None)
-        cast("Any", super()).__init__(
+        self._init_adapter_mixin(
             resolved_cfg,
             bind_key=bind_key,
             broker=resolved_broker,
@@ -115,8 +420,6 @@ class _SQLiteConfigMixin(_AdapterLifecycleMixin):
             replicas=replicas,
             is_replica=is_replica,
         )
-        if self._user_connection_hook is not None:
-            self.driver_features["on_connection_create"] = self._user_connection_hook
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this SQLite configuration with non-mutating connection or feature overrides."""
@@ -208,100 +511,6 @@ class _SQLiteConfigMixin(_AdapterLifecycleMixin):
             return {"connection_config_overrides": {"database": spec_input, "path": spec_input}}
         return dict(spec_input)
 
-    @classmethod
-    def _prepare_setup(
-        cls,
-        config: SQLiteConfig | None,
-        *,
-        share_pool: bool | None,
-        broker: Any,
-        connection_config: SQLiteConnectionParams | SQLitePoolParams | Mapping[str, Any] | None,
-        driver_features: SQLiteDriverFeatures | Mapping[str, Any] | None,
-        reset_session_on_release: bool | None,
-        kwargs: Mapping[str, Any],
-    ) -> tuple[SQLiteConfig, Any, bool, dict[str, Any], dict[str, Any], bool]:
-        """Normalize SQLite connection params, pool options, driver features, and read-only constraints."""
-        raw_conn = dict(connection_config) if isinstance(connection_config, Mapping) else {}
-
-        features: dict[str, Any] = dict(driver_features) if isinstance(driver_features, Mapping) else {}
-        if reset_session_on_release is not None:
-            features["reset_session_on_release"] = bool(reset_session_on_release)
-
-        filtered_kwargs: dict[str, Any] = {}
-        for key, value in kwargs.items():
-            if key == "default_transaction_mode":
-                features.setdefault("default_transaction_mode", value)
-            elif key == "reset_session_on_release":
-                features.setdefault("reset_session_on_release", bool(value))
-            elif key in cls._POOL_PARAM_KEYS:
-                raw_conn[key] = value
-            else:
-                filtered_kwargs[key] = value
-                raw_conn[key] = value
-
-        share_pool_conn = raw_conn
-        if (
-            isinstance(config, SQLiteConfig)
-            and "database" not in raw_conn
-            and "path" not in raw_conn
-            and not any(k in raw_conn for k in cls._URL_ALIAS_KEYS)
-        ):
-            share_pool_conn = {
-                **raw_conn,
-                "database": str(config.database or config.path),
-                "path": str(config.path),
-            }
-        resolved_share_pool = cls._resolve_share_pool(share_pool, share_pool_conn)
-
-        build_conn = {k: v for k, v in raw_conn.items() if k not in cls._POOL_PARAM_KEYS and k != "query_only"}
-        build_overrides = {
-            k: v for k, v in filtered_kwargs.items() if k not in cls._POOL_PARAM_KEYS and k != "query_only"
-        }
-        for source in (build_conn, build_overrides):
-            url_val = source.get("url")
-            if isinstance(url_val, str) and url_val.startswith("file:"):
-                source.pop("url", None)
-                source["database"] = url_val
-                source["uri"] = True
-
-        resolved_cfg, resolved_broker = cls._resolve_engine_config(
-            config,
-            build_fn=build_connection_config,
-            share_pool=resolved_share_pool,
-            broker=broker,
-            connection_config=build_conn,
-            driver_features=features,
-            kwargs=build_overrides,
-        )
-
-        if (
-            "database" not in raw_conn
-            and "path" not in raw_conn
-            and not any(k in raw_conn for k in cls._URL_ALIAS_KEYS)
-        ):
-            raw_conn["database"] = str(resolved_cfg.database or resolved_cfg.path)
-            raw_conn["path"] = str(resolved_cfg.path)
-        elif "database" in raw_conn and "path" not in raw_conn:
-            raw_conn["path"] = str(resolved_cfg.path)
-        elif "path" in raw_conn and "database" not in raw_conn:
-            raw_conn["database"] = str(resolved_cfg.database or resolved_cfg.path)
-
-        is_read_only = cls._is_read_only_sqlite(resolved_cfg, raw_conn)
-        tx_mode = features.get("default_transaction_mode")
-        if tx_mode is not None:
-            normalized_mode = str(tx_mode).upper()
-            if normalized_mode not in cls._VALID_TRANSACTION_MODES:
-                msg = f"Invalid SQLite default_transaction_mode: {tx_mode!r}"
-                raise ImproperConfigurationError(msg)
-            if is_read_only and normalized_mode != "DEFERRED":
-                msg = "Read-only SQLite connections require DEFERRED transaction mode"
-                raise ImproperConfigurationError(msg)
-            features["default_transaction_mode"] = normalized_mode
-        elif is_read_only:
-            features["default_transaction_mode"] = "DEFERRED"
-
-        return resolved_cfg, resolved_broker, resolved_share_pool, raw_conn, features, is_read_only
-
     @staticmethod
     def _has_readonly_uri(value: Any) -> bool:
         """Return whether `value` encodes a SQLite URI with `mode=ro`."""
@@ -369,3 +578,56 @@ class SQLiteAsyncConfig(
     driver_type: ClassVar[type[SQLiteAsyncDriver]] = SQLiteAsyncDriver
     _connection_context_class: ClassVar[type[Any]] = SQLiteAsyncConnectionContext
     _session_context_class: ClassVar[type[Any]] = SQLiteAsyncSessionContext
+
+
+def _collect_detach_statements(db_rows: Sequence[Any]) -> list[str]:
+    statements: list[str] = []
+    for row in db_rows:
+        db_name = row.get("name") if isinstance(row, Mapping) else None
+        if isinstance(db_name, str) and db_name not in {"main", "temp"}:
+            escaped = db_name.replace('"', '""')
+            statements.append(f'DETACH DATABASE "{escaped}"')
+    return statements
+
+
+def _collect_temp_drop_statements(temp_rows: Sequence[Any]) -> list[str]:
+    statements: list[str] = []
+    for obj_type in _TEMP_OBJECT_DROP_ORDER:
+        for row in temp_rows:
+            if not isinstance(row, Mapping) or str(row.get("type", "")).lower() != obj_type:
+                continue
+            obj_name = row.get("name")
+            if isinstance(obj_name, str) and obj_name:
+                escaped = obj_name.replace('"', '""')
+                statements.append(f'DROP {obj_type.upper()} IF EXISTS temp."{escaped}"')
+    return statements
+
+
+def _build_connection_pragmas(config: Any) -> list[str]:
+    """Build ordered SQLite connection PRAGMA statements from config state and `driver_features`."""
+    statements: list[str] = []
+    if getattr(config, "_is_read_only", False):
+        statements.append("PRAGMA query_only = ON")
+    pragmas = config.driver_features.get("pragmas")
+    if isinstance(pragmas, Mapping) and pragmas:
+        for name, val in render_pragmas(pragmas):
+            statements.append(f"PRAGMA {name} = {val}")
+    return statements
+
+
+def _build_baseline_reset_pragmas(config: Any) -> list[str]:
+    """Build baseline session PRAGMA statements restored during `reset_session_on_release`."""
+    driver_cfg = getattr(config, "driver_config", None)
+    foreign_keys = bool(getattr(driver_cfg, "foreign_keys", True))
+    busy_timeout_ms = int(getattr(driver_cfg, "busy_timeout_ms", 5000))
+    query_only = bool(getattr(config, "_is_read_only", False))
+    statements = [
+        f"PRAGMA foreign_keys = {'ON' if foreign_keys else 'OFF'}",
+        f"PRAGMA busy_timeout = {busy_timeout_ms}",
+        f"PRAGMA query_only = {'ON' if query_only else 'OFF'}",
+    ]
+    pragmas = config.driver_features.get("pragmas")
+    if isinstance(pragmas, Mapping) and pragmas:
+        for name, val in render_pragmas(pragmas):
+            statements.append(f"PRAGMA {name} = {val}")
+    return statements

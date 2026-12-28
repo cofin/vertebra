@@ -12,6 +12,7 @@ from vertebra.extensions.django.db.backends import (
     _NamedFormatCursorWrapper,
     translate_format_placeholders,
 )
+from vertebra.extensions.django.db.backends._common import build_field_info, make_constraint_entry
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -407,16 +408,14 @@ class _OracleIntrospection(BaseDatabaseIntrospection):
             [table_name.upper()],
         )
         return [
-            FieldInfo(
+            build_field_info(
                 name=self.identifier_converter(row[0]),
                 type_code=cast("Any", str(row[1]).split("(", 1)[0].upper() if row[1] is not None else "VARCHAR2"),
-                display_size=cast("Any", None),
                 internal_size=row[2],
                 precision=row[3],
                 scale=row[4],
                 null_ok=str(row[5]).upper() == "Y",
                 default=row[6],
-                collation=cast("Any", None),
             )
             for row in cursor.fetchall()
         ]
@@ -476,16 +475,13 @@ class _OracleIntrospection(BaseDatabaseIntrospection):
             )
             entry = constraints.setdefault(
                 norm_name,
-                {
-                    "columns": [],
-                    "primary_key": ctype == "P",
-                    "unique": ctype in {"P", "U"},
-                    "foreign_key": fk,
-                    "check": ctype == "C",
-                    "index": ctype in {"P", "U"},
-                    "definition": None,
-                    "options": None,
-                },
+                make_constraint_entry(
+                    primary_key=ctype == "P",
+                    unique=ctype in {"P", "U"},
+                    foreign_key=fk,
+                    check=ctype == "C",
+                    index=ctype in {"P", "U"},
+                ),
             )
             if col is not None:
                 norm_col = self.identifier_converter(col)

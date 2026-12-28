@@ -1,9 +1,8 @@
 """SAP ASE / Sybase synchronous and asynchronous SQLSpec drivers over Vertebra TDS 5.0."""
 
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 from sqlspec.core import ParameterStyle, StatementConfig
-from sqlspec.driver import validate_savepoint_name
 
 from vertebra.extensions.sqlspec.adapters.sybase.core import (
     default_statement_config,
@@ -49,22 +48,6 @@ class SybaseSyncDriver(_SybaseDriverMixin, BaseSyncDriver):
 
     _data_dictionary_cls = SybaseSyncDataDictionary
 
-    def create_savepoint(self, name: str) -> None:
-        """Create a Sybase ASE savepoint via ``SAVE TRANSACTION <name>``."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "savepoint", None)
-        if callable(fn):
-            fn(valid)
-            return
-        self.connection.execute(f"SAVE TRANSACTION {valid}")
-
-    def release_savepoint(self, name: str) -> None:
-        """Validate a savepoint name (Sybase ASE has no ``RELEASE SAVEPOINT`` statement)."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "release_savepoint", None)
-        if callable(fn):
-            fn(valid)
-
 
 class SybaseAsyncDriver(_SybaseDriverMixin, BaseAsyncDriver):
     """Asynchronous SAP ASE / Sybase SQLSpec driver backed by Vertebra ``AsyncSybaseDriver``."""
@@ -72,19 +55,3 @@ class SybaseAsyncDriver(_SybaseDriverMixin, BaseAsyncDriver):
     __slots__ = ()
 
     _data_dictionary_cls = SybaseAsyncDataDictionary
-
-    async def create_savepoint(self, name: str) -> None:
-        """Create a Sybase ASE savepoint asynchronously via ``SAVE TRANSACTION <name>``."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "savepoint", None)
-        if callable(fn):
-            await cast("Any", fn)(valid)
-            return
-        await self.connection.execute(f"SAVE TRANSACTION {valid}")
-
-    async def release_savepoint(self, name: str) -> None:
-        """Validate a savepoint name asynchronously (Sybase ASE has no release statement)."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "release_savepoint", None)
-        if callable(fn):
-            await cast("Any", fn)(valid)

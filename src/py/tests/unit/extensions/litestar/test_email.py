@@ -78,7 +78,7 @@ def test_email_backend_module_imports_with_litestar_email_blocked() -> None:
         "import importlib, sys\n"
         "for mod in ('litestar', 'litestar_email', 'litestar_email.backends', 'litestar_email.backends.base'):\n"
         "    sys.modules[mod] = None\n"
-        "imported = importlib.import_module('vertebra.extensions.litestar.email.backend')\n"
+        "imported = importlib.import_module('vertebra.extensions.litestar.email')\n"
         "cfg = imported.SESEmailConfig(region='us-east-1')\n"
         "assert cfg.region == 'us-east-1'\n"
         "from vertebra.typing import MissingDependencyError\n"
@@ -197,7 +197,7 @@ def test_ses_parse_retry_after_supports_integer_and_http_date() -> None:
     from datetime import UTC, datetime, timedelta
     from email.utils import format_datetime
 
-    from vertebra.extensions.litestar.email.backend import _parse_retry_after
+    from vertebra.extensions.litestar.email import _parse_retry_after
 
     assert _parse_retry_after("42") == 42
     assert _parse_retry_after("-5") == 0

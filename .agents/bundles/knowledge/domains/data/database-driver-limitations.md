@@ -159,10 +159,10 @@ sources:
   resource: repo:src/py/vertebra/db/arrow.py::ArrowStreamView
   title: Arrow IPC cursor and ArrowStreamView / ArrowArrayView capsule proxies
 - id: bigquery-embeddings
-  resource: repo:src/py/vertebra/db/adapters/bigquery/embeddings.py::extract_vector
+  resource: repo:src/py/vertebra/embeddings/_pushdown.py::extract_vector
   title: BigQuery SQL embedding pushdown, VERTEX_TASK_TYPES, and extract_vector helper
 - id: spanner-embeddings
-  resource: repo:src/py/vertebra/db/adapters/spanner/embeddings.py::extract_vector
+  resource: repo:src/py/vertebra/embeddings/_pushdown.py::extract_vector
   title: Spanner SQL embedding pushdown, VERTEX_TASK_TYPES, and extract_vector helper
 - id: resp-driver-base
   resource: repo:src/py/vertebra/db/driver/resp.py::_RESPDriverBase
@@ -204,7 +204,7 @@ sources:
   resource: repo:src/py/vertebra/extensions/django/plugin.py::VertebraPlugin
   title: Django VertebraPlugin allowlisting all 8 self-contained database backends
 - id: django-duckdb-ops
-  resource: repo:src/py/vertebra/extensions/django/db/backends/duckdb/operations.py::DuckDBOperations
+  resource: repo:src/py/vertebra/extensions/django/db/backends/duckdb/base.py::DuckDBOperations
   title: DuckDB Django sequence reset, ON DELETE rejection, and UTC-offset timezone shifts
 - id: crdb-live-tests
   resource: repo:src/py/tests/integration/db/test_cockroachdb_live.py
@@ -392,7 +392,7 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 [^bigquery-cursor]: `src/rs/vertebra-bigquery/src/cursor.rs::CursorQueryOptions`: BigQuery cursor query options including `create_session` and context managers.
 [^duckdb-cursor]: `src/rs/vertebra-duckdb/src/cursor.rs::SyncDuckDBCursor`: Native DuckDB sync and async cursor context managers.
 [^django-plugin]: `src/py/vertebra/extensions/django/plugin.py::VertebraPlugin`: Django `VertebraPlugin` allowlisting all 8 self-contained database backends.
-[^django-duckdb-ops]: `src/py/vertebra/extensions/django/db/backends/duckdb/operations.py::DuckDBOperations`: DuckDB Django sequence reset, `ON DELETE` rejection, and UTC-offset timezone shifts.
+[^django-duckdb-ops]: `src/py/vertebra/extensions/django/db/backends/duckdb/base.py::DuckDBOperations`: DuckDB Django sequence reset, `ON DELETE` rejection, and UTC-offset timezone shifts.
 [^crdb-live-tests]: `src/py/tests/integration/db/test_cockroachdb_live.py`: Opt-in CockroachDB container integration suite (`make db-conformance ENGINE=cockroachdb`).
 [^gcp-live-tests]: `src/py/tests/integration/db/test_gcp_cloud_db_live.py`: Opt-in live GCP Cloud SQL, AlloyDB, BigQuery, and Spanner integration suite.
 [^multicloud-live-tests]: `src/py/tests/integration/db/test_multicloud_and_named_instance_live.py`: Opt-in live AWS RDS/DSQL, Azure Entra `FEDAUTH`, and MSSQL `[MC-SQLR]` Browser named-instance suite.

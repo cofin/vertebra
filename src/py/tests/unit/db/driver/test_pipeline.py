@@ -5,14 +5,14 @@ from typing import Any
 
 import pytest
 
-from vertebra.db.adapters.bigquery.pipeline import AsyncBigQueryPipeline, SyncBigQueryPipeline
-from vertebra.db.adapters.databricks.pipeline import AsyncDatabricksPipeline, SyncDatabricksPipeline
-from vertebra.db.adapters.db2.pipeline import AsyncDB2Pipeline, SyncDB2Pipeline
-from vertebra.db.adapters.duckdb.pipeline import AsyncDuckDBPipeline, SyncDuckDBPipeline
-from vertebra.db.adapters.mssql.pipeline import AsyncMSSQLPipeline, SyncMSSQLPipeline
-from vertebra.db.adapters.mysql.pipeline import AsyncMySQLPipeline, SyncMySQLPipeline
-from vertebra.db.adapters.sqlite.pipeline import AsyncSQLitePipeline, SyncSQLitePipeline
-from vertebra.db.adapters.sybase.pipeline import AsyncSybasePipeline, SyncSybasePipeline
+from vertebra.db.adapters.bigquery.driver import AsyncBigQueryPipeline, SyncBigQueryPipeline
+from vertebra.db.adapters.databricks.driver import AsyncDatabricksPipeline, SyncDatabricksPipeline
+from vertebra.db.adapters.db2.driver import AsyncDB2Pipeline, SyncDB2Pipeline
+from vertebra.db.adapters.duckdb.driver import AsyncDuckDBPipeline, SyncDuckDBPipeline
+from vertebra.db.adapters.mssql.driver import AsyncMSSQLPipeline, SyncMSSQLPipeline
+from vertebra.db.adapters.mysql.driver import AsyncMySQLPipeline, SyncMySQLPipeline
+from vertebra.db.adapters.sqlite.driver import AsyncSQLitePipeline, SyncSQLitePipeline
+from vertebra.db.adapters.sybase.driver import AsyncSybasePipeline, SyncSybasePipeline
 
 
 class _RecordingSyncPipelineDriver:

@@ -1,34 +1,201 @@
-"""IBM Db2 LUW synchronous and asynchronous SQLSpec adapter configurations."""
+"""IBM Db2 LUW synchronous and asynchronous SQLSpec adapter configuration, schemas, and contexts."""
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypedDict, cast
 
 from sqlspec.core import StatementConfig
 
 from vertebra.db.adapters.db2 import AsyncDB2Driver, DB2Config, SyncDB2Driver
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
-from vertebra.extensions.sqlspec.adapters.db2._typing import (
-    DB2AsyncConnectionContext,
-    DB2AsyncSessionContext,
-    DB2ConnectionParams,
-    DB2DriverFeatures,
-    DB2PoolParams,
-    DB2SyncConnectionContext,
-    DB2SyncSessionContext,
-)
-from vertebra.extensions.sqlspec.adapters.db2.core import build_connection_config
+from vertebra.extensions.sqlspec.adapters.db2.core import build_connection_config, quote_db2_identifier
 from vertebra.extensions.sqlspec.adapters.db2.driver import DB2AsyncDriver, DB2SyncDriver
 from vertebra.extensions.sqlspec.driver import (
     AsyncAdapterConfig,
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
+    _AdapterAsyncConnectionContext,
+    _AdapterAsyncSessionContext,
     _AdapterLifecycleMixin,
+    _AdapterSyncConnectionContext,
+    _AdapterSyncSessionContext,
+    _reset_connection_async,
+    _reset_connection_sync,
 )
-from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 
-__all__ = ("DB2AsyncConfig", "DB2SyncConfig")
+if TYPE_CHECKING:
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncDB2Driver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncDB2Driver]
+    _SyncSessionBase = _AdapterSyncSessionContext[Any]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[Any]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
+
+__all__ = (
+    "DB2AsyncConfig",
+    "DB2AsyncConnectionContext",
+    "DB2AsyncSessionContext",
+    "DB2ConnectionParams",
+    "DB2DriverFeatures",
+    "DB2PoolParams",
+    "DB2SyncConfig",
+    "DB2SyncConnectionContext",
+    "DB2SyncSessionContext",
+)
+
+
+def _reset_schema_sql(config: Any) -> str:
+    """Build the Db2 ``SET CURRENT SCHEMA`` statement for session release cleanup."""
+    driver_config = getattr(config, "driver_config", None)
+    schema = getattr(driver_config, "current_schema", None)
+    if isinstance(schema, str) and schema.strip():
+        return f"SET CURRENT SCHEMA = {quote_db2_identifier(schema)}"
+    return "SET CURRENT SCHEMA = USER"
+
+
+class DB2ConnectionParams(TypedDict, total=False):
+    """Typed connection parameters accepted by ``DB2SyncConfig`` and ``DB2AsyncConfig``."""
+
+    dsn: NotRequired[str]
+    """Db2 connection URI (``db2://`` or ``db2s://``)."""
+    url: NotRequired[str]
+    """Db2 connection URL string."""
+    connection_string: NotRequired[str]
+    """Semicolon-delimited ODBC connection string."""
+    host: NotRequired[str]
+    """Db2 DRDA endpoint hostname or IP address."""
+    hostname: NotRequired[str]
+    """ODBC/alias hostname for the Db2 server."""
+    port: NotRequired[int]
+    """Explicit TCP port; defaults to ``50001`` with TLS and ``50000`` without."""
+    database: NotRequired[str]
+    """Target Db2 database name."""
+    user: NotRequired[str]
+    """Authenticating Db2 username."""
+    uid: NotRequired[str]
+    """ODBC username alias."""
+    password: NotRequired[str]
+    """Password credential for Db2 authentication."""
+    pwd: NotRequired[str]
+    """ODBC password alias."""
+    application_name: NotRequired[str]
+    """Client application identifier reported over DRDA."""
+    current_schema: NotRequired[str | None]
+    """Optional initial ``CURRENT SCHEMA`` applied after connect."""
+    security: NotRequired[str | None]
+    """IBM security mode (``none``, ``ssl``, ``kerberos``, or ``kerberos+ssl``)."""
+    secmec: NotRequired[str]
+    """DRDA security mechanism (``auto``, ``usridpwd``, ``usrencpwd``, ``eusridpwd``)."""
+    tls_enabled: NotRequired[bool]
+    """Enable TLS transport explicitly."""
+    tls_profile: NotRequired[str]
+    """TLS profile name (``compatible``)."""
+    trust_server_certificate: NotRequired[bool]
+    """Must remain ``False``; Db2 TLS enforces certificate verification."""
+    ca_pem: NotRequired[bytes | str | None]
+    """Custom PEM root CA certificate bundle."""
+    server_name: NotRequired[str | None]
+    """Unsupported SNI override; must remain ``None``."""
+    krb_token: NotRequired[bytes | None]
+    """Static Kerberos/GSSAPI token bytes."""
+    krb_principal: NotRequired[str | None]
+    """Kerberos service principal name."""
+    token_provider: NotRequired[Callable[[], bytes] | None]
+    """Synchronous callable returning fresh GSSAPI token bytes on each connect."""
+    connect_timeout_ms: NotRequired[int]
+    """TCP and DRDA handshake timeout in milliseconds."""
+    connect_timeout: NotRequired[float | int]
+    """Connection timeout alias in seconds."""
+    query_timeout_ms: NotRequired[int]
+    """Per-statement execution timeout in milliseconds."""
+    fetch_batch_size: NotRequired[int]
+    """Default row batch size for streaming Arrow results."""
+    lob_chunk_size: NotRequired[int]
+    """Chunk size in bytes for progressive LOB streaming."""
+    enable_lowercase_column_names: NotRequired[bool]
+    """Lowercase unquoted result column names."""
+    extra: NotRequired[dict[str, Any]]
+    """Additional backend-specific keyword parameters."""
+
+
+class DB2PoolParams(DB2ConnectionParams, total=False):
+    """Typed pool and registry-broker parameters extending ``DB2ConnectionParams``."""
+
+    min_size: NotRequired[int]
+    """Minimum warm connections retained in the pool."""
+    max_size: NotRequired[int]
+    """Maximum concurrent connections allowed in the pool."""
+    pool_min_size: NotRequired[int]
+    """Alias for minimum warm pool connections."""
+    pool_max_size: NotRequired[int]
+    """Alias for maximum pool connections."""
+    acquire_timeout: NotRequired[float]
+    """Timeout in seconds for acquiring a pooled session or broker lease."""
+    share_pool: NotRequired[bool]
+    """Share connection leases through the Vertebra SHM registry broker."""
+    statement_cache_size: NotRequired[int]
+    """Maximum cached prepared statements per session."""
+
+
+class DB2DriverFeatures(TypedDict, total=False):
+    """Typed feature flags and lifecycle callbacks for IBM Db2 SQLSpec adapters."""
+
+    json_serializer: NotRequired[Callable[[Any], str]]
+    """Custom JSON serializer callable for parameter encoding."""
+    json_deserializer: NotRequired[Callable[[str], Any]]
+    """Custom JSON deserializer callable for result decoding."""
+    on_connection_create: NotRequired[Callable[[Any], Any]]
+    """Hook invoked with each newly established connection."""
+    reset_session_on_release: NotRequired[bool]
+    """Reset session state automatically when returning a connection."""
+    enable_events: NotRequired[bool]
+    """Enable SQLSpec event channel storage and dispatch."""
+    events_backend: NotRequired[Literal["poll_queue"]]
+    """Event channel backend implementation identifier."""
+
+
+class DB2SyncConnectionContext(_SyncConnectionBase):
+    """Synchronous connection context manager acquiring native Db2 drivers/leases and running hooks."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "DB2"
+    _rollback_sql: ClassVar[str | None] = "ROLLBACK"
+    _check_closed_on_cleanup: ClassVar[bool] = True
+
+    def _reset_conn(self, conn: Any) -> None:
+        _reset_connection_sync(conn, _reset_schema_sql(self._config), check_closed=True)
+
+
+class DB2AsyncConnectionContext(_AsyncConnectionBase):
+    """Asynchronous connection context manager acquiring native Db2 drivers/leases and running hooks."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "DB2"
+    _rollback_sql: ClassVar[str | None] = "ROLLBACK"
+    _check_closed_on_cleanup: ClassVar[bool] = True
+
+    async def _reset_conn(self, conn: Any) -> None:
+        await _reset_connection_async(conn, _reset_schema_sql(self._config), check_closed=True)
+
+
+class DB2SyncSessionContext(_SyncSessionBase):
+    """Synchronous session context manager building a fresh ``DB2SyncDriver`` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = DB2SyncConnectionContext
+    _engine_label: ClassVar[str] = "DB2"
+
+
+class DB2AsyncSessionContext(_AsyncSessionBase):
+    """Asynchronous session context manager building a fresh ``DB2AsyncDriver`` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = DB2AsyncConnectionContext
+    _engine_label: ClassVar[str] = "DB2"
 
 
 class _DB2ConfigMixin(_AdapterLifecycleMixin):
@@ -55,6 +222,12 @@ class _DB2ConfigMixin(_AdapterLifecycleMixin):
         "DB2PoolParams": DB2PoolParams,
     }
     _POOL_ONLY_KEYS: ClassVar[frozenset[str]] = frozenset({"share_pool", "min_size", "max_size"})
+    _STRIP_SETUP_KEYS: ClassVar[tuple[str, ...]] = ("driver",)
+    _POOL_KEY_ALIASES: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("min_size", "pool_min_size"),
+        ("max_size", "pool_max_size"),
+    )
+    _ODBC_ENABLED: ClassVar[bool] = True
     _ENDPOINT_KEYS: ClassVar[frozenset[str]] = frozenset(
         {
             "connection_string",
@@ -121,8 +294,9 @@ class _DB2ConfigMixin(_AdapterLifecycleMixin):
         **kwargs: Any,
     ) -> None:
         """Initialize IBM Db2 SQLSpec configuration supporting URLs, ODBC strings, and replicas."""
-        resolved_cfg, resolved_broker, resolved_share_pool, normalized_conn, features = self._prepare_setup(
+        resolved_cfg, resolved_broker, resolved_share_pool, normalized_conn, features, _ = self._prepare_adapter_setup(
             config,
+            build_fn=build_connection_config,
             share_pool=share_pool,
             broker=broker,
             connection_config=connection_config,
@@ -130,9 +304,7 @@ class _DB2ConfigMixin(_AdapterLifecycleMixin):
             reset_session_on_release=reset_session_on_release,
             kwargs=kwargs,
         )
-        self._initialized_conns = InitializedConnections()
-        self._user_connection_hook = features.pop("on_connection_create", None)
-        cast("Any", super()).__init__(
+        self._init_adapter_mixin(
             resolved_cfg,
             bind_key=bind_key,
             broker=resolved_broker,
@@ -148,64 +320,14 @@ class _DB2ConfigMixin(_AdapterLifecycleMixin):
             replicas=replicas,
             is_replica=is_replica,
         )
-        if self._user_connection_hook is not None:
-            self.driver_features["on_connection_create"] = self._user_connection_hook
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this IBM Db2 configuration with non-mutating connection or feature overrides."""
-        merged_features = self._merge_derived_features(self, overrides)
-
-        merged_conn: dict[str, Any] = dict(self.connection_config)
-        override_conn = overrides.get("connection_config")
-        if isinstance(override_conn, Mapping):
-            merged_conn.update(override_conn)
-
-        conn_overrides = overrides.get("connection_config_overrides")
-        extra_conn_updates: dict[str, Any] = dict(conn_overrides) if isinstance(conn_overrides, Mapping) else {}
-        for key, value in overrides.items():
-            if key in self._DERIVE_META_KEYS:
-                continue
-            if key in self.driver_features:
-                merged_features[key] = value
-            else:
-                extra_conn_updates[key] = value
-
-        url_override_val = extract_url_alias(extra_conn_updates, self._URL_ALIAS_KEYS)
-        base_cfg = self.driver_config
-        if url_override_val is not None:
-            for alias in self._URL_ALIAS_KEYS:
-                merged_conn.pop(alias, None)
-            for endpoint_key in self._ENDPOINT_KEYS:
-                if endpoint_key not in extra_conn_updates:
-                    merged_conn.pop(endpoint_key, None)
-            override_is_db2s = url_override_val.lower().startswith("db2s://")
-            for field_key in self._URL_INHERITED_FIELDS:
-                if field_key not in merged_conn and field_key not in extra_conn_updates:
-                    base_val = getattr(base_cfg, field_key, None)
-                    if base_val is not None:
-                        if field_key == "security" and override_is_db2s and str(base_val).strip().lower() == "none":
-                            continue
-                        merged_conn[field_key] = base_val
-        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates) or not any(
-            k in merged_conn for k in self._ENDPOINT_KEYS
-        ):
-            if any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
-                for alias in self._URL_ALIAS_KEYS:
-                    merged_conn.pop(alias, None)
-            for field_key in ("host", "port", "database", *self._INHERITED_ENDPOINT_FIELDS):
-                if field_key not in merged_conn and field_key not in extra_conn_updates:
-                    base_val = getattr(base_cfg, field_key, None)
-                    if base_val is not None:
-                        merged_conn[field_key] = base_val
-        merged_conn.update(extra_conn_updates)
-
         return cast(
             "Self",
-            self._clone_derived_adapter(
-                self,
+            self._derive_url_pool(
                 overrides,
-                connection_config=merged_conn,
-                driver_features=merged_features,
+                fallback_endpoint_fields=("host", "port", "database", *self._INHERITED_ENDPOINT_FIELDS),
             ),
         )
 
@@ -213,6 +335,14 @@ class _DB2ConfigMixin(_AdapterLifecycleMixin):
         """Return IBM Db2 adapter types registered in Litestar's DI signature namespace."""
         namespace = cast("dict[str, Any]", cast("Any", super()).get_signature_namespace())
         return self._update_signature_namespace(namespace, self._SIGNATURE_NAMESPACE_TYPES)
+
+    def _should_inherit_url_field(self, field_key: str, base_val: Any, override_url: str) -> bool:
+        """Skip inheriting `security='none'` onto TLS `db2s://` override URLs."""
+        return not (
+            field_key == "security"
+            and override_url.lower().startswith("db2s://")
+            and str(base_val).strip().lower() == "none"
+        )
 
     def _build_replica_spec_overrides(self, spec_input: str | bool | Mapping[str, Any]) -> dict[str, Any]:
         """Build IBM Db2 replica overrides from endpoint URLs, ODBC strings, or explicit dictionaries."""
@@ -232,95 +362,6 @@ class _DB2ConfigMixin(_AdapterLifecycleMixin):
             msg = "DB2 replica endpoint must use db2://, db2s://, or an ODBC connection string"
             raise ImproperConfigurationError(msg)
         return {"connection_config_overrides": {"url": cleaned}}
-
-    @classmethod
-    def _prepare_setup(
-        cls,
-        config: DB2Config | DB2ConnectionParams | str | None,
-        *,
-        share_pool: bool | None,
-        broker: Any,
-        connection_config: DB2ConnectionParams | DB2PoolParams | Mapping[str, Any] | None,
-        driver_features: DB2DriverFeatures | Mapping[str, Any] | None,
-        reset_session_on_release: bool | None,
-        kwargs: Mapping[str, Any],
-    ) -> tuple[DB2Config, Any, bool, dict[str, Any], dict[str, Any]]:
-        """Normalize IBM Db2 connection parameters, pool options, and driver feature flags."""
-        raw_conn: dict[str, Any] = dict(connection_config) if isinstance(connection_config, Mapping) else {}
-        if isinstance(config, Mapping):
-            raw_conn.update(config)
-        elif isinstance(config, str) and config.strip():
-            stripped = config.strip()
-            if cls._is_odbc_connection_string(stripped):
-                raw_conn.setdefault("connection_string", stripped)
-            else:
-                raw_conn.setdefault("url", stripped)
-
-        resolved_share_pool = cls._resolve_share_pool(share_pool, raw_conn)
-
-        features: dict[str, Any] = dict(driver_features) if isinstance(driver_features, Mapping) else {}
-        if reset_session_on_release is not None:
-            features["reset_session_on_release"] = bool(reset_session_on_release)
-
-        filtered_kwargs: dict[str, Any] = {}
-        for key, value in kwargs.items():
-            if key == "reset_session_on_release":
-                features.setdefault("reset_session_on_release", bool(value))
-            elif key in cls._POOL_ONLY_KEYS:
-                raw_conn[key] = value
-            else:
-                filtered_kwargs[key] = value
-                raw_conn[key] = value
-
-        build_conn = {k: v for k, v in raw_conn.items() if k not in cls._POOL_ONLY_KEYS}
-        build_overrides = {k: v for k, v in filtered_kwargs.items() if k not in cls._POOL_ONLY_KEYS}
-        if "min_size" in raw_conn and "pool_min_size" not in build_conn:
-            build_conn["pool_min_size"] = int(raw_conn["min_size"])
-        if "max_size" in raw_conn and "pool_max_size" not in build_conn:
-            build_conn["pool_max_size"] = int(raw_conn["max_size"])
-        build_conn.pop("driver", None)
-        build_overrides.pop("driver", None)
-        cls._normalize_url_aliases(build_conn)
-        cls._normalize_url_aliases(build_overrides)
-
-        explicit_cfg = config if isinstance(config, DB2Config) else None
-        resolved_cfg, resolved_broker = cls._resolve_engine_config(
-            explicit_cfg,
-            build_fn=build_connection_config,
-            share_pool=resolved_share_pool,
-            broker=broker,
-            connection_config=build_conn,
-            driver_features=features,
-            kwargs=build_overrides,
-        )
-        return resolved_cfg, resolved_broker, resolved_share_pool, raw_conn, features
-
-    @staticmethod
-    def _is_odbc_connection_string(value: str) -> bool:
-        """Return whether ``value`` looks like a semicolon-delimited ODBC connection string."""
-        stripped = value.strip()
-        return ";" in stripped and "=" in stripped and "://" not in stripped
-
-    @classmethod
-    def _normalize_url_aliases(cls, source: dict[str, Any]) -> None:
-        """Normalize ``conninfo`` and URL-formatted ``connection_string`` onto ``url`` while preserving ODBC strings."""
-        conninfo_val = source.pop("conninfo", None)
-        if isinstance(conninfo_val, str) and conninfo_val.strip() and "url" not in source and "dsn" not in source:
-            if cls._is_odbc_connection_string(conninfo_val):
-                source.setdefault("connection_string", conninfo_val.strip())
-            else:
-                source["url"] = conninfo_val.strip()
-
-        conn_str = source.get("connection_string")
-        if (
-            isinstance(conn_str, str)
-            and conn_str.strip()
-            and not cls._is_odbc_connection_string(conn_str)
-            and "://" in conn_str
-            and "url" not in source
-            and "dsn" not in source
-        ):
-            source["url"] = source.pop("connection_string").strip()
 
 
 class DB2SyncConfig(

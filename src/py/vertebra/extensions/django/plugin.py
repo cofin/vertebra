@@ -1,29 +1,134 @@
-"""VertebraPlugin: unifies Rust route compilation, WSGI/ASGI C-API fastpath, and ecosystem bridges."""
+"""VertebraPlugin, VertebraConfig, Vite bridge attachment, and template bridge for Django."""
 
 import contextlib
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
+import msgspec
+
 from vertebra._vertebra import Request, Response, WsgiEnviron, run_wsgi_callable
-from vertebra.extensions.django.config import VertebraConfig
 from vertebra.extensions.django.drf import apply_drf_acceleration
 from vertebra.extensions.django.fastpath import DirectRouteDispatcher, dispatch_django_direct, http_status_line
-from vertebra.extensions.django.mcp import ToolRegistry, WsgiMCPApp, attach_mcp_routes, dispatch_mcp_request
+from vertebra.extensions.django.mcp import ToolRegistry, WsgiMCPApp, attach_mcp_routes
 from vertebra.extensions.django.ninja import apply_ninja_acceleration
 from vertebra.extensions.django.offload import offload_middlewares
 from vertebra.extensions.django.openapi import attach_openapi_docs, extract_openapi_schema
 from vertebra.extensions.django.router import RouteCompiler
-from vertebra.extensions.django.vite import ViteBridge, attach_vite
+from vertebra.framework.frontend.vite import (
+    ViteBridge,
+    ViteConfig,
+    get_active_vite_bridge,
+    register_vite_bridge,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
+    from vertebra.extensions.django.mcp import MCPConfig
     from vertebra.extensions.django.offload import OffloadPlan
+    from vertebra.extensions.django.openapi import OpenAPIConfig
     from vertebra.extensions.django.router import CompiledRouter
 
-__all__ = ("VertebraPlugin",)
+__all__ = (
+    "TemplateBridge",
+    "VertebraConfig",
+    "VertebraPlugin",
+    "attach_vite",
+)
 
 _UNSUPPORTED_VERTEBRA_BACKENDS: tuple[str, ...] = ()
+
+
+class VertebraConfig(msgspec.Struct, frozen=True):
+    """Configuration for the Vertebra Django extension."""
+
+    root_urlconf: str | None = None
+    compile_routes: bool = True
+    enable_fastpath: bool = True
+    offload_middlewares: bool = True
+    accelerate_ninja: bool = True
+    accelerate_drf: bool = True
+    openapi: "OpenAPIConfig | None" = None
+    mcp: "MCPConfig | None" = None
+    vite: ViteConfig | None = None
+
+
+def attach_vite(
+    target: Any = None,
+    config: ViteConfig | None = None,
+    *,
+    attribute: str = "vite",
+    bridge_name: str = "default",
+) -> ViteBridge:
+    """Create, register, and attach a ``ViteBridge`` to a Django settings or plugin object."""
+    bridge = ViteBridge(config or ViteConfig())
+    register_vite_bridge(bridge, name=bridge_name)
+    if target is not None:
+        with contextlib.suppress(AttributeError, TypeError):
+            setattr(target, attribute, bridge)
+    return bridge
+
+
+class TemplateBridge:
+    """Renders templates via Django's template loader or an explicit Jinja2 environment."""
+
+    __slots__ = ("_default_context", "_jinja_env")
+
+    def __init__(
+        self,
+        *,
+        jinja_env: Any = None,
+        default_context: dict[str, Any] | None = None,
+    ) -> None:
+        self._jinja_env = jinja_env
+        self._default_context = dict(default_context or {})
+
+    def build_context(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Merge ``default_context``, Vite helpers, and caller ``context``."""
+        bridge = get_active_vite_bridge()
+        merged: dict[str, Any] = {
+            "vite_hmr_client": bridge.hmr_client_tag,
+            "vite_asset": bridge.asset_tags,
+            **self._default_context,
+        }
+        if context:
+            merged.update(context)
+        return merged
+
+    def render_to_string(
+        self,
+        template_name: str,
+        context: dict[str, Any] | None = None,
+        *,
+        request: Any = None,
+    ) -> str:
+        """Render ``template_name`` to an HTML string."""
+        ctx = self.build_context(context)
+        if self._jinja_env is not None:
+            tmpl = self._jinja_env.get_template(template_name)
+            return str(tmpl.render(**ctx))
+        django_loader = import_optional("django.template.loader")
+        if django_loader is not None and hasattr(django_loader, "render_to_string"):
+            return str(django_loader.render_to_string(template_name, ctx, request=request))
+        msg = "Neither a Jinja2 environment nor django.template.loader is available"
+        raise RuntimeError(msg)
+
+    def render_to_response(
+        self,
+        template_name: str,
+        context: dict[str, Any] | None = None,
+        *,
+        status: int = 200,
+        content_type: str = "text/html; charset=utf-8",
+        request: Any = None,
+    ) -> Response:
+        """Render ``template_name`` directly into a Vertebra ``Response``."""
+        html = self.render_to_string(template_name, context, request=request)
+        return Response(
+            status=status,
+            headers=[("content-type", content_type)],
+            body=html.encode("utf-8"),
+        )
 
 
 class VertebraPlugin:
@@ -205,32 +310,6 @@ class VertebraPlugin:
                 return [bytes(resp.body)]
             if self._mcp_app is not None and self._config.mcp is not None and path == self._config.mcp.path:
                 return self._mcp_app(environ, start_response)
-            if (
-                method == "POST"
-                and self._mcp_registry is not None
-                and self._config.mcp is not None
-                and path == self._config.mcp.path
-            ):
-                if isinstance(environ, WsgiEnviron):
-                    req = environ.request()
-                    mcp_resp: Any = dispatch_mcp_request(self._mcp_registry, req, self._config.mcp)
-                else:
-                    wsgi_in = environ.get("wsgi.input")
-                    raw = wsgi_in.read() if wsgi_in is not None and hasattr(wsgi_in, "read") else b"{}"
-                    mcp_resp = dispatch_mcp_request(self._mcp_registry, raw, self._config.mcp)
-                if hasattr(mcp_resp, "streaming_content"):
-                    status_code = int(getattr(mcp_resp, "status_code", 200))
-                    raw_headers = getattr(mcp_resp, "headers", None)
-                    stream_headers = (
-                        [(str(k), str(v)) for k, v in raw_headers.items()]
-                        if raw_headers is not None and hasattr(raw_headers, "items")
-                        else []
-                    )
-                    start_response(http_status_line(status_code), stream_headers)
-                    return cast("Iterable[bytes]", mcp_resp.streaming_content)
-                headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in mcp_resp.headers]
-                start_response(http_status_line(int(mcp_resp.status)), headers)
-                return [bytes(mcp_resp.body)]
             if self._fastpath is not None:
                 chunks = self._fastpath.dispatch_wsgi(environ, start_response)
                 if chunks is not None:
@@ -249,32 +328,6 @@ class VertebraPlugin:
             return self._static_responses[path]
         if self._mcp_app is not None and self._config.mcp is not None and path == self._config.mcp.path:
             return self._mcp_app.handle_vertebra_request(request)
-        if (
-            method == "POST"
-            and self._mcp_registry is not None
-            and self._config.mcp is not None
-            and path == self._config.mcp.path
-        ):
-            mcp_resp: Any = dispatch_mcp_request(self._mcp_registry, request, self._config.mcp)
-            if hasattr(mcp_resp, "streaming_content"):
-                status_code = int(getattr(mcp_resp, "status_code", 200))
-                raw_headers = getattr(mcp_resp, "headers", None)
-                stream_headers = (
-                    [(str(k).lower(), str(v)) for k, v in raw_headers.items()]
-                    if raw_headers is not None and hasattr(raw_headers, "items")
-                    else []
-                )
-                body_chunks = [
-                    chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
-                    for chunk in mcp_resp.streaming_content
-                ]
-                return Response(
-                    status=status_code,
-                    headers=stream_headers,
-                    body=b"".join(body_chunks),
-                    request_id=int(request.request_id),
-                )
-            return cast("Response", mcp_resp)
         if self._fastpath is not None:
             matched = self._fastpath.match(method, request.raw_path.decode("latin-1"))
             if matched is not None:

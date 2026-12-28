@@ -33,10 +33,10 @@ from vertebra.db.adapters.databricks import (
 )
 from vertebra.db.adapters.databricks.config import DatabricksConfig
 from vertebra.db.adapters.databricks.core import DatabricksCore
-from vertebra.db.adapters.databricks.pipeline import (
+from vertebra.db.adapters.databricks.driver import (
     AsyncDatabricksPipeline as DirectAsyncDatabricksPipeline,
 )
-from vertebra.db.adapters.databricks.pipeline import (
+from vertebra.db.adapters.databricks.driver import (
     SyncDatabricksPipeline as DirectSyncDatabricksPipeline,
 )
 from vertebra.db.arrow import ArrowCursor

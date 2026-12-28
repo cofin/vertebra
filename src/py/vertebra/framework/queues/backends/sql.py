@@ -832,7 +832,7 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         if isinstance(store, sync_store_cls):
             self._sync_store = cast("SyncStoreT", store)
             table_kwargs = {attr: getattr(store, attr) for attr in table_attrs}
-            store_driver = cast("Any", store)._driver
+            store_driver = store._driver
             async_drv = to_async_driver(store_driver)
             if async_drv is not None:
                 self._store = cast("AsyncStoreT", async_store_cls(async_drv, **table_kwargs))
@@ -844,7 +844,7 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
             self._sync_store = sync_store
         elif isinstance(store, async_store_cls):
             table_kwargs = {attr: getattr(store, attr) for attr in table_attrs}
-            store_driver = cast("Any", store)._driver
+            store_driver = store._driver
             sync_drv = to_sync_driver(store_driver, sync_driver_cls)
             if sync_drv is not None:
                 self._sync_store = cast("SyncStoreT", sync_store_cls(sync_drv, **table_kwargs))

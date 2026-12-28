@@ -19,7 +19,6 @@ import pydantic
 import pytest
 from pydantic_core import core_schema
 
-import vertebra.extensions.litestar._direct_plan as direct_plan_mod
 import vertebra.extensions.litestar.fastpath as fastpath_mod
 from tests.unit.extensions._asgi_extension_contract import (
     AsgiExtensionContractSpec,
@@ -27,11 +26,6 @@ from tests.unit.extensions._asgi_extension_contract import (
     dispatch_asgi_http,
 )
 from vertebra._vertebra import AsgiProtocol, AsgiScope
-from vertebra.extensions.litestar._direct_plan import (
-    _LitestarCompiledHandlerPlan,
-    _PydanticBodyDecoder,
-    compile_direct_signature_plan,
-)
 from vertebra.extensions.litestar.channels import (
     ChannelsBackend,
     create_channels_plugin,
@@ -41,11 +35,14 @@ from vertebra.extensions.litestar.fastpath import (
     CompiledRoute,
     DirectRouteDispatcher,
     ScopeState,
+    _LitestarCompiledHandlerPlan,
+    _PydanticBodyDecoder,
+    compile_direct_signature_plan,
     compile_fastpath_routes,
     dispatch_handler_direct,
     preseed_scope_body,
 )
-from vertebra.extensions.litestar.mcp.a2a import LitestarA2AMount
+from vertebra.extensions.litestar.mcp import LitestarA2AMount
 from vertebra.extensions.litestar.offload import _is_empty_sentinel
 from vertebra.extensions.litestar.plugin import VertebraPlugin
 from vertebra.extensions.litestar.router import ExtractedRoute, RouterTable, extract_routes
@@ -2159,7 +2156,7 @@ async def test_litestar_asgi_extension_contract() -> None:
 async def test_litestar_sync_to_thread_caches_concurrency_import(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sync Litestar direct plans with sync_to_thread=True resolve litestar.concurrency at most once."""
     calls = 0
-    real_import_optional = cast("Any", direct_plan_mod).import_optional
+    real_import_optional = cast("Any", fastpath_mod).import_optional
 
     def _counting_import(name: str) -> Any:
         nonlocal calls
@@ -2167,8 +2164,8 @@ async def test_litestar_sync_to_thread_caches_concurrency_import(monkeypatch: py
             calls += 1
         return real_import_optional(name)
 
-    monkeypatch.setattr(direct_plan_mod, "_CACHED_GET_ASYNCIO_EXECUTOR", direct_plan_mod._UNRESOLVED)
-    monkeypatch.setattr(direct_plan_mod, "import_optional", _counting_import)
+    monkeypatch.setattr(fastpath_mod, "_CACHED_GET_ASYNCIO_EXECUTOR", fastpath_mod._UNRESOLVED)
+    monkeypatch.setattr(fastpath_mod, "import_optional", _counting_import)
 
     def sync_cached() -> dict[str, int]:
         return {"ok": 1}
@@ -2194,7 +2191,7 @@ async def test_litestar_sync_to_thread_caches_concurrency_import(monkeypatch: py
         return {"type": "http.request", "body": b"", "more_body": False}
 
     for _ in range(3):
-        res = await direct_plan_mod.execute_direct_signature_plan(
+        res = await fastpath_mod.execute_direct_signature_plan(
             plan,
             scope=AsgiScope.from_parts(method="GET", path="/sync-cached"),
             method="GET",
@@ -2228,14 +2225,14 @@ async def test_litestar_direct_plan_plain_json_bypasses_special_result_scan(
 ) -> None:
     """Plain JSON types and msgspec.Struct bypass special-result scanning and preserve HEAD Content-Length."""
     special_calls = 0
-    real_special = cast("Any", direct_plan_mod).serialize_fastpath_special_result
+    real_special = cast("Any", fastpath_mod).serialize_fastpath_special_result
 
     def _spy_special(out: Any, *, default_status: int = 200) -> Any:
         nonlocal special_calls
         special_calls += 1
         return real_special(out, default_status=default_status)
 
-    monkeypatch.setattr(direct_plan_mod, "serialize_fastpath_special_result", _spy_special)
+    monkeypatch.setattr(fastpath_mod, "serialize_fastpath_special_result", _spy_special)
 
     @litestar_route("/dict", http_method=["GET", "HEAD"], sync_to_thread=False)
     def dict_route() -> dict[str, str]:
@@ -2292,18 +2289,18 @@ async def test_litestar_direct_plan_routes_struct_with_to_fastpath_tuple_to_spec
         def to_fastpath_tuple(self) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
             return (201, [(b"content-type", b"application/x-custom")], self.payload)
 
-    assert direct_plan_mod._resolve_plain_struct_return_type(_SpecialStruct) is None
-    assert direct_plan_mod._resolve_plain_struct_return_type(_PlainStructOut) is _PlainStructOut
+    assert fastpath_mod._resolve_plain_struct_return_type(_SpecialStruct) is None
+    assert fastpath_mod._resolve_plain_struct_return_type(_PlainStructOut) is _PlainStructOut
 
     special_calls = 0
-    real_special = cast("Any", direct_plan_mod).serialize_fastpath_special_result
+    real_special = cast("Any", fastpath_mod).serialize_fastpath_special_result
 
     def _spy_special(out: Any, *, default_status: int = 200) -> Any:
         nonlocal special_calls
         special_calls += 1
         return real_special(out, default_status=default_status)
 
-    monkeypatch.setattr(direct_plan_mod, "serialize_fastpath_special_result", _spy_special)
+    monkeypatch.setattr(fastpath_mod, "serialize_fastpath_special_result", _spy_special)
 
     def _handler() -> _SpecialStruct:
         return _SpecialStruct(payload=b"raw-frame")
@@ -2329,7 +2326,7 @@ async def test_litestar_direct_plan_routes_struct_with_to_fastpath_tuple_to_spec
     async def noop_receive() -> dict[str, Any]:
         return {"type": "http.request", "body": b"", "more_body": False}
 
-    res = await direct_plan_mod.execute_direct_signature_plan(
+    res = await fastpath_mod.execute_direct_signature_plan(
         plan,
         scope=AsgiScope.from_parts(method="GET", path="/special"),
         method="GET",

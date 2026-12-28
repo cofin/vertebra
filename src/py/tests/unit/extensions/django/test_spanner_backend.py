@@ -19,13 +19,13 @@ from vertebra.extensions.django.db.backends.spanner.base import (
     SpannerCreation,
     SpannerCursorWrapper,
     SpannerFeatures,
+    SpannerIntrospection,
+    SpannerOperations,
+    SpannerSchemaEditor,
     SpannerValidation,
     _format_to_spangres,
     _format_to_spanner,
 )
-from vertebra.extensions.django.db.backends.spanner.introspection import SpannerIntrospection
-from vertebra.extensions.django.db.backends.spanner.operations import SpannerOperations
-from vertebra.extensions.django.db.backends.spanner.schema import SpannerSchemaEditor
 from vertebra.typing import ImproperConfigurationError, reset_dependency_cache
 
 ensure_django_configured()

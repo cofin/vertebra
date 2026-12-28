@@ -12,7 +12,10 @@ from vertebra.agent.services import AgentServices
 from vertebra.extensions.web.state import set_state_item
 from vertebra.utils.module_loader import ensure_module
 
-__all__ = ("mount_asgi_mcp_routes",)
+__all__ = (
+    "mount_asgi_mcp_routes",
+    "mount_fastapi_mcp_routes",
+)
 
 
 def mount_asgi_mcp_routes(
@@ -115,3 +118,25 @@ def mount_asgi_mcp_routes(
                 )
             )
     return resolved_registry
+
+
+def mount_fastapi_mcp_routes(
+    app: Any,
+    *,
+    registry: ToolRegistry | None = None,
+    config: MCPConfig | None = None,
+    webmcp_config: WebMCPConfig | None = None,
+    skills: MCPSkillsConfig | SkillCatalog | None = None,
+    bindings: MCPBindingsConfig | None = None,
+) -> ToolRegistry:
+    """Discover MCP decorators on FastAPI ``app`` routes and mount ``AsgiMCPApp``."""
+    return mount_asgi_mcp_routes(
+        app,
+        registry=registry,
+        config=config,
+        webmcp_config=webmcp_config,
+        skills=skills,
+        bindings=bindings,
+        required_module="fastapi",
+        required_package="fastapi",
+    )

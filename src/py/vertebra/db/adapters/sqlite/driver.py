@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Protocol, Se
 from vertebra._vertebra import NotFoundError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
 from vertebra.db.adapters.sqlite.core import VALID_SQLITE_SYNCHRONOUS
-from vertebra.db.adapters.sqlite.pipeline import AsyncSQLitePipeline, SyncSQLitePipeline
 from vertebra.db.arrow import (
     ARROW_SHM_THRESHOLD_ROWS,
     ArrowCursor,
@@ -21,6 +20,7 @@ from vertebra.db.driver import (
     SyncDatabaseDriver,
 )
 from vertebra.db.driver._common import can_fetch_structs_schema, prepare_tabular_insert
+from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _QueuedOp, _SyncSQLPipelineBase
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
@@ -35,7 +35,9 @@ if TYPE_CHECKING:
 
 __all__ = (
     "AsyncSQLiteDriver",
+    "AsyncSQLitePipeline",
     "SyncSQLiteDriver",
+    "SyncSQLitePipeline",
 )
 
 
@@ -471,7 +473,7 @@ class SyncSQLiteDriver(_SQLiteDriverBase["SyncSQLiteClient"], SyncDatabaseDriver
         """Execute multiple SQL statements separated by semicolons."""
         self._require_client().execute_script(sql_script)
 
-    def pipeline(self) -> SyncSQLitePipeline:
+    def pipeline(self) -> "SyncSQLitePipeline":
         """Create a new synchronous delayed-commit query pipeline."""
         return SyncSQLitePipeline(self)
 
@@ -823,7 +825,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         """Execute multiple SQL statements separated by semicolons."""
         await self._require_client().execute_script(sql_script)
 
-    def pipeline(self) -> AsyncSQLitePipeline:
+    def pipeline(self) -> "AsyncSQLitePipeline":
         """Create a new asynchronous delayed-commit query pipeline."""
         return AsyncSQLitePipeline(self)
 
@@ -896,3 +898,45 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         """Create a new native AsyncSQLiteClient handle."""
         native_mod = self._load_native_module()
         return cast("AsyncSQLiteClient", native_mod.AsyncSQLiteClient(**self._client_kwargs()))
+
+
+class SyncSQLitePipeline(_SyncSQLPipelineBase[SyncSQLiteDriver]):
+    """Synchronous delayed-commit query pipeline batching operations on `SyncSQLiteDriver`."""
+
+    __slots__ = ()
+
+    _savepoint_prefix = "_vtb_sp"
+    _lazy_scope = False
+    _release_savepoint_on_rollback = True
+    _rollback_on_results_error = False
+    _uses_raw_savepoint_sql = True
+
+    _driver: SyncSQLiteDriver
+
+    def __init__(self, driver: SyncSQLiteDriver) -> None:
+        """Initialize a pipeline bound to the given SQLite driver."""
+        super().__init__(driver)
+
+    def _execute_batch(self, queued: list[_QueuedOp]) -> list[Any]:
+        return self._driver.execute_pipeline([(kind, sql, params) for kind, sql, params, _ in queued])
+
+
+class AsyncSQLitePipeline(_AsyncSQLPipelineBase[AsyncSQLiteDriver]):
+    """Asynchronous delayed-commit query pipeline batching operations on `AsyncSQLiteDriver`."""
+
+    __slots__ = ()
+
+    _savepoint_prefix = "_vtb_sp"
+    _lazy_scope = False
+    _release_savepoint_on_rollback = True
+    _rollback_on_results_error = False
+    _uses_raw_savepoint_sql = True
+
+    _driver: AsyncSQLiteDriver
+
+    def __init__(self, driver: AsyncSQLiteDriver) -> None:
+        """Initialize a pipeline bound to the given SQLite driver."""
+        super().__init__(driver)
+
+    async def _execute_batch(self, queued: list[_QueuedOp]) -> list[Any]:
+        return await self._driver.execute_pipeline([(kind, sql, params) for kind, sql, params, _ in queued])

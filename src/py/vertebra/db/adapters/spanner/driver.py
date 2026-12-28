@@ -164,11 +164,6 @@ class _SpannerDriverBase[ClientT](CommonDriverMixin[SpannerConfig]):
         """Return the canonical `projects/{p}/instances/{i}/databases/{d}` resource URI."""
         return self.config.database_uri
 
-    @property
-    def last_commit_stats(self) -> dict[str, Any]:
-        """Return commit timestamp and mutation count from the last write operation."""
-        return dict(self._last_commit_stats)
-
     def _encode_parameters(self, parameters: Any) -> str | None:
         """Encode SQL parameters to JSON for the configured Spanner dialect."""
         return SpannerCore.encode_parameters_json(parameters, dialect=self.dialect)

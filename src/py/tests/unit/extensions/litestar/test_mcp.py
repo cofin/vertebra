@@ -227,7 +227,7 @@ def test_create_mcp_plugin_requires_litestar_mcp_0_22_0_and_protocol_versions(
 ) -> None:
     """Verify create_mcp_plugin fails loud below 0.22.0 or without 2025-11-25 support."""
     monkeypatch.setattr(
-        "vertebra.extensions.litestar.mcp.plugin.ensure_module",
+        "vertebra.extensions.litestar.mcp.ensure_module",
         lambda *_args, **_kwargs: SimpleNamespace(SUPPORTED_PROTOCOL_VERSIONS=("2026-07-28", "2025-06-18")),
     )
     with pytest.raises(MissingDependencyError) as exc_info:
@@ -236,10 +236,10 @@ def test_create_mcp_plugin_requires_litestar_mcp_0_22_0_and_protocol_versions(
     assert exc_info.value.install_package == "litestar-mcp>=0.22.0"
 
     monkeypatch.setattr(
-        "vertebra.extensions.litestar.mcp.plugin.ensure_module",
+        "vertebra.extensions.litestar.mcp.ensure_module",
         lambda *_args, **_kwargs: SimpleNamespace(SUPPORTED_PROTOCOL_VERSIONS=("2026-07-28", "2025-11-25")),
     )
-    monkeypatch.setattr("vertebra.extensions.litestar.mcp.plugin.version", lambda _pkg: "0.21.0")
+    monkeypatch.setattr("vertebra.extensions.litestar.mcp.version", lambda _pkg: "0.21.0")
     with pytest.raises(MissingDependencyError) as version_exc:
         create_mcp_plugin(name="Old Version MCP", enable_tasks=False)
     assert version_exc.value.package == "litestar-mcp"

@@ -469,20 +469,23 @@ class AdapterContractCase(msgspec.Struct, frozen=True):
     def lazy_exports(self) -> tuple[tuple[str, str], ...]:
         """Return standard and engine-specific ``(symbol_name, submodule)`` lazy export pairs."""
         prefix = self.prefix
+        dd_mod = (
+            "driver" if self.engine in {"db2", "duckdb", "mssql", "mysql", "postgres", "sqlite"} else "data_dictionary"
+        )
         standard = (
             (f"{prefix}SyncConfig", "config"),
             (f"{prefix}AsyncConfig", "config"),
             (f"{prefix}SyncDriver", "driver"),
             (f"{prefix}AsyncDriver", "driver"),
-            (f"{prefix}SyncDataDictionary", "data_dictionary"),
-            (f"{prefix}AsyncDataDictionary", "data_dictionary"),
-            (f"{prefix}SyncConnectionContext", "_typing"),
-            (f"{prefix}AsyncConnectionContext", "_typing"),
-            (f"{prefix}SyncSessionContext", "_typing"),
-            (f"{prefix}AsyncSessionContext", "_typing"),
-            (f"{prefix}ConnectionParams", "_typing"),
-            (f"{prefix}PoolParams", "_typing"),
-            (f"{prefix}DriverFeatures", "_typing"),
+            (f"{prefix}SyncDataDictionary", dd_mod),
+            (f"{prefix}AsyncDataDictionary", dd_mod),
+            (f"{prefix}SyncConnectionContext", "config"),
+            (f"{prefix}AsyncConnectionContext", "config"),
+            (f"{prefix}SyncSessionContext", "config"),
+            (f"{prefix}AsyncSessionContext", "config"),
+            (f"{prefix}ConnectionParams", "config"),
+            (f"{prefix}PoolParams", "config"),
+            (f"{prefix}DriverFeatures", "config"),
             (f"{prefix}EventQueueStore", "events"),
             (f"{prefix}LitestarStore", "litestar"),
         )

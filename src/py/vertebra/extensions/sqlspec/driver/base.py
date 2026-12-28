@@ -728,11 +728,14 @@ class BaseSyncDriver(SyncProjection):
     def create_savepoint(self, name: str) -> None:
         """Create a named savepoint via the native driver or configured savepoint SQL."""
         valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "create_savepoint", None)
-        if callable(fn):
-            fn(valid)
-            return
-        self.connection.execute(self._SAVEPOINT_SQL[0].format(name=valid))
+        for attr in ("create_savepoint", "savepoint"):
+            fn = getattr(self.connection, attr, None)
+            if callable(fn):
+                fn(valid)
+                return
+        sql = self._SAVEPOINT_SQL[0]
+        if sql:
+            self.connection.execute(sql.format(name=valid))
 
     def release_savepoint(self, name: str) -> None:
         """Release a named savepoint via the native driver or configured savepoint SQL."""
@@ -741,7 +744,9 @@ class BaseSyncDriver(SyncProjection):
         if callable(fn):
             fn(valid)
             return
-        self.connection.execute(self._SAVEPOINT_SQL[1].format(name=valid))
+        sql = self._SAVEPOINT_SQL[1]
+        if sql:
+            self.connection.execute(sql.format(name=valid))
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Roll back to a named savepoint via the native driver or configured savepoint SQL."""
@@ -750,7 +755,9 @@ class BaseSyncDriver(SyncProjection):
         if callable(fn):
             fn(valid)
             return
-        self.connection.execute(self._SAVEPOINT_SQL[2].format(name=valid))
+        sql = self._SAVEPOINT_SQL[2]
+        if sql:
+            self.connection.execute(sql.format(name=valid))
 
     def close(self) -> None:
         """Release the underlying native driver, respecting shared-pool reference counts."""
@@ -1712,11 +1719,14 @@ class BaseAsyncDriver(AsyncProjection):
     async def create_savepoint(self, name: str) -> None:
         """Create a named savepoint via the async native driver or configured savepoint SQL."""
         valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "create_savepoint", None)
-        if callable(fn):
-            await cast("Awaitable[Any]", fn(valid))
-            return
-        await self.connection.execute(self._SAVEPOINT_SQL[0].format(name=valid))
+        for attr in ("create_savepoint", "savepoint"):
+            fn = getattr(self.connection, attr, None)
+            if callable(fn):
+                await cast("Awaitable[Any]", fn(valid))
+                return
+        sql = self._SAVEPOINT_SQL[0]
+        if sql:
+            await self.connection.execute(sql.format(name=valid))
 
     async def release_savepoint(self, name: str) -> None:
         """Release a named savepoint via the async native driver or configured savepoint SQL."""
@@ -1725,7 +1735,9 @@ class BaseAsyncDriver(AsyncProjection):
         if callable(fn):
             await cast("Awaitable[Any]", fn(valid))
             return
-        await self.connection.execute(self._SAVEPOINT_SQL[1].format(name=valid))
+        sql = self._SAVEPOINT_SQL[1]
+        if sql:
+            await self.connection.execute(sql.format(name=valid))
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Roll back to a named savepoint via the async native driver or configured savepoint SQL."""
@@ -1734,7 +1746,9 @@ class BaseAsyncDriver(AsyncProjection):
         if callable(fn):
             await cast("Awaitable[Any]", fn(valid))
             return
-        await self.connection.execute(self._SAVEPOINT_SQL[2].format(name=valid))
+        sql = self._SAVEPOINT_SQL[2]
+        if sql:
+            await self.connection.execute(sql.format(name=valid))
 
     async def close(self) -> None:
         """Release the underlying async native driver, respecting shared-pool reference counts."""

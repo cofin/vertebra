@@ -339,7 +339,7 @@ def test_agent_services_from_app_across_frameworks(framework: str) -> None:
 
     if framework == "starlette":
         starlette_apps = import_optional("starlette.applications")
-        ext = import_optional("vertebra.extensions.starlette.mcp")
+        ext = import_optional("vertebra.extensions.starlette")
         if starlette_apps is None or ext is None:
             pytest.skip("starlette not installed")
         app = starlette_apps.Starlette()
@@ -352,7 +352,7 @@ def test_agent_services_from_app_across_frameworks(framework: str) -> None:
 
     if framework == "fastapi":
         fastapi_mod = import_optional("fastapi")
-        ext = import_optional("vertebra.extensions.fastapi.mcp")
+        ext = import_optional("vertebra.extensions.fastapi")
         if fastapi_mod is None or ext is None:
             pytest.skip("fastapi not installed")
         app = fastapi_mod.FastAPI()

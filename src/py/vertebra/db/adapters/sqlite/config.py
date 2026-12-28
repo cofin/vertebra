@@ -77,10 +77,6 @@ class SQLiteConfig(BaseDatabaseConfig, frozen=True):
             foreign_keys=self.foreign_keys,
         )
 
-    def startup_pragmas(self) -> list[str]:
-        """Return startup PRAGMA statements for connection initialization."""
-        return self.initialization_pragmas()
-
     @classmethod
     def from_url(cls, url: str, **overrides: Any) -> Self:
         """Construct a `SQLiteConfig` from a `sqlite://` URI."""

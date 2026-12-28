@@ -28,18 +28,16 @@ from tests._support.sql import (
 )
 from vertebra._vertebra import ConnectionFailure
 from vertebra.db.adapters.db2 import AsyncDB2Driver, DB2Config, SyncDB2Driver
-from vertebra.extensions.sqlspec.adapters.db2._typing import (
+from vertebra.extensions.sqlspec.adapters.db2.config import (
+    DB2AsyncConfig,
     DB2AsyncConnectionContext,
     DB2AsyncSessionContext,
     DB2ConnectionParams,
     DB2DriverFeatures,
     DB2PoolParams,
+    DB2SyncConfig,
     DB2SyncConnectionContext,
     DB2SyncSessionContext,
-)
-from vertebra.extensions.sqlspec.adapters.db2.config import (
-    DB2AsyncConfig,
-    DB2SyncConfig,
 )
 from vertebra.extensions.sqlspec.adapters.db2.core import (
     build_connection_config,
@@ -53,14 +51,12 @@ from vertebra.extensions.sqlspec.adapters.db2.core import (
     quote_db2_identifier,
     split_db2_table_name,
 )
-from vertebra.extensions.sqlspec.adapters.db2.data_dictionary import (
-    DB2AsyncDataDictionary,
-    DB2SyncDataDictionary,
-    Db2VersionInfo,
-)
 from vertebra.extensions.sqlspec.adapters.db2.driver import (
+    DB2AsyncDataDictionary,
     DB2AsyncDriver,
+    DB2SyncDataDictionary,
     DB2SyncDriver,
+    Db2VersionInfo,
 )
 from vertebra.typing import ImproperConfigurationError
 

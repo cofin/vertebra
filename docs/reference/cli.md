@@ -426,11 +426,11 @@ vtb ai inspect [OPTIONS]
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
 | `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--url` | `text` | - | Remote MCP Streamable HTTP or A2A Agent Card URL |
-| `--only` | `choice(mcp | a2a | acp | bots)` | - | Limit inspection to one or more surfaces (repeatable or comma-separated: mcp, a2a, acp, bots) |
-| `--protocol` | `choice(auto | mcp | a2a)` | `"auto"` | Remote protocol selection for --url targets |
 | `--token` | `text` | - | Optional Bearer token for remote --url requests |
 | `--timeout` | `float` | `30.0` | Request timeout in seconds |
 | `--json` | `flag` | `False` | Emit inspection report as JSON |
+| `--only` | `choice(mcp | a2a | acp | bots)` | - | Limit inspection to one or more surfaces (repeatable or comma-separated: mcp, a2a, acp, bots) |
+| `--protocol` | `choice(auto | mcp | a2a)` | `"auto"` | Remote protocol selection for --url targets |
 
 #### `vtb ai call`
 
@@ -449,10 +449,10 @@ vtb ai call [OPTIONS] <TOOL_NAME>
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
 | `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--url` | `text` | - | Remote MCP Streamable HTTP endpoint URL |
-| `--args` | `text` | - | JSON object of arguments passed to the tool |
 | `--token` | `text` | - | Optional Bearer token for remote --url requests |
 | `--timeout` | `float` | `30.0` | Request timeout in seconds |
 | `--json` | `flag` | `False` | Emit raw MCP tool result as JSON |
+| `--args` | `text` | - | JSON object of arguments passed to the tool |
 
 #### `vtb ai send`
 
@@ -471,14 +471,14 @@ vtb ai send [OPTIONS] <MESSAGE>
 | `--app` | `text` | - | Application import path in MODULE:ATTR format |
 | `--app-dir` | `directory` | - | Directory added to sys.path for application discovery |
 | `--url` | `text` | - | Remote A2A http(s):// or ACP ws(s):// endpoint URL |
+| `--token` | `text` | - | Optional Bearer access token for remote calls |
+| `--timeout` | `float` | `30.0` | Request timeout in seconds |
+| `--json` | `flag` | `False` | Emit raw JSON response |
 | `--command` | `text` | - | Local ACP subprocess command string |
 | `--tenant` | `text` | - | Optional A2A tenant identifier (sent via X-A2A-Tenant) |
 | `--context-id` | `text` | - | Optional A2A conversation context identifier |
 | `--skill-id` | `text` | - | Optional A2A skill identifier attached in message metadata |
 | `--cwd` | `text` | - | Workspace directory passed to ACP session/new |
-| `--token` | `text` | - | Optional Bearer access token for remote calls |
-| `--timeout` | `float` | `30.0` | Request timeout in seconds |
-| `--json` | `flag` | `False` | Emit raw JSON response |
 
 #### `vtb ai bridge`
 
@@ -494,8 +494,8 @@ vtb ai bridge [OPTIONS] <URL>
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--token` | `text` | - | Bearer / OAuth2 / OIDC access token |
 | `--audience` | `text` | - | Target OIDC audience URL for AsyncGcpIdTokenCache |
+| `--token` | `text` | - | Bearer / OAuth2 / OIDC access token |
 | `--timeout` | `float` | `30.0` | Per-request timeout in seconds |
 
 #### `vtb ai install`

@@ -58,7 +58,7 @@ _ARROW_CURSOR_TYPES = (ArrowCursor, RustArrowCursor)
 _BUFFERED_RESPONSE_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("starlette.responses", ("Response", "HTMLResponse", "PlainTextResponse", "JSONResponse", "RedirectResponse")),
     ("fastapi.responses", ("ORJSONResponse", "UJSONResponse")),
-    ("vertebra.extensions.fastapi.responses", ("JSONResponse",)),
+    ("vertebra.extensions.fastapi", ("JSONResponse",)),
     ("vertebra.extensions.starlette.responses", ("JSONResponse",)),
 )
 

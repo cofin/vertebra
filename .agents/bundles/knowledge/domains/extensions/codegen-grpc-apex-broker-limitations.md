@@ -83,13 +83,13 @@ sources:
     resource: repo:src/py/vertebra/extensions/grpc/status.py::GrpcContext
     title: gRPC status codes, errors, repeated/-bin/initial/trailing metadata context, and GrpcInterceptor
   - id: grpc-web-wire
-    resource: repo:src/py/vertebra/extensions/grpc/web_wire.py::WebTextDecoder
+    resource: repo:src/py/vertebra/extensions/grpc/framing.py::WebTextDecoder
     title: gRPC-Web media type parsing, streaming Base64 WebTextDecoder, and 0x80 trailer frame encoder
   - id: grpc-discovery
     resource: repo:src/py/vertebra/extensions/grpc/discovery.py::GrpcHealthService
     title: Optional gRPC Health (v1) and Server Reflection (v1) services with synthetic Struct descriptors
   - id: grpc-plugin
-    resource: repo:src/py/vertebra/extensions/grpc/plugin.py::GrpcPlugin.__init__
+    resource: repo:src/py/vertebra/extensions/grpc/registry.py::GrpcPlugin.__init__
     title: GrpcPlugin configuration, compression, interceptors, health/reflection wiring, and mutual-exclusion check
   - id: grpc-proto
     resource: repo:src/py/vertebra/extensions/grpc/proto.py::ProtobufSchemaGenerator._scalar_or_message_type
@@ -194,10 +194,10 @@ This chapter separates verified residual boundaries and open gaps from intention
 
 ### `extensions/grpc`
 
-- **Framing, web wire, and status (`utils/grpc.py`, `web_wire.py`, `status.py`)** [^grpc-framing] [^grpc-web-wire] [^grpc-status]:
+- **Framing, web wire, and status (`utils/grpc.py`, `framing.py`, `status.py`)** [^grpc-framing] [^grpc-web-wire] [^grpc-status]:
   - `decode_lpm_frames` defaults `max_message_bytes` to `4 MiB` (`None` unbounded) and delegates to incremental `LpmDecoder` (`push`/`pop_frame`/`feed`/`finish`, enforcing pre- and post-decompression caps via 64 KiB chunked gzip inflation `_decompress_gzip_frame`). `WebTextDecoder` streams 4-byte Base64 quartets (rejecting incomplete trailing quartets on `finish()`), and `web_trailers` emits one uncompressed `0x80` CRLF trailer frame. `GrpcContext` stores `metadata_items` and exposes `get_all(name)` (preserving repeated keys and decoded `-bin` binary values) plus validated `add_initial_metadata` and `add_trailing_metadata`.
   - Residual limits: `GrpcMethodSpec` carries no auth, timeout, compression, or retry fields, and compression supports `identity` and `gzip` only.
-- **Plugin and discovery (`plugin.py`, `discovery.py`)** [^grpc-plugin] [^grpc-discovery]:
+- **Plugin and discovery (`registry.py`, `discovery.py`)** [^grpc-plugin] [^grpc-discovery]:
   - `GrpcPlugin.__init__` accepts `compression`, `interceptors`, `health=True` (`GrpcHealthService` `Check`/`Watch` with `NOT_SERVING` shutdown), and `reflection=True` (`GrpcReflectionService` `ServerReflectionInfo` with recursive `msgspec.Struct` synthetic descriptors).
   - Residual limits: `GrpcPlugin.__init__` exposes no TLS/ALPN or keepalive options; `GrpcHealthService` requires optional `grpcio-health-checking`; `GrpcReflectionService` requires optional `grpcio-reflection` and `protobuf`, maps non-scalar/struct field types to `TYPE_BYTES`, and deduplicates synthetic structs by unqualified `__name__`.
 - **Schema generator (`proto.py`)** [^grpc-proto]:
@@ -296,9 +296,9 @@ This audit covers only Python source modules under `src/py/vertebra/build/codege
 [^codegen-plugin]: `src/py/vertebra/build/codegen/plugin.py::CodegenConfig.load`: `CodegenConfig` loading from `BuildConfig` and explicit procedure binding.
 [^grpc-framing]: `src/py/vertebra/utils/grpc.py::decode_lpm_frames`: Incremental `LpmDecoder`, `4 MiB` default cap, chunked gzip inflation cap, and metadata/timeout codecs.
 [^grpc-status]: `src/py/vertebra/extensions/grpc/status.py::GrpcContext`: gRPC status codes, errors, repeated/`-bin`/initial/trailing metadata context, and `GrpcInterceptor`.
-[^grpc-web-wire]: `src/py/vertebra/extensions/grpc/web_wire.py::WebTextDecoder`: gRPC-Web media type parsing, streaming Base64 `WebTextDecoder`, and `0x80` trailer frame encoder.
+[^grpc-web-wire]: `src/py/vertebra/extensions/grpc/framing.py::WebTextDecoder`: gRPC-Web media type parsing, streaming Base64 `WebTextDecoder`, and `0x80` trailer frame encoder.
 [^grpc-discovery]: `src/py/vertebra/extensions/grpc/discovery.py::GrpcHealthService`: Optional gRPC Health (v1) and Server Reflection (v1) services with synthetic `Struct` descriptors.
-[^grpc-plugin]: `src/py/vertebra/extensions/grpc/plugin.py::GrpcPlugin.__init__`: `GrpcPlugin` configuration, compression, interceptors, health/reflection wiring, and mutual-exclusion check.
+[^grpc-plugin]: `src/py/vertebra/extensions/grpc/registry.py::GrpcPlugin.__init__`: `GrpcPlugin` configuration, compression, interceptors, health/reflection wiring, and mutual-exclusion check.
 [^grpc-proto]: `src/py/vertebra/extensions/grpc/proto.py::ProtobufSchemaGenerator._scalar_or_message_type`: `ProtoSpec`-backed proto3 schema generation with `IntEnum`, `oneof`, imports, and stable tags.
 [^grpc-registry]: `src/py/vertebra/extensions/grpc/registry.py::GrpcServiceRegistry.handle_asgi`: `GrpcServiceRegistry` unified native gRPC and gRPC-Web ASGI dispatch, interceptors, metadata, and disconnect cancellation.
 [^grpc-routes]: `src/py/vertebra/framework/routing/grpc.py::_CloseWatch`: Native gRPC unary and server-streaming route helpers with `max_message_bytes` and pre-first-yield `_CloseWatch`.

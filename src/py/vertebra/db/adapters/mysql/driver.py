@@ -21,7 +21,6 @@ from vertebra.db.adapters.mysql.config import (
     is_mysql_auth_rejection,
 )
 from vertebra.db.adapters.mysql.core import MySQLCore
-from vertebra.db.adapters.mysql.pipeline import AsyncMySQLPipeline, SyncMySQLPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.cdc import ChangeFeed
 from vertebra.db.cloud import AZURE_MYSQL_SCOPE, AzureEntraTokenProvider
@@ -33,6 +32,7 @@ from vertebra.db.driver import (
     SyncDatabaseDriver,
 )
 from vertebra.db.driver._common import MYSQL_DIALECT_TAG, CommonDriverMixin
+from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
 from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
@@ -88,6 +88,7 @@ class _MySQLDriverBase[ClientT: _MySQLClientShape](CommonDriverMixin[MySQLConfig
 
     dialect: ClassVar[str] = "mysql"
     dialect_tag: ClassVar[int] = MYSQL_DIALECT_TAG
+    _cursor_backed: ClassVar[bool] = True
 
     _client: ClientT | None
     _owns_client: bool
@@ -177,6 +178,14 @@ class _MySQLDriverBase[ClientT: _MySQLClientShape](CommonDriverMixin[MySQLConfig
         if self._closed or (self._client is not None and self._client.is_closed):
             msg = f"{type(self).__name__} is closed"
             raise OperationalError(msg)
+
+    def _no_row_error(self) -> NotFoundError:
+        err = NotFoundError("Expected at least one row, got 0")
+        err.sqlstate = "02000"
+        return err
+
+    def _coerce_scalar(self, value: Any, value_type: type[Any] | None) -> Any:
+        return MySQLCore.coerce_scalar_value(value, value_type)
 
     @staticmethod
     def _build_limit_count_sql(sql: str) -> str | None:
@@ -311,7 +320,7 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
             else:
                 self.commit()
 
-    def pipeline(self) -> SyncMySQLPipeline:
+    def pipeline(self) -> "SyncMySQLPipeline":
         """Return a `SyncMySQLPipeline` context manager for batched transaction execution."""
         self._get_client()
         return SyncMySQLPipeline(self)
@@ -387,150 +396,6 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
     def execute_script(self, sql: str) -> int:
         """Execute a semicolon-delimited SQL script via `COM_QUERY` multi-statement mode."""
         return int(self._run_with_client(lambda client: client.execute_script(sql)))
-
-    def execute_tuples(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> list[tuple[Any, ...]]:
-        """Execute a query and return positional row tuples."""
-        cur = self._execute_cursor(sql, parameters)
-        if cur.description is None:
-            return []
-        rows: list[tuple[Any, ...]] = cur.fetchall()
-        return rows
-
-    def execute_with_description(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Execute a statement and return `(tuple_rows, column_names)` preserving empty-result columns."""
-        cur = self._execute_cursor(sql, parameters)
-        description = cur.description
-        if description is None:
-            return [], ()
-        names = tuple(col[0] for col in description)
-        rows: list[tuple[Any, ...]] = cur.fetchall()
-        return rows, names
-
-    def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> list[Any]:
-        """Execute a `SELECT` query and return rows as `list[dict[str, Any]]` or hydrated `schema_type`."""
-        rows, names = self.execute_with_description(sql, parameters, **kwargs)
-        return self.hydrate_rows(rows, names, schema_type)
-
-    def select_one(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a `SELECT` query and return the first row or raise `NotFoundError`."""
-        cur = self._execute_cursor(sql, parameters)
-        description = cur.description
-        row = cur.fetchone() if description is not None else None
-        if row is None or description is None:
-            err = NotFoundError("Expected at least one row, got 0")
-            err.sqlstate = "02000"
-            raise err
-        names = tuple(col[0] for col in description)
-        return self.hydrate_rows((row,), names, schema_type)[0]
-
-    def select_one_or_none(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any | None:
-        """Execute a `SELECT` query and return the first row or `None` when empty."""
-        cur = self._execute_cursor(sql, parameters)
-        description = cur.description
-        row = cur.fetchone() if description is not None else None
-        if row is None or description is None:
-            return None
-        names = tuple(col[0] for col in description)
-        return self.hydrate_rows((row,), names, schema_type)[0]
-
-    def select_many(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        size: int = 100,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> list[Any]:
-        """Execute a `SELECT` query and return at most `size` rows."""
-        cur = self._execute_cursor(sql, parameters)
-        description = cur.description
-        if description is None:
-            return []
-        rows = cur.fetchmany(size)
-        names = tuple(col[0] for col in description)
-        return self.hydrate_rows(rows, names, schema_type)
-
-    def select_value(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        value_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a `SELECT` query and return the first scalar value or raise `NotFoundError`."""
-        cur = self._execute_cursor(sql, parameters)
-        row = cur.fetchone() if cur.description is not None else None
-        if row is None:
-            err = NotFoundError("Expected at least one row, got 0")
-            err.sqlstate = "02000"
-            raise err
-        val = row[0] if row else None
-        return MySQLCore.coerce_scalar_value(val, value_type)
-
-    def select_value_or_none(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        value_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a `SELECT` query and return the first scalar value or `None` when empty."""
-        cur = self._execute_cursor(sql, parameters)
-        row = cur.fetchone() if cur.description is not None else None
-        if row is None:
-            return None
-        val = row[0] if row else None
-        return MySQLCore.coerce_scalar_value(val, value_type)
-
-    def select_with_total(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> tuple[list[Any], int]:
-        """Execute a `SELECT` query and return `(rows, total_count)`."""
-        rows = self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        count_sql = self._build_limit_count_sql(sql)
-        if count_sql is not None:
-            total_val = self.select_value(count_sql, parameters)
-            return rows, int(total_val or 0)
-        return rows, len(rows)
 
     def fetch_all_sets(
         self,
@@ -836,7 +701,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
             else:
                 await self.commit()
 
-    def pipeline(self) -> AsyncMySQLPipeline:
+    def pipeline(self) -> "AsyncMySQLPipeline":
         """Return an `AsyncMySQLPipeline` context manager for batched transaction execution."""
         self._ensure_open()
         if self.config.token_provider is None:
@@ -916,150 +781,6 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
     async def execute_script(self, sql: str) -> int:
         """Execute a semicolon-delimited SQL script via `COM_QUERY` multi-statement mode."""
         return int(await self._run_with_client(lambda client: client.execute_script(sql)))
-
-    async def execute_tuples(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> list[tuple[Any, ...]]:
-        """Execute a query and return positional row tuples."""
-        cur = await self._execute_cursor(sql, parameters)
-        if cur.description is None:
-            return []
-        rows: list[tuple[Any, ...]] = await cur.fetchall()
-        return rows
-
-    async def execute_with_description(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Execute a statement and return `(tuple_rows, column_names)` preserving empty-result columns."""
-        cur = await self._execute_cursor(sql, parameters)
-        description = cur.description
-        if description is None:
-            return [], ()
-        names = tuple(col[0] for col in description)
-        rows: list[tuple[Any, ...]] = await cur.fetchall()
-        return rows, names
-
-    async def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> list[Any]:
-        """Execute a `SELECT` query and return rows as `list[dict[str, Any]]` or hydrated `schema_type`."""
-        rows, names = await self.execute_with_description(sql, parameters, **kwargs)
-        return self.hydrate_rows(rows, names, schema_type)
-
-    async def select_one(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a `SELECT` query and return the first row or raise `NotFoundError`."""
-        cur = await self._execute_cursor(sql, parameters)
-        description = cur.description
-        row = await cur.fetchone() if description is not None else None
-        if row is None or description is None:
-            err = NotFoundError("Expected at least one row, got 0")
-            err.sqlstate = "02000"
-            raise err
-        names = tuple(col[0] for col in description)
-        return self.hydrate_rows((row,), names, schema_type)[0]
-
-    async def select_one_or_none(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any | None:
-        """Execute a `SELECT` query and return the first row or `None` when empty."""
-        cur = await self._execute_cursor(sql, parameters)
-        description = cur.description
-        row = await cur.fetchone() if description is not None else None
-        if row is None or description is None:
-            return None
-        names = tuple(col[0] for col in description)
-        return self.hydrate_rows((row,), names, schema_type)[0]
-
-    async def select_many(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        size: int = 100,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> list[Any]:
-        """Execute a `SELECT` query and return at most `size` rows."""
-        cur = await self._execute_cursor(sql, parameters)
-        description = cur.description
-        if description is None:
-            return []
-        rows = await cur.fetchmany(size)
-        names = tuple(col[0] for col in description)
-        return self.hydrate_rows(rows, names, schema_type)
-
-    async def select_value(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        value_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a `SELECT` query and return the first scalar value or raise `NotFoundError`."""
-        cur = await self._execute_cursor(sql, parameters)
-        row = await cur.fetchone() if cur.description is not None else None
-        if row is None:
-            err = NotFoundError("Expected at least one row, got 0")
-            err.sqlstate = "02000"
-            raise err
-        val = row[0] if row else None
-        return MySQLCore.coerce_scalar_value(val, value_type)
-
-    async def select_value_or_none(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        value_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a `SELECT` query and return the first scalar value or `None` when empty."""
-        cur = await self._execute_cursor(sql, parameters)
-        row = await cur.fetchone() if cur.description is not None else None
-        if row is None:
-            return None
-        val = row[0] if row else None
-        return MySQLCore.coerce_scalar_value(val, value_type)
-
-    async def select_with_total(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> tuple[list[Any], int]:
-        """Execute a `SELECT` query and return `(rows, total_count)`."""
-        rows = await self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        count_sql = self._build_limit_count_sql(sql)
-        if count_sql is not None:
-            total_val = await self.select_value(count_sql, parameters)
-            return rows, int(total_val or 0)
-        return rows, len(rows)
 
     async def fetch_all_sets(
         self,
@@ -1286,3 +1007,45 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
                 raise MySQLCore.map_exception(exc) from exc
         msg = "MySQL authentication retry exhausted"
         raise OperationalError(msg)
+
+
+class SyncMySQLPipeline(_SyncSQLPipelineBase[SyncMySQLDriver]):
+    """Synchronous batch pipeline for `SyncMySQLDriver`.
+
+    Queues `execute()` and `select()` operations and runs them inside an outer
+    transaction or nested `SAVEPOINT` when `results()` is invoked or on clean
+    context exit, committing or releasing the savepoint on clean exit and
+    discarding unexecuted ops and rolling back on error.
+    """
+
+    __slots__ = ()
+
+    _savepoint_prefix = "_vtb_mysql_pipe"
+    _release_savepoint_on_rollback = True
+
+    _driver: SyncMySQLDriver
+
+    def __init__(self, driver: SyncMySQLDriver) -> None:
+        """Initialize a pipeline bound to the given MySQL driver."""
+        super().__init__(driver)
+
+
+class AsyncMySQLPipeline(_AsyncSQLPipelineBase[AsyncMySQLDriver]):
+    """Asynchronous batch pipeline for `AsyncMySQLDriver`.
+
+    Queues `execute()` and `select()` operations and runs them inside an outer
+    transaction or nested `SAVEPOINT` when `await results()` is invoked or on
+    clean context exit, committing or releasing the savepoint on clean exit and
+    discarding unexecuted ops and rolling back on error.
+    """
+
+    __slots__ = ()
+
+    _savepoint_prefix = "_vtb_mysql_pipe"
+    _release_savepoint_on_rollback = True
+
+    _driver: AsyncMySQLDriver
+
+    def __init__(self, driver: AsyncMySQLDriver) -> None:
+        """Initialize a pipeline bound to the given MySQL driver."""
+        super().__init__(driver)

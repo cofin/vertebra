@@ -4,7 +4,7 @@ import contextlib
 from types import SimpleNamespace
 from typing import Any
 
-from vertebra.framework.realtime.channels import create_channels_backend
+from vertebra.framework.realtime.channels import ChannelsBackend, create_channels_backend
 from vertebra.framework.storage import (
     AsyncObjectStore,
     AsyncStorageRegistry,
@@ -16,6 +16,7 @@ from vertebra.framework.storage import (
 from vertebra.server.channels import ChannelBus
 
 __all__ = (
+    "attach_channels",
     "attach_state_channels",
     "attach_state_storage",
     "ensure_app_state",
@@ -121,6 +122,38 @@ def attach_state_channels(
     else:
         resolved = backend_cls()
     set_app_state_attr(app, "channels", resolved)
+    return resolved
+
+
+def attach_channels(
+    app: Any,
+    backend: Any = None,
+    *,
+    url: str | None = None,
+    history: int = 0,
+    notification_source: Any = None,
+    sync_notification_source: Any = None,
+    change_source: Any = None,
+    change_feed: Any = None,
+    node_id: str | None = None,
+    maxsize: int = 256,
+    **kwargs: Any,
+) -> ChannelsBackend | ChannelBus:
+    """Attach a ``ChannelsBackend`` instance to ``app.state.channels``."""
+    resolved: ChannelsBackend | ChannelBus = attach_state_channels(
+        app,
+        ChannelsBackend,
+        backend,
+        url=url,
+        history=history,
+        notification_source=notification_source,
+        sync_notification_source=sync_notification_source,
+        change_source=change_source,
+        change_feed=change_feed,
+        node_id=node_id,
+        maxsize=maxsize,
+        **kwargs,
+    )
     return resolved
 
 

@@ -57,8 +57,8 @@ sources:
     resource: repo:src/py/vertebra/extensions/grpc/proto.py
     title: "Protobuf v3 schema generator (src/py/vertebra/extensions/grpc/proto.py)"
   - id: src-extensions-grpc-plugin-py
-    resource: repo:src/py/vertebra/extensions/grpc/plugin.py
-    title: "GrpcPlugin InitPlugin integration (src/py/vertebra/extensions/grpc/plugin.py)"
+    resource: repo:src/py/vertebra/extensions/grpc/registry.py::GrpcPlugin
+    title: "GrpcPlugin InitPlugin integration (src/py/vertebra/extensions/grpc/registry.py)"
   - id: src-build-codegen-protobuf-py
     resource: repo:src/py/vertebra/build/codegen/protobuf.py
     title: "Python implementation module (src/py/vertebra/build/codegen/protobuf.py)"
@@ -75,7 +75,7 @@ sources:
 - `grpc_unary_route` and `grpc_stream_route` in `vertebra.extensions.grpc.routes` decode one protobuf request, map `GrpcError` and other failures to trailers, enforce `grpc-timeout`, and stop a stream when the client closes it.
 - A native route that returns an unfinished `GrpcResponseStream` ends with status `13`; the ingress submits nothing else for it.
 - `GrpcServiceRegistry` negotiates `application/grpc+proto` vs `application/grpc+msgpack` codecs (`grpc-status` `12` when unsupported, matching response `content-type`), bounds streaming and unary frames to `max_message_bytes` (`4 MiB` default, `grpc-status` `8` when exceeded), and enforces optional inbound JWT auth via `JWKSVerifier`.
-- `@grpc_method`, `ProtobufSchemaGenerator`, `GrpcPlugin`, `ProtobufGenerator`, and `ProtobufParser` expose typed unary and streaming gRPC handlers paired with bidirectional `.proto` route codegen across `vertebra.extensions.grpc.{status,framing,registry,proto,plugin,routes}` (re-exported from `vertebra.extensions.grpc`).
+- `@grpc_method`, `ProtobufSchemaGenerator`, `GrpcPlugin`, `ProtobufGenerator`, and `ProtobufParser` expose typed unary and streaming gRPC handlers paired with bidirectional `.proto` route codegen across `vertebra.extensions.grpc.{status,framing,registry,proto,routes}` (re-exported from `vertebra.extensions.grpc`).
 <!-- truth: end -->
 
 Vertebra pairs the gRPC codec in [`src/rs/vertebra-core/src/grpc.rs`](../../../../../src/rs/vertebra-core/src/grpc.rs)[^src-vertebra-core-src-grpc-rs], native HTTP/2 framing in [`src/rs/vertebra-http/src/grpc.rs`](../../../../../src/rs/vertebra-http/src/grpc.rs)[^src-vertebra-http-src-grpc-rs], and native route responses in [`src/rs/vertebra-py/src/grpc.rs`](../../../../../src/rs/vertebra-py/src/grpc.rs)[^src-vertebra-py-src-grpc-rs] with typed Python handlers, JWKS bearer authentication, and `.proto` v3 schema generation in [`vertebra.extensions.grpc`](../../../../../src/py/vertebra/extensions/grpc/__init__.py)[^src-extensions-grpc-init-py] and [`vertebra.build.codegen.protobuf`](../../../../../src/py/vertebra/build/codegen/protobuf.py)[^src-build-codegen-protobuf-py].
@@ -108,7 +108,7 @@ Every submit goes through `ResponseSubmitter::submit_stream_frames_inner`. `grpc
 
 - **[`status.py`](../../../../../src/py/vertebra/extensions/grpc/status.py)[^src-extensions-grpc-status-py] & [`framing.py`](../../../../../src/py/vertebra/extensions/grpc/framing.py)[^src-extensions-grpc-framing-py]**: Define canonical `GrpcStatus` codes (`0..16`), `GrpcError`, frozen `GrpcContext`, `GrpcMethodKind` (`UNARY`, `SERVER_STREAMING`, `CLIENT_STREAMING`, `BIDI_STREAMING`), `GrpcMethodSpec`, and 5-byte LPM framing helpers (`encode_lpm_frame`, `decode_lpm_frames`, `percent_encode_grpc_message`).
 - **[`@grpc_method(service=..., package="vertebra", name=...)`](../../../../../src/py/vertebra/extensions/grpc/registry.py)[^src-extensions-grpc-registry-py] & [`GrpcServiceRegistry`](../../../../../src/py/vertebra/extensions/grpc/registry.py)**: `@grpc_method` introspects type annotations on async handlers to build a frozen `GrpcMethodSpec` over `msgspec.Struct`, registered Protobuf types (`register_proto_codec`), and `AsyncIterator` streams. `GrpcServiceRegistry` registers `@grpc_method` callables by `/<package>.<service>/<Method>` path and dispatches ASGI HTTP/2 requests (`handle_asgi`). `_resolve_codec` matches `application/grpc+proto` (registered `_proto_codecs` or `FromString`/`SerializeToString`, returning `GrpcStatus.UNIMPLEMENTED` `12` when unsupported) and `application/grpc+msgpack` (`msgspec.Struct`), always emitting the matching response `content-type` header. Frame priming and `_iter_lpm_frames` enforce `max_message_bytes` (`4 MiB` default), rejecting oversized unary or streaming frames with `GrpcStatus.RESOURCE_EXHAUSTED` (`8`). When `jwks_verifier` ([`JWKSVerifier`](../../../../../src/py/vertebra/framework/security/jwt.py)[^src-framework-security-jwks-py]) or `auth_required=True` is set, inbound Bearer tokens are verified and bound into `AgentContext`, rejecting missing or invalid tokens with `GrpcStatus.UNAUTHENTICATED` (`16`).
-- **[`GrpcPlugin`](../../../../../src/py/vertebra/extensions/grpc/plugin.py)[^src-extensions-grpc-plugin-py]**: Implements `InitPlugin` to wire `GrpcServiceRegistry`, `@grpc_method` handlers, native routes, optional ASGI mounts, and `TypeDependency[GrpcServiceRegistry]` providers onto `Vertebra(plugins=[...])`.
+- **[`GrpcPlugin`](../../../../../src/py/vertebra/extensions/grpc/registry.py)[^src-extensions-grpc-plugin-py]**: Implements `InitPlugin` to wire `GrpcServiceRegistry`, `@grpc_method` handlers, native routes, optional ASGI mounts, and `TypeDependency[GrpcServiceRegistry]` providers onto `Vertebra(plugins=[...])`.
 - **[`ProtobufSchemaGenerator`](../../../../../src/py/vertebra/extensions/grpc/proto.py)[^src-extensions-grpc-proto-py], [`ProtobufGenerator`](../../../../../src/py/vertebra/build/codegen/protobuf.py), & [`ProtobufParser`](../../../../../src/py/vertebra/build/codegen/protobuf.py)**: Renders `.proto` v3 schemas from registered `GrpcServiceRegistry` definitions (`generate_from_registry`) and supports bidirectional `.proto` v3 route and client codegen.
 
 [^src-vertebra-core-src-grpc-rs]: `src/rs/vertebra-core/src/grpc.rs` — gRPC status, LPM frame, percent-encoding, and timeout codec.
@@ -120,6 +120,6 @@ Every submit goes through `ResponseSubmitter::submit_stream_frames_inner`. `grpc
 [^src-extensions-grpc-framing-py]: `src/py/vertebra/extensions/grpc/framing.py` — `encode_lpm_frame`, `decode_lpm_frames`, and `percent_encode_grpc_message`.
 [^src-extensions-grpc-registry-py]: `src/py/vertebra/extensions/grpc/registry.py` — `@grpc_method` decorator and `GrpcServiceRegistry`.
 [^src-extensions-grpc-proto-py]: `src/py/vertebra/extensions/grpc/proto.py` — `ProtobufSchemaGenerator` for `.proto` v3 schema rendering.
-[^src-extensions-grpc-plugin-py]: `src/py/vertebra/extensions/grpc/plugin.py` — `GrpcPlugin` `InitPlugin` integration.
+[^src-extensions-grpc-plugin-py]: `src/py/vertebra/extensions/grpc/registry.py::GrpcPlugin` — `GrpcPlugin` `InitPlugin` integration.
 [^src-build-codegen-protobuf-py]: `src/py/vertebra/build/codegen/protobuf.py` — Python implementation module (src/py/vertebra/build/codegen/protobuf.py).
 [^src-framework-security-jwks-py]: `src/py/vertebra/framework/security/jwt.py::JWKSVerifier` — Shared `JWKSVerifier` for inbound gRPC bearer authentication.

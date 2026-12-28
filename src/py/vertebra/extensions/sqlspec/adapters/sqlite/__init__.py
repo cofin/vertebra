@@ -5,16 +5,17 @@ from typing import TYPE_CHECKING
 from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.adapters.sqlite._typing import (
+    from vertebra.extensions.sqlspec.adapters.sqlite.config import (
+        SQLiteAsyncConfig,
         SQLiteAsyncConnectionContext,
         SQLiteAsyncSessionContext,
         SQLiteConnectionParams,
         SQLiteDriverFeatures,
         SQLitePoolParams,
+        SQLiteSyncConfig,
         SQLiteSyncConnectionContext,
         SQLiteSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteAsyncConfig, SQLiteSyncConfig
     from vertebra.extensions.sqlspec.adapters.sqlite.core import (
         build_connection_config,
         datetime_to_julian,
@@ -22,11 +23,12 @@ if TYPE_CHECKING:
         driver_profile,
         julian_to_datetime,
     )
-    from vertebra.extensions.sqlspec.adapters.sqlite.data_dictionary import (
+    from vertebra.extensions.sqlspec.adapters.sqlite.driver import (
         SQLiteAsyncDataDictionary,
+        SQLiteAsyncDriver,
         SQLiteSyncDataDictionary,
+        SQLiteSyncDriver,
     )
-    from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteAsyncDriver, SQLiteSyncDriver
     from vertebra.extensions.sqlspec.adapters.sqlite.events import SQLiteEventQueueStore, SQLiteEventsConfig
     from vertebra.extensions.sqlspec.adapters.sqlite.litestar import SQLiteLitestarConfig, SQLiteLitestarStore
 
@@ -59,16 +61,17 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
     __name__,
     __all__,
     {
-        "._typing": (
+        ".config": (
+            "SQLiteAsyncConfig",
             "SQLiteAsyncConnectionContext",
             "SQLiteAsyncSessionContext",
             "SQLiteConnectionParams",
             "SQLiteDriverFeatures",
             "SQLitePoolParams",
+            "SQLiteSyncConfig",
             "SQLiteSyncConnectionContext",
             "SQLiteSyncSessionContext",
         ),
-        ".config": ("SQLiteAsyncConfig", "SQLiteSyncConfig"),
         ".core": (
             "build_connection_config",
             "datetime_to_julian",
@@ -76,8 +79,12 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
             "driver_profile",
             "julian_to_datetime",
         ),
-        ".data_dictionary": ("SQLiteAsyncDataDictionary", "SQLiteSyncDataDictionary"),
-        ".driver": ("SQLiteAsyncDriver", "SQLiteSyncDriver"),
+        ".driver": (
+            "SQLiteAsyncDataDictionary",
+            "SQLiteAsyncDriver",
+            "SQLiteSyncDataDictionary",
+            "SQLiteSyncDriver",
+        ),
         ".events": ("SQLiteEventQueueStore", "SQLiteEventsConfig"),
         ".litestar": ("SQLiteLitestarConfig", "SQLiteLitestarStore"),
     },

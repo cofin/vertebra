@@ -1,7 +1,8 @@
-"""Databricks SQL synchronous and asynchronous SQLSpec adapter configurations."""
+"""Databricks SQL synchronous and asynchronous SQLSpec adapter configuration, schemas, and contexts."""
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypedDict, cast
 from urllib.parse import parse_qs, urlparse
 
 from sqlspec.core import StatementConfig
@@ -12,15 +13,6 @@ from vertebra.db.adapters.databricks import (
     SyncDatabricksDriver,
 )
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
-from vertebra.extensions.sqlspec.adapters.databricks._typing import (
-    DatabricksAsyncConnectionContext,
-    DatabricksAsyncSessionContext,
-    DatabricksConnectionParams,
-    DatabricksDriverFeatures,
-    DatabricksPoolParams,
-    DatabricksSyncConnectionContext,
-    DatabricksSyncSessionContext,
-)
 from vertebra.extensions.sqlspec.adapters.databricks.core import build_connection_config
 from vertebra.extensions.sqlspec.adapters.databricks.driver import (
     DatabricksAsyncDriver,
@@ -31,12 +23,159 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
+    _AdapterAsyncConnectionContext,
+    _AdapterAsyncSessionContext,
     _AdapterLifecycleMixin,
+    _AdapterSyncConnectionContext,
+    _AdapterSyncSessionContext,
 )
-from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 
-__all__ = ("DatabricksAsyncConfig", "DatabricksSyncConfig")
+if TYPE_CHECKING:
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncDatabricksDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncDatabricksDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[Any]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[Any]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
+
+__all__ = (
+    "DatabricksAsyncConfig",
+    "DatabricksAsyncConnectionContext",
+    "DatabricksAsyncSessionContext",
+    "DatabricksConnectionParams",
+    "DatabricksDriverFeatures",
+    "DatabricksPoolParams",
+    "DatabricksSyncConfig",
+    "DatabricksSyncConnectionContext",
+    "DatabricksSyncSessionContext",
+)
+
+
+class DatabricksConnectionParams(TypedDict, total=False):
+    """Typed connection parameters accepted by `DatabricksSyncConfig` and `DatabricksAsyncConfig`."""
+
+    dsn: NotRequired[str]
+    """Databricks connection DSN string."""
+    url: NotRequired[str]
+    """Databricks ``databricks://`` connection URL string."""
+    host: NotRequired[str]
+    """Databricks workspace hostname or base URL."""
+    server_hostname: NotRequired[str]
+    """Alias for ``host`` matching the official Databricks SQL connector."""
+    http_path: NotRequired[str]
+    """SQL warehouse or cluster HTTP path."""
+    warehouse_id: NotRequired[str | None]
+    """Optional SQL warehouse identifier used when ``http_path`` is omitted."""
+    catalog: NotRequired[str | None]
+    """Optional default Unity Catalog name."""
+    schema: NotRequired[str | None]
+    """Optional default schema name."""
+    token: NotRequired[str | None]
+    """Optional explicit Databricks personal access token."""
+    access_token: NotRequired[str | None]
+    """Alias for ``token`` matching the official Databricks SQL connector."""
+    client_id: NotRequired[str | None]
+    """Optional OAuth 2.0 service principal client identifier."""
+    client_secret: NotRequired[str | None]
+    """Optional OAuth 2.0 service principal client secret."""
+    oauth_scope: NotRequired[str]
+    """OAuth 2.0 scope requested from ``/oidc/v1/token``."""
+    config_file: NotRequired[str | Path | None]
+    """Optional path to a ``.databrickscfg`` INI configuration file."""
+    config_profile: NotRequired[str | None]
+    """Optional profile name within ``.databrickscfg``."""
+    cli_provider: NotRequired[str | None]
+    """Optional explicit CLI token provider (``"databricks"``, ``"az"``, or ``"gcloud"``)."""
+    auth_type: NotRequired[str]
+    """Authentication resolution mode."""
+    token_provider: NotRequired[Any]
+    """Optional custom token callback or ``DatabricksTokenProvider`` instance."""
+    credentials_provider: NotRequired[Any]
+    """Alias for ``token_provider``."""
+    protocol: NotRequired[Literal["auto", "rest", "thrift"]]
+    """Wire protocol selection (``"auto"``, ``"rest"``, or ``"thrift"``)."""
+    disposition: NotRequired[Literal["external_links", "inline"]]
+    """Statement Execution REST v2.0 result disposition."""
+    wait_timeout_secs: NotRequired[int]
+    """REST v2.0 ``wait_timeout`` in seconds (``0`` or ``5..=50``)."""
+    query_timeout_ms: NotRequired[int | None]
+    """Optional client-side query timeout in milliseconds."""
+    cli_timeout_s: NotRequired[float]
+    """Subprocess timeout in seconds for CLI token commands."""
+    oauth_timeout_s: NotRequired[float]
+    """HTTP timeout in seconds for OAuth M2M token exchange."""
+    ca_pem: NotRequired[bytes | None]
+    """Optional PEM root CA bundle trusted by outbound HTTPS clients."""
+    user_agent: NotRequired[str | None]
+    """Optional ``User-Agent`` product string attached to Databricks HTTP requests."""
+    extra: NotRequired[dict[str, Any]]
+    """Additional backend-specific keyword parameters."""
+
+
+class DatabricksPoolParams(DatabricksConnectionParams, total=False):
+    """Typed pool and registry-broker parameters extending `DatabricksConnectionParams`."""
+
+    min_size: NotRequired[int]
+    """Minimum warm connections retained in the pool."""
+    max_size: NotRequired[int]
+    """Maximum concurrent connections allowed in the pool."""
+    acquire_timeout: NotRequired[float | None]
+    """Optional shared-memory broker lease acquire timeout in seconds."""
+    share_pool: NotRequired[bool]
+    """Share connection leases through the Vertebra SHM registry broker."""
+
+
+class DatabricksDriverFeatures(TypedDict, total=False):
+    """Typed feature flags and lifecycle callbacks for Databricks SQLSpec adapters."""
+
+    json_serializer: NotRequired[Callable[[Any], str]]
+    """Custom JSON serializer callable for parameter encoding."""
+    json_deserializer: NotRequired[Callable[[str], Any]]
+    """Custom JSON deserializer callable for result decoding."""
+    on_connection_create: NotRequired[Callable[[Any], Any]]
+    """Hook invoked with each newly established connection."""
+    reset_session_on_release: NotRequired[bool]
+    """Reset session state automatically when returning a connection."""
+    storage_backend: NotRequired[Any]
+    """Object storage backend or URI for staging."""
+    enable_events: NotRequired[bool]
+    """Enable SQLSpec event channel storage and dispatch."""
+    events_backend: NotRequired[Literal["poll_queue"]]
+    """Event channel backend implementation identifier."""
+
+
+class DatabricksSyncConnectionContext(_SyncConnectionBase):
+    """Synchronous connection context manager acquiring native Databricks drivers/leases."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "Databricks"
+
+
+class DatabricksAsyncConnectionContext(_AsyncConnectionBase):
+    """Asynchronous connection context manager acquiring native Databricks drivers/leases."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "Databricks"
+
+
+class DatabricksSyncSessionContext(_SyncSessionBase):
+    """Synchronous session context manager building a fresh `DatabricksSyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = DatabricksSyncConnectionContext
+    _engine_label: ClassVar[str] = "Databricks"
+
+
+class DatabricksAsyncSessionContext(_AsyncSessionBase):
+    """Asynchronous session context manager building a fresh `DatabricksAsyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = DatabricksAsyncConnectionContext
+    _engine_label: ClassVar[str] = "Databricks"
 
 
 class _DatabricksConfigMixin(_AdapterLifecycleMixin):
@@ -63,6 +202,7 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
         "DatabricksPoolParams": DatabricksPoolParams,
     }
     _POOL_ONLY_KEYS: ClassVar[frozenset[str]] = frozenset({"share_pool", "min_size", "max_size"})
+    _STRIP_SETUP_KEYS: ClassVar[tuple[str, ...]] = ("driver",)
     _ENDPOINT_KEYS: ClassVar[frozenset[str]] = frozenset(
         {
             "connection_string",
@@ -100,7 +240,7 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
         "cli_provider",
         "config_profile",
     )
-    _INHERITED_ALIAS_GUARDS: ClassVar[dict[str, tuple[str, ...]]] = {
+    _INHERITED_ALIAS_GUARDS: ClassVar[Mapping[str, tuple[str, ...]]] = {
         "token": ("access_token",),
         "token_provider": ("credentials_provider",),
     }
@@ -131,8 +271,9 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
         **kwargs: Any,
     ) -> None:
         """Initialize Databricks SQLSpec configuration supporting URLs, param dicts, and replicas."""
-        resolved_cfg, resolved_broker, resolved_share_pool, normalized_conn, features = self._prepare_setup(
+        resolved_cfg, resolved_broker, resolved_share_pool, normalized_conn, features, _ = self._prepare_adapter_setup(
             config,
+            build_fn=build_connection_config,
             share_pool=share_pool,
             broker=broker,
             connection_config=connection_config,
@@ -140,9 +281,7 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
             reset_session_on_release=reset_session_on_release,
             kwargs=kwargs,
         )
-        self._initialized_conns = InitializedConnections()
-        self._user_connection_hook = features.pop("on_connection_create", None)
-        cast("Any", super()).__init__(
+        self._init_adapter_mixin(
             resolved_cfg,
             bind_key=bind_key,
             broker=resolved_broker,
@@ -158,87 +297,22 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
             replicas=replicas,
             is_replica=is_replica,
         )
-        if self._user_connection_hook is not None:
-            self.driver_features["on_connection_create"] = self._user_connection_hook
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this Databricks configuration with non-mutating connection or feature overrides."""
-        merged_features = self._merge_derived_features(self, overrides)
-
-        merged_conn: dict[str, Any] = dict(self.connection_config)
-        override_conn = overrides.get("connection_config")
-        if isinstance(override_conn, Mapping):
-            merged_conn.update(override_conn)
-
-        conn_overrides = overrides.get("connection_config_overrides")
-        extra_conn_updates: dict[str, Any] = dict(conn_overrides) if isinstance(conn_overrides, Mapping) else {}
-        for key, value in overrides.items():
-            if key in self._DERIVE_META_KEYS:
-                continue
-            if key in self.driver_features:
-                merged_features[key] = value
-            else:
-                extra_conn_updates[key] = value
-
-        explicit_conn_keys: set[str] = set(extra_conn_updates)
-        if isinstance(override_conn, Mapping):
-            explicit_conn_keys.update(override_conn)
-        url_override_val = extract_url_alias(extra_conn_updates, self._URL_ALIAS_KEYS)
-        base_cfg = self.driver_config
-        if url_override_val is not None:
-            for alias in self._URL_ALIAS_KEYS:
-                merged_conn.pop(alias, None)
-            for endpoint_key in self._ENDPOINT_KEYS:
-                if endpoint_key not in extra_conn_updates:
-                    merged_conn.pop(endpoint_key, None)
-            url_supplied = self._url_supplied_fields(url_override_val)
-            for supplied_key in url_supplied:
-                if supplied_key not in explicit_conn_keys:
-                    merged_conn.pop(supplied_key, None)
-            for field_key in self._URL_INHERITED_FIELDS:
-                guarded_aliases = self._INHERITED_ALIAS_GUARDS.get(field_key, ())
-                if (
-                    field_key not in merged_conn
-                    and field_key not in extra_conn_updates
-                    and field_key not in url_supplied
-                    and not any(alias in merged_conn or alias in extra_conn_updates for alias in guarded_aliases)
-                ):
-                    base_val = getattr(base_cfg, field_key, None)
-                    if base_val is not None:
-                        merged_conn[field_key] = base_val
-        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates) or not any(
-            k in merged_conn for k in self._ENDPOINT_KEYS
-        ):
-            if any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
-                for alias in self._URL_ALIAS_KEYS:
-                    merged_conn.pop(alias, None)
-            self._inherit_endpoint_fields(merged_conn, extra_conn_updates, base_cfg)
-        for field_key, guarded_aliases in self._INHERITED_ALIAS_GUARDS.items():
-            if field_key not in extra_conn_updates and any(alias in extra_conn_updates for alias in guarded_aliases):
-                merged_conn.pop(field_key, None)
-        merged_conn.update(extra_conn_updates)
-
-        return cast(
-            "Self",
-            self._clone_derived_adapter(
-                self,
-                overrides,
-                connection_config=merged_conn,
-                driver_features=merged_features,
-            ),
-        )
+        return cast("Self", self._derive_url_pool(overrides))
 
     def get_signature_namespace(self) -> dict[str, Any]:
         """Return Databricks adapter types registered in Litestar's DI signature namespace."""
         namespace = cast("dict[str, Any]", cast("Any", super()).get_signature_namespace())
         return self._update_signature_namespace(namespace, self._SIGNATURE_NAMESPACE_TYPES)
 
-    @classmethod
-    def _inherit_endpoint_fields(
-        cls,
+    def _apply_inherited_endpoint_fields(
+        self,
         merged_conn: dict[str, Any],
         extra_conn_updates: Mapping[str, Any],
-        base_cfg: DatabricksConfig,
+        base_cfg: Any,
+        fallback_endpoint_fields: tuple[str, ...] | None,
     ) -> None:
         """Populate unset host, path/warehouse, auth, catalog, and protocol fields from ``base_cfg``."""
         if (
@@ -263,19 +337,9 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
                 merged_conn["http_path"] = base_cfg.http_path
             elif base_cfg.warehouse_id:
                 merged_conn["warehouse_id"] = base_cfg.warehouse_id
-        for field_key in cls._INHERITED_ENDPOINT_FIELDS:
-            guarded_aliases = cls._INHERITED_ALIAS_GUARDS.get(field_key, ())
-            if (
-                field_key not in merged_conn
-                and field_key not in extra_conn_updates
-                and not any(alias in merged_conn or alias in extra_conn_updates for alias in guarded_aliases)
-            ):
-                base_val = getattr(base_cfg, field_key, None)
-                if base_val is not None:
-                    merged_conn[field_key] = base_val
+        super()._apply_inherited_endpoint_fields(merged_conn, extra_conn_updates, base_cfg, fallback_endpoint_fields)
 
-    @classmethod
-    def _url_supplied_fields(cls, url: str) -> set[str]:
+    def _url_supplied_fields(self, url: str) -> set[str]:
         """Return Databricks config fields explicitly supplied by a replica or override URL."""
         raw_scheme, sep, rest = url.partition("://")
         parsed = urlparse(f"{raw_scheme.replace('_', '-')}://{rest}" if sep and "_" in raw_scheme else url)
@@ -292,7 +356,7 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
             supplied.add("catalog")
         if "schema" in query_params:
             supplied.add("schema")
-        for key in cls._URL_QUERY_INHERITED_KEYS:
+        for key in self._URL_QUERY_INHERITED_KEYS:
             if key in query_params:
                 supplied.add(key)
         return supplied
@@ -311,58 +375,6 @@ class _DatabricksConfigMixin(_AdapterLifecycleMixin):
             msg = "Databricks replica endpoint must use a databricks:// URL"
             raise ImproperConfigurationError(msg)
         return {"connection_config_overrides": {"url": cleaned}}
-
-    @classmethod
-    def _prepare_setup(
-        cls,
-        config: DatabricksConfig | DatabricksConnectionParams | str | None,
-        *,
-        share_pool: bool | None,
-        broker: Any,
-        connection_config: DatabricksConnectionParams | DatabricksPoolParams | Mapping[str, Any] | None,
-        driver_features: DatabricksDriverFeatures | Mapping[str, Any] | None,
-        reset_session_on_release: bool | None,
-        kwargs: Mapping[str, Any],
-    ) -> tuple[DatabricksConfig, Any, bool, dict[str, Any], dict[str, Any]]:
-        """Normalize Databricks connection parameters, pool options, and driver feature flags."""
-        raw_conn: dict[str, Any] = dict(connection_config) if isinstance(connection_config, Mapping) else {}
-        if isinstance(config, Mapping):
-            raw_conn.update(config)
-        elif isinstance(config, str) and config.strip():
-            raw_conn.setdefault("url", config.strip())
-
-        resolved_share_pool = cls._resolve_share_pool(share_pool, raw_conn)
-
-        features: dict[str, Any] = dict(driver_features) if isinstance(driver_features, Mapping) else {}
-        if reset_session_on_release is not None:
-            features["reset_session_on_release"] = bool(reset_session_on_release)
-
-        filtered_kwargs: dict[str, Any] = {}
-        for key, value in kwargs.items():
-            if key == "reset_session_on_release":
-                features.setdefault("reset_session_on_release", bool(value))
-            elif key in cls._POOL_ONLY_KEYS:
-                raw_conn[key] = value
-            else:
-                filtered_kwargs[key] = value
-                raw_conn[key] = value
-
-        build_conn = {k: v for k, v in raw_conn.items() if k not in cls._POOL_ONLY_KEYS}
-        build_overrides = {k: v for k, v in filtered_kwargs.items() if k not in cls._POOL_ONLY_KEYS}
-        build_conn.pop("driver", None)
-        build_overrides.pop("driver", None)
-
-        explicit_cfg = config if isinstance(config, DatabricksConfig) else None
-        resolved_cfg, resolved_broker = cls._resolve_engine_config(
-            explicit_cfg,
-            build_fn=build_connection_config,
-            share_pool=resolved_share_pool,
-            broker=broker,
-            connection_config=build_conn,
-            driver_features=features,
-            kwargs=build_overrides,
-        )
-        return resolved_cfg, resolved_broker, resolved_share_pool, raw_conn, features
 
 
 class DatabricksSyncConfig(

@@ -143,7 +143,7 @@ sources:
   resource: repo:src/py/vertebra/server/worker/runner.py::Worker
   title: WebSocket registry construction, mount middleware wrapping, and root WebSocket targets
 - id: vertebra-mount-py
-  resource: repo:src/py/vertebra/server/mounts/nested.py::MountedAppRunner
+  resource: repo:src/py/vertebra/server/mounts/runners.py::MountedAppRunner
   title: Nested Vertebra mount progressive streaming, state inheritance, and before_send propagation
 - id: openapi-py
   resource: repo:src/py/vertebra/framework/openapi.py::OpenAPISpecBuilder
@@ -256,7 +256,7 @@ Current server architecture and streaming transport details live in [ASGI, RSGI 
 [^rsgi-websocket-py]: `src/py/vertebra/server/protocols/rsgi/websocket.py::RsgiWebSocketProtocol` — RSGI 1.6 WebSocket protocol without subprotocol negotiation.
 [^http-zpages-rs]: `src/rs/vertebra-http/src/zpages.rs::ZPagesEndpoint` — Opt-in HTTP Z-Pages authorization, `2.0 s` diagnostic timeout, and SHM fan-out aggregation.
 [^server-worker-py]: `src/py/vertebra/server/worker/runner.py::Worker` — WebSocket registry construction, mount middleware wrapping, and root WebSocket targets.
-[^vertebra-mount-py]: `src/py/vertebra/server/mounts/nested.py::MountedAppRunner` — Nested `Vertebra` mount progressive streaming, state inheritance, and `before_send` propagation.
+[^vertebra-mount-py]: `src/py/vertebra/server/mounts/runners.py::MountedAppRunner` — Nested `Vertebra` mount progressive streaming, state inheritance, and `before_send` propagation.
 [^openapi-py]: `src/py/vertebra/framework/openapi.py::OpenAPISpecBuilder` — OpenAPI schema assembly across root and mounted `Vertebra` sub-apps.
 [^app-discovery-py]: `src/py/vertebra/framework/app/core.py::Vertebra` — Discovery publication and worker fallback.
 [^discovery-publish-rs]: `src/rs/vertebra-py/src/discovery.rs::discovery_publish` — Shared-memory publication of inline and overflow documents.

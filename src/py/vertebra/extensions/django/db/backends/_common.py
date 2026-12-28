@@ -65,6 +65,7 @@ __all__ = (
     "quote_brackets",
     "quote_double",
     "quote_sql_literal",
+    "render_lookup_cast",
 )
 
 MAX_INT64: Final[int] = 9_223_372_036_854_775_807
@@ -229,6 +230,34 @@ def extract_primary_key_columns(model: Any, *, fallback_local_fields: bool = Fal
     if fallback_local_fields:
         return [field.column for field in model._meta.local_fields if field.primary_key]
     return []
+
+
+def render_lookup_cast(
+    lookup_type: str,
+    internal_type: str | None = None,
+    *,
+    cast_type: str | None = None,
+    pg_style: bool = False,
+) -> str:
+    """Render SQL lookup cast expressions across Django database backends."""
+    if pg_style:
+        lookup = "%s"
+        if internal_type in {"IPAddressField", "GenericIPAddressField", "UUIDField"}:
+            lookup = "HOST(%s)" if internal_type != "UUIDField" else "%s::text"
+        if lookup_type in CASE_INSENSITIVE_LOOKUPS:
+            return f"UPPER({lookup}::text)"
+        if lookup_type in STRING_PATTERN_LOOKUPS:
+            return f"{lookup}::text"
+        return lookup
+    if cast_type is not None:
+        cast_expr = f"CAST(%s AS {cast_type})"
+        lookup = cast_expr if internal_type in {"IPAddressField", "GenericIPAddressField", "UUIDField"} else "%s"
+        if lookup_type in CASE_INSENSITIVE_LOOKUPS:
+            return f"UPPER({cast_expr})"
+        if lookup_type in STRING_PATTERN_LOOKUPS:
+            return cast_expr
+        return lookup
+    return "UPPER(%s)" if lookup_type in CASE_INSENSITIVE_LOOKUPS else "%s"
 
 
 def extract_typed_options(

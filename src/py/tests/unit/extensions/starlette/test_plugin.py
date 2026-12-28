@@ -37,7 +37,7 @@ from starlette.responses import Response
 from starlette.routing import Mount, Route
 from starlette.testclient import TestClient
 
-import vertebra.extensions.starlette.plugin as starlette_plugin_mod
+import vertebra.extensions.web.asgi_plugin as starlette_plugin_mod
 from tests._support.resp_server import Resp3FakeServer
 from tests._support.resp_server import resp3_server as resp3_server
 from vertebra._vertebra import AsgiProtocol, AsgiScope
@@ -82,21 +82,21 @@ from vertebra.extensions.starlette.fastpath import (
     BUFFERED_RESPONSE_TYPES,
     serialize_buffered_response,
 )
-from vertebra.extensions.starlette.queues import (
+from vertebra.extensions.web import threadpool as _web_threadpool
+from vertebra.framework.frontend.vite import clear_vite_bridges
+from vertebra.framework.queues import MemoryQueueBackend, task
+from vertebra.framework.queues import (
     QueueService as StarletteQueueService,
 )
-from vertebra.extensions.starlette.queues import (
+from vertebra.framework.queues import (
     attach_queue_service as attach_starlette_queue_service,
 )
-from vertebra.extensions.starlette.queues import (
+from vertebra.framework.queues import (
     get_queue_service as get_starlette_queue_service,
 )
-from vertebra.extensions.starlette.queues import (
+from vertebra.framework.queues import (
     queue_lifespan as starlette_queue_lifespan,
 )
-from vertebra.extensions.starlette.vite import clear_vite_bridges
-from vertebra.extensions.web import threadpool as _web_threadpool
-from vertebra.framework.queues import MemoryQueueBackend, task
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.server.channels import ChannelBus
 from vertebra.server.routing.compiled import get_attached_fastpath
@@ -701,20 +701,8 @@ for mod in {list(blocked_modules)!r}:
 
 pkg = importlib.import_module("vertebra.extensions.starlette")
 for sub in (
-    "channels",
-    "config",
     "fastpath",
-    "mcp",
-    "offload",
-    "openapi",
-    "plugin",
-    "queues",
     "responses",
-    "router",
-    "security",
-    "storage",
-    "store",
-    "vite",
 ):
     importlib.import_module(f"vertebra.extensions.starlette.{{sub}}")
 
@@ -759,13 +747,13 @@ from vertebra.extensions.starlette import (
     mount_mcp_routes,
 )
 from vertebra.extensions.starlette import responses as starlette_responses
-from vertebra.extensions.starlette.queues import (
+from vertebra.framework.frontend.vite import clear_vite_bridges, vite_asset, vite_hmr_client
+from vertebra.framework.queues import (
+    MemoryQueueBackend,
     QueueService,
     attach_queue_service,
     get_queue_service,
 )
-from vertebra.extensions.starlette.vite import clear_vite_bridges, vite_asset, vite_hmr_client
-from vertebra.framework.queues import MemoryQueueBackend
 from vertebra.typing import MissingDependencyError
 
 clear_vite_bridges()
@@ -822,9 +810,9 @@ async def test_starlette_jwt_auth_backend_and_vite_extension_delegation() -> Non
     with pytest.raises(AuthenticationError):
         await backend.authenticate(SimpleNamespace(headers={"authorization": "Bearer invalid-token"}))
 
-    from vertebra.extensions.starlette.vite import (
+    from vertebra.extensions.web.vite import ViteExtension
+    from vertebra.framework.frontend.vite import (
         ViteConfig,
-        ViteExtension,
         clear_vite_bridges,
         vite_asset,
         vite_hmr_client,
@@ -899,10 +887,14 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
     from starlette.staticfiles import StaticFiles
 
     from vertebra.extensions.starlette import JSONResponse, StarletteOffloadMiddleware
-    from vertebra.extensions.starlette.offload import has_non_offloadable_middleware
-    from vertebra.extensions.starlette.plugin import _maybe_compress_body
-    from vertebra.extensions.starlette.router import extract_routes
-    from vertebra.extensions.web.offload import extract_asgi_static_mounts
+    from vertebra.extensions.web.asgi_plugin import _maybe_compress_body
+    from vertebra.extensions.web.asgi_plugin import extract_starlette_routes as extract_routes
+    from vertebra.extensions.web.offload import (
+        extract_asgi_static_mounts,
+    )
+    from vertebra.extensions.web.offload import (
+        has_non_offloadable_starlette_middleware as has_non_offloadable_middleware,
+    )
 
     resp = JSONResponse({"msg": "fast"})
     assert isinstance(resp, StarletteJSONResponse)

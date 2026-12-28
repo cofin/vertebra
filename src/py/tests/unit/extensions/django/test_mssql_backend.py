@@ -23,6 +23,9 @@ from vertebra.extensions.django.db.backends.mssql.base import (
     MSSQLCreation,
     MSSQLCursorWrapper,
     MSSQLFeatures,
+    MSSQLIntrospection,
+    MSSQLOperations,
+    MSSQLSchemaEditor,
     MSSQLValidation,
     _format_to_qmark_mssql,
 )
@@ -33,9 +36,6 @@ from vertebra.extensions.django.db.backends.mssql.compiler import (
     SQLInsertCompiler,
     SQLUpdateCompiler,
 )
-from vertebra.extensions.django.db.backends.mssql.introspection import MSSQLIntrospection
-from vertebra.extensions.django.db.backends.mssql.operations import MSSQLOperations
-from vertebra.extensions.django.db.backends.mssql.schema import MSSQLSchemaEditor
 from vertebra.typing import ImproperConfigurationError
 
 ensure_django_configured()

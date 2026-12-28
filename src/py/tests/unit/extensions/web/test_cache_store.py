@@ -8,9 +8,11 @@ from typing import Any, cast
 
 import pytest
 
-from vertebra.cache import SyncCacheStore
+from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.extensions.web import cache_store as cache_store_mod
 from vertebra.extensions.web.cache_store import (
+    CacheStore,
+    FastAPICacheStore,
     LockedCacheStoreAdapter,
     resolve_cache_ttl,
     ttl_to_milliseconds,
@@ -267,37 +269,60 @@ async def test_locked_cache_store_concurrent_set_vs_expired_get_renew_for(
 
 
 async def test_locked_cache_store_delegates_to_sync_cache_without_holding_lock() -> None:
-    """Verify SyncCacheStore operations run with _lock unlocked and leave _entries empty."""
+    """Verify neutral cache operations run with _lock unlocked and leave _entries empty."""
     store = LockedCacheStoreAdapter(key_prefix="nolock", max_entries=16)
     assert store._sync_cache is not None
-    inner: SyncCacheStore = store._sync_cache
+    assert store._async_cache is not None
+    inner_sync: SyncCacheStore = store._sync_cache
+    inner_async: AsyncCacheStore = store._async_cache
     locked_states: list[tuple[str, bool]] = []
 
     class _SpySyncCache:
         def get(self, key: str) -> bytes | None:
-            locked_states.append(("get", store._lock.locked()))
-            return inner.get(key)
+            locked_states.append(("sync_get", store._lock.locked()))
+            return inner_sync.get(key)
 
         def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
-            locked_states.append(("set", store._lock.locked()))
-            inner.set(key, value, ttl=ttl)
+            locked_states.append(("sync_set", store._lock.locked()))
+            inner_sync.set(key, value, ttl=ttl)
 
         def touch(self, key: str, *, ttl: float | None = None) -> bool:
-            locked_states.append(("touch", store._lock.locked()))
-            return inner.touch(key, ttl=ttl)
+            locked_states.append(("sync_touch", store._lock.locked()))
+            return inner_sync.touch(key, ttl=ttl)
 
         def delete(self, key: str) -> bool:
-            locked_states.append(("delete", store._lock.locked()))
-            return inner.delete(key)
-
-        def clear(self) -> None:
-            locked_states.append(("clear", store._lock.locked()))
-            inner.clear()
+            locked_states.append(("sync_delete", store._lock.locked()))
+            return inner_sync.delete(key)
 
         def close(self) -> None:
-            inner.close()
+            inner_sync.close()
+
+    class _SpyAsyncCache:
+        async def get(self, key: str) -> bytes | None:
+            locked_states.append(("async_get", store._lock.locked()))
+            return await inner_async.get(key)
+
+        async def set(self, key: str, value: bytes, *, ttl: float | None = None) -> None:
+            locked_states.append(("async_set", store._lock.locked()))
+            await inner_async.set(key, value, ttl=ttl)
+
+        async def touch(self, key: str, *, ttl: float | None = None) -> bool:
+            locked_states.append(("async_touch", store._lock.locked()))
+            return await inner_async.touch(key, ttl=ttl)
+
+        async def delete(self, key: str) -> bool:
+            locked_states.append(("async_delete", store._lock.locked()))
+            return await inner_async.delete(key)
+
+        async def clear(self) -> None:
+            locked_states.append(("async_clear", store._lock.locked()))
+            await inner_async.clear()
+
+        async def aclose(self) -> None:
+            await inner_async.aclose()
 
     store._sync_cache = cast("SyncCacheStore", _SpySyncCache())
+    store._async_cache = cast("AsyncCacheStore", _SpyAsyncCache())
     try:
         store.set_sync("a", b"1", expires_in=10)
         assert store.get_sync("a") == b"1"
@@ -309,7 +334,45 @@ async def test_locked_cache_store_delegates_to_sync_cache_without_holding_lock()
         await store.delete("b")
         await store.delete_all()
         assert not store._entries
-        assert {op for op, _ in locked_states} == {"get", "set", "touch", "delete", "clear"}
+        assert {op for op, _ in locked_states} == {
+            "sync_get",
+            "sync_set",
+            "sync_touch",
+            "sync_delete",
+            "async_get",
+            "async_set",
+            "async_touch",
+            "async_delete",
+            "async_clear",
+        }
         assert all(not was_locked for _, was_locked in locked_states)
     finally:
         await store.close()
+
+
+@pytest.mark.parametrize(
+    ("store_cls", "expected_sync"),
+    [(CacheStore, False), (FastAPICacheStore, True)],
+)
+async def test_cache_store_neutral_async_only_and_driver_sync_defaults(
+    store_cls: type[CacheStore],
+    expected_sync: bool,
+) -> None:
+    """Verify injected async_store with include_sync=False and default from_redis sync driver creation."""
+    injected_async = AsyncCacheStore("memory://", key_prefix="injected:")
+    store = store_cls(url="memory://", include_sync=False, async_store=injected_async)
+    try:
+        assert store._sync_cache is None
+        assert store._async_cache is injected_async
+        store.set_sync("ignored", b"x")
+        assert store.get_sync("ignored") is None
+        await store.set("k", b"v")
+        assert await store.get("k") == b"v"
+        assert await store.get_many(["k", "missing"]) == {"k": b"v", "missing": None}
+        await store.set_many({"m": "1"})
+        assert await store.get("m") == b"1"
+    finally:
+        await store.close()
+
+    redis_store = store_cls.from_redis("redis://127.0.0.1:6379/0")
+    assert (redis_store._sync_driver is not None) is expected_sync

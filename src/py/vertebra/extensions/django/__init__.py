@@ -9,7 +9,6 @@ if TYPE_CHECKING:
     from vertebra.extensions.django.cache import CacheBackend
     from vertebra.extensions.django.channels import ChannelFull, ChannelLayer
     from vertebra.extensions.django.checks import check_vertebra_settings, register_django_checks
-    from vertebra.extensions.django.config import VertebraConfig
     from vertebra.extensions.django.db import (
         ArrowManager,
         ArrowModel,
@@ -65,7 +64,7 @@ if TYPE_CHECKING:
         models_to_structs,
         rows_to_structs,
     )
-    from vertebra.extensions.django.plugin import VertebraPlugin
+    from vertebra.extensions.django.plugin import TemplateBridge, VertebraConfig, VertebraPlugin, attach_vite
     from vertebra.extensions.django.router import (
         RouteCompiler,
         RouteEntry,
@@ -81,8 +80,7 @@ if TYPE_CHECKING:
     )
     from vertebra.extensions.django.storage import AsyncStorageRegistry, DjangoStorage, SyncStorageRegistry
     from vertebra.extensions.django.tasks import TaskBackend
-    from vertebra.extensions.django.templates import TemplateBridge
-    from vertebra.extensions.django.vite import ViteBridge, ViteConfig, attach_vite
+    from vertebra.framework.frontend.vite import ViteBridge, ViteConfig
 
 __all__ = (
     "ArrowManager",
@@ -197,12 +195,12 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "SwaggerDocsConfig": ("vertebra.extensions.django.openapi", "SwaggerDocsConfig"),
     "SyncStorageRegistry": ("vertebra.extensions.django.storage", "SyncStorageRegistry"),
     "TaskBackend": ("vertebra.extensions.django.tasks", "TaskBackend"),
-    "TemplateBridge": ("vertebra.extensions.django.templates", "TemplateBridge"),
+    "TemplateBridge": ("vertebra.extensions.django.plugin", "TemplateBridge"),
     "VertebraAppConfig": ("vertebra.extensions.django.apps", "VertebraAppConfig"),
-    "VertebraConfig": ("vertebra.extensions.django.config", "VertebraConfig"),
+    "VertebraConfig": ("vertebra.extensions.django.plugin", "VertebraConfig"),
     "VertebraPlugin": ("vertebra.extensions.django.plugin", "VertebraPlugin"),
-    "ViteBridge": ("vertebra.extensions.django.vite", "ViteBridge"),
-    "ViteConfig": ("vertebra.extensions.django.vite", "ViteConfig"),
+    "ViteBridge": ("vertebra.framework.frontend.vite", "ViteBridge"),
+    "ViteConfig": ("vertebra.framework.frontend.vite", "ViteConfig"),
     "WebMCPConfig": ("vertebra.extensions.django.mcp", "WebMCPConfig"),
     "WebMCPManifest": ("vertebra.extensions.django.mcp", "WebMCPManifest"),
     "WebMCPToolDescriptor": ("vertebra.extensions.django.mcp", "WebMCPToolDescriptor"),
@@ -210,7 +208,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "apply_ninja_acceleration": ("vertebra.extensions.django.ninja", "apply_ninja_acceleration"),
     "attach_mcp_routes": ("vertebra.extensions.django.mcp", "attach_mcp_routes"),
     "attach_openapi_docs": ("vertebra.extensions.django.openapi", "attach_openapi_docs"),
-    "attach_vite": ("vertebra.extensions.django.vite", "attach_vite"),
+    "attach_vite": ("vertebra.extensions.django.plugin", "attach_vite"),
     "build_webmcp_manifest": ("vertebra.extensions.django.mcp", "build_webmcp_manifest"),
     "check_vertebra_settings": ("vertebra.extensions.django.checks", "check_vertebra_settings"),
     "compile_fastpath_routes": ("vertebra.extensions.django.fastpath", "compile_fastpath_routes"),

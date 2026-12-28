@@ -11,7 +11,6 @@ from vertebra._vertebra import ArrowCursor as _RustArrowCursor
 from vertebra._vertebra import InterfaceError, NotSupportedError
 from vertebra.db.adapters.databricks.config import DATABRICKS_DIALECT_TAG, DatabricksConfig
 from vertebra.db.adapters.databricks.core import DatabricksCore
-from vertebra.db.adapters.databricks.pipeline import AsyncDatabricksPipeline, SyncDatabricksPipeline
 from vertebra.db.arrow import (
     ARROW_SHM_THRESHOLD_ROWS,
     ArrowArrayView,
@@ -23,6 +22,7 @@ from vertebra.db.arrow import (
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
+from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
 from vertebra.db.staging import ObjectStoreStaging
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
@@ -36,9 +36,11 @@ __all__ = (
     "AsyncDatabricksClientProtocol",
     "AsyncDatabricksCursorProtocol",
     "AsyncDatabricksDriver",
+    "AsyncDatabricksPipeline",
     "SyncDatabricksClientProtocol",
     "SyncDatabricksCursorProtocol",
     "SyncDatabricksDriver",
+    "SyncDatabricksPipeline",
 )
 
 _VALID_COPY_FILE_FORMATS: Final[frozenset[str]] = frozenset(
@@ -717,7 +719,7 @@ class SyncDatabricksDriver(_DatabricksDriverBase, SyncDatabaseDriver[DatabricksC
             return raw
         return ArrowCursor(raw)
 
-    def pipeline(self, *, transaction: bool = False) -> SyncDatabricksPipeline:
+    def pipeline(self, *, transaction: bool = False) -> "SyncDatabricksPipeline":
         """Create a synchronous query pipeline bound to this driver."""
         return SyncDatabricksPipeline(self, transaction=transaction)
 
@@ -1231,7 +1233,7 @@ class AsyncDatabricksDriver(_DatabricksDriverBase, AsyncDatabaseDriver[Databrick
             return raw
         return ArrowCursor(raw)
 
-    def pipeline(self, *, transaction: bool = False) -> AsyncDatabricksPipeline:
+    def pipeline(self, *, transaction: bool = False) -> "AsyncDatabricksPipeline":
         """Create an asynchronous query pipeline bound to this driver."""
         return AsyncDatabricksPipeline(self, transaction=transaction)
 
@@ -1367,3 +1369,39 @@ def _coerce_databricks_arrow_source(
             return rows, cols, table if columns is None else None
     rows, cols = _table_to_rows_and_cols(data, columns)
     return rows, cols, data if (columns is None and isinstance(data, ArrowCursor)) else None
+
+
+class SyncDatabricksPipeline(_SyncSQLPipelineBase[SyncDatabricksDriver]):
+    """Synchronous query pipeline batching operations on ``SyncDatabricksDriver``."""
+
+    __slots__ = ()
+
+    _lazy_scope = False
+    _supports_savepoint = False
+    _rollback_on_results_error = False
+    _default_transaction = False
+    _pass_schema_type = True
+
+    _driver: SyncDatabricksDriver
+
+    def __init__(self, driver: SyncDatabricksDriver, *, transaction: bool = False) -> None:
+        """Initialize a pipeline bound to the given Databricks driver."""
+        super().__init__(driver, transaction=transaction)
+
+
+class AsyncDatabricksPipeline(_AsyncSQLPipelineBase[AsyncDatabricksDriver]):
+    """Asynchronous query pipeline batching operations on ``AsyncDatabricksDriver``."""
+
+    __slots__ = ()
+
+    _lazy_scope = False
+    _supports_savepoint = False
+    _rollback_on_results_error = False
+    _default_transaction = False
+    _pass_schema_type = True
+
+    _driver: AsyncDatabricksDriver
+
+    def __init__(self, driver: AsyncDatabricksDriver, *, transaction: bool = False) -> None:
+        """Initialize a pipeline bound to the given Databricks driver."""
+        super().__init__(driver, transaction=transaction)

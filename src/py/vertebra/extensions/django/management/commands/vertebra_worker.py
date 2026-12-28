@@ -6,6 +6,7 @@ import traceback
 from typing import TYPE_CHECKING, Any
 
 from vertebra.di import DIRegistry
+from vertebra.extensions.django.tasks import TaskBackend
 from vertebra.framework.queues.base import TaskDef, TaskLane
 from vertebra.server.lanes import LaneConfig, WorkerRunner
 from vertebra.utils.concurrency import run_async
@@ -109,12 +110,12 @@ class Command(_BaseCommand):
             LaneConfig(
                 queue_name=q,
                 concurrency=max(1, concurrency),
-                lane_kind=_queue_to_lane(q),
+                lane_kind=TaskBackend._resolve_lane(q),
             )
             for q in effective_queues
         ]
         if explicit_queues or set(effective_queues) != {"default"}:
-            target_lanes: list[TaskLane] = list(dict.fromkeys(_queue_to_lane(q) for q in effective_queues))
+            target_lanes: list[TaskLane] = list(dict.fromkeys(TaskBackend._resolve_lane(q) for q in effective_queues))
         else:
             target_lanes = ["cpu", "io", "agent"]
 
@@ -213,15 +214,6 @@ def __getattr__(name: str) -> Any:
         return ensure_module("django.core.management.base", package="django").BaseCommand
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
-
-
-def _queue_to_lane(queue_name: str) -> TaskLane:
-    """Map a Django queue name onto its corresponding Vertebra TaskLane."""
-    if queue_name == "cpu":
-        return "cpu"
-    if queue_name == "agent":
-        return "agent"
-    return "io"
 
 
 def _close_old_db_connections() -> None:

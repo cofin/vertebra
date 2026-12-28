@@ -1,27 +1,25 @@
-"""Vertebra bridge integration for litestar-autowire."""
+"""Vertebra autowire extension and bridge integration for litestar-autowire."""
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
-
-try:
-    from litestar_autowire import AutowireConfig, AutowirePlugin
-except ImportError as exc:
-    raise MissingDependencyError(
-        "litestar-autowire",
-        install_package="litestar-autowire",
-    ) from exc
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from litestar.config.app import AppConfig
+    from litestar_autowire import AutowirePlugin
     from litestar_autowire.integrations import AutowireContext
+
+__all__ = (
+    "AutowireBridgeIntegration",
+    "create_autowire_plugin",
+    "ensure_autowire_before_route_compiler",
+)
 
 
 class AutowireBridgeIntegration:
-    """Autowire integration bridging Vertebra components with deterministic route compilation."""
+    """Autowire integration bridging Vertebra components with route compilation."""
 
     __slots__ = ("_name",)
 
@@ -72,17 +70,17 @@ def create_autowire_plugin(
     discover_controllers: bool = True,
     discover_listeners: bool = True,
     **kwargs: Any,
-) -> AutowirePlugin:
+) -> "AutowirePlugin":
     """Create an AutowirePlugin pre-configured with AutowireBridgeIntegration."""
-    ensure_module("litestar_autowire", package="litestar-autowire")
+    autowire_mod = ensure_module("litestar_autowire", package="litestar-autowire")
     bridge = AutowireBridgeIntegration()
     all_integrations = (bridge, *integrations)
 
-    config = AutowireConfig(
+    config = autowire_mod.AutowireConfig(
         domain_packages=domain_packages,
         integrations=all_integrations,
         discover_controllers=discover_controllers,
         discover_listeners=discover_listeners,
         **kwargs,
     )
-    return AutowirePlugin(config)
+    return cast("AutowirePlugin", autowire_mod.AutowirePlugin(config))

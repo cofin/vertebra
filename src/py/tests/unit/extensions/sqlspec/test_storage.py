@@ -34,7 +34,7 @@ from vertebra.extensions.fastapi.fastpath import CompiledRoute as FastAPICompile
 from vertebra.extensions.fastapi.fastpath import dispatch_handler_direct as dispatch_fastapi_direct
 from vertebra.extensions.flask.fastpath import CompiledRoute as FlaskCompiledRoute
 from vertebra.extensions.flask.fastpath import dispatch_wsgi_direct
-from vertebra.extensions.litestar._direct_plan import execute_direct_signature_plan
+from vertebra.extensions.litestar.fastpath import execute_direct_signature_plan
 from vertebra.extensions.sqlspec.storage import (
     ArrowFlightSerializer,
     ObjectStoreRegistry,

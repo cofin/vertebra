@@ -938,13 +938,13 @@ def test_alchemy_cursor_filter_encryption_and_validation() -> None:
             "JSONResponse",
         ),
         (
-            "vertebra.extensions.starlette.security",
+            "vertebra.extensions.starlette",
             "JWTAuthBackend",
             "starlette.authentication",
             "AuthenticationBackend",
         ),
         (
-            "vertebra.extensions.fastapi.responses",
+            "vertebra.extensions.fastapi",
             "JSONResponse",
             "fastapi.responses",
             "JSONResponse",

@@ -40,6 +40,10 @@ from vertebra.server.realtime.sessions import _REPLY_SEND as REPLY_SEND
 from vertebra.server.realtime.sessions import _REPLY_TOPIC as REPLY_TOPIC
 
 __all__ = (
+    "REPLY_EXPIRY",
+    "REPLY_PUBLISH",
+    "REPLY_SEND",
+    "REPLY_TOPIC",
     "SOCKET_QUEUE_DEPTH",
     "IngressRealtimeApp",
     "IngressRealtimeHarness",

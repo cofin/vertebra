@@ -1,22 +1,13 @@
-"""MySQL and MariaDB synchronous and asynchronous SQLSpec adapter configurations."""
+"""MySQL and MariaDB synchronous and asynchronous SQLSpec adapter configuration, schemas, and contexts."""
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypedDict, cast
 from urllib.parse import parse_qs, urlsplit
 
 from sqlspec.core import StatementConfig
 
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, MySQLConfig, SyncMySQLDriver
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
-from vertebra.extensions.sqlspec.adapters.mysql._typing import (
-    MySQLAsyncConnectionContext,
-    MySQLAsyncSessionContext,
-    MySQLConnectionParams,
-    MySQLDriverFeatures,
-    MySQLPoolParams,
-    MySQLSyncConnectionContext,
-    MySQLSyncSessionContext,
-)
 from vertebra.extensions.sqlspec.adapters.mysql.core import build_connection_config
 from vertebra.extensions.sqlspec.adapters.mysql.driver import MySQLAsyncDriver, MySQLSyncDriver
 from vertebra.extensions.sqlspec.driver import (
@@ -24,7 +15,11 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
+    _AdapterAsyncConnectionContext,
+    _AdapterAsyncSessionContext,
     _AdapterLifecycleMixin,
+    _AdapterSyncConnectionContext,
+    _AdapterSyncSessionContext,
 )
 from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
@@ -32,9 +27,164 @@ from vertebra.typing import ImproperConfigurationError
 if TYPE_CHECKING:
     from vertebra.db.cloud import DatabaseTokenProvider
 
-__all__ = ("MySQLAsyncConfig", "MySQLSyncConfig")
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncMySQLDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncMySQLDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[MySQLSyncDriver]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[MySQLAsyncDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
+
+__all__ = (
+    "MySQLAsyncConfig",
+    "MySQLAsyncConnectionContext",
+    "MySQLAsyncSessionContext",
+    "MySQLConnectionParams",
+    "MySQLDriverFeatures",
+    "MySQLPoolParams",
+    "MySQLSyncConfig",
+    "MySQLSyncConnectionContext",
+    "MySQLSyncSessionContext",
+)
 
 _UNSET: Any = object()
+
+
+class MySQLConnectionParams(TypedDict, total=False):
+    """Typed connection parameters accepted by `MySQLSyncConfig` and `MySQLAsyncConfig`."""
+
+    dsn: NotRequired[str]
+    """MySQL connection DSN string."""
+    url: NotRequired[str]
+    """MySQL connection URL string."""
+    connection_string: NotRequired[str]
+    """Alternative MySQL connection string alias."""
+    host: NotRequired[str]
+    """Database server hostname or address sequence."""
+    port: NotRequired[int]
+    """Database server TCP port or port sequence."""
+    user: NotRequired[str]
+    """Authenticating database username."""
+    password: NotRequired[str]
+    """Password credential for database authentication."""
+    database: NotRequired[str]
+    """Target database name, catalog, or file path."""
+    unix_socket: NotRequired[str | None]
+    """Local Unix domain socket path for transport."""
+    charset: NotRequired[str]
+    """Wire character set encoding name."""
+    ssl: NotRequired[Any]
+    """TLS/SSL configuration mapping or flag."""
+    ssl_mode: NotRequired[str]
+    """TLS verification mode."""
+    ssl_ca: NotRequired[str | None]
+    """Path or PEM bundle for TLS certificate authority validation."""
+    ssl_cert: NotRequired[str | None]
+    """Client TLS certificate path or PEM payload."""
+    ssl_key: NotRequired[str | None]
+    """Client TLS private key path or PEM payload."""
+    tls_profile: NotRequired[str]
+    """TLS profile; only `compatible` is available for MySQL and MariaDB connections."""
+    connect_timeout: NotRequired[float]
+    """TCP connect timeout in seconds."""
+    read_timeout: NotRequired[float]
+    """Socket read timeout in seconds."""
+    write_timeout: NotRequired[float]
+    """Socket write timeout in seconds."""
+    autocommit: NotRequired[bool]
+    """Enable autocommit mode on new connections."""
+    init_command: NotRequired[str | None]
+    """Initial SQL statement executed on connection startup."""
+    cloud_sql_instance: NotRequired[str | None]
+    """Cloud SQL instance connection name (``project:region:instance``)."""
+    cloud_sql_ip_type: NotRequired[str]
+    """Preferred IP type for Cloud SQL Dialer connections."""
+    enable_iam_auth: NotRequired[bool]
+    """Authenticate database connections with cloud IAM tokens."""
+    token_provider: "NotRequired[DatabaseTokenProvider | None]"
+    """Cloud database token provider supplying dynamic IAM passwords."""
+    extra: NotRequired[dict[str, Any]]
+    """Additional backend-specific keyword parameters."""
+
+
+class MySQLPoolParams(MySQLConnectionParams, total=False):
+    """Typed pool and registry-broker parameters extending `MySQLConnectionParams`."""
+
+    min_size: NotRequired[int]
+    """Minimum warm connections retained in the pool."""
+    max_size: NotRequired[int]
+    """Maximum concurrent connections allowed in the pool."""
+    pool_recycle: NotRequired[int]
+    """Maximum connection lifetime in seconds before recycling."""
+    share_pool: NotRequired[bool]
+    """Share connection leases through the Vertebra SHM registry broker."""
+
+
+class MySQLDriverFeatures(TypedDict, total=False):
+    """Typed feature flags and lifecycle callbacks for MySQL/MariaDB SQLSpec adapters."""
+
+    json_serializer: NotRequired[Callable[[Any], str]]
+    """Custom JSON serializer callable for parameter encoding."""
+    json_deserializer: NotRequired[Callable[[str], Any]]
+    """Custom JSON deserializer callable for result decoding."""
+    enable_events: NotRequired[bool]
+    """Enable SQLSpec event channel storage and dispatch."""
+    events_backend: NotRequired[Literal["poll_queue"]]
+    """Event channel backend implementation identifier."""
+    on_connection_create: NotRequired[Callable[[Any], Any]]
+    """Hook invoked with each newly established connection."""
+    reset_session_on_release: NotRequired[bool]
+    """Reset session state automatically when returning a connection."""
+    use_pure_python_driver: NotRequired[bool]
+    """Fallback toggle disabling pure-Rust acceleration."""
+    cloud_sql_instance: NotRequired[str]
+    """Cloud SQL instance connection name (``project:region:instance``)."""
+    enable_iam_auth: NotRequired[bool]
+    """Authenticate database connections with cloud IAM tokens."""
+    connector_retry_count: NotRequired[int]
+    """Maximum retry attempts on transient Cloud SQL dialer errors (defaults to ``3``; ``0`` disables retries)."""
+    connector_retry_delay: NotRequired[float]
+    """Initial backoff delay in seconds before jittered exponential dialer retries (defaults to ``0.5``)."""
+    connector_retry_max_delay: NotRequired[float]
+    """Upper bound in seconds on exponential backoff between dialer retry attempts (defaults to ``5.0``)."""
+    tenant_strategy: NotRequired[Any]
+    """Multi-tenant schema or row isolation strategy."""
+
+
+class MySQLSyncConnectionContext(_SyncConnectionBase):
+    """Synchronous connection context manager acquiring native MySQL drivers/leases and running hooks."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "MySQL"
+    _rollback_sql: ClassVar[str | None] = "ROLLBACK"
+    _reset_sql: ClassVar[str | None] = "RESET CONNECTION"
+
+
+class MySQLAsyncConnectionContext(_AsyncConnectionBase):
+    """Asynchronous connection context manager acquiring native MySQL drivers/leases and running hooks."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "MySQL"
+    _rollback_sql: ClassVar[str | None] = "ROLLBACK"
+    _reset_sql: ClassVar[str | None] = "RESET CONNECTION"
+
+
+class MySQLSyncSessionContext(_SyncSessionBase):
+    """Synchronous session context manager building a fresh `MySQLSyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = MySQLSyncConnectionContext
+    _engine_label: ClassVar[str] = "MySQL"
+
+
+class MySQLAsyncSessionContext(_AsyncSessionBase):
+    """Asynchronous session context manager building a fresh `MySQLAsyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = MySQLAsyncConnectionContext
+    _engine_label: ClassVar[str] = "MySQL"
 
 
 class _MySQLConfigMixin(_AdapterLifecycleMixin):
@@ -62,6 +212,9 @@ class _MySQLConfigMixin(_AdapterLifecycleMixin):
     }
     _DEFAULT_DSN: ClassVar[str] = "mysql://localhost:3306/vertebra"
     _POOL_ONLY_KEYS: ClassVar[frozenset[str]] = frozenset({"pool_recycle", "share_pool"})
+    _RAW_CONN_POOL_KEYS: ClassVar[frozenset[str]] = frozenset({"min_size", "max_size"})
+    _EXTRA_FEATURE_KEYS: ClassVar[frozenset[str]] = frozenset({"use_pure_python_driver"})
+    _URL_ALIAS_FIELDS: ClassVar[tuple[str, ...]] = ("connection_string", "conninfo")
     _ENDPOINT_KEYS: ClassVar[frozenset[str]] = frozenset(
         {"host", "port", "user", "password", "database", "unix_socket", "charset", "ssl_mode"}
     )
@@ -98,18 +251,20 @@ class _MySQLConfigMixin(_AdapterLifecycleMixin):
             kwargs["token_provider"] = token_provider
         if ssl_ca is not _UNSET:
             kwargs["ssl_ca"] = ssl_ca
-        resolved_cfg, resolved_broker, resolved_share_pool, normalized_conn, features = self._prepare_setup(
+        resolved_cfg, resolved_broker, resolved_share_pool, normalized_conn, features, _ = self._prepare_adapter_setup(
             config,
+            build_fn=build_connection_config,
             share_pool=share_pool,
             broker=broker,
             connection_config=connection_config,
             driver_features=driver_features,
             reset_session_on_release=reset_session_on_release,
             kwargs=kwargs,
+            use_retry_resolver=True,
         )
-        self._initialized_conns = InitializedConnections()
-        self._user_connection_hook = features.pop("on_connection_create", None)
-        cast("Any", super()).__init__(
+        if "use_pure_python_driver" in features:
+            features["use_pure_python_driver"] = bool(features["use_pure_python_driver"])
+        self._init_adapter_mixin(
             resolved_cfg,
             bind_key=bind_key,
             broker=resolved_broker,
@@ -125,8 +280,6 @@ class _MySQLConfigMixin(_AdapterLifecycleMixin):
             replicas=replicas,
             is_replica=is_replica,
         )
-        if self._user_connection_hook is not None:
-            self.driver_features["on_connection_create"] = self._user_connection_hook
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this MySQL configuration with non-mutating connection or feature overrides."""
@@ -224,70 +377,6 @@ class _MySQLConfigMixin(_AdapterLifecycleMixin):
             msg = "MySQL replica endpoint must use mysql:// or mariadb://"
             raise ImproperConfigurationError(msg)
         return {"connection_config_overrides": {"url": cleaned}}
-
-    @classmethod
-    def _prepare_setup(
-        cls,
-        config: MySQLConfig | MySQLConnectionParams | str | None,
-        *,
-        share_pool: bool | None,
-        broker: Any,
-        connection_config: MySQLConnectionParams | MySQLPoolParams | Mapping[str, Any] | None,
-        driver_features: MySQLDriverFeatures | Mapping[str, Any] | None,
-        reset_session_on_release: bool | None,
-        kwargs: Mapping[str, Any],
-    ) -> tuple[MySQLConfig, Any, bool, dict[str, Any], dict[str, Any]]:
-        """Normalize MySQL connection parameters, pool options, and driver feature flags."""
-        raw_conn: dict[str, Any] = dict(connection_config) if isinstance(connection_config, Mapping) else {}
-        if isinstance(config, Mapping):
-            raw_conn.update(config)
-        elif isinstance(config, str) and config.strip():
-            raw_conn.setdefault("url", config.strip())
-
-        resolved_share_pool = cls._resolve_share_pool(share_pool, raw_conn)
-
-        features: dict[str, Any] = dict(driver_features) if isinstance(driver_features, Mapping) else {}
-        if reset_session_on_release is not None:
-            features["reset_session_on_release"] = bool(reset_session_on_release)
-
-        filtered_kwargs: dict[str, Any] = {}
-        for key, value in kwargs.items():
-            if key == "reset_session_on_release":
-                features.setdefault("reset_session_on_release", bool(value))
-            elif key == "use_pure_python_driver":
-                features.setdefault("use_pure_python_driver", bool(value))
-            elif key in cls._POOL_ONLY_KEYS or key in {"min_size", "max_size"}:
-                raw_conn[key] = value
-            else:
-                filtered_kwargs[key] = value
-                raw_conn[key] = value
-
-        build_conn = {k: v for k, v in raw_conn.items() if k not in cls._POOL_ONLY_KEYS}
-        build_overrides = {k: v for k, v in filtered_kwargs.items() if k not in cls._POOL_ONLY_KEYS}
-        cls._normalize_url_aliases(build_conn)
-        cls._normalize_url_aliases(build_overrides)
-
-        explicit_cfg = config if isinstance(config, MySQLConfig) else None
-        resolved_cfg, resolved_broker = cls._resolve_retry_engine_config(
-            explicit_cfg,
-            config_cls=MySQLConfig,
-            default_dsn=cls._DEFAULT_DSN,
-            build_fn=build_connection_config,
-            share_pool=resolved_share_pool,
-            broker=broker,
-            connection_config=build_conn,
-            driver_features=features,
-            kwargs=build_overrides,
-        )
-        return resolved_cfg, resolved_broker, resolved_share_pool, raw_conn, features
-
-    @staticmethod
-    def _normalize_url_aliases(source: dict[str, Any]) -> None:
-        """Normalize `connection_string` / `conninfo` aliases onto `url` for `build_connection_config`."""
-        for alias in ("connection_string", "conninfo"):
-            alias_val = source.pop(alias, None)
-            if isinstance(alias_val, str) and alias_val.strip() and "url" not in source and "dsn" not in source:
-                source["url"] = alias_val
 
     @staticmethod
     def _inherited_endpoint_fields(driver_config: MySQLConfig) -> dict[str, Any]:

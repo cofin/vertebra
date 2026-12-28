@@ -1,21 +1,12 @@
-"""SQL Server (MSSQL) synchronous and asynchronous SQLSpec adapter configurations."""
+"""SQL Server (MSSQL) synchronous and asynchronous SQLSpec adapter configuration, schemas, and contexts."""
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypedDict, cast
 
 from sqlspec.core import StatementConfig
 
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, MSSQLConfig, SyncMSSQLDriver
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
-from vertebra.extensions.sqlspec.adapters.mssql._typing import (
-    MSSQLAsyncConnectionContext,
-    MSSQLAsyncSessionContext,
-    MSSQLConnectionParams,
-    MSSQLDriverFeatures,
-    MSSQLPoolParams,
-    MSSQLSyncConnectionContext,
-    MSSQLSyncSessionContext,
-)
 from vertebra.extensions.sqlspec.adapters.mssql.core import build_connection_config
 from vertebra.extensions.sqlspec.adapters.mssql.driver import MSSQLAsyncDriver, MSSQLSyncDriver
 from vertebra.extensions.sqlspec.driver import (
@@ -23,12 +14,235 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
+    _AdapterAsyncConnectionContext,
+    _AdapterAsyncSessionContext,
     _AdapterLifecycleMixin,
+    _AdapterSyncConnectionContext,
+    _AdapterSyncSessionContext,
 )
-from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 
-__all__ = ("MSSQLAsyncConfig", "MSSQLSyncConfig")
+if TYPE_CHECKING:
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncMSSQLDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncMSSQLDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[MSSQLSyncDriver]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[MSSQLAsyncDriver]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
+
+__all__ = (
+    "MSSQLAsyncConfig",
+    "MSSQLAsyncConnectionContext",
+    "MSSQLAsyncSessionContext",
+    "MSSQLConnectionParams",
+    "MSSQLDriverFeatures",
+    "MSSQLPoolParams",
+    "MSSQLSyncConfig",
+    "MSSQLSyncConnectionContext",
+    "MSSQLSyncSessionContext",
+)
+
+
+class MSSQLConnectionParams(TypedDict, total=False):
+    """Typed connection parameters accepted by `MSSQLSyncConfig` and `MSSQLAsyncConfig`."""
+
+    dsn: NotRequired[str]
+    """MSSQL connection DSN string."""
+    url: NotRequired[str]
+    """MSSQL connection URL string."""
+    connection_string: NotRequired[str]
+    """Alternative MSSQL connection string alias."""
+    driver: NotRequired[str]
+    """Driver backend identifier."""
+    host: NotRequired[str]
+    """Database server hostname or address sequence."""
+    server: NotRequired[str]
+    """Database server host or instance name."""
+    address: NotRequired[str]
+    """Network address override for server connection."""
+    addr: NotRequired[str]
+    """Short alias for server network address."""
+    port: NotRequired[int]
+    """Database server TCP port or port sequence."""
+    database: NotRequired[str]
+    """Target database name, catalog, or file path."""
+    db: NotRequired[str]
+    """Alternative database name alias."""
+    user: NotRequired[str]
+    """Authenticating database username."""
+    uid: NotRequired[str]
+    """ODBC/TDS username alias."""
+    username: NotRequired[str]
+    """Alternative database username alias."""
+    password: NotRequired[str]
+    """Password credential for database authentication."""
+    pwd: NotRequired[str]
+    """Alternative password credential alias."""
+    encrypt: NotRequired[bool | str]
+    """Enable transport encryption on the TDS connection."""
+    encryption: NotRequired[str]
+    """Transport encryption mode string."""
+    trust_server_certificate: NotRequired[bool | str]
+    """Accept server TLS certificates without CA verification."""
+    trust: NotRequired[bool | str]
+    """Alias for ``trust_server_certificate``."""
+    tls_profile: NotRequired[str]
+    """TLS profile (`compatible` or `strict`); `strict` needs ``encryption="strict"``."""
+    ca_pem: NotRequired[bytes | str | None]
+    """Custom root CA certificate bundle in PEM format (`bytes` or UTF-8 `str`)."""
+    server_name: NotRequired[str | None]
+    """TLS SNI server name override."""
+    hostname_in_certificate: NotRequired[str]
+    """Expected hostname inside server TLS certificate."""
+    hostnameincertificate: NotRequired[str]
+    """Case-insensitive alias for ``hostname_in_certificate``."""
+    application_name: NotRequired[str]
+    """Client application identifier reported on connect."""
+    appname: NotRequired[str]
+    """Short alias for ``application_name``."""
+    application_intent: NotRequired[str]
+    """Read-write or read-only workload routing intent."""
+    applicationintent: NotRequired[str]
+    """Case-insensitive alias for ``application_intent``."""
+    read_only_intent: NotRequired[bool]
+    """Route connection attempts toward read-only replicas."""
+    timeout: NotRequired[float | int]
+    """Connection or lock acquisition timeout in seconds."""
+    connect_timeout: NotRequired[float | int]
+    """TCP connect timeout in seconds."""
+    login_timeout: NotRequired[float | int]
+    """Authentication handshake timeout in seconds."""
+    connection_timeout: NotRequired[float | int]
+    """Connection acquisition timeout in seconds."""
+    connect_timeout_ms: NotRequired[int]
+    """Connection establishment timeout in milliseconds."""
+    command_timeout: NotRequired[float | int]
+    """Default statement execution timeout in seconds."""
+    query_timeout_ms: NotRequired[int]
+    """Default query execution timeout in milliseconds."""
+    cloud_sql_instance: NotRequired[str | None]
+    """Cloud SQL instance connection name (``project:region:instance``)."""
+    cloudsql_ip_type: NotRequired[str]
+    """Preferred IP type alias for Cloud SQL Dialer connections."""
+    cloudsql_auth_type: NotRequired[str]
+    """Authentication mode for Cloud SQL Dialer connections."""
+    cloudsql_proxy_addr: NotRequired[str | None]
+    """Override address for Cloud SQL proxy endpoint."""
+    token_provider: NotRequired[Any]
+    """Callable or provider supplying OAuth/Entra access tokens."""
+    aad_token: NotRequired[str | None]
+    """Static Microsoft Entra ID bearer token for TDS `FEDAUTH` authentication."""
+    tenant_id: NotRequired[str | None]
+    """Microsoft Entra ID tenant identifier (GUID or domain)."""
+    client_id: NotRequired[str | None]
+    """Microsoft Entra ID application or user-assigned managed identity client ID."""
+    client_secret: NotRequired[str | None]
+    """Microsoft Entra ID client secret for service principal authentication."""
+    federated_token_file: NotRequired[str | None]
+    """Path to projected OIDC token file for Azure Workload Identity."""
+    authority_host: NotRequired[str | None]
+    """Azure Entra authority host URL override."""
+    scope: NotRequired[str | None]
+    """OAuth scope override for Azure Entra token acquisition."""
+    token_endpoint: NotRequired[str | None]
+    """Explicit OAuth2 token endpoint URL override."""
+    imds_endpoint: NotRequired[str | None]
+    """Azure Instance Metadata Service (IMDS) token endpoint URL override."""
+    authentication: NotRequired[str | None]
+    """ODBC/TDS authentication mode string (non-ROPC Entra modes or ``SqlPassword``)."""
+    fedauth: NotRequired[str | None]
+    """TDS ``FEDAUTH`` authentication mode string."""
+    extra: NotRequired[dict[str, Any]]
+    """Additional backend-specific keyword parameters."""
+
+
+class MSSQLPoolParams(MSSQLConnectionParams, total=False):
+    """Typed pool and registry-broker parameters extending `MSSQLConnectionParams`."""
+
+    min_size: NotRequired[int]
+    """Minimum warm connections retained in the pool."""
+    max_size: NotRequired[int]
+    """Maximum concurrent connections allowed in the pool."""
+    pool_min_size: NotRequired[int]
+    """Alias for minimum warm pool connections."""
+    pool_max_size: NotRequired[int]
+    """Alias for maximum pool connections."""
+    share_pool: NotRequired[bool]
+    """Share connection leases through the Vertebra SHM registry broker."""
+    statement_cache_size: NotRequired[int]
+    """Maximum cached prepared statements per connection."""
+
+
+class MSSQLDriverFeatures(TypedDict, total=False):
+    """Typed feature flags and lifecycle callbacks for SQL Server SQLSpec adapters."""
+
+    json_serializer: NotRequired[Callable[[Any], str]]
+    """Custom JSON serializer callable for parameter encoding."""
+    json_deserializer: NotRequired[Callable[[str], Any]]
+    """Custom JSON deserializer callable for result decoding."""
+    enable_events: NotRequired[bool]
+    """Enable SQLSpec event channel storage and dispatch."""
+    events_backend: NotRequired[Literal["poll_queue"]]
+    """Event channel backend implementation identifier."""
+    on_connection_create: NotRequired[Callable[[Any], Any]]
+    """Hook invoked with each newly established connection."""
+    reset_session_on_release: NotRequired[bool]
+    """Reset session state automatically when returning a connection."""
+    cloud_sql_instance: NotRequired[str]
+    """Cloud SQL instance connection name (``project:region:instance``)."""
+    cloudsql_ip_type: NotRequired[str]
+    """Preferred IP type alias for Cloud SQL Dialer connections."""
+    cloudsql_auth_type: NotRequired[str]
+    """Authentication mode for Cloud SQL Dialer connections."""
+    enable_iam_auth: NotRequired[bool]
+    """Authenticate database connections with cloud IAM tokens."""
+    connector_retry_count: NotRequired[int]
+    """Maximum retry attempts on transient Cloud SQL dialer errors (defaults to ``3``; ``0`` disables retries)."""
+    connector_retry_delay: NotRequired[float]
+    """Initial backoff delay in seconds before jittered exponential dialer retries (defaults to ``0.5``)."""
+    connector_retry_max_delay: NotRequired[float]
+    """Upper bound in seconds on exponential backoff between dialer retry attempts (defaults to ``5.0``)."""
+    tenant_strategy: NotRequired[Any]
+    """Multi-tenant schema or row isolation strategy."""
+
+
+class MSSQLSyncConnectionContext(_SyncConnectionBase):
+    """Synchronous connection context manager acquiring native MSSQL drivers/leases and running hooks."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "MSSQL"
+    _rollback_sql: ClassVar[str | None] = "ROLLBACK TRANSACTION"
+    _reset_sql: ClassVar[str | None] = "EXEC sp_reset_connection"
+    _check_closed_on_cleanup: ClassVar[bool] = True
+
+
+class MSSQLAsyncConnectionContext(_AsyncConnectionBase):
+    """Asynchronous connection context manager acquiring native MSSQL drivers/leases and running hooks."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "MSSQL"
+    _rollback_sql: ClassVar[str | None] = "ROLLBACK TRANSACTION"
+    _reset_sql: ClassVar[str | None] = "EXEC sp_reset_connection"
+    _check_closed_on_cleanup: ClassVar[bool] = True
+
+
+class MSSQLSyncSessionContext(_SyncSessionBase):
+    """Synchronous session context manager building a fresh `MSSQLSyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = MSSQLSyncConnectionContext
+    _engine_label: ClassVar[str] = "MSSQL"
+
+
+class MSSQLAsyncSessionContext(_AsyncSessionBase):
+    """Asynchronous session context manager building a fresh `MSSQLAsyncDriver` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = MSSQLAsyncConnectionContext
+    _engine_label: ClassVar[str] = "MSSQL"
 
 
 class _MSSQLConfigMixin(_AdapterLifecycleMixin):
@@ -56,6 +270,13 @@ class _MSSQLConfigMixin(_AdapterLifecycleMixin):
     }
     _DEFAULT_DSN: ClassVar[str] = "mssql://127.0.0.1:1433/master"
     _POOL_ONLY_KEYS: ClassVar[frozenset[str]] = frozenset({"share_pool", "min_size", "max_size"})
+    _STRIP_SETUP_KEYS: ClassVar[tuple[str, ...]] = ("driver",)
+    _POOL_KEY_ALIASES: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("min_size", "pool_min_size"),
+        ("max_size", "pool_max_size"),
+    )
+    _ODBC_ENABLED: ClassVar[bool] = True
+    _RETRY_FEATURES_OVERRIDE_CONNECTION: ClassVar[bool] = True
     _ENDPOINT_KEYS: ClassVar[frozenset[str]] = frozenset(
         {
             "addr",
@@ -134,18 +355,18 @@ class _MSSQLConfigMixin(_AdapterLifecycleMixin):
         **kwargs: Any,
     ) -> None:
         """Initialize SQL Server SQLSpec configuration supporting URLs, ODBC strings, and replicas."""
-        resolved_cfg, resolved_broker, resolved_share_pool, normalized_conn, features = self._prepare_setup(
+        resolved_cfg, resolved_broker, resolved_share_pool, normalized_conn, features, _ = self._prepare_adapter_setup(
             config,
+            build_fn=build_connection_config,
             share_pool=share_pool,
             broker=broker,
             connection_config=connection_config,
             driver_features=driver_features,
             reset_session_on_release=reset_session_on_release,
             kwargs=kwargs,
+            use_retry_resolver=True,
         )
-        self._initialized_conns = InitializedConnections()
-        self._user_connection_hook = features.pop("on_connection_create", None)
-        cast("Any", super()).__init__(
+        self._init_adapter_mixin(
             resolved_cfg,
             bind_key=bind_key,
             broker=resolved_broker,
@@ -161,60 +382,15 @@ class _MSSQLConfigMixin(_AdapterLifecycleMixin):
             replicas=replicas,
             is_replica=is_replica,
         )
-        if self._user_connection_hook is not None:
-            self.driver_features["on_connection_create"] = self._user_connection_hook
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this SQL Server configuration with non-mutating connection or feature overrides."""
-        merged_features = self._merge_derived_features(self, overrides)
-        feature_overrides = overrides.get("driver_features_overrides")
-
-        merged_conn: dict[str, Any] = dict(self.connection_config)
-        override_conn = overrides.get("connection_config")
-        if isinstance(override_conn, Mapping):
-            merged_conn.update(override_conn)
-
-        conn_overrides = overrides.get("connection_config_overrides")
-        extra_conn_updates: dict[str, Any] = dict(conn_overrides) if isinstance(conn_overrides, Mapping) else {}
-        for key, value in overrides.items():
-            if key in self._DERIVE_META_KEYS:
-                continue
-            if key in self.driver_features:
-                merged_features[key] = value
-            else:
-                extra_conn_updates[key] = value
-
-        if extract_url_alias(extra_conn_updates, self._URL_ALIAS_KEYS) is not None:
-            for alias in self._URL_ALIAS_KEYS:
-                merged_conn.pop(alias, None)
-            for endpoint_key in self._ENDPOINT_KEYS:
-                if endpoint_key not in extra_conn_updates:
-                    merged_conn.pop(endpoint_key, None)
-        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
-            for alias in self._URL_ALIAS_KEYS:
-                merged_conn.pop(alias, None)
-            base_cfg = self.driver_config
-            for field_key in self._INHERITED_ENDPOINT_FIELDS:
-                if field_key not in merged_conn and field_key not in extra_conn_updates:
-                    base_val = getattr(base_cfg, field_key, None)
-                    if base_val is not None:
-                        merged_conn[field_key] = base_val
-        merged_conn.update(extra_conn_updates)
-        self._reconcile_derived_retry_keys(
-            self,
-            merged_conn,
-            explicit_conn=extra_conn_updates,
-            merged_features=merged_features,
-            feature_overrides=feature_overrides,
-        )
-
         return cast(
             "Self",
-            self._clone_derived_adapter(
-                self,
+            self._derive_url_pool(
                 overrides,
-                connection_config=merged_conn,
-                driver_features=merged_features,
+                always_inherit_endpoint=False,
+                reconcile_retry=True,
             ),
         )
 
@@ -241,98 +417,6 @@ class _MSSQLConfigMixin(_AdapterLifecycleMixin):
             msg = "MSSQL replica endpoint must use mssql://, sqlserver://, or an ODBC connection string"
             raise ImproperConfigurationError(msg)
         return {"connection_config_overrides": {"url": cleaned}}
-
-    @classmethod
-    def _prepare_setup(
-        cls,
-        config: MSSQLConfig | MSSQLConnectionParams | str | None,
-        *,
-        share_pool: bool | None,
-        broker: Any,
-        connection_config: MSSQLConnectionParams | MSSQLPoolParams | Mapping[str, Any] | None,
-        driver_features: MSSQLDriverFeatures | Mapping[str, Any] | None,
-        reset_session_on_release: bool | None,
-        kwargs: Mapping[str, Any],
-    ) -> tuple[MSSQLConfig, Any, bool, dict[str, Any], dict[str, Any]]:
-        """Normalize SQL Server connection parameters, pool options, and driver feature flags."""
-        raw_conn: dict[str, Any] = dict(connection_config) if isinstance(connection_config, Mapping) else {}
-        if isinstance(config, Mapping):
-            raw_conn.update(config)
-        elif isinstance(config, str) and config.strip():
-            stripped = config.strip()
-            if cls._is_odbc_connection_string(stripped):
-                raw_conn.setdefault("connection_string", stripped)
-            else:
-                raw_conn.setdefault("url", stripped)
-
-        resolved_share_pool = cls._resolve_share_pool(share_pool, raw_conn)
-
-        features: dict[str, Any] = dict(driver_features) if isinstance(driver_features, Mapping) else {}
-        if reset_session_on_release is not None:
-            features["reset_session_on_release"] = bool(reset_session_on_release)
-
-        filtered_kwargs: dict[str, Any] = {}
-        for key, value in kwargs.items():
-            if key == "reset_session_on_release":
-                features.setdefault("reset_session_on_release", bool(value))
-            elif key in cls._POOL_ONLY_KEYS:
-                raw_conn[key] = value
-            else:
-                filtered_kwargs[key] = value
-                raw_conn[key] = value
-
-        build_conn = {k: v for k, v in raw_conn.items() if k not in cls._POOL_ONLY_KEYS}
-        build_overrides = {k: v for k, v in filtered_kwargs.items() if k not in cls._POOL_ONLY_KEYS}
-        if "min_size" in raw_conn and "pool_min_size" not in build_conn:
-            build_conn["pool_min_size"] = int(raw_conn["min_size"])
-        if "max_size" in raw_conn and "pool_max_size" not in build_conn:
-            build_conn["pool_max_size"] = int(raw_conn["max_size"])
-        build_conn.pop("driver", None)
-        build_overrides.pop("driver", None)
-        cls._normalize_url_aliases(build_conn)
-        cls._normalize_url_aliases(build_overrides)
-
-        explicit_cfg = config if isinstance(config, MSSQLConfig) else None
-        resolved_cfg, resolved_broker = cls._resolve_retry_engine_config(
-            explicit_cfg,
-            config_cls=MSSQLConfig,
-            default_dsn=cls._DEFAULT_DSN,
-            build_fn=build_connection_config,
-            share_pool=resolved_share_pool,
-            broker=broker,
-            connection_config=build_conn,
-            driver_features=features,
-            kwargs=build_overrides,
-            retry_features_override_connection=True,
-        )
-        return resolved_cfg, resolved_broker, resolved_share_pool, raw_conn, features
-
-    @staticmethod
-    def _is_odbc_connection_string(value: str) -> bool:
-        """Return whether `value` looks like a semicolon-delimited ODBC connection string."""
-        stripped = value.strip()
-        return ";" in stripped and "=" in stripped and "://" not in stripped
-
-    @classmethod
-    def _normalize_url_aliases(cls, source: dict[str, Any]) -> None:
-        """Normalize `conninfo` and URL-formatted `connection_string` onto `url` while preserving ODBC strings."""
-        conninfo_val = source.pop("conninfo", None)
-        if isinstance(conninfo_val, str) and conninfo_val.strip() and "url" not in source and "dsn" not in source:
-            if cls._is_odbc_connection_string(conninfo_val):
-                source.setdefault("connection_string", conninfo_val.strip())
-            else:
-                source["url"] = conninfo_val.strip()
-
-        conn_str = source.get("connection_string")
-        if (
-            isinstance(conn_str, str)
-            and conn_str.strip()
-            and not cls._is_odbc_connection_string(conn_str)
-            and "://" in conn_str
-            and "url" not in source
-            and "dsn" not in source
-        ):
-            source["url"] = source.pop("connection_string").strip()
 
 
 class MSSQLSyncConfig(
