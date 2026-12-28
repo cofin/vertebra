@@ -361,6 +361,9 @@ impl BlockingLane {
                     st.parked = st.parked.saturating_sub(1);
                     st.notified = st.notified.saturating_sub(1).min(st.parked);
                     if timeout.timed_out() && st.queue.is_empty() {
+                        if is_burst && wait < self.idle_timeout && st.threads <= self.max_threads {
+                            continue;
+                        }
                         st.threads = st.threads.saturating_sub(1);
                         break None;
                     }
@@ -429,7 +432,7 @@ mod tests {
     use std::sync::{Arc, Barrier, mpsc};
     use std::time::{Duration, Instant};
 
-    use super::BlockingLane;
+    use super::{BURST_IDLE_TIMEOUT, BlockingLane};
 
     #[test]
     fn executes_concurrent_jobs_and_respects_max_threads() {
@@ -635,7 +638,8 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(lane.state.lock().unwrap().threads <= 2);
+        std::thread::sleep(BURST_IDLE_TIMEOUT * 2);
+        assert_eq!(lane.state.lock().unwrap().threads, 2);
         lane.shutdown();
     }
 

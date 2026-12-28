@@ -1310,17 +1310,34 @@ impl TaskAwaitable {
             let mut st = this.core.state.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut st.callbacks)
         };
-        let before = taken.len();
-        let mut kept = Vec::with_capacity(before);
+        if taken.is_empty() {
+            return Ok(0);
+        }
+        let mut kept = Vec::with_capacity(taken.len());
+        let mut removed = 0usize;
         let mut iter = taken.into_iter();
         while let Some((cb, ctx)) = iter.next() {
             match cb.bind(py).eq(callback) {
-                Ok(true) => {}
+                Ok(true) => {
+                    let is_done = this
+                        .core
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .outcome
+                        .is_some();
+                    if is_done {
+                        kept.push((cb, ctx));
+                        kept.extend(iter);
+                        break;
+                    }
+                    removed += 1;
+                }
                 Ok(false) => kept.push((cb, ctx)),
                 Err(err) => {
                     kept.push((cb, ctx));
                     kept.extend(iter);
-                    let to_schedule = {
+                    let (to_schedule, dropped_owner) = {
                         let mut st = this.core.state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.outcome.is_none() {
                             kept.append(&mut st.callbacks);
@@ -1328,21 +1345,25 @@ impl TaskAwaitable {
                                 st.owner = Some(slf.clone().unbind());
                             }
                             st.callbacks = kept;
-                            None
+                            (None, None)
                         } else {
-                            Some(kept)
+                            (Some(kept), st.owner.take())
                         }
                     };
+                    drop(dropped_owner);
                     if let Some(pending) = to_schedule {
                         for (p_cb, p_ctx) in pending {
-                            let _ = this.core.schedule_callback(py, slf.as_any(), p_cb, p_ctx);
+                            if let Err(sched_err) =
+                                this.core.schedule_callback(py, slf.as_any(), p_cb, p_ctx)
+                            {
+                                sched_err.write_unraisable(py, Some(slf.as_any()));
+                            }
                         }
                     }
                     return Err(err);
                 }
             }
         }
-        let removed = before - kept.len();
         let (to_schedule, dropped_owner) = {
             let mut st = this.core.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.outcome.is_none() {
@@ -1363,8 +1384,18 @@ impl TaskAwaitable {
         };
         drop(dropped_owner);
         if let Some(pending) = to_schedule {
+            let mut first_err: Option<PyErr> = None;
             for (p_cb, p_ctx) in pending {
-                this.core.schedule_callback(py, slf.as_any(), p_cb, p_ctx)?;
+                if let Err(sched_err) = this.core.schedule_callback(py, slf.as_any(), p_cb, p_ctx) {
+                    if first_err.is_none() {
+                        first_err = Some(sched_err);
+                    } else {
+                        sched_err.write_unraisable(py, Some(slf.as_any()));
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
         Ok(removed)
@@ -1824,7 +1855,8 @@ mod tests {
     use pyo3::types::{PyCFunction, PyDict, PyModule, PyTuple};
 
     use super::{
-        block_on_runtime, ensure_completion_ring, ready_err, ready_ok, spawn_blocking_completion,
+        ManualTaskCompletion, block_on_runtime, create_manual_task_awaitable,
+        ensure_completion_ring, ready_err, ready_ok, spawn_blocking_completion,
         spawn_blocking_completion_with_cancel, spawn_rust_task_with_attr,
         spawn_rust_task_with_attr_and_cancel, spawn_rust_task_with_attr_and_future,
     };
@@ -2270,6 +2302,86 @@ asyncio.run(asyncio.wait_for(main(), 5))
             ))
             .unwrap();
             py.run(&script, Some(&globals), None).unwrap();
+        });
+    }
+
+    #[test]
+    fn remove_done_callback_reentrant_cancel_preserves_callbacks() {
+        Python::initialize();
+        Python::attach(|py| {
+            let completions: Arc<Mutex<Vec<ManualTaskCompletion>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let completions_ref = Arc::clone(&completions);
+            let make_aw =
+                PyCFunction::new_closure(py, None, None, move |args: &Bound<'_, PyTuple>, _| {
+                    let loop_obj = args.get_item(0)?;
+                    let (aw, comp) = create_manual_task_awaitable(args.py(), &loop_obj, || {})?;
+                    completions_ref.lock().unwrap().push(comp);
+                    Ok::<_, PyErr>(aw.unbind())
+                })
+                .unwrap();
+
+            let globals = PyDict::new(py);
+            globals.set_item("make_aw", make_aw).unwrap();
+            let script = CString::new(concat!(
+                "import asyncio, sys\n",
+                "async def run_all():\n",
+                "    loop = asyncio.get_running_loop()\n",
+                "    sentinel = object()\n",
+                "    aw = make_aw(loop)\n",
+                "    called = []\n",
+                "    class MatchBefore:\n",
+                "        def __call__(self, _f): called.append('c0')\n",
+                "        def __eq__(self, other): return other is sentinel\n",
+                "    class CancelAndMatch:\n",
+                "        def __call__(self, _f): called.append('c1')\n",
+                "        def __eq__(self, other):\n",
+                "            assert aw.cancel() is True\n",
+                "            return other is sentinel\n",
+                "    aw.add_done_callback(MatchBefore())\n",
+                "    aw.add_done_callback(CancelAndMatch())\n",
+                "    aw.add_done_callback(lambda _f: called.append('c2'))\n",
+                "    assert aw.remove_done_callback(sentinel) == 1\n",
+                "    await asyncio.sleep(0)\n",
+                "    assert called == ['c1', 'c2'], called\n",
+                "    aw_err = make_aw(loop)\n",
+                "    unraisable = []\n",
+                "    prev_hook = sys.unraisablehook\n",
+                "    sys.unraisablehook = lambda a: unraisable.append(a.exc_value)\n",
+                "    orig_call_soon = loop.call_soon\n",
+                "    calls = [0]\n",
+                "    def flaky(*a, **kw):\n",
+                "        calls[0] += 1\n",
+                "        if calls[0] == 1:\n",
+                "            raise RuntimeError('sched-err')\n",
+                "        return orig_call_soon(*a, **kw)\n",
+                "    err_called = []\n",
+                "    class CancelAndRaise:\n",
+                "        def __call__(self, _f): err_called.append('c1')\n",
+                "        def __eq__(self, _other):\n",
+                "            aw_err.cancel()\n",
+                "            raise ValueError('eq-err')\n",
+                "    aw_err.add_done_callback(CancelAndRaise())\n",
+                "    aw_err.add_done_callback(lambda _f: err_called.append('c2'))\n",
+                "    loop.call_soon = flaky\n",
+                "    try:\n",
+                "        try:\n",
+                "            aw_err.remove_done_callback(sentinel)\n",
+                "        except ValueError as exc:\n",
+                "            assert str(exc) == 'eq-err'\n",
+                "        else:\n",
+                "            raise AssertionError('expected ValueError')\n",
+                "    finally:\n",
+                "        loop.call_soon = orig_call_soon\n",
+                "        sys.unraisablehook = prev_hook\n",
+                "    await asyncio.sleep(0)\n",
+                "    assert any(isinstance(e, RuntimeError) and str(e) == 'sched-err' for e in unraisable), unraisable\n",
+                "    assert err_called == ['c2'], err_called\n",
+                "asyncio.run(run_all())\n",
+            ))
+            .unwrap();
+            py.run(&script, Some(&globals), None).unwrap();
+            completions.lock().unwrap().clear();
         });
     }
 

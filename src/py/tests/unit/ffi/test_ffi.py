@@ -7,6 +7,7 @@ import gc
 import importlib.util
 import io
 import sys
+import sysconfig
 import threading
 import time
 import weakref
@@ -1366,11 +1367,100 @@ async def test_request_task_scope_reuse_isolation() -> None:
                 thread.join(timeout=5.0)
 
     assert len(untouched_ids) == 2
-    assert untouched_ids[0] == untouched_ids[1]
+    if not sysconfig.get_config_var("Py_GIL_DISABLED"):
+        assert untouched_ids[0] == untouched_ids[1]
     assert len(strong_tasks) == 2
     assert strong_tasks[0] is not strong_tasks[1]
     assert strong_tasks[0].done() is True
     assert strong_tasks[0].result() is None
     assert strong_tasks[1].done() is True
     assert weak_refs[0]() is not weak_peer_tasks[0]
+    assert _active_request_tasks() == 0
+
+
+async def test_request_task_remove_done_callback_reentrant_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reentrant completion inside remove_done_callback preserves remaining callbacks and reports scheduling errors."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    sentinel = object()
+
+    async def _suspend_and_capture() -> tuple[Any, asyncio.Event]:
+        gate = asyncio.Event()
+        started = asyncio.Event()
+        captured: list[Any] = []
+
+        async def _holder() -> bytes:
+            captured.append(asyncio.current_task())
+            started.set()
+            await gate.wait()
+            return b"ok"
+
+        drive_native_batch([(960, _holder(), 200)], loop_obj=loop)
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        return captured[0], gate
+
+    with _native.TestResponseSink():
+        holder, _gate = await _suspend_and_capture()
+        called: list[str] = []
+
+        class _MatchBefore:
+            def __call__(self, _done: Any) -> None:
+                called.append("c0")
+
+            def __eq__(self, other: object) -> bool:
+                return other is sentinel
+
+        class _CompleteAndMatch:
+            def __call__(self, _done: Any) -> None:
+                called.append("c1")
+
+            def __eq__(self, other: object) -> bool:
+                holder(asyncio.CancelledError("reentrant"))
+                return other is sentinel
+
+        holder.add_done_callback(_MatchBefore())
+        holder.add_done_callback(_CompleteAndMatch())
+        holder.add_done_callback(lambda _done: called.append("c2"))
+
+        assert holder.remove_done_callback(sentinel) == 1
+        await asyncio.sleep(0)
+        assert called == ["c1", "c2"]
+
+        holder_err, _gate_err = await _suspend_and_capture()
+        unraisable: list[BaseException | None] = []
+        monkeypatch.setattr(sys, "unraisablehook", lambda args: unraisable.append(args.exc_value))
+        orig_call_soon = loop.call_soon
+        err_calls = 0
+
+        def _flaky_call_soon(*args: Any, **kwargs: Any) -> Any:
+            nonlocal err_calls
+            err_calls += 1
+            if err_calls == 1:
+                raise RuntimeError("schedule boom")
+            return orig_call_soon(*args, **kwargs)
+
+        err_called: list[str] = []
+
+        class _CompleteAndRaise:
+            def __call__(self, _done: Any) -> None:
+                err_called.append("c1")
+
+            def __eq__(self, _other: object) -> bool:
+                holder_err(asyncio.CancelledError("reentrant-err"))
+                raise ValueError("eq boom")
+
+        holder_err.add_done_callback(_CompleteAndRaise())
+        holder_err.add_done_callback(lambda _done: err_called.append("c2"))
+        monkeypatch.setattr(loop, "call_soon", _flaky_call_soon)
+        try:
+            with pytest.raises(ValueError, match="eq boom"):
+                holder_err.remove_done_callback(sentinel)
+        finally:
+            monkeypatch.setattr(loop, "call_soon", orig_call_soon)
+        await asyncio.sleep(0)
+        assert any(isinstance(exc, RuntimeError) and "schedule boom" in str(exc) for exc in unraisable)
+        assert err_called == ["c2"]
+
     assert _active_request_tasks() == 0

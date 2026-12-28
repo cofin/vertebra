@@ -489,7 +489,7 @@ pub(crate) mod closed_streams {
         }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum InlineCreditOutcome {
         Accepted,
         Closed,
@@ -552,6 +552,17 @@ pub(crate) mod closed_streams {
         drop(removed);
     }
 
+    /// Drop any live flow-control entry for `request_id` while keeping its closed tombstone.
+    pub(crate) fn forget_entry_keeping_closed_with_py(_py: Python<'_>, request_id: u64) {
+        let removed = {
+            let mut st = state_lock();
+            let entry = st.entries.remove(&request_id);
+            st.record_early_closed(request_id);
+            entry
+        };
+        drop(removed);
+    }
+
     /// Whether a close notice for `request_id` has been received (SHM mode).
     pub(crate) fn reported_closed(request_id: u64) -> bool {
         if SHM_TRANSPORT.get().is_none() {
@@ -582,6 +593,44 @@ pub(crate) mod closed_streams {
             bridge.submit_stream_frame(probe),
             Ok(StreamDelivery::Closed) | Err(_)
         )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn forget_entry_keeping_closed_preserves_tombstone_and_drops_entry() {
+            Python::initialize();
+            let request_id = u64::MAX - 42;
+            {
+                let mut st = state_lock();
+                st.early_closed.remove(&request_id);
+                st.entries.insert(
+                    request_id,
+                    FlowEntry {
+                        credits: 4,
+                        closed: true,
+                        waiters: Vec::new(),
+                        disconnect_cbs: Vec::new(),
+                    },
+                );
+            }
+            Python::attach(|py| {
+                forget_entry_keeping_closed_with_py(py, request_id);
+                {
+                    let st = state_lock();
+                    assert!(!st.entries.contains_key(&request_id));
+                    assert!(st.early_closed.contains(&request_id));
+                }
+                assert_eq!(
+                    try_consume_credit_inline(request_id, true),
+                    InlineCreditOutcome::Closed
+                );
+                assert!(!state_lock().entries.contains_key(&request_id));
+                forget_stream_with_py(py, request_id);
+            });
+        }
     }
 }
 
@@ -933,7 +982,7 @@ pub(super) fn submit_shm_stream_frames(
         };
         match credit {
             closed_streams::InlineCreditOutcome::Closed => {
-                closed_streams::forget_stream_with_py(py, request_id);
+                closed_streams::forget_entry_keeping_closed_with_py(py, request_id);
                 return Ok(StreamDelivery::Closed);
             }
             closed_streams::InlineCreditOutcome::Accepted => {

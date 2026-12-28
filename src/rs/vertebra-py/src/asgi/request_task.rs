@@ -596,12 +596,22 @@ impl RequestTask {
         let py = slf.py();
         let this = slf.get();
         let taken = std::mem::take(&mut this.lock().callbacks);
-        let before = taken.len();
-        let mut kept = Vec::with_capacity(before);
+        if taken.is_empty() {
+            return Ok(0);
+        }
+        let mut kept = Vec::with_capacity(taken.len());
+        let mut removed = 0usize;
         let mut iter = taken.into_iter();
         while let Some((cb, ctx)) = iter.next() {
             match cb.bind(py).eq(callback) {
-                Ok(true) => {}
+                Ok(true) => {
+                    if this.lock().outcome.is_some() {
+                        kept.push((cb, ctx));
+                        kept.extend(iter);
+                        break;
+                    }
+                    removed += 1;
+                }
                 Ok(false) => kept.push((cb, ctx)),
                 Err(err) => {
                     kept.push((cb, ctx));
@@ -618,14 +628,15 @@ impl RequestTask {
                     };
                     if let Some(pending) = to_schedule {
                         for (p_cb, p_ctx) in pending {
-                            let _ = this.schedule(py, slf, p_cb, p_ctx);
+                            if let Err(sched_err) = this.schedule(py, slf, p_cb, p_ctx) {
+                                sched_err.write_unraisable(py, Some(slf.as_any()));
+                            }
                         }
                     }
                     return Err(err);
                 }
             }
         }
-        let removed = before - kept.len();
         let to_schedule = {
             let mut st = this.lock();
             if st.outcome.is_none() {
@@ -637,8 +648,18 @@ impl RequestTask {
             }
         };
         if let Some(pending) = to_schedule {
+            let mut first_err: Option<PyErr> = None;
             for (p_cb, p_ctx) in pending {
-                this.schedule(py, slf, p_cb, p_ctx)?;
+                if let Err(sched_err) = this.schedule(py, slf, p_cb, p_ctx) {
+                    if first_err.is_none() {
+                        first_err = Some(sched_err);
+                    } else {
+                        sched_err.write_unraisable(py, Some(slf.as_any()));
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
         Ok(removed)
@@ -948,24 +969,13 @@ impl<'py> RequestTaskScope<'py> {
 
     #[inline]
     fn has_exclusive_scope_refs(ptr: *mut ffi::PyObject) -> bool {
-        #[cfg(all(Py_GIL_DISABLED, Py_LIMITED_API))]
+        #[cfg(Py_GIL_DISABLED)]
         {
+            // Free-threaded CPython publishes the task in `asyncio._current_tasks[lp]` and allows
+            // concurrent cross-thread reads (including lock-free optimistic dict lookups under
+            // QSBR), so a refcount check cannot prove exclusivity without a TOCTOU race.
             let _ = ptr;
             false
-        }
-        #[cfg(all(Py_GIL_DISABLED, not(Py_LIMITED_API)))]
-        {
-            // SAFETY: Python is attached and `ptr` is a live `RequestTask` owned by this thread
-            // (`self.task` plus `_current_tasks[lp]` hold 2 local refs). CPython's biased
-            // refcounting leaves `ob_ref_shared == 0` iff there are zero cross-thread refs,
-            // zero weakrefs (`_Py_REF_MAYBE_WEAKREF == 0`), and neither queued nor merged state.
-            let (local, shared) = unsafe {
-                (
-                    (*ptr).ob_ref_local.load(Ordering::Relaxed),
-                    (*ptr).ob_ref_shared.load(Ordering::Acquire),
-                )
-            };
-            local == 2 && shared == 0
         }
         #[cfg(not(Py_GIL_DISABLED))]
         {
