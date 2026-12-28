@@ -540,13 +540,13 @@ class DataBackend:
             assert self._async_store is not None
             return self._sync_store, self._async_store
 
-    def _next_world_id(self) -> int:
+    def next_world_id(self) -> int:
         """Select a random World row ID in ``[1, WORLD_ROW_COUNT]``."""
         return self._thread_rng().randint(1, WORLD_ROW_COUNT)
 
     def get_world_sync(self) -> WorldRow:
         """Synchronously fetch a single random World row."""
-        row_id = self._next_world_id()
+        row_id = self.next_world_id()
         if self._driver is not None:
             return self._driver.fetch_world_sync(row_id)
         with self._db_lock:
@@ -637,7 +637,7 @@ class DataBackend:
     async def get_world(self) -> WorldRow:
         """Asynchronously fetch a single random World row."""
         if self._driver is not None:
-            return await self._driver.fetch_world_async(self._next_world_id())
+            return await self._driver.fetch_world_async(self.next_world_id())
         return self.get_world_sync()
 
     async def get_worlds(self, count: int) -> list[WorldRow]:

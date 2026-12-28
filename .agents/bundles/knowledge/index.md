@@ -127,3 +127,4 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [ADR-009: Flattened Native Routing & Unified Discovery](decisions/adr-009-flattened-native-routing.md)
   - [ADR-010: Direct DB-to-HTTP Data Plane](decisions/adr-010-direct-db-to-http-data-plane.md)
   - [ADR-011: Route-Scoped SQLSpec Session Teardown](decisions/adr-011-route-scoped-sqlspec-plugin.md)
+  - [ADR-012: Keep External Asyncio Event Loops and Defer a Custom Loop](decisions/adr-012-custom-event-loop-decision.md)

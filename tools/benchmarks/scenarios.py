@@ -138,6 +138,14 @@ SCENARIOS: dict[str, Scenario] = {
         path="/redis-get",
         description="Redis GET single key",
     ),
+    "httpx_get": Scenario(
+        path="/httpx-get",
+        description="Outbound HTTP GET to local upstream via httpx2",
+    ),
+    "asyncpg_get": Scenario(
+        path="/asyncpg-get",
+        description="Single World row PostgreSQL query via asyncpg",
+    ),
     "grpc_db": Scenario(
         path="/vertebra.bench.BenchmarkService/GetDb",
         method="POST",
