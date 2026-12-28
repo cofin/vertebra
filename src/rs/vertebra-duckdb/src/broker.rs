@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::{
@@ -26,7 +26,7 @@ use vertebra_db::{
 };
 
 use crate::errors::DuckDBClientError;
-use crate::inner::{ArrowResultPayload, BoundParams, DuckDBInner, PinnedDuckTx};
+use crate::inner::{ArrowResultPayload, BoundParams, CancelFlag, DuckDBInner, PinnedDuckTx};
 use crate::sql::sql_returns_rows;
 
 const DUCKDB_BROKER_ARROW_SPILL_ROWS: usize = 256;
@@ -35,7 +35,7 @@ const DUCKDB_MAX_ACTIVE_SHM: usize = 64;
 struct DuckActiveCancel {
     lease: Option<(u32, u64)>,
     unpinned: bool,
-    flag: Arc<AtomicBool>,
+    flag: Arc<CancelFlag>,
 }
 
 fn cancel_lease(ctx: BrokerRequestContext) -> Option<(u32, u64)> {
@@ -50,7 +50,7 @@ struct DuckDBPoolEntry {
 
 impl DuckDBPoolEntry {
     fn arm_pinned_cancel(&self, ctx: BrokerRequestContext) -> ActiveCancelGuard<'_> {
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = CancelFlag::new(0);
         let Some(lease) = cancel_lease(ctx) else {
             return ActiveCancelGuard {
                 entry: self,
@@ -70,7 +70,7 @@ impl DuckDBPoolEntry {
         &self,
         lease: Option<(u32, u64)>,
         unpinned: bool,
-        flag: Arc<AtomicBool>,
+        flag: Arc<CancelFlag>,
     ) -> ActiveCancelGuard<'_> {
         let token = self.next_cancel_id.fetch_add(1, Ordering::Relaxed);
         self.active_cancels
@@ -92,7 +92,7 @@ impl DuckDBPoolEntry {
     }
 
     fn cancel_scope(&self, target: Option<(u32, u64)>) {
-        let entries: Vec<(bool, Arc<AtomicBool>)> = self
+        let entries: Vec<(bool, Arc<CancelFlag>)> = self
             .active_cancels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -125,7 +125,7 @@ impl DuckDBPoolEntry {
 struct ActiveCancelGuard<'a> {
     entry: &'a DuckDBPoolEntry,
     token: u64,
-    flag: Arc<AtomicBool>,
+    flag: Arc<CancelFlag>,
 }
 
 impl Drop for ActiveCancelGuard<'_> {
@@ -150,7 +150,7 @@ impl DuckExecTarget<'_> {
         &mut self,
         sql: String,
         params: BoundParams,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<crate::inner::QueryResultSet, DuckDBClientError> {
         match self {
             Self::Inner(inner) => inner.query_sql(sql, params, cancel_flag),
@@ -163,7 +163,7 @@ impl DuckExecTarget<'_> {
         sql: String,
         params: BoundParams,
         batch_size: usize,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<ArrowResultPayload, DuckDBClientError> {
         match self {
             Self::Inner(inner) => inner.query_named_arrow_shm(sql, params, batch_size, cancel_flag),
@@ -175,7 +175,7 @@ impl DuckExecTarget<'_> {
         &mut self,
         sql: String,
         params: BoundParams,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<i64, DuckDBClientError> {
         match self {
             Self::Inner(inner) => inner.execute_sql(sql, params, cancel_flag),
@@ -189,7 +189,7 @@ fn execute_on_target(
     norm_sql: String,
     bound: BoundParams,
     chunk_rows: u64,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<CancelFlag>,
 ) -> Result<BrokerExecOutcome, DuckDBClientError> {
     if sql_returns_rows(&norm_sql) {
         if chunk_rows > 0 {

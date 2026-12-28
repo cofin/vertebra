@@ -419,6 +419,7 @@ async fn establish_postgres_connection_with_mode(
                     defer_deadline_read_close: false,
                     copy_in_owned_tx: false,
                     cockroach_restart_active: false,
+                    last_query_clean_oneshot_sql: None,
                     closed: false,
                 });
             }

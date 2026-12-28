@@ -83,12 +83,12 @@ Chapter 1 delivers all correctness fixes on `feat/hot-path-debloat` before perfo
 
 ## 5. Implementation Plan
 
-- [x] ch01:t01 — Fix #681 CI failures and small verified defects (tasks/t01-ci-green-and-small-defects.md)
-- [x] ch01:t02 — Implement native _RequestTask and remove task workarounds (tasks/t02-native-request-task.md)
-- [x] ch01:t03 — Unify streaming middleware ownership via PendingStream (tasks/t03-pending-stream-middleware.md)
-- [x] ch01:t04 — Add queue store replace_payload, get_statistics, and correctness fixes (tasks/t04-queue-stores-cas-and-fixes.md)
-- [x] ch01:t05 — Fix Litestar StoreQueueBackend (#682) and framework queue bugs (tasks/t05-litestar-store-backend-and-queues.md)
-- [x] ch01:t06 — Update docs, knowledge, changelog, and verify Chapter 1 (tasks/t06-ch01-docs-knowledge-and-verify.md)
+- [x] [167052e] ch01:t01 — Fix #681 CI failures and small verified defects (tasks/t01-ci-green-and-small-defects.md)
+- [x] [167052e] ch01:t02 — Implement native _RequestTask and remove task workarounds (tasks/t02-native-request-task.md)
+- [x] [167052e] ch01:t03 — Unify streaming middleware ownership via PendingStream (tasks/t03-pending-stream-middleware.md)
+- [x] [167052e] ch01:t04 — Add queue store replace_payload, get_statistics, and correctness fixes (tasks/t04-queue-stores-cas-and-fixes.md)
+- [x] [167052e] ch01:t05 — Fix Litestar StoreQueueBackend (#682) and framework queue bugs (tasks/t05-litestar-store-backend-and-queues.md)
+- [x] [167052e] ch01:t06 — Update docs, knowledge, changelog, and verify Chapter 1 (tasks/t06-ch01-docs-knowledge-and-verify.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 

@@ -583,10 +583,12 @@ impl PostgresPool {
 
         match res {
             Ok(None) => {
+                lease.last_query_clean_oneshot_sql = None;
                 return_untouched_oneshot_lease(lease, had_ambient).await;
                 Ok(None)
             }
             Ok(Some(query_result)) => {
+                let cached_clean_sql = lease.last_query_clean_oneshot_sql.take();
                 if cancel_dispatched {
                     let wait_ok = match cancel_token {
                         Some(token) => {
@@ -606,11 +608,13 @@ impl PostgresPool {
                 }
                 let parameter_status_unchanged = lease.parameters.len() == initial_params_len
                     && hash_parameters(&lease.parameters) == initial_params_hash;
+                let clean_sql = cached_clean_sql.unwrap_or_else(|| is_clean_oneshot_sql(sql));
                 let is_clean = !timed_out
                     && is_lease_clean_idle(&lease, had_ambient)
                     && lease.notifications.is_empty()
                     && parameter_status_unchanged
-                    && is_clean_oneshot_query(sql, &query_result.command_tag);
+                    && clean_sql
+                    && is_clean_oneshot_tag(&query_result.command_tag);
                 if is_clean {
                     lease.return_clean();
                 } else {
@@ -622,6 +626,7 @@ impl PostgresPool {
                 Ok(Some(query_result))
             }
             Err(err) => {
+                lease.last_query_clean_oneshot_sql = None;
                 if write_uncertain {
                     lease.mark_retire();
                     let _ = lease.release().await;
@@ -1528,19 +1533,19 @@ fn has_disallowed_sql_structure(sql: &str) -> bool {
     false
 }
 
-pub(crate) fn is_clean_oneshot_query(sql: &str, command_tag: &str) -> bool {
+pub(crate) fn is_clean_oneshot_tag(command_tag: &str) -> bool {
     let verb = command_tag.split_whitespace().next().unwrap_or("");
-    let safe_tag = verb.eq_ignore_ascii_case("SELECT")
+    verb.eq_ignore_ascii_case("SELECT")
         || verb.eq_ignore_ascii_case("INSERT")
         || verb.eq_ignore_ascii_case("UPDATE")
         || verb.eq_ignore_ascii_case("DELETE")
         || verb.eq_ignore_ascii_case("MERGE")
         || verb.eq_ignore_ascii_case("VALUES")
         || verb.eq_ignore_ascii_case("SHOW")
-        || verb.eq_ignore_ascii_case("EXPLAIN");
-    if !safe_tag {
-        return false;
-    }
+        || verb.eq_ignore_ascii_case("EXPLAIN")
+}
+
+pub(crate) fn is_clean_oneshot_sql(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     if contains_ascii_icase(bytes, b"set_config")
         || contains_ascii_icase(bytes, b"pg_advisory_")
@@ -1551,6 +1556,11 @@ pub(crate) fn is_clean_oneshot_query(sql: &str, command_tag: &str) -> bool {
         return false;
     }
     !has_disallowed_sql_structure(sql)
+}
+
+#[cfg(test)]
+pub(crate) fn is_clean_oneshot_query(sql: &str, command_tag: &str) -> bool {
+    is_clean_oneshot_tag(command_tag) && is_clean_oneshot_sql(sql)
 }
 
 fn check_connection_idle_alive(conn: &mut PostgresConnection) -> bool {

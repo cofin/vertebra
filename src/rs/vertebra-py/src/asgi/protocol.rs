@@ -927,6 +927,7 @@ impl AsgiProtocol {
 
         let mut immediate_flush: Option<FlushedProtocolResponse> = None;
         let mut stream_flushes: [Option<PendingStreamFlush>; 2] = [None, None];
+        let mut post_stream_shm: Option<(bool, bool, Option<Py<PyAny>>)> = None;
         {
             let mut st = self
                 .state
@@ -1129,9 +1130,19 @@ impl AsgiProtocol {
                     )));
                 }
             }
+
+            if self.direct_submit
+                && stream_flushes.iter().any(Option::is_some)
+                && shm_transport_initialized()
+            {
+                post_stream_shm = Some((
+                    st.complete || st.stream_closed,
+                    !st.registered_disconnect,
+                    st.loop_obj.as_ref().map(|l| l.clone_ref(py)),
+                ));
+            }
         }
 
-        let has_stream_flush = stream_flushes.iter().any(Option::is_some);
         for flush in stream_flushes.into_iter().flatten() {
             self.flush_stream_chunk(py, flush)?;
         }
@@ -1140,31 +1151,17 @@ impl AsgiProtocol {
             flushed.submit_raw(py)?;
         }
 
-        if has_stream_flush && self.direct_submit && shm_transport_initialized() {
-            let (is_done, need_register, cached_loop) = {
-                let st = self
-                    .state
-                    .lock()
-                    .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
-                (
-                    st.complete || st.stream_closed,
-                    !st.registered_disconnect,
-                    st.loop_obj.as_ref().map(|l| l.clone_ref(py)),
-                )
-            };
+        if let Some((is_done, need_register, cached_loop)) = post_stream_shm {
             if is_done {
                 closed_streams::forget_stream_with_py(py, self.request_id);
             } else {
+                let mut new_loop: Option<Py<PyAny>> = None;
                 let loop_bound = if let Some(lp) = cached_loop {
                     lp.into_bound(py)
                 } else {
                     let asyncio = py.import(pyo3::intern!(py, "asyncio"))?;
                     let lp = asyncio.call_method0(pyo3::intern!(py, "get_running_loop"))?;
-                    if let Ok(mut st) = self.state.lock()
-                        && st.loop_obj.is_none()
-                    {
-                        st.loop_obj = Some(lp.clone().unbind());
-                    }
+                    new_loop = Some(lp.clone().unbind());
                     lp
                 };
                 if need_register {
@@ -1179,6 +1176,11 @@ impl AsgiProtocol {
                     ) {
                         Ok(()) => {
                             if let Ok(mut st) = self.state.lock() {
+                                if st.loop_obj.is_none()
+                                    && let Some(lp) = new_loop.take()
+                                {
+                                    st.loop_obj = Some(lp);
+                                }
                                 st.registered_disconnect = true;
                             }
                         }
@@ -1189,6 +1191,11 @@ impl AsgiProtocol {
                             return Err(err);
                         }
                     }
+                } else if let Some(lp) = new_loop.take()
+                    && let Ok(mut st) = self.state.lock()
+                    && st.loop_obj.is_none()
+                {
+                    st.loop_obj = Some(lp);
                 }
                 if let Some(fut) =
                     closed_streams::wait_credit_future(py, self.request_id, &loop_bound)?

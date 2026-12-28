@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyBytes, PyString};
 
-use super::{RsgiReadyAwaitable, get_rsgi_done};
+use crate::asgi::awaitables::{EmptyAwaitable, ValueAwaitable, get_empty_awaitable};
 use crate::asgi::channel::EventQueue;
 use crate::file_io::read_file_range_sync;
 use crate::response::{Response, extract_buffer_bytes};
@@ -57,7 +57,7 @@ impl RsgiMountTransport {
                 return Ok(writer);
             }
         }
-        Ok(get_rsgi_done(py)?.into_any())
+        Ok(get_empty_awaitable(py)?.into_any())
     }
 }
 
@@ -83,9 +83,9 @@ impl RsgiMountTransport {
         self.stream.get().close(py)
     }
 
-    fn aclose(&self, py: Python<'_>) -> PyResult<Py<RsgiReadyAwaitable>> {
+    fn aclose(&self, py: Python<'_>) -> PyResult<Py<EmptyAwaitable>> {
         self.close(py)?;
-        get_rsgi_done(py)
+        get_empty_awaitable(py)
     }
 }
 
@@ -154,15 +154,15 @@ impl RsgiMountProtocol {
         visit.call(&self.stream)
     }
 
-    fn __call__(&self, py: Python<'_>) -> PyResult<Py<RsgiReadyAwaitable>> {
-        RsgiReadyAwaitable::with_value(self.body.clone_ref(py).into_any(), py)
+    fn __call__(&self, py: Python<'_>) -> PyResult<Py<ValueAwaitable>> {
+        ValueAwaitable::with_value(py, self.body.clone_ref(py).into_any())
     }
 
     fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 
-    fn __anext__(&self, py: Python<'_>) -> PyResult<Option<Py<RsgiReadyAwaitable>>> {
+    fn __anext__(&self, py: Python<'_>) -> PyResult<Option<Py<ValueAwaitable>>> {
         if self.read.swap(true, Ordering::AcqRel) {
             Ok(None)
         } else {

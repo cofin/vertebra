@@ -2314,3 +2314,243 @@ fn rowfactory_drops_state_lock_before_invoking_python_and_validates_callable() {
 
     worker.close_sync().expect("close worker");
 }
+
+#[test]
+fn shape_reply_single_call_direct_shapes_matrix() {
+    use pyo3::types::{PyDict, PyList, PyTuple};
+
+    use super::{OutBindVars, ReplyShape, shape_reply};
+    use crate::client::{
+        OutBindSpec, OutBindsPayload, WorkerQueryOutcome, WorkerReply, statement_facts,
+    };
+    use crate::types::{OracleCellValue, OracleColumn, OracleValueOptions};
+
+    Python::initialize();
+    Python::attach(|py| {
+        let opts = OracleValueOptions::default();
+        let make_outcome = || WorkerQueryOutcome {
+            columns: vec![
+                OracleColumn::new(
+                    "ID".to_owned(),
+                    "NUMBER".to_owned(),
+                    2,
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                OracleColumn::new(
+                    "NAME".to_owned(),
+                    "VARCHAR2".to_owned(),
+                    1,
+                    Some(16),
+                    None,
+                    None,
+                    false,
+                ),
+                OracleColumn::new(
+                    "ID".to_owned(),
+                    "NUMBER".to_owned(),
+                    2,
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+            ],
+            rows: vec![
+                vec![
+                    OracleCellValue::Int(1),
+                    OracleCellValue::Str("first".to_owned()),
+                    OracleCellValue::Int(10),
+                ],
+                vec![
+                    OracleCellValue::Int(2),
+                    OracleCellValue::Str("second".to_owned()),
+                    OracleCellValue::Int(20),
+                ],
+            ],
+            rowcount: 2,
+            out_binds: OutBindsPayload::None,
+            lastrowid: Some("AAABBB".to_owned()),
+            fetch_decimals: false,
+        };
+        let query_facts = statement_facts("SELECT id, name, id FROM items");
+
+        let dicts = shape_reply(
+            py,
+            WorkerReply::QueryOutcome(make_outcome()),
+            query_facts,
+            opts,
+            true,
+            &OutBindSpec::None,
+            &OutBindVars::None,
+            ReplyShape::Dicts,
+        )
+        .expect("shape dicts");
+        let dicts_list = dicts.bind(py).cast::<PyList>().expect("list");
+        assert_eq!(dicts_list.len(), 2);
+        let d0 = dicts_list
+            .get_item(0)
+            .expect("d0")
+            .cast_into::<PyDict>()
+            .expect("dict");
+        assert_eq!(
+            d0.get_item("id")
+                .unwrap()
+                .unwrap()
+                .extract::<i64>()
+                .unwrap(),
+            10
+        );
+        assert_eq!(
+            d0.get_item("name")
+                .unwrap()
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "first"
+        );
+
+        let first_val = shape_reply(
+            py,
+            WorkerReply::QueryOutcome(make_outcome()),
+            query_facts,
+            opts,
+            true,
+            &OutBindSpec::None,
+            &OutBindVars::None,
+            ReplyShape::FirstValue,
+        )
+        .expect("shape first value");
+        assert_eq!(first_val.extract::<i64>(py).unwrap(), 1);
+
+        let tuple_names = shape_reply(
+            py,
+            WorkerReply::QueryOutcome(make_outcome()),
+            query_facts,
+            opts,
+            false,
+            &OutBindSpec::None,
+            &OutBindVars::None,
+            ReplyShape::RowsAndNames { list_names: false },
+        )
+        .expect("shape rows and tuple names");
+        let pair_tup = tuple_names.bind(py).cast::<PyTuple>().expect("pair");
+        let rows_tup = pair_tup
+            .get_item(0)
+            .expect("rows")
+            .cast_into::<PyList>()
+            .expect("rows list");
+        assert_eq!(rows_tup.len(), 2);
+        assert_eq!(
+            rows_tup
+                .get_item(0)
+                .unwrap()
+                .extract::<(i64, String, i64)>()
+                .unwrap(),
+            (1, "first".to_owned(), 10)
+        );
+        assert_eq!(
+            rows_tup
+                .get_item(1)
+                .unwrap()
+                .extract::<(i64, String, i64)>()
+                .unwrap(),
+            (2, "second".to_owned(), 20)
+        );
+        let names_tup = pair_tup
+            .get_item(1)
+            .expect("names")
+            .cast_into::<PyTuple>()
+            .expect("tuple");
+        assert_eq!(
+            names_tup.extract::<(String, String, String)>().unwrap(),
+            ("ID".to_owned(), "NAME".to_owned(), "ID".to_owned())
+        );
+
+        let list_names = shape_reply(
+            py,
+            WorkerReply::QueryOutcome(make_outcome()),
+            query_facts,
+            opts,
+            true,
+            &OutBindSpec::None,
+            &OutBindVars::None,
+            ReplyShape::RowsAndNames { list_names: true },
+        )
+        .expect("shape rows and list names");
+        let pair_list = list_names.bind(py).cast::<PyTuple>().expect("pair");
+        let rows_list = pair_list
+            .get_item(0)
+            .expect("rows")
+            .cast_into::<PyList>()
+            .expect("rows list");
+        assert_eq!(rows_list.len(), 2);
+        assert_eq!(
+            rows_list
+                .get_item(0)
+                .unwrap()
+                .extract::<(i64, String, i64)>()
+                .unwrap(),
+            (1, "first".to_owned(), 10)
+        );
+        let names_list = pair_list
+            .get_item(1)
+            .expect("names")
+            .cast_into::<PyList>()
+            .expect("list");
+        assert_eq!(
+            names_list.extract::<Vec<String>>().unwrap(),
+            vec!["id".to_owned(), "name".to_owned(), "id".to_owned()]
+        );
+
+        let mut empty_outcome = make_outcome();
+        empty_outcome.rows.clear();
+        let empty_first = shape_reply(
+            py,
+            WorkerReply::QueryOutcome(empty_outcome),
+            query_facts,
+            opts,
+            true,
+            &OutBindSpec::None,
+            &OutBindVars::None,
+            ReplyShape::FirstValue,
+        );
+        assert!(empty_first.is_err());
+
+        let dml = shape_reply(
+            py,
+            WorkerReply::QueryOutcome(make_outcome()),
+            statement_facts("BEGIN DBMS_SESSION.SET_IDENTIFIER('u1'); END;"),
+            opts,
+            true,
+            &OutBindSpec::None,
+            &OutBindVars::None,
+            ReplyShape::Dml,
+        )
+        .expect("shape dml");
+        let (rc, rid, obs, touches): (i64, Option<String>, Option<Py<PyAny>>, bool) =
+            dml.extract(py).expect("dml tuple");
+        assert_eq!(rc, 2);
+        assert_eq!(rid.as_deref(), Some("AAABBB"));
+        assert!(obs.is_none());
+        assert!(touches);
+
+        let missing_err = shape_reply(
+            py,
+            WorkerReply::RowCount(0),
+            query_facts,
+            opts,
+            true,
+            &OutBindSpec::None,
+            &OutBindVars::None,
+            ReplyShape::FirstValue,
+        )
+        .expect_err("empty RowCount must raise NotFoundError");
+        assert_eq!(
+            missing_err.get_type(py).name().unwrap().to_str().unwrap(),
+            "NotFoundError"
+        );
+    });
+}

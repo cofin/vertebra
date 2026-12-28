@@ -9,7 +9,8 @@ use postgres_protocol::message::backend::{
 use postgres_protocol::message::frontend;
 
 use crate::codecs::{
-    CodecContext, TypeCatalog, decode_value_with_catalog, encode_value_with_catalog,
+    CodecContext, TypeCatalog, decode_value_with_catalog, decode_value_with_resolved_oid,
+    encode_value_with_catalog,
 };
 use crate::errors::{PostgresError, ServerError};
 use crate::metadata::ensure_no_temporal_text;
@@ -194,6 +195,7 @@ pub struct ExtendedQueryCollector {
     statement_param_oids: Vec<u32>,
     statement_columns: Vec<Column>,
     portal_columns: Vec<Column>,
+    resolved_base_oids: Vec<Option<u32>>,
     rows: Vec<Vec<PgValue>>,
     command_tag: Option<String>,
     affected_rows: u64,
@@ -219,6 +221,7 @@ impl ExtendedQueryCollector {
             statement_param_oids: Vec::new(),
             statement_columns: Vec::new(),
             portal_columns: Vec::new(),
+            resolved_base_oids: Vec::new(),
             rows: Vec::new(),
             command_tag: None,
             affected_rows: 0,
@@ -243,6 +246,7 @@ impl ExtendedQueryCollector {
             statement_param_oids: Vec::new(),
             statement_columns: Vec::new(),
             portal_columns: columns,
+            resolved_base_oids: Vec::new(),
             rows: Vec::new(),
             command_tag: None,
             affected_rows: 0,
@@ -410,6 +414,14 @@ impl ExtendedQueryCollector {
         } else {
             &self.statement_columns
         };
+        if self.resolved_base_oids.len() != cols.len() {
+            self.resolved_base_oids.clear();
+            self.resolved_base_oids.reserve(cols.len());
+            for col in cols {
+                self.resolved_base_oids
+                    .push(catalog.resolve_domain_base(col.type_oid).ok());
+            }
+        }
 
         let buffer = body.buffer();
         let mut ranges = body.ranges();
@@ -427,7 +439,15 @@ impl ExtendedQueryCollector {
                 )));
             };
             let raw_slice = range_opt.map(|r| &buffer[r]);
-            match decode_value_with_catalog(col.type_oid, col.format, raw_slice, ctx, catalog) {
+            let decoded = match self.resolved_base_oids.get(idx).copied().flatten() {
+                Some(base_oid) => {
+                    decode_value_with_resolved_oid(base_oid, col.format, raw_slice, ctx, catalog)
+                }
+                None => {
+                    decode_value_with_catalog(col.type_oid, col.format, raw_slice, ctx, catalog)
+                }
+            };
+            match decoded {
                 Ok(val) => row.push(val),
                 Err(err) => {
                     if self.first_error.is_none() {

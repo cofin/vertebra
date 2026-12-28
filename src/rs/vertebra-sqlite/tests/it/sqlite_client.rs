@@ -524,25 +524,26 @@ fn test_begin_mode_whitelist_and_op_id_cancellation() {
     assert!(bad.is_err());
     assert!(!pool.in_transaction());
 
-    // Pre-cancelled op_id aborts before execution.
+    // Pre-cancelled op aborts before execution.
     let pre_op = pool.next_op_id();
-    assert!(pool.cancel_operation(pre_op));
-    let pre_res = pool.fetch_all_with_op_id(pre_op, "SELECT 42".to_string(), BoundParams::Empty);
+    assert!(pool.cancel_operation(&pre_op));
+    let pre_res = pool.fetch_all_with_op_id(&pre_op, "SELECT 42".to_string(), BoundParams::Empty);
     assert!(pre_res.is_err());
 
-    // In-flight op_id cancellation interrupts that exact op_id.
+    // In-flight op cancellation interrupts that exact op.
     let live_op = pool.next_op_id();
+    let live_op_worker = live_op.clone();
     let pool_clone = Arc::clone(&pool);
     let handle = thread::spawn(move || {
         pool_clone.fetch_all_with_op_id(
-            live_op,
+            &live_op_worker,
             "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) SELECT count(*) FROM cnt"
                 .to_string(),
             BoundParams::Empty,
         )
     });
     thread::sleep(Duration::from_millis(20));
-    assert!(pool.cancel_operation(live_op));
+    assert!(pool.cancel_operation(&live_op));
     assert!(handle.join().expect("join cancelled query").is_err());
 
     // Pool close joins worker threads cleanly and rejects subsequent queries.
@@ -732,11 +733,11 @@ fn test_statement_facts_cache_reuses_and_clears() {
 fn test_run_pre_cancelled_op_does_not_execute() {
     let pool = open_outcome_pool();
     let id = pool.next_op_id();
-    assert!(pool.cancel_operation(id));
+    assert!(pool.cancel_operation(&id));
 
     let err = pool
         .run_with_op_id(
-            id,
+            &id,
             "INSERT INTO items (name) VALUES ('cancelled')",
             BoundParams::Empty,
         )
@@ -756,6 +757,7 @@ fn test_run_pre_cancelled_op_does_not_execute() {
 fn test_run_live_op_cancellation_interrupts_statement() {
     let pool = SqlitePool::open(SqliteClientConfig::default()).expect("open pool");
     let live = pool.next_op_id();
+    let live_worker = live.clone();
     let pool_clone = Arc::clone(&pool);
     let started = Arc::new(std::sync::Barrier::new(2));
     let started_worker = Arc::clone(&started);
@@ -763,7 +765,7 @@ fn test_run_live_op_cancellation_interrupts_statement() {
     let handle = thread::spawn(move || {
         started_worker.wait();
         let res = pool_clone.run_with_op_id(
-            live,
+            &live_worker,
             "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) SELECT count(*) FROM cnt",
             BoundParams::Empty,
         );
@@ -775,7 +777,7 @@ fn test_run_live_op_cancellation_interrupts_statement() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut cancelled = false;
     while Instant::now() < deadline {
-        if pool.cancel_operation(live) {
+        if pool.cancel_operation(&live) {
             cancelled = true;
         }
         if done_rx.recv_timeout(Duration::from_millis(5)).is_ok() {
@@ -848,11 +850,11 @@ fn test_cancel_of_finished_op_leaves_later_ops_alone() {
     let pool = SqlitePool::open(SqliteClientConfig::default()).expect("open pool");
     let op_a = pool.next_op_id();
     let first = pool
-        .run_with_op_id(op_a, "SELECT 1", BoundParams::Empty)
+        .run_with_op_id(&op_a, "SELECT 1", BoundParams::Empty)
         .expect("first run");
     assert_eq!(first.rows, vec![vec![SqliteValue::Integer(1)]]);
 
-    assert!(pool.cancel_operation(op_a));
+    assert!(pool.cancel_operation(&op_a));
 
     let second = pool
         .run("SELECT 2", BoundParams::Empty)

@@ -437,6 +437,41 @@ fn duck_value_to_py_with_type(
     }
 }
 
+struct DuckPyTypes {
+    decimal: Py<PyAny>,
+    date_fromordinal: Py<PyAny>,
+    time: Py<PyAny>,
+    timedelta: Py<PyAny>,
+    epoch_naive: Py<PyAny>,
+    epoch_utc: Py<PyAny>,
+}
+
+static DUCK_PY_TYPES: PyOnceLock<DuckPyTypes> = PyOnceLock::new();
+
+fn duck_py_types(py: Python<'_>) -> PyResult<&'static DuckPyTypes> {
+    DUCK_PY_TYPES.get_or_try_init(py, || {
+        let decimal = py.import("decimal")?.getattr("Decimal")?.unbind();
+        let dt_mod = py.import("datetime")?;
+        let date_fromordinal = dt_mod.getattr("date")?.getattr("fromordinal")?.unbind();
+        let time = dt_mod.getattr("time")?.unbind();
+        let timedelta = dt_mod.getattr("timedelta")?.unbind();
+        let dt_cls = dt_mod.getattr("datetime")?;
+        let epoch_naive = dt_cls.call1((1970, 1, 1))?.unbind();
+        let utc = dt_mod.getattr("timezone")?.getattr("utc")?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("tzinfo", utc)?;
+        let epoch_utc = dt_cls.call((1970, 1, 1), Some(&kwargs))?.unbind();
+        Ok(DuckPyTypes {
+            decimal,
+            date_fromordinal,
+            time,
+            timedelta,
+            epoch_naive,
+            epoch_utc,
+        })
+    })
+}
+
 pub(crate) fn duck_value_to_py(
     py: Python<'_>,
     val: &DuckValue,
@@ -457,19 +492,15 @@ pub(crate) fn duck_value_to_py(
         DuckValue::Float(v) => Ok(f64::from(*v).into_pyobject(py)?.into_any().unbind()),
         DuckValue::Double(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
         DuckValue::Decimal(d) => {
-            let dec_mod = py.import("decimal")?;
-            let dec_obj = dec_mod.call_method1("Decimal", (d.to_string(),))?;
-            Ok(dec_obj.unbind())
+            let types = duck_py_types(py)?;
+            Ok(types.decimal.bind(py).call1((d.to_string(),))?.unbind())
         }
         DuckValue::Text(s) | DuckValue::Enum(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
         DuckValue::Blob(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
         DuckValue::Date32(days) => {
-            let dt_mod = py.import("datetime")?;
+            let types = duck_py_types(py)?;
             let ordinal = 719_163_i64 + i64::from(*days);
-            let date_obj = dt_mod
-                .getattr("date")?
-                .call_method1("fromordinal", (ordinal,))?;
-            Ok(date_obj.unbind())
+            Ok(types.date_fromordinal.bind(py).call1((ordinal,))?.unbind())
         }
         DuckValue::Time64(unit, raw) => {
             let micros = match unit {
@@ -483,15 +514,10 @@ pub(crate) fn duck_value_to_py(
             let mins = (rem_day % 3_600_000_000) / 60_000_000;
             let secs = (rem_day % 60_000_000) / 1_000_000;
             let us = rem_day % 1_000_000;
-            let dt_mod = py.import("datetime")?;
-            let time_obj = dt_mod.call_method1("time", (hours, mins, secs, us))?;
-            Ok(time_obj.unbind())
+            let types = duck_py_types(py)?;
+            Ok(types.time.bind(py).call1((hours, mins, secs, us))?.unbind())
         }
         DuckValue::Timestamp(unit, raw) => {
-            static TIMEDELTA_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-            static EPOCH_NAIVE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-            static EPOCH_UTC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-
             let micros = match unit {
                 DuckTimeUnit::Second => i128::from(*raw) * 1_000_000,
                 DuckTimeUnit::Millisecond => i128::from(*raw) * 1_000,
@@ -504,25 +530,13 @@ pub(crate) fn duck_value_to_py(
                 .map_err(|_| PyOverflowError::new_err("DuckDB timestamp out of range"))?;
             let secs = total_secs.rem_euclid(86_400) as i64;
 
-            let timedelta_cls = TIMEDELTA_CLS.import(py, "datetime", "timedelta")?;
+            let types = duck_py_types(py)?;
             let epoch = if tz_aware {
-                EPOCH_UTC.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-                    let dt_mod = py.import("datetime")?;
-                    let utc = dt_mod.getattr("timezone")?.getattr("utc")?;
-                    let kwargs = PyDict::new(py);
-                    kwargs.set_item("tzinfo", utc)?;
-                    Ok(dt_mod
-                        .getattr("datetime")?
-                        .call((1970, 1, 1), Some(&kwargs))?
-                        .unbind())
-                })?
+                &types.epoch_utc
             } else {
-                EPOCH_NAIVE.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-                    let dt_mod = py.import("datetime")?;
-                    Ok(dt_mod.getattr("datetime")?.call1((1970, 1, 1))?.unbind())
-                })?
+                &types.epoch_naive
             };
-            let delta = timedelta_cls.call1((days, secs, rem_micros))?;
+            let delta = types.timedelta.bind(py).call1((days, secs, rem_micros))?;
             let ts_obj = epoch.bind(py).call_method1("__add__", (delta,))?;
             Ok(ts_obj.unbind())
         }
@@ -531,12 +545,10 @@ pub(crate) fn duck_value_to_py(
             days,
             nanos,
         } => {
-            let dt_mod = py.import("datetime")?;
+            let types = duck_py_types(py)?;
             let total_days = i64::from(*months) * 30 + i64::from(*days);
             let micros = nanos / 1_000;
-            let delta = dt_mod
-                .getattr("timedelta")?
-                .call1((total_days, 0, micros))?;
+            let delta = types.timedelta.bind(py).call1((total_days, 0, micros))?;
             Ok(delta.unbind())
         }
         DuckValue::List(items) | DuckValue::Array(items) => {

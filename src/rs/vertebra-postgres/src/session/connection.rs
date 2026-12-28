@@ -222,6 +222,7 @@ pub struct PostgresConnection {
     pub(crate) defer_deadline_read_close: bool,
     pub(crate) copy_in_owned_tx: bool,
     pub(crate) cockroach_restart_active: bool,
+    pub(crate) last_query_clean_oneshot_sql: Option<bool>,
     pub(crate) closed: bool,
 }
 
@@ -322,6 +323,7 @@ impl PostgresConnection {
             defer_deadline_read_close: false,
             copy_in_owned_tx: false,
             cockroach_restart_active: false,
+            last_query_clean_oneshot_sql: None,
             closed: false,
         }
     }

@@ -17,10 +17,9 @@ from tools.benchmarks.apps._data_backend import (
     clamp_query_count,
 )
 from tools.benchmarks.apps.db.core import (
+    FlatItemRow,
     _LoopInitLocks,
-    mapping_to_fortune_row,
-    mapping_to_item_row,
-    mapping_to_world_row,
+    flat_item_to_async_db_item,
     normalize_sqlite_target,
     tuple_to_fortune_row,
     tuple_to_item_row,
@@ -41,6 +40,7 @@ from tools.benchmarks.apps.db.seed import (
     item_seed_rows,
     world_seed_rows,
 )
+from vertebra._vertebra import NotFoundError, RawJsonResponse
 from vertebra.db.adapters.sqlite import (
     AsyncSQLiteDriver,
     SQLiteConfig,
@@ -55,6 +55,7 @@ __all__ = (
 )
 
 _SQLITE_SELECT_WORLD_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = ?"
+_SQLITE_SELECT_WORLD_STRUCT_SQL: Final[str] = 'SELECT id, randomnumber AS "randomNumber" FROM world WHERE id = ?'
 _SQLITE_UPDATE_WORLD_SQL: Final[str] = "UPDATE world SET randomnumber = ? WHERE id = ?"
 _SQLITE_SELECT_FORTUNES_SQL: Final[str] = "SELECT id, message FROM fortune"
 _SQLITE_SELECT_ITEMS_SQL: Final[str] = (
@@ -161,15 +162,23 @@ class SQLiteWorldDriver:
 
     def fetch_world_sync(self, row_id: int) -> WorldRow:
         with self._sync_lock:
-            rec = self._sync_driver.select_one(_SQLITE_SELECT_WORLD_SQL, (row_id,))
-        return mapping_to_world_row(rec)
+            rows: list[WorldRow] = self._sync_driver.select(
+                _SQLITE_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow
+            )
+        if not rows:
+            msg = "Query returned no rows"
+            raise NotFoundError(msg)
+        return rows[0]
 
     def fetch_worlds_sync(self, row_ids: list[int]) -> list[WorldRow]:
+        results: list[WorldRow] = []
         with self._sync_lock:
-            return [
-                mapping_to_world_row(self._sync_driver.select_one(_SQLITE_SELECT_WORLD_SQL, (row_id,)))
-                for row_id in row_ids
-            ]
+            for row_id in row_ids:
+                rows: list[WorldRow] = self._sync_driver.select(
+                    _SQLITE_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow
+                )
+                results.append(rows[0] if rows else WorldRow(id=row_id, randomNumber=1))
+        return results
 
     def update_worlds_sync(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
         updated: list[WorldRow] = []
@@ -177,7 +186,10 @@ class SQLiteWorldDriver:
             self._sync_driver.execute("BEGIN IMMEDIATE")
             try:
                 for row_id, new_value in updates:
-                    _ = self._sync_driver.select_one(_SQLITE_SELECT_WORLD_SQL, (row_id,))
+                    rows: list[WorldRow] = self._sync_driver.select(
+                        _SQLITE_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow
+                    )
+                    self._require_world_row(rows)
                     self._sync_driver.execute(_SQLITE_UPDATE_WORLD_SQL, (new_value, row_id))
                     updated.append(WorldRow(id=row_id, randomNumber=new_value))
                 self._sync_driver.execute("COMMIT")
@@ -189,51 +201,74 @@ class SQLiteWorldDriver:
 
     def fetch_fortunes_sync(self) -> list[FortuneRow]:
         with self._sync_lock:
-            recs = self._sync_driver.select(_SQLITE_SELECT_FORTUNES_SQL)
-        return [mapping_to_fortune_row(rec) for rec in recs]
+            rows: list[FortuneRow] = self._sync_driver.select(_SQLITE_SELECT_FORTUNES_SQL, schema_type=FortuneRow)
+        return rows
 
     def query_items_sync(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
         resolved_limit = clamp_query_count(limit, default=50, maximum=50)
         if min_price > max_price:
             return []
         with self._sync_lock:
-            recs = self._sync_driver.select(_SQLITE_SELECT_ITEMS_SQL, (min_price, max_price, resolved_limit))
-        return [mapping_to_item_row(rec) for rec in recs]
+            rows: list[FlatItemRow] = self._sync_driver.select(
+                _SQLITE_SELECT_ITEMS_SQL, (min_price, max_price, resolved_limit), schema_type=FlatItemRow
+            )
+        return [flat_item_to_async_db_item(row) for row in rows]
 
     async def fetch_world_async(self, row_id: int) -> WorldRow:
         driver = await self._ensure_async_driver()
-        rec = await driver.select_one(_SQLITE_SELECT_WORLD_SQL, (row_id,))
-        return mapping_to_world_row(rec)
+        rows: list[WorldRow] = await driver.select(_SQLITE_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
+        if not rows:
+            msg = "Query returned no rows"
+            raise NotFoundError(msg)
+        return rows[0]
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
         driver = await self._ensure_async_driver()
-        rows: list[WorldRow] = []
+        results: list[WorldRow] = []
         for row_id in row_ids:
-            rec = await driver.select_one(_SQLITE_SELECT_WORLD_SQL, (row_id,))
-            rows.append(mapping_to_world_row(rec))
-        return rows
+            rows: list[WorldRow] = await driver.select(_SQLITE_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
+            results.append(rows[0] if rows else WorldRow(id=row_id, randomNumber=1))
+        return results
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
         driver = await self._ensure_async_driver()
         updated: list[WorldRow] = []
         for row_id, new_value in updates:
-            _ = await driver.select_one(_SQLITE_SELECT_WORLD_SQL, (row_id,))
+            rows: list[WorldRow] = await driver.select(_SQLITE_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
+            self._require_world_row(rows)
             await driver.execute(_SQLITE_UPDATE_WORLD_SQL, (new_value, row_id))
             updated.append(WorldRow(id=row_id, randomNumber=new_value))
         return updated
 
     async def fetch_fortunes_async(self) -> list[FortuneRow]:
         driver = await self._ensure_async_driver()
-        recs = await driver.select(_SQLITE_SELECT_FORTUNES_SQL)
-        return [mapping_to_fortune_row(rec) for rec in recs]
+        rows: list[FortuneRow] = await driver.select(_SQLITE_SELECT_FORTUNES_SQL, schema_type=FortuneRow)
+        return rows
 
     async def query_items_async(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
         resolved_limit = clamp_query_count(limit, default=50, maximum=50)
         if min_price > max_price:
             return []
         driver = await self._ensure_async_driver()
-        recs = await driver.select(_SQLITE_SELECT_ITEMS_SQL, (min_price, max_price, resolved_limit))
-        return [mapping_to_item_row(rec) for rec in recs]
+        rows: list[FlatItemRow] = await driver.select(
+            _SQLITE_SELECT_ITEMS_SQL, (min_price, max_price, resolved_limit), schema_type=FlatItemRow
+        )
+        return [flat_item_to_async_db_item(row) for row in rows]
+
+    async def query_items_json_bytes_async(self, min_price: int, max_price: int, limit: int) -> RawJsonResponse:
+        """Fetch filtered ``items`` directly as a native ``RawJsonResponse``."""
+        resolved_limit = clamp_query_count(limit, default=50, maximum=50)
+        if min_price > max_price:
+            return RawJsonResponse(b"[]")
+        driver = await self._ensure_async_driver()
+        return await driver.fetch_json_bytes(_SQLITE_SELECT_ITEMS_SQL, (min_price, max_price, resolved_limit))
+
+    @staticmethod
+    def _require_world_row(rows: list[WorldRow]) -> WorldRow:
+        if not rows:
+            msg = "Query returned no rows"
+            raise NotFoundError(msg)
+        return rows[0]
 
     def close(self) -> None:
         with self._sync_lock:

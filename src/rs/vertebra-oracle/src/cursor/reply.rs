@@ -365,6 +365,7 @@ pub(crate) fn build_reply(
     }
 }
 
+#[cfg(test)]
 fn column_names_from_description<'py>(
     py: Python<'py>,
     description: &Py<PyTuple>,
@@ -378,6 +379,7 @@ fn column_names_from_description<'py>(
 }
 
 /// Shape a built reply into `(list_of_row_tuples, tuple_of_column_names)`.
+#[cfg(test)]
 pub(crate) fn reply_rows_and_names(py: Python<'_>, built: BuiltReply) -> PyResult<Py<PyAny>> {
     let Some(desc) = built.description else {
         return Ok((PyList::empty(py), PyTuple::empty(py))
@@ -391,6 +393,7 @@ pub(crate) fn reply_rows_and_names(py: Python<'_>, built: BuiltReply) -> PyResul
 }
 
 /// Shape a built reply into a list of column-keyed row dictionaries (last column wins on duplicates).
+#[cfg(test)]
 pub(crate) fn reply_dicts(py: Python<'_>, built: BuiltReply) -> PyResult<Py<PyAny>> {
     let Some(desc) = built.description else {
         return Ok(PyList::empty(py).into_any().unbind());
@@ -412,6 +415,7 @@ pub(crate) fn reply_dicts(py: Python<'_>, built: BuiltReply) -> PyResult<Py<PyAn
 }
 
 /// Shape a built reply into the first cell of the first row, or raise `NotFoundError` when empty.
+#[cfg(test)]
 pub(crate) fn reply_first_value(py: Python<'_>, built: BuiltReply) -> PyResult<Py<PyAny>> {
     let Some(first_row) = built.rows.into_iter().next() else {
         return Err(cursor_not_found_err(py, "Query returned no rows"));
@@ -424,6 +428,7 @@ pub(crate) fn reply_first_value(py: Python<'_>, built: BuiltReply) -> PyResult<P
 }
 
 /// Shape a built reply into `(rowcount, lastrowid, out_binds, touches_session_context)`.
+#[cfg(test)]
 pub(crate) fn reply_dml(py: Python<'_>, built: BuiltReply) -> PyResult<Py<PyAny>> {
     let rowcount = built.rowcount.max(0);
     let lastrowid = built.lastrowid.unwrap_or_else(|| py.None());
@@ -439,12 +444,238 @@ pub(crate) fn reply_dml(py: Python<'_>, built: BuiltReply) -> PyResult<Py<PyAny>
         .unbind())
 }
 
+/// Target Python shape for a single-call Oracle reply, decoded in one pass without intermediate tuples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplyShape {
+    RowsAndNames { list_names: bool },
+    Dicts,
+    FirstValue,
+    Dml,
+}
+
+fn column_name_strings<'py>(
+    py: Python<'py>,
+    columns: &[OracleColumn],
+    lowercase: bool,
+) -> Vec<Bound<'py, PyString>> {
+    columns
+        .iter()
+        .map(|col| {
+            if lowercase {
+                PyString::new(py, &col.name.to_ascii_lowercase())
+            } else {
+                PyString::new(py, &col.name)
+            }
+        })
+        .collect()
+}
+
+fn out_bind_name_strings<'py>(
+    py: Python<'py>,
+    entries: &[OutBindRowEntry],
+    lowercase: bool,
+) -> Vec<Bound<'py, PyString>> {
+    entries
+        .iter()
+        .map(|(name, _, _)| {
+            if lowercase {
+                PyString::new(py, &name.to_ascii_lowercase())
+            } else {
+                PyString::new(py, name)
+            }
+        })
+        .collect()
+}
+
+/// Coerce and shape a single-call worker reply directly into `shape` in a single pass.
+pub(crate) fn shape_reply(
+    py: Python<'_>,
+    reply: WorkerReply,
+    facts: StatementFacts,
+    options: OracleValueOptions,
+    lowercase: bool,
+    out_spec: &OutBindSpec,
+    out_vars: &OutBindVars,
+    shape: ReplyShape,
+) -> PyResult<Py<PyAny>> {
+    match reply {
+        WorkerReply::QueryOutcome(outcome) => {
+            let (coerced_out_binds, out_row_entries) =
+                process_out_binds(py, outcome.out_binds, out_spec, out_vars, options)?;
+            let rowcount = i64::try_from(outcome.rowcount).unwrap_or(i64::MAX);
+            match shape {
+                ReplyShape::Dml => {
+                    let lastrowid = outcome
+                        .lastrowid
+                        .map_or_else(|| py.None(), |s| PyString::new(py, &s).into_any().unbind());
+                    let out_binds = coerced_out_binds.unwrap_or_else(|| py.None());
+                    Ok((
+                        rowcount.max(0),
+                        lastrowid,
+                        out_binds,
+                        facts.touches_session_context,
+                    )
+                        .into_pyobject(py)?
+                        .into_any()
+                        .unbind())
+                }
+                ReplyShape::FirstValue => {
+                    if let Some(first_row) = outcome.rows.into_iter().next() {
+                        let Some(first_cell) = first_row.into_iter().next() else {
+                            return Ok(py.None());
+                        };
+                        let col_type = outcome.columns.first().map(|c| c.type_name.as_str());
+                        coerce_cell_to_py(py, first_cell, col_type, options)
+                    } else if let Some((_, _, val)) = out_row_entries.into_iter().next() {
+                        Ok(val)
+                    } else {
+                        Err(cursor_not_found_err(py, "Query returned no rows"))
+                    }
+                }
+                ReplyShape::Dicts => {
+                    if !outcome.rows.is_empty() {
+                        let col_keys = column_name_strings(py, &outcome.columns, lowercase);
+                        let col_types: Vec<&str> = outcome
+                            .columns
+                            .iter()
+                            .map(|c| c.type_name.as_str())
+                            .collect();
+                        let mut dicts = Vec::with_capacity(outcome.rows.len());
+                        for row in outcome.rows {
+                            let dict = PyDict::new(py);
+                            for (idx, (key, cell)) in col_keys.iter().zip(row).enumerate() {
+                                let coerced = coerce_cell_to_py(
+                                    py,
+                                    cell,
+                                    col_types.get(idx).copied(),
+                                    options,
+                                )?;
+                                dict.set_item(key, coerced)?;
+                            }
+                            dicts.push(dict);
+                        }
+                        Ok(PyList::new(py, dicts)?.into_any().unbind())
+                    } else if !out_row_entries.is_empty() {
+                        let col_keys = if !outcome.columns.is_empty() {
+                            column_name_strings(py, &outcome.columns, lowercase)
+                        } else {
+                            out_bind_name_strings(py, &out_row_entries, lowercase)
+                        };
+                        let dict = PyDict::new(py);
+                        for (key, (_, _, val)) in col_keys.iter().zip(out_row_entries) {
+                            dict.set_item(key, val)?;
+                        }
+                        Ok(PyList::new(py, [dict])?.into_any().unbind())
+                    } else {
+                        Ok(PyList::empty(py).into_any().unbind())
+                    }
+                }
+                ReplyShape::RowsAndNames { list_names } => {
+                    let pack_names = |keys: Vec<Bound<'_, PyString>>| -> PyResult<Py<PyAny>> {
+                        if list_names {
+                            Ok(PyList::new(py, keys)?.into_any().unbind())
+                        } else {
+                            Ok(PyTuple::new(py, keys)?.into_any().unbind())
+                        }
+                    };
+                    if !outcome.rows.is_empty() {
+                        let names =
+                            pack_names(column_name_strings(py, &outcome.columns, lowercase))?;
+                        let col_types: Vec<&str> = outcome
+                            .columns
+                            .iter()
+                            .map(|c| c.type_name.as_str())
+                            .collect();
+                        let py_rows = rows_to_tuples(
+                            py,
+                            outcome
+                                .rows
+                                .into_iter()
+                                .map(|row| row.into_iter().enumerate()),
+                            |py, (idx, cell)| {
+                                coerce_cell_to_py(py, cell, col_types.get(idx).copied(), options)
+                            },
+                        )?;
+                        let rows = PyList::new(py, py_rows)?;
+                        Ok((rows, names).into_pyobject(py)?.into_any().unbind())
+                    } else if !out_row_entries.is_empty() {
+                        let col_keys = if !outcome.columns.is_empty() {
+                            column_name_strings(py, &outcome.columns, lowercase)
+                        } else {
+                            out_bind_name_strings(py, &out_row_entries, lowercase)
+                        };
+                        let names = pack_names(col_keys)?;
+                        let single_row = cells_to_tuple(
+                            py,
+                            out_row_entries.into_iter().map(|(_, _, v)| v).collect(),
+                        )?;
+                        let rows = PyList::new(py, [single_row])?;
+                        Ok((rows, names).into_pyobject(py)?.into_any().unbind())
+                    } else if facts.kind == StatementKind::Query || !outcome.columns.is_empty() {
+                        let names =
+                            pack_names(column_name_strings(py, &outcome.columns, lowercase))?;
+                        Ok((PyList::empty(py), names)
+                            .into_pyobject(py)?
+                            .into_any()
+                            .unbind())
+                    } else {
+                        let empty_names = pack_names(Vec::new())?;
+                        Ok((PyList::empty(py), empty_names)
+                            .into_pyobject(py)?
+                            .into_any()
+                            .unbind())
+                    }
+                }
+            }
+        }
+        WorkerReply::RowCount(n) => shape_empty_reply(
+            py,
+            shape,
+            i64::try_from(n).unwrap_or(i64::MAX),
+            facts.touches_session_context,
+        ),
+        _ => shape_empty_reply(py, shape, 0, facts.touches_session_context),
+    }
+}
+
+fn shape_empty_reply(
+    py: Python<'_>,
+    shape: ReplyShape,
+    rowcount: i64,
+    touches_session_context: bool,
+) -> PyResult<Py<PyAny>> {
+    match shape {
+        ReplyShape::Dml => Ok((
+            rowcount.max(0),
+            py.None(),
+            py.None(),
+            touches_session_context,
+        )
+            .into_pyobject(py)?
+            .into_any()
+            .unbind()),
+        ReplyShape::FirstValue => Err(cursor_not_found_err(py, "Query returned no rows")),
+        ReplyShape::Dicts => Ok(PyList::empty(py).into_any().unbind()),
+        ReplyShape::RowsAndNames { list_names } => {
+            let empty_names: Py<PyAny> = if list_names {
+                PyList::empty(py).into_any().unbind()
+            } else {
+                PyTuple::empty(py).into_any().unbind()
+            };
+            Ok((PyList::empty(py), empty_names)
+                .into_pyobject(py)?
+                .into_any()
+                .unbind())
+        }
+    }
+}
+
 /// Dispatch a prepared statement synchronously without creating a cursor, then shape the reply.
 pub(crate) fn run_single_call_sync(
     py: Python<'_>,
     worker: &Arc<OracleWorkerHandle>,
     prepared: PreparedExecute,
-    shape: fn(Python<'_>, BuiltReply) -> PyResult<Py<PyAny>>,
+    shape: ReplyShape,
 ) -> PyResult<Py<PyAny>> {
     let PreparedExecute {
         cmd,
@@ -457,8 +688,9 @@ pub(crate) fn run_single_call_sync(
     let reply = py
         .detach(|| worker.dispatch_sync(cmd))
         .map_err(|e| e.to_py_err(py))?;
-    let built = build_reply(py, reply, facts, options, lowercase, &out_spec, &out_vars)?;
-    shape(py, built)
+    shape_reply(
+        py, reply, facts, options, lowercase, &out_spec, &out_vars, shape,
+    )
 }
 
 /// Dispatch a prepared statement asynchronously without creating a cursor, then shape the reply.
@@ -466,7 +698,7 @@ pub(crate) fn spawn_single_call(
     py: Python<'_>,
     worker: Arc<OracleWorkerHandle>,
     prepared: PreparedExecute,
-    shape: fn(Python<'_>, BuiltReply) -> PyResult<Py<PyAny>>,
+    shape: ReplyShape,
 ) -> PyResult<TaskAwaitable> {
     let PreparedExecute {
         cmd,
@@ -480,8 +712,9 @@ pub(crate) fn spawn_single_call(
         py,
         async move { worker.dispatch_async_raw(cmd).await },
         move |py, reply| {
-            let built = build_reply(py, reply, facts, options, lowercase, &out_spec, &out_vars)?;
-            shape(py, built)
+            shape_reply(
+                py, reply, facts, options, lowercase, &out_spec, &out_vars, shape,
+            )
         },
         |py, err| err.to_py_err(py),
         ORACLE_COMPLETION_DRAINER_ATTR,

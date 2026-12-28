@@ -31,7 +31,7 @@ use crate::config::{
 use crate::connection::Db2Connection;
 use crate::cursor::{SharedCancelSlot, SharedConnection};
 use crate::errors::{Db2Error, db2_error_to_py};
-use crate::py_codecs::{cell_to_py, row_to_py_dict, row_to_py_tuple};
+use crate::py_codecs::{cell_to_py, row_to_py_tuple, rows_to_py_dicts};
 use crate::runner::{Db2StatementOutcome, Db2StatementRunner, extract_first_scalar};
 use crate::secrets::Db2StagedSecrets;
 use crate::streaming::{
@@ -694,11 +694,7 @@ pub(crate) fn outcome_to_dicts(
     py: Python<'_>,
     outcome: &Db2StatementOutcome,
 ) -> PyResult<Py<PyAny>> {
-    let mut dicts = Vec::with_capacity(outcome.rows.len());
-    for row in &outcome.rows {
-        dicts.push(row_to_py_dict(py, &outcome.columns, row)?);
-    }
-    Ok(PyList::new(py, dicts)?.into_any().unbind())
+    rows_to_py_dicts(py, &outcome.columns, &outcome.rows)
 }
 
 /// Extract the first column of the first row from `outcome` and convert to Python, raising

@@ -17,10 +17,10 @@ from tools.benchmarks.apps._data_backend import (
 )
 from tools.benchmarks.apps.db.core import (
     POSTGRES_BENCH_INSTALL_HINT,
+    FlatItemRow,
     _LoopInitLocks,
     aclose_loop_resources,
-    mapping_to_fortune_row,
-    mapping_to_item_row,
+    flat_item_to_async_db_item,
     mapping_to_world_row,
     record_to_fortune_row,
     record_to_item_row,
@@ -42,6 +42,7 @@ from tools.benchmarks.apps.db.seed import (
     fortune_seed_rows,
     item_seed_rows,
 )
+from vertebra._vertebra import NotFoundError, RawJsonResponse
 from vertebra.db.adapters.postgres import (
     AsyncPostgreSQLDriver,
     PostgreSQLConfig,
@@ -59,6 +60,7 @@ __all__ = (
 )
 
 _PG_SELECT_WORLD_DOLLAR_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = $1"
+_PG_SELECT_WORLD_STRUCT_SQL: Final[str] = 'SELECT id, randomnumber AS "randomNumber" FROM world WHERE id = $1'
 _PG_UPDATE_WORLD_DOLLAR_SQL: Final[str] = "UPDATE world SET randomnumber = $1 WHERE id = $2"
 _PG_SELECT_WORLD_PERCENT_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = %s"
 _PG_UPDATE_WORLD_PERCENT_SQL: Final[str] = "UPDATE world SET randomnumber = %s WHERE id = %s"
@@ -311,46 +313,62 @@ class PostgresWorldDriver:
 
     def fetch_world_sync(self, row_id: int) -> WorldRow:
         driver = self._ensure_sync_driver()
-        rec = driver.select_one(_PG_SELECT_WORLD_DOLLAR_SQL, (row_id,))
-        return mapping_to_world_row(rec)
+        rows: list[WorldRow] = driver.select(_PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
+        if not rows:
+            msg = "Query returned no rows"
+            raise NotFoundError(msg)
+        return rows[0]
 
     def fetch_worlds_sync(self, row_ids: list[int]) -> list[WorldRow]:
         driver = self._ensure_sync_driver()
-        return [mapping_to_world_row(driver.select_one(_PG_SELECT_WORLD_DOLLAR_SQL, (row_id,))) for row_id in row_ids]
+        results: list[WorldRow] = []
+        for row_id in row_ids:
+            rows: list[WorldRow] = driver.select(_PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
+            results.append(rows[0] if rows else WorldRow(id=row_id, randomNumber=1))
+        return results
 
     def update_worlds_sync(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
         driver = self._ensure_sync_driver()
         updated: list[WorldRow] = []
         for row_id, new_value in updates:
-            _ = driver.select_one(_PG_SELECT_WORLD_DOLLAR_SQL, (row_id,))
+            rows: list[WorldRow] = driver.select(_PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
+            self._require_world_row(rows)
             driver.execute(_PG_UPDATE_WORLD_DOLLAR_SQL, (new_value, row_id))
             updated.append(WorldRow(id=row_id, randomNumber=new_value))
         return updated
 
     def fetch_fortunes_sync(self) -> list[FortuneRow]:
         driver = self._ensure_sync_driver()
-        return [mapping_to_fortune_row(rec) for rec in driver.select(_PG_SELECT_FORTUNES_SQL)]
+        rows: list[FortuneRow] = driver.select(_PG_SELECT_FORTUNES_SQL, schema_type=FortuneRow)
+        return rows
 
     def query_items_sync(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
         resolved_limit = clamp_query_count(limit, default=50, maximum=50)
         if min_price > max_price:
             return []
         driver = self._ensure_sync_driver()
-        recs = driver.select(_PG_SELECT_ITEMS_DOLLAR_SQL, (min_price, max_price, resolved_limit))
-        return [mapping_to_item_row(rec) for rec in recs]
+        rows: list[FlatItemRow] = driver.select(
+            _PG_SELECT_ITEMS_DOLLAR_SQL, (min_price, max_price, resolved_limit), schema_type=FlatItemRow
+        )
+        return [flat_item_to_async_db_item(row) for row in rows]
 
     async def fetch_world_async(self, row_id: int) -> WorldRow:
         driver = await self._ensure_async_driver()
-        rec = await driver.select_one(_PG_SELECT_WORLD_DOLLAR_SQL, (row_id,))
-        return mapping_to_world_row(rec)
+        rows: list[WorldRow] = await driver.select(_PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
+        if not rows:
+            msg = "Query returned no rows"
+            raise NotFoundError(msg)
+        return rows[0]
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
         driver = await self._ensure_async_driver()
         rows: list[WorldRow] = []
         async with self._checkout_async_client(driver) as client:
             for row_id in row_ids:
-                recs = await client.fetch_dicts(_PG_SELECT_WORLD_DOLLAR_SQL, (row_id,))
-                rows.append(mapping_to_world_row(recs[0]) if recs else WorldRow(id=row_id, randomNumber=1))
+                recs: list[WorldRow] = await client.fetch_structs(
+                    _PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow
+                )
+                rows.append(recs[0] if recs else WorldRow(id=row_id, randomNumber=1))
         return rows
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
@@ -360,7 +378,10 @@ class PostgresWorldDriver:
             await client.begin()
             try:
                 for row_id, new_value in sorted_updates:
-                    _ = await client.fetch_dicts(_PG_SELECT_WORLD_DOLLAR_SQL, (row_id,))
+                    recs: list[WorldRow] = await client.fetch_structs(
+                        _PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow
+                    )
+                    self._require_world_row(recs)
                     await client.execute_dml(_PG_UPDATE_WORLD_DOLLAR_SQL, (new_value, row_id))
                 await client.commit()
             except BaseException:
@@ -371,16 +392,33 @@ class PostgresWorldDriver:
 
     async def fetch_fortunes_async(self) -> list[FortuneRow]:
         driver = await self._ensure_async_driver()
-        recs = await driver.select(_PG_SELECT_FORTUNES_SQL)
-        return [mapping_to_fortune_row(rec) for rec in recs]
+        rows: list[FortuneRow] = await driver.select(_PG_SELECT_FORTUNES_SQL, schema_type=FortuneRow)
+        return rows
 
     async def query_items_async(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
         resolved_limit = clamp_query_count(limit, default=50, maximum=50)
         if min_price > max_price:
             return []
         driver = await self._ensure_async_driver()
-        recs = await driver.select(_PG_SELECT_ITEMS_DOLLAR_SQL, (min_price, max_price, resolved_limit))
-        return [mapping_to_item_row(rec) for rec in recs]
+        rows: list[FlatItemRow] = await driver.select(
+            _PG_SELECT_ITEMS_DOLLAR_SQL, (min_price, max_price, resolved_limit), schema_type=FlatItemRow
+        )
+        return [flat_item_to_async_db_item(row) for row in rows]
+
+    async def query_items_json_bytes_async(self, min_price: int, max_price: int, limit: int) -> RawJsonResponse:
+        """Fetch filtered ``items`` directly as a native ``RawJsonResponse``."""
+        resolved_limit = clamp_query_count(limit, default=50, maximum=50)
+        if min_price > max_price:
+            return RawJsonResponse(b"[]")
+        driver = await self._ensure_async_driver()
+        return await driver.fetch_json_bytes(_PG_SELECT_ITEMS_DOLLAR_SQL, (min_price, max_price, resolved_limit))
+
+    @staticmethod
+    def _require_world_row(rows: list[WorldRow]) -> WorldRow:
+        if not rows:
+            msg = "Query returned no rows"
+            raise NotFoundError(msg)
+        return rows[0]
 
     def close(self) -> None:
         with self._sync_lock:

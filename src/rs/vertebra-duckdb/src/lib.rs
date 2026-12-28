@@ -33,10 +33,13 @@ pub(crate) const DUCKDB_COMPLETION_DRAINER_ATTR: &str = "_vertebra_duckdb_comple
 /// Native `vertebra.db.adapters.duckdb._native` Python extension module.
 #[pymodule(name = "_native", gil_used = false)]
 pub fn _duckdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let max_blocking = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 16))
+        .unwrap_or(4);
     vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {
         label: "duckdb",
         default_workers: Some(1),
-        max_blocking_threads: None,
+        max_blocking_threads: Some(max_blocking),
     });
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;

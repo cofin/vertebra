@@ -139,10 +139,13 @@ use binds::{OutBindVars, coerce_bind_args, prepare_bind_args_and_out_binds};
 use callable::{PreparedCallable, prepare_callable};
 #[cfg(test)]
 use callable::{build_callfunc_result, build_callproc_result, validate_oracle_callable_name};
+#[cfg(test)]
 pub(crate) use reply::{
-    BuiltReply, PreparedExecute, build_reply, prepare_execute, prepare_execute_with_suspend,
-    reply_dicts, reply_dml, reply_first_value, reply_rows_and_names, run_single_call_sync,
-    spawn_single_call,
+    BuiltReply, build_reply, reply_dicts, reply_dml, reply_first_value, reply_rows_and_names,
+};
+pub(crate) use reply::{
+    PreparedExecute, ReplyShape, prepare_execute, prepare_execute_with_suspend,
+    run_single_call_sync, shape_reply, spawn_single_call,
 };
 use reply::{ReplyContext, store_built_reply, store_rowcount_reply};
 #[cfg(test)]

@@ -14,11 +14,12 @@ import tempfile
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 from urllib.parse import parse_qs
 
 import msgspec
 
+from vertebra._vertebra import RawJsonResponse
 from vertebra.storage import (
     AsyncObjectStore,
     AzureConfig,
@@ -380,6 +381,15 @@ def assert_free_threaded_runtime(*, strict: bool | None = None) -> bool:
     return not gil_enabled
 
 
+@runtime_checkable
+class _JsonItemsCapable(Protocol):
+    """Optional driver capability exposing direct native ``fetch_json_bytes`` item queries."""
+
+    async def query_items_json_bytes_async(self, min_price: int, max_price: int, limit: int) -> RawJsonResponse:
+        """Fetch filtered ``items`` directly as a native ``RawJsonResponse``."""
+        ...
+
+
 class DataBackend:
     """Thread-safe pluggable data, cache, and object storage backend for benchmark apps."""
 
@@ -699,6 +709,19 @@ class DataBackend:
         if self._driver is not None:
             return await self._driver.query_items_async(min_price, max_price, resolved_limit)
         return self.query_items_sync(min_price, max_price, resolved_limit)
+
+    async def query_items_json_bytes(
+        self, min_price: int = 0, max_price: int = 10_000, limit: int = 50
+    ) -> RawJsonResponse:
+        """Asynchronously fetch up to ``limit`` items directly as a ``RawJsonResponse``."""
+        resolved_limit = clamp_query_count(limit, default=50, maximum=50)
+        if min_price > max_price:
+            return RawJsonResponse(b"[]")
+        driver: object = self._driver
+        if isinstance(driver, _JsonItemsCapable):
+            return await driver.query_items_json_bytes_async(min_price, max_price, resolved_limit)
+        items = await self.query_items(min_price, max_price, resolved_limit)
+        return RawJsonResponse(encode_json_bytes(items))
 
     async def get_object(self, key: str) -> bytes | None:
         """Asynchronously read an object payload by key, returning None when absent."""

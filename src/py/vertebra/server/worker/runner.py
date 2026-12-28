@@ -2,9 +2,11 @@
 
 import asyncio
 import contextvars
+import gc
 import inspect
 import logging
 import signal
+import threading
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -143,6 +145,30 @@ class _BatchDispatchConfig(msgspec.Struct, frozen=True):
 
 _REALTIME_TASK_NAME = "vertebra.realtime.operation"
 _WEBSOCKET_TASK_NAME = "vertebra.websocket.operation"
+
+
+_GC_FREEZE_LOCK = threading.Lock()
+_GC_FREEZE_WORKERS = 0
+
+
+def _acquire_gc_freeze() -> None:
+    """Freeze startup objects once when the first worker becomes ready."""
+    global _GC_FREEZE_WORKERS
+    with _GC_FREEZE_LOCK:
+        if _GC_FREEZE_WORKERS == 0:
+            gc.collect()
+            gc.freeze()
+        _GC_FREEZE_WORKERS += 1
+
+
+def _release_gc_freeze() -> None:
+    """Unfreeze startup objects when the last active worker shuts down."""
+    global _GC_FREEZE_WORKERS
+    with _GC_FREEZE_LOCK:
+        if _GC_FREEZE_WORKERS > 0:
+            _GC_FREEZE_WORKERS -= 1
+            if _GC_FREEZE_WORKERS == 0:
+                gc.unfreeze()
 
 
 class Worker:
@@ -309,31 +335,26 @@ class Worker:
         into the recorder every `VERTEBRA_LOOP_TELEMETRY_INTERVAL` seconds (default `1.0`).
         """
         runtime = self._setup_runtime()
+        frozen_gc = False
         try:
             self._start_runtime_mounts(runtime)
+            _acquire_gc_freeze()
+            frozen_gc = True
+            cfg = self._build_dispatch_config(runtime, inline_loop=runtime.use_inline_event_loop)
             if runtime.use_inline_event_loop:
                 self._run_inline_event_loop(
                     notify_fd=runtime.notify_fd,
                     timeout_sec=max(0.001, self._batch_timeout_ms / 1000.0),
-                    compiled_handlers=runtime.compiled_handlers,
-                    mount_runners=runtime.mount_runners,
-                    mount_lookup=runtime.mount_lookup,
-                    all_sync_native=runtime.all_sync_native,
-                    native_only=runtime.native_only,
-                    can_use_drive_native=runtime.can_use_drive_native,
-                    single_root_asgi=runtime.single_root_asgi,
-                    single_root_rsgi=runtime.single_root_rsgi,
-                    single_root_wsgi=runtime.single_root_wsgi,
-                    loop_pool=runtime.loop_pool,
-                    executor=runtime.executor,
-                    contexts_premerged=True,
-                    app_middlewares=runtime.app_middlewares,
-                    app_middleware_pipeline=runtime.app_middleware_pipeline,
+                    cfg=cfg,
                 )
             else:
-                self._run_batch_loop(runtime)
+                self._run_batch_loop(cfg)
         finally:
-            self._shutdown_runtime(runtime)
+            try:
+                self._shutdown_runtime(runtime)
+            finally:
+                if frozen_gc:
+                    _release_gc_freeze()
 
     def _process_pending_sigterm(self) -> None:
         """Finalize deferred SIGTERM/SIGINT draining work outside signal-handler context."""
@@ -358,9 +379,10 @@ class Worker:
         """
         start_runtime_mounts(self, runtime)
 
-    def _run_batch_loop(self, runtime: _WorkerRuntime) -> None:
-        """Poll native request batches until shutdown and dispatch each non-empty batch."""
-        cfg = _BatchDispatchConfig(
+    @staticmethod
+    def _build_dispatch_config(runtime: _WorkerRuntime, *, inline_loop: bool) -> _BatchDispatchConfig:
+        """Pack the immutable batch dispatch configuration once from a started runtime."""
+        return _BatchDispatchConfig(
             compiled_handlers=runtime.compiled_handlers,
             mount_runners=runtime.mount_runners,
             mount_lookup=runtime.mount_lookup,
@@ -375,8 +397,11 @@ class Worker:
             contexts_premerged=True,
             app_middlewares=runtime.app_middlewares,
             app_middleware_pipeline=runtime.app_middleware_pipeline,
-            inline_loop=False,
+            inline_loop=inline_loop,
         )
+
+    def _run_batch_loop(self, cfg: _BatchDispatchConfig) -> None:
+        """Poll native request batches until shutdown and dispatch each non-empty batch."""
         process_batch = self._make_batch_dispatcher(cfg)
         timeout_ms = self._batch_timeout_ms
         batches_processed = 0
@@ -414,44 +439,14 @@ class Worker:
         *,
         notify_fd: int,
         timeout_sec: float,
-        compiled_handlers: dict[int, HandlerSpec],
-        mount_runners: list[tuple[str, Any, str]],
-        mount_lookup: dict[str, tuple[Any, str]],
-        all_sync_native: bool,
-        native_only: bool = False,
-        can_use_drive_native: bool | None = None,
-        single_root_asgi: AsgiRunner | None,
-        single_root_rsgi: RsgiAdapter | None,
-        single_root_wsgi: WsgiAdapter | None = None,
-        loop_pool: EventLoopPool,
-        executor: ThreadPoolExecutor | None,
-        contexts_premerged: bool = False,
-        app_middlewares: "tuple[MiddlewareCallable, ...]" = (),
-        app_middleware_pipeline: "NextHandler | None" = None,
+        cfg: _BatchDispatchConfig,
     ) -> None:
-        loop = loop_pool.primary_loop
+        loop = cfg.loop_pool.primary_loop
         asyncio.set_event_loop(loop)
         batches_processed = 0
         watchdog_sec = max(0.01, min(0.1, timeout_sec))
         drain_handle: asyncio.Handle | None = None
         use_local = self._bind_inline_counter(loop)
-        cfg = _BatchDispatchConfig(
-            compiled_handlers=compiled_handlers,
-            mount_runners=mount_runners,
-            mount_lookup=mount_lookup,
-            all_sync_native=all_sync_native,
-            native_only=native_only,
-            can_use_drive_native=can_use_drive_native,
-            loop_pool=loop_pool,
-            executor=executor,
-            single_root_asgi=single_root_asgi,
-            single_root_rsgi=single_root_rsgi,
-            single_root_wsgi=single_root_wsgi,
-            contexts_premerged=contexts_premerged,
-            app_middlewares=app_middlewares,
-            app_middleware_pipeline=app_middleware_pipeline,
-            inline_loop=True,
-        )
         process_batch = self._make_batch_dispatcher(cfg, use_local=use_local, is_current_loop=True)
         stop_event = self._stop_event
         stop_event_is_set = stop_event.is_set if stop_event is not None else None

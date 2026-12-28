@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use arrow_array::RecordBatch;
 use arrow_ipc::writer::StreamWriter;
@@ -17,8 +17,8 @@ use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::DuckDBClientError;
 use crate::inner::{
-    ArrowResultPayload, BoundParams, BulkLoadSource, ColumnHint, QueryResultSet, ShmArrowPayload,
-    TxBulkLoadSource, column_hint_for_field,
+    ArrowResultPayload, BoundParams, BulkLoadSource, CancelFlag, ColumnHint, QueryResultSet,
+    ShmArrowPayload, TxBulkLoadSource, column_hint_for_field,
 };
 use crate::sql::validate_sql_identifier;
 
@@ -156,7 +156,7 @@ pub(crate) fn query_rows_on_conn(
     conn: &mut Connection,
     sql: &str,
     params: &BoundParams,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<CancelFlag>,
     use_statement_cache: bool,
 ) -> Result<QueryResultSet, DuckDBClientError> {
     let prepared = prepare_statement(conn, sql, use_statement_cache)
@@ -167,7 +167,7 @@ pub(crate) fn query_rows_on_conn(
 fn collect_rows(
     stmt: &mut Statement<'_>,
     params: &BoundParams,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<CancelFlag>,
 ) -> Result<QueryResultSet, DuckDBClientError> {
     let ordered = resolve_ordered_params(stmt, params)?;
     stmt.execute(params_from_iter(ordered))
@@ -275,7 +275,7 @@ pub(crate) fn query_arrow_payload_on_conn(
     params: &BoundParams,
     batch_size: usize,
     mode: ArrowPayloadMode,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<CancelFlag>,
     use_statement_cache: bool,
 ) -> Result<ArrowResultPayload, DuckDBClientError> {
     let prepared = prepare_statement(conn, sql, use_statement_cache)
@@ -288,7 +288,7 @@ fn collect_arrow_payload(
     params: &BoundParams,
     batch_size: usize,
     mode: ArrowPayloadMode,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<CancelFlag>,
 ) -> Result<ArrowResultPayload, DuckDBClientError> {
     let ordered = resolve_ordered_params(stmt, params)?;
     let arrow_iter = stmt
@@ -394,7 +394,7 @@ pub(crate) fn stream_arrow_shm_batches_on_conn(
     sql: &str,
     params: &BoundParams,
     batch_size: usize,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<CancelFlag>,
     use_statement_cache: bool,
 ) -> Result<Vec<ShmArrowPayload>, DuckDBClientError> {
     let prepared = prepare_statement(conn, sql, use_statement_cache)
@@ -406,7 +406,7 @@ fn collect_arrow_shm_batches(
     stmt: &mut Statement<'_>,
     params: &BoundParams,
     batch_size: usize,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<CancelFlag>,
 ) -> Result<Vec<ShmArrowPayload>, DuckDBClientError> {
     let ordered = resolve_ordered_params(stmt, params)?;
     let arrow_iter = stmt
@@ -544,7 +544,7 @@ fn load_arrow_stream_on_conn(
     columns: Option<&[String]>,
     create_if_missing: bool,
     capture_batches: bool,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<CancelFlag>,
 ) -> Result<(i64, Option<TxBulkLoadSource>), DuckDBClientError> {
     let schema = input.schema();
     let (effective_col_names, col_indices) =
@@ -625,7 +625,7 @@ pub(crate) fn load_arrow_on_conn(
     columns: Option<&[String]>,
     create_if_missing: bool,
     capture_for_tx: bool,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<CancelFlag>,
 ) -> Result<(i64, Option<TxBulkLoadSource>), DuckDBClientError> {
     let (catalog_opt, schema_opt, table_name, quoted_table) = quote_qualified_table(table)?;
 

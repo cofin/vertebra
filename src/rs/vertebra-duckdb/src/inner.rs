@@ -329,19 +329,62 @@ pub(crate) enum TxBulkLoadSource {
     },
 }
 
+/// Per-operation cancellation flag tagged with the pool's interrupt epoch at registration.
+#[derive(Debug)]
+pub struct CancelFlag {
+    cancelled: AtomicBool,
+    epoch: u64,
+}
+
+impl CancelFlag {
+    #[inline]
+    pub(crate) fn new(epoch: u64) -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            epoch,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn load(&self, ordering: Ordering) -> bool {
+        self.cancelled.load(ordering)
+    }
+
+    #[inline]
+    pub(crate) fn store(&self, value: bool, ordering: Ordering) {
+        self.cancelled.store(value, ordering);
+    }
+
+    #[inline]
+    pub(crate) fn swap(&self, value: bool, ordering: Ordering) -> bool {
+        self.cancelled.swap(value, ordering)
+    }
+
+    #[inline]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
 struct WorkerSlot {
     conn: Mutex<Option<Connection>>,
     interrupt_handle: Mutex<Arc<InterruptHandle>>,
     observed_epoch: AtomicU64,
     busy: AtomicBool,
     active_checkouts: AtomicUsize,
-    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    active_cancel: Mutex<Option<Arc<CancelFlag>>>,
+    pool_closed: Arc<AtomicBool>,
+    pool_cancel_epoch: Arc<AtomicU64>,
     created_at: Mutex<Instant>,
     last_used_at: Mutex<Instant>,
 }
 
 impl WorkerSlot {
-    fn spawn(conn: Connection) -> Self {
+    fn spawn(
+        conn: Connection,
+        pool_closed: Arc<AtomicBool>,
+        pool_cancel_epoch: Arc<AtomicU64>,
+    ) -> Self {
         let now = Instant::now();
         let interrupt_handle = conn.interrupt_handle();
         Self {
@@ -351,6 +394,8 @@ impl WorkerSlot {
             busy: AtomicBool::new(false),
             active_checkouts: AtomicUsize::new(0),
             active_cancel: Mutex::new(None),
+            pool_closed,
+            pool_cancel_epoch,
             created_at: Mutex::new(now),
             last_used_at: Mutex::new(now),
         }
@@ -389,7 +434,19 @@ impl WorkerSlot {
         handle.interrupt();
     }
 
-    fn interrupt_if_matching(&self, cancel_flag: &Arc<AtomicBool>) -> bool {
+    fn interrupt_active(&self) {
+        let active = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(flag) = active.as_ref() {
+            flag.store(true, Ordering::Release);
+        }
+        drop(active);
+        self.interrupt_now();
+    }
+
+    fn interrupt_if_matching(&self, cancel_flag: &Arc<CancelFlag>) -> bool {
         let active = self
             .active_cancel
             .lock()
@@ -404,7 +461,7 @@ impl WorkerSlot {
         matches
     }
 
-    fn clear_active_cancel(&self, cancel_flag: &Arc<AtomicBool>) {
+    fn clear_active_cancel(&self, cancel_flag: &Arc<CancelFlag>) {
         let mut active = self
             .active_cancel
             .lock()
@@ -419,7 +476,7 @@ impl WorkerSlot {
 
     fn execute<T, F>(
         &self,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
         schema_epoch: &AtomicU64,
         invalidates: bool,
         f: F,
@@ -427,7 +484,14 @@ impl WorkerSlot {
     where
         F: FnOnce(&mut Connection) -> Result<T, DuckDBClientError>,
     {
-        if cancel_flag.load(Ordering::Acquire) {
+        if self.pool_closed.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::Operational(
+                "DuckDB worker connection is closed".to_string(),
+            ));
+        }
+        if cancel_flag.load(Ordering::Acquire)
+            || self.pool_cancel_epoch.load(Ordering::Acquire) != cancel_flag.epoch()
+        {
             return Err(DuckDBClientError::QueryTimeout(
                 "DuckDB query cancelled before execution".to_string(),
             ));
@@ -436,6 +500,11 @@ impl WorkerSlot {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.pool_closed.load(Ordering::Acquire) {
+            return Err(DuckDBClientError::Operational(
+                "DuckDB worker connection is closed".to_string(),
+            ));
+        }
         let Some(conn) = conn_guard.as_mut() else {
             return Err(DuckDBClientError::Operational(
                 "DuckDB worker connection is closed".to_string(),
@@ -446,7 +515,9 @@ impl WorkerSlot {
                 .active_cancel
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cancel_flag.load(Ordering::Acquire) {
+            if cancel_flag.load(Ordering::Acquire)
+                || self.pool_cancel_epoch.load(Ordering::Acquire) != cancel_flag.epoch()
+            {
                 return Err(DuckDBClientError::QueryTimeout(
                     "DuckDB query interrupted".into(),
                 ));
@@ -466,7 +537,10 @@ impl WorkerSlot {
         }
         self.clear_active_cancel(cancel_flag);
         self.busy.store(false, Ordering::Release);
-        if outcome.is_err() && cancel_flag.load(Ordering::Acquire) {
+        if outcome.is_err()
+            && (cancel_flag.load(Ordering::Acquire)
+                || self.pool_cancel_epoch.load(Ordering::Acquire) != cancel_flag.epoch())
+        {
             return Err(DuckDBClientError::QueryTimeout(
                 "DuckDB query interrupted".to_string(),
             ));
@@ -555,8 +629,8 @@ pub struct DuckDBInner {
     named_memory_seed: Mutex<Option<Arc<NamedMemorySeed>>>,
     reader_cursor: AtomicUsize,
     pub(crate) in_transaction: AtomicBool,
-    pub(crate) closed: AtomicBool,
-    active_cancels: Mutex<Vec<Arc<AtomicBool>>>,
+    pub(crate) closed: Arc<AtomicBool>,
+    cancel_epoch: Arc<AtomicU64>,
     tx_journal: Mutex<TxJournal>,
     pub(crate) statement_cache_size: usize,
     schema_epoch: AtomicU64,
@@ -817,7 +891,13 @@ impl DuckDBInner {
         )?;
         primary_conn.set_prepared_statement_cache_capacity(statement_cache_size);
 
-        let writer = Arc::new(WorkerSlot::spawn(primary_conn));
+        let closed = Arc::new(AtomicBool::new(false));
+        let cancel_epoch = Arc::new(AtomicU64::new(0));
+        let writer = Arc::new(WorkerSlot::spawn(
+            primary_conn,
+            Arc::clone(&closed),
+            Arc::clone(&cancel_epoch),
+        ));
 
         Ok(Arc::new(Self {
             database: normalized_db,
@@ -835,8 +915,8 @@ impl DuckDBInner {
             named_memory_seed: Mutex::new(named_memory_seed),
             reader_cursor: AtomicUsize::new(0),
             in_transaction: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            active_cancels: Mutex::new(Vec::new()),
+            closed,
+            cancel_epoch,
             tx_journal: Mutex::new(TxJournal::default()),
             statement_cache_size,
             schema_epoch: AtomicU64::new(0),
@@ -989,19 +1069,12 @@ impl DuckDBInner {
         }
     }
 
-    pub(crate) fn register_cancel_flag(&self) -> Arc<AtomicBool> {
-        let flag = Arc::new(AtomicBool::new(false));
-        let mut guard = self
-            .active_cancels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|f| Arc::strong_count(f) > 1);
-        guard.push(Arc::clone(&flag));
-        flag
+    pub(crate) fn register_cancel_flag(&self) -> Arc<CancelFlag> {
+        CancelFlag::new(self.cancel_epoch.load(Ordering::SeqCst))
     }
 
-    pub fn interrupt_matching(&self, cancel_flag: &Arc<AtomicBool>) {
-        cancel_flag.store(true, Ordering::Release);
+    pub fn interrupt_matching(&self, cancel_flag: &Arc<CancelFlag>) {
+        cancel_flag.store(true, Ordering::SeqCst);
         let mut matched = Vec::new();
         if self.writer.interrupt_if_matching(cancel_flag) {
             matched.push(Arc::clone(&self.writer));
@@ -1033,24 +1106,15 @@ impl DuckDBInner {
     }
 
     pub fn interrupt_all(&self) {
-        {
-            let mut guard = self
-                .active_cancels
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.retain(|f| Arc::strong_count(f) > 1);
-            for flag in guard.iter() {
-                flag.store(true, Ordering::Release);
-            }
-        }
-        self.writer.interrupt_now();
+        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        self.writer.interrupt_active();
         let readers = self
             .readers
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         for reader in &readers {
-            reader.interrupt_now();
+            reader.interrupt_active();
         }
     }
 
@@ -1120,7 +1184,7 @@ impl DuckDBInner {
 
     pub(crate) fn begin_pinned_tx(
         self: &Arc<Self>,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<PinnedDuckTx, DuckDBClientError> {
         PinnedDuckTx::begin(Arc::clone(self), cancel_flag)
     }
@@ -1198,7 +1262,11 @@ impl DuckDBInner {
                 ));
             }
             if 1 + readers.len() < self.max_connections {
-                let slot = Arc::new(WorkerSlot::spawn(fresh_conn));
+                let slot = Arc::new(WorkerSlot::spawn(
+                    fresh_conn,
+                    Arc::clone(&self.closed),
+                    Arc::clone(&self.cancel_epoch),
+                ));
                 let checkout = CheckedOutWorker::reader(Arc::clone(&slot));
                 readers.push(slot);
                 return Ok(checkout);
@@ -1233,7 +1301,7 @@ impl DuckDBInner {
         &self,
         is_read_only_query: bool,
         invalidates: bool,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
         f: F,
     ) -> Result<T, DuckDBClientError>
     where
@@ -1286,7 +1354,7 @@ impl DuckDBInner {
         &self,
         sql: String,
         params: BoundParams,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<StatementOutcome, DuckDBClientError> {
         let facts = self.checked_statement_facts(&sql)?;
         if !facts.returns_rows {
@@ -1317,7 +1385,7 @@ impl DuckDBInner {
         &self,
         sql: String,
         param_sets: Vec<BoundParams>,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<StatementOutcome, DuckDBClientError> {
         let total = self.execute_many_sql(sql, param_sets, cancel_flag)?;
         Ok(StatementOutcome {
@@ -1348,7 +1416,7 @@ impl DuckDBInner {
         &self,
         sql: String,
         params: BoundParams,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
         facts: &StatementFacts,
         run: impl FnOnce(&mut Connection, &str, &BoundParams, bool) -> Result<T, DuckDBClientError>,
     ) -> Result<T, DuckDBClientError> {
@@ -1375,7 +1443,7 @@ impl DuckDBInner {
         &self,
         sql: String,
         params: BoundParams,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
         facts: &StatementFacts,
     ) -> Result<i64, DuckDBClientError> {
         if facts.maybe_tx_control && self.run_tx_control(&sql, cancel_flag)? {
@@ -1388,7 +1456,7 @@ impl DuckDBInner {
         &self,
         sql: String,
         params: BoundParams,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<i64, DuckDBClientError> {
         let facts = self.checked_statement_facts(&sql)?;
         self.execute_with_facts(sql, params, cancel_flag, &facts)
@@ -1398,7 +1466,7 @@ impl DuckDBInner {
     fn run_tx_control(
         &self,
         sql: &str,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<bool, DuckDBClientError> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let trimmed_upper = trimmed.to_ascii_uppercase();
@@ -1449,7 +1517,7 @@ impl DuckDBInner {
         &self,
         sql: String,
         param_sets: Vec<BoundParams>,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<i64, DuckDBClientError> {
         let facts = self.checked_statement_facts(&sql)?;
         if param_sets.is_empty() {
@@ -1482,7 +1550,7 @@ impl DuckDBInner {
         &self,
         sql: String,
         params: BoundParams,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
         facts: &StatementFacts,
     ) -> Result<QueryResultSet, DuckDBClientError> {
         self.with_statement(
@@ -1500,7 +1568,7 @@ impl DuckDBInner {
         &self,
         sql: String,
         params: BoundParams,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<QueryResultSet, DuckDBClientError> {
         let facts = self.checked_statement_facts(&sql)?;
         self.query_with_facts(sql, params, cancel_flag, &facts)
@@ -1510,7 +1578,7 @@ impl DuckDBInner {
         &self,
         sql: String,
         params: BoundParams,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<Option<PointRow>, DuckDBClientError> {
         let facts = self.checked_statement_facts(&sql)?;
         if !facts.returns_rows {
@@ -1541,7 +1609,7 @@ impl DuckDBInner {
         &self,
         sql: String,
         params: BoundParams,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
         column_mode: PointColumnMode,
     ) -> Result<PointQueryResult, DuckDBClientError> {
         let facts = self.checked_statement_facts(&sql)?;
@@ -1570,7 +1638,7 @@ impl DuckDBInner {
         params: BoundParams,
         batch_size: usize,
         threshold_rows: usize,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<ArrowResultPayload, DuckDBClientError> {
         self.query_arrow_payload_mode(
             sql,
@@ -1586,7 +1654,7 @@ impl DuckDBInner {
         sql: String,
         params: BoundParams,
         batch_size: usize,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<ArrowResultPayload, DuckDBClientError> {
         self.query_arrow_payload_mode(
             sql,
@@ -1603,7 +1671,7 @@ impl DuckDBInner {
         params: BoundParams,
         batch_size: usize,
         mode: ArrowPayloadMode,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<ArrowResultPayload, DuckDBClientError> {
         let facts = self.checked_statement_facts(&sql)?;
         self.with_statement(
@@ -1630,7 +1698,7 @@ impl DuckDBInner {
         sql: String,
         params: BoundParams,
         batch_size: usize,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<Vec<ShmArrowPayload>, DuckDBClientError> {
         let facts = self.checked_statement_facts(&sql)?;
         self.with_statement(
@@ -1657,7 +1725,7 @@ impl DuckDBInner {
         source: BulkLoadSource,
         columns: Option<Vec<String>>,
         create_if_missing: bool,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<i64, DuckDBClientError> {
         self.ensure_open()?;
         if table.contains('\0') {
@@ -1701,7 +1769,7 @@ impl DuckDBInner {
         Ok(loaded)
     }
 
-    pub fn begin_tx(&self, cancel_flag: &Arc<AtomicBool>) -> Result<(), DuckDBClientError> {
+    pub fn begin_tx(&self, cancel_flag: &Arc<CancelFlag>) -> Result<(), DuckDBClientError> {
         self.ensure_open()?;
         if self.in_transaction.load(Ordering::Acquire) {
             return Err(DuckDBClientError::Transaction(
@@ -1720,7 +1788,7 @@ impl DuckDBInner {
         Ok(())
     }
 
-    pub fn commit_tx(&self, cancel_flag: &Arc<AtomicBool>) -> Result<(), DuckDBClientError> {
+    pub fn commit_tx(&self, cancel_flag: &Arc<CancelFlag>) -> Result<(), DuckDBClientError> {
         self.ensure_open()?;
         let res = self
             .writer
@@ -1745,7 +1813,7 @@ impl DuckDBInner {
         res
     }
 
-    pub fn rollback_tx(&self, cancel_flag: &Arc<AtomicBool>) -> Result<(), DuckDBClientError> {
+    pub fn rollback_tx(&self, cancel_flag: &Arc<CancelFlag>) -> Result<(), DuckDBClientError> {
         self.ensure_open()?;
         let res = self
             .writer
@@ -1817,7 +1885,7 @@ impl DuckDBInner {
     pub fn rollback_to_savepoint_tx(
         &self,
         name: &str,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<(), DuckDBClientError> {
         self.ensure_open()?;
         validate_sql_identifier(name, "savepoint")?;
@@ -1877,7 +1945,7 @@ impl Drop for DuckDBInner {
 fn replay_tx_ops(
     conn: &mut Connection,
     replay_ops: Vec<(TxLogOp, Option<Arc<str>>)>,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<CancelFlag>,
 ) -> Result<(), DuckDBClientError> {
     conn.execute_batch("ROLLBACK; BEGIN TRANSACTION")
         .map_err(DuckDBClientError::from_duckdb)?;
@@ -1952,7 +2020,7 @@ pub(crate) struct PinnedDuckTx {
 impl PinnedDuckTx {
     fn begin(
         inner: Arc<DuckDBInner>,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<Self, DuckDBClientError> {
         inner.ensure_open()?;
         if cancel_flag.load(Ordering::Acquire) {
@@ -2001,7 +2069,7 @@ impl PinnedDuckTx {
         &mut self,
         sql: String,
         params: BoundParams,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<i64, DuckDBClientError> {
         self.ensure_active()?;
         if cancel_flag.load(Ordering::Acquire) {
@@ -2068,7 +2136,7 @@ impl PinnedDuckTx {
         &mut self,
         sql: String,
         params: BoundParams,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<QueryResultSet, DuckDBClientError> {
         self.ensure_active()?;
         if cancel_flag.load(Ordering::Acquire) {
@@ -2100,7 +2168,7 @@ impl PinnedDuckTx {
         sql: String,
         params: BoundParams,
         batch_size: usize,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<ArrowResultPayload, DuckDBClientError> {
         self.ensure_active()?;
         if cancel_flag.load(Ordering::Acquire) {
@@ -2159,7 +2227,7 @@ impl PinnedDuckTx {
     pub(crate) fn rollback_to_savepoint(
         &mut self,
         name: &str,
-        cancel_flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<CancelFlag>,
     ) -> Result<(), DuckDBClientError> {
         self.ensure_active()?;
         validate_sql_identifier(name, "savepoint")?;
@@ -2197,7 +2265,7 @@ impl PinnedDuckTx {
         res
     }
 
-    pub(crate) fn commit(mut self, cancel_flag: &Arc<AtomicBool>) -> Result<(), DuckDBClientError> {
+    pub(crate) fn commit(mut self, cancel_flag: &Arc<CancelFlag>) -> Result<(), DuckDBClientError> {
         if !self.active {
             return Ok(());
         }
@@ -2380,7 +2448,7 @@ fn query_point_on_conn(
     conn: &mut Connection,
     sql: &str,
     params: &BoundParams,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<CancelFlag>,
     use_statement_cache: bool,
     column_mode: PointColumnMode,
     collect_hints: bool,
@@ -2403,7 +2471,7 @@ fn query_point_on_conn(
 fn collect_point_row(
     stmt: &mut Statement<'_>,
     params: &BoundParams,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &Arc<CancelFlag>,
     column_mode: PointColumnMode,
     collect_hints: bool,
 ) -> Result<PointQueryResult, DuckDBClientError> {
@@ -2557,7 +2625,7 @@ mod tests {
     #[test]
     fn test_cached_statements_survive_schema_changes_across_workers() {
         let pool = make_pool(2);
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = CancelFlag::new(0);
         let execute = |sql: &str| {
             pool.execute_sql(sql.into(), BoundParams::Empty, &flag)
                 .unwrap()
@@ -2593,7 +2661,7 @@ mod tests {
     #[test]
     fn test_cached_statement_rollback_and_savepoint_invalidation() {
         let pool = make_pool(2);
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = CancelFlag::new(0);
         let read = || pool.query_sql("SELECT count(*) FROM r".into(), BoundParams::Empty, &flag);
         for savepoint in [false, true] {
             pool.begin_tx(&flag).unwrap();
@@ -2616,7 +2684,7 @@ mod tests {
     #[test]
     fn test_failed_cached_statement_is_discarded() {
         let pool = make_pool(1);
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = CancelFlag::new(0);
         let cast = |s: &str| {
             pool.query_sql(
                 "SELECT CAST(? AS INTEGER)".into(),
@@ -2647,7 +2715,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pool.statement_cache_size, 0);
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = CancelFlag::new(0);
         pool.execute_sql(
             "CREATE TABLE t AS SELECT 1 AS a".into(),
             BoundParams::Empty,
@@ -3238,7 +3306,7 @@ mod tests {
             None,
         )
         .expect("open duckdb");
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = CancelFlag::new(0);
         inner
             .execute_sql(
                 "CREATE TABLE ffi_items (id BIGINT, label VARCHAR)".to_string(),
@@ -3387,7 +3455,7 @@ mod tests {
         )
         .expect("pool with init_statements should open");
         assert_eq!(pool.open_connections(), 1);
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = CancelFlag::new(0);
         let barrier = Arc::new(std::sync::Barrier::new(3));
         pool.writer
             .execute(&flag, &pool.schema_epoch, false, |_| {
@@ -3443,7 +3511,7 @@ mod tests {
             None,
         )
         .expect("pool should open");
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = CancelFlag::new(0);
         let barrier = Arc::new(std::sync::Barrier::new(4));
         pool.writer
             .execute(&flag, &pool.schema_epoch, false, |_| {
@@ -3519,7 +3587,7 @@ mod tests {
             Some(5),
         )
         .expect("pool with recycle should open");
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = CancelFlag::new(0);
         run(
             &pool,
             "CREATE TABLE mem_keep (id INTEGER)",
@@ -3637,9 +3705,26 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_all_cancels_queued_operations_waiting_on_slot() {
+        let pool = make_pool(1);
+        let queued_flag = pool.register_cancel_flag();
+        pool.interrupt_all();
+        let res = pool.query_sql("SELECT 1".to_string(), BoundParams::Empty, &queued_flag);
+        assert!(
+            matches!(res, Err(DuckDBClientError::QueryTimeout(_))),
+            "queued op registered before interrupt_all must abort: {res:?}"
+        );
+        let fresh_flag = pool.register_cancel_flag();
+        let fresh = pool
+            .query_sql("SELECT 7".to_string(), BoundParams::Empty, &fresh_flag)
+            .expect("operation registered after interrupt_all must succeed");
+        assert_eq!(fresh.rows, vec![vec![DuckValue::Int(7)]]);
+    }
+
+    #[test]
     fn test_query_point_sql_hit_miss_params_and_read_only() {
         let pool = make_pool(2);
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = CancelFlag::new(0);
         run(
             &pool,
             "CREATE TABLE pt_users (id INTEGER PRIMARY KEY, name VARCHAR, note VARCHAR)",
@@ -3753,7 +3838,7 @@ mod tests {
         run(&p1, "CREATE TABLE items (id INT)", BoundParams::Empty);
         run(&p1, "INSERT INTO items VALUES (42)", BoundParams::Empty);
 
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = CancelFlag::new(0);
         let shared_res = p2
             .query_sql(
                 "SELECT id FROM items".to_string(),

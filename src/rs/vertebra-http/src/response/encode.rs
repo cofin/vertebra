@@ -19,24 +19,52 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use http_body_util::Either;
 use hyper::body::Body;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::time::Instant;
 use tracing::warn;
 use vertebra_core::transport::{encode_headers_compact, iter_raw_headers};
 
+struct StackText<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackText<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        // SAFETY: `write_str` only copies valid UTF-8 slices into `self.buf[..self.len]`.
+        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) }
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackText<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len.checked_add(bytes.len()).ok_or(std::fmt::Error)?;
+        if end > N {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
 pub(super) struct CapturedRequestLog {
     started: Instant,
-    method: Method,
-    uri: http::Uri,
     protocol: &'static str,
     scheme: &'static str,
-    host: Option<HeaderValue>,
     peer_ip: std::net::IpAddr,
-    referer: Option<HeaderValue>,
-    user_agent: Option<HeaderValue>,
-    request_id: Option<HeaderValue>,
-    trace_context: Option<vertebra_core::telemetry::W3cTraceContext>,
+    capture_ref_ua: bool,
     request_headers: Option<HeaderMap>,
+    trace_context: Option<vertebra_core::telemetry::W3cTraceContext>,
 }
 
 pub(super) async fn collect_request_body(
@@ -178,24 +206,15 @@ pub(super) fn capture_request_log_state(
 ) -> CapturedRequestLog {
     let structured = logger.structured_config();
     let capture_ref_ua = structured.is_none_or(|cfg| cfg.needs_referer_or_ua());
-    let host = structured
-        .and_then(|_| parts.headers.get(header::HOST))
-        .cloned();
-    let request_id = structured
-        .filter(|cfg| cfg.needs_request_id())
-        .and_then(|_| parts.headers.get("x-request-id"))
-        .cloned();
-    let trace_context = structured
-        .filter(|cfg| cfg.needs_trace_context())
-        .and_then(|_| extract_trace_context(&parts.headers));
     let request_headers = structured
         .filter(|cfg| cfg.needs_request_headers())
         .map(|_| parts.headers.clone());
+    let trace_context = structured
+        .filter(|cfg| cfg.needs_trace_context())
+        .and_then(|_| extract_trace_context(&parts.headers));
 
     CapturedRequestLog {
         started: Instant::now(),
-        method: parts.method.clone(),
-        uri: parts.uri.clone(),
         protocol: match parts.version {
             http::Version::HTTP_10 => "HTTP/1.0",
             http::Version::HTTP_11 => "HTTP/1.1",
@@ -204,53 +223,61 @@ pub(super) fn capture_request_log_state(
             _ => "HTTP/1.1",
         },
         scheme: if secure { "https" } else { "http" },
-        host,
         peer_ip: peer_addr.ip(),
-        referer: capture_ref_ua
-            .then(|| parts.headers.get(header::REFERER).cloned())
-            .flatten(),
-        user_agent: capture_ref_ua
-            .then(|| parts.headers.get(header::USER_AGENT).cloned())
-            .flatten(),
-        request_id,
-        trace_context,
+        capture_ref_ua,
         request_headers,
+        trace_context,
     }
 }
 
-fn log_header(value: &Option<HeaderValue>) -> Option<&str> {
-    value.as_ref()?.to_str().ok()
+fn log_header(value: Option<&HeaderValue>) -> Option<&str> {
+    value?.to_str().ok()
 }
 
 pub(super) fn emit_access_log(
     logger: &AccessLogger,
     captured: CapturedRequestLog,
+    parts: &http::request::Parts,
     resp: &HttpResponse,
 ) {
     let resp_bytes = resp.body().size_hint().lower() as usize;
     let duration_micros = captured.started.elapsed().as_micros() as u64;
-    let client_ip = captured.peer_ip.to_string();
-    let referer = log_header(&captured.referer).unwrap_or("-");
-    let user_agent = log_header(&captured.user_agent).unwrap_or("-");
-    if logger.structured_config().is_some() {
-        let host = log_header(&captured.host)
-            .or_else(|| captured.uri.authority().map(http::uri::Authority::as_str))
+    let mut ip_buf = StackText::<48>::new();
+    let _ = write!(&mut ip_buf, "{}", captured.peer_ip);
+    let client_ip = ip_buf.as_str();
+    let referer = if captured.capture_ref_ua {
+        log_header(parts.headers.get(header::REFERER)).unwrap_or("-")
+    } else {
+        "-"
+    };
+    let user_agent = if captured.capture_ref_ua {
+        log_header(parts.headers.get(header::USER_AGENT)).unwrap_or("-")
+    } else {
+        "-"
+    };
+    if let Some(cfg) = logger.structured_config() {
+        let host = log_header(parts.headers.get(header::HOST))
+            .or_else(|| parts.uri.authority().map(http::uri::Authority::as_str))
             .unwrap_or("");
-        let req_id = log_header(&captured.request_id)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| extract_request_id(resp.headers()));
+        let req_id = if cfg.needs_request_id() {
+            log_header(parts.headers.get("x-request-id"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+        .or_else(|| extract_request_id(resp.headers()));
         let trace_ctx = captured
             .trace_context
             .or_else(|| extract_trace_context(resp.headers()));
         logger.log_structured(&StructuredLogContext {
-            method: captured.method.as_str(),
-            path: captured.uri.path(),
-            query: captured.uri.query(),
+            method: parts.method.as_str(),
+            path: parts.uri.path(),
+            query: parts.uri.query(),
             protocol: captured.protocol,
             scheme: captured.scheme,
             host,
-            client_ip: &client_ip,
+            client_ip,
             referer,
             user_agent,
             request_id: req_id,
@@ -263,9 +290,9 @@ pub(super) fn emit_access_log(
         });
     } else {
         logger.record(&AccessLogEntry {
-            remote_addr: &client_ip,
-            method: captured.method.as_str(),
-            path: captured.uri.path(),
+            remote_addr: client_ip,
+            method: parts.method.as_str(),
+            path: parts.uri.path(),
             protocol: captured.protocol,
             status: resp.status().as_u16(),
             response_bytes: resp_bytes,

@@ -13,11 +13,13 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 #[cfg(unix)]
 use pyo3::types::{PyWeakrefMethods, PyWeakrefReference};
+#[cfg(unix)]
+use vertebra_db::py_async::{
+    ManualTaskCompletion, create_manual_task_awaitable, db_runtime_handle, ready_err,
+};
 use vertebra_db::py_async::{
     TaskAwaitable, WireResult, block_on_db, raw_status, spawn_rust_db_task_with_attr_and_cancel,
 };
-#[cfg(unix)]
-use vertebra_db::py_async::{db_runtime_handle, ready_err};
 use vertebra_db::py_cursor::{
     BufferedCursorState, build_description_7tuple, impl_async_buffered_cursor_methods,
     impl_sync_buffered_cursor_methods, lock_state as lock_cursor_state, names_to_py_list,
@@ -30,7 +32,7 @@ use crate::async_client::POSTGRES_COMPLETION_DRAINER_ATTR;
 use crate::bind_plan::{order_parameters, plan_for};
 use crate::errors::{PostgresError, instantiate_exc, postgres_error_to_py, resolve_py_exceptions};
 #[cfg(unix)]
-use crate::pool::{LoopReaderSlot, is_clean_oneshot_query};
+use crate::pool::{LoopReaderSlot, is_clean_oneshot_tag};
 use crate::pool::{
     OneshotCancelToken, PooledConnection, PostgresPool, is_lease_clean_idle,
     return_untouched_oneshot_lease,
@@ -101,9 +103,10 @@ pub(crate) fn cell_to_py(py: Python<'_>, cell: &PgValue) -> PyResult<Py<PyAny>> 
 
 /// Convert one decoded PostgreSQL row into a public Python tuple matching `_project_public_row`.
 pub(crate) fn row_to_tuple(py: Python<'_>, row: &[PgValue]) -> PyResult<Py<PyTuple>> {
+    let types = resolve_python_types(py).map_err(|e| postgres_error_to_py(py, e))?;
     let mut cells = Vec::with_capacity(row.len());
     for cell in row {
-        cells.push(cell_to_py(py, cell)?);
+        cells.push(project_cell(py, cell, types, JsonDecodeMode::Decode)?);
     }
     Ok(PyTuple::new(py, cells)?.unbind())
 }
@@ -226,6 +229,7 @@ pub(crate) fn row_dicts(py: Python<'_>, result: &QueryResult) -> PyResult<Py<PyA
     if result.columns.is_empty() || result.rows.is_empty() {
         return Ok(PyList::empty(py).into_any().unbind());
     }
+    let types = resolve_python_types(py).map_err(|e| postgres_error_to_py(py, e))?;
     let mut keys = Vec::with_capacity(result.columns.len());
     for col in &result.columns {
         keys.push(PyString::new(py, &col.name));
@@ -234,7 +238,7 @@ pub(crate) fn row_dicts(py: Python<'_>, result: &QueryResult) -> PyResult<Py<PyA
     for row in &result.rows {
         let dict = PyDict::new(py);
         for (key, cell) in keys.iter().zip(row.iter()) {
-            let val = cell_to_py(py, cell)?;
+            let val = project_cell(py, cell, types, JsonDecodeMode::Decode)?;
             dict.set_item(key, val)?;
         }
         dicts.push(dict);
@@ -1262,7 +1266,7 @@ struct PersistentLoopReader {
     loop_ptr: usize,
     loop_weakref: Py<PyWeakrefReference>,
     fd: std::os::fd::RawFd,
-    reader: Py<PgLoopOneshot>,
+    reader_weakref: Py<PyWeakrefReference>,
     registered: Arc<AtomicBool>,
 }
 
@@ -1390,7 +1394,10 @@ fn detach_lease_reader_on_loop(
 }
 
 #[cfg(unix)]
-fn cancel_and_drain_loop_lease(mut lease: PooledConnection) {
+fn cancel_and_drain_loop_lease(
+    mut lease: PooledConnection,
+    detach_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+) {
     let cancel_handle = lease.postgres_cancel_handle();
     let reset_timeout = lease.pool().options().reset_timeout;
     let had_ambient = lease.transaction_status != TransactionStatus::Idle
@@ -1398,6 +1405,9 @@ fn cancel_and_drain_loop_lease(mut lease: PooledConnection) {
         || !lease.notifications.is_empty();
     db_runtime_handle().spawn(async move {
         let reset_deadline = tokio::time::Instant::now() + reset_timeout;
+        if let Some(rx) = detach_rx {
+            let _ = tokio::time::timeout_at(reset_deadline, rx).await;
+        }
         let _ = cancel_handle.cancel_until(reset_deadline).await;
         let drained = if !lease.is_closed()
             && (lease.exchange_state != ExchangeState::Idle || lease.in_standalone_exchange())
@@ -1422,7 +1432,7 @@ fn cancel_and_drain_loop_lease(mut lease: PooledConnection) {
 struct InFlightLoopOneshot {
     lease: Option<PooledConnection>,
     loop_obj: Py<PyAny>,
-    future: Py<PyAny>,
+    completion: ManualTaskCompletion,
     exchange: Box<LoopCachedExchange>,
     build: RowBuilder,
 }
@@ -1440,13 +1450,7 @@ impl Drop for InFlightLoopOneshot {
 }
 
 #[cfg(unix)]
-#[pyclass(
-    name = "_PgLoopOneshot",
-    module = "vertebra.db.adapters.postgres._native",
-    frozen,
-    immutable_type
-)]
-struct PgLoopOneshot {
+struct PgLoopOneshotInner {
     fd: std::os::fd::RawFd,
     loop_weakref: Py<PyWeakrefReference>,
     registered: Arc<AtomicBool>,
@@ -1454,61 +1458,68 @@ struct PgLoopOneshot {
 }
 
 #[cfg(unix)]
+impl PgLoopOneshotInner {
+    fn cancel_in_flight_any_thread(&self, loop_thread: std::thread::ThreadId) {
+        let taken = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(mut in_flight) = taken else {
+            return;
+        };
+        let Some(mut lease) = in_flight.lease.take() else {
+            return;
+        };
+        if std::thread::current().id() == loop_thread {
+            let _ = Python::try_attach(|py| {
+                detach_lease_reader_on_loop(py, &mut lease, in_flight.loop_obj.bind(py));
+            });
+            cancel_and_drain_loop_lease(lease, None);
+        } else {
+            let detach_rx = lease
+                .take_loop_reader()
+                .and_then(|slot| slot.detach_async());
+            cancel_and_drain_loop_lease(lease, detach_rx);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[pyclass(
+    name = "_PgLoopOneshot",
+    module = "vertebra.db.adapters.postgres._native",
+    frozen,
+    immutable_type,
+    weakref
+)]
+struct PgLoopOneshot {
+    inner: Arc<PgLoopOneshotInner>,
+}
+
+#[cfg(unix)]
 #[pymethods]
 impl PgLoopOneshot {
-    #[pyo3(signature = (done_fut = None))]
-    fn __call__(
-        slf: &Bound<'_, Self>,
-        py: Python<'_>,
-        done_fut: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<()> {
-        if let Some(fut) = done_fut {
-            let cancelled = fut
-                .call_method0(intern!(py, "cancelled"))
-                .and_then(|v| v.extract::<bool>())
-                .unwrap_or(false);
-            if cancelled {
-                let taken = slf
-                    .get()
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if let Some(mut in_flight) = taken
-                    && let Some(mut lease) = in_flight.lease.take()
-                {
-                    detach_lease_reader_on_loop(py, &mut lease, in_flight.loop_obj.bind(py));
-                    cancel_and_drain_loop_lease(lease);
-                }
-            }
-            return Ok(());
-        }
-
-        let Some(mut in_flight) = slf
-            .get()
+    fn __call__(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<()> {
+        let inner = &slf.get().inner;
+        let Some(mut in_flight) = inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         else {
-            if slf.get().registered.swap(false, Ordering::AcqRel)
-                && let Some(loop_obj) = slf.get().loop_weakref.bind(py).upgrade()
+            if inner.registered.swap(false, Ordering::AcqRel)
+                && let Some(loop_obj) = inner.loop_weakref.bind(py).upgrade()
             {
-                let _ = loop_obj.call_method1(intern!(py, "remove_reader"), (slf.get().fd,));
+                let _ = loop_obj.call_method1(intern!(py, "remove_reader"), (inner.fd,));
             }
             return Ok(());
         };
 
-        let fut_is_done = in_flight
-            .future
-            .bind(py)
-            .call_method0(intern!(py, "done"))
-            .and_then(|v| v.extract::<bool>())
-            .unwrap_or(true);
-        if fut_is_done {
+        if in_flight.completion.is_done() {
             if let Some(mut lease) = in_flight.lease.take() {
                 detach_lease_reader_on_loop(py, &mut lease, in_flight.loop_obj.bind(py));
-                cancel_and_drain_loop_lease(lease);
+                cancel_and_drain_loop_lease(lease, None);
             }
             return Ok(());
         }
@@ -1523,17 +1534,22 @@ impl PgLoopOneshot {
 
         match step {
             LoopReadStep::Pending => {
-                let mut guard = slf
-                    .get()
+                let mut guard = inner
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if in_flight.completion.is_done() {
+                    drop(guard);
+                    if let Some(mut lease) = in_flight.lease.take() {
+                        detach_lease_reader_on_loop(py, &mut lease, in_flight.loop_obj.bind(py));
+                        cancel_and_drain_loop_lease(lease, None);
+                    }
+                    return Ok(());
+                }
                 *guard = Some(in_flight);
                 Ok(())
             }
             LoopReadStep::Done(outcome) => {
-                let fut = in_flight.future.bind(py);
-                let _ = fut.call_method1(intern!(py, "remove_done_callback"), (slf,));
                 let mut lease = in_flight
                     .lease
                     .take()
@@ -1546,10 +1562,8 @@ impl PgLoopOneshot {
                             && lease.transaction_status == TransactionStatus::Idle
                             && lease.open_portals.is_empty()
                             && lease.notifications.is_empty()
-                            && is_clean_oneshot_query(
-                                &in_flight.exchange.sql,
-                                &query_result.command_tag,
-                            );
+                            && in_flight.exchange.clean_oneshot_sql
+                            && is_clean_oneshot_tag(&query_result.command_tag);
                         if is_clean {
                             lease.return_clean();
                         } else {
@@ -1563,15 +1577,8 @@ impl PgLoopOneshot {
                             });
                         }
                         match (in_flight.build)(py, &query_result) {
-                            Ok(val) => {
-                                let _ = fut.call_method1(intern!(py, "set_result"), (val,));
-                            }
-                            Err(py_err) => {
-                                let _ = fut.call_method1(
-                                    intern!(py, "set_exception"),
-                                    (py_err.into_value(py),),
-                                );
-                            }
+                            Ok(val) => in_flight.completion.resolve_ok(py, val),
+                            Err(py_err) => in_flight.completion.resolve_err(py, py_err),
                         }
                     }
                     Err(pg_err) => {
@@ -1583,8 +1590,7 @@ impl PgLoopOneshot {
                             let _ = lease.release().await;
                         });
                         let py_err = postgres_error_to_py(py, pg_err);
-                        let _ = fut
-                            .call_method1(intern!(py, "set_exception"), (py_err.into_value(py),));
+                        in_flight.completion.resolve_err(py, py_err);
                     }
                 }
                 Ok(())
@@ -1626,7 +1632,9 @@ pub(crate) fn spawn_pool_single_call<'py>(
                         .loop_reader()
                         .and_then(|slot| slot.as_any().downcast_ref::<PersistentLoopReader>())
                         .filter(|reg| reg.fd == fd && reg.matches_loop(py, &loop_obj))
-                        .map(|reg| reg.reader.clone_ref(py));
+                        .and_then(|reg| reg.reader_weakref.bind(py).upgrade())
+                        .and_then(|obj| obj.cast_into::<PgLoopOneshot>().ok())
+                        .map(Bound::unbind);
 
                     let driver_opt: Option<Py<PgLoopOneshot>> = if let Some(reader) =
                         existing_reader
@@ -1639,12 +1647,15 @@ pub(crate) fn spawn_pool_single_call<'py>(
                         let driver_py = Py::new(
                             py,
                             PgLoopOneshot {
-                                fd,
-                                loop_weakref: loop_weak.clone().unbind(),
-                                registered: Arc::clone(&registered),
-                                state: Mutex::new(None),
+                                inner: Arc::new(PgLoopOneshotInner {
+                                    fd,
+                                    loop_weakref: loop_weak.clone().unbind(),
+                                    registered: Arc::clone(&registered),
+                                    state: Mutex::new(None),
+                                }),
                             },
                         )?;
+                        let reader_weakref = PyWeakrefReference::new(driver_py.bind(py))?.unbind();
                         if loop_obj
                             .call_method1(intern!(py, "add_reader"), (fd, driver_py.bind(py)))
                             .is_err()
@@ -1660,7 +1671,7 @@ pub(crate) fn spawn_pool_single_call<'py>(
                                 loop_ptr: loop_obj.as_ptr() as usize,
                                 loop_weakref: loop_weak.unbind(),
                                 fd,
-                                reader: driver_py.clone_ref(py),
+                                reader_weakref,
                                 registered,
                             }));
                             Some(driver_py)
@@ -1675,26 +1686,30 @@ pub(crate) fn spawn_pool_single_call<'py>(
                     };
                     match lease.try_write_prepared_loop_query() {
                         LoopWriteOutcome::SentAll => {
-                            let fut = loop_obj.call_method0(intern!(py, "create_future"))?;
+                            let inner_weak = Arc::downgrade(&driver_py.get().inner);
+                            let loop_thread = std::thread::current().id();
+                            let (awaitable, completion) =
+                                create_manual_task_awaitable(py, &loop_obj, move || {
+                                    if let Some(inner) = inner_weak.upgrade() {
+                                        inner.cancel_in_flight_any_thread(loop_thread);
+                                    }
+                                })?;
                             {
                                 let mut guard = driver_py
                                     .get()
+                                    .inner
                                     .state
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 *guard = Some(InFlightLoopOneshot {
                                     lease: Some(lease),
                                     loop_obj: loop_obj.clone().unbind(),
-                                    future: fut.clone().unbind(),
+                                    completion,
                                     exchange,
                                     build,
                                 });
                             }
-                            fut.call_method1(
-                                intern!(py, "add_done_callback"),
-                                (driver_py.bind(py),),
-                            )?;
-                            return Ok(fut.unbind());
+                            return Ok(awaitable.into_any().unbind());
                         }
                         LoopWriteOutcome::WouldBlock => {
                             detach_lease_reader_on_loop(py, &mut lease, &loop_obj);
@@ -1710,7 +1725,7 @@ pub(crate) fn spawn_pool_single_call<'py>(
                             let had_ambient = lease.transaction_status != TransactionStatus::Idle
                                 || !lease.open_portals.is_empty();
                             let reset_timeout = lease.pool().options().reset_timeout;
-                            let sql_owned = exchange.sql.clone();
+                            let clean_oneshot_sql = exchange.clean_oneshot_sql;
                             let awaitable = spawn_rust_db_task_with_attr_and_cancel(
                                 py,
                                 async move {
@@ -1743,10 +1758,8 @@ pub(crate) fn spawn_pool_single_call<'py>(
                                             let is_clean = !saw_change
                                                 && is_lease_clean_idle(&lease, had_ambient)
                                                 && lease.notifications.is_empty()
-                                                && is_clean_oneshot_query(
-                                                    &sql_owned,
-                                                    &query_result.command_tag,
-                                                );
+                                                && clean_oneshot_sql
+                                                && is_clean_oneshot_tag(&query_result.command_tag);
                                             if is_clean {
                                                 lease.return_clean();
                                             } else {

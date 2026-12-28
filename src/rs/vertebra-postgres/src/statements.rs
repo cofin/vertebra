@@ -181,6 +181,8 @@ pub struct CachedStatement {
     pub description: PreparedDescription,
     /// Schema generation under which this statement was prepared.
     pub schema_generation: u64,
+    /// Whether the statement SQL is safe to return clean to the pool without `DISCARD ALL`.
+    pub clean_oneshot_sql: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -403,6 +405,7 @@ impl StatementCache {
         if self.capacity == 0 {
             return None;
         }
+        let clean_oneshot_sql = crate::pool::is_clean_oneshot_sql(&sql);
         let key = StatementKey {
             sql,
             param_oids,
@@ -412,6 +415,7 @@ impl StatementCache {
             name,
             description,
             schema_generation: self.schema_generation,
+            clean_oneshot_sql,
         };
         if let Some(&idx) = self.index.get(&key) {
             if let Some((_, old)) = &mut self.slots[idx].entry {

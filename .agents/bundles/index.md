@@ -57,5 +57,5 @@ Root index for **Vertebra** — a Rust-backed Python and TypeScript web runtime 
 
 ## 3. Research & Activity Log
 
-- **[Custom Rust Event Loop vs Runtime Bridge Unification](research/custom_event_loop_20261223.md)** — Active research dossier backing `native-async-runtime` and `native-event-loop`.
+- **[Custom Rust Event Loop vs Runtime Bridge Unification](research/custom_event_loop_20261223.md)** — Research dossier backing [ADR-012](knowledge/decisions/adr-012-custom-event-loop-decision.md) and `hot-path-debloat`.
 - **[Bundle Activity Log](log.md)** — Chronological log of bundle initialization, syntheses, and archived flows. (`specs/` and `research/` are lazy and materialized only when active specifications or open research briefs exist.)

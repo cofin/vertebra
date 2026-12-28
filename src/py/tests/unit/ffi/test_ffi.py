@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextvars
 import gc
+import importlib.util
 import io
 import sys
 import threading
@@ -60,6 +61,7 @@ from vertebra._vertebra import (
     submit_batch_raw,
     submit_stream_frame,
 )
+from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig
 from vertebra.server.dispatch.batch import (
     BatchDispatchPlan,
     dispatch_batch,
@@ -1193,3 +1195,182 @@ def test_request_headers_dict_handles_many_headers_and_duplicates() -> None:
         "x-custom-two": "second",
     }
     assert request.headers_dict() == request.headers.as_dict() == expected
+
+
+def test_task_awaitable_future_protocol_and_direct_request_task_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`TaskAwaitable` implements the Future protocol and resumes `_RequestTask` without `loop.create_future`."""
+    if importlib.util.find_spec("vertebra.db.adapters.sqlite._native") is None:
+        pytest.skip("requires built vertebra.db.adapters.sqlite._native")
+
+    loop = asyncio.new_event_loop()
+    created_futures = 0
+    orig_create_future = loop.create_future
+
+    def _counting_create_future() -> asyncio.Future[Any]:
+        nonlocal created_futures
+        created_futures += 1
+        return orig_create_future()
+
+    monkeypatch.setattr(loop, "create_future", _counting_create_future)
+    driver = AsyncSQLiteDriver(SQLiteConfig(path=":memory:"))
+    observed_future_checks: list[bool] = []
+    callback_results: list[int] = []
+
+    async def _exercise() -> None:
+        nonlocal created_futures
+        await driver.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        await driver.execute("INSERT INTO items (id, label) VALUES (1, 'one'), (2, 'two')")
+
+        client = driver._require_client()
+        aw_one = client.fetch_value("SELECT id FROM items WHERE id = ?", (1,))
+        aw_two = client.fetch_value("SELECT id FROM items WHERE id = ?", (2,))
+        assert asyncio.isfuture(aw_one)
+        assert asyncio.ensure_future(aw_one) is aw_one
+        assert aw_one.get_loop() is loop
+        aw_one.add_done_callback(lambda fut: callback_results.append(int(fut.result())))
+        vals = await asyncio.gather(aw_one, aw_two)
+        assert list(vals) == [1, 2]
+        await asyncio.sleep(0)
+        assert callback_results == [1]
+
+        init_transport()
+        done_fut: asyncio.Future[int] = orig_create_future()
+        created_futures = 0
+        fifo_events: list[str] = []
+
+        async def _handler() -> bytes:
+            aw = client.fetch_value("SELECT label FROM items WHERE id = ?", (2,))
+            observed_future_checks.append(asyncio.isfuture(aw) and asyncio.current_task() is not None)
+            label = await aw
+            done_fut.set_result(created_futures)
+            return str(label).encode()
+
+        async def _gc_during_suspend_handler() -> bytes:
+            aw: Any = client.fetch_value(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000) "
+                "SELECT count(*) FROM cnt"
+            )
+            aw.add_done_callback(lambda _f: fifo_events.append("cb"))
+            total = await aw
+            fifo_events.append("after_await")
+            return str(total).encode()
+
+        with _native.TestResponseSink() as sink:
+            drive_native_batch([(777, _handler(), 200), (778, _gc_during_suspend_handler(), 200)], loop_obj=loop)
+            gc.collect()
+            gc.collect()
+            assert await done_fut == 0
+            deadline = time.monotonic() + 5.0
+            while len(sink.responses) < 2 and time.monotonic() < deadline:
+                gc.collect()
+                await asyncio.sleep(0.01)
+        assert observed_future_checks == [True]
+        assert fifo_events == ["cb", "after_await"]
+        by_id = {r.request_id: (r.status, r.body) for r in sink.responses}
+        assert by_id == {777: (200, b"two"), 778: (200, b"50000")}
+
+    try:
+        loop.run_until_complete(_exercise())
+    finally:
+        loop.run_until_complete(driver.close())
+        loop.close()
+
+
+async def test_request_task_scope_reuse_isolation() -> None:
+    """RequestTaskScope reuses untouched tasks and allocates fresh tasks on strong, weak, or cross-thread capture."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+
+    untouched_ids: list[int] = []
+    strong_tasks: list[Any] = []
+    weak_refs: list[weakref.ReferenceType[Any]] = []
+    weak_peer_tasks: list[Any] = []
+    other_thread_ready = threading.Event()
+    other_thread_release = threading.Event()
+    other_thread_holder: list[Any] = []
+    cross_thread_peer_tasks: list[Any] = []
+
+    async def _untouched() -> bytes:
+        task: object = asyncio.current_task()
+        assert isinstance(task, _RequestTask)
+        untouched_ids.append(id(task))
+        return b"ok"
+
+    async def _keep_strong() -> bytes:
+        task: object = asyncio.current_task()
+        assert isinstance(task, _RequestTask)
+        strong_tasks.append(task)
+        return b"ok"
+
+    async def _keep_weak() -> bytes:
+        task: object = asyncio.current_task()
+        assert isinstance(task, _RequestTask)
+        weak_refs.append(weakref.ref(task))
+        return b"ok"
+
+    async def _observe_after_weak() -> bytes:
+        task: object = asyncio.current_task()
+        assert isinstance(task, _RequestTask)
+        weak_peer_tasks.append(task)
+        return b"ok"
+
+    def _hold_on_thread(task_obj: Any) -> None:
+        other_thread_holder.append(task_obj)
+        other_thread_ready.set()
+        other_thread_release.wait(timeout=5.0)
+
+    holder_thread: list[threading.Thread] = []
+
+    async def _share_with_thread() -> bytes:
+        task: object = asyncio.current_task()
+        assert isinstance(task, _RequestTask)
+        thread = threading.Thread(target=_hold_on_thread, args=(task,))
+        thread.start()
+        holder_thread.append(thread)
+        assert other_thread_ready.wait(timeout=5.0)
+        return b"ok"
+
+    async def _observe_after_thread() -> bytes:
+        task: object = asyncio.current_task()
+        assert isinstance(task, _RequestTask)
+        cross_thread_peer_tasks.append(task)
+        return b"ok"
+
+    with _native.TestResponseSink():
+        drive_native_batch([(950, _untouched(), 200), (951, _untouched(), 200)], loop_obj=loop, is_current_loop=True)
+        drive_native_batch(
+            [(952, _keep_strong(), 200), (953, _keep_strong(), 200)],
+            loop_obj=loop,
+            is_current_loop=True,
+        )
+        drive_native_batch(
+            [(954, _keep_weak(), 200), (955, _observe_after_weak(), 200)],
+            loop_obj=loop,
+            is_current_loop=True,
+        )
+        try:
+            drive_native_batch(
+                [(956, _share_with_thread(), 200), (957, _observe_after_thread(), 200)],
+                loop_obj=loop,
+                is_current_loop=True,
+            )
+            assert len(other_thread_holder) == 1
+            assert other_thread_holder[0] is not cross_thread_peer_tasks[0]
+            assert other_thread_holder[0].done() is True
+            assert other_thread_holder[0].result() is None
+        finally:
+            other_thread_release.set()
+            for thread in holder_thread:
+                thread.join(timeout=5.0)
+
+    assert len(untouched_ids) == 2
+    assert untouched_ids[0] == untouched_ids[1]
+    assert len(strong_tasks) == 2
+    assert strong_tasks[0] is not strong_tasks[1]
+    assert strong_tasks[0].done() is True
+    assert strong_tasks[0].result() is None
+    assert strong_tasks[1].done() is True
+    assert weak_refs[0]() is not weak_peer_tasks[0]
+    assert _active_request_tasks() == 0

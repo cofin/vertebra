@@ -239,14 +239,11 @@ fn write_nested(out: &mut Vec<u8>, value: &DuckValue) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
     use duckdb::Connection;
 
     use super::*;
     use crate::exec::query_rows_on_conn;
-    use crate::inner::BoundParams;
+    use crate::inner::{BoundParams, CancelFlag};
     use WireOutputFormat::{JsonBytes, MsgPackBytes};
 
     #[test]
@@ -261,7 +258,7 @@ mod tests {
             &mut conn,
             sql,
             &BoundParams::Empty,
-            &Arc::new(AtomicBool::new(false)),
+            &CancelFlag::new(0),
             true,
         )
         .unwrap();

@@ -3,6 +3,7 @@
 //! This crate provides foundational types and protocols used across the
 //! Vertebra ecosystem for zero-copy inter-process communication.
 
+pub mod blocking_lane;
 pub mod bridge;
 pub mod broker;
 pub mod broker_attach;

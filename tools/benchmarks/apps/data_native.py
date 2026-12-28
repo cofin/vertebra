@@ -23,7 +23,7 @@ from tools.benchmarks.apps._data_backend import (
     render_fortunes_html,
 )
 from tools.benchmarks.apps.db.core import WorldDriver, aclose_loop_resources
-from vertebra._vertebra import Response
+from vertebra._vertebra import RawJsonResponse, Response
 from vertebra.framework.app import Vertebra
 from vertebra.framework.params import FromPath, RequestBody
 from vertebra.utils.module_loader import ensure_module
@@ -128,6 +128,27 @@ def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
         )
         items = await resolved_backend.query_items(resolved_min, resolved_max, resolved_limit)
         return Response(200, encode_json_bytes(AsyncDbResponse(items=items, count=len(items))), json_headers)
+
+    @app.get("/async-db-json")
+    async def async_db_json_endpoint(
+        min: str | None = None,
+        max: str | None = None,
+        min_price: str | None = None,
+        max_price: str | None = None,
+        limit: str | None = None,
+    ) -> RawJsonResponse | Response:
+        """Query filtered catalog items directly via native ``fetch_json_bytes``."""
+        resolved_min, resolved_max, resolved_limit = parse_async_db_params(
+            min_value=min,
+            max_value=max,
+            min_price=min_price,
+            max_price=max_price,
+            limit=limit,
+        )
+        raw = await resolved_backend.query_items_json_bytes(resolved_min, resolved_max, resolved_limit)
+        if server_header:
+            return Response(200, bytes(raw.body), json_headers)
+        return raw
 
     @app.get("/object/{key}")
     async def get_object_endpoint(key: str) -> Response:

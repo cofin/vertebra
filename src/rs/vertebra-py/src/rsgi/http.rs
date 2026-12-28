@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
-use pyo3::exceptions::{
-    PyConnectionResetError, PyIOError, PyRuntimeError, PyStopIteration, PyValueError,
-};
+use pyo3::exceptions::{PyConnectionResetError, PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::PyBytes;
@@ -14,6 +12,7 @@ use pyo3::types::PyBytes;
 use vertebra_core::ipc::{FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING};
 use vertebra_core::transport::{BatchSnapshot, decode_headers_raw, push_compact_pair};
 
+use crate::asgi::awaitables::{ValueAwaitable, get_empty_awaitable};
 use crate::asgi::batch::{
     ContextEnterGuard, CoroStep, QueuedBatchRelease, complete_batch_future, copy_current_context,
     run_callback_on_stopped_loop, step_coro_once,
@@ -24,7 +23,7 @@ use crate::asgi::{
     BatchTargets, ERROR_500_BODY, ERROR_500_HEADERS_RAW, FlushedProtocolResponse,
     LoopExecutionMode, PreparedRawBody, ProtocolFinalizer, RequestTaskScope, classify_loop_mode,
     collect_batch_targets, decrement_active_request_tasks, encode_py_headers_into,
-    increment_active_request_tasks, mark_immortal_if_supported,
+    increment_active_request_tasks,
 };
 use crate::file_io::read_file_range_sync;
 use crate::response::Response;
@@ -32,61 +31,6 @@ use crate::rsgi::scope::{RsgiScope, RsgiServerMeta};
 use crate::transport::{
     ResponseSubmitter, closed_streams, shm_transport_initialized, with_buffer_slice,
 };
-
-/// Immediately completed frozen Python awaitable wrapping a precomputed result value.
-#[cfg_attr(
-    not(Py_GIL_DISABLED),
-    pyclass(name = "_RsgiReadyAwaitable", frozen, freelist = 128, immutable_type)
-)]
-#[cfg_attr(
-    Py_GIL_DISABLED,
-    pyclass(name = "_RsgiReadyAwaitable", frozen, immutable_type)
-)]
-pub struct RsgiReadyAwaitable {
-    value: Option<Py<PyAny>>,
-}
-
-impl RsgiReadyAwaitable {
-    pub fn none(py: Python<'_>) -> PyResult<Py<Self>> {
-        Py::new(py, Self { value: None })
-    }
-
-    pub fn with_value(value: Py<PyAny>, py: Python<'_>) -> PyResult<Py<Self>> {
-        Py::new(py, Self { value: Some(value) })
-    }
-}
-
-#[pymethods]
-impl RsgiReadyAwaitable {
-    fn __await__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __next__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let val = match self.value {
-            Some(ref v) => v.clone_ref(py),
-            None => py.None(),
-        };
-        Err(PyStopIteration::new_err(val))
-    }
-}
-
-static RSGI_DONE: pyo3::sync::PyOnceLock<Py<RsgiReadyAwaitable>> = pyo3::sync::PyOnceLock::new();
-
-#[inline]
-pub fn get_rsgi_done(py: Python<'_>) -> PyResult<Py<RsgiReadyAwaitable>> {
-    RSGI_DONE
-        .get_or_try_init(py, || {
-            let done = RsgiReadyAwaitable::none(py)?;
-            mark_immortal_if_supported(done.bind(py).as_any());
-            Ok(done)
-        })
-        .map(|p| p.clone_ref(py))
-}
 
 struct RsgiStreamInner {
     headers_raw: Vec<u8>,
@@ -185,7 +129,7 @@ impl RsgiTransport {
                     .map_err(|_| PyRuntimeError::new_err("stream chunks lock poisoned"))?;
                 guard.extend_from_slice(data);
             }
-            return Ok(get_rsgi_done(py)?.into_any());
+            return Ok(get_empty_awaitable(py)?.into_any());
         }
 
         if self.stream.disconnected.load(Ordering::Acquire) {
@@ -212,7 +156,7 @@ impl RsgiTransport {
                 )
             } else {
                 if data.is_empty() {
-                    return Ok(get_rsgi_done(py)?.into_any());
+                    return Ok(get_empty_awaitable(py)?.into_any());
                 }
                 (FLAG_STREAMING, Vec::new())
             }
@@ -241,7 +185,7 @@ impl RsgiTransport {
                         return Ok(fut);
                     }
                 }
-                Ok(get_rsgi_done(py)?.into_any())
+                Ok(get_empty_awaitable(py)?.into_any())
             }
             Err(err) => {
                 if err.is_instance_of::<PyConnectionResetError>(py) {
@@ -810,17 +754,17 @@ impl RsgiHttpProtocol {
     }
 
     /// Await the complete request body (`raw = await protocol()`).
-    pub fn __call__(&self, py: Python<'_>) -> PyResult<Py<RsgiReadyAwaitable>> {
+    pub fn __call__(&self, py: Python<'_>) -> PyResult<Py<ValueAwaitable>> {
         let py_bytes = PyBytes::new(py, self.body_source.as_slice())
             .into_any()
             .unbind();
-        RsgiReadyAwaitable::with_value(py_bytes, py)
+        ValueAwaitable::with_value(py, py_bytes)
     }
 
     /// Await client disconnect notification.
     pub fn client_disconnect(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if self.disconnected.load(Ordering::Acquire) {
-            let awaitable = get_rsgi_done(py)?;
+            let awaitable = get_empty_awaitable(py)?;
             return Ok(awaitable.into_any());
         }
 
@@ -842,7 +786,7 @@ impl RsgiHttpProtocol {
 
         if let Some(ref stream) = stream {
             if stream.disconnected.load(Ordering::Acquire) {
-                let awaitable = get_rsgi_done(py)?;
+                let awaitable = get_empty_awaitable(py)?;
                 return Ok(awaitable.into_any());
             }
             let inner = stream

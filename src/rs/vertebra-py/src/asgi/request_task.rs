@@ -8,7 +8,7 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyString, PyTuple};
+use pyo3::types::{PyDict, PyString};
 
 use super::batch::{ContextEnterGuard, CoroStep, copy_current_context, step_coro_once};
 use super::finalize::{AppExceptionContext, ProtocolFinalizer, log_app_exception};
@@ -147,8 +147,12 @@ pub struct RequestTask {
 
 impl RequestTask {
     fn new(loop_obj: Py<PyAny>, label: &'static str) -> Self {
+        Self::new_with_state(loop_obj, label, TaskState::default())
+    }
+
+    fn new_with_state(loop_obj: Py<PyAny>, label: &'static str, state: TaskState) -> Self {
         Self {
-            state: Mutex::new(TaskState::default()),
+            state: Mutex::new(state),
             loop_obj,
             label,
             future_blocking: AtomicBool::new(false),
@@ -885,21 +889,52 @@ impl<'py> RequestTaskScope<'py> {
 
     /// Make a task current for the next coroutine.
     pub(crate) fn begin(&mut self, py: Python<'py>, context: &Py<PyAny>) -> PyResult<()> {
+        self.begin_inner(py, context, None)
+    }
+
+    /// Make a task current and attach its coroutine in one state update.
+    pub(crate) fn begin_with_coro(
+        &mut self,
+        py: Python<'py>,
+        context: &Py<PyAny>,
+        coro: &Bound<'py, PyAny>,
+    ) -> PyResult<()> {
+        self.begin_inner(py, context, Some(coro))
+    }
+
+    fn begin_inner(
+        &mut self,
+        py: Python<'py>,
+        context: &Py<PyAny>,
+        coro: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<()> {
         let Some(lp) = self.loop_obj.as_ref() else {
             return Ok(());
         };
-        if self.task.is_none() {
-            let task = Bound::new(py, RequestTask::new(lp.clone().unbind(), self.label))?;
-            let prev = hooks(py)?.swap.bind(py).call1((lp, &task))?;
-            if self.prev.is_none() {
-                self.prev = Some(prev);
-            }
-            self.task = Some(task);
-        }
         if let Some(task) = self.task.as_ref() {
-            let old = task.get().lock().context.replace(context.clone_ref(py));
+            let old = {
+                let mut st = task.get().lock();
+                let old_ctx = st.context.replace(context.clone_ref(py));
+                let old_coro = coro.and_then(|c| st.coro.replace(c.clone().unbind()));
+                (old_ctx, old_coro)
+            };
             drop(old);
+            return Ok(());
         }
+        let state = TaskState {
+            context: Some(context.clone_ref(py)),
+            coro: coro.map(|c| c.clone().unbind()),
+            ..TaskState::default()
+        };
+        let task = Bound::new(
+            py,
+            RequestTask::new_with_state(lp.clone().unbind(), self.label, state),
+        )?;
+        let prev = hooks(py)?.swap.bind(py).call1((lp, &task))?;
+        if self.prev.is_none() {
+            self.prev = Some(prev);
+        }
+        self.task = Some(task);
         Ok(())
     }
 
@@ -911,32 +946,64 @@ impl<'py> RequestTaskScope<'py> {
         let _ = py;
     }
 
-    /// True when the finished request left nothing on the task that the next request could observe.
-    fn is_untouched(task: &Bound<'py, RequestTask>) -> bool {
-        if cfg!(Py_GIL_DISABLED) {
-            return false;
+    #[inline]
+    fn has_exclusive_scope_refs(ptr: *mut ffi::PyObject) -> bool {
+        #[cfg(all(Py_GIL_DISABLED, Py_LIMITED_API))]
+        {
+            let _ = ptr;
+            false
         }
-        let ptr = task.as_ptr();
-        // SAFETY: Python is attached and `ptr` is a live `RequestTask`, whose type records where
-        // its weak reference list head is stored.
-        let (refs, has_weakrefs) = unsafe {
-            let offset = (*ffi::Py_TYPE(ptr)).tp_weaklistoffset;
-            let has = offset > 0
-                && !(*ptr.cast::<u8>().offset(offset).cast::<*mut ffi::PyObject>()).is_null();
-            (ffi::Py_REFCNT(ptr), has)
-        };
-        if refs > 2 || has_weakrefs {
+        #[cfg(all(Py_GIL_DISABLED, not(Py_LIMITED_API)))]
+        {
+            // SAFETY: Python is attached and `ptr` is a live `RequestTask` owned by this thread
+            // (`self.task` plus `_current_tasks[lp]` hold 2 local refs). CPython's biased
+            // refcounting leaves `ob_ref_shared == 0` iff there are zero cross-thread refs,
+            // zero weakrefs (`_Py_REF_MAYBE_WEAKREF == 0`), and neither queued nor merged state.
+            let (local, shared) = unsafe {
+                (
+                    (*ptr).ob_ref_local.load(Ordering::Relaxed),
+                    (*ptr).ob_ref_shared.load(Ordering::Acquire),
+                )
+            };
+            local == 2 && shared == 0
+        }
+        #[cfg(not(Py_GIL_DISABLED))]
+        {
+            // SAFETY: Python is attached and `ptr` is a live `RequestTask`, whose type records
+            // where its weak reference list head is stored.
+            let (refs, has_weakrefs) = unsafe {
+                let offset = (*ffi::Py_TYPE(ptr)).tp_weaklistoffset;
+                let has = offset > 0
+                    && !(*ptr.cast::<u8>().offset(offset).cast::<*mut ffi::PyObject>()).is_null();
+                (ffi::Py_REFCNT(ptr), has)
+            };
+            refs == 2 && !has_weakrefs
+        }
+    }
+
+    /// True when the finished request left nothing on the task that the next request could observe;
+    /// clears `coro` and `context` under the same lock acquisition before returning `true`.
+    fn try_reuse_if_untouched(task: &Bound<'py, RequestTask>) -> bool {
+        if !Self::has_exclusive_scope_refs(task.as_ptr()) {
             return false;
         }
         let this = task.get();
-        let st = this.lock();
-        st.callbacks.is_empty()
-            && st.name.is_none()
-            && st.cancel_message.is_none()
-            && this.cancel_requests.load(Ordering::Relaxed) == 0
-            && !this.must_cancel.load(Ordering::Relaxed)
-            && !this.future_blocking.load(Ordering::Relaxed)
-            && this.log_destroy_pending.load(Ordering::Relaxed)
+        if this.cancel_requests.load(Ordering::Relaxed) != 0
+            || this.must_cancel.load(Ordering::Relaxed)
+            || this.future_blocking.load(Ordering::Relaxed)
+            || !this.log_destroy_pending.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        let cleared = {
+            let mut st = this.lock();
+            if !st.callbacks.is_empty() || st.name.is_some() || st.cancel_message.is_some() {
+                return false;
+            }
+            (st.coro.take(), st.context.take())
+        };
+        drop(cleared);
+        true
     }
 
     /// Reuse the task when nothing kept a reference to it, otherwise restore the loop and finish it.
@@ -953,9 +1020,7 @@ impl<'py> RequestTaskScope<'py> {
         let Some(task) = self.task.as_ref() else {
             return Ok(());
         };
-        if Self::is_untouched(task) {
-            let old = task.get().lock().coro.take();
-            drop(old);
+        if Self::try_reuse_if_untouched(task) {
             return Ok(());
         }
         if let Some(task) = self.task.take() {
@@ -1029,10 +1094,8 @@ impl Drop for RequestTaskScope<'_> {
     fn drop(&mut self) {
         if let (Some(lp), Some(prev)) = (self.loop_obj.as_ref(), self.prev.take()) {
             let py = lp.py();
-            if let Ok(h) = hooks(py)
-                && let Ok(args) = PyTuple::new(py, [lp.clone(), prev])
-            {
-                let _ = h.swap.bind(py).call1(args);
+            if let Ok(h) = hooks(py) {
+                let _ = h.swap.bind(py).call1((lp, prev));
             }
         }
     }

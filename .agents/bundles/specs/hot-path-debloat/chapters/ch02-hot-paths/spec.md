@@ -6,7 +6,7 @@ chapter_id: ch02-hot-paths
 title: "Faster database and cache routes"
 description: "Evolve TaskAwaitable to resume _RequestTask without asyncio.Future, add shared blocking_lane for SQLite/DuckDB/Oracle, eliminate row-decoding and HTTP allocations, freeze startup heap, update benchmark apps, amend ADR-012, and close superseded specs."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 planning_quality: standard
 depends_on_chapters:
@@ -14,8 +14,8 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 1
 plan_commit: 6c2bf6a
-state_revision: 1
-current_task: hot-path-debloat:ch02:t01
+state_revision: 2
+current_task: null
 last_reviewed_commit: null
 generated:
   by: agent:antigravity
@@ -58,8 +58,8 @@ Depends on `ch01-tasks-and-queues` merging first.[^py-async]
 
 ## 5. Implementation Plan
 
-- [ ] ch02:t01 — Implement Future-free TaskAwaitable, blocking_lane, row/HTTP/worker optimizations, and ADR-012 update (tasks/t01-hot-paths-and-adr.md)
+- [x] ch02:t01 — Implement Future-free TaskAwaitable, blocking_lane, row/HTTP/worker optimizations, and ADR-012 update (tasks/t01-hot-paths-and-adr.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- Waiting on `ch01-tasks-and-queues`.
+- Completed on branch `feat/hot-path-debloat-ch02`.

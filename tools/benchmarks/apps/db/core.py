@@ -31,10 +31,12 @@ from vertebra.utils.serializers import decode_json
 
 __all__ = (
     "POSTGRES_BENCH_INSTALL_HINT",
+    "FlatItemRow",
     "WorldDriver",
     "_LoopInitLocks",
     "aclose_loop_resources",
     "build_world_driver",
+    "flat_item_to_async_db_item",
     "mapping_to_fortune_row",
     "mapping_to_item_row",
     "mapping_to_world_row",
@@ -283,6 +285,35 @@ def mapping_to_fortune_row(record: Mapping[str, Any]) -> FortuneRow:
 def tuple_to_fortune_row(record: Sequence[Any]) -> FortuneRow:
     """Convert a positional ``(id, message)`` row sequence to ``FortuneRow``."""
     return FortuneRow(id=int(record[0]), message=str(record[1]))
+
+
+class FlatItemRow(msgspec.Struct, frozen=True):
+    """Flat 9-column ``items`` row hydrated directly by native ``fetch_structs``."""
+
+    id: int
+    name: str
+    category: str
+    price: int
+    quantity: int
+    active: bool | int
+    tags: list[str] | str
+    rating_score: float
+    rating_count: int
+
+
+def flat_item_to_async_db_item(row: FlatItemRow) -> AsyncDbItem:
+    """Convert a natively hydrated ``FlatItemRow`` into ``AsyncDbItem``."""
+    tags = row.tags if isinstance(row.tags, list) else parse_item_tags(row.tags)
+    return AsyncDbItem(
+        id=row.id,
+        name=row.name,
+        category=row.category,
+        price=row.price,
+        quantity=row.quantity,
+        active=bool(row.active),
+        tags=tags,
+        rating=AsyncDbRating(score=row.rating_score, count=row.rating_count),
+    )
 
 
 def mapping_to_item_row(record: Mapping[str, Any]) -> AsyncDbItem:

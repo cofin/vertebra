@@ -8,20 +8,17 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use tokio::sync::Notify;
 use vertebra_db::py_async::{
-    TaskAwaitable, WireResult, db_runtime_handle, raw_status, spawn_blocking_completion,
+    TaskAwaitable, WireResult, blocking_lane, raw_status, spawn_blocking_completion,
     spawn_rust_db_task_with_attr,
 };
 use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
 use crate::client::{
     AsyncOracleClient, ORACLE_COMPLETION_DRAINER_ATTR, OracleWorkerHandle, SyncOracleClient,
-    WorkerCommand, build_raw_oracle_options, encode_oracle_wire_reply, reply_rows_and_names_list,
+    WorkerCommand, build_raw_oracle_options, encode_oracle_wire_reply,
 };
 use crate::config::OracleClientConfig;
-use crate::cursor::{
-    BuiltReply, PreparedExecute, build_reply, prepare_execute, reply_dicts, reply_dml,
-    reply_first_value, reply_rows_and_names,
-};
+use crate::cursor::{PreparedExecute, ReplyShape, prepare_execute, shape_reply};
 use crate::errors::OracleError;
 use crate::types::{OracleValueOptions, VectorReturnFormat};
 
@@ -469,7 +466,7 @@ impl OraclePoolCore {
             if !matches!(slot, CheckoutSlot::Wait) {
                 let core = Arc::clone(&self);
                 let (finalized, returned_purity, returned_request) =
-                    tokio::task::spawn_blocking(move || {
+                    blocking_lane::run_async(move || {
                         let res = core.finalize_checkout(slot, &effective_purity, &mut request);
                         (res, effective_purity, request)
                     })
@@ -759,7 +756,7 @@ impl SyncOraclePool {
         &self,
         py: Python<'_>,
         args: PoolSingleCallArgs<'_, '_>,
-        shape: fn(Python<'_>, BuiltReply) -> PyResult<Py<PyAny>>,
+        shape: ReplyShape,
     ) -> PyResult<Py<PyAny>> {
         let PreparedExecute {
             cmd,
@@ -789,8 +786,9 @@ impl SyncOraclePool {
                 }
             })
             .map_err(|e| e.to_py_err(py))?;
-        let built = build_reply(py, reply, facts, options, lowercase, &out_spec, &out_vars)?;
-        shape(py, built)
+        shape_reply(
+            py, reply, facts, options, lowercase, &out_spec, &out_vars, shape,
+        )
     }
 
     fn fetch_wire(
@@ -1146,11 +1144,7 @@ macro_rules! impl_oracle_pool_pymethods {
                 enable_lowercase_column_names: bool,
                 list_names: bool,
             ) -> PyResult<$single_ret> {
-                let shape = if list_names {
-                    reply_rows_and_names_list
-                } else {
-                    reply_rows_and_names
-                };
+                let shape = ReplyShape::RowsAndNames { list_names };
                 self.single_call(
                     py,
                     PoolSingleCallArgs {
@@ -1235,9 +1229,9 @@ impl_oracle_pool_pymethods!(
     unit_ret = (),
     single_ret = Py<PyAny>,
     single_calls = [
-        fetch_dicts => reply_dicts,
-        fetch_value => reply_first_value,
-        execute_dml => reply_dml,
+        fetch_dicts => ReplyShape::Dicts,
+        fetch_value => ReplyShape::FirstValue,
+        execute_dml => ReplyShape::Dml,
     ],
     extra = {
         #[pyo3(signature = (
@@ -1340,9 +1334,9 @@ impl Drop for AsyncPoolReleaseGuard {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
             let inner = Arc::clone(&self.inner);
-            db_runtime_handle().spawn_blocking(move || {
+            blocking_lane::submit(Box::new(move || {
                 let _ = inner.release_sync(&worker, None, true);
-            });
+            }));
         }
     }
 }
@@ -1364,7 +1358,7 @@ impl AsyncOraclePool {
         &self,
         py: Python<'_>,
         args: PoolSingleCallArgs<'_, '_>,
-        shape: fn(Python<'_>, BuiltReply) -> PyResult<Py<PyAny>>,
+        shape: ReplyShape,
     ) -> PyResult<TaskAwaitable> {
         let PreparedExecute {
             cmd,
@@ -1386,7 +1380,7 @@ impl AsyncOraclePool {
                 let discard =
                     guard.worker().is_closed() || exec_res.as_ref().is_err_and(is_fatal_transport);
                 let (release_inner, release_worker) = guard.disarm();
-                let release_res = tokio::task::spawn_blocking(move || {
+                let release_res = blocking_lane::run_async(move || {
                     release_inner.release_sync(&release_worker, None, discard)
                 })
                 .await
@@ -1404,9 +1398,9 @@ impl AsyncOraclePool {
                 }
             },
             move |py, reply| {
-                let built =
-                    build_reply(py, reply, facts, options, lowercase, &out_spec, &out_vars)?;
-                shape(py, built)
+                shape_reply(
+                    py, reply, facts, options, lowercase, &out_spec, &out_vars, shape,
+                )
             },
             |py, err| err.to_py_err(py),
             ORACLE_COMPLETION_DRAINER_ATTR,
@@ -1448,7 +1442,7 @@ impl AsyncOraclePool {
                 let discard =
                     guard.worker().is_closed() || exec_res.as_ref().is_err_and(is_fatal_transport);
                 let (release_inner, release_worker) = guard.disarm();
-                let release_res = tokio::task::spawn_blocking(move || {
+                let release_res = blocking_lane::run_async(move || {
                     release_inner.release_sync(&release_worker, None, discard)
                 })
                 .await
@@ -1481,9 +1475,9 @@ impl_oracle_pool_pymethods!(
     unit_ret = TaskAwaitable,
     single_ret = TaskAwaitable,
     single_calls = [
-        fetch_dicts => reply_dicts,
-        fetch_value => reply_first_value,
-        execute_dml => reply_dml,
+        fetch_dicts => ReplyShape::Dicts,
+        fetch_value => ReplyShape::FirstValue,
+        execute_dml => ReplyShape::Dml,
     ],
     extra = {
         #[pyo3(signature = (
