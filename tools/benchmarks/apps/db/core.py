@@ -1,10 +1,12 @@
 """Shared ``WorldDriver`` protocol, DSN/row helpers, broker transport resolution, and factory."""
 
 import asyncio
+import contextlib
+import logging
 import os
 import threading
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from typing import Any, Final, Protocol, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -31,6 +33,7 @@ __all__ = (
     "POSTGRES_BENCH_INSTALL_HINT",
     "WorldDriver",
     "_LoopInitLocks",
+    "aclose_loop_resources",
     "build_world_driver",
     "ensure_task_context",
     "mapping_to_fortune_row",
@@ -52,6 +55,7 @@ __all__ = (
 )
 
 POSTGRES_BENCH_INSTALL_HINT: Final[str] = "uv sync --group postgres-bench"
+logger = logging.getLogger(__name__)
 
 
 class WorldDriver(Protocol):
@@ -186,6 +190,69 @@ class _LoopInitLocks:
                 lock = asyncio.Lock()
                 self._locks[loop] = lock
             return lock
+
+
+async def aclose_loop_resources[ResourceT](
+    items: Sequence[tuple[asyncio.AbstractEventLoop, ResourceT]],
+    closer: Callable[[ResourceT], Coroutine[Any, Any, object]],
+    *,
+    current_loop: asyncio.AbstractEventLoop,
+    label: str,
+    timeout: float = 5.0,
+) -> None:
+    """Close loop-bound async resources on their owning loops without skipping later entries.
+
+    Resources bound to ``current_loop`` are awaited directly. Resources bound to a
+    different running loop are scheduled with ``asyncio.run_coroutine_threadsafe``
+    and awaited up to ``timeout`` seconds. Resources whose owning loop is stopped or
+    closed are skipped with a warning. Cleanup runs inside ``AsyncExitStack`` so a
+    failure closing one resource never skips remaining entries.
+    """
+    async with contextlib.AsyncExitStack() as stack:
+        for loop, resource in reversed(items):
+            stack.push_async_callback(
+                _aclose_single_loop_resource,
+                loop,
+                resource,
+                closer,
+                current_loop=current_loop,
+                label=label,
+                timeout=timeout,
+            )
+
+
+async def _aclose_single_loop_resource[ResourceT](
+    loop: asyncio.AbstractEventLoop,
+    resource: ResourceT,
+    closer: Callable[[ResourceT], Coroutine[Any, Any, object]],
+    *,
+    current_loop: asyncio.AbstractEventLoop,
+    label: str,
+    timeout: float,
+) -> None:
+    """Close one loop-bound resource on its owning loop, logging a warning if stopped or closed."""
+    if loop is current_loop and not loop.is_closed():
+        await closer(resource)
+        return
+    if loop is not current_loop and not loop.is_closed() and loop.is_running():
+        coro = closer(resource)
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            coro.close()
+            logger.warning(
+                "Skipping async close for %s because its owning event loop closed before scheduling",
+                label,
+            )
+            return
+        await asyncio.wait_for(asyncio.wrap_future(future), timeout=timeout)
+        return
+    state = "closed" if loop.is_closed() else "not running"
+    logger.warning(
+        "Skipping async close for %s because its owning event loop is %s",
+        label,
+        state,
+    )
 
 
 def mapping_to_world_row(record: Mapping[str, Any]) -> WorldRow:

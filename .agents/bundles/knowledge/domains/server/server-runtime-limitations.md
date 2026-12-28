@@ -12,6 +12,9 @@ generated:
   by: flow/0.40.0
   at: "2026-12-12T01:02:03Z"
 verified:
+- by: agent:antigravity
+  at: "2026-12-28T01:20:00Z"
+  commit: "53c05ed27"
 - by: agent:bb-learn
   at: "2026-12-27T17:45:00Z"
   commit: "e75b06428"
@@ -178,6 +181,9 @@ sources:
 - id: server-guide
   resource: repo:docs/usage/server-and-workers.md
   title: Trailer delivery by protocol and streamed compression
+- id: event-loop-research
+  resource: repo:.agents/bundles/research/custom_event_loop_20261223.md
+  title: Custom Rust event loop vs runtime bridge research dossier
 ---
 
 # Server Runtime Limitations
@@ -215,7 +221,7 @@ sources:
 
 ## Operational Context
 
-- **Event-loop close hooks and tracked coroutines**: `uvloop` 0.24.0 and `rloop` 0.5.0 both accept `setattr("close")` in `vertebra-core` `py_async.rs`. `rloop` 0.5.0 raises `NotImplementedError: TCPTransport protocol cannot be changed` during `asyncpg`'s default `ssl=prefer` handshake, so `asyncpg` on `rloop` requires `sslmode=disable`. `zuvloop` supports Python 3.14 and newer only, so `setattr` rejection is tested on older interpreters with a `ReadOnlyCloseLoop` subclass. In CI, the `py_async.rs` `zuvloop` check runs only in `ci.yml` `test-rust` on Python 3.14 when the cached virtual environment includes `zuvloop`. `_TrackedCoroutine` from `LameDuckController.track_coro` satisfies `asyncio.iscoroutine` and `inspect.isawaitable`, while `inspect.iscoroutine` returns `False` because it requires `types.CoroutineType`.
+- **Event-loop close hooks and tracked coroutines**: `uvloop` 0.24.0 and `rloop` 0.5.0 both accept `setattr("close")` in `vertebra-core` `py_async.rs`. `rloop` 0.5.0 lacks `start_tls` and `create_connection(ssl=...)` TLS transport support. It raises `NotImplementedError: TCPTransport protocol cannot be changed` when the server declines SSL under `asyncpg`'s default `ssl=prefer`, and bare `NotImplementedError` when TLS is attempted. Use DSN `sslmode=disable` (or `ssl=False`, `ssl="disable"`, or `PGSSLMODE=disable`) with `asyncpg` on `rloop` [^event-loop-research]. `zuvloop` supports Python 3.14 and newer only, so `setattr` rejection is tested on older interpreters with a `ReadOnlyCloseLoop` subclass. In CI, the `py_async.rs` `zuvloop` check runs only in `ci.yml` `test-rust` on Python 3.14 when the cached virtual environment includes `zuvloop`. `_TrackedCoroutine` from `LameDuckController.track_coro` satisfies `asyncio.iscoroutine` and `inspect.isawaitable`, while `inspect.iscoroutine` returns `False` because it requires `types.CoroutineType`.
 - **SSE recycling and ingress JWT `sub` claims**: In `src/rs/vertebra-http/src/sse.rs`, `PublishState.recycled` keeps one uniquely owned evicted `Arc<ScopedEntry>` per topic. It skips recycling on terminal events or closed topics, clears the cached slot on `TopicOpKind::End`, and resets `slot.frame` to empty when `slot.frame.len()` exceeds 256 KiB. Lagging subscribers past `replay_capacity` still cause fresh allocations until they catch up. In `vertebra-http` JWKS verification, `jsonwebtoken` 11.1 `ClaimsForValidation` rejects container-valued `sub` claims with a JSON error.
 - **PyO3 cyclic GC and freelists**: `AsgiScope`, `AsgiProtocol`, `RsgiHttpProtocol`, and `WsgiEnviron` gate `freelist = 128` on `not(Py_GIL_DISABLED)` and track recycled instances with `ensure_gc_tracked` [^asgi-protocol-rs] [^rsgi-http-rs]. `RsgiTransport` defines no `__traverse__`, so a cycle anchored solely through `transport -> stream -> disconnect_future -> transport` after `RsgiHttpProtocol` drops is not collected.
 - **Platform-gated Rust compilation**: Windows-only branches in `shm.rs` (`ERROR_ACCESS_DENIED`) and `shm_reader.rs` (`run_worker_reader_windows`) compile in Windows CI [^shm-reader-rs]. The `ci.yml` `x86_64-pc-windows-msvc` check covers `vertebra-core` only, while `ci-full.yml` `test-windows` compiles and tests `vertebra-core`, `vertebra-http`, and `vertebra-py`. `#[cfg(Py_GIL_DISABLED)]` and `#[cfg(windows)]` branches in `vertebra-py` run in 3.14t, 3.15t, and Windows CI. `#[cfg(target_endian = "big")]` is not compiled on x86_64 or arm64 CI.
@@ -266,3 +272,4 @@ Current server architecture and streaming transport details live in [ASGI, RSGI 
 [^wire-submit]: `src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
 [^wire-streams]: `src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame` — Stream delivery.
 [^wire-frame]: `src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
+[^event-loop-research]: `.agents/bundles/research/custom_event_loop_20261223.md` — Release event-loop matrix and `rloop` 0.5.0 `asyncpg` compatibility findings.

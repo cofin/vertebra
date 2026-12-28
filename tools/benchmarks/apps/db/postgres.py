@@ -18,6 +18,7 @@ from tools.benchmarks.apps._data_backend import (
 from tools.benchmarks.apps.db.core import (
     POSTGRES_BENCH_INSTALL_HINT,
     _LoopInitLocks,
+    aclose_loop_resources,
     ensure_task_context,
     mapping_to_fortune_row,
     mapping_to_item_row,
@@ -430,11 +431,13 @@ class AsyncpgWorldDriver:
 
     async def _ensure_async_pool(self) -> Any:
         loop = asyncio.get_running_loop()
-        existing = self._async_pools.get(loop)
+        with self._loop_locks.guard:
+            existing = self._async_pools.get(loop)
         if existing is not None:
             return existing
         async with self._loop_locks.for_loop(loop):
-            existing = self._async_pools.get(loop)
+            with self._loop_locks.guard:
+                existing = self._async_pools.get(loop)
             if existing is not None:
                 return existing
             asyncpg_mod = _require_pg_bench_module("asyncpg", "asyncpg PostgreSQL benchmarks")
@@ -446,7 +449,8 @@ class AsyncpgWorldDriver:
             except BaseException:
                 await pool.close()
                 raise
-            self._async_pools[loop] = pool
+            with self._loop_locks.guard:
+                self._async_pools[loop] = pool
             return pool
 
     def fetch_world_sync(self, row_id: int) -> WorldRow:
@@ -498,10 +502,18 @@ class AsyncpgWorldDriver:
 
     async def aclose(self) -> None:
         with self._loop_locks.guard:
-            pools = list(self._async_pools.values())
+            pools = list(self._async_pools.items())
             self._async_pools.clear()
-        for pool in pools:
-            await pool.close()
+        await aclose_loop_resources(
+            pools,
+            self._close_pool,
+            current_loop=asyncio.get_running_loop(),
+            label="asyncpg.Pool",
+        )
+
+    @staticmethod
+    async def _close_pool(pool: Any) -> None:
+        await pool.close()
 
 
 class PsycopgAsyncWorldDriver:

@@ -231,7 +231,7 @@ Measured on `vtb-data-embedded-native-1w` (`-c 64`, 5 s duration, 2 s warmup, Py
 
 ## Measured Spec 3 ch01:t01 Event Loop Matrix (2026-12-28)
 
-Measured on post-`#675` release binaries (`_vertebra`, `vertebra-server`, `vertebra-storage`, `vertebra-sqlite`, `vertebra-postgres`, `vertebra-redis`) for Python 3.12.16 (`.venv`) and Python 3.15.3t (`.venv-ft`). `uvloop` 0.24.0, `rloop` 0.5.0, `zuvloop` 0.0.22, `httpx2` 2.18.2, and `asyncpg` 0.32.0 all installed from prebuilt wheels on Python 3.15.3t and kept `sys._is_gil_enabled() == False`. `zuvloop` is unavailable on Python 3.12 (`python_version >= '3.14'`). `py_async.rs` and `notify.rs` had no diff since `0951962c6`, so the Spec 2 `ch01:t03` `bridge_stage_costs` figures remain valid.
+Measured on post-`#675` release binaries (`42d762c3b`; `_vertebra`, `vertebra-server`, `vertebra-storage`, `vertebra-sqlite`, `vertebra-postgres`, `vertebra-redis`) for Python 3.12.16 (`.venv`) and Python 3.15.3t (`.venv-ft`). Python 3.14.11t is installed locally and was omitted after the under-15% early exit because R3 requires 3.14t only for prototype comparison. `uvloop` 0.24.0, `rloop` 0.5.0, `zuvloop` 0.0.22, `httpx2` 2.18.2, and `asyncpg` 0.32.0 all installed from prebuilt wheels on Python 3.15.3t and kept `sys._is_gil_enabled() == False`. `zuvloop` is unavailable on Python 3.12 (`python_version >= '3.14'`). `py_async.rs` and `notify.rs` had no diff since `0951962c6`, so the Spec 2 `ch01:t03` `bridge_stage_costs` figures remain valid. Raw release outputs and toolchain metadata are stored in `tools/benchmarks/baselines/native-event-loop-ch01-t01.json`.
 
 ### Release Async-Bridge Micro-Probe (`--require-release --iterations 1000`)
 
@@ -250,7 +250,7 @@ Note: `storage_head_memory` sequential wall time dropped from 24,692 ns to 1,031
 
 ### 5-Repeat HTTP Matrix (`-c 64 -d 3 -w 1`, 175 runs, 0 errors)
 
-Targets: `vtb-data-embedded-native-1w` (3.12.16) and `vtb-ft-data-native-1t` (3.15.3t, `VERTEBRA_THREADS=1`, `VERTEBRA_LOOP_SHARDS` unset -> 1 inline loop). Each cell truncated `-o` before each run and verified the active loop class via `/health`. Backends: ephemeral `postgres:17-alpine` (with `sslmode=disable` because `rloop` 0.5.0 raises `NotImplementedError: TCPTransport protocol cannot be changed` during `asyncpg`'s default `ssl=prefer` upgrade), `redis:7-alpine`, and a local keep-alive HTTP/1.1 echo server on `127.0.0.1:8199`. `httpx2` and `httpcore2` loggers were raised to `WARNING` in `tools/benchmarks/apps/data_native.py` so per-request `INFO` lines do not fill `ServerRunner`'s undrained `stderr` pipe.
+Targets: `vtb-data-embedded-native-1w` (3.12.16) and `vtb-ft-data-native-1t` (3.15.3t, `VERTEBRA_THREADS=1`, `VERTEBRA_LOOP_SHARDS` unset -> 1 inline loop). Each cell truncated `-o` before each run and verified the active loop class via `/health`. Backends: ephemeral `postgres:17-alpine` (with DSN `sslmode=disable` because `rloop` 0.5.0 lacks TLS transport support and raises `NotImplementedError: TCPTransport protocol cannot be changed` when the server declines SSL under `asyncpg`'s default `ssl=prefer`; `ssl=False`, `ssl="disable"`, or `PGSSLMODE=disable` also bypass it), `redis:7-alpine`, and a local keep-alive HTTP/1.1 echo server on `127.0.0.1:8199`. `httpx2` and `httpcore2` loggers were raised to `WARNING` in `tools/benchmarks/apps/data_native.py` so per-request `INFO` lines do not fill `ServerRunner`'s undrained `stderr` pipe.
 
 | Python | Scenario | `asyncio` med RPS (p99 ms, spread / IQR) | `uvloop` med RPS (p99 ms, spread / IQR) | `rloop` med RPS (vs `uvloop`, p99 ms, spread / IQR) | `zuvloop` med RPS (vs `uvloop`, p99 ms, spread / IQR) |
 | --- | --- | --- | --- | --- | --- |
@@ -265,11 +265,13 @@ Targets: `vtb-data-embedded-native-1w` (3.12.16) and `vtb-ft-data-native-1t` (3.
 | 3.15.3t | `httpx_get` | 1,791 (55.71, 13.0% / 3.1%) | 1,877 (44.65, 10.1% / 2.8%) | 1,929 (+2.7%, 54.32, 33.7% / 30.5%) | 1,546 (-17.6%, 63.20, 28.0% / 12.6%) |
 | 3.15.3t | `asyncpg_get` | 9,530 (9.47, 31.7% / 10.8%) | 11,247 (8.00, 36.7% / 5.4%) | 9,789 (-13.0%, 10.43, 28.4% / 17.4%) | 9,952 (-11.5%, 11.06, 30.5% / 3.4%) |
 
-Shared-host spread caveat: min-to-max spread (`(max - min) / median`) exceeded 3% on every cell because this 48-CPU workstation runs shared background services (load average fluctuated during the 15-minute run). Under R1, spread above 3% is inconclusive for proving a throughput gain.
+Shared-host spread caveat: min-to-max spread (`(max - min) / median`) exceeded 3% on every cell (4.9% to 83.4%) because this 48-CPU workstation runs shared background services (per-run load average was not captured). Under R1, spread above 3% is inconclusive, not a pass. Treat the HTTP medians above as shared-host observations rather than a conclusive throughput ranking.
 
-### Worker-Thread CPU Profile and Early-Exit Share (`-c 64 -d 10 -w 2`, `/proc/<pid>/task/*/stat`)
+### Worker-Thread CPU Profile and Early-Exit Share (`-c 64 -d 10 -w 2`, single run per cell, `/proc/<pid>/task/*/stat`)
 
-| Python | Backend | Scenario | RPS | Worker CPU (ns/req) | Total CPU (ns/req) | `future_call_soon` burst64 / worker | `future_call_soon` seq / worker | `(burst64 + 84 ns drain)` / worker | burst64 / total |
+The `(burst64 + 84 ns 3.12 drain proxy) / worker` column reuses the 84.3 ns Python 3.12 `bridge_stage_costs` drain figure for Python 3.15.3t and `zuvloop` rather than re-measuring drain on 3.15.3t or `zuvloop`. `asyncio` was not included in the `/proc` CPU profile.
+
+| Python | Backend | Scenario | RPS | Worker CPU (ns/req) | Total CPU (ns/req) | `future_call_soon` burst64 / worker | `future_call_soon` seq / worker | `(burst64 + 84 ns 3.12 drain proxy)` / worker | burst64 / total |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 3.12.16 | `uvloop` | `db` | 48,278 | 20,334.5 | 52,348.0 | 7.0% | 12.6% | 7.4% | 2.7% |
 | 3.12.16 | `uvloop` | `async_db` | 5,638 | 177,155.9 | 225,745.2 | 0.8% | 1.4% | 0.8% | 0.6% |
@@ -294,7 +296,7 @@ Additional observations from the thread tick breakdown:
 - On 3.15.3t (`vtb-ft-data-native-1t`, `VERTEBRA_THREADS=1`), `vtb-py-worker-0` ran at 60% to 68% CPU on `db` and `redis_get` while `vertebra-server` (current-thread Tokio) ran at 52% to 61%. On 3.12 (`vtb-data-embedded-native-1w`), worker utilization hit 98% beside 91% to 110% multi-thread `vtb-http`.
 - `async_db` saturated `vtb-py-worker-0` at 96% to 100% (164 to 177 µs/req in clean windows), while `vtb-postgres` used only 2% to 5% of one core, leaving 50-row Python materialization and JSON encoding as the primary bottleneck.
 
-Decision (`ch01:t03`): early exit triggered (`< 15%` loop-scheduling CPU across SQLite, Redis, and PostgreSQL on both 3.12 and 3.15.3t, with `CompletionRingCapsule` and evolved `TaskAwaitable` unshipped). Skipped `ch01:t02` and `ch01:t04`, archived `ch02` and `ch03`, and recorded [ADR-012](../knowledge/decisions/adr-012-custom-event-loop-decision.md).
+Decision (`ch01:t03`): early exit triggered (`< 15%` loop-scheduling CPU across SQLite, Redis, and PostgreSQL on both 3.12 and 3.15.3t in the single-run `/proc` profile, with `CompletionRingCapsule` and evolved `TaskAwaitable` unshipped). Deferred `ch01:t02`, `ch01:t04`, `ch02`, and `ch03`, and recorded [ADR-012](../knowledge/decisions/adr-012-custom-event-loop-decision.md).
 
 ## Skipped Subtrees & Open Risks
 
