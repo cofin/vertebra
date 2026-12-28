@@ -6,7 +6,7 @@ chapter_id: ch03-python-modules
 title: "Fewer Python modules"
 description: "Remove 125 internal Python modules without import shims, lift shared SQLSpec/queue/driver/security/agent/codegen logic, and update test and OKF references while preserving all documented public names and package __all__."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 planning_quality: standard
 depends_on_chapters:
@@ -15,8 +15,8 @@ replan_trigger: null
 plan_revision: 1
 plan_commit: 6c2bf6a
 state_revision: 1
-current_task: hot-path-debloat:ch03:t01
-last_reviewed_commit: null
+current_task: null
+last_reviewed_commit: "8c6a52667"
 generated:
   by: agent:antigravity
   at: "2026-12-28T15:15:00Z"
@@ -56,8 +56,8 @@ Depends on `ch01-tasks-and-queues`.[^sqlspec-config]
 
 ## 5. Implementation Plan
 
-- [ ] ch03:t01 — Consolidate 125 Python modules and shared helpers (tasks/t01-python-module-consolidation.md)
+- [x] [8c6a526] ch03:t01 — Consolidate 125 Python modules and shared helpers (tasks/t01-python-module-consolidation.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- Active on stacked branch `feat/hot-path-debloat-ch03` (depends on `ch01-tasks-and-queues`, completed in `167052ec0`).
+- Completed in `8c6a52667` on stacked branch `feat/hot-path-debloat-ch03` (based on `feat/hot-path-debloat-ch02` `d2afd7970`).

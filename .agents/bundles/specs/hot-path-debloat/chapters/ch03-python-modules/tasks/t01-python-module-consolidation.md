@@ -6,7 +6,7 @@ title: "Consolidate 125 Python modules and shared helpers"
 description: "Remove 125 internal Python modules across extensions, SQLSpec, SQLAlchemy, drivers, utils, queues, security, server, agent, build, cli, and testing, lift shared logic, and update tests and knowledge files."
 status: stable
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -22,13 +22,15 @@ plan_commit: 6c2bf6a
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 8c6a52667
 sources:
   - id: sqlspec-config
     resource: repo:src/py/vertebra/extensions/sqlspec/driver/config.py
     title: "SQLSpec adapter lifecycle mixin"
 tags:
   - consolidation
+completed_at: 2026-12-28T22:51:17Z
+blocked_reason: null
 ---
 
 # Consolidate 125 Python modules and shared helpers
