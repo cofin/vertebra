@@ -108,7 +108,7 @@ def test_auto_mode_zero_io_fastpath_and_shared_server_config(
 ) -> None:
     """Verify default auto mode runs fast zero-I/O batches inline on GIL builds and preserves WsgiServerConfig."""
     monkeypatch.delenv("VERTEBRA_WSGI_MODE", raising=False)
-    monkeypatch.delenv("VERTEBRA_WSGI_STALL_US", raising=False)
+    monkeypatch.setenv("VERTEBRA_WSGI_STALL_US", "500000")
 
     caller_tid = threading.get_ident()
     seen_tids: list[int] = []
