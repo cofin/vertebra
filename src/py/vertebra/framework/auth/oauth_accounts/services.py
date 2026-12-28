@@ -8,7 +8,7 @@ from typing import Any
 import msgspec
 
 from vertebra._vertebra import HttpClientError
-from vertebra.framework.auth._common import aware_utc, emit_auth_event, new_event_id, utc_now
+from vertebra.framework.auth._common import emit_auth_event
 from vertebra.framework.auth.oauth import InvalidProviderGrantError, OAuthError, OAuthIdentity, ProviderTokenSet
 from vertebra.framework.auth.oauth_accounts.models import (
     _REVOCABLE_TOKEN_TYPES,
@@ -33,6 +33,15 @@ from vertebra.framework.security.crypto import ProtectedSecret, SecretProtector
 from vertebra.framework.security.events import SecurityEventSink
 from vertebra.framework.security.operations import _KeyedAsyncLocks
 from vertebra.framework.security.revocation import SecurityEpochStore
+from vertebra.framework.security.revocation import (
+    _aware_utc as aware_utc,
+)
+from vertebra.framework.security.revocation import (
+    _new_event_id as new_event_id,
+)
+from vertebra.framework.security.revocation import (
+    _utc_now as utc_now,
+)
 
 __all__ = ("OAuthAccountService",)
 

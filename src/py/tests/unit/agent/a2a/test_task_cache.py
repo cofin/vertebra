@@ -12,7 +12,7 @@ from vertebra.agent.a2a import (
     Task,
     TaskStatus,
 )
-from vertebra.agent.a2a.task_cache import CacheA2ATaskStore
+from vertebra.agent.a2a.tasks import CacheA2ATaskStore
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.cache import SyncCacheStore

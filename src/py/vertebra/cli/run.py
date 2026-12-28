@@ -24,9 +24,11 @@ from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIErro
 from vertebra.cli.launch import (
     TLS_PROFILE_CHOICES,
     ServerLaunchEnv,
+    export_tls_files,
     export_tls_profile,
     is_free_threaded_runtime,
     load_logging_pyproject_config,
+    resolve_server_command,
     resolve_worker_lanes,
     server_options,
 )
@@ -431,14 +433,7 @@ def run(
     resolved_interface = "asgi" if asgi and interface.lower() == "auto" else interface.lower()
     env["VERTEBRA_INTERFACE"] = resolved_interface
 
-    if tls_cert and tls_key:
-        env["VERTEBRA_TLS_CERT"] = str(Path(tls_cert).resolve())
-        env["VERTEBRA_TLS_KEY"] = str(Path(tls_key).resolve())
-    elif tls_cert or tls_key:
-        raise CLIError(
-            "Both --tls-cert and --tls-key must be provided together",
-            exit_code=EXIT_CONFIG_ERROR,
-        )
+    export_tls_files(env, tls_cert, tls_key, cert_option="--tls-cert", key_option="--tls-key")
     export_tls_profile(env, tls_profile, cert_option="--tls-cert", key_option="--tls-key")
 
     static_dir = _resolve_static_dir(Path.cwd())
@@ -455,14 +450,7 @@ def run(
                 exit_code=EXIT_CONFIG_ERROR,
             ) from exc
 
-    try:
-        server_cmd = build_server_command()
-    except SystemExit as e:
-        raise CLIError(
-            str(e),
-            hint="Ensure vertebra-server binary is available/built.",
-            exit_code=EXIT_CONFIG_ERROR,
-        ) from e
+    server_cmd = resolve_server_command(build_server_command)
 
     lifespan_target = base_app_path or resolved_app
     resolved_holder: list[Any] = []

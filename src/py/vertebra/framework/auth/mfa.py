@@ -3,7 +3,6 @@
 import base64
 import binascii
 import hashlib
-import heapq
 import hmac
 import logging
 import secrets
@@ -16,15 +15,7 @@ from urllib.parse import quote, urlencode
 
 import msgspec
 
-from vertebra.framework.auth._common import (
-    ASCII_CONTROL_LIMIT,
-    aware_utc,
-    emit_auth_event,
-    encode_b64url,
-    new_event_id,
-    set_utc_field,
-    utc_now,
-)
+from vertebra.framework.auth._common import emit_auth_event, set_utc_field
 from vertebra.framework.auth.accounts import (
     LocalAccountState,
     LoginMethod,
@@ -44,6 +35,24 @@ from vertebra.framework.security.operations import (
 )
 from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
 from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence
+from vertebra.framework.security.revocation import (
+    _ASCII_CONTROL_LIMIT as ASCII_CONTROL_LIMIT,
+)
+from vertebra.framework.security.revocation import (
+    _aware_utc as aware_utc,
+)
+from vertebra.framework.security.revocation import (
+    _encode_b64url as encode_b64url,
+)
+from vertebra.framework.security.revocation import (
+    _ExpiryHeap,
+)
+from vertebra.framework.security.revocation import (
+    _new_event_id as new_event_id,
+)
+from vertebra.framework.security.revocation import (
+    _utc_now as utc_now,
+)
 from vertebra.framework.store_utils import maybe_await
 from vertebra.typing import ImproperConfigurationError
 
@@ -421,7 +430,7 @@ class MemoryMFAStore:
         self._lock = threading.Lock()
         self._max_enrollments = max_enrollments
         self._enrollments: dict[str, PendingTOTPEnrollment] = {}
-        self._enrollment_expiry: list[tuple[datetime, str]] = []
+        self._enrollment_expiry: _ExpiryHeap[str, datetime] = _ExpiryHeap()
         self._methods: dict[str, TOTPMethod] = {}
         self._methods_by_account: dict[str, set[str]] = {}
         self._recovery_codes: dict[str, list[RecoveryCodeDigest]] = {}
@@ -436,13 +445,17 @@ class MemoryMFAStore:
     async def create_totp_enrollment(self, enrollment: PendingTOTPEnrollment) -> None:
         """Persist a pending TOTP enrollment, pruning expired rows and evicting the earliest-expiring entry at capacity."""
         with self._lock:
-            _put_expiring(
-                self._enrollments,
-                self._enrollment_expiry,
+            self._enrollment_expiry.put(
                 enrollment.enrollment_id,
-                enrollment,
+                enrollment.expires_at,
                 now=enrollment.created_at,
                 max_size=self._max_enrollments,
+                already_present=enrollment.enrollment_id in self._enrollments,
+                live_count=lambda: len(self._enrollments),
+                get_expiry=lambda k: e.expires_at if (e := self._enrollments.get(k)) is not None else None,
+                remove=lambda k: self._enrollments.pop(k, None),
+                store=lambda: self._enrollments.__setitem__(enrollment.enrollment_id, enrollment),
+                live_items=lambda: ((e.expires_at, k) for k, e in self._enrollments.items()),
             )
 
     async def get_totp_enrollment(self, enrollment_id: str) -> PendingTOTPEnrollment | None:
@@ -464,12 +477,18 @@ class MemoryMFAStore:
         _ = login_method
         current = aware_utc(now)
         with self._lock:
-            _prune_expiring(self._enrollments, self._enrollment_expiry, current)
+            self._enrollment_expiry.prune(
+                current,
+                get_expiry=lambda k: e.expires_at if (e := self._enrollments.get(k)) is not None else None,
+                remove=lambda k: self._enrollments.pop(k, None),
+            )
             enrollment = self._enrollments.get(enrollment_id)
             if enrollment is None or enrollment.account_id != account_id or enrollment.expires_at <= current:
                 return None
             del self._enrollments[enrollment_id]
-            _compact_expiring(self._enrollments, self._enrollment_expiry)
+            self._enrollment_expiry.compact_if_needed(
+                len(self._enrollments), lambda: ((e.expires_at, k) for k, e in self._enrollments.items())
+            )
             method = TOTPMethod(
                 method_id=enrollment.method_id,
                 account_id=account_id,
@@ -1035,18 +1054,22 @@ class MemoryMFALoginChallengeStore:
         self._lock = threading.Lock()
         self._max_challenges = max_challenges
         self._challenges: dict[bytes, MFALoginChallenge] = {}
-        self._expiry_heap: list[tuple[datetime, bytes]] = []
+        self._expiry_heap: _ExpiryHeap[bytes, datetime] = _ExpiryHeap()
 
     async def put(self, challenge: MFALoginChallenge) -> None:
         """Persist ``challenge`` keyed by its HMAC digest, pruning expired rows and evicting the earliest-expiring entry at capacity."""
         with self._lock:
-            _put_expiring(
-                self._challenges,
-                self._expiry_heap,
+            self._expiry_heap.put(
                 challenge.challenge_digest,
-                challenge,
+                challenge.expires_at,
                 now=challenge.issued_at,
                 max_size=self._max_challenges,
+                already_present=challenge.challenge_digest in self._challenges,
+                live_count=lambda: len(self._challenges),
+                get_expiry=lambda k: e.expires_at if (e := self._challenges.get(k)) is not None else None,
+                remove=lambda k: self._challenges.pop(k, None),
+                store=lambda: self._challenges.__setitem__(challenge.challenge_digest, challenge),
+                live_items=lambda: ((e.expires_at, k) for k, e in self._challenges.items()),
             )
 
     async def consume(
@@ -1060,12 +1083,18 @@ class MemoryMFALoginChallengeStore:
         """Atomically burn the stored challenge matching ``challenge_digest`` and verify bindings."""
         current = aware_utc(now)
         with self._lock:
-            _prune_expiring(self._challenges, self._expiry_heap, current)
+            self._expiry_heap.prune(
+                current,
+                get_expiry=lambda k: e.expires_at if (e := self._challenges.get(k)) is not None else None,
+                remove=lambda k: self._challenges.pop(k, None),
+            )
             record = self._challenges.get(challenge_digest)
             if record is None or not hmac.compare_digest(record.challenge_digest, challenge_digest):
                 return None
             del self._challenges[challenge_digest]
-            _compact_expiring(self._challenges, self._expiry_heap)
+            self._expiry_heap.compact_if_needed(
+                len(self._challenges), lambda: ((e.expires_at, k) for k, e in self._challenges.items())
+            )
         if record.account_id != account_id or record.security_epoch != security_epoch or record.expires_at <= current:
             return None
         return record
@@ -1223,51 +1252,6 @@ _TOTP_ALGORITHMS: dict[str, Callable[[], Any]] = {
     "sha512": hashlib.sha512,
 }
 _logger = logging.getLogger(__name__)
-
-
-def _compact_expiring[K, V: PendingTOTPEnrollment | MFALoginChallenge](
-    table: dict[K, V],
-    heap: list[tuple[datetime, K]],
-) -> None:
-    if not table:
-        heap.clear()
-    elif len(heap) > 2 * len(table) + 64:
-        heap[:] = [(entry.expires_at, live_key) for live_key, entry in table.items()]
-        heapq.heapify(heap)
-
-
-def _prune_expiring[K, V: PendingTOTPEnrollment | MFALoginChallenge](
-    table: dict[K, V],
-    heap: list[tuple[datetime, K]],
-    now: datetime,
-) -> None:
-    while heap and heap[0][0] <= now:
-        expires_at, key = heapq.heappop(heap)
-        existing = table.get(key)
-        if existing is not None and existing.expires_at == expires_at:
-            del table[key]
-    _compact_expiring(table, heap)
-
-
-def _put_expiring[K, V: PendingTOTPEnrollment | MFALoginChallenge](
-    table: dict[K, V],
-    heap: list[tuple[datetime, K]],
-    key: K,
-    value: V,
-    *,
-    now: datetime,
-    max_size: int,
-) -> None:
-    _prune_expiring(table, heap, now)
-    if key not in table:
-        while len(table) >= max_size and heap:
-            expires_at, old_key = heapq.heappop(heap)
-            existing = table.get(old_key)
-            if existing is not None and existing.expires_at == expires_at:
-                del table[old_key]
-    table[key] = value
-    heapq.heappush(heap, (value.expires_at, key))
-    _compact_expiring(table, heap)
 
 
 def _validate_totp_params(*, period: object, digits: object, error_cls: type[Exception] = ValueError) -> None:

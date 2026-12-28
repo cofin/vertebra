@@ -29,7 +29,7 @@ from vertebra.agent.a2a.models import (
     TaskStatusUpdateEvent,
     TextPart,
 )
-from vertebra.agent.a2a.service.shared import get_owner_key
+from vertebra.agent.a2a.service import core as _service_core
 from vertebra.agent.a2a.service.streaming import HUB_WIRE, publish_event
 from vertebra.agent.a2a.signing import AgentCardSigner
 from vertebra.agent.a2a.tasks import CancellationListener, TaskReservation, task_not_found
@@ -197,7 +197,7 @@ def emit_a2ui_artifact(
         last_chunk=last_chunk,
     )
     publish_event(service, task_id, event)
-    resolved_owner = owner_id if owner_id is not None else get_owner_key(context)
+    resolved_owner = owner_id if owner_id is not None else _service_core.get_owner_key(context)
     service._dispatch_update(resolved_owner, event)
     return artifact
 

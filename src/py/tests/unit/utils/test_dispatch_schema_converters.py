@@ -1,7 +1,6 @@
-"""Unit tests for vertebra.utils.dispatch, schema, type_converters, and expanded type_guards."""
+"""Unit tests for vertebra.utils.schema and vertebra.utils.type_guards."""
 
 import dataclasses
-import io
 import threading
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -39,8 +38,7 @@ from vertebra.framework.openapi import (
 )
 from vertebra.typing import UNSET, CamelizedBaseStruct, Empty, MissingDependencyError
 from vertebra.utils import schema as schema_mod
-from vertebra.utils.dispatch import TypeDispatcher
-from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema, to_value_type, transform_dict_keys
+from vertebra.utils.schema import can_vectorcall_hydrate_schema, time_iso_convert, to_schema, to_value_type
 from vertebra.utils.serializers import pydantic as pydantic_mod
 from vertebra.utils.serializers import schema_components
 from vertebra.utils.serializers.pydantic import (
@@ -51,48 +49,19 @@ from vertebra.utils.serializers.pydantic import (
     has_pydantic_core_schema,
     is_pydantic_schema_type,
 )
-from vertebra.utils.text import camelize, kebabize, snake_case
-from vertebra.utils.type_converters import (
-    build_decimal_converter,
-    build_nested_decimal_normalizer,
-    build_uuid_coercions,
-    time_iso_convert,
-)
 from vertebra.utils.type_guards import (
     extract_dataclass_fields,
-    extract_dataclass_items,
-    get_msgspec_rename_config,
     is_async_generator_callable,
-    is_async_readable,
     is_attrs_schema,
     is_coroutine_callable,
     is_generator_callable,
     is_msgspec_struct_type,
     is_pydantic_model,
     is_pydantic_model_type,
-    is_readable,
     is_schema,
     is_schema_or_dict,
-    is_schema_or_dict_sequence,
     is_typed_dict,
-    supports_close,
 )
-
-
-class _Animal:
-    pass
-
-
-class _Dog(_Animal):
-    pass
-
-
-class _Bulldog(_Dog):
-    pass
-
-
-class _Unrelated:
-    pass
 
 
 class _SampleStruct(msgspec.Struct, frozen=True, gc=False):
@@ -116,16 +85,6 @@ class _SampleDataclass:
 class _SampleTypedDict(TypedDict):
     user_id: int
     user_name: str
-
-
-class _AsyncReader:
-    async def read(self, _size: int = -1) -> bytes:
-        return b"data"
-
-
-class _ClosableResource:
-    def close(self) -> None:
-        return None
 
 
 class _SamplePydanticModel(pydantic.BaseModel):
@@ -165,23 +124,9 @@ class _SyncGenCallableObj:
 
 
 @pytest.fixture
-def animal_dispatcher() -> TypeDispatcher[str]:
-    """Build a populated TypeDispatcher for hierarchy resolution tests."""
-    dispatcher = TypeDispatcher[str]()
-    dispatcher.register_all(((_Animal, "animal"), (_Dog, "dog")))
-    return dispatcher
-
-
-@pytest.fixture
 def sample_dataclass_instance() -> _SampleDataclass:
     """Provide a populated dataclass instance with None and Empty sentinel fields."""
     return _SampleDataclass(user_id=7, user_name="Grace", optional_note=None, unset_val=Empty)
-
-
-@pytest.fixture
-def nested_key_payload() -> dict[str, Any]:
-    """Provide a nested dictionary/list/tuple structure for key transformation tests."""
-    return {"user_profile": [{"first_name": "Ada"}], "tags_list": ({"first_name": "Grace"},)}
 
 
 @pytest.fixture(
@@ -197,74 +142,6 @@ def schema_hydration_case(
 ) -> tuple[Any, dict[str, Any], type[Any]]:
     """Parameterize schema hydration targets across msgspec, dataclass, and TypedDict."""
     return cast("tuple[Any, dict[str, Any], type[Any]]", request.param)
-
-
-@pytest.fixture
-def sample_uuid() -> UUID:
-    """Provide a deterministic UUID fixture for coercion tests."""
-    return UUID("12345678-1234-5678-1234-567812345678")
-
-
-@pytest.mark.parametrize(
-    ("lookup_target", "expected"),
-    [
-        (_Animal, "animal"),
-        (_Animal(), "animal"),
-        (_Dog, "dog"),
-        (_Dog(), "dog"),
-        (_Bulldog, "dog"),
-        (_Bulldog(), "dog"),
-        (_Unrelated, None),
-        (_Unrelated(), None),
-    ],
-)
-def test_type_dispatcher_get_and_mro_resolution(
-    animal_dispatcher: TypeDispatcher[str],
-    lookup_target: Any,
-    expected: str | None,
-) -> None:
-    """Verify TypeDispatcher resolves exact types, subclasses via MRO, and instances."""
-    assert animal_dispatcher.get(lookup_target) == expected
-    assert animal_dispatcher.get(lookup_target) == expected
-
-
-def test_type_dispatcher_cache_invalidation_and_mapping_protocol(
-    animal_dispatcher: TypeDispatcher[str],
-) -> None:
-    """Verify TypeDispatcher invalidates cached MRO lookups upon registration."""
-    assert _Bulldog in animal_dispatcher
-    assert _Unrelated not in animal_dispatcher
-    assert animal_dispatcher[_Bulldog] == "dog"
-
-    animal_dispatcher.register(_Bulldog, "bulldog")
-    assert animal_dispatcher[_Bulldog] == "bulldog"
-
-    animal_dispatcher.clear_cache()
-    assert animal_dispatcher.get(_Bulldog()) == "bulldog"
-
-    with pytest.raises(KeyError):
-        _ = animal_dispatcher[_Unrelated]
-
-
-@pytest.mark.parametrize(
-    ("candidate", "expected_readable", "expected_async_readable", "expected_closable"),
-    [
-        (io.BytesIO(b"hello"), True, False, True),
-        (_AsyncReader(), False, True, False),
-        (_ClosableResource(), False, False, True),
-        ("not-a-stream", False, False, False),
-    ],
-)
-def test_stream_and_closable_type_guards(
-    candidate: Any,
-    expected_readable: bool,
-    expected_async_readable: bool,
-    expected_closable: bool,
-) -> None:
-    """Verify is_readable, is_async_readable, and supports_close."""
-    assert is_readable(candidate) is expected_readable
-    assert is_async_readable(candidate) is expected_async_readable
-    assert supports_close(candidate) is expected_closable
 
 
 @pytest.mark.parametrize(
@@ -295,42 +172,9 @@ def test_schema_and_typed_dict_guards(
 def test_dataclass_extraction_and_msgspec_rename_config(
     sample_dataclass_instance: _SampleDataclass,
 ) -> None:
-    """Verify extract_dataclass_fields, extract_dataclass_items, and get_msgspec_rename_config."""
+    """Verify extract_dataclass_fields filters None and Empty sentinel fields."""
     fields = extract_dataclass_fields(sample_dataclass_instance, exclude_none=True, exclude_empty=True)
     assert [f.name for f in fields] == ["user_id", "user_name"]
-
-    items = extract_dataclass_items(
-        sample_dataclass_instance,
-        exclude_none=True,
-        exclude_empty=True,
-        include={"user_id"},
-    )
-    assert items == (("user_id", 7),)
-
-    assert get_msgspec_rename_config(_SampleCamelStruct) == "camel"
-    assert get_msgspec_rename_config(_SampleStruct) is None
-    assert is_schema_or_dict_sequence([{"a": 1}, _SampleStruct(user_id=1, user_name="Ada")]) is True
-    assert is_schema_or_dict_sequence([]) is False
-
-
-@pytest.mark.parametrize(
-    ("converter", "expected_top_key", "expected_nested_key"),
-    [
-        (camelize, "userProfile", "firstName"),
-        (kebabize, "user-profile", "first-name"),
-        (snake_case, "user_profile", "first_name"),
-    ],
-)
-def test_transform_dict_keys(
-    nested_key_payload: dict[str, Any],
-    converter: Any,
-    expected_top_key: str,
-    expected_nested_key: str,
-) -> None:
-    """Verify transform_dict_keys recursively converts nested dicts, lists, and tuples."""
-    transformed = transform_dict_keys(nested_key_payload, converter)
-    assert expected_top_key in transformed
-    assert transformed[expected_top_key][0][expected_nested_key] == "Ada"
 
 
 def test_to_schema_single_and_sequence(
@@ -368,35 +212,6 @@ def test_to_value_type_coercions(
 ) -> None:
     """Verify to_value_type coerces scalar and struct values accurately."""
     assert to_value_type(raw_val, target_type) == expected
-
-
-@pytest.mark.parametrize(
-    ("mode", "expected_scalar", "expected_nested"),
-    [
-        ("preserve", Decimal("9.50"), {"price": Decimal("9.50"), "items": [Decimal("1.25")]}),
-        ("str", "9.50", {"price": "9.50", "items": ["1.25"]}),
-        ("float", 9.5, {"price": 9.5, "items": [1.25]}),
-    ],
-)
-def test_decimal_converters_and_nested_normalizer(
-    mode: str,
-    expected_scalar: Any,
-    expected_nested: dict[str, Any],
-) -> None:
-    """Verify build_decimal_converter and build_nested_decimal_normalizer across modes."""
-    conv = build_decimal_converter(mode=mode)
-    norm = build_nested_decimal_normalizer(mode=mode)
-
-    assert conv(Decimal("9.50")) == expected_scalar
-    assert norm({"price": Decimal("9.50"), "items": [Decimal("1.25")]}) == expected_nested
-
-
-@pytest.mark.parametrize("native", [False, True])
-def test_build_uuid_coercions(sample_uuid: UUID, native: bool) -> None:
-    """Verify build_uuid_coercions returns string or native UUID coercions."""
-    coercions = build_uuid_coercions(native=native)
-    expected: UUID | str = sample_uuid if native else str(sample_uuid)
-    assert coercions[UUID](sample_uuid) == expected
 
 
 @pytest.mark.parametrize(
@@ -706,26 +521,6 @@ def test_to_schema_fast_path_plain_msgspec_struct(payload: Any, expected: Any) -
     assert to_schema(payload, schema_type=_SampleStruct) == expected
 
 
-def test_transform_dict_keys_caches_repeated_keys_and_skips_scalars() -> None:
-    """transform_dict_keys converts each unique key once per call and preserves scalar values."""
-    calls: list[str] = []
-
-    def _counting_camelize(key: str) -> str:
-        calls.append(key)
-        return camelize(key)
-
-    payload = [
-        {"user_id": 1, "display_name": "ada", "is_active": True, "score": 9.5, "meta": None},
-        {"user_id": 2, "display_name": "grace", "is_active": False, "score": 8.0, "meta": b"ok"},
-    ]
-    result = transform_dict_keys(payload, _counting_camelize)
-    assert result == [
-        {"userId": 1, "displayName": "ada", "isActive": True, "score": 9.5, "meta": None},
-        {"userId": 2, "displayName": "grace", "isActive": False, "score": 8.0, "meta": b"ok"},
-    ]
-    assert len(calls) == 5
-
-
 class _SampleTypedDictWithOptional(TypedDict):
     user_id: int
     user_name: str
@@ -886,42 +681,6 @@ def test_msgspec_field_cache_concurrent_eviction_stays_bounded() -> None:
             future.result()
 
     assert len(schema_mod._MSGSPEC_FIELD_CACHE) <= 1024
-
-
-def test_type_dispatcher_concurrent_lookup_and_registration() -> None:
-    """Verify concurrent TypeDispatcher MRO lookups and registrations remain race-free."""
-    dispatcher = TypeDispatcher[str]()
-    dispatcher.register_all(((_Animal, "animal"), (_Dog, "dog")))
-    subclasses = [type(f"_DynamicDog_{i}", (_Dog,), {}) for i in range(64)]
-    thread_count = 8
-    barrier = threading.Barrier(thread_count)
-
-    def _reader(worker_idx: int) -> None:
-        barrier.wait()
-        for round_idx in range(200):
-            cls = subclasses[(worker_idx + round_idx) % len(subclasses)]
-            resolved = dispatcher.get(cls)
-            assert resolved in {"dog", f"custom-{cls.__name__}"}
-            instance_resolved = dispatcher.get(cls())
-            assert instance_resolved in {"dog", f"custom-{cls.__name__}"}
-
-    def _writer(worker_idx: int) -> None:
-        barrier.wait()
-        start = (worker_idx % 2) * 32
-        for cls in subclasses[start : start + 32]:
-            dispatcher.register(cls, f"custom-{cls.__name__}")
-            if start == 0:
-                dispatcher.clear_cache()
-
-    with ThreadPoolExecutor(max_workers=thread_count) as pool:
-        futures = [pool.submit(_reader if idx < 6 else _writer, idx) for idx in range(thread_count)]
-        for future in futures:
-            future.result()
-
-    for cls in subclasses:
-        assert dispatcher[cls] == f"custom-{cls.__name__}"
-    assert dispatcher[_Bulldog] == "dog"
-    assert _Unrelated not in dispatcher
 
 
 class _PlainCustomRow:

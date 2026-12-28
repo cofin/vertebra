@@ -24,7 +24,7 @@ from vertebra.build import (
     resolve_tauri_target,
     validate_tauri_dev_url,
 )
-from vertebra.build._vite import DevServerProcess, run_vite_build
+from vertebra.build._orchestrator import DevServerProcess, run_vite_build
 from vertebra.build.executor import build_node_path_env, find_node_modules_dirs, find_workspace_search_dirs
 from vertebra.utils.serializers import decode_json, encode_json
 

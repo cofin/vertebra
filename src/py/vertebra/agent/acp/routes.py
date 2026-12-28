@@ -18,17 +18,22 @@ from vertebra.agent.acp.models import (
     ACPImplementationInfo,
 )
 from vertebra.agent.acp.service import ACPConnectionStateSnapshot, ACPService
-from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
 from vertebra.agent.core.sse import SseEventIdSequence, SseFrame, SseStreamBroker, StreamLimitExceededError
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
+from vertebra.agent.core.stream_host import (
+    decode_asgi_headers,
+    handle_asgi_lifespan,
+    read_asgi_body,
+    send_asgi_sse_stream,
+)
 from vertebra.agent.core.validation import match_allowed_host, origin_allowed
 from vertebra.cache import AsyncCacheStore
 from vertebra.framework.security.websocket import (
     WebSocketSecurityConfig,
     extract_websocket_handshake,
 )
-from vertebra.utils.concurrency import TaskGroup, run_sync
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 from vertebra.utils.validation import FrozenDict
 
@@ -524,48 +529,20 @@ class ACPMount:
             await self._send_json(send, 503, {"error": "Service Unavailable", "detail": str(exc)})
             return
 
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 200,
-                "headers": [
-                    (b"content-type", b"text/event-stream"),
-                    (b"cache-control", b"no-cache"),
-                    (b"connection", b"keep-alive"),
-                    (_ACP_SESSION_HEADER_BYTES, session.session_token.encode("ascii")),
-                ],
-            }
+        await send_asgi_sse_stream(
+            200,
+            [
+                (b"content-type", b"text/event-stream"),
+                (b"cache-control", b"no-cache"),
+                (b"connection", b"keep-alive"),
+                (_ACP_SESSION_HEADER_BYTES, session.session_token.encode("ascii")),
+            ],
+            stream,
+            receive,
+            send,
+            log=logger,
+            label="ACP SSE",
         )
-        try:
-            async with TaskGroup() as tg:
-
-                async def _watch_disconnect() -> None:
-                    while True:
-                        try:
-                            event = await receive()
-                        except BaseException:
-                            logger.debug("ACP SSE disconnect watcher exited after receive exception", exc_info=True)
-                            return
-                        event_type = event.get("type")
-                        if event_type == "http.disconnect":
-                            tg.cancel()
-                            return
-                        if event_type == "http.request":
-                            continue
-                        return
-
-                async def _pump_stream() -> None:
-                    try:
-                        async for chunk in stream:
-                            await send({"type": "http.response.body", "body": chunk, "more_body": True})
-                        await send({"type": "http.response.body", "body": b"", "more_body": False})
-                    finally:
-                        tg.cancel()
-
-                tg.start_soon(_watch_disconnect)
-                tg.start_soon(_pump_stream)
-        finally:
-            await aclose_quietly(stream)
 
     async def _handle_http_delete(
         self,
@@ -644,15 +621,7 @@ class ACPMount:
         await self._send_empty(send, 204)
 
     async def _handle_lifespan(self, receive: _ASGIReceive, send: _ASGISend) -> None:
-        while True:
-            event = await receive()
-            event_type = event.get("type")
-            if event_type == "lifespan.startup":
-                await send({"type": "lifespan.startup.complete"})
-            elif event_type == "lifespan.shutdown":
-                await self.aclose()
-                await send({"type": "lifespan.shutdown.complete"})
-                return
+        await handle_asgi_lifespan(receive, send, on_shutdown=self.aclose, log=logger, label="ACPMount")
 
     def _create_http_session(self, context: AgentContext, owner_key: str | None) -> "_HttpACPSession":
         session_token = f"acp-http-{secrets.token_urlsafe(24)}"
@@ -857,34 +826,11 @@ class ACPMount:
 
     @staticmethod
     def _extract_headers(scope: Mapping[str, Any]) -> LoweredHeaders:
-        raw_headers = scope.get("headers") or ()
-        decoded_pairs = [
-            (
-                key.decode("latin-1") if isinstance(key, (bytes, bytearray)) else str(key),
-                val.decode("latin-1") if isinstance(val, (bytes, bytearray)) else str(val),
-            )
-            for key, val in raw_headers
-        ]
-        return LoweredHeaders.from_pairs(decoded_pairs)
+        return LoweredHeaders.from_pairs(decode_asgi_headers(scope.get("headers")))
 
     @staticmethod
     async def _read_http_body(receive: _ASGIReceive, *, max_bytes: int) -> bytes | None:
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            event = await receive()
-            if event.get("type") == "http.disconnect":
-                break
-            chunk = event.get("body") or b""
-            if chunk:
-                chunk_bytes = bytes(chunk)
-                total += len(chunk_bytes)
-                if total > max_bytes:
-                    return None
-                chunks.append(chunk_bytes)
-            if not event.get("more_body", False):
-                break
-        return b"".join(chunks)
+        return await read_asgi_body(receive, max_bytes=max_bytes, stop_on_disconnect=True)
 
     @staticmethod
     async def _send_json(

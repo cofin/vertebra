@@ -43,6 +43,7 @@ __all__ = (
     "flatten_exception_leaves",
     "http_json_request",
     "redact_url",
+    "remote_options",
     "resolve_a2a_card_url",
     "resolve_litestar_mcp_plugin",
     "resolve_mcp_target",
@@ -737,6 +738,41 @@ async def _verify_gchat(
         detail="Audience, JWKSConfig URL, and fail-closed 401 dry-run passed",
         dev_loop_supported=dev_loop_supported,
     )
+
+
+def remote_options[F: Callable[..., Any]](
+    *,
+    url_help: str | None = None,
+    token_help: str = "Optional Bearer token for remote --url requests",
+    timeout_help: str = "Request timeout in seconds",
+    show_timeout_default: bool = True,
+    json_help: str | None = None,
+) -> Callable[[F], F]:
+    """Attach shared ``--url``, ``--token``, ``--timeout``, and ``--json`` Click options for ``vtb ai`` commands."""
+
+    def _decorator(func: F) -> F:
+        opts: list[Callable[[Any], Any]] = []
+        if json_help is not None:
+            opts.append(click.option("--json", "as_json", is_flag=True, default=False, help=json_help))
+        opts.append(
+            click.option(
+                "--timeout",
+                "timeout_s",
+                type=float,
+                default=30.0,
+                show_default=show_timeout_default,
+                help=timeout_help,
+            )
+        )
+        opts.append(click.option("--token", "bearer_token", default=None, help=token_help))
+        if url_help is not None:
+            opts.append(click.option("--url", default=None, help=url_help))
+        decorated: Any = func
+        for opt in opts:
+            decorated = opt(decorated)
+        return cast("F", decorated)
+
+    return _decorator
 
 
 def _status(

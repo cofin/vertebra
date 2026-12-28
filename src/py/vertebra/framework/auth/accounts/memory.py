@@ -8,7 +8,6 @@ from typing import Any
 
 import msgspec
 
-from vertebra.framework.auth._common import MAX_SECURITY_EPOCH, aware_utc, utc_now
 from vertebra.framework.auth.accounts.models import (
     LocalAccountState,
     LoginMethod,
@@ -35,6 +34,15 @@ from vertebra.framework.auth.accounts.tokens import (
     _StoredPurposeToken,
 )
 from vertebra.framework.security.events import SecurityEvent
+from vertebra.framework.security.revocation import (
+    _MAX_SECURITY_EPOCH as MAX_SECURITY_EPOCH,
+)
+from vertebra.framework.security.revocation import (
+    _aware_utc as aware_utc,
+)
+from vertebra.framework.security.revocation import (
+    _utc_now as utc_now,
+)
 
 __all__ = ("MemoryAccountStore", "MemoryPurposeTokenStore")
 

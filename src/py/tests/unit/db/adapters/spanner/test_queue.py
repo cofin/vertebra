@@ -6,6 +6,7 @@ import time
 import types
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, cast
+from uuid import uuid4
 
 import pytest
 
@@ -52,7 +53,6 @@ from vertebra.typing import (
     reset_dependency_cache,
 )
 from vertebra.utils.serializers import decode_json, encode_json
-from vertebra.utils.uuids import uuid4
 
 
 async def test_spanner_queue_backend_requires_spanner_extension_and_store(

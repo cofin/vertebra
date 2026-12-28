@@ -21,6 +21,7 @@ from vertebra.framework.security.events import (
     SecurityEventSink,
     emit_security_event,
 )
+from vertebra.framework.security.policy import VerificationUnavailable
 from vertebra.framework.security.revocation import _aware_utc, _is_strict_text, _utc_now
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
@@ -465,6 +466,22 @@ class _AsyncLockEntry:
     def __init__(self) -> None:
         self.lock = asyncio.Lock()
         self.waiters = 0
+
+
+async def _check_rate_limit(
+    guard: OperationRateLimitGuard | None,
+    operation: str,
+    *,
+    client_key: str | None,
+    identifier: str | None,
+) -> RateLimited | VerificationUnavailable | None:
+    """Evaluate ``guard`` for ``operation``, translating backend outages into ``VerificationUnavailable``."""
+    if guard is None:
+        return None
+    decision = await guard.check(operation, client_key=client_key, identifier=identifier)
+    if isinstance(decision, RateLimitUnavailable):
+        return VerificationUnavailable(retry_after=decision.retry_after)
+    return decision
 
 
 class _KeyedAsyncLocks:

@@ -19,13 +19,14 @@ from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig, MCPHttpRequest
 from vertebra.agent.mcp.protocol import MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.service import MCPCore
-from vertebra.agent.mcp.task_binding import MCP_TASKS_EXTENSION, TasksBinding
 from vertebra.agent.mcp.tasks import (
+    MCP_TASKS_EXTENSION,
     CacheMCPTaskStore,
     MCPTaskConfig,
     MCPTaskStore,
     TaskLookupError,
     TaskRecord,
+    TasksBinding,
     TaskStateError,
 )
 from vertebra.cache import AsyncCacheStore

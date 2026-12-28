@@ -1,9 +1,7 @@
 """Rotating refresh-token service, dual-delivery token-pair coordinator, and cookie helpers."""
 
-import base64
 import logging
 import secrets
-import uuid
 from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
@@ -33,10 +31,17 @@ from vertebra.framework.security.operations import (
 )
 from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
 from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence, Principal
+from vertebra.framework.security.revocation import (
+    _aware_utc,
+    _encode_b64url,
+    _is_strict_claim_text,
+    _new_event_id,
+    _new_id,
+    _utc_now,
+)
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.framework.security.surface import _find_cookie
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.validation import contains_control_or_whitespace
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request, Response
@@ -400,7 +405,7 @@ class RefreshTokenService:
 
     def _generate_raw_token(self) -> str:
         raw_bytes = self._entropy(self._config.token_bytes)
-        return f"{self._config.token_prefix}{_urlsafe_segment(raw_bytes)}"
+        return f"{self._config.token_prefix}{_encode_b64url(raw_bytes)}"
 
     async def _handle_replay(
         self,
@@ -894,33 +899,6 @@ def _clears_token_cookies(result: RefreshRotationResult | InvalidCredentials | V
     Access-token issuance failures arrive only after a successful rotation whose family is then revoked.
     """
     return not isinstance(result, RefreshRotationResult) or result.outcome in _CLEAR_COOKIE_OUTCOMES
-
-
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
-def _aware_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        msg = "Timestamp must be timezone-aware"
-        raise ValueError(msg)
-    return value.astimezone(UTC)
-
-
-def _urlsafe_segment(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-def _new_id(prefix: str) -> str:
-    return f"{prefix}{uuid.uuid4().hex}"
-
-
-def _new_event_id() -> str:
-    return uuid.uuid4().hex
-
-
-def _is_strict_claim_text(value: str) -> bool:
-    return bool(value) and not contains_control_or_whitespace(value)
 
 
 def _resolve_amr(evidence: AuthenticationEvidence | None) -> tuple[str, ...]:

@@ -21,7 +21,6 @@ import pytest
 from click.testing import CliRunner
 
 from vertebra.build import spa as spa_mod
-from vertebra.build.assets import AssetManifest, ManifestEntry, is_fingerprinted_asset
 from vertebra.build.config import BuildConfig, BuildEntryConfig
 from vertebra.build.import_map import ImportMapGenerator
 from vertebra.build.spa import (
@@ -34,6 +33,7 @@ from vertebra.build.spa import (
 )
 from vertebra.cli.build import build as build_cmd
 from vertebra.framework.config import CrossOriginIsolationPolicy
+from vertebra.framework.frontend.assets import AssetManifest, ManifestEntry, is_fingerprinted_asset
 from vertebra.utils.serializers import decode_json, encode_json
 
 

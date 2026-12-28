@@ -15,8 +15,7 @@ from a2a.types import a2a_pb2 as proto
 from a2a.types.a2a_pb2_grpc import A2AServiceStub
 
 from vertebra.agent.a2a.config import A2AConfig
-from vertebra.agent.a2a.grpc import register_a2a_grpc
-from vertebra.agent.a2a.grpc_routes import call_context, call_metadata
+from vertebra.agent.a2a.grpc_routes import call_context, call_metadata, register_a2a_grpc
 from vertebra.agent.a2a.models import Artifact, Message, TaskStatus
 from vertebra.agent.a2a.sdk import A2ARequestHandler
 from vertebra.agent.a2a.service import A2AService

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import click
 import msgspec
+from click.core import ParameterSource
 
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import (
@@ -45,13 +46,18 @@ __all__ = (
     "VertebraGroup",
     "app_options",
     "command_app_options_provided",
+    "config_option_callback",
     "discover_entry_point_commands",
+    "ensure_cli_state_dict",
     "ensure_vertebra_integration",
     "enter_app_server_lifespan",
+    "find_app_plugin",
     "register_app_cli_plugins",
     "resolve_cli_app_dir",
     "resolve_cli_app_path",
     "resolve_command_env",
+    "resolve_env_from_context",
+    "validate_config_option_callback",
 )
 
 logger = logging.getLogger(__name__)
@@ -863,6 +869,74 @@ def _wrap_flask_command(cmd: click.Command, app: Any) -> click.Command:
 
     object.__setattr__(wrapped, "invoke", _invoke_with_app_context)
     return wrapped
+
+
+def ensure_cli_state_dict(ctx: click.Context) -> dict[str, Any]:
+    """Normalize ``ctx.obj`` into a mutable dictionary while preserving any attached ``VertebraEnv``."""
+    current = ctx.obj
+    if isinstance(current, dict):
+        return current
+    state: dict[str, Any] = {}
+    if current is not None:
+        state["app"] = current
+    ctx.obj = state
+    return state
+
+
+def resolve_env_from_context(ctx: click.Context) -> VertebraEnv | None:
+    """Locate a ``VertebraEnv`` on ``ctx`` or its root Click context, if present."""
+    for candidate_ctx in (ctx, ctx.find_root()):
+        obj = candidate_ctx.obj
+        if isinstance(obj, VertebraEnv):
+            return obj
+        if isinstance(obj, dict):
+            nested = obj.get("app")
+            if isinstance(nested, VertebraEnv):
+                return nested
+    return None
+
+
+def config_option_callback(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
+    """Store explicit ``--config`` or envvar overrides on the Click context dictionary."""
+    if value is None or not value.strip():
+        return None
+    state = ensure_cli_state_dict(ctx)
+    source = ctx.get_parameter_source(param.name or "config") if hasattr(ctx, "get_parameter_source") else None
+    current_source = state.get("config_source")
+    if source == ParameterSource.ENVIRONMENT and current_source == ParameterSource.COMMANDLINE:
+        return value
+    state["config_path"] = value
+    state["config_source"] = source
+    return value
+
+
+def validate_config_option_callback(ctx: click.Context, _param: click.Parameter, value: bool) -> bool:
+    """Store ``--validate-config`` on the Click context dictionary when enabled."""
+    if value:
+        state = ensure_cli_state_dict(ctx)
+        state["validate_config"] = True
+    return value
+
+
+def find_app_plugin(app: Any, *, module_path: str, class_name: str, state_key: str) -> Any:
+    """Return the registered plugin instance matching ``module_path.class_name`` from ``app`` or ``app.state``."""
+    if app is None:
+        return None
+    plugin_cls = getattr(ensure_module(module_path), class_name)
+    plugins = getattr(app, "plugins", None)
+    if plugins is not None and hasattr(plugins, "get"):
+        try:
+            found = plugins.get(plugin_cls)
+            if isinstance(found, plugin_cls):
+                return found
+        except KeyError:
+            pass
+    state = getattr(app, "state", None)
+    if isinstance(state, Mapping):
+        candidate = state.get(state_key)
+        if isinstance(candidate, plugin_cls):
+            return candidate
+    return None
 
 
 def __getattr__(name: str) -> Any:

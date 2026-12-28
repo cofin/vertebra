@@ -14,12 +14,12 @@ import msgspec
 import pytest
 
 from vertebra.build.codegen._ir import NamedTypeRef, ObjectType, PrimitiveType, UnionType
-from vertebra.build.codegen.markers import ParameterKwarg
 from vertebra.build.codegen.metadata import RouteCollector, RouteMetadata
 from vertebra.build.codegen.typescript import TypeScriptGenerator
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.build.codegen.zod import ZodGenerator
 from vertebra.framework.app import Vertebra
+from vertebra.framework.params import ParameterKwarg
 from vertebra.framework.routing.router import Route, WebSocketRouteOptions
 from vertebra.utils.serializers import encode_json
 

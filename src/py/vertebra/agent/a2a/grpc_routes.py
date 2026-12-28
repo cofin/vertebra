@@ -1,13 +1,14 @@
-"""Serve ``lf.a2a.v1.A2AService`` from native routes on the Vertebra ingress.
+"""Serve ``lf.a2a.v1.A2AService`` from native routes on the Vertebra ingress or grpcio.
 
 Per call, Python decodes one protobuf request, calls one :class:`A2ARequestHandler`
 method, and serializes the result. Rust frames messages and writes headers and trailers
 through :class:`~vertebra._vertebra.GrpcResponseStream`. Metadata, identity, and status
-rules match :func:`vertebra.agent.a2a.grpc.register_a2a_grpc`.
+rules match :func:`register_a2a_grpc`.
 """
 
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import unquote
 
 import msgspec
 from a2a.auth.user import UnauthenticatedUser
@@ -30,9 +31,18 @@ from vertebra.utils.grpc import GrpcError, GrpcStatus
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
+    import grpc
+
     from vertebra.framework import Vertebra
 
-__all__ = ("CallMetadata", "call_context", "call_metadata", "mount_a2a_grpc", "resolve_caller")
+__all__ = (
+    "CallMetadata",
+    "call_context",
+    "call_metadata",
+    "mount_a2a_grpc",
+    "register_a2a_grpc",
+    "resolve_caller",
+)
 
 SERVICE_PATH = "/lf.a2a.v1.A2AService/"
 """Path prefix shared by every A2A gRPC method."""
@@ -149,6 +159,51 @@ def mount_a2a_grpc(
             app.add_route(_unary(path, request_type, unary, identity_source, require_auth))
         elif stream is not None:
             app.add_route(_stream(path, request_type, stream, identity_source, require_auth))
+
+
+def register_a2a_grpc(
+    server: "grpc.aio.Server",
+    handler: A2ARequestHandler,
+    *,
+    identity_source: IdentitySource | None = None,
+    require_auth: bool = False,
+) -> None:
+    """Register A2A 1.0 on a caller-managed gRPC server before it starts."""
+    if require_auth and identity_source is None:
+        raise ValueError("Authenticated A2A gRPC requires an identity source")
+    grpc_mod = ensure_module("grpc", package="grpcio")
+    grpc_handler_mod = ensure_module(
+        "a2a.server.request_handlers.grpc_handler",
+        package="a2a-sdk",
+        install_package="a2a-sdk[signing]>=1.4.1",
+    )
+    a2a_grpc_pb2 = ensure_module(
+        "a2a.types.a2a_pb2_grpc",
+        package="a2a-sdk",
+        install_package="a2a-sdk[signing]>=1.4.1",
+    )
+
+    def _build_context(_self: Any, context: Any) -> ServerCallContext:
+        metadata = call_metadata(context.invocation_metadata() or ())
+        peer = context.peer()
+        family, _, address = peer.partition(":")
+        source_ip = unquote(address.rpartition(":")[0]).strip("[]") if family in {"ipv4", "ipv6"} else None
+
+        async def load_context() -> AgentContext:
+            identity = await resolve_caller(identity_source, metadata.headers, source_ip)
+            if require_auth and (identity is None or not identity.is_authenticated):
+                await context.abort(grpc_mod.StatusCode.UNAUTHENTICATED, "Valid credentials are required")
+            return AgentContext(identity=identity)
+
+        return call_context(metadata, load_context)
+
+    builder_cls = type(
+        "_ContextBuilder",
+        (grpc_handler_mod.GrpcServerCallContextBuilder,),
+        {"build": _build_context},
+    )
+    register: Callable[[Any, Any], None] = a2a_grpc_pb2.add_A2AServiceServicer_to_server
+    register(grpc_handler_mod.GrpcHandler(handler, builder_cls()), server)
 
 
 _ERROR_DOMAIN = "a2a-protocol.org"

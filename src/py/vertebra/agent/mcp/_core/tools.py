@@ -40,7 +40,7 @@ from vertebra.agent.mcp._core.base import (
     RATE_LIMITED,
     CoreBase,
 )
-from vertebra.agent.mcp._core.tasks import TaskHandlers
+from vertebra.agent.mcp._core.streams import TaskHandlers
 from vertebra.agent.mcp.context import MCPContext
 from vertebra.agent.mcp.models import (
     MCP_PROTOCOL_VERSION,

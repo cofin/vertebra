@@ -42,7 +42,8 @@ from vertebra.build.codegen._ir import (
     UnionType,
     UnknownType,
 )
-from vertebra.build.codegen.markers import BodyKwarg, Dependency, ParameterKwarg
+from vertebra.di import Dependency
+from vertebra.framework.params import BodyKwarg, ParameterKwarg
 from vertebra.typing import UNSET, Empty
 
 __all__ = ("TypeExtractor",)

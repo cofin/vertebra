@@ -32,13 +32,13 @@ from vertebra.framework.queues import (
     TaskResultRecord,
     task,
 )
-from vertebra.framework.queues.backends.shm import (
+from vertebra.framework.queues.backends.core import (
     cas_delete_fenced_record,
     cas_record_update,
     drain_ring_wakeups,
     emit_ring_wakeup,
 )
-from vertebra.framework.queues.service.enqueue import build_backend, enqueue_sync_with_options
+from vertebra.framework.queues.service.core import build_backend, enqueue_sync_with_options
 from vertebra.typing import (
     UnsupportedBackendError,
 )

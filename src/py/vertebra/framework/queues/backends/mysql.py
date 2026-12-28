@@ -13,7 +13,6 @@ from vertebra.framework.queues.backends.sql import (
     unpack_queue_settings,
 )
 from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
-from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
     "CLAIM_MYSQL_JOBS_SQL",
@@ -63,21 +62,8 @@ class MySQLQueueBackend(_SqlQueueBackendBase[AsyncMySQLQueueStore, SyncMySQLQueu
         store, sync_store, driver, sync_driver = unpack_queue_settings(config, store, sync_store, driver, sync_driver)
         self._init_base(config)
         self._mysql_config = mysql_config
-
-        def _resolve_config() -> MySQLConfig:
-            dsn = (self._mysql_config.dsn if self._mysql_config is not None else self._config.backend_url).strip()
-            allowed_prefixes = (*tuple(f"{scheme}://" for scheme in MySQLConfig.url_schemes), "cloudsql://")
-            lower_dsn = dsn.lower()
-            if (
-                not dsn
-                or lower_dsn in allowed_prefixes
-                or (self._mysql_config is None and not lower_dsn.startswith(allowed_prefixes))
-            ):
-                msg = "MySQLQueueBackend requires a configured MySQL or MariaDB DSN, driver, or store"
-                raise ImproperConfigurationError(msg)
-            return self._mysql_config or MySQLConfig.from_url(dsn)
-
-        self._bind_remote_stores(
+        allowed_prefixes = (*tuple(f"{scheme}://" for scheme in MySQLConfig.url_schemes), "cloudsql://")
+        self._bind_remote_backend(
             store=store,
             sync_store=sync_store,
             driver=driver,
@@ -87,7 +73,11 @@ class MySQLQueueBackend(_SqlQueueBackendBase[AsyncMySQLQueueStore, SyncMySQLQueu
             native_module="vertebra.db.adapters.mysql._native",
             extra_package="vertebra-core[mysql]",
             extra="mysql",
-            resolve_config=_resolve_config,
+            explicit_config=self._mysql_config,
+            raw_dsn=self._mysql_config.dsn if self._mysql_config is not None else self._config.backend_url,
+            empty_schemes=allowed_prefixes,
+            config_factory=MySQLConfig.from_url,
+            error_message="MySQLQueueBackend requires a configured MySQL or MariaDB DSN, driver, or store",
             async_driver_factory=AsyncMySQLDriver,
             sync_driver_factory=SyncMySQLDriver,
         )

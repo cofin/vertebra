@@ -1,19 +1,20 @@
 """TypeScript generation for HTTP and WebSocket route metadata."""
 
-import re
 from typing import TYPE_CHECKING
 
-from vertebra.build.codegen._emitter import SchemaEmitter, format_ts_property_key, sanitize_ts_identifier
+from vertebra.build.codegen._emitter import (
+    SchemaEmitter,
+    extract_path_params,
+    format_ts_property_key,
+    render_path_params_ts,
+    render_ts_path_interpolation_runtime,
+    render_type_node_ts,
+    sanitize_ts_identifier,
+)
 from vertebra.build.codegen._ir import (
     AnnotatedType,
-    ArrayType,
-    GenericType,
-    NamedTypeRef,
     ObjectType,
-    StreamType,
-    TupleType,
     TypeNode,
-    UnionType,
     UnknownType,
 )
 from vertebra.build.codegen.metadata import (
@@ -176,33 +177,7 @@ class TypeScriptGenerator(SchemaEmitter):
         return "\n".join(lines)
 
     def _type_ref(self, node: TypeNode) -> str:
-        if isinstance(node, AnnotatedType):
-            return self._type_ref(node.base)
-        if isinstance(node, ObjectType):
-            if node.name:
-                return node.name
-            parts = ["{"]
-            for field_name, field_type in node.fields.items():
-                optional = "?" if field_name in node.optional_fields else ""
-                parts.append(f"{format_ts_property_key(field_name)}{optional}: {self._type_ref(field_type)};")
-            parts.append("}")
-            return " ".join(parts)
-        if isinstance(node, NamedTypeRef):
-            return node.name
-        if isinstance(node, ArrayType):
-            inner = self._type_ref(node.item)
-            return f"({inner})[]" if isinstance(node.item, UnionType) else f"{inner}[]"
-        if isinstance(node, UnionType):
-            return " | ".join(self._type_ref(v) for v in node.variants)
-        if isinstance(node, GenericType):
-            rendered = ", ".join(self._type_ref(p) for p in node.params)
-            return f"{node.name}<{rendered}>"
-        if isinstance(node, TupleType):
-            rendered = ", ".join(self._type_ref(i) for i in node.items)
-            return f"[{rendered}]"
-        if isinstance(node, StreamType):
-            return f"AsyncIterable<{self._type_ref(node.item)}>"
-        return node.to_typescript()
+        return render_type_node_ts(node, object_ref=lambda cur: cur.name or None)
 
 
 def format_typescript(output: str) -> str:
@@ -280,14 +255,6 @@ class _NamespaceNode:
         self.children: dict[str, _NamespaceNode] = {}
 
 
-_PATH_PARAM_RE = re.compile(
-    r"\{(\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\}"
-    r"|<([A-Za-z0-9_]+:)?([A-Za-z_][A-Za-z0-9_]*)>"
-    r"|:([A-Za-z_][A-Za-z0-9_]*)(?=/|$)"
-)
-_NUMERIC_PARAM_TYPES: frozenset[str] = frozenset({"int", "i64", "u64", "float", "f64", "number"})
-_BOOLEAN_PARAM_TYPES: frozenset[str] = frozenset({"bool", "boolean"})
-
 _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     "",
     "export type QueryScalar = string | number | boolean;",
@@ -302,113 +269,19 @@ _ROUTES_RUNTIME_PREAMBLE: tuple[str, ...] = (
     "  ? [params?: RouteParams[K], options?: RouteOptions]",
     "  : [params: RouteParams[K], options?: RouteOptions];",
     "",
-    "const PARAM_PATTERN =",
-    r"  /\{(\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\}|<([A-Za-z0-9_]+:)?([A-Za-z_][A-Za-z0-9_]*)>|:([A-Za-z_][A-Za-z0-9_]*)(?=\/|$)/g;",
-    "",
-    "function decodeSegmentSafely(value: string): string {",
-    "  try {",
-    "    return decodeURIComponent(value);",
-    "  } catch {",
-    "    return value;",
-    "  }",
-    "}",
-    "",
-    "function interpolatePath(",
-    "  template: string,",
-    "  params?: Readonly<Record<string, string | number | boolean>>,",
-    "): string {",
-    "  return template.replace(",
-    "    PARAM_PATTERN,",
-    "    (",
-    "      match: string,",
-    "      star: string | undefined,",
-    "      curlyName: string | undefined,",
-    "      curlyType: string | undefined,",
-    "      angleType: string | undefined,",
-    "      angleName: string | undefined,",
-    "      colonName: string | undefined,",
-    "      offset: number,",
-    "      full: string,",
-    "    ): string => {",
-    '      if (colonName && offset > 0 && full[offset - 1] !== "/") {',
-    "        return match;",
-    "      }",
-    '      const paramName = curlyName ?? angleName ?? colonName ?? "";',
-    "      if (!params || !Object.hasOwn(params, paramName)) {",
-    '        throw new Error(`Missing required path parameter "${paramName}" for route "${template}"`);',
-    "      }",
-    "      const rawValue = params[paramName];",
-    "      if (rawValue === undefined || rawValue === null) {",
-    '        throw new Error(`Missing required path parameter "${paramName}" for route "${template}"`);',
-    "      }",
-    "      const raw = String(rawValue);",
-    '      const isCatchAll = star === "*" || curlyType === "path" || angleType === "path:";',
-    "      if (isCatchAll) {",
-    "        const segments: string[] = [];",
-    '        for (const segment of raw.split("/")) {',
-    "          if (segment.length === 0) {",
-    '            throw new Error(`Invalid path parameter "${paramName}": empty segment is not allowed`);',
-    "          }",
-    "          const decoded = decodeSegmentSafely(segment);",
-    "          if (",
-    '            segment === "." ||',
-    '            segment === ".." ||',
-    '            decoded === "." ||',
-    '            decoded === ".." ||',
-    '            decoded.includes("/") ||',
-    '            segment.includes("\\\\") ||',
-    '            segment.includes("\\0") ||',
-    '            decoded.includes("\\\\") ||',
-    '            decoded.includes("\\0")',
-    "          ) {",
-    '            throw new Error(`Invalid path parameter "${paramName}": path traversal is not allowed`);',
-    "          }",
-    "          segments.push(encodeURIComponent(segment));",
-    "        }",
-    '        return segments.join("/");',
-    "      }",
-    "      const decoded = decodeSegmentSafely(raw);",
-    "      if (",
-    "        raw.length === 0 ||",
-    '        raw === "." ||',
-    '        raw === ".." ||',
-    '        decoded === "." ||',
-    '        decoded === ".." ||',
-    '        raw.includes("/") ||',
-    '        decoded.includes("/") ||',
-    '        raw.includes("\\\\") ||',
-    '        raw.includes("\\0") ||',
-    '        decoded.includes("\\\\") ||',
-    '        decoded.includes("\\0")',
-    "      ) {",
-    '        throw new Error(`Invalid path parameter "${paramName}": "${raw}"`);',
-    "      }",
-    "      return encodeURIComponent(raw);",
-    "    },",
-    "  );",
-    "}",
-    "",
-    "function appendQuery(",
-    "  url: string,",
-    "  query?: Readonly<Record<string, QueryValue>>,",
-    "): string {",
-    "  if (!query) {",
-    "    return url;",
-    "  }",
-    "  const pairs: string[] = [];",
-    "  for (const [k, v] of Object.entries(query)) {",
-    "    if (v === undefined || v === null) continue;",
-    "    if (Array.isArray(v)) {",
-    "      for (const item of v) {",
-    "        if (item === undefined || item === null) continue;",
-    "        pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(item))}`);",
-    "      }",
-    "    } else {",
-    "      pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);",
-    "    }",
-    "  }",
-    '  return pairs.length > 0 ? `${url}?${pairs.join("&")}` : url;',
-    "}",
+    *render_ts_path_interpolation_runtime(
+        pattern_name="PARAM_PATTERN",
+        decode_fn_name="decodeSegmentSafely",
+        interpolate_fn_name="interpolatePath",
+        query_fn_name="appendQuery",
+        query_type="QueryValue",
+        param_label="path parameter",
+        missing_context=" for route ",
+        traversal_detail="path traversal is not allowed",
+        include_bare_star=False,
+        expand_query_arrays=True,
+        multiline_pattern_decl=True,
+    ),
     "",
     "function resolveRoute(",
     "  name: string,",
@@ -642,43 +515,9 @@ _CREATE_ROUTES_FOOTER: tuple[str, ...] = (
 )
 
 
-def _extract_route_path_params(path: str) -> list[tuple[str, str]]:
-    """Extract ordered unique ``(param_name, ts_type)`` pairs from a URL path template."""
-    params: dict[str, str] = {}
-    for match in _PATH_PARAM_RE.finditer(path):
-        curly_name = match.group(2)
-        colon_name = match.group(6)
-        if curly_name:
-            raw_type = (match.group(3) or "str").lower()
-            name = curly_name
-        elif colon_name:
-            if match.start() > 0 and path[match.start() - 1] != "/":
-                continue
-            raw_type = "str"
-            name = colon_name
-        else:
-            raw_angle_type = match.group(4) or "str:"
-            raw_type = raw_angle_type.rstrip(":").lower()
-            name = match.group(5)
-        if raw_type in _NUMERIC_PARAM_TYPES:
-            ts_type = "number"
-        elif raw_type in _BOOLEAN_PARAM_TYPES:
-            ts_type = "boolean"
-        else:
-            ts_type = "string"
-        params.setdefault(name, ts_type)
-    return list(params.items())
-
-
 def _render_route_params_type(path: str) -> str:
     """Render the TypeScript parameter object type for ``path`` (or ``Record<never, never>``)."""
-    params = _extract_route_path_params(path)
-    if not params:
-        return "Record<never, never>"
-    fields = "; ".join(
-        f"readonly {name if name.isidentifier() else encode_json(name)}: {ts_type}" for name, ts_type in params
-    )
-    return f"{{ {fields} }}"
+    return render_path_params_ts(extract_path_params(path))
 
 
 def _deduplicate_by_operation_id(routes: "Iterable[RouteMetadata]") -> list[RouteMetadata]:

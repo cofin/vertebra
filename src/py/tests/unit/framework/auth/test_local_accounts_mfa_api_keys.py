@@ -1626,4 +1626,4 @@ async def test_memory_mfa_login_challenge_store_compacts_expiry_heap_under_churn
         assert len(store._expiry_heap) <= 2 * len(store._challenges) + 64
 
     assert await store.consume(anchor_digest, account_id="acct-1", security_epoch=0, now=now) is not None
-    assert store._expiry_heap == []
+    assert len(store._expiry_heap) == 0

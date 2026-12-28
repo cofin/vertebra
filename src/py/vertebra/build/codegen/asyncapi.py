@@ -8,7 +8,13 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mappin
 from typing import Any
 from urllib.parse import quote, unquote
 
-from vertebra.build.codegen._emitter import allocate_safe_ts_identifier
+from vertebra.build.codegen._emitter import (
+    CHANNEL_PATH_PARAM_RE,
+    allocate_safe_ts_identifier,
+    extract_path_params,
+    render_path_params_ts,
+    render_ts_path_interpolation_runtime,
+)
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import (
     AnnotatedType,
@@ -387,12 +393,7 @@ def render_channels_ts(asyncapi_schema: Mapping[str, Any]) -> str:
 
 
 _CLEAN_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_ADDRESS_PARAM_RE = re.compile(
-    r"\{(\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\}"
-    r"|<([A-Za-z0-9_]+:)?([A-Za-z_][A-Za-z0-9_]*)>"
-    r"|:([A-Za-z_][A-Za-z0-9_]*)(?=/|$)"
-    r"|\*([A-Za-z_][A-Za-z0-9_]*)(?=/|$)"
-)
+_CHANNEL_NUMERIC_PARAM_TYPES: frozenset[str] = frozenset({"int", "integer", "float", "number", "decimal"})
 _WS_BINDING_ALIASES: frozenset[str] = frozenset({"ws", "wss", "websocket", "websockets"})
 _HTTP_BINDING_ALIASES: frozenset[str] = frozenset({"http", "https", "sse"})
 _SCHEME_PREFIX_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
@@ -450,109 +451,19 @@ _CHANNELS_RUNTIME_TEMPLATE: tuple[str, ...] = (
     "  ? [params?: ChannelParams[K], options?: ConnectSseOptions]",
     "  : [params: ChannelParams[K], options?: ConnectSseOptions];",
     "",
-    "const CHANNEL_PARAM_PATTERN = /\\{(\\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\\}|<([A-Za-z0-9_]+:)?([A-Za-z_][A-Za-z0-9_]*)>|:([A-Za-z_][A-Za-z0-9_]*)(?=\\/|$)|\\*([A-Za-z_][A-Za-z0-9_]*)(?=\\/|$)/g;",
-    "",
-    "function decodeChannelSegment(value: string): string {",
-    "  try {",
-    "    return decodeURIComponent(value);",
-    "  } catch {",
-    "    return value;",
-    "  }",
-    "}",
-    "",
-    "function interpolateChannelAddress(",
-    "  template: string,",
-    "  params?: Readonly<Record<string, string | number | boolean>>,",
-    "): string {",
-    "  return template.replace(",
-    "    CHANNEL_PARAM_PATTERN,",
-    "    (",
-    "      match: string,",
-    "      star: string | undefined,",
-    "      curlyName: string | undefined,",
-    "      curlyType: string | undefined,",
-    "      angleType: string | undefined,",
-    "      angleName: string | undefined,",
-    "      colonName: string | undefined,",
-    "      bareStarName: string | undefined,",
-    "      offset: number,",
-    "      full: string,",
-    "    ): string => {",
-    '      if ((colonName || bareStarName) && offset > 0 && full[offset - 1] !== "/") {',
-    "        return match;",
-    "      }",
-    '      const paramName = curlyName ?? angleName ?? colonName ?? bareStarName ?? "";',
-    "      if (!params || !Object.hasOwn(params, paramName)) {",
-    '        throw new Error(`Missing required channel parameter "${paramName}" for "${template}"`);',
-    "      }",
-    "      const rawValue = params[paramName];",
-    "      if (rawValue === undefined || rawValue === null) {",
-    '        throw new Error(`Missing required channel parameter "${paramName}" for "${template}"`);',
-    "      }",
-    "      const raw = String(rawValue);",
-    '      const isCatchAll = star === "*" || Boolean(bareStarName) || curlyType === "path" || angleType === "path:";',
-    "      if (isCatchAll) {",
-    "        if (raw.length === 0) {",
-    '          throw new Error(`Invalid channel parameter "${paramName}": empty value is not allowed`);',
-    "        }",
-    "        const segments: string[] = [];",
-    '        for (const segment of raw.split("/")) {',
-    "          if (segment.length === 0) {",
-    '            throw new Error(`Invalid channel parameter "${paramName}": empty segment is not allowed`);',
-    "          }",
-    "          const decoded = decodeChannelSegment(segment);",
-    "          if (",
-    '            segment === "." ||',
-    '            segment === ".." ||',
-    '            decoded === "." ||',
-    '            decoded === ".." ||',
-    '            decoded.includes("/") ||',
-    '            segment.includes("\\\\") ||',
-    '            segment.includes("\\0") ||',
-    '            decoded.includes("\\\\") ||',
-    '            decoded.includes("\\0")',
-    "          ) {",
-    '            throw new Error(`Invalid channel parameter "${paramName}": "${raw}"`);',
-    "          }",
-    "          segments.push(encodeURIComponent(segment));",
-    "        }",
-    '        return segments.join("/");',
-    "      }",
-    "      const decoded = decodeChannelSegment(raw);",
-    "      if (",
-    "        raw.length === 0 ||",
-    '        raw === "." ||',
-    '        raw === ".." ||',
-    '        decoded === "." ||',
-    '        decoded === ".." ||',
-    '        raw.includes("/") ||',
-    '        decoded.includes("/") ||',
-    '        raw.includes("\\\\") ||',
-    '        raw.includes("\\0") ||',
-    '        decoded.includes("\\\\") ||',
-    '        decoded.includes("\\0")',
-    "      ) {",
-    '        throw new Error(`Invalid channel parameter "${paramName}": "${raw}"`);',
-    "      }",
-    "      return encodeURIComponent(raw);",
-    "    },",
-    "  );",
-    "}",
-    "",
-    "function appendChannelQuery(",
-    "  url: string,",
-    "  query?: Readonly<Record<string, string | number | boolean | null | undefined>>,",
-    "): string {",
-    "  if (!query) {",
-    "    return url;",
-    "  }",
-    "  const pairs: string[] = [];",
-    "  for (const [k, v] of Object.entries(query)) {",
-    "    if (v === undefined || v === null) continue;",
-    "    pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);",
-    "  }",
-    '  return pairs.length > 0 ? `${url}?${pairs.join("&")}` : url;',
-    "}",
+    *render_ts_path_interpolation_runtime(
+        pattern_name="CHANNEL_PARAM_PATTERN",
+        decode_fn_name="decodeChannelSegment",
+        interpolate_fn_name="interpolateChannelAddress",
+        query_fn_name="appendChannelQuery",
+        query_type="string | number | boolean | null | undefined",
+        param_label="channel parameter",
+        missing_context=" for ",
+        traversal_detail='"${raw}"',
+        include_bare_star=True,
+        expand_query_arrays=False,
+        multiline_pattern_decl=False,
+    ),
     "",
     "function resolveChannelUrl(",
     "  name: string,",
@@ -1124,40 +1035,12 @@ def _normalize_address_template(path: str) -> str:
             return f"{{{angle_name}}}"
         return match.group(0)
 
-    return _ADDRESS_PARAM_RE.sub(_replace, path)
+    return CHANNEL_PATH_PARAM_RE.sub(_replace, path)
 
 
 def _extract_channel_path_params(path: str) -> list[tuple[str, str]]:
     """Extract ordered ``(name, ts_type)`` pairs from brace, typed, colon, angle, and star path placeholders."""
-    params: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for match in _ADDRESS_PARAM_RE.finditer(path):
-        curly_name = match.group(2)
-        curly_type = match.group(3)
-        angle_type = match.group(4)
-        angle_name = match.group(5)
-        colon_name = match.group(6)
-        bare_star_name = match.group(7)
-
-        if colon_name and match.start() > 0 and path[match.start() - 1] != "/":
-            continue
-        if bare_star_name and match.start() > 0 and path[match.start() - 1] != "/":
-            continue
-
-        name = curly_name or angle_name or colon_name or bare_star_name
-        if not name or name in seen:
-            continue
-        seen.add(name)
-
-        raw_type = (curly_type or (angle_type[:-1] if angle_type else "") or "").lower()
-        if raw_type in {"int", "integer", "float", "number", "decimal"}:
-            ts_type = "number"
-        elif raw_type in {"bool", "boolean"}:
-            ts_type = "boolean"
-        else:
-            ts_type = "string"
-        params.append((name, ts_type))
-    return params
+    return extract_path_params(path, include_bare_star=True, numeric_types=_CHANNEL_NUMERIC_PARAM_TYPES)
 
 
 def _build_route_parameters(route: RouteMetadata, schema_gen: OpenAPIGenerator) -> dict[str, dict[str, Any]]:
@@ -1223,13 +1106,7 @@ def _render_channel_params_type(channel: Mapping[str, Any]) -> str:
         if name not in ordered_params:
             ordered_params[name] = _channel_param_ts_type(params_meta.get(name), "string")
 
-    if not ordered_params:
-        return "Record<never, never>"
-    fields = "; ".join(
-        f"readonly {name if name.isidentifier() else encode_json(name)}: {ts_type}"
-        for name, ts_type in ordered_params.items()
-    )
-    return f"{{ {fields} }}"
+    return render_path_params_ts(list(ordered_params.items()))
 
 
 def _channel_param_ts_type(param_spec: Any, fallback: str) -> str:

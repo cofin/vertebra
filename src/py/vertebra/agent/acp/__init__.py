@@ -64,8 +64,7 @@ if TYPE_CHECKING:
         MemoryACPSessionIndex,
         SQLSpecACPSessionIndex,
     )
-    from vertebra.agent.acp.stdio import StdioACPTransport, run_acp_stdio_server
-    from vertebra.agent.acp.stdio_bridge import run_acp_stdio_bridge
+    from vertebra.agent.acp.stdio_bridge import StdioACPTransport, run_acp_stdio_bridge, run_acp_stdio_server
 
 __all__ = (
     "ACP_AUTH_REQUIRED",
@@ -179,14 +178,14 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "KVACPSessionIndex": ("vertebra.agent.acp.sessions", "KVACPSessionIndex"),
     "MemoryACPSessionIndex": ("vertebra.agent.acp.sessions", "MemoryACPSessionIndex"),
     "SQLSpecACPSessionIndex": ("vertebra.agent.acp.sessions", "SQLSpecACPSessionIndex"),
-    "StdioACPTransport": ("vertebra.agent.acp.stdio", "StdioACPTransport"),
+    "StdioACPTransport": ("vertebra.agent.acp.stdio_bridge", "StdioACPTransport"),
     "SubprocessACPTransport": ("vertebra.agent.acp.client", "SubprocessACPTransport"),
     "WebSocketACPTransport": ("vertebra.agent.acp.client", "WebSocketACPTransport"),
     "WorkspaceFilesystemHandler": ("vertebra.agent.acp.client", "WorkspaceFilesystemHandler"),
     "create_memory_acp_pair": ("vertebra.agent.acp.connection", "create_memory_acp_pair"),
     "plan_tree_to_acp_entries": ("vertebra.agent.acp.service", "plan_tree_to_acp_entries"),
     "run_acp_stdio_bridge": ("vertebra.agent.acp.stdio_bridge", "run_acp_stdio_bridge"),
-    "run_acp_stdio_server": ("vertebra.agent.acp.stdio", "run_acp_stdio_server"),
+    "run_acp_stdio_server": ("vertebra.agent.acp.stdio_bridge", "run_acp_stdio_server"),
 }
 
 __getattr__, __dir__ = agent_lazy_exports(__name__, __all__, _EXPORTS)

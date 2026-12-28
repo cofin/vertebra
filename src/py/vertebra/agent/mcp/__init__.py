@@ -109,11 +109,13 @@ from vertebra.agent.mcp.skills import (
 from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.mcp.stdio_bridge import run_stdio_http_bridge
 from vertebra.agent.mcp.tasks import (
+    MCP_TASKS_EXTENSION,
     MCPTaskConfig,
     MCPTaskStatus,
     MCPTaskStore,
     TaskLookupError,
     TaskRecord,
+    TasksBinding,
     TaskStateError,
 )
 from vertebra.agent.mcp.webmcp import (
@@ -220,6 +222,7 @@ __all__ = [
     "MCP_LOG_LEVELS",
     "MCP_PROTOCOL_VERSION",
     "MCP_SESSION_PROTOCOL_VERSION",
+    "MCP_TASKS_EXTENSION",
     "PERMISSION_DENIED",
     "PKCE_METHOD_S256",
     "RATE_LIMITED",
@@ -335,6 +338,7 @@ __all__ = [
     "TaskLookupError",
     "TaskRecord",
     "TaskStateError",
+    "TasksBinding",
     "TextContent",
     "TokenInfoVerifier",
     "ToolCallOutput",

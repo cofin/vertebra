@@ -447,7 +447,7 @@ def test_effective_authorization_memoized_and_evicted_on_gc(monkeypatch: pytest.
         assert guard(ctx) is True
 
     assert calls == 1
-    assert ctx_id in principal_mod._AUTHZ_CACHE
+    assert (ctx_id, "authz") in principal_mod._AUTHZ_CACHE
     encoded = decode_json(encode_json_bytes(ctx))
     assert encoded["headers"] == {"authorization": "Bearer tok", "x-request-id": "req-1"}
     assert ctx == SecurityContext(
@@ -458,7 +458,7 @@ def test_effective_authorization_memoized_and_evicted_on_gc(monkeypatch: pytest.
 
     del ctx
     gc.collect()
-    assert ctx_id not in principal_mod._AUTHZ_CACHE
+    assert (ctx_id, "authz") not in principal_mod._AUTHZ_CACHE
 
 
 def test_security_context_authz_cache_trivial_fast_path_reentrancy_and_id_reuse() -> None:
@@ -466,14 +466,14 @@ def test_security_context_authz_cache_trivial_fast_path_reentrancy_and_id_reuse(
     explicit = AuthorizationSnapshot(roles=frozenset({"reader"}))
     explicit_ctx = SecurityContext(authorization=explicit)
     assert explicit_ctx.effective_authorization is explicit
-    assert id(explicit_ctx) not in principal_mod._AUTHZ_CACHE
+    assert (id(explicit_ctx), "authz") not in principal_mod._AUTHZ_CACHE
 
     empty_ctx = SecurityContext()
     anon_ctx = SecurityContext(principal=Principal.anonymous())
     assert empty_ctx.effective_authorization is principal_mod._EMPTY_AUTHORIZATION
     assert anon_ctx.effective_authorization is principal_mod._EMPTY_AUTHORIZATION
-    assert id(empty_ctx) not in principal_mod._AUTHZ_CACHE
-    assert id(anon_ctx) not in principal_mod._AUTHZ_CACHE
+    assert (id(empty_ctx), "authz") not in principal_mod._AUTHZ_CACHE
+    assert (id(anon_ctx), "authz") not in principal_mod._AUTHZ_CACHE
 
     errors: list[BaseException] = []
     evicted_id: list[int] = []
@@ -484,10 +484,10 @@ def test_security_context_authz_cache_trivial_fast_path_reentrancy_and_id_reuse(
             _ = ctx.effective_authorization
             obj_id = id(ctx)
             evicted_id.append(obj_id)
-            with principal_mod._AUTHZ_CACHE_LOCK:
+            with principal_mod._AUTHZ_CACHE._lock:
                 del ctx
                 gc.collect()
-                assert obj_id not in principal_mod._AUTHZ_CACHE
+                assert (obj_id, "authz") not in principal_mod._AUTHZ_CACHE
         except (AssertionError, LookupError, RuntimeError, TypeError, ValueError) as exc:
             errors.append(exc)
 
@@ -500,14 +500,18 @@ def test_security_context_authz_cache_trivial_fast_path_reentrancy_and_id_reuse(
 
     live_ctx = SecurityContext(principal=Principal(subject="live", roles=frozenset({"live-role"})))
     other_ctx = SecurityContext(principal=Principal(subject="stale", roles=frozenset({"stale-role"})))
-    live_id = id(live_ctx)
+    other_key = (id(other_ctx), "authz")
+    live_key = (id(live_ctx), "authz")
     stale_snapshot = AuthorizationSnapshot(roles=frozenset({"stale-role"}))
-    with principal_mod._AUTHZ_CACHE_LOCK:
-        principal_mod._AUTHZ_CACHE[live_id] = (weakref.ref(other_ctx), stale_snapshot)
+    principal_mod._AUTHZ_CACHE.set(other_ctx, "authz", stale_snapshot)
+    with principal_mod._AUTHZ_CACHE._lock:
+        principal_mod._AUTHZ_CACHE._entries[live_key] = (weakref.ref(other_ctx), stale_snapshot)
     assert live_ctx.effective_authorization.roles == frozenset({"live-role"})
-    live_entry = principal_mod._AUTHZ_CACHE[live_id]
-    stale_ref = principal_mod._make_authz_cache_ref(other_ctx, live_id)
+    with principal_mod._AUTHZ_CACHE._lock:
+        live_entry = principal_mod._AUTHZ_CACHE._entries[live_key]
+        principal_mod._AUTHZ_CACHE._entries[other_key] = live_entry
     del other_ctx
     gc.collect()
-    assert stale_ref() is None
-    assert principal_mod._AUTHZ_CACHE.get(live_id) is live_entry
+    assert principal_mod._AUTHZ_CACHE._entries.get(other_key) is live_entry
+    with principal_mod._AUTHZ_CACHE._lock:
+        principal_mod._AUTHZ_CACHE._entries.pop(other_key, None)

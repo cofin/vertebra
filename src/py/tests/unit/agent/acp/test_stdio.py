@@ -17,8 +17,11 @@ from vertebra import Vertebra
 from vertebra.agent.acp.connection import create_memory_acp_pair
 from vertebra.agent.acp.models import ACPConfig, ACPContentBlock, ACPSessionUpdate
 from vertebra.agent.acp.service import ACPService
-from vertebra.agent.acp.stdio import StdioACPTransport, run_acp_stdio_server
-from vertebra.agent.acp.stdio_bridge import run_acp_stdio_bridge_async
+from vertebra.agent.acp.stdio_bridge import (
+    StdioACPTransport,
+    run_acp_stdio_bridge_async,
+    run_acp_stdio_server,
+)
 from vertebra.agent.agents import Agent, AgentMessage
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.models import MCPConfig
@@ -26,7 +29,7 @@ from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.agent.stdio import _PrefixedBinaryStream, is_acp_initialize_frame, run_agent_stdio
 from vertebra.cli import cli
-from vertebra.cli.ai.bridge import run_stdio_bridge
+from vertebra.cli.ai import run_stdio_bridge
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import TaskGroup, run_async
 from vertebra.utils.serializers import decode_json, encode_json_bytes

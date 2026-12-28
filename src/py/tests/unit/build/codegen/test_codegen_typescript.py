@@ -1393,7 +1393,7 @@ def test_typescript_visible_params_method_aware_to_route_catchalls_and_repeated_
     import subprocess
     from typing import Annotated
 
-    from vertebra.build.codegen.markers import ParameterKwarg
+    from vertebra.framework.params import ParameterKwarg
     from vertebra.utils.serializers import encode_json
 
     app = Vertebra()

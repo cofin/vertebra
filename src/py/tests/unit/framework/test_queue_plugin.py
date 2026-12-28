@@ -24,7 +24,7 @@ from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
 from vertebra.framework.queues.backends.redis import RedisQueueBackend
 from vertebra.framework.queues.backends.spanner import SpannerQueueBackend
 from vertebra.framework.queues.backends.valkey import ValkeyQueueBackend
-from vertebra.framework.queues.service import enqueue
+from vertebra.framework.queues.service import core as queue_service_core
 from vertebra.framework.realtime.channels import ChannelBus
 from vertebra.framework.routing.procedures import ProcedureRouter, mutation, query
 from vertebra.framework.stores import KeyValueStore, NamespacedStore
@@ -259,7 +259,7 @@ def test_queue_service_build_backend_resolves_kind_aliases(
 
         return _factory
 
-    monkeypatch.setattr(enqueue, "import_string", _recording_import)
+    monkeypatch.setattr(queue_service_core, "import_string", _recording_import)
     config = QueueBackendSettings(kind=cast("Any", kind))
     result = QueueService._build_backend(config)
 
@@ -313,7 +313,7 @@ def test_queue_service_build_backend_resolves_scheme_aliases(
 
         return _factory
 
-    monkeypatch.setattr(enqueue, "import_string", _recording_import)
+    monkeypatch.setattr(queue_service_core, "import_string", _recording_import)
     config = QueueConfig(backend_url=backend_url)
     result = QueueService._build_backend(config)
 

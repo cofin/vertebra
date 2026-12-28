@@ -13,7 +13,6 @@ from vertebra.framework.queues.backends.sql import (
     unpack_queue_settings,
 )
 from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
-from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
     "CLAIM_MSSQL_JOBS_SQL",
@@ -69,19 +68,7 @@ class MSSQLQueueBackend(_SqlQueueBackendBase[AsyncMSSQLQueueStore, SyncMSSQLQueu
         store, sync_store, driver, sync_driver = unpack_queue_settings(config, store, sync_store, driver, sync_driver)
         self._init_base(config)
         self._mssql_config = mssql_config
-
-        def _resolve_config() -> MSSQLConfig:
-            dsn = (self._mssql_config.dsn if self._mssql_config is not None else self._config.backend_url).strip()
-            if (
-                not dsn
-                or dsn.lower() in ("mssql://", "sqlserver://")
-                or (self._mssql_config is None and not dsn.lower().startswith(("mssql://", "sqlserver://")))
-            ):
-                msg = "MSSQLQueueBackend requires a configured SQL Server DSN, driver, or store"
-                raise ImproperConfigurationError(msg)
-            return self._mssql_config or MSSQLConfig.from_url(dsn)
-
-        self._bind_remote_stores(
+        self._bind_remote_backend(
             store=store,
             sync_store=sync_store,
             driver=driver,
@@ -91,7 +78,11 @@ class MSSQLQueueBackend(_SqlQueueBackendBase[AsyncMSSQLQueueStore, SyncMSSQLQueu
             native_module="vertebra.db.adapters.mssql._native",
             extra_package="vertebra-core[mssql]",
             extra="mssql",
-            resolve_config=_resolve_config,
+            explicit_config=self._mssql_config,
+            raw_dsn=self._mssql_config.dsn if self._mssql_config is not None else self._config.backend_url,
+            empty_schemes=("mssql://", "sqlserver://"),
+            config_factory=MSSQLConfig.from_url,
+            error_message="MSSQLQueueBackend requires a configured SQL Server DSN, driver, or store",
             async_driver_factory=AsyncMSSQLDriver,
             sync_driver_factory=SyncMSSQLDriver,
         )

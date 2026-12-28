@@ -4,7 +4,6 @@ import asyncio
 import base64
 import hashlib
 import hmac
-import ipaddress
 import logging
 import math
 import re
@@ -18,11 +17,19 @@ import msgspec
 
 from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent.core.awaitables import maybe_await
-from vertebra.agent.core.validation import is_disallowed_ip, parse_literal_ip, resolve_os_host_ips
+from vertebra.agent.core.stream_host import (
+    decode_asgi_headers,
+    handle_asgi_lifespan,
+    read_asgi_body,
+)
+from vertebra.agent.core.validation import (
+    assert_safe_remote_url,
+    check_remote_host,
+    validate_resolved_ips,
+)
 from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.models import MCPHttpResponse
 from vertebra.cache.keys import parse_url_scheme
-from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 from vertebra.utils.validation import contains_control_or_whitespace, validate_https_url
@@ -510,18 +517,15 @@ def _validate_endpoint_url(url: str, *, allow_insecure_localhost: bool, label: s
 def _validate_remote_url_host(url: str, *, allow_insecure_localhost: bool, label: str) -> tuple[str, str | None]:
     validated = _validate_endpoint_url(url, allow_insecure_localhost=allow_insecure_localhost, label=label)
     host = (urlsplit(validated).hostname or "").lower()
-    if host == "localhost":
-        if allow_insecure_localhost:
-            return validated, None
-        raise MCPAuthError(f"{label} targets a disallowed localhost address")
-    if any(host.endswith(suffix) for suffix in _FORBIDDEN_HOST_SUFFIXES):
-        raise MCPAuthError(f"{label} targets a disallowed local or internal host")
-    literal_ip = parse_literal_ip(host)
-    if literal_ip is not None:
-        if is_disallowed_ip(literal_ip, allow_loopback=allow_insecure_localhost):
-            raise MCPAuthError(f"{label} targets a disallowed private or non-global IP address")
-        return validated, None
-    return validated, host
+    resolvable_host = check_remote_host(
+        host,
+        allow_loopback=allow_insecure_localhost,
+        blocked_hostnames=frozenset({"localhost"}),
+        blocked_suffixes=_FORBIDDEN_HOST_SUFFIXES,
+        label=label,
+        error_cls=MCPAuthError,
+    )
+    return validated, resolvable_host
 
 
 def _validate_resolved_ips(
@@ -530,15 +534,12 @@ def _validate_resolved_ips(
     allow_insecure_localhost: bool,
     label: str,
 ) -> None:
-    if not resolved_ips:
-        raise MCPAuthError(f"{label} resolved to no IP addresses")
-    for raw_ip in resolved_ips:
-        try:
-            parsed_ip = ipaddress.ip_address(raw_ip)
-        except ValueError:
-            raise MCPAuthError(f"{label} resolved to an invalid IP address") from None
-        if is_disallowed_ip(parsed_ip, allow_loopback=allow_insecure_localhost):
-            raise MCPAuthError(f"{label} resolved to a disallowed private or non-global IP address")
+    validate_resolved_ips(
+        resolved_ips,
+        allow_loopback=allow_insecure_localhost,
+        label=label,
+        error_cls=MCPAuthError,
+    )
 
 
 async def _assert_safe_remote_url(
@@ -550,35 +551,18 @@ async def _assert_safe_remote_url(
     native_public_client: bool = False,
     label: str,
 ) -> str:
-    validated, host = _validate_remote_url_host(
-        url,
-        allow_insecure_localhost=allow_insecure_localhost,
+    validated = _validate_endpoint_url(url, allow_insecure_localhost=allow_insecure_localhost, label=label)
+    wrapped_resolver = (lambda host, _port: dns_resolver(host)) if dns_resolver is not None else None
+    await assert_safe_remote_url(
+        validated,
+        allow_loopback=allow_insecure_localhost,
+        require_https=not allow_insecure_localhost,
+        dns_resolver=wrapped_resolver,
+        enforce_os_dns=enforce_os_dns and not native_public_client,
+        blocked_hostnames=frozenset({"localhost"}),
+        blocked_suffixes=_FORBIDDEN_HOST_SUFFIXES,
         label=label,
-    )
-    if host is None:
-        return validated
-
-    if dns_resolver is not None:
-        try:
-            raw_ips = await maybe_await(dns_resolver(host))
-        except Exception:
-            _logger.debug("DNS resolution failed for OAuth remote URL", exc_info=True)
-            raise MCPAuthError(f"{label} DNS resolution failed") from None
-        resolved_ips = tuple(raw_ips)
-    elif native_public_client:
-        return validated
-    elif enforce_os_dns:
-        try:
-            resolved_ips = await run_sync(resolve_os_host_ips, host)
-        except OSError:
-            raise MCPAuthError(f"{label} DNS resolution failed") from None
-    else:
-        return validated
-
-    _validate_resolved_ips(
-        resolved_ips,
-        allow_insecure_localhost=allow_insecure_localhost,
-        label=label,
+        error_cls=MCPAuthError,
     )
     return validated
 
@@ -795,32 +779,11 @@ def _method_not_allowed(allowed: str) -> MCPHttpResponse:
 
 
 def _decode_asgi_headers(raw_headers: Any) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    if isinstance(raw_headers, Mapping):
-        for k, v in raw_headers.items():
-            headers[str(k).lower()] = str(v)
-        return headers
-    for pair in raw_headers or ():
-        if isinstance(pair, tuple) and len(pair) == 2:
-            raw_k, raw_v = pair
-            key = raw_k.decode("latin-1") if isinstance(raw_k, (bytes, bytearray)) else str(raw_k)
-            val = raw_v.decode("latin-1") if isinstance(raw_v, (bytes, bytearray)) else str(raw_v)
-            headers[key.lower()] = val
-    return headers
+    return dict(decode_asgi_headers(raw_headers))
 
 
 async def _read_asgi_body(receive: Callable[..., Any]) -> bytes:
-    chunks: list[bytes] = []
-    while True:
-        event = await receive()
-        if not isinstance(event, Mapping):
-            break
-        chunk = event.get("body", b"")
-        if chunk:
-            chunks.append(bytes(chunk))
-        if not event.get("more_body", False):
-            break
-    return b"".join(chunks)
+    return await read_asgi_body(receive)
 
 
 async def _send_asgi_response(send: Callable[..., Any], response: MCPHttpResponse) -> None:
@@ -845,11 +808,4 @@ def _get_loop_lock(locks: dict[asyncio.AbstractEventLoop, asyncio.Lock]) -> asyn
 
 
 async def _handle_asgi_lifespan(receive: Callable[..., Any], send: Callable[..., Any]) -> None:
-    while True:
-        message = await receive()
-        msg_type = message.get("type") if isinstance(message, Mapping) else None
-        if msg_type == "lifespan.startup":
-            await send({"type": "lifespan.startup.complete"})
-        elif msg_type == "lifespan.shutdown":
-            await send({"type": "lifespan.shutdown.complete"})
-            return
+    await handle_asgi_lifespan(receive, send, label="OAuthProxy")

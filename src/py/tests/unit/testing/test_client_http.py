@@ -36,7 +36,7 @@ from vertebra import (
     route,
 )
 from vertebra._vertebra import HttpStatusError, Request, Response
-from vertebra.build.assets import AssetManifest, ManifestEntry
+from vertebra.framework.frontend.assets import AssetManifest, ManifestEntry
 from vertebra.framework.frontend.static import SPAConfig, SPAPlugin
 from vertebra.server.discovery import DiscoveryDocument
 from vertebra.testing import (

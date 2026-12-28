@@ -769,6 +769,128 @@ class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
         self._schema_sync_lock = threading.Lock()
         self._schema_async_locks = SyncLoopShardedResource(asyncio.Lock)
 
+    def _bind_remote_backend(
+        self,
+        *,
+        store: AsyncStoreT | None,
+        sync_store: SyncStoreT | None,
+        driver: Any,
+        sync_driver: Any,
+        make_async_store: Callable[[Any], AsyncStoreT],
+        make_sync_store: Callable[[Any], SyncStoreT],
+        native_module: str,
+        extra_package: str,
+        extra: str,
+        explicit_config: Any,
+        raw_dsn: str,
+        empty_schemes: tuple[str, ...],
+        config_factory: Callable[[str], Any],
+        error_message: str,
+        async_driver_factory: Callable[[Any], Any],
+        sync_driver_factory: Callable[[Any], Any],
+        strip_dsn: bool = True,
+        require_scheme_prefix: bool = True,
+    ) -> Any:
+        def _resolve_config() -> Any:
+            dsn = raw_dsn.strip() if strip_dsn else raw_dsn
+            lower_dsn = dsn.lower() if strip_dsn else dsn
+            scheme_invalid = (
+                require_scheme_prefix and explicit_config is None and not lower_dsn.startswith(empty_schemes)
+            )
+            if not dsn or lower_dsn in empty_schemes or scheme_invalid:
+                raise ImproperConfigurationError(error_message)
+            return explicit_config if explicit_config is not None else config_factory(dsn)
+
+        return self._bind_remote_stores(
+            store=store,
+            sync_store=sync_store,
+            driver=driver,
+            sync_driver=sync_driver,
+            make_async_store=make_async_store,
+            make_sync_store=make_sync_store,
+            native_module=native_module,
+            extra_package=extra_package,
+            extra=extra,
+            resolve_config=_resolve_config,
+            async_driver_factory=async_driver_factory,
+            sync_driver_factory=sync_driver_factory,
+        )
+
+    def _bind_embedded_stores(
+        self,
+        store: Any,
+        sync_store: Any,
+        *,
+        async_store_cls: type[Any],
+        sync_store_cls: type[Any],
+        sync_driver_cls: type[Any],
+        table_attrs: tuple[str, ...],
+        to_sync_driver: Callable[[Any, Any], Any],
+        to_async_driver: Callable[[Any], Any],
+        set_config: Callable[[Any], None] | None = None,
+    ) -> None:
+        if isinstance(store, sync_store_cls):
+            self._sync_store = cast("SyncStoreT", store)
+            table_kwargs = {attr: getattr(store, attr) for attr in table_attrs}
+            store_driver = cast("Any", store)._driver
+            async_drv = to_async_driver(store_driver)
+            if async_drv is not None:
+                self._store = cast("AsyncStoreT", async_store_cls(async_drv, **table_kwargs))
+            if set_config is not None:
+                set_config(store_driver.config)
+            return
+        self._store = store
+        if sync_store is not None:
+            self._sync_store = sync_store
+        elif isinstance(store, async_store_cls):
+            table_kwargs = {attr: getattr(store, attr) for attr in table_attrs}
+            store_driver = cast("Any", store)._driver
+            sync_drv = to_sync_driver(store_driver, sync_driver_cls)
+            if sync_drv is not None:
+                self._sync_store = cast("SyncStoreT", sync_store_cls(sync_drv, **table_kwargs))
+            if set_config is not None:
+                set_config(store_driver.config)
+
+    def _bind_embedded_drivers(
+        self,
+        driver: Any,
+        sync_driver: Any,
+        *,
+        async_store_cls: type[Any],
+        sync_store_cls: type[Any],
+        sync_driver_cls: type[Any],
+        to_sync_driver: Callable[[Any, Any], Any],
+        to_async_driver: Callable[[Any], Any],
+        set_config: Callable[[Any], None],
+    ) -> None:
+        if isinstance(driver, sync_driver_cls):
+            self._sync_store = cast("SyncStoreT", sync_store_cls(driver))
+            async_drv = to_async_driver(driver)
+            if async_drv is not None:
+                self._store = cast("AsyncStoreT", async_store_cls(async_drv))
+            set_config(driver.config)
+            return
+        if driver is not None:
+            self._store = cast("AsyncStoreT", async_store_cls(driver))
+            cfg = getattr(driver, "config", None)
+            if cfg is not None:
+                set_config(cfg)
+            if sync_driver is not None:
+                self._sync_store = cast("SyncStoreT", sync_store_cls(sync_driver))
+            else:
+                sync_drv = to_sync_driver(driver, sync_driver_cls)
+                if sync_drv is not None:
+                    self._sync_store = cast("SyncStoreT", sync_store_cls(sync_drv))
+            return
+        if sync_driver is not None:
+            self._sync_store = cast("SyncStoreT", sync_store_cls(sync_driver))
+            cfg = getattr(sync_driver, "config", None)
+            if cfg is not None:
+                set_config(cfg)
+            async_drv = to_async_driver(sync_driver)
+            if async_drv is not None:
+                self._store = cast("AsyncStoreT", async_store_cls(async_drv))
+
     def _bind_remote_stores(
         self,
         *,

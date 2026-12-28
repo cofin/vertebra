@@ -7,24 +7,25 @@ and private-network / DNS SSRF rules before dispatch.
 """
 
 import inspect
-import ipaddress
 import posixpath
 import re
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import Any, Literal
-from urllib.parse import quote, unquote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode
 
 import msgspec
 
 from vertebra.agent.core.guards import PermissionDeniedError
 from vertebra.agent.core.schema import Tool, ToolAnnotations, ToolArgumentError
 from vertebra.agent.core.validation import (
-    is_disallowed_ip,
+    BLOCKED_LOCAL_HOSTNAMES,
+    check_remote_host,
     match_allowed_host,
-    parse_literal_ip,
+    parse_http_authority,
     require_positive_finite,
     resolve_os_host_ips,
     validate_allowed_host_patterns,
+    validate_resolved_ips,
 )
 from vertebra.agent.mcp.models import TextContent, ToolCallOutput
 from vertebra.agent.mcp.transforms import coerce_tags, matches_tag_filter
@@ -55,14 +56,6 @@ _SUPPORTED_LOCATIONS: frozenset[str] = frozenset({"path", "query", "header"})
 _MAX_REF_DEPTH: int = 32
 _IDENTIFIER_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 _PATH_PARAM_RE = re.compile(r"\{([^}]+)\}")
-_BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
-    {
-        "localhost",
-        "localhost.localdomain",
-        "metadata.google.internal",
-        "metadata.goog",
-    }
-)
 
 
 class OpenAPISecurityError(PermissionDeniedError, ValueError):
@@ -231,38 +224,23 @@ async def validate_outbound_url(
             msg = f"Outbound host {authority!r} is not permitted by allowed_hosts"
             raise OpenAPISecurityError(msg)
 
-    if allow_private_addresses:
+    resolvable_host = check_remote_host(
+        host,
+        allow_private=allow_private_addresses,
+        blocked_hostnames=BLOCKED_LOCAL_HOSTNAMES,
+        label="Outbound URL",
+        error_cls=OpenAPISecurityError,
+    )
+    if resolvable_host is None or (dns_resolver is None and skip_os_dns):
         return scheme, host, port
 
-    if host in _BLOCKED_HOSTNAMES or host.endswith((".localhost", ".local")):
-        msg = f"Outbound host {host!r} is blocked by private-address SSRF policy"
-        raise OpenAPISecurityError(msg)
-
-    literal_addr = parse_literal_ip(host)
-    if literal_addr is not None:
-        if is_disallowed_ip(literal_addr):
-            msg = f"Outbound IP address {host!r} is blocked by private-address SSRF policy"
-            raise OpenAPISecurityError(msg)
-        return scheme, host, port
-
-    if dns_resolver is None and skip_os_dns:
-        return scheme, host, port
-
-    resolved_ips = await _resolve_host_ips(host, port, dns_resolver=dns_resolver)
-    if not resolved_ips:
-        msg = f"Outbound host {host!r} resolved to no IP addresses"
-        raise OpenAPISecurityError(msg)
-    for raw_ip in resolved_ips:
-        cleaned_ip = raw_ip.split("%", 1)[0]
-        try:
-            addr = ipaddress.ip_address(cleaned_ip)
-        except ValueError as exc:
-            msg = f"Outbound host {host!r} resolved to invalid IP address {raw_ip!r}"
-            raise OpenAPISecurityError(msg) from exc
-        if is_disallowed_ip(addr):
-            msg = f"Outbound host {host!r} resolved to blocked private/internal IP {cleaned_ip!r}"
-            raise OpenAPISecurityError(msg)
-
+    resolved_ips = await _resolve_host_ips(resolvable_host, port, dns_resolver=dns_resolver)
+    validate_resolved_ips(
+        resolved_ips,
+        host=resolvable_host,
+        label="Outbound URL",
+        error_cls=OpenAPISecurityError,
+    )
     return scheme, host, port
 
 
@@ -451,33 +429,12 @@ def _has_header_crlf(value: str) -> bool:
 
 
 def _parse_http_authority(url: str) -> tuple[str, str, int, str]:
-    if not url.strip() or contains_control_or_whitespace(url):
-        msg = f"Invalid outbound HTTP URL: {url!r}"
-        raise OpenAPISecurityError(msg)
-    parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https"):
-        msg = f"Disallowed outbound URL scheme {scheme!r}; only 'http' and 'https' are permitted"
-        raise OpenAPISecurityError(msg)
-    if parsed.username is not None or parsed.password is not None:
-        msg = "Outbound URLs must not contain embedded userinfo credentials"
-        raise OpenAPISecurityError(msg)
-    if not parsed.hostname:
-        msg = f"Outbound URL is missing a valid hostname: {url!r}"
-        raise OpenAPISecurityError(msg)
-    try:
-        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
-    except ValueError as exc:
-        msg = f"Invalid outbound URL port in {url!r}"
-        raise OpenAPISecurityError(msg) from exc
-    if port < 1 or port > 65535:
-        msg = f"Invalid outbound URL port {port} in {url!r}"
-        raise OpenAPISecurityError(msg)
-    host = parsed.hostname.lower().rstrip(".")
-    if not host:
-        msg = f"Outbound URL has empty hostname: {url!r}"
-        raise OpenAPISecurityError(msg)
-    authority = parsed.netloc.lower()
+    scheme, host, port, _, authority = parse_http_authority(
+        url,
+        strip_trailing_dot=True,
+        label="outbound HTTP URL",
+        error_cls=OpenAPISecurityError,
+    )
     return scheme, host, port, authority
 
 

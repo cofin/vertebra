@@ -10,9 +10,9 @@ from vertebra.agent.a2a.service.core import (
     A2AMessageResponder,
     A2AService,
     A2ATaskStore,
+    get_owner_key,
 )
-from vertebra.agent.a2a.service.shared import get_owner_key
-from vertebra.agent.a2a.service.shared import serialize_struct as serialize_struct
+from vertebra.agent.a2a.service.core import serialize_struct as serialize_struct
 from vertebra.agent.a2a.service.streaming import HUB_WIRE as HUB_WIRE
 from vertebra.agent.a2a.service.streaming import HubWireRequest as HubWireRequest
 

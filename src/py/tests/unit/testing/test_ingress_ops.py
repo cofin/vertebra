@@ -9,7 +9,7 @@ from vertebra.framework.realtime.auth import LiveStateTicketMount, RealtimeSessi
 from vertebra.framework.realtime.live import LiveState, LiveStateRoom
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.server.realtime.sessions import RealtimeConnections, RealtimeRequest, encode_reply
-from vertebra.testing._ingress_ops import (
+from vertebra.testing._ingress import (
     REPLY_EXPIRY,
     REPLY_PUBLISH,
     REPLY_SEND,

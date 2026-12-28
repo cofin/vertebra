@@ -3,6 +3,7 @@
 import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 from vertebra.db.adapters.spanner._queue_schema import (
     SPANNER_QUEUE_STORE_DDL_GOOGLESQL,
@@ -79,7 +80,6 @@ from vertebra.db.driver.sql_queue import (
     serialize_metadata,
     validate_positive_limit,
 )
-from vertebra.utils.uuids import uuid4
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.spanner.driver import AsyncSpannerDriver, SyncSpannerDriver

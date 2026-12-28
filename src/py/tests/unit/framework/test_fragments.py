@@ -6,8 +6,8 @@ from typing import Any, cast
 import msgspec
 import pytest
 
-from vertebra.build.assets import AssetManifest, ManifestEntry
 from vertebra.framework import Vertebra
+from vertebra.framework.frontend.assets import AssetManifest, ManifestEntry
 from vertebra.framework.frontend.fragments import ComponentResponse, FragmentEngine, vite_fragment
 from vertebra.framework.frontend.ssr import (
     CircuitBreakerOpenError,

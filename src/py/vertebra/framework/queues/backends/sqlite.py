@@ -235,49 +235,38 @@ class SQLiteQueueBackend(_SqlQueueBackendBase[AsyncSQLiteQueueStore, SyncSQLiteQ
             limit=limit,
         )
 
+    def _set_sqlite_config(self, cfg: SQLiteConfig) -> None:
+        self._sqlite_config = cfg
+
     def _bind_stores(self, store: Any, sync_store: Any) -> None:
-        if isinstance(store, SyncSQLiteQueueStore):
-            self._sync_store = store
-            async_drv = AsyncSQLiteDriver(store._driver.config, _client=store._driver._require_client().to_async())
-            self._store = AsyncSQLiteQueueStore(
-                async_drv,
-                table_name=store.table_name,
-                dlq_table_name=store.dlq_table_name,
-                lease_table_name=store.lease_table_name,
-                unique_keys_table_name=store.unique_keys_table_name,
-                events_table_name=store.events_table_name,
-            )
-            return
-        self._store = store
-        if sync_store is not None:
-            self._sync_store = sync_store
-        elif isinstance(store, AsyncSQLiteQueueStore):
-            self._sync_store = SyncSQLiteQueueStore(
-                store._driver._sync,
-                table_name=store.table_name,
-                dlq_table_name=store.dlq_table_name,
-                lease_table_name=store.lease_table_name,
-                unique_keys_table_name=store.unique_keys_table_name,
-                events_table_name=store.events_table_name,
-            )
+        self._bind_embedded_stores(
+            store,
+            sync_store,
+            async_store_cls=AsyncSQLiteQueueStore,
+            sync_store_cls=SyncSQLiteQueueStore,
+            sync_driver_cls=SyncSQLiteDriver,
+            table_attrs=(
+                "table_name",
+                "dlq_table_name",
+                "lease_table_name",
+                "unique_keys_table_name",
+                "events_table_name",
+            ),
+            to_sync_driver=lambda drv, _cls: drv._sync,
+            to_async_driver=lambda drv: AsyncSQLiteDriver(drv.config, _client=drv._require_client().to_async()),
+        )
 
     def _bind_drivers(self, driver: Any, sync_driver: Any) -> None:
-        if isinstance(driver, SyncSQLiteDriver):
-            self._sync_store = SyncSQLiteQueueStore(driver)
-            async_drv = AsyncSQLiteDriver(driver.config, _client=driver._require_client().to_async())
-            self._store = AsyncSQLiteQueueStore(async_drv)
-            self._sqlite_config = driver.config
-            return
-        if driver is not None:
-            self._store = AsyncSQLiteQueueStore(driver)
-            self._sqlite_config = driver.config
-            self._sync_store = SyncSQLiteQueueStore(sync_driver if sync_driver is not None else driver._sync)
-            return
-        if sync_driver is not None:
-            self._sync_store = SyncSQLiteQueueStore(sync_driver)
-            async_drv = AsyncSQLiteDriver(sync_driver.config, _client=sync_driver._require_client().to_async())
-            self._store = AsyncSQLiteQueueStore(async_drv)
-            self._sqlite_config = sync_driver.config
+        self._bind_embedded_drivers(
+            driver,
+            sync_driver,
+            async_store_cls=AsyncSQLiteQueueStore,
+            sync_store_cls=SyncSQLiteQueueStore,
+            sync_driver_cls=SyncSQLiteDriver,
+            to_sync_driver=lambda drv, _cls: drv._sync,
+            to_async_driver=lambda drv: AsyncSQLiteDriver(drv.config, _client=drv._require_client().to_async()),
+            set_config=self._set_sqlite_config,
+        )
 
 
 def _resolve_sqlite_config(dsn: str | None) -> SQLiteConfig:

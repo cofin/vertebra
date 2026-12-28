@@ -35,7 +35,7 @@ from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.mounts import middleware as _mount_pipeline
 from vertebra.server.mounts.middleware import MiddlewareMountRunner, _StreamHolder
-from vertebra.server.mounts.nested import MountedAppRunner
+from vertebra.server.mounts.runners import MountedAppRunner
 from vertebra.server.mounts.spec import _AsgiMountRunner
 from vertebra.server.protocols.asgi.queues import DEFAULT_STREAM_HIGH_WATERMARK
 from vertebra.server.protocols.asgi.runner import AsgiRunner

@@ -11,7 +11,6 @@ from vertebra.framework.queues.backends.sql import (
     unpack_queue_settings,
 )
 from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
-from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("MongoDBQueueBackend",)
 
@@ -38,19 +37,7 @@ class MongoDBQueueBackend(_SqlQueueBackendBase[AsyncMongoDBQueueStore, SyncMongo
         store, sync_store, driver, sync_driver = unpack_queue_settings(config, store, sync_store, driver, sync_driver)
         self._init_base(config)
         self._mongodb_config = mongodb_config
-
-        def _resolve_config() -> MongoDBConfig:
-            dsn = (self._mongodb_config.url if self._mongodb_config is not None else self._config.backend_url).strip()
-            if (
-                not dsn
-                or dsn.lower() in ("mongodb://", "mongodb+srv://")
-                or (self._mongodb_config is None and not dsn.lower().startswith(("mongodb://", "mongodb+srv://")))
-            ):
-                msg = "MongoDBQueueBackend requires a configured MongoDB DSN, driver, or store"
-                raise ImproperConfigurationError(msg)
-            return self._mongodb_config or MongoDBConfig.from_url(dsn)
-
-        self._bind_remote_stores(
+        self._bind_remote_backend(
             store=store,
             sync_store=sync_store,
             driver=driver,
@@ -60,7 +47,11 @@ class MongoDBQueueBackend(_SqlQueueBackendBase[AsyncMongoDBQueueStore, SyncMongo
             native_module="vertebra.db.adapters.mongodb._native",
             extra_package="vertebra-core[mongodb]",
             extra="mongodb",
-            resolve_config=_resolve_config,
+            explicit_config=self._mongodb_config,
+            raw_dsn=self._mongodb_config.url if self._mongodb_config is not None else self._config.backend_url,
+            empty_schemes=("mongodb://", "mongodb+srv://"),
+            config_factory=MongoDBConfig.from_url,
+            error_message="MongoDBQueueBackend requires a configured MongoDB DSN, driver, or store",
             async_driver_factory=AsyncMongoDBDriver,
             sync_driver_factory=SyncMongoDBDriver,
         )

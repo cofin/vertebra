@@ -18,10 +18,10 @@ from urllib.parse import quote, unquote, urlsplit
 
 import msgspec
 
-from vertebra.build.assets import AssetManifest, ManifestEntry, escape_html_json
 from vertebra.build.config import BuildConfig, BuildEntryConfig
 from vertebra.build.executor import build_node_path_env
 from vertebra.build.import_map import ImportMapGenerator, load_client_subpaths
+from vertebra.framework.frontend.assets import AssetManifest, ManifestEntry, escape_html_json
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json
 

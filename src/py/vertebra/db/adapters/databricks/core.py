@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 from vertebra.db.adapters.databricks.auth import DatabricksTokenProvider
 from vertebra.db.adapters.databricks.config import DatabricksConfig
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.schema import time_iso_convert
 from vertebra.utils.serializers import encode_json
-from vertebra.utils.type_converters import time_iso_convert
 
 if TYPE_CHECKING:
     from types import ModuleType

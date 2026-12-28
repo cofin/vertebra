@@ -10,6 +10,7 @@ from vertebra.agent.acp.models import ACPMCPServerConfig
 from vertebra.agent.acp.routes import AsgiWebSocketACPTransport
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
+from vertebra.agent.core.stream_host import decode_asgi_headers, handle_asgi_lifespan
 from vertebra.agent.core.validation import match_allowed_host, origin_allowed, require_positive_int
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.framework.security.websocket import WebSocketSecurityConfig, extract_websocket_handshake
@@ -88,13 +89,7 @@ class ACPProxyMount:
             await send({"type": "http.response.body", "body": body, "more_body": False})
             return
         if scope_type == "lifespan":
-            while True:
-                event = await receive()
-                if event.get("type") == "lifespan.startup":
-                    await send({"type": "lifespan.startup.complete"})
-                elif event.get("type") == "lifespan.shutdown":
-                    await send({"type": "lifespan.shutdown.complete"})
-                    return
+            await handle_asgi_lifespan(receive, send, label="ACPProxyMount")
 
     async def _handle_websocket(self, scope: Mapping[str, Any], receive: _ASGIReceive, send: _ASGISend) -> None:
         first_event = await receive()
@@ -102,14 +97,7 @@ class ACPProxyMount:
             return
 
         raw_headers = scope.get("headers") or ()
-        decoded_pairs = [
-            (
-                key.decode("latin-1") if isinstance(key, (bytes, bytearray)) else str(key),
-                val.decode("latin-1") if isinstance(val, (bytes, bytearray)) else str(val),
-            )
-            for key, val in raw_headers
-        ]
-        headers = LoweredHeaders.from_pairs(decoded_pairs)
+        headers = LoweredHeaders.from_pairs(decode_asgi_headers(raw_headers))
         if "host" in headers.duplicates or not match_allowed_host(headers.get("host"), self.config.allowed_hosts):
             await send({"type": "websocket.close", "code": 4403, "reason": "Host not allowed"})
             return

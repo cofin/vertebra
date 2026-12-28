@@ -24,7 +24,7 @@ from vertebra.agent.mcp import (
     prompt,
 )
 from vertebra.agent.mcp.registry import ToolRegistry
-from vertebra.agent.mcp.registry.discovery import register_route_handler_into
+from vertebra.agent.mcp.registry.core import register_route_handler_into
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.framework import Vertebra
 from vertebra.utils.serializers import decode_json, encode_json_bytes

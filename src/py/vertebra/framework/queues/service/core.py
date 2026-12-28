@@ -1,20 +1,38 @@
 """Coordinate task registration, queue operations and worker lifetimes."""
 
+import asyncio
 import collections
+import concurrent.futures
+import contextlib
+import inspect
 import logging
 import threading
-from collections.abc import AsyncIterator, Mapping, Sequence
+import time
+import urllib.parse
+import uuid
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, cast
+
+import msgspec
 
 from vertebra.di import DIContext
+from vertebra.framework.queues.backends.memory import MemoryQueueBackend
+from vertebra.framework.queues.backends.sql import envelope_to_queue_entry
 from vertebra.framework.queues.background import QueuedBackgroundTask
 from vertebra.framework.queues.base import (
+    TERMINAL_STATUSES,
     DeadLetterEntry,
     EnvelopeOutcome,
     QueueBackendSettings,
+    QueueCancelTaskCapable,
     QueueConfig,
+    QueueGetTaskCapable,
+    QueueListTasksCapable,
+    QueuePurgeCapable,
+    QueueRetryTaskCapable,
     QueueStatistics,
+    QueueStatisticsCapable,
     TaskDef,
     TaskEnvelope,
     TaskLane,
@@ -24,22 +42,60 @@ from vertebra.framework.queues.base import (
     TaskRetryPolicy,
     UniqueBy,
     UniqueUntil,
+    resolve_queue_retry_policy,
 )
 from vertebra.framework.queues.events import QueueEvent, QueueEventLog, TaskExecutionContext
-from vertebra.framework.queues.service import enqueue, execution, queries
+from vertebra.framework.queues.identity import arguments_identity, task_identity
+from vertebra.framework.queues.service import execution, identity
+from vertebra.telemetry.otel import TraceContext
+from vertebra.typing import UnsupportedBackendError
+from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import import_string
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
-    import asyncio
-
     from vertebra.di import DIRegistry
     from vertebra.framework.queues.base import QueueBackend
     from vertebra.framework.queues.scheduler import CronScheduler
     from vertebra.framework.queues.task import Task
 
-__all__ = ("QueueService",)
+__all__ = (
+    "QueueService",
+    "build_backend",
+    "coerce_statistics",
+    "coerce_task_record",
+    "enqueue_sync_with_options",
+    "enqueue_with_options",
+    "prepare_envelope",
+)
 
 _logger = logging.getLogger(__name__)
+_VALID_LANES: Final[frozenset[str]] = frozenset({"cpu", "io", "agent"})
+_QUEUE_BACKEND_KIND_PATHS: Final[dict[str, str]] = {
+    "shm": "vertebra.framework.queues.backends.core.SharedQueueBackend",
+    "sqlite": "vertebra.framework.queues.backends.sqlite.SQLiteQueueBackend",
+    "duckdb": "vertebra.framework.queues.backends.duckdb.DuckDBQueueBackend",
+    "mongodb": "vertebra.framework.queues.backends.mongodb.MongoDBQueueBackend",
+    "redis": "vertebra.framework.queues.backends.redis.RedisQueueBackend",
+    "valkey": "vertebra.framework.queues.backends.valkey.ValkeyQueueBackend",
+    "postgres": "vertebra.framework.queues.backends.postgres.PostgreSQLQueueBackend",
+    "postgresql": "vertebra.framework.queues.backends.postgres.PostgreSQLQueueBackend",
+    "mysql": "vertebra.framework.queues.backends.mysql.MySQLQueueBackend",
+    "mariadb": "vertebra.framework.queues.backends.mysql.MySQLQueueBackend",
+    "mssql": "vertebra.framework.queues.backends.mssql.MSSQLQueueBackend",
+    "sqlserver": "vertebra.framework.queues.backends.mssql.MSSQLQueueBackend",
+    "oracle": "vertebra.framework.queues.backends.oracle.OracleQueueBackend",
+    "spanner": "vertebra.framework.queues.backends.spanner.SpannerQueueBackend",
+    "spanner+googlesql": "vertebra.framework.queues.backends.spanner.SpannerQueueBackend",
+    "spangres": "vertebra.framework.queues.backends.spanner.SpannerQueueBackend",
+    "spanner+spangres": "vertebra.framework.queues.backends.spanner.SpannerQueueBackend",
+}
+_QUEUE_BACKEND_SCHEME_PATHS: Final[dict[str, str]] = {
+    **_QUEUE_BACKEND_KIND_PATHS,
+    "mongodb+srv": "vertebra.framework.queues.backends.mongodb.MongoDBQueueBackend",
+    "rediss": "vertebra.framework.queues.backends.redis.RedisQueueBackend",
+    "valkeys": "vertebra.framework.queues.backends.valkey.ValkeyQueueBackend",
+}
 
 
 class QueueService:
@@ -329,11 +385,37 @@ class QueueService:
 
     async def get_task(self, task_id: str) -> TaskRecord | None:
         """Retrieve a ``TaskRecord`` snapshot for ``task_id`` from the backend or local result cache."""
-        return await queries.get_task(self, task_id)
+        if isinstance(self._backend, QueueGetTaskCapable):
+            raw = await self._backend.get_task(task_id)
+            if raw is not None:
+                return coerce_task_record(raw)
+        cached = self._get_cached_result(task_id)
+        if cached is not None:
+            return TaskRecord(
+                task_id=cached.task_id,
+                task_name="",
+                status=cached.status,
+                completed_at=cached.completed_at or None,
+                result=cached.result,
+                error=cached.error,
+            )
+        return None
 
     async def get_result(self, task_id: str) -> TaskResultRecord | None:
         """Retrieve a durable ``TaskResultRecord`` for ``task_id``, or ``None`` if absent."""
-        return await queries.get_result(self, task_id)
+        aget_fn: Callable[..., Any] | None = getattr(self._backend, "aget_result", None)
+        if callable(aget_fn):
+            res = await aget_fn(task_id)
+            if res is not None:
+                return cast("TaskResultRecord", res)
+        get_fn: Callable[..., Any] | None = getattr(self._backend, "get_result", None)
+        if callable(get_fn):
+            res = get_fn(task_id)
+            if inspect.isawaitable(res):
+                res = await res
+            if res is not None:
+                return cast("TaskResultRecord", res)
+        return self._get_cached_result(task_id)
 
     async def list_tasks(
         self,
@@ -347,13 +429,34 @@ class QueueService:
         offset: int = 0,
     ) -> TaskListPage:
         """List tasks with optional filtering and pagination."""
-        return await queries.list_tasks(
-            self, status=status, queue=queue, lane=lane, task_name=task_name, key=key, limit=limit, offset=offset
-        )
+        if isinstance(self._backend, QueueListTasksCapable):
+            raw_res = await self._backend.list_tasks(
+                status=status,
+                queue=queue,
+                lane=lane,
+                task_name=task_name,
+                key=key,
+                limit=limit,
+                offset=offset,
+            )
+            if isinstance(raw_res, TaskListPage):
+                return raw_res
+            raw_items, total = raw_res
+            coerced = tuple(coerce_task_record(item) for item in raw_items)
+            return TaskListPage(items=coerced, total=int(total), limit=limit, offset=offset)
+        return TaskListPage(items=(), total=0, limit=limit, offset=offset)
 
     async def get_statistics(self, *, queue: str | None = None) -> QueueStatistics:
         """Return aggregated status and dead-letter queue statistics."""
-        return await queries.get_statistics(self, queue=queue)
+        if isinstance(self._backend, QueueStatisticsCapable):
+            raw = await self._backend.get_statistics(queue=queue)
+            if isinstance(raw, QueueStatistics):
+                return raw
+            if isinstance(raw, Mapping):
+                return coerce_statistics(raw, queue=queue)
+        dlq_entries = await self._backend.list_dlq(limit=10_000)
+        dlq_count = sum(1 for entry in dlq_entries if queue is None or entry.envelope.queue == queue)
+        return QueueStatistics(dead_letter=dlq_count, dlq=dlq_count, total=dlq_count, queue=queue)
 
     def mark_task_cancelled(self, task_id: str, *, reason: str | None = None) -> bool:
         """Signal cooperative cancellation on a locally executing ``TaskExecutionContext``."""
@@ -375,11 +478,75 @@ class QueueService:
 
     async def cancel_task(self, task_id: str, *, include_running: bool = False) -> bool:
         """Cancel a queued task and optionally signal/cancel a locally running task."""
-        return await queries.cancel_task(self, task_id, include_running=include_running)
+        reason = "Cancelled via QueueService.cancel_task"
+        backend = self._backend
+        is_cancel_capable = isinstance(backend, QueueCancelTaskCapable)
+        backend_cancelled = False
+        if isinstance(backend, QueueCancelTaskCapable):
+            backend_cancelled = bool(await backend.cancel_task(task_id, include_running=include_running))
+        ctx: Any = None
+        running_task: Any = None
+        if include_running:
+            with self._state_lock:
+                ctx = self._running_contexts.get(task_id)
+                running_task = self._running_tasks.get(task_id)
+        if is_cancel_capable:
+            cancelled = backend_cancelled
+            if include_running:
+                if backend_cancelled:
+                    if ctx is not None:
+                        ctx.mark_cancelled(reason, backend_cancelled=True)
+                    if running_task is not None and not running_task.done():
+                        running_task.cancel()
+                elif ctx is not None:
+                    ctx.mark_claim_lost("Task no longer owned during QueueService.cancel_task")
+                    if running_task is not None and not running_task.done():
+                        running_task.cancel()
+        else:
+            cancelled = False
+            if include_running:
+                if ctx is not None:
+                    ctx.mark_cancelled(reason)
+                    cancelled = True
+                if running_task is not None and not running_task.done():
+                    running_task.cancel()
+                    cancelled = True
+        if cancelled:
+            if backend_cancelled:
+                await execution.persist_result(
+                    self,
+                    TaskResultRecord(
+                        task_id=task_id,
+                        status="cancelled",
+                        error=reason,
+                        completed_at=time.time(),
+                    ),
+                )
+            await identity.release_terminal_identity(self, task_id)
+            await self._event_log.emit(
+                task_id,
+                "cancelled",
+                {"include_running": include_running},
+            )
+        return cancelled
 
     async def retry_task(self, task_id: str) -> TaskEnvelope | None:
         """Retry a dead-lettered, failed, cancelled, or expired task."""
-        return await queries.retry_task(self, task_id)
+        if isinstance(self._backend, QueueRetryTaskCapable):
+            replayed = await self._backend.retry_task(task_id)
+        else:
+            replayed = await self._backend.replay_dlq(task_id)
+        if replayed is not None:
+            await self._event_log.emit(
+                replayed.task_id,
+                "retried",
+                {"task_name": replayed.task_name},
+                task_name=replayed.task_name,
+                queue=replayed.queue,
+                lane=replayed.lane,
+                attempt=replayed.attempt,
+            )
+        return replayed
 
     async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
         """List dead-letter queue entries up to ``limit``."""
@@ -387,7 +554,18 @@ class QueueService:
 
     async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
         """Replay a dead-letter queue entry by re-enqueuing it onto its active lane."""
-        return await queries.replay_dlq(self, dlq_id)
+        replayed = await self._backend.replay_dlq(dlq_id)
+        if replayed is not None:
+            await self._event_log.emit(
+                replayed.task_id,
+                "retried",
+                {"dlq_id": dlq_id},
+                task_name=replayed.task_name,
+                queue=replayed.queue,
+                lane=replayed.lane,
+                attempt=replayed.attempt,
+            )
+        return replayed
 
     async def requeue_dlq(self, dlq_id: str) -> TaskEnvelope | None:
         """Alias for ``replay_dlq``."""
@@ -400,7 +578,15 @@ class QueueService:
         limit: int | None = None,
     ) -> int:
         """Purge terminal task records older than ``older_than_seconds`` up to ``limit``."""
-        return await queries.purge_terminal(self, older_than_seconds=older_than_seconds, limit=limit)
+        now = time.time()
+        cutoff = (now - older_than_seconds) if older_than_seconds is not None else (now + 1.0)
+        with self._state_lock:
+            for tid, rec in list(self._results_cache.items()):
+                if rec.status in TERMINAL_STATUSES and rec.completed_at <= cutoff:
+                    self._results_cache.pop(tid, None)
+        if isinstance(self._backend, QueuePurgeCapable):
+            return int(await self._backend.purge_terminal(older_than_seconds=older_than_seconds, limit=limit))
+        return 0
 
     async def list_events(
         self,
@@ -519,7 +705,7 @@ class QueueService:
         *,
         options: Mapping[str, Any],
     ) -> TaskEnvelope:
-        return enqueue.enqueue_sync_with_options(self, task_name, args, kwargs, options=options)
+        return enqueue_sync_with_options(self, task_name, args, kwargs, options=options)
 
     async def _enqueue_with_options(
         self,
@@ -529,13 +715,342 @@ class QueueService:
         *,
         options: Mapping[str, Any],
     ) -> TaskEnvelope:
-        return await enqueue.enqueue_with_options(self, task_name, args, kwargs, options=options)
+        return await enqueue_with_options(self, task_name, args, kwargs, options=options)
 
     @staticmethod
     def _build_backend(config: QueueConfig | QueueBackendSettings) -> "QueueBackend":
         """Construct matching QueueBackend based on QueueBackendSettings or QueueConfig."""
-        return enqueue.build_backend(config)
+        return build_backend(config)
 
     @staticmethod
     def _coerce_task_record(raw: Any) -> TaskRecord:
-        return queries.coerce_task_record(raw)
+        return coerce_task_record(raw)
+
+
+def prepare_envelope(
+    service: QueueService,
+    task_name: str,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+    *,
+    options: Mapping[str, Any],
+) -> tuple[TaskEnvelope, UniqueBy | None, UniqueUntil]:
+    """Bind user arguments separately from injected dependencies and resolve task options."""
+    if task_name not in service._tasks:
+        msg = f"Task {task_name!r} is not registered"
+        raise KeyError(msg)
+    tdef = service._tasks[task_name]
+    di_plugins = service._di_registry.di_plugins if service._di_registry is not None else ()
+    meta = identity.get_task_inspection_meta(service, tdef.fn, di_plugins)
+    di_params = meta.di_params
+    forbidden = sorted(k for k in kwargs if k in di_params)
+    if forbidden:
+        msg = (
+            f"Task {task_name!r} does not accept dependency-injected parameter(s) at enqueue time: "
+            f"{', '.join(forbidden)}"
+        )
+        raise TypeError(msg)
+    payload_sig = meta.payload_sig
+    if di_params and args:
+        bound = payload_sig.bind(*args, **kwargs)
+        if not meta.has_positional_special:
+            converted_kwargs: dict[str, Any] = {}
+            for pname, pval in bound.arguments.items():
+                if payload_sig.parameters[pname].kind is inspect.Parameter.VAR_KEYWORD:
+                    converted_kwargs.update(pval)
+                else:
+                    converted_kwargs[pname] = pval
+            args = ()
+            kwargs = converted_kwargs
+    effective_unique_by: UniqueBy | None = (
+        options["unique_by"] if options.get("unique_by") is not None else tdef.unique_by
+    )
+    effective_unique_until: UniqueUntil = (
+        options["unique_until"] if options.get("unique_until") is not None else tdef.unique_until
+    )
+    resolved_key: str | None = options.get("idempotency_key") or tdef.key
+    if resolved_key is None and effective_unique_by == "task":
+        resolved_key = task_identity(task_name)
+    elif resolved_key is None and effective_unique_by == "arguments":
+        resolved_key = arguments_identity(task_name, payload_sig, args, kwargs)
+    now = time.time()
+    delay_seconds = options.get("delay_seconds")
+    scheduled_at = options.get("scheduled_at")
+    computed_sched = scheduled_at or (now + delay_seconds if delay_seconds and delay_seconds > 0 else None)
+    expires_at = options.get("expires_at")
+    expires_in = options.get("expires_in")
+    if expires_at is None:
+        eff_expires_in = expires_in if expires_in is not None else tdef.expires_in
+        if eff_expires_in is not None:
+            expires_at = now + float(eff_expires_in)
+    active_trace = TraceContext.current()
+    resolved_lane: TaskLane = options.get("lane") or tdef.lane
+    resolved_queue: str | None = options["queue"] if options.get("queue") is not None else tdef.queue
+    resolved_priority: int = int(options["priority"]) if options.get("priority") is not None else tdef.priority
+    options_retry_policy: TaskRetryPolicy | None = options.get("retry_policy")
+    queue_retry_policy = resolve_queue_retry_policy(service._config)
+    if options.get("retries") is not None:
+        resolved_retries = int(options["retries"])
+    elif options_retry_policy is not None:
+        resolved_retries = options_retry_policy.max_retries
+    elif tdef.explicit_retry_policy or tdef.explicit_max_retries:
+        resolved_retries = tdef.retry_policy.max_retries
+    elif queue_retry_policy is not None:
+        resolved_retries = queue_retry_policy.max_retries
+    else:
+        resolved_retries = tdef.retry_policy.max_retries
+    envelope = TaskEnvelope(
+        task_id=uuid.uuid4().hex,
+        task_name=task_name,
+        lane=resolved_lane,
+        args=args,
+        kwargs=dict(kwargs),
+        attempt=1,
+        max_retries=resolved_retries,
+        enqueued_at=now,
+        scheduled_at=computed_sched,
+        idempotency_key=resolved_key,
+        traceparent=active_trace.format() if active_trace else None,
+        priority=resolved_priority,
+        queue=resolved_queue,
+        expires_at=expires_at,
+        retry_policy=options_retry_policy,
+    )
+    return envelope, effective_unique_by, effective_unique_until
+
+
+def enqueue_sync_with_options(
+    service: QueueService,
+    task_name: str,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+    *,
+    options: Mapping[str, Any],
+) -> TaskEnvelope:
+    """Return the existing owner or enqueue synchronously and undo the reservation on failure."""
+    envelope, unique_by, unique_until = prepare_envelope(service, task_name, args, kwargs, options=options)
+    reserved_key: str | None = None
+    if envelope.idempotency_key is not None:
+        existing, acquired = identity.reserve_identity_sync(
+            service, envelope, unique_by=unique_by, unique_until=unique_until
+        )
+        if existing is not None:
+            return existing
+        if acquired:
+            reserved_key = envelope.idempotency_key
+    try:
+        sync_fn = getattr(service._backend, "enqueue_sync", None)
+        if callable(sync_fn):
+            enqueued = cast("TaskEnvelope", sync_fn(envelope))
+        else:
+            enqueued = _enqueue_via_store(service._backend, envelope)
+    except BaseException:
+        if reserved_key is not None:
+            identity.rollback_reservation_sync(service, reserved_key, envelope.task_id)
+        raise
+    identity.record_identity_sync(service, enqueued, unique_by=unique_by, unique_until=unique_until)
+    service._event_log.emit_sync(
+        enqueued.task_id,
+        "enqueued",
+        {"lane": enqueued.lane, "queue": enqueued.queue, "priority": enqueued.priority},
+        task_name=enqueued.task_name,
+        queue=enqueued.queue,
+        lane=enqueued.lane,
+        attempt=enqueued.attempt,
+    )
+    return enqueued
+
+
+async def enqueue_with_options(
+    service: QueueService,
+    task_name: str,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+    *,
+    options: Mapping[str, Any],
+) -> TaskEnvelope:
+    """Return the existing owner or enqueue and undo the reservation on failure or cancellation."""
+    envelope, unique_by, unique_until = prepare_envelope(service, task_name, args, kwargs, options=options)
+    reserved_key: str | None = None
+    if envelope.idempotency_key is not None:
+        existing, acquired = await identity.reserve_identity_async(
+            service, envelope, unique_by=unique_by, unique_until=unique_until
+        )
+        if existing is not None:
+            return existing
+        if acquired:
+            reserved_key = envelope.idempotency_key
+    try:
+        enqueued = await service._backend.enqueue(envelope)
+    except BaseException:
+        if reserved_key is not None:
+            await identity.rollback_reservation_async(service, reserved_key, envelope.task_id)
+        raise
+    identity.record_identity_sync(service, enqueued, unique_by=unique_by, unique_until=unique_until)
+    await service._event_log.emit(
+        enqueued.task_id,
+        "enqueued",
+        {"lane": enqueued.lane, "queue": enqueued.queue, "priority": enqueued.priority},
+        task_name=enqueued.task_name,
+        queue=enqueued.queue,
+        lane=enqueued.lane,
+        attempt=enqueued.attempt,
+    )
+    return enqueued
+
+
+def build_backend(config: QueueConfig | QueueBackendSettings) -> "QueueBackend":
+    """Construct matching QueueBackend based on QueueBackendSettings or QueueConfig."""
+    effective_config: QueueConfig | QueueBackendSettings = config
+    if isinstance(effective_config, QueueConfig) and effective_config.backend is not None:
+        effective_config = effective_config.backend
+    if isinstance(effective_config, QueueBackendSettings):
+        key = effective_config.kind.lower()
+        if key == "memory":
+            return MemoryQueueBackend(QueueConfig(backend_url="memory://"))
+        import_path = _QUEUE_BACKEND_KIND_PATHS.get(key)
+        if import_path is None:
+            msg = f"Unsupported queue backend kind: {key!r}"
+            raise UnsupportedBackendError(msg)
+    else:
+        key = urllib.parse.urlparse(effective_config.backend_url).scheme.lower()
+        if key in ("", "memory"):
+            return MemoryQueueBackend(effective_config)
+        import_path = _QUEUE_BACKEND_SCHEME_PATHS.get(key)
+        if import_path is None:
+            msg = f"Unsupported queue backend URL scheme: {key!r}"
+            raise UnsupportedBackendError(msg)
+    backend_cls = import_string(import_path)
+    backend = backend_cls(config=effective_config) if key == "shm" else backend_cls(effective_config)
+    return cast("QueueBackend", backend)
+
+
+def coerce_task_record(raw: Any) -> TaskRecord:
+    """Convert backend timestamps to seconds and unpack any stored envelope and result."""
+    if isinstance(raw, TaskRecord):
+        return raw
+    lane_raw = str(raw.get("lane", "io"))
+    lane: TaskLane = cast("TaskLane", lane_raw if lane_raw in _VALID_LANES else "io")
+    raw_status = str(raw.get("status", "ready"))
+    status_norm = "running" if raw_status in ("claimed", "in_flight") else raw_status
+    env: TaskEnvelope | None = None
+    raw_payload = raw.get("payload")
+    if isinstance(raw_payload, (bytes, bytearray, memoryview, str)) and raw_payload:
+        with contextlib.suppress(msgspec.DecodeError, msgspec.ValidationError):
+            env = decode_json(raw_payload, type=TaskEnvelope)
+    raw_result = raw.get("result")
+    decoded_result: Any = raw_result
+    if isinstance(raw_result, (bytes, bytearray, memoryview)):
+        try:
+            decoded_result = decode_json(raw_result)
+        except msgspec.DecodeError:
+            decoded_result = bytes(raw_result)
+    created_ms = raw.get("created_at_ms")
+    sched_ms = raw.get("scheduled_at_ms")
+    exp_ms = raw.get("expires_at_ms")
+    comp_ms = raw.get("completed_at_ms")
+    enqueued_at = (
+        float(created_ms) / 1000.0
+        if created_ms is not None
+        else float(raw.get("enqueued_at") or (env.enqueued_at if env is not None else 0.0))
+    )
+    scheduled_at = (
+        float(sched_ms) / 1000.0
+        if sched_ms is not None
+        else (raw.get("scheduled_at") if raw.get("scheduled_at") is not None else (env.scheduled_at if env else None))
+    )
+    expires_at = (
+        float(exp_ms) / 1000.0
+        if exp_ms is not None
+        else (raw.get("expires_at") if raw.get("expires_at") is not None else (env.expires_at if env else None))
+    )
+    completed_at = float(comp_ms) / 1000.0 if comp_ms is not None else raw.get("completed_at")
+    return TaskRecord(
+        task_id=str(raw["task_id"]),
+        task_name=str(raw.get("task_name") or (env.task_name if env is not None else "")),
+        status=status_norm,
+        lane=lane,
+        queue=raw.get("queue") if raw.get("queue") is not None else (env.queue if env is not None else None),
+        priority=int(raw.get("priority") or (env.priority if env is not None else 0)),
+        attempt=int(raw.get("attempt") or (env.attempt if env is not None else 1)),
+        max_retries=int(raw.get("max_retries") or (env.max_retries if env is not None else 3)),
+        enqueued_at=enqueued_at,
+        scheduled_at=scheduled_at,
+        expires_at=expires_at,
+        completed_at=completed_at,
+        idempotency_key=raw.get("idempotency_key") or (env.idempotency_key if env is not None else None),
+        worker_id=raw.get("worker_id"),
+        result=decoded_result,
+        error=str(raw["error"]) if raw.get("error") is not None else None,
+        envelope=env,
+    )
+
+
+def coerce_statistics(raw: Mapping[str, Any], *, queue: str | None) -> QueueStatistics:
+    """Count claimed and in-flight tasks as running while retaining the raw status breakdown."""
+    by_status: dict[str, int] = {}
+    for k, v in raw.items():
+        if k not in ("total", "dlq"):
+            by_status[str(k)] = int(v)
+    ready = int(raw.get("ready", 0))
+    pending = int(raw.get("pending", 0))
+    scheduled = int(raw.get("scheduled", 0))
+    running = int(raw.get("running", 0)) + int(raw.get("claimed", 0)) + int(raw.get("in_flight", 0))
+    completed = int(raw.get("completed", 0))
+    failed = int(raw.get("failed", 0))
+    dead_letter = int(raw.get("dead_letter", 0))
+    cancelled = int(raw.get("cancelled", 0))
+    expired = int(raw.get("expired", 0))
+    dlq = int(raw.get("dlq", dead_letter))
+    total = int(raw.get("total", sum(by_status.values())))
+    return QueueStatistics(
+        pending=pending,
+        ready=ready,
+        scheduled=scheduled,
+        running=running,
+        completed=completed,
+        failed=failed,
+        dead_letter=dead_letter,
+        cancelled=cancelled,
+        expired=expired,
+        total=total,
+        dlq=dlq,
+        by_status=by_status,
+        queue=queue,
+    )
+
+
+def _run_enqueue_coro_sync(
+    enqueue_fn: Callable[[TaskEnvelope], Any],
+    envelope: TaskEnvelope,
+) -> TaskEnvelope:
+    """Run an async backend enqueue on a dedicated event loop, offloading if a loop is active."""
+
+    async def _invoke() -> TaskEnvelope:
+        result = enqueue_fn(envelope)
+        if inspect.isawaitable(result):
+            resolved = await result
+            return envelope if resolved is None else cast("TaskEnvelope", resolved)
+        return envelope if result is None else cast("TaskEnvelope", result)
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return run_async(_invoke())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(run_async, _invoke()).result()
+
+
+def _enqueue_via_store(backend: "QueueBackend", envelope: TaskEnvelope) -> TaskEnvelope:
+    """Delegate synchronous inserts to a native store or bridge an async-only backend."""
+    for store_attr in ("sync_store", "_sync_store", "store"):
+        store = getattr(backend, store_attr, None)
+        enqueue = getattr(store, "enqueue", None) if store is not None else None
+        if callable(enqueue) and not inspect.iscoroutinefunction(enqueue):
+            enqueue(envelope_to_queue_entry(envelope))
+            return envelope
+    async_enqueue = getattr(backend, "enqueue", None)
+    if callable(async_enqueue):
+        return _run_enqueue_coro_sync(async_enqueue, envelope)
+    msg = f"Queue backend {type(backend).__name__} does not support synchronous enqueue"
+    raise UnsupportedBackendError(msg)

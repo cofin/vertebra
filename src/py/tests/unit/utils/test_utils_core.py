@@ -1,4 +1,4 @@
-"""Unit tests for vertebra.utils.uuids, config_tools, and module_loader."""
+"""Unit tests for vertebra.utils.config_tools, module_loader, and serializers."""
 
 import dataclasses
 import datetime
@@ -6,17 +6,16 @@ import decimal
 import enum
 import gc
 import io
-import logging
 import sys
 import threading
 import tomllib
 import types
 import uuid
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any
 
 import msgspec
 import pydantic
@@ -32,30 +31,16 @@ from vertebra.utils._weak_cache import (
     callable_cache_target,
 )
 from vertebra.utils.config_tools import (
-    SingletonMeta,
     find_pyproject_toml,
-    get_config_val,
-    get_config_val_with_aliases,
     get_env,
-    get_env_with_aliases,
     is_env_set,
-    parse_odbc_connection_string,
     read_pyproject_section,
-)
-from vertebra.utils.correlation import (
-    CorrelationContext,
-    CorrelationLoggerAdapter,
-    correlation_context,
-    get_correlation_adapter,
 )
 from vertebra.utils.module_loader import (
     ensure_module,
-    ensure_numpy,
-    ensure_pandas,
     ensure_pyarrow,
     import_optional,
     import_optional_attr,
-    module_to_os_path,
     reset_dependency_cache,
 )
 from vertebra.utils.serializers import (
@@ -78,21 +63,9 @@ from vertebra.utils.serializers._schema import (
     normalize_fallback_value,
 )
 from vertebra.utils.type_guards import (
-    get_msgspec_rename_config,
     is_msgspec_struct,
     is_msgspec_struct_type,
     unwrap_type_alias,
-)
-from vertebra.utils.uuids import (
-    nanoid,
-    uuid3,
-    uuid4,
-    uuid5,
-    uuid6,
-    uuid7,
-    uuid_from_bytes,
-    uuid_from_int,
-    uuid_from_string,
 )
 
 if TYPE_CHECKING:
@@ -120,11 +93,6 @@ else:
 def test_unwrap_type_alias(annotation: Any, expected: Any) -> None:
     """Alias chains stop at a concrete type or the first opaque alias."""
     assert unwrap_type_alias(annotation) is expected
-
-
-class _SampleSingleton(metaclass=SingletonMeta):
-    def __init__(self, label: str = "default") -> None:
-        self.label = label
 
 
 @pytest.fixture(
@@ -155,70 +123,9 @@ def pyproject_workspace(
 
 
 @pytest.fixture
-def port_pyproject_dir(tmp_path: Path) -> Path:
-    """Create a temporary directory containing a [tool.vertebra] port configuration."""
-    pyproject_file = tmp_path / "pyproject.toml"
-    pyproject_file.write_text("[tool.vertebra]\nport = 9000\n", encoding="utf-8")
-    return tmp_path
-
-
-@pytest.fixture(
-    params=[
-        (ensure_pyarrow, "Table"),
-        (ensure_numpy, "ndarray"),
-        (ensure_pandas, "DataFrame"),
-    ],
-)
-def optional_data_module_case(
-    request: pytest.FixtureRequest,
-) -> tuple[Any, str]:
-    """Parameterize optional data science module loaders (pyarrow, numpy, pandas)."""
-    return cast("tuple[Any, str]", request.param)
-
-
-@pytest.mark.parametrize(
-    ("fn", "args", "expected_version", "is_deterministic"),
-    [
-        (uuid3, ("vertebra.dev",), 3, True),
-        (uuid5, ("vertebra.dev",), 5, True),
-        (uuid4, (), 4, False),
-        (uuid6, (), 6, False),
-        (uuid7, (), 7, False),
-    ],
-)
-def test_uuid_versions_and_determinism(
-    fn: Any,
-    args: tuple[Any, ...],
-    expected_version: int,
-    is_deterministic: bool,
-) -> None:
-    """Verify uuid3, uuid4, uuid5, uuid6, and uuid7 version bits and determinism."""
-    first = fn(*args)
-    second = fn(*args)
-    assert isinstance(first, uuid.UUID)
-    assert first.version == expected_version
-    if is_deterministic:
-        assert first == second
-    else:
-        assert first != second
-
-
-def test_uuid7_monotonicity_and_conversion_helpers() -> None:
-    """Verify uuid7 monotonicity, uuid_from_* helpers, and nanoid generation."""
-    u7_list = [uuid7() for _ in range(200)]
-    assert u7_list == sorted(u7_list)
-
-    sample = uuid4()
-    assert uuid_from_string(str(sample)) == sample
-    assert uuid_from_bytes(sample.bytes) == sample
-    assert uuid_from_int(sample.int) == sample
-
-    nid = nanoid()
-    assert len(nid) == 21
-    assert all(ch.isalnum() or ch in {"_", "-"} for ch in nid)
-    assert len(nanoid(12)) == 12
-    with pytest.raises(ValueError):
-        nanoid(0)
+def optional_data_module_case() -> tuple[Any, str]:
+    """Return the optional pyarrow module loader and sentinel attribute."""
+    return (ensure_pyarrow, "Table")
 
 
 def test_import_optional_fast_paths_sys_modules_and_caches_negative_misses(
@@ -247,14 +154,6 @@ def test_import_optional_fast_paths_sys_modules_and_caches_negative_misses(
     assert availability_calls.count(missing_name) == 2
     assert real_module_available(missing_name) is False
     reset_dependency_cache()
-
-
-def test_singleton_meta_reuses_instance() -> None:
-    """Verify SingletonMeta returns the same instance across repeated calls."""
-    first = _SampleSingleton("first")
-    second = _SampleSingleton("second")
-    assert first is second
-    assert first.label == "first"
 
 
 def test_pyproject_discovery_and_section_reading(
@@ -288,13 +187,12 @@ def test_get_env_and_aliases_type_coercions(
     type_hint: Any,
     expected: Any,
 ) -> None:
-    """Verify get_env, get_env_with_aliases, and is_env_set across scalar and collection types."""
+    """Verify get_env and is_env_set across scalar and collection types."""
     monkeypatch.delenv("VTB_PRIMARY", raising=False)
     monkeypatch.setenv("VTB_ALIAS", raw_env)
 
     assert is_env_set("VTB_PRIMARY") is False
     assert get_env("VTB_ALIAS", None, type_hint) == expected
-    assert get_env_with_aliases("VTB_PRIMARY", ("VTB_ALIAS",), default=None, type_hint=type_hint) == expected
 
 
 @pytest.mark.parametrize(
@@ -318,70 +216,17 @@ def test_is_env_set_values(
     assert is_env_set("VTB_FLAG") is expected
 
 
-def test_get_config_val_precedence(
-    port_pyproject_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify get_config_val and get_config_val_with_aliases precedence order."""
-    monkeypatch.delenv("VERTEBRA_PORT", raising=False)
-    assert (
-        get_config_val(
-            "port",
-            default=8000,
-            env_key="VERTEBRA_PORT",
-            type_hint=int,
-            start_path=port_pyproject_dir,
-        )
-        == 9000
-    )
-
-    monkeypatch.setenv("VERTEBRA_PORT", "9100")
-    assert (
-        get_config_val_with_aliases(
-            "port",
-            env_keys=("VERTEBRA_PORT",),
-            default=8000,
-            type_hint=int,
-            start_path=port_pyproject_dir,
-        )
-        == 9100
-    )
-    assert (
-        get_config_val(
-            "port",
-            value=9200,
-            default=8000,
-            env_key="VERTEBRA_PORT",
-            type_hint=int,
-            start_path=port_pyproject_dir,
-        )
-        == 9200
-    )
-
-
-def test_parse_odbc_connection_string() -> None:
-    """Verify parse_odbc_connection_string extracts semicolon-delimited key-value pairs."""
-    odbc = parse_odbc_connection_string("Driver={ODBC Driver 18};Server=localhost,1433;Database=app;")
-    assert odbc["Driver"] == "{ODBC Driver 18}"
-    assert odbc["Server"] == "localhost,1433"
-    assert odbc["Database"] == "app"
-
-
-def test_module_loader_optional_attrs_and_os_path() -> None:
-    """Verify import_optional_attr and module_to_os_path."""
+def test_module_loader_optional_attrs() -> None:
+    """Verify import_optional_attr returns resolved attribute or default."""
     path_cls = import_optional_attr("pathlib", "Path")
     assert path_cls is Path
     assert import_optional_attr("nonexistent_vertebra_pkg_xyz", "Thing") is None
-
-    mod_path = module_to_os_path("vertebra.utils")
-    assert mod_path.is_dir()
-    assert (mod_path / "module_loader.py").is_file()
 
 
 def test_ensure_optional_data_modules(
     optional_data_module_case: tuple[Any, str],
 ) -> None:
-    """Verify ensure_pyarrow, ensure_numpy, and ensure_pandas return modules or raise MissingDependencyError."""
+    """Verify ensure_pyarrow returns module or raises MissingDependencyError."""
     ensure_fn, attr_name = optional_data_module_case
     try:
         mod = ensure_fn()
@@ -395,16 +240,12 @@ def test_ensure_optional_data_modules(
     [
         "concurrency",
         "config_tools",
-        "correlation",
-        "dispatch",
         "humanize",
         "module_loader",
         "schema",
         "serializers",
         "text",
-        "type_converters",
         "type_guards",
-        "uuids",
     ],
 )
 def test_vertebra_utils_package_submodule_imports(submodule_name: str) -> None:
@@ -526,10 +367,6 @@ class _GuardSampleStruct(msgspec.Struct):
     value: int = 1
 
 
-class _GuardCamelStruct(msgspec.Struct, rename="camel"):
-    user_id: int = 1
-
-
 @dataclasses.dataclass
 class _GuardSampleDataclass:
     value: int = 1
@@ -561,25 +398,6 @@ def test_msgspec_struct_type_guards(
     assert is_msgspec_struct_type(candidate) is expected_struct_type
 
 
-@pytest.mark.parametrize(
-    ("candidate", "expected_rename"),
-    [
-        (_GuardCamelStruct, "camel"),
-        (_GuardCamelStruct(user_id=3), "camel"),
-        (_GuardSampleStruct, None),
-        (dict, None),
-        (list[int], None),
-        (None, None),
-    ],
-)
-def test_get_msgspec_rename_config_handles_structs_and_non_structs(
-    candidate: Any,
-    expected_rename: str | None,
-) -> None:
-    """Verify get_msgspec_rename_config returns rename mode for Structs and None otherwise."""
-    assert get_msgspec_rename_config(candidate) == expected_rename
-
-
 def test_numpy_array_enc_hook_caches_types_across_repeated_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -587,7 +405,7 @@ def test_numpy_array_enc_hook_caches_types_across_repeated_calls(
     if not NUMPY_INSTALLED:
         pytest.skip("numpy is not installed in the active environment")
 
-    np = ensure_numpy()
+    np = ensure_module("numpy", package="numpy")
 
     reset_numpy_type_cache()
     call_count = 0
@@ -644,7 +462,7 @@ def test_numpy_array_enc_hook_is_thread_safe_under_concurrent_calls(
     if not NUMPY_INSTALLED:
         pytest.skip("numpy is not installed in the active environment")
 
-    np = ensure_numpy()
+    np = ensure_module("numpy", package="numpy")
 
     reset_numpy_type_cache()
     workers = 8
@@ -1050,76 +868,6 @@ def test_dataclass_to_dict_exclude_empty() -> None:
     item = Payload(name="ok")
     assert dataclass_to_dict(item, exclude_empty=True) == {"name": "ok", "none_val": None}
     assert "empty_val" in dataclass_to_dict(item, exclude_empty=False)
-
-
-@pytest.fixture
-def _reset_correlation_context() -> Iterator[None]:
-    """Ensure CorrelationContext is clean before and after each test."""
-    CorrelationContext.clear()
-    yield
-    CorrelationContext.clear()
-
-
-@pytest.fixture
-def correlation_logger_adapter() -> CorrelationLoggerAdapter:
-    """Provide a CorrelationLoggerAdapter bound to the test logger."""
-    base_logger = logging.getLogger("vertebra.test.correlation")
-    return get_correlation_adapter(base_logger)
-
-
-@pytest.mark.usefixtures("_reset_correlation_context")
-@pytest.mark.parametrize(
-    ("headers", "expected_id"),
-    [
-        ({"X-Correlation-ID": "corr-123"}, "corr-123"),
-        ({"x-request-id": "req-456"}, "req-456"),
-        (
-            {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
-            "4bf92f3577b34da6a3ce929d0e0e4736",
-        ),
-        ([(b"x-correlation-id", b"bytes-789")], "bytes-789"),
-        ({}, None),
-    ],
-)
-def test_correlation_context_extract_from_headers(
-    headers: Any,
-    expected_id: str | None,
-) -> None:
-    """Verify CorrelationContext.extract_from_headers across mapping and ASGI raw headers."""
-    assert CorrelationContext.extract_from_headers(headers) == expected_id
-
-
-@pytest.mark.usefixtures("_reset_correlation_context")
-def test_correlation_context_lifecycle_and_logger_adapter(
-    correlation_logger_adapter: CorrelationLoggerAdapter,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Verify CorrelationContext context manager, auto-generation, headers, and logger adapter."""
-    assert CorrelationContext.get() is None
-    assert CorrelationContext.to_headers() == {}
-
-    generated = CorrelationContext.generate()
-    assert len(generated) == 36
-
-    with correlation_context("outer-id") as outer:
-        assert outer == "outer-id"
-        assert CorrelationContext.get() == "outer-id"
-        assert CorrelationContext.to_headers() == {"x-correlation-id": "outer-id"}
-
-        with CorrelationContext.context(auto_generate=True) as inner:
-            assert inner is not None
-            assert inner != "outer-id"
-            assert CorrelationContext.get() == inner
-
-        assert CorrelationContext.get() == "outer-id"
-
-        with caplog.at_level(logging.INFO, logger="vertebra.test.correlation"):
-            correlation_logger_adapter.info("hello correlation")
-        assert len(caplog.records) == 1
-        assert caplog.records[0].getMessage() == "[correlation_id=outer-id] hello correlation"
-        assert getattr(caplog.records[0], "correlation_id", None) == "outer-id"
-
-    assert CorrelationContext.get() is None
 
 
 class _WeakValue:

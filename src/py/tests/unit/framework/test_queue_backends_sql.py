@@ -81,7 +81,7 @@ from vertebra.framework.queues.backends.sqlite import (
     _resolve_sqlite_config,
     _serialize_result,
 )
-from vertebra.framework.queues.service.enqueue import build_backend
+from vertebra.framework.queues.service.core import build_backend
 from vertebra.typing import (
     ImproperConfigurationError,
     MissingDependencyError,

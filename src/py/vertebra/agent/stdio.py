@@ -4,19 +4,21 @@ import contextlib
 import io
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
-from typing import Any, cast
+from typing import Any, Protocol, TextIO, cast
 
 import msgspec
 
 from vertebra.agent.core.validation import require_positive_int
-from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.services import AgentServices
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
-from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.module_loader import ensure_module, import_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
+type RequestIdKey = tuple[type[str | int], str | int]
+
 __all__ = (
+    "RequestIdKey",
     "is_acp_initialize_frame",
     "is_litestar_mcp_app",
     "run_agent_stdio",
@@ -88,7 +90,7 @@ async def run_agent_stdio(
         if acp_service is None:
             await _write_unsupported_protocol_error(write_fn, first_line, "ACP")
             return 1
-        acp_stdio = import_optional("vertebra.agent.acp.stdio")
+        acp_stdio = import_optional("vertebra.agent.acp.stdio_bridge")
         if acp_stdio is None:
             await _write_unsupported_protocol_error(write_fn, first_line, "ACP")
             return 1
@@ -103,12 +105,15 @@ async def run_agent_stdio(
         )
 
     if mcp_service is not None:
+        mcp_stdio = import_module("vertebra.agent.mcp.stdio")
         chained = _prepend_frame(first_line, source_iter)
-        return await run_stdio_server(
-            mcp_service,
-            stdin=chained,
-            stdout=stdout,
-            max_message_bytes=validated_max_bytes,
+        return int(
+            await mcp_stdio.run_stdio_server(
+                mcp_service,
+                stdin=chained,
+                stdout=stdout,
+                max_message_bytes=validated_max_bytes,
+            )
         )
 
     if litestar_mcp:
@@ -142,8 +147,15 @@ async def _iter_input_lines(stdin: AsyncIterable[bytes] | None, max_message_byte
         yield raw_line
 
 
-def _read_bounded_binary_line(stream: Any, max_bytes: int) -> tuple[bytes, bool]:
-    limit = max_bytes + 1
+class _BinaryLineReader(Protocol):
+    """Minimal readable binary stream supporting bounded ``readline``."""
+
+    def readline(self, size: int = -1, /) -> bytes: ...
+
+
+def _read_bounded_binary_line(stream: _BinaryLineReader, max_bytes: int) -> tuple[bytes, bool]:
+    """Read one binary line capped at ``max_bytes + 2``, discarding any remainder to newline."""
+    limit = max_bytes + 2
     chunk: bytes = stream.readline(limit)
     if not chunk:
         return b"", False
@@ -154,6 +166,46 @@ def _read_bounded_binary_line(stream: Any, max_bytes: int) -> tuple[bytes, bool]
         if not discard or discard.endswith(b"\n"):
             break
     return chunk, True
+
+
+def _read_bounded_text_line(stream: TextIO, max_bytes: int) -> tuple[str, bool]:
+    """Read one text line capped at ``max_bytes + 2``, discarding any remainder to newline."""
+    limit = max_bytes + 2
+    chunk = stream.readline(limit)
+    if not chunk:
+        return "", False
+    if chunk.endswith("\n") or len(chunk) < limit:
+        return chunk, len(chunk.strip().encode("utf-8")) > max_bytes
+    while True:
+        discard = stream.readline(65_536)
+        if not discard or discard.endswith("\n"):
+            break
+    return chunk, True
+
+
+def _normalize_request_id(raw_id: Any) -> RequestIdKey | None:
+    if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool):
+        return (type(raw_id), raw_id)
+    return None
+
+
+def _extract_request_key(decoded: Any) -> RequestIdKey | None:
+    if isinstance(decoded, Mapping):
+        return _normalize_request_id(decoded.get("id"))
+    return None
+
+
+def _oversized_frame_error_bytes(max_message_bytes: int) -> bytes:
+    return encode_json_bytes(
+        {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {
+                "code": -32600,
+                "message": f"Message exceeded max size of {max_message_bytes} bytes",
+            },
+        }
+    )
 
 
 async def _read_first_non_empty_line(lines: AsyncIterator[bytes]) -> bytes | None:
@@ -174,17 +226,7 @@ async def _write_oversized_frame_error(
     write_fn: Callable[[bytes], Awaitable[None]],
     max_message_bytes: int,
 ) -> None:
-    payload = encode_json_bytes(
-        {
-            "jsonrpc": "2.0",
-            "id": None,
-            "error": {
-                "code": -32600,
-                "message": f"Message exceeded max size of {max_message_bytes} bytes",
-            },
-        }
-    )
-    await write_fn(payload)
+    await write_fn(_oversized_frame_error_bytes(max_message_bytes))
 
 
 async def _write_unsupported_protocol_error(

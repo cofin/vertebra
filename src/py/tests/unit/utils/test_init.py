@@ -8,9 +8,7 @@ import vertebra
 import vertebra.framework
 import vertebra.typing
 import vertebra.utils.concurrency
-import vertebra.utils.uuids
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
-from vertebra.utils.module_loader import ensure_numpy, ensure_pandas
 
 
 def test_framework_lazy_import_does_not_load_submodules() -> None:
@@ -54,31 +52,6 @@ def test_framework_channels_and_stores_do_not_import_litestar_extension() -> Non
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"Subprocess failed:\n{res.stderr}\n{res.stdout}"
-
-
-@pytest.mark.parametrize(
-    ("module_name", "expected_dist", "loader_fn"),
-    [
-        ("numpy", "numpy", ensure_numpy),
-        ("pandas", "pandas", ensure_pandas),
-    ],
-)
-def test_optional_array_loaders_surface_install_hints(
-    monkeypatch: pytest.MonkeyPatch,
-    module_name: str,
-    expected_dist: str,
-    loader_fn: Any,
-) -> None:
-    """ensure_numpy and ensure_pandas name the third-party package the app installs."""
-    monkeypatch.setitem(sys.modules, module_name, None)
-    reset_dependency_cache(module_name)
-    try:
-        with pytest.raises(MissingDependencyError) as exc_info:
-            loader_fn()
-        assert exc_info.value.install_package == expected_dist
-        assert expected_dist in exc_info.value.hint
-    finally:
-        reset_dependency_cache(module_name)
 
 
 @pytest.mark.parametrize(
