@@ -1,16 +1,20 @@
 """PostgreSQL synchronous and asynchronous SQLSpec drivers over Vertebra native Postgres."""
 
 from collections.abc import Mapping, Sequence
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from sqlspec.core import ParameterStyle, StatementConfig
 from sqlspec.driver import validate_savepoint_name
 from sqlspec.storage import StorageBridgeJob
 
+if TYPE_CHECKING:
+    from sqlspec.core import SQL
+
 from vertebra.db.adapters.postgres.core import PostgreSQLCore
 from vertebra.db.rls import TenantPredicate
 from vertebra.extensions.sqlspec.adapters.postgres.core import (
     build_postgres_statement_config,
+    coerce_postgres_json_casts,
     compile_postgres_numeric_transport,
     map_postgres_exception,
 )
@@ -48,6 +52,30 @@ class _PostgresDriverMixin:
             statement_config=statement_config,
             kwargs=kwargs,
         )
+
+    def _compiled_sql(
+        self,
+        statement: "SQL",
+        statement_config: StatementConfig,
+        flatten_single_parameters: bool = False,
+    ) -> tuple[str, Any]:
+        """Compile SQL and wrap positional values targeted by inline ``::json``/``::jsonb`` casts."""
+        sql, params = cast("Any", super())._compiled_sql(
+            statement,
+            statement_config,
+            flatten_single_parameters=flatten_single_parameters,
+        )
+        processed_state = (
+            statement.get_processed_state() if callable(getattr(statement, "get_processed_state", None)) else None
+        )
+        parameter_casts = getattr(processed_state, "parameter_casts", None)
+        if parameter_casts and params:
+            params = coerce_postgres_json_casts(
+                params,
+                parameter_casts,
+                is_many=bool(getattr(statement, "is_many", False)),
+            )
+        return sql, params
 
     @classmethod
     def _default_statement_config(cls) -> StatementConfig:

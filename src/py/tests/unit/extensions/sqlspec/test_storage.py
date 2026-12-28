@@ -6,7 +6,8 @@ import hashlib
 import threading
 import tracemalloc
 from asyncio import CancelledError
-from collections.abc import AsyncGenerator, AsyncIterator, Coroutine, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Coroutine, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
@@ -1820,8 +1821,212 @@ async def test_storage_is_path_and_non_recursive_delete_use_o1_list_page() -> No
 
     with pytest.raises(IsADirectoryError, match="recursive=True"):
         backend.delete_sync("folder", recursive=False)
-    assert sync_calls[-1] == ("folder", 1)
+    assert sync_calls[-1] == ("folder/", 1)
 
     with pytest.raises(IsADirectoryError, match="recursive=True"):
         await backend.delete_async("folder", recursive=False)
-    assert async_calls == [("folder", 1)]
+    assert async_calls == [("folder/", 1)]
+
+
+@pytest.mark.parametrize(
+    ("store_uri", "base_path", "input_path", "expected"),
+    [
+        ("gs://bucket", "sub", "sub/file.parquet", "sub/sub/file.parquet"),
+        ("gs://bucket", "sub", "sub", "sub/sub"),
+        ("gs://bucket", "sub", "a.parquet", "sub/a.parquet"),
+        ("gs://bucket", "sub", "", "sub"),
+        ("gs://bucket", "warehouse", "gs://bucket/warehouse/a.parquet", "warehouse/a.parquet"),
+        ("gs://bucket", "warehouse", "gs://bucket/a.parquet", "warehouse/a.parquet"),
+        ("gs://bucket/prefix", "warehouse", "gs://bucket/prefix/warehouse/a.parquet", "warehouse/a.parquet"),
+        ("memory://", "sub", "sub/file.parquet", "sub/sub/file.parquet"),
+        ("memory://", "sub", "memory:///sub/file.parquet", "sub/file.parquet"),
+    ],
+)
+def test_sqlspec_qualify_distinguishes_relative_keys_from_uri_prefixed_keys(
+    tmp_path: Path,
+    store_uri: str,
+    base_path: str,
+    input_path: str,
+    expected: str,
+) -> None:
+    """Plain relative keys always prepend base_path while matching URI-prefixed inputs avoid double-prefixing."""
+    backend = SQLSpecObjectStoreBackend(store_uri, store=SyncObjectStore.from_local(tmp_path), base_path=base_path)
+    assert backend._qualify(input_path) == expected
+
+
+def test_sqlspec_qualify_preserves_local_root_absolute_paths_and_traversal_checks(tmp_path: Path) -> None:
+    """Local-root absolute URIs resolve relative to root while nested relative keys still prepend base_path."""
+    backend = SQLSpecObjectStoreBackend(f"file://{tmp_path}", base_path="sub")
+    assert backend._qualify("sub/file.parquet") == "sub/sub/file.parquet"
+    assert backend._qualify(f"{tmp_path.as_uri()}/sub/file.parquet") == "sub/file.parquet"
+    with pytest.raises(ValueError, match="traversal"):
+        backend._qualify("../escape.parquet")
+    with pytest.raises(ValueError, match="traversal"):
+        backend._qualify(f"{tmp_path.as_uri()}/../escape.parquet")
+
+
+async def test_sqlspec_stream_arrow_exact_uri_with_base_path_avoids_double_prefix() -> None:
+    """Exact URI-prefixed Arrow pattern under base_path resolves without double-prefixing."""
+    store = SyncObjectStore(MemoryConfig())
+    backend = SQLSpecObjectStoreBackend("gs://bucket", store=store, base_path="warehouse")
+    table = pa.table({"id": [1, 2]})
+    backend.write_arrow_sync("events/one.parquet", table)
+    sync_rows = [
+        row
+        for batch in backend.stream_arrow_sync("gs://bucket/warehouse/events/one.parquet")
+        for row in batch.to_pylist()
+    ]
+    async_rows = [
+        row
+        async for batch in backend.stream_arrow_async("gs://bucket/warehouse/events/one.parquet")
+        for row in batch.to_pylist()
+    ]
+    assert sync_rows == [{"id": 1}, {"id": 2}]
+    assert async_rows == [{"id": 1}, {"id": 2}]
+
+
+@pytest.mark.parametrize("scheme", ["memory", "file"])
+async def test_sqlspec_delete_enforces_prefix_boundaries(scheme: str, tmp_path: Path) -> None:
+    """Deleting prefix 'foo' (recursive or not) never affects sibling 'foobar/x.txt' or 'foobar_file'."""
+    uri = "memory://" if scheme == "memory" else f"file://{tmp_path}"
+    backend = SQLSpecObjectStoreBackend(uri)
+    backend.write_bytes_sync("foo/a.txt", b"a")
+    backend.write_bytes_sync("foobar/x.txt", b"x")
+    backend.write_bytes_sync("foobar_file", b"f")
+
+    with pytest.raises(IsADirectoryError):
+        backend.delete_sync("foo", recursive=False)
+    backend.delete_sync("foo", recursive=True)
+    assert backend.exists_sync("foo/a.txt") is False
+    assert backend.exists_sync("foobar/x.txt") is True
+    assert backend.exists_sync("foobar_file") is True
+
+    await backend.write_bytes_async("foo/b.txt", b"b")
+    with pytest.raises(IsADirectoryError):
+        await backend.delete_async("foo", recursive=False)
+    await backend.delete_async("foo", recursive=True)
+    assert await backend.exists_async("foo/b.txt") is False
+    assert await backend.exists_async("foobar/x.txt") is True
+    assert await backend.exists_async("foobar_file") is True
+
+    root_store = SyncObjectStore(uri)
+    root_store.put("tenant-ab/other.txt", b"other")
+    scoped = SQLSpecObjectStoreBackend(store=root_store, base_path="tenant-a")
+    assert scoped.is_path_sync("") is False
+
+
+async def test_sqlspec_normalizes_not_a_directory_errors() -> None:
+    """NotADirectoryError normalizes to empty lists in list/glob and False in is_path_sync."""
+    backend = SQLSpecObjectStoreBackend("memory://")
+
+    class _NotDirSync:
+        def list(self, prefix: str = "") -> Any:
+            raise NotADirectoryError(prefix)
+
+        def list_page(self, prefix: str = "", *, cursor: str | None = None, limit: int = 1000) -> Any:
+            raise NotADirectoryError(prefix)
+
+        def glob(self, pattern: str) -> Any:
+            raise NotADirectoryError(pattern)
+
+        def exists(self, path: str) -> bool:
+            return path == "foo"
+
+        def delete_many(self, paths: Sequence[str], *, batch_size: int = 1000) -> int:
+            return len(paths)
+
+    class _NotDirAsync:
+        async def list(self, prefix: str = "") -> Any:
+            raise NotADirectoryError(prefix)
+
+        async def list_page(self, prefix: str = "", *, cursor: str | None = None, limit: int = 1000) -> Any:
+            raise NotADirectoryError(prefix)
+
+        async def glob(self, pattern: str) -> Any:
+            raise NotADirectoryError(pattern)
+
+        async def exists(self, path: str) -> bool:
+            return path == "foo"
+
+        async def delete_many(self, paths: Sequence[str], *, batch_size: int = 1000) -> int:
+            return len(paths)
+
+    backend._sync_store = cast("Any", _NotDirSync())
+    backend._async_store = cast("Any", _NotDirAsync())
+
+    assert backend.list_objects_sync("foo/bar") == []
+    assert await backend.list_objects_async("foo/bar") == []
+    assert backend.glob_sync("foo/bar/*.parquet") == []
+    assert await backend.glob_async("foo/bar/*.parquet") == []
+    assert backend.is_path_sync("foo/bar") is False
+    backend.delete_sync("foo", recursive=True)
+    await backend.delete_async("foo", recursive=True)
+
+
+async def test_sqlspec_backend_delete_many_and_delete_prefix_contract() -> None:
+    """ObjectStoreBackend qualifies keys, validates traversal and scalar inputs, and sets trailing '/' boundaries."""
+    store = SyncObjectStore(MemoryConfig())
+    backend = SQLSpecObjectStoreBackend(store=store, base_path="sub")
+    backend.write_bytes_sync("a.txt", b"1")
+    backend.write_bytes_sync("sub/b.txt", b"2")
+    backend.write_bytes_sync("c.txt", b"3")
+    store.put("sub/preserve.txt", b"keep")
+
+    with pytest.raises(TypeError, match="sequence of object keys"):
+        backend.delete_many_sync(cast("Any", "a.txt"))
+    with pytest.raises(TypeError, match="sequence of object keys"):
+        await backend.delete_many_async(cast("Any", "a.txt"))
+    with pytest.raises(ValueError, match="traversal"):
+        backend.delete_many_sync(["../escape.txt"])
+    with pytest.raises(ValueError, match="traversal"):
+        await backend.delete_many_async(["../escape.txt"])
+
+    assert backend.delete_many_sync(["a.txt", "sub/b.txt"], batch_size=2) == 2
+    assert store.exists("sub/a.txt") is False
+    assert store.exists("sub/sub/b.txt") is False
+    assert store.exists("sub/preserve.txt") is True
+    assert await backend.delete_many_async(["c.txt"], batch_size=1) == 1
+    assert store.exists("sub/c.txt") is False
+
+    with pytest.raises(ValueError, match="traversal"):
+        backend.delete_prefix_sync("../escape")
+    with pytest.raises(ValueError, match="traversal"):
+        await backend.delete_prefix_async("../escape")
+
+    recorded: list[tuple[str, str, int]] = []
+
+    class _SpySync:
+        def delete_prefix(self, prefix: str, *, batch_size: int = 1000) -> int:
+            recorded.append(("sync", prefix, batch_size))
+            return 3
+
+    class _SpyAsync:
+        async def delete_prefix(self, prefix: str, *, batch_size: int = 1000) -> int:
+            recorded.append(("async", prefix, batch_size))
+            return 4
+
+    backend._sync_store = cast("Any", _SpySync())
+    backend._async_store = cast("Any", _SpyAsync())
+    assert backend.delete_prefix_sync("sub", batch_size=7) == 3
+    assert await backend.delete_prefix_async("", batch_size=9) == 4
+    assert recorded == [("sync", "sub/sub/", 7), ("async", "sub/", 9)]
+
+
+def test_object_store_registry_clear_and_register_alias_thread_safety() -> None:
+    """Concurrent clear() and register_storage_alias() calls serialize without deadlock and keep 'vertebra'."""
+    registry = ObjectStoreRegistry()
+    barrier = threading.Barrier(4)
+
+    def worker(idx: int) -> None:
+        barrier.wait(timeout=5)
+        for step in range(25):
+            register_storage_alias(f"alias-{idx}-{step}", "memory://", registry=registry, base_path=f"t-{idx}")
+            if step % 5 == 0:
+                registry.clear()
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(worker, idx) for idx in range(4)]
+        for future in futures:
+            future.result(timeout=10)
+
+    assert registry.is_backend_registered("vertebra") is True

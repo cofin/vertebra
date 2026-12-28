@@ -335,6 +335,15 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
             return 0
         return int(self._require_native().delete_many(normalized, batch_size=batch_size))
 
+    def delete_prefix(self, prefix: str, *, batch_size: int = 1000) -> int:
+        """Delete objects under a segment-aligned prefix in batches and return the count processed."""
+        if batch_size < 1:
+            msg = "batch_size must be >= 1"
+            raise ValueError(msg)
+        trimmed = self._key(prefix).rstrip("/")
+        boundary = f"{trimmed}/" if trimmed else ""
+        return int(self._require_native().delete_prefix(boundary, batch_size=batch_size))
+
     def copy(self, src: str, dst: str, *, overwrite: bool = True) -> None:
         """Copy an object within the store from src to dst.
 

@@ -16,8 +16,9 @@ use futures::{FutureExt, StreamExt};
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{
-    PyBufferError, PyFileExistsError, PyFileNotFoundError, PyNotImplementedError, PyOSError,
-    PyPermissionError, PyRuntimeError, PyStopAsyncIteration, PyStopIteration, PyValueError,
+    PyBufferError, PyFileExistsError, PyFileNotFoundError, PyNotADirectoryError,
+    PyNotImplementedError, PyOSError, PyPermissionError, PyRuntimeError, PyStopAsyncIteration,
+    PyStopIteration, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
@@ -54,6 +55,19 @@ fn make_typing_err(class_name: &'static str, message: String) -> PyErr {
     })
 }
 
+fn has_not_a_directory_source(source: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(source);
+    while let Some(err) = current {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::NotADirectory
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
 fn to_py_err(err: StorageError) -> PyErr {
     match err {
         StorageError::InvalidUrl(u, msg) => PyValueError::new_err(format!("{u}: {msg}")),
@@ -78,10 +92,16 @@ fn to_py_err(err: StorageError) -> PyErr {
                 format!("Precondition failed for '{path}': {source}"),
             )
         }
+        StorageError::ObjectStore(ref os_err @ object_store::Error::Generic { ref source, .. })
+            if has_not_a_directory_source(source.as_ref()) =>
+        {
+            PyNotADirectoryError::new_err(os_err.to_string())
+        }
         StorageError::Io(io_err) => match io_err.kind() {
             std::io::ErrorKind::NotFound => PyFileNotFoundError::new_err(io_err.to_string()),
             std::io::ErrorKind::AlreadyExists => PyFileExistsError::new_err(io_err.to_string()),
             std::io::ErrorKind::PermissionDenied => PyPermissionError::new_err(io_err.to_string()),
+            std::io::ErrorKind::NotADirectory => PyNotADirectoryError::new_err(io_err.to_string()),
             _ => PyRuntimeError::new_err(io_err.to_string()),
         },
         StorageError::NotSupported(msg) => PyNotImplementedError::new_err(msg),
@@ -1106,6 +1126,12 @@ impl PySyncObjectStore {
         run_sync(py, self.engine.delete_many(paths, batch_size))
     }
 
+    #[pyo3(signature = (prefix, *, batch_size=1000))]
+    fn delete_prefix(&self, py: Python<'_>, prefix: &str, batch_size: i64) -> PyResult<usize> {
+        let batch_size = validate_positive_i64("batch_size", batch_size)?;
+        run_sync(py, self.engine.delete_prefix(prefix, batch_size))
+    }
+
     #[pyo3(signature = (src, dst, *, if_not_exists=false))]
     fn copy(&self, py: Python<'_>, src: &str, dst: &str, if_not_exists: bool) -> PyResult<()> {
         run_sync(py, self.engine.copy(src, dst, if_not_exists))
@@ -1519,6 +1545,20 @@ impl PyAsyncObjectStore {
             |e| async move { e.delete_many(paths, batch_size).await },
         )?;
         Ok(Py::new(py, awaitable)?.into_any())
+    }
+
+    #[pyo3(signature = (prefix, *, batch_size=1000))]
+    fn delete_prefix(
+        &self,
+        py: Python<'_>,
+        prefix: String,
+        batch_size: i64,
+    ) -> PyResult<TaskAwaitable> {
+        let batch_size = validate_positive_i64("batch_size", batch_size)?;
+        self.spawn(
+            py,
+            |e| async move { e.delete_prefix(&prefix, batch_size).await },
+        )
     }
 
     #[pyo3(signature = (src, dst, *, if_not_exists=false))]
@@ -2444,6 +2484,29 @@ mod tests {
                 .extract()
                 .unwrap();
             assert_eq!(res, (77, true, true, true));
+        });
+    }
+
+    #[test]
+    fn to_py_err_maps_local_not_a_directory_errors() {
+        use crate::store::block_on_storage;
+        use crate::to_py_err;
+        use pyo3::exceptions::PyNotADirectoryError;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("foo"), b"file").expect("write file");
+        let engine = ObjectStoreEngine::new(crate::store::BackendConfig::Local {
+            root: dir.path().to_string_lossy().into_owned(),
+        })
+        .expect("local engine");
+        let list_err =
+            block_on_storage(engine.list(Some("foo/bar"))).expect_err("listing under file fails");
+        let head_err = block_on_storage(engine.head("foo/bar")).expect_err("head under file fails");
+        let io_err = StorageError::Io(std::io::Error::from(std::io::ErrorKind::NotADirectory));
+        Python::attach(|py| {
+            assert!(to_py_err(list_err).is_instance_of::<PyNotADirectoryError>(py));
+            assert!(to_py_err(head_err).is_instance_of::<PyNotADirectoryError>(py));
+            assert!(to_py_err(io_err).is_instance_of::<PyNotADirectoryError>(py));
         });
     }
 }

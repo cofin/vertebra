@@ -6,6 +6,7 @@ from typing import Any, ClassVar, Literal, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from sqlspec.core.parameters import TypedParameter
 
 from tests._support import enter_context, settle
 from tests._support.sql import TrackingStream
@@ -15,7 +16,7 @@ from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeSyncPostgresPool,
 )
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig, SyncPostgreSQLDriver
-from vertebra.db.adapters.postgres.types import PostgresQueryResult
+from vertebra.db.adapters.postgres.types import PgJSON, PostgresQueryResult
 from vertebra.extensions.sqlspec.adapters import (
     PostgresAsyncConfig,
     PostgresSyncConfig,
@@ -40,6 +41,10 @@ from vertebra.extensions.sqlspec.adapters.postgres import (
     PostgresConnectionParams,
     PostgresDriverFeatures,
     PostgresPoolParams,
+)
+from vertebra.extensions.sqlspec.adapters.postgres.core import (
+    build_postgres_statement_config,
+    coerce_postgres_json_casts,
 )
 from vertebra.extensions.sqlspec.adapters.sybase.driver import SybaseAsyncDriver, SybaseSyncDriver
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
@@ -600,3 +605,28 @@ async def test_newly_enabled_engines_hit_raw_select_executor(
     assert await settle(mode, driver.select(sql)) == [{"n": 7}]
     assert await settle(mode, driver.select_one(sql)) == {"n": 7}
     assert raw_hits == 2
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ([], PgJSON([])),
+        ((1, 2), PgJSON((1, 2))),
+        (True, PgJSON(True)),
+        (42, PgJSON(42)),
+        (3.5, PgJSON(3.5)),
+        ({"a": (1, 2)}, PgJSON({"a": (1, 2)})),
+        ('{"already": true}', '{"already": true}'),
+        (None, None),
+    ],
+)
+def test_postgres_json_cast_and_typed_parameter_coercion(raw_value: Any, expected: Any) -> None:
+    """PostgreSQL JSON/JSONB casts and TypedParameter coercions wrap containers and scalars in PgJSON."""
+    coerced = coerce_postgres_json_casts([raw_value, "plain"], {1: "JSONB"})
+    assert coerced == [expected, "plain"]
+    many_coerced = coerce_postgres_json_casts([[raw_value, "plain"]], {1: "JSON"}, is_many=True)
+    assert many_coerced == [[expected, "plain"]]
+    stmt_cfg = build_postgres_statement_config()
+    type_map = stmt_cfg.parameter_config.type_coercion_map or {}
+    unwrap = type_map[TypedParameter]
+    assert unwrap(TypedParameter(raw_value, type(raw_value), semantic_name="JSONB")) == expected

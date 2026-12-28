@@ -202,12 +202,17 @@ class ChannelBus:
         """Stop streams, close notification sources, and detach active subscriber queues."""
         await self.on_shutdown()
         if self._notification_source is not None:
+            aclose_meth = getattr(self._notification_source, "aclose", None)
+            if callable(aclose_meth):
+                result = aclose_meth()
+                if inspect.isawaitable(result):
+                    await result
+                return
             close_meth = getattr(self._notification_source, "close", None)
             if callable(close_meth):
-                if inspect.iscoroutinefunction(close_meth):
-                    await close_meth()
-                else:
-                    close_meth()
+                result = close_meth()
+                if inspect.isawaitable(result):
+                    await result
 
     def close(self) -> None:
         """Synchronously stop streams and close sync notification sources."""

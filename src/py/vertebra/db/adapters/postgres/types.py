@@ -41,7 +41,16 @@ type TemporalSpecial = Literal[
     "end_of_day",
     "wire_text",
 ]
-type PostgresJsonValue = bool | int | float | str | list[PostgresJsonValue] | dict[str, PostgresJsonValue] | None
+type PostgresJsonValue = (
+    bool
+    | int
+    | float
+    | str
+    | list[PostgresJsonValue]
+    | tuple[PostgresJsonValue, ...]
+    | dict[str, PostgresJsonValue]
+    | None
+)
 
 
 class PostgresColumn(msgspec.Struct, frozen=True, gc=False):
@@ -340,7 +349,7 @@ class PgJSON(msgspec.Struct, frozen=True):
                     msg = "PgJSON float values must be finite"
                     raise ValueError(msg)
                 continue
-            if isinstance(node, list):
+            if isinstance(node, (list, tuple)):
                 node_id = id(node)
                 if node_id in ancestors:
                     msg = "PgJSON does not allow cyclic containers"

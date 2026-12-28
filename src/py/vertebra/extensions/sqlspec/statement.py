@@ -3,7 +3,7 @@
 from collections.abc import Callable, Collection, Mapping
 from copy import copy, deepcopy
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from sqlspec.core import ParameterStyle, ParameterStyleConfig, StatementConfig, build_statement_config_from_profile
 from sqlspec.core.cache import get_cache_config
@@ -14,6 +14,10 @@ if TYPE_CHECKING:
     from sqlspec.core import DriverParameterProfile
 
 __all__ = ("build_cached_statement_config", "native_statement_config")
+
+_SUPPORTS_DECLARED_JSON_COERCER: Final[bool] = hasattr(
+    ParameterStyleConfig(ParameterStyle.QMARK), "declared_json_coercer"
+)
 
 
 class _StatementTemplate(NamedTuple):
@@ -34,11 +38,18 @@ class _StatementTemplate(NamedTuple):
 
 @lru_cache(maxsize=128)
 def _profile_template(
-    dialect: str, profile: "DriverParameterProfile | Callable[[], DriverParameterProfile]", caching: bool
+    dialect: str,
+    profile: "DriverParameterProfile | Callable[[], DriverParameterProfile]",
+    caching: bool,
+    declared_json_coercer: Callable[[Any, str], Any] | None = None,
 ) -> _StatementTemplate:
     resolved = profile() if callable(profile) else profile
+    parameter_overrides: dict[str, Any] | None = None
+    if declared_json_coercer is not None and _SUPPORTS_DECLARED_JSON_COERCER:
+        parameter_overrides = {"declared_json_coercer": declared_json_coercer}
     config = build_statement_config_from_profile(
         resolved,
+        parameter_overrides=parameter_overrides,
         statement_overrides={"dialect": dialect, "enable_caching": caching},
         json_serializer=encode_json,
         json_deserializer=decode_json,
@@ -58,6 +69,7 @@ def build_cached_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
     custom_type_coercions: Mapping[type[Any], Callable[[Any], Any]] | None = None,
     output_transformer: Callable[[str, Any], tuple[str, Any]] | None = None,
+    declared_json_coercer: Callable[[Any, str], Any] | None = None,
     **extra_overrides: Any,
 ) -> StatementConfig:
     """Build an isolated SQLSpec configuration from a profile or a zero-argument profile factory."""
@@ -69,14 +81,17 @@ def build_cached_statement_config(
         and output_transformer is None
         and not extra_overrides
         and _can_cache_key(profile)
+        and _can_cache_key(declared_json_coercer)
     ):
-        return _profile_template(dialect, profile, caching).build()
+        return _profile_template(dialect, profile, caching, declared_json_coercer).build()
 
     parameters: dict[str, Any] = {}
     if custom_type_coercions is not None:
         parameters["type_coercion_map"] = custom_type_coercions
     if output_transformer is not None:
         parameters["output_transformer"] = output_transformer
+    if declared_json_coercer is not None and _SUPPORTS_DECLARED_JSON_COERCER:
+        parameters["declared_json_coercer"] = declared_json_coercer
     return build_statement_config_from_profile(
         profile() if callable(profile) else profile,
         parameter_overrides=parameters,
@@ -94,6 +109,36 @@ def _can_cache_key(key: object) -> bool:
     return True
 
 
+def _build_parameter_style_config(
+    *,
+    default_style: ParameterStyle,
+    supported_styles: Collection[ParameterStyle],
+    execution_style: ParameterStyle | None,
+    supported_execution_styles: Collection[ParameterStyle],
+    preserve_parameter_format: bool,
+    allow_mixed_parameter_styles: bool,
+    type_coercion_map: Mapping[type[Any], Callable[[Any], Any]] | None,
+    json_serializer: Callable[[Any], str],
+    json_deserializer: Callable[[str], Any],
+    declared_json_coercer: Callable[[Any, str], Any] | None,
+) -> ParameterStyleConfig:
+    extra_kwargs: dict[str, Any] = {}
+    if declared_json_coercer is not None and _SUPPORTS_DECLARED_JSON_COERCER:
+        extra_kwargs["declared_json_coercer"] = declared_json_coercer
+    return ParameterStyleConfig(
+        default_parameter_style=default_style,
+        supported_parameter_styles=supported_styles,
+        default_execution_parameter_style=execution_style,
+        supported_execution_parameter_styles=supported_execution_styles,
+        preserve_parameter_format=preserve_parameter_format,
+        allow_mixed_parameter_styles=allow_mixed_parameter_styles,
+        type_coercion_map=type_coercion_map,
+        json_serializer=json_serializer,
+        json_deserializer=json_deserializer,
+        **extra_kwargs,
+    )
+
+
 @lru_cache(maxsize=128)
 def _native_template(
     dialect: str,
@@ -105,20 +150,22 @@ def _native_template(
     mixed: bool,
     coercions: tuple[tuple[type[Any], Callable[[Any], Any]], ...],
     caching: bool,
+    declared_json_coercer: Callable[[Any, str], Any] | None = None,
 ) -> _StatementTemplate:
     return _StatementTemplate(
         dialect,
         caching,
-        ParameterStyleConfig(
-            default_parameter_style=default_style,
-            supported_parameter_styles=inputs,
-            default_execution_parameter_style=execution_style,
-            supported_execution_parameter_styles=outputs,
+        _build_parameter_style_config(
+            default_style=default_style,
+            supported_styles=inputs,
+            execution_style=execution_style,
+            supported_execution_styles=outputs,
             preserve_parameter_format=preserve,
             allow_mixed_parameter_styles=mixed,
             type_coercion_map=dict(coercions),
             json_serializer=encode_json,
             json_deserializer=decode_json,
+            declared_json_coercer=declared_json_coercer,
         ),
     )
 
@@ -134,6 +181,7 @@ def native_statement_config(
     allow_mixed_parameter_styles: bool = False,
     type_coercion_map: Mapping[type[Any], Callable[[Any], Any]] | None = None,
     enable_caching: bool | None = None,
+    declared_json_coercer: Callable[[Any, str], Any] | None = None,
     **overrides: Any,
 ) -> StatementConfig:
     """Build an isolated configuration for a native adapter's bind syntax."""
@@ -149,7 +197,7 @@ def native_statement_config(
         supported_execution_styles = tuple(ParameterStyle) if parameter_style is None else (parameter_style,)
 
     coercions = tuple(type_coercion_map.items()) if type_coercion_map else ()
-    if not overrides and _can_cache_key(coercions):
+    if not overrides and _can_cache_key(coercions) and _can_cache_key(declared_json_coercer):
         template_fn: Callable[..., _StatementTemplate] = _native_template
         return template_fn(
             dialect,
@@ -161,17 +209,19 @@ def native_statement_config(
             allow_mixed_parameter_styles,
             coercions,
             caching,
+            declared_json_coercer,
         ).build()
     if "parameter_config" not in overrides:
-        overrides["parameter_config"] = ParameterStyleConfig(
-            default_parameter_style=default_style,
-            supported_parameter_styles=supported_styles,
-            default_execution_parameter_style=parameter_style,
-            supported_execution_parameter_styles=supported_execution_styles,
+        overrides["parameter_config"] = _build_parameter_style_config(
+            default_style=default_style,
+            supported_styles=supported_styles,
+            execution_style=parameter_style,
+            supported_execution_styles=supported_execution_styles,
             preserve_parameter_format=preserve_parameter_format,
             allow_mixed_parameter_styles=allow_mixed_parameter_styles,
             type_coercion_map=type_coercion_map,
             json_serializer=overrides.pop("json_serializer", encode_json),
             json_deserializer=overrides.pop("json_deserializer", decode_json),
+            declared_json_coercer=declared_json_coercer,
         )
     return StatementConfig(dialect=dialect, enable_caching=caching, **overrides)

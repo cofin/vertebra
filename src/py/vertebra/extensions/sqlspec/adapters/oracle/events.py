@@ -6,6 +6,7 @@ import inspect
 import math
 import time
 import uuid
+import weakref
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
@@ -140,7 +141,10 @@ class OracleEventQueueStore(AdapterEventQueueStore["OracleSyncConfig | OracleAsy
         ):
             return None
         cache = getattr(self._config, "_oracle_version_cache", None)
-        if cache is None or cache.resolved:
+        if cache is None:
+            return None
+        resolved = cache.snapshot()[0] if callable(getattr(cache, "snapshot", None)) else cache.resolved
+        if resolved:
             return None
         get_version: Any = getattr(getattr(driver, "data_dictionary", None), "get_version", None)
         return (cache, get_version) if callable(get_version) else None
@@ -152,8 +156,13 @@ class OracleEventQueueStore(AdapterEventQueueStore["OracleSyncConfig | OracleAsy
     def _storage_mode(self) -> str:
         override = self.settings.get("json_storage")
         cache = getattr(self._config, "_oracle_version_cache", None)
-        if cache is not None and cache.resolved and override is None:
-            return oracle_resolve_json_storage_mode(cache.version, compatible_major=cache.compatible_major)
+        if cache is not None and override is None:
+            if callable(getattr(cache, "snapshot", None)):
+                resolved, version, compatible_major, _ = cache.snapshot()
+            else:
+                resolved, version, compatible_major = cache.resolved, cache.version, cache.compatible_major
+            if resolved:
+                return oracle_resolve_json_storage_mode(version, compatible_major=compatible_major)
         return oracle_resolve_json_storage_mode(None, override=override)
 
     def _column_types(self) -> tuple[str, str, str]:
@@ -215,18 +224,18 @@ class OracleEventQueueStore(AdapterEventQueueStore["OracleSyncConfig | OracleAsy
             return ()
 
         cache = getattr(config, "_oracle_version_cache", None)
-        if (
-            cache is not None
-            and cache.resolved
-            and cache.version is not None
-            and cache.version.major < _ORACLE_JSON_QUEUE_MIN_MAJOR
-        ):
-            msg = (
-                f"Oracle events backend '{backend_name}' requires Oracle 21c or newer for JSON payload queues "
-                f"(detected major version {cache.version.major}); upgrade to Oracle 21c+ or use "
-                'migration_mode="versioned".'
-            )
-            raise MigrationError(msg)
+        if cache is not None:
+            if callable(getattr(cache, "snapshot", None)):
+                resolved, version, _, _ = cache.snapshot()
+            else:
+                resolved, version = cache.resolved, cache.version
+            if resolved and version is not None and version.major < _ORACLE_JSON_QUEUE_MIN_MAJOR:
+                msg = (
+                    f"Oracle events backend '{backend_name}' requires Oracle 21c or newer for JSON payload queues "
+                    f"(detected major version {version.major}); upgrade to Oracle 21c+ or use "
+                    'migration_mode="versioned".'
+                )
+                raise MigrationError(msg)
 
         raw_template = settings.get("aq_queue", _DEFAULT_AQ_QUEUE)
         if raw_template is None:
@@ -470,6 +479,12 @@ class _OracleEventsBackendBase:
             "WHERE event_id = :event_id AND status = 'pending'"
         )
 
+    def _is_closed(self) -> bool:
+        return self._closed
+
+    def _current_source(self) -> Any:
+        return self._source
+
     def _extract_notify_item(self, event: Any) -> tuple[str, Any]:
         return (normalize_event_channel_name(event.channel) if event.channel else ""), event
 
@@ -540,6 +555,16 @@ class OracleSyncEventsBackend(_OracleEventsBackendBase, _SyncNotifyPumpMixin, Sy
         """Initialize the synchronous Oracle AQ event backend."""
         self._init_oracle_backend(config, source=source, queue=queue, aq_session=aq_session)
         self._init_sync_pump()
+        register_hook = getattr(config, "register_pool_destroy_hook", None)
+        if callable(register_hook):
+            backend_ref = weakref.ref(self)
+
+            def _shutdown_on_pool_close() -> None:
+                instance = backend_ref()
+                if instance is not None:
+                    instance.shutdown()
+
+            register_hook(_shutdown_on_pool_close)
 
     def publish(self, channel: str, payload: dict[str, Any], metadata: dict[str, Any] | None = None) -> str:
         """Enqueue an event message onto Oracle AQ or durable event queue storage."""
@@ -558,32 +583,46 @@ class OracleSyncEventsBackend(_OracleEventsBackendBase, _SyncNotifyPumpMixin, Sy
 
     def dequeue(self, channel: str, poll_interval: float) -> EventMessage | None:
         """Dequeue the next Oracle AQ event or pending queue row for `channel`."""
-        if self._closed:
-            return None
-        norm_channel = normalize_event_channel_name(channel)
-        if self._source is not None:
-            if norm_channel not in self._subscribed:
-                self._source.subscribe([norm_channel])
-                self._subscribed.add(norm_channel)
-            raw_ev = self._pop_or_wait_sync_pump(self._source, norm_channel, poll_interval)
+        with self._cond:
+            if self._is_closed():
+                return None
+            source = self._source
+            norm_channel = normalize_event_channel_name(channel)
+            need_subscribe = source is not None and norm_channel not in self._subscribed
+        if source is not None:
+            if need_subscribe:
+                source.subscribe([norm_channel])
+                with self._cond:
+                    if self._is_closed():
+                        return None
+                    self._subscribed.add(norm_channel)
+            raw_ev = self._pop_or_wait_sync_pump(source, norm_channel, poll_interval)
             if raw_ev is None:
                 return None
             msg = _decode_aq_event(raw_ev.channel or norm_channel, raw_ev.payload)
         else:
             deadline = time.monotonic() + max(0.0, float(poll_interval))
             claimed: tuple[Any, str] | None = None
-            while not self._closed:
+            while True:
+                with self._cond:
+                    if self._is_closed():
+                        break
                 claimed = self._claim_table_row_sync(norm_channel)
                 if claimed is not None or poll_interval <= 0:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                time.sleep(min(0.05, remaining))
+                with self._cond:
+                    if self._is_closed():
+                        break
+                    self._cond.wait(timeout=min(0.05, remaining))
             if claimed is None:
                 return None
             msg = _row_to_oracle_event_message(claimed[0], claimed[1], norm_channel)
         with self._cond:
+            if self._is_closed():
+                return None
             self._unacked[msg.event_id] = (norm_channel, msg)
         return msg
 
@@ -648,16 +687,29 @@ class OracleSyncEventsBackend(_OracleEventsBackendBase, _SyncNotifyPumpMixin, Sy
                 self._unacked.clear()
 
     def _ensure_source(self) -> SyncOracleNotificationSource:
-        if self._source is not None:
-            return cast("SyncOracleNotificationSource", self._source)
+        with self._cond:
+            if self._source is not None:
+                return cast("SyncOracleNotificationSource", self._source)
         provide_conn = getattr(self._config, "provide_connection_instance", None)
         native_driver: Any = (
             provide_conn() if callable(provide_conn) else self._config._driver_cls(self._config.driver_config)
         )
-        source = SyncOracleNotificationSource(native_driver)
-        self._source = source
-        self._owns_source = True
-        return source
+        candidate = SyncOracleNotificationSource(native_driver)
+        close_candidate = False
+        with self._cond:
+            if self._is_closed():
+                close_candidate = True
+                active = candidate
+            elif (existing := self._current_source()) is not None:
+                close_candidate = True
+                active = cast("SyncOracleNotificationSource", existing)
+            else:
+                self._source = candidate
+                self._owns_source = True
+                active = candidate
+        if close_candidate:
+            candidate.close()
+        return active
 
     def _claim_table_row_sync(self, norm_channel: str) -> tuple[Any, str] | None:
         with self._config.provide_session() as driver:
@@ -690,6 +742,16 @@ class OracleAsyncEventsBackend(_OracleEventsBackendBase, _AsyncNotifyPumpMixin, 
         """Initialize the asynchronous Oracle AQ event backend."""
         self._init_oracle_backend(config, source=source, queue=queue, aq_session=aq_session)
         self._init_async_pump()
+        register_hook = getattr(config, "register_pool_destroy_hook", None)
+        if callable(register_hook):
+            backend_ref = weakref.ref(self)
+
+            async def _shutdown_on_pool_close() -> None:
+                instance = backend_ref()
+                if instance is not None:
+                    await instance.shutdown()
+
+            register_hook(_shutdown_on_pool_close)
 
     async def publish(self, channel: str, payload: dict[str, Any], metadata: dict[str, Any] | None = None) -> str:
         """Asynchronously publish an event onto Oracle AQ or durable queue storage."""

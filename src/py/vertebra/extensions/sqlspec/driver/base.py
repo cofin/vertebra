@@ -476,9 +476,13 @@ class BaseSyncDriver(SyncProjection):
         if isinstance(statement, SQL) and filters:
             config = statement_config or self.statement_config
             base_statement = self.prepare_statement(statement, filters, statement_config=config, kwargs=kwargs)
+            declared = getattr(base_statement, "declared_parameters", None)
+            sql_kwargs: dict[str, Any] = {"statement_config": config}
+            if declared:
+                sql_kwargs["declared_parameters"] = declared
             filtered_statement = SQL(
                 base_statement.raw_expression or base_statement.raw_sql,
-                statement_config=config,
+                **sql_kwargs,
             )
             return super().execute_many(
                 filtered_statement,
@@ -1165,6 +1169,9 @@ class BaseSyncDriver(SyncProjection):
         _ = (sql, statement_config)
         if connection is _CLOSED_CONNECTION:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
+        processed_state = getattr(cached, "processed_state", None)
+        if getattr(cached, "declared_parameters", None) or getattr(processed_state, "parameter_casts", None):
+            return None
         execute_many_fn = state[4] if connection is state[5] else getattr(connection, "execute_many", None)
         if not callable(execute_many_fn):
             return None
@@ -1441,9 +1448,13 @@ class BaseAsyncDriver(AsyncProjection):
         if isinstance(statement, SQL) and filters:
             config = statement_config or self.statement_config
             base_statement = self.prepare_statement(statement, filters, statement_config=config, kwargs=kwargs)
+            declared = getattr(base_statement, "declared_parameters", None)
+            sql_kwargs: dict[str, Any] = {"statement_config": config}
+            if declared:
+                sql_kwargs["declared_parameters"] = declared
             filtered_statement = SQL(
                 base_statement.raw_expression or base_statement.raw_sql,
-                statement_config=config,
+                **sql_kwargs,
             )
             return await super().execute_many(
                 filtered_statement,
@@ -2004,6 +2015,9 @@ class BaseAsyncDriver(AsyncProjection):
         _ = (sql, statement_config)
         if connection is _CLOSED_CONNECTION:
             raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
+        processed_state = getattr(cached, "processed_state", None)
+        if getattr(cached, "declared_parameters", None) or getattr(processed_state, "parameter_casts", None):
+            return None
         execute_many_fn = state[4] if connection is state[5] else getattr(connection, "execute_many", None)
         if not callable(execute_many_fn):
             return None

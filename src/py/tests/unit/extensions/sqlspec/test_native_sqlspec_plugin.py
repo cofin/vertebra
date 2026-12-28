@@ -5,7 +5,9 @@ import logging
 import sqlite3
 import subprocess
 import sys
+import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -34,7 +36,7 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteSyncConfig,
     SQLiteSyncDriver,
 )
-from vertebra.extensions.sqlspec.native import SQLSpecPlugin
+from vertebra.extensions.sqlspec.native import SQLSpecPlugin, _resolve_concrete_type
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, create_sqlspec_plugin
 from vertebra.framework.app import Vertebra
 from vertebra.framework.config import AppConfig
@@ -1706,7 +1708,7 @@ from vertebra.extensions.sqlspec import (
     SQLSpecPlugin as PkgSQLSpecPlugin,
     create_sqlspec_plugin as pkg_create_sqlspec_plugin,
 )
-from vertebra.extensions.sqlspec.native import SQLSpecPlugin
+from vertebra.extensions.sqlspec.native import SQLSpecPlugin, _resolve_concrete_type
 from vertebra.extensions.sqlspec.plugin import create_sqlspec_plugin
 
 assert PkgSQLSpecPlugin is SQLSpecPlugin
@@ -2776,3 +2778,64 @@ async def test_routing_middleware_multi_bind_isolation(tmp_path: "Path") -> None
             "default_pinned": True,
         }
         assert inspect_resp.get_headers("set-cookie") == []
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expected"),
+    [
+        (None, None),
+        (type(None), None),
+        (Any, None),
+        (object, None),
+        (int | str, None),
+        (int | None, None),
+        (SQLiteAsyncDriver, SQLiteAsyncDriver),
+    ],
+)
+def test_resolve_concrete_type_rejects_non_concrete_annotations(
+    candidate: Any,
+    expected: type[Any] | None,
+) -> None:
+    """Verify None, NoneType, Any, object, and unions do not bind concrete DI config types."""
+    cfg = types.SimpleNamespace(driver_type=candidate)
+    assert _resolve_concrete_type(cfg, "driver_type") is expected
+
+
+def test_resolve_config_paths_serializes_sys_path_mutations(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify concurrent _resolve_config_paths calls serialize sys.path add/remove via _SYS_PATH_LOCK."""
+    monkeypatch.chdir(tmp_path)
+    cwd = str(tmp_path)
+    while cwd in sys.path:
+        sys.path.remove(cwd)
+
+    active = 0
+    max_active = 0
+    state_lock = threading.Lock()
+    barrier = threading.Barrier(4)
+
+    def fake_resolve(path: str) -> object:
+        nonlocal active, max_active
+        assert cwd in sys.path
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+        threading.Event().wait(0.02)
+        assert cwd in sys.path
+        with state_lock:
+            active -= 1
+        return {"path": path}
+
+    monkeypatch.setattr(cli_sqlspec, "resolve_config_sync", fake_resolve)
+
+    def worker(idx: int) -> None:
+        barrier.wait(timeout=5)
+        result = cli_sqlspec._resolve_config_paths(f"cfg_{idx}:config")
+        assert result == [{"path": f"cfg_{idx}:config"}]
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(worker, idx) for idx in range(4)]
+        for future in futures:
+            future.result(timeout=5)
+
+    assert max_active == 1
+    assert cwd not in sys.path

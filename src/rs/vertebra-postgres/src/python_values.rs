@@ -345,6 +345,10 @@ pub fn extract_pg_value(
     }
 
     if obj.is_instance_of::<PyBool>() {
+        if target == Some(JSON_OID) || target == Some(JSONB_OID) {
+            let json_bytes = encode_python_json(py, obj, types)?;
+            return Ok(PgValue::Json(json_bytes));
+        }
         if let Some(oid) = target
             && oid != BOOL_OID
         {
@@ -359,10 +363,18 @@ pub fn extract_pg_value(
     }
 
     if obj.is_instance_of::<PyInt>() {
+        if target == Some(JSON_OID) || target == Some(JSONB_OID) {
+            let json_bytes = encode_python_json(py, obj, types)?;
+            return Ok(PgValue::Json(json_bytes));
+        }
         return extract_py_int(obj, target);
     }
 
     if obj.is_instance_of::<PyFloat>() {
+        if target == Some(JSON_OID) || target == Some(JSONB_OID) {
+            let json_bytes = encode_python_json(py, obj, types)?;
+            return Ok(PgValue::Json(json_bytes));
+        }
         let v = obj
             .extract::<f64>()
             .map_err(|e| PostgresError::Data(e.to_string()))?;
@@ -1031,6 +1043,12 @@ fn validate_json_bound(
     }
     if let Ok(list) = node.cast::<PyList>() {
         for item in list.iter() {
+            validate_json_bound(py, &item, types, depth + 1)?;
+        }
+        return Ok(());
+    }
+    if let Ok(tuple) = node.cast::<PyTuple>() {
+        for item in tuple.iter() {
             validate_json_bound(py, &item, types, depth + 1)?;
         }
         return Ok(());
@@ -1750,4 +1768,48 @@ pub fn extract_pipeline_operations(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyTuple};
+
+    #[test]
+    fn jsonb_target_accepts_scalars_empty_list_and_nested_tuples() {
+        Python::initialize();
+        Python::attach(|py| {
+            let py_bool = PyBool::new(py, true);
+            assert_eq!(
+                extract_pg_value(py, py_bool.as_any(), Some(JSONB_OID)).unwrap(),
+                PgValue::Json(b"true".to_vec())
+            );
+
+            let py_int = PyInt::new(py, 42);
+            assert_eq!(
+                extract_pg_value(py, py_int.as_any(), Some(JSONB_OID)).unwrap(),
+                PgValue::Json(b"42".to_vec())
+            );
+
+            let py_float = PyFloat::new(py, 3.5);
+            assert_eq!(
+                extract_pg_value(py, py_float.as_any(), Some(JSON_OID)).unwrap(),
+                PgValue::Json(b"3.5".to_vec())
+            );
+
+            let empty_list = PyList::empty(py);
+            assert_eq!(
+                extract_pg_value(py, empty_list.as_any(), Some(JSONB_OID)).unwrap(),
+                PgValue::Json(b"[]".to_vec())
+            );
+
+            let nested_tuple = PyTuple::new(py, [1_i64, 2_i64]).unwrap();
+            let outer_dict = PyDict::new(py);
+            outer_dict.set_item("pair", nested_tuple).unwrap();
+            assert_eq!(
+                extract_pg_value(py, outer_dict.as_any(), Some(JSONB_OID)).unwrap(),
+                PgValue::Json(br#"{"pair":[1,2]}"#.to_vec())
+            );
+        });
+    }
 }

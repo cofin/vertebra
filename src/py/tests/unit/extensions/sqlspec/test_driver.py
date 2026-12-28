@@ -1565,3 +1565,49 @@ def test_statement_config_cache_concurrent_returns_isolated_configs() -> None:
     assert len({id(cfg) for cfg in native_cfgs}) == workers
     assert all(cfg.dialect == "sqlite" for cfg in profile_cfgs)
     assert all(cfg.dialect == "sqlite" for cfg in native_cfgs)
+
+
+async def test_execute_many_cached_bypass_when_declared_parameters_or_casts_exist(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Cached execute_many falls back when declared parameters or parameter casts require full binding."""
+    cached_with_casts = type(
+        "_Cached",
+        (),
+        {
+            "compiled_sql": "INSERT INTO t VALUES ($1::jsonb)",
+            "operation_type": "INSERT",
+            "declared_parameters": (),
+            "processed_state": type("_State", (), {"parameter_casts": {1: "JSONB"}})(),
+        },
+    )()
+    cached_with_declared = type(
+        "_CachedDecl",
+        (),
+        {
+            "compiled_sql": "INSERT INTO t VALUES ($1)",
+            "operation_type": "INSERT",
+            "declared_parameters": (("payload", "jsonb"),),
+            "processed_state": type("_State", (), {"parameter_casts": {}})(),
+        },
+    )()
+    conn = RecordingAsyncNativeDriver() if mode == "async" else RecordingSyncNativeDriver()
+    state = (
+        conn.execute_with_description,
+        conn.execute_dml,
+        lambda _exc: None,
+        False,
+        conn.execute_many,
+        conn,
+    )
+    stmt_cfg = native_statement_config("postgres", ParameterStyle.NUMERIC)
+    for cached in (cached_with_casts, cached_with_declared):
+        if mode == "async":
+            res = await BaseAsyncDriver._run_cached_execute_many(
+                conn, cached.compiled_sql, [([],)], cast("Any", cached), stmt_cfg, cast("Any", state)
+            )
+        else:
+            res = BaseSyncDriver._run_cached_execute_many(
+                conn, cached.compiled_sql, [([],)], cast("Any", cached), stmt_cfg, cast("Any", state)
+            )
+        assert res is None

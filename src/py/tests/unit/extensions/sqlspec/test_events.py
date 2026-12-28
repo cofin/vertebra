@@ -22,7 +22,11 @@ from sqlspec.extensions.events import (
 )
 
 from tests._support import enter_context, settle
+from vertebra._vertebra import InterfaceError
+from vertebra.db.adapters.oracle.notify import AsyncOracleNotificationSource
+from vertebra.db.adapters.postgres.notify import AsyncPostgresNotificationSource
 from vertebra.db.cdc import CDCConfig, ChangeFeed
+from vertebra.db.driver import AsyncDatabaseDriver
 from vertebra.db.driver.capabilities import NotificationEvent
 from vertebra.extensions.sqlspec import events as events_module
 from vertebra.extensions.sqlspec.adapters.oracle import (
@@ -32,6 +36,7 @@ from vertebra.extensions.sqlspec.adapters.oracle import (
     OracleSyncEventsBackend,
 )
 from vertebra.extensions.sqlspec.adapters.oracle import events as oracle_events
+from vertebra.extensions.sqlspec.adapters.oracle.core import OracleVersionCache
 from vertebra.extensions.sqlspec.adapters.postgres import (
     PostgresAsyncConfig,
     PostgresAsyncEventsBackend,
@@ -39,6 +44,7 @@ from vertebra.extensions.sqlspec.adapters.postgres import (
 from vertebra.extensions.sqlspec.adapters.postgres import events as pg_events_mod
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteEventQueueStore, SQLiteSyncConfig
 from vertebra.extensions.sqlspec.events import ChangeFeedAsyncEventsBackend, ChangeFeedSyncEventsBackend
+from vertebra.server.channels import ChannelBus
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json
@@ -1267,3 +1273,142 @@ def test_sync_notify_pump_orphan_after_join_timeout_does_not_corrupt_restarted_p
         release_first.set()
         release_second.set()
         host._join_and_clear_sync_pump()
+
+
+async def test_notify_pump_mixins_do_not_restart_when_closed() -> None:
+    """Sync and async notify pump mixins refuse to spawn a new pump after _closed is set."""
+
+    class _SyncHost(events_module._SyncNotifyPumpMixin):
+        def __init__(self) -> None:
+            self._init_sync_pump()
+            self._closed = True
+
+    class _AsyncHost(events_module._AsyncNotifyPumpMixin):
+        def __init__(self) -> None:
+            self._init_async_pump()
+            self._closed = True
+
+    class _ForbiddenSource:
+        def listen(self) -> Any:
+            raise AssertionError("listen must not run on closed pump")
+
+    sync_host = _SyncHost()
+    assert sync_host._pop_or_wait_sync_pump(_ForbiddenSource(), "orders", 0.0) is None
+    assert sync_host._pump_thread is None
+
+    async_host = _AsyncHost()
+    assert await async_host._pop_or_wait_async_pump(_ForbiddenSource(), "orders", 0.0) is None
+    assert async_host._pump_task is None
+
+
+async def test_channel_bus_aclose_awaits_async_notification_source_aclose() -> None:
+    """ChannelBus.aclose invokes aclose() on async notification sources that do not define close()."""
+    closed = False
+
+    class _AsyncOnlyNotifySource:
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed = True
+
+    bus = ChannelBus(notification_source=cast("Any", _AsyncOnlyNotifySource()))
+    await bus.aclose()
+    assert closed is True
+
+
+async def test_adapter_pool_destroy_hooks_and_oracle_version_cache_snapshot(mode: Literal["sync", "async"]) -> None:
+    """Sync and async adapter configs run registered pool destroy hooks before closing the pool."""
+    events_log: list[str] = []
+
+    class _FakeConn:
+        def close(self) -> Any:
+            events_log.append("pool_close")
+            if mode == "async":
+
+                async def _done() -> None:
+                    return None
+
+                return _done()
+            return None
+
+    cfg_cls: type[Any] = SQLiteAsyncConfig if mode == "async" else SQLiteSyncConfig
+    cfg = cfg_cls(database=":memory:", share_pool=False)
+    cfg.connection_instance = _FakeConn()
+    if mode == "async":
+
+        async def _hook() -> None:
+            events_log.append("hook")
+
+        cfg.register_pool_destroy_hook(_hook)
+    else:
+        cfg.register_pool_destroy_hook(lambda: events_log.append("hook"))
+
+    await settle(mode, cfg.close_pool())
+    assert events_log == ["hook", "pool_close"]
+
+    cache = OracleVersionCache()
+    assert cache.snapshot() == (False, None, None, False)
+    cache.set(SimpleNamespace(major=23), compatible_major=23, is_autonomous=True)
+    resolved, version, compat, autonomous = cache.snapshot()
+    assert (resolved, getattr(version, "major", None), compat, autonomous) == (True, 23, 23, True)
+
+
+async def test_oracle_and_postgres_notify_close_races_and_reopen() -> None:
+    """Oracle notify closes listeners opened during close; Postgres notify reopens a closed listener."""
+    oracle_listener_closed = False
+
+    class _OracleListener:
+        is_closed = False
+
+        async def close(self) -> None:
+            nonlocal oracle_listener_closed
+            oracle_listener_closed = True
+
+    class _FakeAsyncOracleDriver:
+        def __init__(self, source_holder: list[AsyncOracleNotificationSource]) -> None:
+            self._holder = source_holder
+            self.client = self
+
+        async def open_listener(self, **_kwargs: Any) -> _OracleListener:
+            await self._holder[0].aclose()
+            return _OracleListener()
+
+    holder: list[AsyncOracleNotificationSource] = []
+
+    class _TypedOracleDriver(_FakeAsyncOracleDriver, AsyncDatabaseDriver):
+        pass
+
+    oracle_src = AsyncOracleNotificationSource(cast("Any", _TypedOracleDriver(holder)))
+    holder.append(oracle_src)
+    with pytest.raises(InterfaceError, match="closed while opening"):
+        await oracle_src._get_or_open_listener("Q_TEST", None)
+    assert oracle_listener_closed is True
+
+    reopened: list[tuple[str, ...]] = []
+
+    class _FakePgListener:
+        def __init__(self, *, closed: bool) -> None:
+            self.closed = closed
+            self.subscribed: list[tuple[str, ...]] = []
+
+        async def subscribe(self, channels: Sequence[str]) -> None:
+            if self.closed:
+                raise AssertionError("subscribe must not be called on a closed listener")
+            self.subscribed.append(tuple(channels))
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    class _FakePgDriver:
+        config = SimpleNamespace(derive_direct_config=lambda: SimpleNamespace(pooler_mode="direct", pgbouncer=False))
+
+        async def _open_notification_listener(self, channels: Sequence[str], **_kwargs: Any) -> _FakePgListener:
+            reopened.append(tuple(channels))
+            return _FakePgListener(closed=False)
+
+    pg_src = AsyncPostgresNotificationSource(cast("Any", _FakePgDriver()))
+    pg_src._listener = cast("Any", _FakePgListener(closed=True))
+    pg_src._listening = True
+    pg_src._ready_event.set()
+    await pg_src.subscribe(["orders"])
+    assert reopened == [("orders",)]
+    assert pg_src._listener is not None and not pg_src._listener.closed

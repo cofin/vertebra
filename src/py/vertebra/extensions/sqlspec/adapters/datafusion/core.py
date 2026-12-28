@@ -103,17 +103,31 @@ def driver_profile() -> DriverParameterProfile:
     )
 
 
+def _coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Serialize non-string declared JSON and JSONB values for DataFusion parameter binding."""
+    _ = declared_type
+    if value is None or isinstance(value, str):
+        return value
+    return encode_json(value)
+
+
 def build_statement_config(
     *,
     json_serializer: Callable[[Any], str] | None = None,
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Construct an isolated DataFusion `StatementConfig` targeting SQLGlot dialect `'postgres'`."""
+    coercer = (
+        _coerce_declared_json
+        if json_serializer is None
+        else lambda value, _declared_type: value if value is None or isinstance(value, str) else json_serializer(value)
+    )
     return build_cached_statement_config(
         "postgres",
         driver_profile,
         json_serializer=json_serializer,
         json_deserializer=json_deserializer,
+        declared_json_coercer=coercer,
     )
 
 
