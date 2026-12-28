@@ -526,13 +526,7 @@ pub(crate) mod closed_streams {
         }
     }
 
-    /// Stop tracking `request_id` and drop any stored waiters/callbacks safely under the GIL if needed.
-    pub(crate) fn forget_stream(request_id: u64) {
-        let removed = {
-            let mut st = state_lock();
-            st.early_closed.remove(&request_id);
-            st.entries.remove(&request_id)
-        };
+    fn drop_entry_detached(removed: Option<FlowEntry>) {
         if let Some(entry) = removed
             && (!entry.waiters.is_empty() || !entry.disconnect_cbs.is_empty())
         {
@@ -540,6 +534,27 @@ pub(crate) mod closed_streams {
                 drop(entry);
             });
         }
+    }
+
+    /// Stop tracking `request_id` and drop any stored waiters/callbacks safely under the GIL if needed.
+    pub(crate) fn forget_stream(request_id: u64) {
+        let removed = {
+            let mut st = state_lock();
+            st.early_closed.remove(&request_id);
+            st.entries.remove(&request_id)
+        };
+        drop_entry_detached(removed);
+    }
+
+    /// Drop any live flow-control entry for `request_id` while keeping its closed tombstone.
+    pub(crate) fn forget_entry_keeping_closed(request_id: u64) {
+        let removed = {
+            let mut st = state_lock();
+            let entry = st.entries.remove(&request_id);
+            st.record_early_closed(request_id);
+            entry
+        };
+        drop_entry_detached(removed);
     }
 
     /// Stop tracking `request_id` while already holding `py`.
@@ -630,6 +645,31 @@ pub(crate) mod closed_streams {
                 assert!(!state_lock().entries.contains_key(&request_id));
                 forget_stream_with_py(py, request_id);
             });
+
+            {
+                let mut st = state_lock();
+                st.entries.insert(
+                    request_id,
+                    FlowEntry {
+                        credits: 0,
+                        closed: true,
+                        waiters: Vec::new(),
+                        disconnect_cbs: Vec::new(),
+                    },
+                );
+            }
+            forget_entry_keeping_closed(request_id);
+            {
+                let st = state_lock();
+                assert!(!st.entries.contains_key(&request_id));
+                assert!(st.early_closed.contains(&request_id));
+            }
+            assert_eq!(
+                try_consume_credit_inline(request_id, true),
+                InlineCreditOutcome::Closed
+            );
+            assert!(!state_lock().entries.contains_key(&request_id));
+            forget_stream(request_id);
         }
     }
 }
@@ -901,7 +941,7 @@ fn submit_shm_stream_frames_on_transport(
                     && !chunk_body.is_empty()
                     && !closed_streams::consume_credit_blocking(request_id)
                 {
-                    closed_streams::forget_stream(request_id);
+                    closed_streams::forget_entry_keeping_closed(request_id);
                     aborted_closed = true;
                     return Ok(());
                 }
