@@ -12,6 +12,7 @@ from typing import Any, Literal, cast
 from unittest.mock import Mock
 
 import pytest
+from sqlspec.data_dictionary import VersionInfo
 from sqlspec.exceptions import EventChannelError, MigrationError
 from sqlspec.extensions.events import (
     MAX_NOTIFY_BYTES,
@@ -1347,7 +1348,7 @@ async def test_adapter_pool_destroy_hooks_and_oracle_version_cache_snapshot(mode
 
     cache = OracleVersionCache()
     assert cache.snapshot() == (False, None, None, False)
-    cache.set(SimpleNamespace(major=23), compatible_major=23, is_autonomous=True)
+    cache.set(VersionInfo(23, 0, 0), compatible_major=23, is_autonomous=True)
     resolved, version, compat, autonomous = cache.snapshot()
     assert (resolved, getattr(version, "major", None), compat, autonomous) == (True, 23, 23, True)
 
@@ -1374,7 +1375,7 @@ async def test_oracle_and_postgres_notify_close_races_and_reopen() -> None:
 
     holder: list[AsyncOracleNotificationSource] = []
 
-    class _TypedOracleDriver(_FakeAsyncOracleDriver, AsyncDatabaseDriver):
+    class _TypedOracleDriver(_FakeAsyncOracleDriver, AsyncDatabaseDriver[Any]):
         pass
 
     oracle_src = AsyncOracleNotificationSource(cast("Any", _TypedOracleDriver(holder)))

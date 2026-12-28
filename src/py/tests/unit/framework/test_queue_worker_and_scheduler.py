@@ -2306,11 +2306,11 @@ async def test_queue_failure_logging_exc_info_and_error_sanitizer(
         rec = records[0]
         if case == "retry_default":
             assert rec.levelno == logging.WARNING
-            assert rec.exc_info is not None and rec.exc_info[0] is RuntimeError
+            assert isinstance(rec.exc_info, tuple) and rec.exc_info[0] is RuntimeError
             assert getattr(rec, "queue_task_id", None) == env.task_id
         elif case == "dlq_default":
             assert rec.levelno == logging.ERROR
-            assert rec.exc_info is not None and rec.exc_info[0] is RuntimeError
+            assert isinstance(rec.exc_info, tuple) and rec.exc_info[0] is RuntimeError
             assert getattr(rec, "queue_task_dead_lettered", False) is True
         elif case == "non_retryable":
             assert rec.levelno == logging.ERROR
