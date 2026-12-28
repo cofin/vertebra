@@ -36,6 +36,7 @@ from vertebra.server.dispatch.batch import (
     get_worker_executor,
     shutdown_worker_executor,
 )
+from vertebra.server.gil_audit import GilAuditReport
 from vertebra.server.loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool, LoopBackend
 from vertebra.server.mounts.middleware import MiddlewareMountRunner
 from vertebra.server.mounts.spec import _AsgiMountRunner, _instantiate_mount_runners
@@ -2034,6 +2035,7 @@ def test_worker_explicit_loop_shards_beats_env(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("VERTEBRA_LOOP_SHARDS", "2")
     monkeypatch.setattr(server_worker_module.runtime, "init_transport", lambda **_kwargs: None)
     monkeypatch.setattr(server_worker_module.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(GilAuditReport, "audit", classmethod(lambda _cls, **_kwargs: GilAuditReport()))
     w = Worker({}, loop_shards=4)
     rt = server_worker_module.runtime.setup_worker_runtime(w)
     try:
@@ -2047,6 +2049,7 @@ def test_worker_none_loop_shards_uses_env(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("VERTEBRA_LOOP_SHARDS", "3")
     monkeypatch.setattr(server_worker_module.runtime, "init_transport", lambda **_kwargs: None)
     monkeypatch.setattr(server_worker_module.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(GilAuditReport, "audit", classmethod(lambda _cls, **_kwargs: GilAuditReport()))
     w = Worker({}, loop_shards=None)
     rt = server_worker_module.runtime.setup_worker_runtime(w)
     try:
