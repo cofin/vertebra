@@ -318,15 +318,20 @@ pub fn cell_to_py(py: Python<'_>, cell: &MssqlCellValue) -> PyResult<Py<PyAny>> 
 
 /// Convert an [`MssqlQueryResult`] into a Python `list[dict[str, Any]]`.
 pub fn rows_to_py_dicts(py: Python<'_>, res: &MssqlQueryResult) -> PyResult<Py<PyAny>> {
-    let list = PyList::empty(py);
+    let keys: Vec<Bound<'_, pyo3::types::PyString>> = res
+        .columns
+        .iter()
+        .map(|col| pyo3::types::PyString::new(py, &col.name))
+        .collect();
+    let mut dicts = Vec::with_capacity(res.rows.len());
     for row in &res.rows {
         let dict = PyDict::new(py);
-        for (col, cell) in res.columns.iter().zip(row.iter()) {
-            dict.set_item(&col.name, cell_to_py(py, cell)?)?;
+        for (key, cell) in keys.iter().zip(row.iter()) {
+            dict.set_item(key, cell_to_py(py, cell)?)?;
         }
-        list.append(dict)?;
+        dicts.push(dict);
     }
-    Ok(list.into_any().unbind())
+    Ok(PyList::new(py, dicts)?.into_any().unbind())
 }
 
 #[cfg(test)]

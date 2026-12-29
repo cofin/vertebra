@@ -56,7 +56,7 @@ plan_commit: 6c2bf6a
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 167052ec0
 sources:
   - id: sql-queue
     resource: repo:src/py/vertebra/db/driver/sql_queue.py::BaseAsyncSqlQueueStore

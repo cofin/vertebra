@@ -10,7 +10,10 @@ use postgres_protocol::message::backend::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 
-use crate::codecs::{CodecContext, ParameterMap, TypeCatalog, decode_value_with_catalog};
+use crate::codecs::{
+    CodecContext, ParameterMap, TypeCatalog, decode_value_with_catalog,
+    decode_value_with_resolved_oid,
+};
 use crate::errors::{PostgresError, ServerError};
 use crate::protocol::{MAX_BACKEND_FRAME_LENGTH, parse_error_fields};
 use crate::result::{Column, Format, PgValue, QueryResult, TransactionStatus};
@@ -227,6 +230,7 @@ pub fn parse_error_response(body: &ErrorResponseBody) -> Result<ServerError, Pos
 pub struct SimpleQueryCollector {
     results: Vec<QueryResult>,
     current_columns: Option<Vec<Column>>,
+    current_base_oids: Vec<Option<u32>>,
     current_rows: Vec<Vec<PgValue>>,
     current_ctx: CodecContext,
     catalog: Arc<TypeCatalog>,
@@ -264,6 +268,10 @@ impl SimpleQueryCollector {
             ));
         }
         let cols = parse_row_description(body)?;
+        self.current_base_oids = cols
+            .iter()
+            .map(|col| self.catalog.resolve_domain_base(col.type_oid).ok())
+            .collect();
         self.current_columns = Some(cols);
         self.current_rows.clear();
         self.current_ctx = CodecContext::from_parameters(params);
@@ -293,13 +301,23 @@ impl SimpleQueryCollector {
                 )));
             };
             let raw_slice = range_opt.map(|r| &buffer[r]);
-            match decode_value_with_catalog(
-                col.type_oid,
-                col.format,
-                raw_slice,
-                &self.current_ctx,
-                &self.catalog,
-            ) {
+            let decoded = match self.current_base_oids.get(col_idx).copied().flatten() {
+                Some(base_oid) => decode_value_with_resolved_oid(
+                    base_oid,
+                    col.format,
+                    raw_slice,
+                    &self.current_ctx,
+                    &self.catalog,
+                ),
+                None => decode_value_with_catalog(
+                    col.type_oid,
+                    col.format,
+                    raw_slice,
+                    &self.current_ctx,
+                    &self.catalog,
+                ),
+            };
+            match decoded {
                 Ok(val) => row.push(val),
                 Err(err) => {
                     if self.first_error.is_none() {

@@ -11,6 +11,7 @@ use mysql_async::prelude::*;
 use mysql_async::{Conn, IsolationLevel, Opts, Params, Pool, Row, Statement, TxOpts, Value};
 use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyList, PyString};
 use tokio::sync::Mutex as AsyncMutex;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
@@ -56,6 +57,48 @@ pub enum DecodedCell {
     Time(bool, u32, u32, u32, u32, u32),
 }
 
+struct MysqlPyTypes {
+    decimal: Py<PyAny>,
+    date: Py<PyAny>,
+    datetime: Py<PyAny>,
+    time: Py<PyAny>,
+    timedelta: Py<PyAny>,
+    timezone_utc: Py<PyAny>,
+    decode_json: Option<Py<PyAny>>,
+    encode_json: Option<Py<PyAny>>,
+}
+
+static MYSQL_PY_TYPES: PyOnceLock<MysqlPyTypes> = PyOnceLock::new();
+
+fn mysql_py_types(py: Python<'_>) -> PyResult<&'static MysqlPyTypes> {
+    MYSQL_PY_TYPES.get_or_try_init(py, || {
+        let dec_cls = py.import("decimal")?.getattr("Decimal")?.unbind();
+        let dt_mod = py.import("datetime")?;
+        let date = dt_mod.getattr("date")?.unbind();
+        let datetime = dt_mod.getattr("datetime")?.unbind();
+        let time = dt_mod.getattr("time")?.unbind();
+        let timedelta = dt_mod.getattr("timedelta")?.unbind();
+        let timezone_utc = dt_mod.getattr("timezone")?.getattr("utc")?.unbind();
+        let (decode_json, encode_json) = match py.import("vertebra.utils.serializers") {
+            Ok(mod_ser) => (
+                mod_ser.getattr("decode_json").ok().map(Bound::unbind),
+                mod_ser.getattr("encode_json").ok().map(Bound::unbind),
+            ),
+            Err(_) => (None, None),
+        };
+        Ok(MysqlPyTypes {
+            decimal: dec_cls,
+            date,
+            datetime,
+            time,
+            timedelta,
+            timezone_utc,
+            decode_json,
+            encode_json,
+        })
+    })
+}
+
 impl DecodedCell {
     pub fn into_py_any(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match self {
@@ -67,34 +110,32 @@ impl DecodedCell {
             Self::Text(s) => Ok(PyString::new(py, &s).into_any().unbind()),
             Self::Bytes(b) => Ok(PyBytes::new(py, &b).into_any().unbind()),
             Self::Decimal(s) => {
-                let dec_cls = py.import("decimal")?.getattr("Decimal")?;
-                Ok(dec_cls.call1((s.as_str(),))?.into_any().unbind())
+                let types = mysql_py_types(py)?;
+                Ok(types.decimal.bind(py).call1((s.as_str(),))?.unbind())
             }
-            Self::Json(s) => match py.import("vertebra.utils.serializers") {
-                Ok(mod_ser) => match mod_ser.getattr("decode_json")?.call1((s.as_str(),)) {
-                    Ok(val) => Ok(val.into_any().unbind()),
-                    Err(_) => Ok(PyString::new(py, &s).into_any().unbind()),
-                },
-                Err(_) => Ok(PyString::new(py, &s).into_any().unbind()),
-            },
+            Self::Json(s) => {
+                if let Some(ref decoder) = mysql_py_types(py)?.decode_json
+                    && let Ok(val) = decoder.bind(py).call1((s.as_str(),))
+                {
+                    return Ok(val.unbind());
+                }
+                Ok(PyString::new(py, &s).into_any().unbind())
+            }
             Self::Date(y, m, d) => {
-                let dt_mod = py.import("datetime")?;
-                let date_cls = dt_mod.getattr("date")?;
-                Ok(date_cls.call1((y, m, d))?.into_any().unbind())
+                let types = mysql_py_types(py)?;
+                Ok(types.date.bind(py).call1((y, m, d))?.unbind())
             }
             Self::DateTime(y, m, d, hh, mm, ss, us) => {
-                let dt_mod = py.import("datetime")?;
-                let dt_cls = dt_mod.getattr("datetime")?;
-                let utc = dt_mod.getattr("timezone")?.getattr("utc")?;
-                Ok(dt_cls
-                    .call1((y, m, d, hh, mm, ss, us, utc))?
-                    .into_any()
+                let types = mysql_py_types(py)?;
+                Ok(types
+                    .datetime
+                    .bind(py)
+                    .call1((y, m, d, hh, mm, ss, us, types.timezone_utc.bind(py)))?
                     .unbind())
             }
             Self::Time(is_neg, days, hours, minutes, seconds, micros) => {
-                let dt_mod = py.import("datetime")?;
+                let types = mysql_py_types(py)?;
                 if is_neg || days > 0 || hours >= 24 {
-                    let td_cls = dt_mod.getattr("timedelta")?;
                     let total_secs = (days as i64) * 86_400
                         + (hours as i64) * 3_600
                         + (minutes as i64) * 60
@@ -104,12 +145,12 @@ impl DecodedCell {
                     } else {
                         total_secs * 1_000_000 + (micros as i64)
                     };
-                    Ok(td_cls.call1((0, 0, signed_us))?.into_any().unbind())
+                    Ok(types.timedelta.bind(py).call1((0, 0, signed_us))?.unbind())
                 } else {
-                    let time_cls = dt_mod.getattr("time")?;
-                    Ok(time_cls
+                    Ok(types
+                        .time
+                        .bind(py)
                         .call1((hours, minutes, seconds, micros))?
-                        .into_any()
                         .unbind())
                 }
             }
@@ -128,15 +169,20 @@ pub struct DecodedResultSet {
 
 impl DecodedResultSet {
     pub fn rows_to_py_dicts(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let list = PyList::empty(py);
+        let keys: Vec<Bound<'_, PyString>> = self
+            .columns
+            .iter()
+            .map(|(col_name, _)| PyString::new(py, col_name.as_str()))
+            .collect();
+        let mut dicts = Vec::with_capacity(self.rows.len());
         for row in &self.rows {
             let dict = PyDict::new(py);
-            for ((col_name, _), cell) in self.columns.iter().zip(row.iter()) {
-                dict.set_item(col_name.as_str(), cell.clone().into_py_any(py)?)?;
+            for (key, cell) in keys.iter().zip(row.iter()) {
+                dict.set_item(key, cell.clone().into_py_any(py)?)?;
             }
-            list.append(dict)?;
+            dicts.push(dict);
         }
-        Ok(list.into_any().unbind())
+        Ok(PyList::new(py, dicts)?.into_any().unbind())
     }
 }
 
@@ -311,9 +357,9 @@ pub fn py_param_to_mysql_value(val: &Bound<'_, PyAny>) -> Result<Value, MySQLErr
     if type_name == "datetime" {
         let dt_val = if let Ok(tz) = val.getattr("tzinfo")
             && !tz.is_none()
-            && let Ok(dt_mod) = val.py().import("datetime")
-            && let Ok(utc) = dt_mod.getattr("timezone").and_then(|t| t.getattr("utc"))
-            && let Ok(converted) = val.call_method1("astimezone", (utc,))
+            && let Ok(types) = mysql_py_types(val.py())
+            && let Ok(converted) =
+                val.call_method1("astimezone", (types.timezone_utc.bind(val.py()),))
         {
             converted
         } else {
@@ -383,8 +429,9 @@ pub fn py_param_to_mysql_value(val: &Bound<'_, PyAny>) -> Result<Value, MySQLErr
     }
     if val.is_instance_of::<PyDict>() || val.is_instance_of::<PyList>() {
         let py = val.py();
-        if let Ok(ser) = py.import("vertebra.utils.serializers")
-            && let Ok(encoded) = ser.getattr("encode_json").and_then(|f| f.call1((val,)))
+        if let Ok(types) = mysql_py_types(py)
+            && let Some(ref encoder) = types.encode_json
+            && let Ok(encoded) = encoder.bind(py).call1((val,))
         {
             if let Ok(b) = encoded.extract::<Vec<u8>>() {
                 return Ok(Value::Bytes(b));

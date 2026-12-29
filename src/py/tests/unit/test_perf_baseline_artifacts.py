@@ -1380,3 +1380,54 @@ async def test_loop_aware_shutdown_closes_running_foreign_loop_and_warns_stopped
         foreign_loop.close()
         if not stopped_loop.is_closed():
             stopped_loop.close()
+
+
+async def test_data_native_fast_paths_schema_type_and_fetch_json_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise `select(..., schema_type=...)` and `fetch_json_bytes` routes on `create_native_data_app`."""
+    if importlib.util.find_spec("vertebra.db.adapters.sqlite._native") is None:
+        pytest.skip("requires built vertebra.db.adapters.sqlite._native")
+    if importlib.util.find_spec("vertebra.storage._native") is None:
+        pytest.skip("requires built vertebra.storage._native")
+
+    monkeypatch.delenv("VERTEBRA_LOOP", raising=False)
+    assert SCENARIOS["async_db_json"].path == "/async-db-json?min=10&max=50&limit=50"
+
+    backend = data_backend_mod.DataBackend(
+        data_backend_mod.DataBackendConfig(
+            db_backend="sqlite",
+            db_adapter="native",
+            db_dsn=":memory:",
+            storage_backend="memory",
+            cache_backend="memory",
+        )
+    )
+    app = create_native_data_app(backend)
+    routes = {(route.method, route.path): route.handler for route in app.routes}
+    await app.startup()
+    try:
+        db_resp = await routes[("GET", "/db")]()
+        assert db_resp.status == 200
+        world = decode_json(bytes(db_resp.body))
+        assert set(world) == {"id", "randomNumber"}
+
+        fortunes_resp = await routes[("GET", "/fortunes")]()
+        assert fortunes_resp.status == 200
+        assert b"Additional fortune added at request time." in bytes(fortunes_resp.body)
+
+        async_db_resp = await routes[("GET", "/async-db")](min="10", max="50", limit="5")
+        assert async_db_resp.status == 200
+        envelope = decode_json(bytes(async_db_resp.body))
+        assert envelope["count"] == len(envelope["items"])
+        assert 1 <= envelope["count"] <= 5
+        assert set(envelope["items"][0]["rating"]) == {"score", "count"}
+
+        raw_json_resp = await routes[("GET", "/async-db-json")](min="10", max="50", limit="5")
+        assert raw_json_resp.status == 200
+        rows = decode_json(bytes(raw_json_resp.body))
+        assert isinstance(rows, list)
+        assert len(rows) == envelope["count"]
+        assert rows[0]["id"] == envelope["items"][0]["id"]
+    finally:
+        await app.shutdown()

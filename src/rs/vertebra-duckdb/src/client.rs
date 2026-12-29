@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
@@ -18,7 +18,7 @@ use crate::cursor::{
     outcome_to_structs, outcome_to_value,
 };
 use crate::errors::DuckDBClientError;
-use crate::inner::{DuckDBInner, PointColumnMode, PointQueryResult, StatementOutcome};
+use crate::inner::{CancelFlag, DuckDBInner, PointColumnMode, PointQueryResult, StatementOutcome};
 use crate::values::{
     arrow_result_payload_to_py_cursor, extract_bound_params, extract_bulk_load_source,
     extract_parameter_sets, shm_payloads_to_py_list,
@@ -711,7 +711,7 @@ impl AsyncDuckDBClient {
     ) -> PyResult<Bound<'py, TaskAwaitable>>
     where
         T: Send + 'static,
-        W: FnOnce(Arc<DuckDBInner>, Arc<AtomicBool>) -> Result<T, DuckDBClientError>
+        W: FnOnce(Arc<DuckDBInner>, Arc<CancelFlag>) -> Result<T, DuckDBClientError>
             + Send
             + 'static,
         M: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,

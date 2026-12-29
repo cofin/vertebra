@@ -142,6 +142,7 @@ pub struct TypeCatalog {
     builtin_oids: HashSet<u32>,
     extension_oids: HashMap<String, u32>,
     generation: u64,
+    has_domains: bool,
 }
 
 impl Default for TypeCatalog {
@@ -265,6 +266,7 @@ impl TypeCatalog {
             builtin_oids,
             extension_oids: HashMap::new(),
             generation: 0,
+            has_domains: false,
         }
     }
 
@@ -280,6 +282,9 @@ impl TypeCatalog {
 
     /// Insert or update a custom [`TypeInfo`] entry in this catalog.
     pub fn insert_custom_type(&mut self, info: TypeInfo) {
+        if matches!(info.kind, TypeKind::Domain { .. }) {
+            self.has_domains = true;
+        }
         if let TypeKind::Extension {
             ref schema,
             ref name,
@@ -294,6 +299,9 @@ impl TypeCatalog {
 
     /// Resolve a domain chain (`TypeKind::Domain`) to its underlying non-domain base OID (`<= 16` hops).
     pub fn resolve_domain_base(&self, oid: u32) -> Result<u32, PostgresError> {
+        if !self.has_domains {
+            return Ok(oid);
+        }
         let mut current = oid;
         let mut visited = [0u32; MAX_DOMAIN_DEPTH + 1];
         for step in 0..=MAX_DOMAIN_DEPTH {
@@ -338,6 +346,7 @@ impl TypeCatalog {
     pub fn invalidate(&mut self) {
         self.types.retain(|oid, _| self.builtin_oids.contains(oid));
         self.extension_oids.clear();
+        self.has_domains = false;
         self.generation = self.generation.saturating_add(1);
     }
 
@@ -434,6 +443,9 @@ impl TypeCatalog {
     pub fn merge_from(&mut self, other: &Self) {
         for (&oid, info) in &other.types {
             if !self.builtin_oids.contains(&oid) {
+                if matches!(info.kind, TypeKind::Domain { .. }) {
+                    self.has_domains = true;
+                }
                 self.types.insert(oid, info.clone());
             }
         }

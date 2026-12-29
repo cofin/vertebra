@@ -28,8 +28,8 @@ use super::{
 };
 use crate::config::OracleClientConfig;
 use crate::cursor::{
-    AsyncOracleCursor, BuiltReply, SyncOracleCursor, prepare_execute, reply_dicts, reply_dml,
-    reply_first_value, reply_rows_and_names, run_single_call_sync, spawn_single_call,
+    AsyncOracleCursor, ReplyShape, SyncOracleCursor, prepare_execute, run_single_call_sync,
+    spawn_single_call,
 };
 use crate::errors::OracleError;
 use crate::notify::{
@@ -110,23 +110,6 @@ fn build_py_arrow_cursor(
         let cur = arrow_cls.call((py_bytes,), Some(&kwargs))?;
         Ok(cur.unbind())
     }
-}
-
-pub(crate) fn reply_rows_and_names_list(py: Python<'_>, built: BuiltReply) -> PyResult<Py<PyAny>> {
-    let Some(desc) = built.description else {
-        return Ok((PyList::empty(py), PyList::empty(py))
-            .into_pyobject(py)?
-            .into_any()
-            .unbind());
-    };
-    let desc_bound = desc.bind(py);
-    let mut name_items = Vec::with_capacity(desc_bound.len());
-    for entry in desc_bound.iter() {
-        name_items.push(entry.get_item(0)?);
-    }
-    let names = PyList::new(py, name_items)?;
-    let rows = PyList::new(py, built.rows)?;
-    Ok((rows, names).into_pyobject(py)?.into_any().unbind())
 }
 
 struct OracleRowsWireEncoder<'a> {
@@ -832,11 +815,7 @@ macro_rules! impl_oracle_client_pymethods {
                 enable_lowercase_column_names: bool,
                 list_names: bool,
             ) -> PyResult<$single_ret> {
-                let shape = if list_names {
-                    reply_rows_and_names_list
-                } else {
-                    reply_rows_and_names
-                };
+                let shape = ReplyShape::RowsAndNames { list_names };
                 self.single_call(
                     py,
                     sql,
@@ -1058,7 +1037,7 @@ impl SyncOracleClient {
         fetch_decimals: bool,
         vector_return_format: &str,
         enable_lowercase_column_names: bool,
-        shape: fn(Python<'_>, BuiltReply) -> PyResult<Py<PyAny>>,
+        shape: ReplyShape,
     ) -> PyResult<Py<PyAny>> {
         let parsed_format =
             VectorReturnFormat::parse(vector_return_format).map_err(|e| e.to_py_err(py))?;
@@ -1121,9 +1100,9 @@ impl_oracle_client_pymethods!(
     single_ret = Py<PyAny>,
     pipeline_ret = Vec<OraclePipelineOutcome>,
     single_calls = [
-        fetch_dicts => reply_dicts,
-        fetch_value => reply_first_value,
-        execute_dml => reply_dml,
+        fetch_dicts => ReplyShape::Dicts,
+        fetch_value => ReplyShape::FirstValue,
+        execute_dml => ReplyShape::Dml,
     ],
     extra = {
         pub fn close(&self, py: Python<'_>) -> PyResult<()> {
@@ -1425,7 +1404,7 @@ impl AsyncOracleClient {
         fetch_decimals: bool,
         vector_return_format: &str,
         enable_lowercase_column_names: bool,
-        shape: fn(Python<'_>, BuiltReply) -> PyResult<Py<PyAny>>,
+        shape: ReplyShape,
     ) -> PyResult<TaskAwaitable> {
         let parsed_format =
             VectorReturnFormat::parse(vector_return_format).map_err(|e| e.to_py_err(py))?;
@@ -1491,9 +1470,9 @@ impl_oracle_client_pymethods!(
     single_ret = TaskAwaitable,
     pipeline_ret = TaskAwaitable,
     single_calls = [
-        fetch_dicts => reply_dicts,
-        fetch_value => reply_first_value,
-        execute_dml => reply_dml,
+        fetch_dicts => ReplyShape::Dicts,
+        fetch_value => ReplyShape::FirstValue,
+        execute_dml => ReplyShape::Dml,
     ],
     extra = {
         pub fn close(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {

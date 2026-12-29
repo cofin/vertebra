@@ -663,20 +663,26 @@ async def test_native_async_ready_noop_cancel_and_callback_setup_failure() -> No
             port=port,
             sslmode="disable",
         )
-        loop = asyncio.get_running_loop()
-        orig_create_future = loop.create_future
 
-        class _BrokenFuture:
-            def add_done_callback(self, _cb: object) -> None:
-                msg = "cb-fail"
-                raise RuntimeError(msg)
+        class _RejectingDrainerLoop(asyncio.SelectorEventLoop):
+            def __setattr__(self, name: str, value: object) -> None:
+                if name == "_vertebra_postgres_completion_drainer":
+                    msg = "cb-fail"
+                    raise RuntimeError(msg)
+                super().__setattr__(name, value)
 
-        object.__setattr__(loop, "create_future", _BrokenFuture)
-        try:
+        async def _attempt_fail_connect() -> None:
             with pytest.raises(RuntimeError, match="cb-fail"):
                 client_fail.connect()
-        finally:
-            object.__setattr__(loop, "create_future", orig_create_future)
+
+        def _run_on_rejecting_loop() -> None:
+            bad_loop = _RejectingDrainerLoop()
+            try:
+                bad_loop.run_until_complete(_attempt_fail_connect())
+            finally:
+                bad_loop.close()
+
+        await asyncio.to_thread(_run_on_rejecting_loop)
 
         assert client_fail.closed is True
         with pytest.raises(InterfaceError, match="closed"):

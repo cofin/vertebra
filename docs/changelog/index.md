@@ -22,6 +22,11 @@ All notable changes to Vertebra are documented on this page.
 - Forwarded `declared_json_coercer` and `PgJSON` wrapper registration (feature-detected) across SQLSpec statement configuration and all 12 SQLSpec adapters, and updated `vertebra-postgres` to encode Python booleans, integers, floats, tuples, and empty lists as JSON/JSONB payloads for `JSON`/`JSONB` target OIDs.
 - Sorted bulk heartbeat, touch, and clear job IDs lexicographically across SQL, Spanner, MongoDB, shared-memory, and Litestar queue backends, updated PostgreSQL queue lease renewals to use `FOR NO KEY UPDATE OF q SKIP LOCKED` with locked-row classification, and updated Oracle and Spanner heartbeat statements to maintain `heartbeat_at_ms`.
 - Added structured `WARNING` and `ERROR` task failure logging with `exc_info` (omitted for `NonRetryableError` or when `error_sanitizer` is configured) in `QueueService`.
+- Evolved `TaskAwaitable` in `vertebra-core` to implement the `asyncio` Future protocol directly in Rust, resume `_RequestTask` without allocating an `asyncio.Future` per await, and migrate PostgreSQL `PgLoopOneshot` and replication futures.
+- Added a shared `blocking_lane` worker pool in `vertebra-core` (bounded by `max_blocking_threads` with a short spin-before-park handoff and pre-start cancellation skip) and lock-free per-operation atomic cancellation across SQLite, DuckDB, and Oracle.
+- Reduced driver row-decoding allocations across PostgreSQL (`TypeCatalog` domain fast path, cached statement oneshot-clean flags, and hoisted Python type lookups), Oracle (single-pass `ReplyShape` decoding and cached Python types), MySQL, DuckDB, SQL Server, Sybase, and IBM Db2.
+- Reduced HTTP and worker hot-path allocations in `vertebra-http` (direct stream header forwarding, borrowed request log parts, and stack-formatted peer IPs), `vertebra-py` (single-lock ASGI streaming `send`, inline small SHM stream frames, and shared `EmptyAwaitable`/`ValueAwaitable` in RSGI), and `Worker` (`gc.freeze()` after startup and `_BatchDispatchConfig`).
+- Updated `tools/benchmarks/apps/data_native.py` and native PostgreSQL and SQLite benchmark drivers to use `select(..., schema_type=...)` and `fetch_json_bytes` (`/async-db-json`).
 
 ### Fixed
 

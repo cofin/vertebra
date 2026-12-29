@@ -438,6 +438,29 @@ pub enum OracleCellValue {
     Vector(OracleVectorData),
 }
 
+struct OracleTemporalTypes {
+    date: Py<PyAny>,
+    datetime: Py<PyAny>,
+    timedelta: Py<PyAny>,
+    timezone: Py<PyAny>,
+}
+
+static ORACLE_TEMPORAL_TYPES: PyOnceLock<OracleTemporalTypes> = PyOnceLock::new();
+
+fn cached_temporal_types(py: Python<'_>) -> Result<&'static OracleTemporalTypes, OracleError> {
+    ORACLE_TEMPORAL_TYPES
+        .get_or_try_init(py, || -> PyResult<OracleTemporalTypes> {
+            let dt_mod = py.import("datetime")?;
+            Ok(OracleTemporalTypes {
+                date: dt_mod.getattr("date")?.unbind(),
+                datetime: dt_mod.getattr("datetime")?.unbind(),
+                timedelta: dt_mod.getattr("timedelta")?.unbind(),
+                timezone: dt_mod.getattr("timezone")?.unbind(),
+            })
+        })
+        .map_err(|e| OracleError::data_error(e.to_string()))
+}
+
 impl OracleCellValue {
     /// Materialize this owned cell into a Python object on the calling GIL thread.
     pub fn into_py_object<'py>(
@@ -450,9 +473,7 @@ impl OracleCellValue {
             Self::Bool(b) => Ok(PyBool::new(py, b).to_owned().into_any()),
             Self::Int(v) => {
                 if fetch_decimals {
-                    let dec_cls = py
-                        .import("decimal")
-                        .and_then(|m| m.getattr("Decimal"))
+                    let dec_cls = cached_decimal_cls(py)
                         .map_err(|e| OracleError::data_error(e.to_string()))?;
                     dec_cls
                         .call1((v.to_string(),))
@@ -463,9 +484,7 @@ impl OracleCellValue {
             }
             Self::Float(f) => {
                 if fetch_decimals {
-                    let dec_cls = py
-                        .import("decimal")
-                        .and_then(|m| m.getattr("Decimal"))
+                    let dec_cls = cached_decimal_cls(py)
                         .map_err(|e| OracleError::data_error(e.to_string()))?;
                     dec_cls
                         .call1((f.to_string(),))
@@ -483,10 +502,8 @@ impl OracleCellValue {
                 {
                     return Ok(PyInt::new(py, iv).into_any());
                 }
-                let dec_cls = py
-                    .import("decimal")
-                    .and_then(|m| m.getattr("Decimal"))
-                    .map_err(|e| OracleError::data_error(e.to_string()))?;
+                let dec_cls =
+                    cached_decimal_cls(py).map_err(|e| OracleError::data_error(e.to_string()))?;
                 dec_cls
                     .call1((s,))
                     .map_err(|e| OracleError::data_error(e.to_string()))
@@ -494,12 +511,11 @@ impl OracleCellValue {
             Self::Str(s) => Ok(PyString::new(py, &s).into_any()),
             Self::Bytes(b) => Ok(PyBytes::new(py, &b).into_any()),
             Self::Date { year, month, day } => {
-                let dt_mod = py
-                    .import("datetime")
-                    .map_err(|e| OracleError::data_error(e.to_string()))?;
-                dt_mod
-                    .getattr("date")
-                    .and_then(|cls| cls.call1((year, month, day)))
+                let temporal = cached_temporal_types(py)?;
+                temporal
+                    .date
+                    .bind(py)
+                    .call1((year, month, day))
                     .map_err(|e| OracleError::data_error(e.to_string()))
             }
             Self::Timestamp {
@@ -512,31 +528,29 @@ impl OracleCellValue {
                 nanosecond,
                 tz_offset_seconds,
             } => {
-                let dt_mod = py
-                    .import("datetime")
-                    .map_err(|e| OracleError::data_error(e.to_string()))?;
+                let temporal = cached_temporal_types(py)?;
                 let microsecond = nanosecond / 1000;
                 if let Some(total_seconds) = tz_offset_seconds {
-                    let td = dt_mod
-                        .getattr("timedelta")
-                        .and_then(|cls| cls.call1((0, total_seconds)))
+                    let td = temporal
+                        .timedelta
+                        .bind(py)
+                        .call1((0, total_seconds))
                         .map_err(|e| OracleError::data_error(e.to_string()))?;
-                    let tz = dt_mod
-                        .getattr("timezone")
-                        .and_then(|cls| cls.call1((td,)))
+                    let tz = temporal
+                        .timezone
+                        .bind(py)
+                        .call1((td,))
                         .map_err(|e| OracleError::data_error(e.to_string()))?;
-                    dt_mod
-                        .getattr("datetime")
-                        .and_then(|cls| {
-                            cls.call1((year, month, day, hour, minute, second, microsecond, tz))
-                        })
+                    temporal
+                        .datetime
+                        .bind(py)
+                        .call1((year, month, day, hour, minute, second, microsecond, tz))
                         .map_err(|e| OracleError::data_error(e.to_string()))
                 } else {
-                    dt_mod
-                        .getattr("datetime")
-                        .and_then(|cls| {
-                            cls.call1((year, month, day, hour, minute, second, microsecond))
-                        })
+                    temporal
+                        .datetime
+                        .bind(py)
+                        .call1((year, month, day, hour, minute, second, microsecond))
                         .map_err(|e| OracleError::data_error(e.to_string()))
                 }
             }

@@ -25,7 +25,7 @@ use crate::errors::SqliteClientError;
 use crate::value::{
     BoundParams, PipelineResultItem, SqliteRowsWireEncoder, SqliteValue, StatementOutcome,
 };
-use crate::worker::SqlitePool;
+use crate::worker::{OpCancel, SqlitePool};
 
 pub(crate) const SQLITE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_sqlite_completion_drainer";
 
@@ -434,7 +434,7 @@ fn outcome_to_rows<'py>(
 /// Project the result after releasing the SQLite connection, while Python is detached.
 fn query_projected<T>(
     pool: &SqlitePool,
-    op_id: u64,
+    op: Option<&OpCancel>,
     sql: &str,
     params: BoundParams,
     track_json: bool,
@@ -443,7 +443,7 @@ fn query_projected<T>(
 ) -> Result<(i64, T), SqliteClientError> {
     let mut json_columns = Vec::new();
     let outcome = pool.run_with_json_columns(
-        op_id,
+        op,
         sql,
         params,
         track_json.then_some(&mut json_columns),
@@ -591,7 +591,7 @@ impl SyncSQLiteClient {
             .detach(|| {
                 query_projected(
                     pool,
-                    pool.sync_op_id(),
+                    None,
                     sql,
                     bound,
                     track_json,
@@ -1025,23 +1025,23 @@ impl AsyncSQLiteClient {
     fn spawn_operation<'py, T: Send + 'static>(
         &self,
         py: Python<'py>,
-        run: impl FnOnce(&SqlitePool, u64) -> Result<T, SqliteClientError> + Send + 'static,
+        run: impl FnOnce(&SqlitePool, &OpCancel) -> Result<T, SqliteClientError> + Send + 'static,
         map_ok: impl FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
         let pool = Arc::clone(&self.pool);
         let cancel_pool = Arc::clone(&self.pool);
-        let op_id = pool.next_op_id();
+        let op = pool.next_op_id();
+        let cancel_op = op.clone();
         spawn_blocking_completion_with_cancel(
             py,
-            move || run(&pool, op_id),
+            move || run(&pool, &op),
             map_ok,
             |py, err| err.into_py_err(py),
             move || {
-                cancel_pool.cancel_operation(op_id);
+                cancel_pool.cancel_operation(&cancel_op);
             },
             SQLITE_COMPLETION_DRAINER_ATTR,
         )
-        .inspect_err(|_| self.pool.discard_op(op_id))
     }
 
     fn spawn_projected<'py, T: Send + 'static, M>(
@@ -1078,10 +1078,10 @@ impl AsyncSQLiteClient {
 
         self.spawn_operation(
             py,
-            move |pool, op_id| {
+            move |pool, op| {
                 query_projected(
                     pool,
-                    op_id,
+                    Some(op),
                     &sql_owned,
                     bound,
                     track_json,

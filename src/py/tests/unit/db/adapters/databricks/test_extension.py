@@ -57,6 +57,7 @@ class LoopbackDatabricksServer:
     requests: list[RecordedRequest] = field(default_factory=list)
     storage_payloads: dict[str, bytes] = field(default_factory=dict)
     poll_responses: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    hang_polled_event: threading.Event = field(default_factory=threading.Event)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     next_unauthorized: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -142,9 +143,11 @@ def _make_handler(state_box: list[LoopbackDatabricksServer]) -> type[BaseHTTPReq
 
             if self.path.startswith("/api/2.0/sql/statements/"):
                 stmt_id = self.path.removeprefix("/api/2.0/sql/statements/").split("/", 1)[0]
-                if stmt_id == "stmt-hang-cancel" and srv.cancel_event.is_set():
-                    self._send_json(200, {"statement_id": stmt_id, "status": {"state": "CANCELED"}})
-                    return
+                if stmt_id == "stmt-hang-cancel":
+                    srv.hang_polled_event.set()
+                    if srv.cancel_event.is_set():
+                        self._send_json(200, {"statement_id": stmt_id, "status": {"state": "CANCELED"}})
+                        return
                 queue = srv.poll_responses.get(stmt_id)
                 if queue:
                     reply = queue.pop(0) if len(queue) > 1 else queue[0]
@@ -778,7 +781,7 @@ async def test_async_task_cancellation_invokes_server_cancel(
             return await client.query("SELECT HANG_UNTIL_CANCEL")
 
         task = asyncio.create_task(_run_query())
-        await asyncio.sleep(0.05)
+        assert await asyncio.to_thread(loopback_server.hang_polled_event.wait, 5.0) is True
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

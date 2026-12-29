@@ -36,7 +36,54 @@ Available extras cover PostgreSQL (`postgres`), MySQL (`mysql`), SQL Server (`ms
 
 All native drivers work on standard and free-threaded Python without external C client libraries like libpq or Oracle Instant Client. SQLite bundles SQLite 3.45+. Requesting a driver whose extra is not installed raises `MissingDependencyError`.
 
-## Driver Interface
+## Driver interface
+
+Choose the read method that matches how your handler uses the rows. Avoiding intermediate Python dicts saves most of the CPU cost on read-heavy endpoints.
+
+| Method | Return type | When to use |
+| --- | --- | --- |
+| `select(sql, params, schema_type=Row)` | `list[Row]` | You need Python objects to inspect, transform, or render templates. Supported native drivers (PostgreSQL, SQLite, and DuckDB) construct flat `msgspec.Struct` rows directly in Rust without building dicts. |
+| `fetch_json_bytes(sql, params)` | `RawJsonResponse` | You return rows straight to an HTTP client as a JSON array. The native driver encodes JSON in Rust and hands the bytes directly to the HTTP server without creating Python row objects. |
+| `fetch_raw_json_value(sql, params)` | `RawJsonResponse \| None` | Your SQL query already builds one JSON document (such as a `json_build_object` envelope). |
+| `select(sql, params)` | `list[dict[str, Any]]` | Column shapes vary at runtime or ad-hoc scripting needs plain dicts. |
+
+Pass a flat `msgspec.Struct` to `select` when you work with rows in Python:
+
+```python
+import msgspec
+from vertebra import TypeDependency, get
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver
+
+
+class ItemRow(msgspec.Struct):
+    id: int
+    name: str
+    price: int
+
+
+@get("/items")
+async def list_items(db: TypeDependency[AsyncPostgreSQLDriver]) -> list[ItemRow]:
+    return await db.select(
+        "SELECT id, name, price FROM items WHERE price <= $1 ORDER BY id LIMIT $2",
+        (50, 50),
+        schema_type=ItemRow,
+    )
+```
+
+Return `fetch_json_bytes` directly from a route handler when you only forward JSON to the client:
+
+```python
+from vertebra import RawJsonResponse, TypeDependency, get
+from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver
+
+
+@get("/items.json")
+async def list_items_json(db: TypeDependency[AsyncPostgreSQLDriver]) -> RawJsonResponse:
+    return await db.fetch_json_bytes(
+        "SELECT id, name, price FROM items WHERE price <= $1 ORDER BY id LIMIT $2",
+        (50, 50),
+    )
+```
 
 All SQL and analytical drivers pair a configuration struct with sync and async drivers that share one execution interface:
 

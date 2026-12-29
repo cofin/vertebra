@@ -241,7 +241,7 @@ async fn dispatch_request(
         bad
     } else {
         dispatch_request_inner(
-            parts,
+            &mut parts,
             body,
             on_upgrade,
             peer_addr,
@@ -260,7 +260,7 @@ async fn dispatch_request(
         );
     }
     if let (Some(logger), Some(captured)) = (&state.access_logger, log_capture) {
-        emit_access_log(logger, captured, &resp);
+        emit_access_log(logger, captured, &parts, &resp);
     }
     Ok(resp)
 }
@@ -299,7 +299,7 @@ fn resolve_route<'r>(
 }
 
 async fn dispatch_routed_request(
-    mut parts: http::request::Parts,
+    parts: &mut http::request::Parts,
     body: RequestBodySource,
     routed: RoutedMeta,
     permit: Option<AdmissionPermit<'_>>,
@@ -326,13 +326,9 @@ async fn dispatch_routed_request(
         {
             return resp;
         }
-    } else if let Some(resp) = validate_non_multipart_body(
-        &mut parts,
-        &body_bytes,
-        routed.is_grpc,
-        routed.is_mcp,
-        state,
-    ) {
+    } else if let Some(resp) =
+        validate_non_multipart_body(parts, &body_bytes, routed.is_grpc, routed.is_mcp, state)
+    {
         return resp;
     }
 
@@ -368,8 +364,8 @@ async fn dispatch_routed_request(
     let (reply_tx, reply_rx) = oneshot::channel::<PendingResponse>();
     let path_and_query = parts
         .uri
-        .into_parts()
-        .path_and_query
+        .path_and_query()
+        .cloned()
         .unwrap_or_else(|| PathAndQuery::from_static("/"));
     let offload_path = state.compression.as_ref().map(|_| path_and_query.clone());
 
@@ -427,7 +423,7 @@ async fn dispatch_routed_request(
 }
 
 async fn dispatch_request_inner(
-    mut parts: http::request::Parts,
+    parts: &mut http::request::Parts,
     body: RequestBodySource,
     on_upgrade: Option<OnUpgrade>,
     peer_addr: SocketAddr,
@@ -447,7 +443,7 @@ async fn dispatch_request_inner(
         match allowed_hosts.evaluate(req_path, raw_host) {
             AllowedHostDecision::Allow => {}
             AllowedHostDecision::RedirectWww { bare_host, port } => {
-                return www_redirect_response(&parts, bare_host, port, secure);
+                return www_redirect_response(parts, bare_host, port, secure);
             }
             AllowedHostDecision::Reject => {
                 return error_response(StatusCode::BAD_REQUEST, "Invalid host header");
@@ -474,12 +470,12 @@ async fn dispatch_request_inner(
                 }
                 Ok(None) => {
                     if jwks.is_required() {
-                        return unauthorized_jwks_response(&parts, state, "Missing bearer token");
+                        return unauthorized_jwks_response(parts, state, "Missing bearer token");
                     }
                 }
                 Err(err) => {
                     if jwks.is_required() {
-                        return unauthorized_jwks_response(&parts, state, err.client_message());
+                        return unauthorized_jwks_response(parts, state, err.client_message());
                     }
                 }
             }
@@ -491,17 +487,17 @@ async fn dispatch_request_inner(
         return resp;
     }
     if is_pprof_request(req_path, state)
-        && let Some(resp) = Box::pin(try_intercept_pprof(&parts, req_path, state)).await
+        && let Some(resp) = Box::pin(try_intercept_pprof(parts, req_path, state)).await
     {
         return resp;
     }
-    if let Some(decision) = try_preflight_zpages(&parts, state) {
+    if let Some(decision) = try_preflight_zpages(parts, state) {
         return match decision {
             Ok(zreq) => Box::pin(handle_zpages_request(zreq, state)).await,
             Err(resp) => resp,
         };
     }
-    match try_intercept_discovery(&parts, state) {
+    match try_intercept_discovery(parts, state) {
         DiscoveryOutcome::Served(disc) => {
             let mut resp = Response::new(full_body(disc.body));
             *resp.status_mut() = disc.status;
@@ -530,12 +526,12 @@ async fn dispatch_request_inner(
         }
         DiscoveryOutcome::Miss => {}
     }
-    if let Some(topic) = match_sse_topic(&parts, req_path, state) {
-        return Box::pin(handle_sse_subscribe(&parts, req_path, topic, bp, state)).await;
+    if let Some(topic) = match_sse_topic(parts, req_path, state) {
+        return Box::pin(handle_sse_subscribe(parts, req_path, topic, bp, state)).await;
     }
-    if needs_upgrade_interceptor(&parts, req_path, state)
+    if needs_upgrade_interceptor(parts, req_path, state)
         && let Some(mut resp) = Box::pin(try_intercept_upgrade(
-            &parts, on_upgrade, peer_addr, secure, bp, state,
+            parts, on_upgrade, peer_addr, secure, bp, state,
         ))
         .await
     {
@@ -549,17 +545,17 @@ async fn dispatch_request_inner(
         }
         return resp;
     }
-    if let Some(resp) = try_intercept_cors_preflight(&parts, state) {
+    if let Some(resp) = try_intercept_cors_preflight(parts, state) {
         return resp;
     }
-    if let Some(resp) = try_intercept_openapi(&parts, req_path, state) {
+    if let Some(resp) = try_intercept_openapi(parts, req_path, state) {
         return resp;
     }
     let mut cached_route = None;
     if !state.static_mounts.is_empty()
         && matches!(parts.method, Method::GET | Method::HEAD)
         && let Some(resp) =
-            try_intercept_static_mounts(&parts, req_path, state, &mut cached_route).await
+            try_intercept_static_mounts(parts, req_path, state, &mut cached_route).await
     {
         return resp;
     }
@@ -572,8 +568,8 @@ async fn dispatch_request_inner(
     } else {
         None
     };
-    let is_grpc = is_grpc_request(&parts);
-    if is_grpc && let Some(resp) = validate_grpc_timeout(&parts) {
+    let is_grpc = is_grpc_request(parts);
+    if is_grpc && let Some(resp) = validate_grpc_timeout(parts) {
         return resp;
     }
 
@@ -583,7 +579,7 @@ async fn dispatch_request_inner(
         RouteResolution::Matched(m) => (m.handler_id, m.encoded_params()),
         RouteResolution::NotFound => {
             if state.frontend_dev_proxy.is_some() || state.frontend_assets.is_some() {
-                return Box::pin(handle_not_found_fallback(&parts, req_path, state)).await;
+                return Box::pin(handle_not_found_fallback(parts, req_path, state)).await;
             }
             return error_response(StatusCode::NOT_FOUND, "Not Found");
         }

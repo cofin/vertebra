@@ -774,8 +774,7 @@ fn drive_native_items_inline<'py>(
 
         let ctx = copy_current_context(py)?;
         let ctx_guard = ContextEnterGuard::enter(py, &ctx)?;
-        tasks.begin(py, &ctx)?;
-        tasks.set_coro(py, &coro);
+        tasks.begin_with_coro(py, &ctx, &coro)?;
         let step = step_coro_once(py, &coro);
         match &step {
             CoroStep::Yielded(_) => {}
@@ -801,8 +800,7 @@ fn drive_native_items_inline<'py>(
                     }
                     Ok(SpecialOutcome::StreamCoro(stream_coro)) => {
                         let req_meta = extract_request_meta(req_opt);
-                        tasks.begin(py, &ctx)?;
-                        tasks.set_coro(py, &stream_coro);
+                        tasks.begin_with_coro(py, &ctx, &stream_coro)?;
                         let stream_step = step_coro_once(py, &stream_coro);
                         match &stream_step {
                             CoroStep::Yielded(_) => {}

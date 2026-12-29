@@ -53,7 +53,7 @@ plan_commit: 6c2bf6a
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 167052ec0
 sources:
   - id: asgi-batch
     resource: repo:src/rs/vertebra-py/src/asgi/batch.rs::drive_asgi_batch

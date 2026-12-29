@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 use vertebra_core::bridge::{ResponseStreamFrame, StreamDelivery};
 use vertebra_core::sse_control::{decode_attach_request, decode_topic_op};
+use vertebra_core::transport::push_compact_pair;
 
 use crate::body::PendingResponse;
 use crate::response::encode_response_headers;
@@ -139,20 +140,26 @@ impl ResponseStreamRegistry {
                 }
                 Some(request) => match hub.attach(request) {
                     AttachOutcome::Stream(rx) => {
-                        let mut headers = frame
-                            .iter_headers()
-                            .map(|(k, v)| (k.to_vec(), v.to_vec()))
-                            .collect::<Vec<_>>();
-                        for (name, value) in SSE_DEFAULT_HEADERS {
-                            if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
-                                headers.push((name.to_vec(), value.to_vec()));
+                        let missing: [bool; 3] = SSE_DEFAULT_HEADERS.map(|(name, _)| {
+                            !frame
+                                .iter_headers()
+                                .any(|(k, _)| k.eq_ignore_ascii_case(name))
+                        });
+                        let headers_mp = if missing.iter().any(|&is_missing| is_missing) {
+                            let mut buf = Vec::with_capacity(frame.headers_raw.len() + 96);
+                            buf.extend_from_slice(&frame.headers_raw);
+                            for ((name, value), is_missing) in
+                                SSE_DEFAULT_HEADERS.iter().zip(missing)
+                            {
+                                if is_missing {
+                                    push_compact_pair(&mut buf, name, value);
+                                }
                             }
-                        }
-                        PendingResponse::streaming(
-                            frame.status,
-                            encode_response_headers(&headers),
-                            rx,
-                        )
+                            Bytes::from(buf)
+                        } else {
+                            frame.headers_raw
+                        };
+                        PendingResponse::streaming(frame.status, headers_mp, rx)
                     }
                     AttachOutcome::Rejected { status, body } => PendingResponse::unary(
                         status,
@@ -421,12 +428,9 @@ impl ResponseStreamRegistry {
         frame: ResponseStreamFrame,
         complete: impl FnOnce(u64, PendingResponse) -> bool,
     ) -> StreamDelivery {
-        let headers = frame
-            .iter_headers()
-            .map(|(k, v)| (k.to_vec(), v.to_vec()))
-            .collect::<Vec<_>>();
-        let headers_mp = encode_response_headers(&headers);
-        if frame.is_terminal() {
+        let is_terminal = frame.is_terminal();
+        let headers_mp = frame.headers_raw;
+        if is_terminal {
             return if complete(
                 frame.request_id,
                 PendingResponse::unary(frame.status, headers_mp, frame.body),

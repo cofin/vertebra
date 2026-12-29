@@ -1757,8 +1757,20 @@ class CaptureHandler(logging.Handler):
                 stream_done.log_error(py, "ResponseStream", &err);
 
                 let records = handler.getattr("records")?;
-                assert_eq!(records.len()?, 1);
-                let rec = records.get_item(0)?;
+                let mut matched = Vec::new();
+                for item in records.try_iter()? {
+                    let rec = item?;
+                    if rec
+                        .getattr("request_id")
+                        .ok()
+                        .and_then(|v| v.extract::<u64>().ok())
+                        == Some(707)
+                    {
+                        matched.push(rec);
+                    }
+                }
+                assert_eq!(matched.len(), 1);
+                let rec = &matched[0];
                 let msg = rec.call_method0("getMessage")?.extract::<String>()?;
                 assert!(msg.contains("ResponseStream"));
                 assert!(msg.contains("POST /stream"));

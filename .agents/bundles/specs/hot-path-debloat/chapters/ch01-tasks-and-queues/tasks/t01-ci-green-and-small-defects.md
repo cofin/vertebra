@@ -49,7 +49,7 @@ plan_commit: 6c2bf6a
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: 167052ec0
 sources:
   - id: storage-glob
     resource: repo:src/py/vertebra/storage/_common.py

@@ -13,12 +13,12 @@ chapters:
   - ch03-python-modules
   - ch04-rust-ts-tools-ci
   - ch05-test-consolidation
-current_chapter: ch02-hot-paths
-current_task: null
+current_chapter: ch03-python-modules
+current_task: hot-path-debloat:ch03:t01
 planning_quality: standard
 plan_revision: 1
 plan_commit: 6c2bf6a
-state_revision: 2
+state_revision: 3
 last_reviewed_commit: null
 generated:
   by: agent:antigravity
@@ -95,11 +95,11 @@ Profiling confirms external event loops remain 1-10% of worker CPU (ADR-012 stay
 ## 5. Implementation Plan
 
 - [x] ch01-tasks-and-queues — Requests in tasks, correct queues, and green CI (chapters/ch01-tasks-and-queues/spec.md)
-- [ ] ch02-hot-paths — Faster database and cache routes (chapters/ch02-hot-paths/spec.md)
+- [x] ch02-hot-paths — Faster database and cache routes (chapters/ch02-hot-paths/spec.md)
 - [ ] ch03-python-modules — Fewer Python modules (chapters/ch03-python-modules/spec.md)
 - [ ] ch04-rust-ts-tools-ci — Less duplicate Rust, TypeScript, tools, and CI (chapters/ch04-rust-ts-tools-ci/spec.md)
 - [ ] ch05-test-consolidation — Smaller, faster tests (chapters/ch05-test-consolidation/spec.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- Active chapter: `ch01-tasks-and-queues` on branch `feat/hot-path-debloat`.
+- Active chapter: `ch03-python-modules` (next stacked PR after `feat/hot-path-debloat-ch02`).

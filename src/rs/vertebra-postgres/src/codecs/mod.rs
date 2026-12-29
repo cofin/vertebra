@@ -600,6 +600,32 @@ pub(crate) fn decode_value_with_catalog_at_depth(
     let Some(bytes) = raw else {
         return Ok(PgValue::Null);
     };
+    let base_oid = catalog.resolve_domain_base(oid)?;
+    decode_value_with_resolved_oid_at_depth(base_oid, format, Some(bytes), ctx, catalog, depth)
+}
+
+/// Decode a wire value whose column domain chain has already been resolved to `base_oid`.
+pub(crate) fn decode_value_with_resolved_oid(
+    base_oid: u32,
+    format: Format,
+    raw: Option<&[u8]>,
+    ctx: &CodecContext,
+    catalog: &TypeCatalog,
+) -> Result<PgValue, PostgresError> {
+    decode_value_with_resolved_oid_at_depth(base_oid, format, raw, ctx, catalog, 0)
+}
+
+pub(crate) fn decode_value_with_resolved_oid_at_depth(
+    base_oid: u32,
+    format: Format,
+    raw: Option<&[u8]>,
+    ctx: &CodecContext,
+    catalog: &TypeCatalog,
+    depth: usize,
+) -> Result<PgValue, PostgresError> {
+    let Some(bytes) = raw else {
+        return Ok(PgValue::Null);
+    };
     if bytes.len() > ctx.max_field_bytes {
         return Err(PostgresError::Data(format!(
             "field length {} exceeds max_field_bytes {}",
@@ -613,8 +639,6 @@ pub(crate) fn decode_value_with_catalog_at_depth(
             ctx.max_nesting_depth
         )));
     }
-
-    let base_oid = catalog.resolve_domain_base(oid)?;
 
     match (base_oid, format) {
         (BOOL_OID, Format::Binary) => match bytes {
@@ -862,7 +886,7 @@ pub(crate) fn decode_value_with_catalog_at_depth(
             _ => match format {
                 Format::Text => Ok(PgValue::Text(validate_no_nul_utf8(bytes)?)),
                 Format::Binary => Err(PostgresError::Data(format!(
-                    "cannot decode unknown PostgreSQL OID {oid} from binary format"
+                    "cannot decode unknown PostgreSQL OID {base_oid} from binary format"
                 ))),
             },
         },

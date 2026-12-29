@@ -4,7 +4,5 @@ pub mod http;
 pub(crate) mod mount;
 pub mod scope;
 
-pub use http::{
-    RsgiHttpProtocol, RsgiReadyAwaitable, RsgiTransport, drive_rsgi_batch, get_rsgi_done,
-};
+pub use http::{RsgiHttpProtocol, RsgiTransport, drive_rsgi_batch};
 pub use scope::RsgiScope;

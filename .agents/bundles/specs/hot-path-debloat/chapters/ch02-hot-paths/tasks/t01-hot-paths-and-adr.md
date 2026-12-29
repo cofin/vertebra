@@ -6,7 +6,7 @@ title: "Implement Future-free TaskAwaitable, blocking_lane, row/HTTP/worker opti
 description: "Evolve TaskAwaitable to hold its own result and resume _RequestTask directly, add blocking_lane for SQLite/DuckDB/Oracle, remove row-decoding and HTTP allocations, freeze startup heap, update benchmark apps/docs, amend ADR-012, and close superseded specs."
 status: stable
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -24,9 +24,10 @@ tests:
 estimated_loc: 800
 plan_revision: 1
 plan_commit: 6c2bf6a
-state_revision: 1
+state_revision: 2
 claimed_by: null
 claimed_at: null
+completed_at: "2026-12-28T20:58:00Z"
 commit: null
 sources:
   - id: py-async
@@ -58,4 +59,4 @@ Deliver Chapter 2 after `ch01-tasks-and-queues` merges.[^py-async]
 - `make dev && make lint-all && make test && make rs-bench`
 
 ## Acceptance Criteria
-- [ ] All Chapter 2 optimizations, benchmarks, ADR-012 amendment, and spec closures pass.
+- [x] All Chapter 2 optimizations, benchmarks, ADR-012 amendment, and spec closures pass.

@@ -14,7 +14,7 @@ use vertebra_db::py_async::{
 use crate::client::{SQLITE_COMPLETION_DRAINER_ATTR, extract_params_sequence};
 use crate::errors::SqliteClientError;
 use crate::value::{BoundParams, SqliteValue, StatementOutcome};
-use crate::worker::SqlitePool;
+use crate::worker::{OpCancel, SqlitePool};
 
 /// Reason a cursor rejects a call because of its own state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,14 +494,18 @@ impl AsyncSQLiteCursor {
         run: F,
     ) -> PyResult<Bound<'py, TaskAwaitable>>
     where
-        F: FnOnce(&SqlitePool, u64) -> Result<StatementOutcome, SqliteClientError> + Send + 'static,
+        F: FnOnce(&SqlitePool, &OpCancel) -> Result<StatementOutcome, SqliteClientError>
+            + Send
+            + 'static,
     {
         let this = slf.get();
         let pool = Arc::clone(&this.pool);
         // BEGIN and the statement each claim a worker slot. Keep the statement
         // cancellable across the handoff even when BEGIN has already returned.
-        let begin_id = begin.then(|| pool.next_op_id());
-        let op_id = pool.next_op_id();
+        let begin_op = begin.then(|| pool.next_op_id());
+        let cancel_begin_op = begin_op.clone();
+        let op = pool.next_op_id();
+        let cancel_op = op.clone();
         let cancel_pool = Arc::clone(&pool);
         let cursor = slf.clone().unbind();
         let guard = Arc::new(guard);
@@ -510,15 +514,12 @@ impl AsyncSQLiteCursor {
             slf.py(),
             move || {
                 let result = (|| {
-                    if let Some(id) = begin_id {
-                        if pool.in_transaction() {
-                            pool.discard_op(id);
-                        } else {
-                            pool.begin_with_op_id(id, "IMMEDIATE".to_string())
-                                .inspect_err(|_| pool.discard_op(op_id))?;
-                        }
+                    if let Some(ref b_op) = begin_op
+                        && !pool.in_transaction()
+                    {
+                        pool.begin_with_op_id(b_op, "IMMEDIATE".to_string())?;
                     }
-                    run(&pool, op_id)
+                    run(&pool, &op)
                 })();
                 match result {
                     Ok(outcome) => Ok((outcome, guard)),
@@ -540,20 +541,14 @@ impl AsyncSQLiteCursor {
                 err.into_py_err(py)
             },
             move || {
-                cancel_pool.cancel_operation(op_id);
-                if let Some(id) = begin_id {
-                    cancel_pool.cancel_operation(id);
+                cancel_pool.cancel_operation(&cancel_op);
+                if let Some(ref b_op) = cancel_begin_op {
+                    cancel_pool.cancel_operation(b_op);
                 }
                 cancel_guard.settle_with(CursorState::clear_result);
             },
             SQLITE_COMPLETION_DRAINER_ATTR,
         )
-        .inspect_err(|_| {
-            this.pool.discard_op(op_id);
-            if let Some(id) = begin_id {
-                this.pool.discard_op(id);
-            }
-        })
     }
 }
 

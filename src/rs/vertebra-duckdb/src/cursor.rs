@@ -24,7 +24,7 @@ use vertebra_db::wire_encode::validate_json;
 
 use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::errors::DuckDBClientError;
-use crate::inner::{ColumnHint, DuckDBInner, StatementOutcome};
+use crate::inner::{CancelFlag, ColumnHint, DuckDBInner, StatementOutcome};
 use crate::values::{
     duck_value_to_py, duck_value_to_py_with_hint, extract_bound_params, extract_parameter_sets,
 };
@@ -436,7 +436,7 @@ impl SyncDuckDBCursor {
     /// detached and dropped only after the interpreter is attached again.
     fn run_and_install<F>(&self, py: Python<'_>, begin: bool, run: F) -> PyResult<()>
     where
-        F: FnOnce(&DuckDBInner, &Arc<AtomicBool>) -> Result<StatementOutcome, DuckDBClientError>
+        F: FnOnce(&DuckDBInner, &Arc<CancelFlag>) -> Result<StatementOutcome, DuckDBClientError>
             + Send,
     {
         let inner = &self.inner;
@@ -709,7 +709,7 @@ impl AsyncDuckDBCursor {
         run: F,
     ) -> PyResult<Bound<'py, TaskAwaitable>>
     where
-        F: FnOnce(&DuckDBInner, &Arc<AtomicBool>) -> Result<StatementOutcome, DuckDBClientError>
+        F: FnOnce(&DuckDBInner, &Arc<CancelFlag>) -> Result<StatementOutcome, DuckDBClientError>
             + Send
             + 'static,
     {

@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use vertebra_db::py_async::{
-    TaskAwaitable, spawn_rust_db_task_with_attr, spawn_rust_db_task_with_attr_and_cancel,
-    spawn_rust_db_task_with_attr_and_future,
+    TaskAwaitable, TaskHandle, spawn_rust_db_task_with_attr,
+    spawn_rust_db_task_with_attr_and_cancel, spawn_rust_db_task_with_attr_and_future,
 };
 
 pub(super) struct CachedReplicationPyTypes {
@@ -370,7 +370,7 @@ pub(crate) fn extract_proto_version(obj: &Bound<'_, PyAny>) -> PyResult<u8> {
 
 pub(super) struct ReplicationNextState {
     next_id: u64,
-    claimed: Option<(u64, Py<PyAny>)>,
+    claimed: Option<(u64, TaskHandle)>,
     pub(super) in_flight: HashSet<u64>,
 }
 
@@ -396,13 +396,8 @@ impl ReplicationNextControl {
         py: Python<'_>,
     ) -> PyResult<(u64, ReplicationInFlightGuard)> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, ref fut)) = st.claimed {
-            let done = fut
-                .bind(py)
-                .call_method0("done")
-                .and_then(|v| v.extract::<bool>())
-                .unwrap_or(false);
-            if !done {
+        if let Some((_, ref handle)) = st.claimed {
+            if !handle.is_done() {
                 return Err(postgres_error_to_py(
                     py,
                     PostgresError::Interface(
@@ -425,10 +420,10 @@ impl ReplicationNextControl {
         ))
     }
 
-    pub(super) fn attach_future(&self, id: u64, future: Py<PyAny>) {
+    pub(super) fn attach_future(&self, id: u64, handle: TaskHandle) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.in_flight.contains(&id) {
-            st.claimed = Some((id, future));
+            st.claimed = Some((id, handle));
         }
     }
 
@@ -527,7 +522,7 @@ impl AsyncPostgresReplication {
                     Err(err) => Err(PendingReplicationError { err, _guard: guard }),
                 }
             },
-            move |py, py_fut, mut outcome| {
+            move |py, handle, mut outcome| {
                 let Some(delivery) = outcome.delivery.take() else {
                     drop(outcome);
                     return if stop_on_none {
@@ -536,7 +531,7 @@ impl AsyncPostgresReplication {
                         Ok(py.None())
                     };
                 };
-                if py_fut.call_method0("cancelled")?.extract::<bool>()? {
+                if handle.is_cancelled() {
                     drop(delivery);
                     drop(outcome);
                     return Err(pyo3::exceptions::asyncio::CancelledError::new_err(
@@ -544,7 +539,7 @@ impl AsyncPostgresReplication {
                     ));
                 }
                 let py_record = replication_stream_event_to_python(py, delivery.event())?;
-                if py_fut.call_method0("cancelled")?.extract::<bool>()? {
+                if handle.is_cancelled() {
                     drop(delivery);
                     drop(outcome);
                     return Err(pyo3::exceptions::asyncio::CancelledError::new_err(
@@ -570,7 +565,7 @@ impl AsyncPostgresReplication {
             POSTGRES_COMPLETION_DRAINER_ATTR,
         )?;
         self.next_ctl
-            .attach_future(call_id, awaitable.future_handle(py));
+            .attach_future(call_id, awaitable.task_handle());
         Bound::new(py, awaitable)
     }
 

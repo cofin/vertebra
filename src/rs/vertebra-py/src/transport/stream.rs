@@ -1,7 +1,7 @@
 use super::submit::{
     ResponseSubmitter, flush_shm_response_notification, map_shm_submit_err, with_buffer_slice,
 };
-use super::{SHM_RESPONSE_LOCK, SHM_TRANSPORT, shm_transport_initialized};
+use super::{INLINE_SUBMIT_THRESHOLD, SHM_RESPONSE_LOCK, SHM_TRANSPORT, shm_transport_initialized};
 use crate::asgi::encode_py_headers_into;
 use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -489,13 +489,44 @@ pub(crate) mod closed_streams {
         }
     }
 
-    /// Stop tracking `request_id` and drop any stored waiters/callbacks safely under the GIL if needed.
-    pub(crate) fn forget_stream(request_id: u64) {
-        let removed = {
-            let mut st = state_lock();
-            st.early_closed.remove(&request_id);
-            st.entries.remove(&request_id)
-        };
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum InlineCreditOutcome {
+        Accepted,
+        Closed,
+        WouldBlock,
+    }
+
+    /// Try to ensure the stream entry exists and consume one credit without blocking.
+    pub(crate) fn try_consume_credit_inline(
+        request_id: u64,
+        needs_credit: bool,
+    ) -> InlineCreditOutcome {
+        let mut st = state_lock();
+        if st.early_closed.contains(&request_id) {
+            return InlineCreditOutcome::Closed;
+        }
+        let initial = initial_stream_credit();
+        let entry = st.entries.entry(request_id).or_insert_with(|| FlowEntry {
+            credits: initial,
+            closed: false,
+            waiters: Vec::new(),
+            disconnect_cbs: Vec::new(),
+        });
+        if entry.closed {
+            return InlineCreditOutcome::Closed;
+        }
+        if !needs_credit {
+            return InlineCreditOutcome::Accepted;
+        }
+        if entry.credits > 0 {
+            entry.credits -= 1;
+            InlineCreditOutcome::Accepted
+        } else {
+            InlineCreditOutcome::WouldBlock
+        }
+    }
+
+    fn drop_entry_detached(removed: Option<FlowEntry>) {
         if let Some(entry) = removed
             && (!entry.waiters.is_empty() || !entry.disconnect_cbs.is_empty())
         {
@@ -505,12 +536,44 @@ pub(crate) mod closed_streams {
         }
     }
 
+    /// Stop tracking `request_id` and drop any stored waiters/callbacks safely under the GIL if needed.
+    pub(crate) fn forget_stream(request_id: u64) {
+        let removed = {
+            let mut st = state_lock();
+            st.early_closed.remove(&request_id);
+            st.entries.remove(&request_id)
+        };
+        drop_entry_detached(removed);
+    }
+
+    /// Drop any live flow-control entry for `request_id` while keeping its closed tombstone.
+    pub(crate) fn forget_entry_keeping_closed(request_id: u64) {
+        let removed = {
+            let mut st = state_lock();
+            let entry = st.entries.remove(&request_id);
+            st.record_early_closed(request_id);
+            entry
+        };
+        drop_entry_detached(removed);
+    }
+
     /// Stop tracking `request_id` while already holding `py`.
     pub(crate) fn forget_stream_with_py(_py: Python<'_>, request_id: u64) {
         let removed = {
             let mut st = state_lock();
             st.early_closed.remove(&request_id);
             st.entries.remove(&request_id)
+        };
+        drop(removed);
+    }
+
+    /// Drop any live flow-control entry for `request_id` while keeping its closed tombstone.
+    pub(crate) fn forget_entry_keeping_closed_with_py(_py: Python<'_>, request_id: u64) {
+        let removed = {
+            let mut st = state_lock();
+            let entry = st.entries.remove(&request_id);
+            st.record_early_closed(request_id);
+            entry
         };
         drop(removed);
     }
@@ -545,6 +608,69 @@ pub(crate) mod closed_streams {
             bridge.submit_stream_frame(probe),
             Ok(StreamDelivery::Closed) | Err(_)
         )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn forget_entry_keeping_closed_preserves_tombstone_and_drops_entry() {
+            Python::initialize();
+            let request_id = u64::MAX - 42;
+            {
+                let mut st = state_lock();
+                st.early_closed.remove(&request_id);
+                st.entries.insert(
+                    request_id,
+                    FlowEntry {
+                        credits: 4,
+                        closed: true,
+                        waiters: Vec::new(),
+                        disconnect_cbs: Vec::new(),
+                    },
+                );
+            }
+            Python::attach(|py| {
+                forget_entry_keeping_closed_with_py(py, request_id);
+                {
+                    let st = state_lock();
+                    assert!(!st.entries.contains_key(&request_id));
+                    assert!(st.early_closed.contains(&request_id));
+                }
+                assert_eq!(
+                    try_consume_credit_inline(request_id, true),
+                    InlineCreditOutcome::Closed
+                );
+                assert!(!state_lock().entries.contains_key(&request_id));
+                forget_stream_with_py(py, request_id);
+            });
+
+            {
+                let mut st = state_lock();
+                st.entries.insert(
+                    request_id,
+                    FlowEntry {
+                        credits: 0,
+                        closed: true,
+                        waiters: Vec::new(),
+                        disconnect_cbs: Vec::new(),
+                    },
+                );
+            }
+            forget_entry_keeping_closed(request_id);
+            {
+                let st = state_lock();
+                assert!(!st.entries.contains_key(&request_id));
+                assert!(st.early_closed.contains(&request_id));
+            }
+            assert_eq!(
+                try_consume_credit_inline(request_id, true),
+                InlineCreditOutcome::Closed
+            );
+            assert!(!state_lock().entries.contains_key(&request_id));
+            forget_stream(request_id);
+        }
     }
 }
 
@@ -815,7 +941,7 @@ fn submit_shm_stream_frames_on_transport(
                     && !chunk_body.is_empty()
                     && !closed_streams::consume_credit_blocking(request_id)
                 {
-                    closed_streams::forget_stream(request_id);
+                    closed_streams::forget_entry_keeping_closed(request_id);
                     aborted_closed = true;
                     return Ok(());
                 }
@@ -883,6 +1009,69 @@ pub(super) fn submit_shm_stream_frames(
     if !is_control_channel && closed_streams::reported_closed(request_id) {
         return Ok(StreamDelivery::Closed);
     }
+
+    if let [frame] = frames
+        && frame.headers_raw.len().saturating_add(frame.body.len())
+            <= INLINE_SUBMIT_THRESHOLD.min(max_payload)
+        && let Backend::SharedMemory(rp) = transport.backend()
+    {
+        let credit = if is_control_channel {
+            closed_streams::InlineCreditOutcome::Accepted
+        } else {
+            closed_streams::try_consume_credit_inline(request_id, !frame.body.is_empty())
+        };
+        match credit {
+            closed_streams::InlineCreditOutcome::Closed => {
+                closed_streams::forget_entry_keeping_closed_with_py(py, request_id);
+                return Ok(StreamDelivery::Closed);
+            }
+            closed_streams::InlineCreditOutcome::Accepted => {
+                let _shm_guard = SHM_RESPONSE_LOCK.acquire(py);
+                match rp.send_stream_frame(
+                    request_id,
+                    status,
+                    frame.flags,
+                    frame.headers_raw,
+                    frame.body,
+                ) {
+                    Ok(()) => {
+                        let mut pending = true;
+                        flush_shm_response_notification(transport, &mut pending)
+                            .map_err(|e| map_shm_submit_err((true, e)))?;
+                    }
+                    Err(vertebra_core::transport::ring_pair::RingPairError::Channel(
+                        vertebra_core::channel::ChannelError::Full,
+                    )) => {
+                        py.detach(|| -> Result<(), (bool, TransportError)> {
+                            transport.notify_response().map_err(|e| (true, e))?;
+                            rp.send_stream_frame_blocking(
+                                request_id,
+                                status,
+                                frame.flags,
+                                frame.headers_raw,
+                                frame.body,
+                            )
+                            .map_err(|_| (false, TransportError::Disconnected))?;
+                            let mut p = true;
+                            flush_shm_response_notification(transport, &mut p)
+                                .map_err(|e| (true, e))
+                        })
+                        .map_err(map_shm_submit_err)?;
+                    }
+                    Err(_) => {
+                        return Err(map_shm_submit_err((false, TransportError::Disconnected)));
+                    }
+                }
+                drop(_shm_guard);
+                if !is_control_channel && (frame.flags & (FLAG_FINAL | FLAG_ERROR)) != 0 {
+                    closed_streams::forget_stream_with_py(py, request_id);
+                }
+                return Ok(StreamDelivery::Accepted);
+            }
+            closed_streams::InlineCreditOutcome::WouldBlock => {}
+        }
+    }
+
     py.detach(|| submit_shm_stream_frames_on_transport(transport, request_id, status, frames))
         .map_err(map_shm_submit_err)
 }

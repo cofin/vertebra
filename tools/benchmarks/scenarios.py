@@ -88,6 +88,10 @@ SCENARIOS: dict[str, Scenario] = {
         path="/async-db?min=10&max=50&limit=50",
         description="HttpArena pooled async PostgreSQL items query",
     ),
+    "async_db_json": Scenario(
+        path="/async-db-json?min=10&max=50&limit=50",
+        description="Pooled async items query returned directly via fetch_json_bytes",
+    ),
     "queries_1": Scenario(
         path="/queries?queries=1",
         description="TechEmpower 1 database query",

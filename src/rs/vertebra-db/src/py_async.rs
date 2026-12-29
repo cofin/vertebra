@@ -15,12 +15,13 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyCapsule;
+pub use vertebra_core::blocking_lane;
 pub use vertebra_core::py_async::{
     CompletedTask as CompletedDbTask, CompletionDrainer as DbCompletionDrainer,
-    OutcomeProducer as DbOutcomeProducer, ReadyAwaitable, RuntimeConfig, TaskAwaitable,
-    block_on_runtime as block_on_db, configure_runtime, ready_err, ready_ok,
-    runtime_handle as db_runtime_handle, spawn_blocking_completion,
-    spawn_blocking_completion_with_cancel,
+    ManualTaskCompletion, OutcomeProducer as DbOutcomeProducer, ReadyAwaitable, RuntimeConfig,
+    TaskAwaitable, TaskHandle, block_on_runtime as block_on_db, configure_runtime,
+    create_manual_task_awaitable, ready_err, ready_ok, runtime_handle as db_runtime_handle,
+    spawn_blocking_completion, spawn_blocking_completion_with_cancel,
     spawn_rust_task_with_attr as spawn_rust_db_task_with_attr,
     spawn_rust_task_with_attr_and_cancel as spawn_rust_db_task_with_attr_and_cancel,
     spawn_rust_task_with_attr_and_future as spawn_rust_db_task_with_attr_and_future,
@@ -560,20 +561,21 @@ mod tests {
             globals.set_item("spawn", spawn).unwrap();
             let script = CString::new(concat!(
                 "import asyncio\n",
-                "class BrokenFuture:\n",
-                "    def add_done_callback(self, cb):\n",
-                "        raise RuntimeError('callback registration failed')\n",
+                "class ReadOnlyLoop(asyncio.SelectorEventLoop):\n",
+                "    def __setattr__(self, name, value):\n",
+                "        if name == '_test_drainer_cb_fail':\n",
+                "            raise RuntimeError('callback registration failed')\n",
+                "        super().__setattr__(name, value)\n",
                 "async def main():\n",
-                "    loop = asyncio.get_running_loop()\n",
-                "    orig = loop.create_future\n",
-                "    loop.create_future = lambda: BrokenFuture()\n",
                 "    try:\n",
                 "        spawn()\n",
                 "    except RuntimeError as exc:\n",
                 "        return str(exc)\n",
-                "    finally:\n",
-                "        loop.create_future = orig\n",
-                "result = asyncio.run(main())\n",
+                "loop = ReadOnlyLoop()\n",
+                "try:\n",
+                "    result = loop.run_until_complete(main())\n",
+                "finally:\n",
+                "    loop.close()\n",
             ))
             .unwrap();
             py.run(&script, Some(&globals), None).unwrap();
@@ -760,20 +762,21 @@ mod tests {
             globals.set_item("spawn", spawn).unwrap();
             let script = CString::new(concat!(
                 "import asyncio\n",
-                "class BrokenFuture:\n",
-                "    def add_done_callback(self, cb):\n",
-                "        raise RuntimeError('custom callback registration failed')\n",
+                "class ReadOnlyLoop(asyncio.SelectorEventLoop):\n",
+                "    def __setattr__(self, name, value):\n",
+                "        if name == '_test_drainer_custom_reg_fail':\n",
+                "            raise RuntimeError('custom callback registration failed')\n",
+                "        super().__setattr__(name, value)\n",
                 "async def main():\n",
-                "    loop = asyncio.get_running_loop()\n",
-                "    orig = loop.create_future\n",
-                "    loop.create_future = lambda: BrokenFuture()\n",
                 "    try:\n",
                 "        spawn()\n",
                 "    except RuntimeError as exc:\n",
                 "        return str(exc)\n",
-                "    finally:\n",
-                "        loop.create_future = orig\n",
-                "result = asyncio.run(main())\n",
+                "loop = ReadOnlyLoop()\n",
+                "try:\n",
+                "    result = loop.run_until_complete(main())\n",
+                "finally:\n",
+                "    loop.close()\n",
             ))
             .unwrap();
             py.run(&script, Some(&globals), None).unwrap();
@@ -805,8 +808,8 @@ mod tests {
         let flag_drop = Arc::clone(&dropped_after_cancel);
 
         Python::attach(|py| {
-            let captured_future: Arc<Mutex<Option<Py<PyAny>>>> = Arc::new(Mutex::new(None));
-            let captured_for_spawn = Arc::clone(&captured_future);
+            let captured_handle: Arc<Mutex<Option<super::TaskHandle>>> = Arc::new(Mutex::new(None));
+            let captured_for_spawn = Arc::clone(&captured_handle);
             let spawn_ok =
                 PyCFunction::new_closure(py, None, None, move |args: &Bound<'_, PyTuple>, _| {
                     let flag_m = Arc::clone(&flag_match);
@@ -814,19 +817,19 @@ mod tests {
                     let aw = spawn_rust_db_task_with_attr_and_future(
                         args.py(),
                         async { Ok::<i64, String>(42) },
-                        move |py, fut, val| {
+                        move |py, handle, val| {
                             let is_same = cap
                                 .lock()
                                 .unwrap()
                                 .as_ref()
-                                .is_some_and(|saved| saved.bind(py).is(&fut));
+                                .is_some_and(|saved| saved.ptr_eq(handle));
                             flag_m.store(is_same, Ordering::SeqCst);
                             Ok(val.into_pyobject(py)?.into_any().unbind())
                         },
                         |_, e| pyo3::exceptions::PyRuntimeError::new_err(e),
                         "_test_drainer_with_future",
                     )?;
-                    *captured_for_spawn.lock().unwrap() = Some(aw.future_handle(args.py()));
+                    *captured_for_spawn.lock().unwrap() = Some(aw.task_handle());
                     Bound::new(args.py(), aw).map(Bound::unbind)
                 })
                 .expect("spawn_ok");
@@ -838,8 +841,8 @@ mod tests {
                     let aw = spawn_rust_db_task_with_attr_and_future(
                         args.py(),
                         async move { Ok::<DropFlag, String>(guard) },
-                        move |_py, fut, guard| {
-                            let cancelled = fut.call_method0("cancelled")?.extract::<bool>()?;
+                        move |_py, handle, guard| {
+                            let cancelled = handle.is_cancelled();
                             flag_c.store(cancelled, Ordering::SeqCst);
                             drop(guard);
                             Ok(42_i64.into_pyobject(_py)?.into_any().unbind())

@@ -15,7 +15,7 @@ use super::{CommandBudget, ExchangeState, PostgresConnection, TransactionStatus}
 /// State of a cached extended query driven directly from the Python event-loop thread.
 #[cfg(unix)]
 pub(crate) struct LoopCachedExchange {
-    pub(crate) sql: String,
+    pub(crate) clean_oneshot_sql: bool,
     collector: Option<crate::extended::ExtendedQueryCollector>,
     ctx: Arc<crate::codecs::CodecContext>,
     pub(crate) saw_session_change: bool,
@@ -668,6 +668,7 @@ impl PostgresConnection {
         );
 
         if cache_enabled && let Some(cached) = self.statement_cache.get_by_key(&stmt_key) {
+            self.last_query_clean_oneshot_sql = Some(cached.clean_oneshot_sql);
             return self
                 .execute_cached_named_statement_inner(
                     &cached.name,
@@ -677,6 +678,7 @@ impl PostgresConnection {
                 )
                 .await;
         }
+        self.last_query_clean_oneshot_sql = None;
 
         let prev_unnamed = self.unnamed_statement_valid;
         let stmt_name = if cache_enabled {
@@ -751,13 +753,15 @@ impl PostgresConnection {
         } else if let Some(desc) = done.description {
             self.statement_descriptions
                 .insert(sql.to_owned(), desc.clone());
-            if cache_enabled {
-                self.statement_cache.insert_named(
+            if cache_enabled
+                && let Some(inserted) = self.statement_cache.insert_named(
                     stmt_name,
                     stmt_key.sql,
                     stmt_key.param_oids,
                     desc,
-                );
+                )
+            {
+                self.last_query_clean_oneshot_sql = Some(inserted.clean_oneshot_sql);
             }
         }
         let mut owned = crate::metadata::OwnedTextResult::new(
@@ -940,7 +944,7 @@ impl PostgresConnection {
         Ok(LoopPrepareOutcome::Ready {
             fd,
             exchange: Box::new(LoopCachedExchange {
-                sql: sql.to_owned(),
+                clean_oneshot_sql: cached.clean_oneshot_sql,
                 collector: Some(collector),
                 ctx,
                 saw_session_change: false,

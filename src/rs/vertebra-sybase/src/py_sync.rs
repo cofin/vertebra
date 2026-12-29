@@ -336,17 +336,18 @@ pub(crate) fn result_to_py_dicts(
     py: Python<'_>,
     result: &SybaseQueryResult,
 ) -> PyResult<Py<PyList>> {
-    let col_names: Vec<String> = result
+    let col_keys: Vec<Bound<'_, pyo3::types::PyString>> = result
         .columns
         .iter()
         .enumerate()
-        .map(|(idx, c)| display_column_name(c, idx))
+        .map(|(idx, c)| pyo3::types::PyString::new(py, &display_column_name(c, idx)))
         .collect();
+    let fallback_key = pyo3::types::PyString::new(py, "col");
     let mut dicts: Vec<Py<PyDict>> = Vec::with_capacity(result.rows.len());
     for row in &result.rows {
         let dict = PyDict::new(py);
         for (idx, cell) in row.iter().enumerate() {
-            let key = col_names.get(idx).map(String::as_str).unwrap_or("col");
+            let key = col_keys.get(idx).unwrap_or(&fallback_key);
             let val = cell_to_py(py, cell)?;
             dict.set_item(key, val)?;
         }

@@ -229,7 +229,7 @@ fn replication_next_control_retires_cancelled_future_before_next_claim() {
                     postgres_error_to_py,
                     POSTGRES_COMPLETION_DRAINER_ATTR,
                 )?;
-                ctl_spawn.attach_future(id, aw.future_handle(args.py()));
+                ctl_spawn.attach_future(id, aw.task_handle());
                 Bound::new(args.py(), aw).map(Bound::unbind)
             })
             .unwrap();

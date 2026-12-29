@@ -433,6 +433,27 @@ pub fn row_to_py_dict(
     Ok(dict.unbind())
 }
 
+/// Convert multiple rows into a Python `list[dict[str, Any]]`, allocating column-name strings once.
+pub fn rows_to_py_dicts(
+    py: Python<'_>,
+    cols: &[Db2ColumnMeta],
+    rows: &[Vec<Db2CellValue>],
+) -> PyResult<Py<PyAny>> {
+    let keys: Vec<Bound<'_, PyString>> = cols
+        .iter()
+        .map(|col| PyString::new(py, col.name.as_str()))
+        .collect();
+    let mut dicts = Vec::with_capacity(rows.len());
+    for row in rows {
+        let dict = PyDict::new(py);
+        for (key, cell) in keys.iter().zip(row.iter()) {
+            dict.set_item(key, cell_to_py(py, cell)?)?;
+        }
+        dicts.push(dict);
+    }
+    Ok(PyList::new(py, dicts)?.into_any().unbind())
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CString;
