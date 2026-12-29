@@ -1657,3 +1657,49 @@ async def test_asgi_mcp_preserves_percent_encoded_raw_path(
         assert decoded["result"]["content"][0]["text"] == expected
     finally:
         await core.aclose()
+
+
+async def test_asgi_mcp_sse_disconnect_watcher_ignores_http_request_events() -> None:
+    """MCP SSE disconnect watcher keeps waiting for http.disconnect after http.request frames."""
+    core = MCPCore()
+    asgi_app = AsgiMCPApp(core)
+    disconnect_ready = asyncio.Event()
+    stream_closed = asyncio.Event()
+
+    async def _endless_stream() -> AsyncIterator[bytes]:
+        try:
+            yield b"data: hello\n\n"
+            await asyncio.sleep(60)
+        finally:
+            stream_closed.set()
+
+    raw_events: list[dict[str, Any]] = [
+        {"type": "http.request", "body": b"", "more_body": False},
+        {"type": "http.disconnect"},
+    ]
+    events = iter(raw_events)
+
+    async def _receive() -> dict[str, Any]:
+        ev = next(events)
+        if ev["type"] == "http.disconnect":
+            await disconnect_ready.wait()
+        return ev
+
+    sent: list[dict[str, Any]] = []
+
+    async def _send(msg: dict[str, Any]) -> None:
+        sent.append(msg)
+        if msg.get("type") == "http.response.body" and msg.get("body") == b"data: hello\n\n":
+            disconnect_ready.set()
+
+    try:
+        await asyncio.wait_for(
+            asgi_app._send_streaming_response(
+                200, [(b"content-type", b"text/event-stream")], _endless_stream(), _receive, _send
+            ),
+            timeout=2.0,
+        )
+        assert stream_closed.is_set()
+        assert any(m.get("body") == b"data: hello\n\n" for m in sent)
+    finally:
+        await core.aclose()

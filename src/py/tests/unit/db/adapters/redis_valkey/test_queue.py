@@ -31,7 +31,9 @@ from vertebra.db.driver import (
 )
 from vertebra.db.driver.capabilities import (
     AsyncQueueCancelRequestCapable,
+    AsyncQueuePayloadCapable,
     SyncQueueCancelRequestCapable,
+    SyncQueuePayloadCapable,
 )
 from vertebra.framework.queues import QueueConfig, ValkeyQueueBackend
 from vertebra.typing import (
@@ -320,6 +322,72 @@ class _ValkeyInMemoryRESPDriver:
                     self.zsets[terminal_key][jid] = float(comp_ms)
                     expired += 1
             return expired
+
+        if script is resp_scripts_mod._STORE_REPLACE_PAYLOAD_LUA:
+            jobs_key = keys[0]
+            jid, attempt, expected_b64, payload_b64, now_ms = (
+                str(args[0]),
+                int(args[1]),
+                str(args[2]),
+                str(args[3]),
+                int(args[4]),
+            )
+            scope = str(args[5]) if len(args) > 5 else "unfinished"
+            raw = self.hashes[jobs_key].get(jid)
+            if not raw:
+                return 0
+            data = decode_json(raw.encode("utf-8"))
+            allowed = (
+                ("ready",) if scope == "unclaimed" else (("claimed",) if scope == "claimed" else ("ready", "claimed"))
+            )
+            if data.get("status") not in allowed or int(data["attempt"]) != attempt:
+                return 0
+            if data.get("payload_b64") != expected_b64:
+                return 0
+            data["payload_b64"] = payload_b64
+            data["updated_at_ms"] = now_ms
+            self.hashes[jobs_key][jid] = encode_json(data)
+            return 1
+
+        if script is resp_scripts_mod._STORE_GET_STATISTICS_LUA:
+            jobs_key = keys[0]
+            queue_filter, now_ms = str(args[0]), int(args[1])
+            ready_cnt = scheduled_cnt = claimed_cnt = completed_cnt = 0
+            dead_letter_cnt = cancelled_cnt = expired_cnt = total_cnt = 0
+            for raw in self.hashes[jobs_key].values():
+                data = decode_json(raw.encode("utf-8"))
+                if queue_filter and data.get("queue") != queue_filter:
+                    continue
+                total_cnt += 1
+                st = data.get("status")
+                if st == "ready":
+                    sched = data.get("scheduled_at_ms")
+                    if sched is not None and int(sched) > now_ms:
+                        scheduled_cnt += 1
+                    else:
+                        ready_cnt += 1
+                elif st == "scheduled":
+                    scheduled_cnt += 1
+                elif st == "claimed":
+                    claimed_cnt += 1
+                elif st == "completed":
+                    completed_cnt += 1
+                elif st == "dead_letter":
+                    dead_letter_cnt += 1
+                elif st in ("cancelled", "interrupted"):
+                    cancelled_cnt += 1
+                elif st == "expired":
+                    expired_cnt += 1
+            return [
+                ready_cnt,
+                scheduled_cnt,
+                claimed_cnt,
+                completed_cnt,
+                dead_letter_cnt,
+                cancelled_cnt,
+                expired_cnt,
+                total_cnt,
+            ]
 
         if script is resp_scripts_mod._STORE_ASSIGN_WORKER_LUA:
             jobs_key = keys[0]
@@ -815,3 +883,76 @@ async def test_resp_queue_store_request_cancel_and_renew_claims(mode: Literal["s
     assert cancelled_record["status"] == "cancelled"
     assert cancelled_record["worker_id"] is None
     assert cancelled_record["error"] == "cancelled"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_resp_queue_replace_payload_statistics_and_ready_only_expire(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify RESP queue stores support replace_payload CAS, get_statistics, and ready-only expire_overdue."""
+    driver: Any = _ValkeyInMemoryRESPDriver() if mode == "sync" else _ValkeyInMemoryAsyncRESPDriver()
+    store: Any = (
+        SyncValkeyQueueStore(driver, key_prefix="vtb:stats")
+        if mode == "sync"
+        else AsyncValkeyQueueStore(driver, key_prefix="vtb:stats")
+    )
+    payload_proto = SyncQueuePayloadCapable if mode == "sync" else AsyncQueuePayloadCapable
+    assert isinstance(cast("object", store), payload_proto)
+
+    now_ms = int(time.time() * 1000)
+    await settle(mode, store.enqueue(QueueEntry(job_id="r-ready", queue="q1", task_name="t", payload=b"v1")))
+    await settle(
+        mode,
+        store.enqueue(
+            QueueEntry(job_id="r-sched", queue="q1", task_name="t", payload=b"s1", scheduled_at_ms=now_ms + 60_000)
+        ),
+    )
+    await settle(
+        mode,
+        store.enqueue(
+            QueueEntry(job_id="r-exp", queue="q1", task_name="t", payload=b"e1", expires_at_ms=now_ms - 1000)
+        ),
+    )
+    await settle(
+        mode,
+        store.enqueue(
+            QueueEntry(job_id="r-claimed", queue="q2", task_name="t", payload=b"c1", expires_at_ms=now_ms - 1000)
+        ),
+    )
+    await settle(mode, store.enqueue(QueueEntry(job_id="r-done", queue="q2", task_name="t", payload=b"d1")))
+
+    claimed = await settle(mode, store.claim(["q2"], limit=2, worker_id="w-1", lease_seconds=30.0))
+    assert {c.job_id for c in claimed} == {"r-claimed", "r-done"}
+    assert await settle(mode, store.ack("r-done", attempt=1, worker_id="w-1")) is True
+
+    assert await settle(mode, store.replace_payload("r-ready", attempt=1, expected=b"bad", payload=b"v2")) is False
+    assert await settle(mode, store.replace_payload("r-ready", attempt=2, expected=b"v1", payload=b"v2")) is False
+    assert await settle(mode, store.replace_payload("r-done", attempt=1, expected=b"d1", payload=b"d2")) is False
+    assert await settle(mode, store.replace_payload("r-ready", attempt=1, expected=b"v1", payload=b"v2")) is True
+    assert (await settle(mode, store.get_entry("r-ready"))).payload == b"v2"
+    assert await settle(mode, store.replace_payload("r-claimed", attempt=1, expected=b"c1", payload=b"c2")) is True
+    assert (await settle(mode, store.get_entry("r-claimed"))).payload == b"c2"
+
+    assert await settle(mode, store.expire_overdue(now_ms=now_ms)) == 1
+    assert await settle(mode, store.get_statistics()) == {
+        "ready": 1,
+        "scheduled": 1,
+        "claimed": 1,
+        "completed": 1,
+        "dead_letter": 0,
+        "cancelled": 0,
+        "expired": 1,
+        "dlq": 0,
+        "total": 5,
+    }
+    assert await settle(mode, store.get_statistics("q1")) == {
+        "ready": 1,
+        "scheduled": 1,
+        "claimed": 0,
+        "completed": 0,
+        "dead_letter": 0,
+        "cancelled": 0,
+        "expired": 1,
+        "dlq": 0,
+        "total": 3,
+    }

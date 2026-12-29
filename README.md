@@ -47,7 +47,7 @@ uv add vertebra-postgres
 uv add vertebra-storage
 ```
 
-The 16 companion packages (including `bundler`, which is kept separate so API-only servers stay slim) are also available as extras on `vertebra-core` (for example `uv add "vertebra-core[sqlite,storage]"`). Both `vertebra-core` and `vertebra-server` also declare `pack` (`vacpack>=0.2.0`) for standalone single-file packaging, and `vertebra-core` declares `server`. Install other third-party libraries such as `sqlalchemy`, `sqlspec`, `pyarrow`, `litestar`, `fastapi`, or `uvloop` directly.
+The 16 companion packages (including `bundler`, which is kept separate so API-only servers stay slim) are also available as extras on `vertebra-core` (for example `uv add "vertebra-core[sqlite,storage]"`). Both `vertebra-core` and `vertebra-server` also declare `pack` (`vacpack>=0.3.0`) for standalone single-file packaging, and `vertebra-core` declares `server`. Install other third-party libraries such as `sqlalchemy`, `sqlspec`, `pyarrow`, `litestar`, `fastapi`, or `uvloop` directly.
 
 ## Run a Server
 

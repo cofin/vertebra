@@ -19,7 +19,6 @@ from tools.benchmarks.apps.db.core import (
     POSTGRES_BENCH_INSTALL_HINT,
     _LoopInitLocks,
     aclose_loop_resources,
-    ensure_task_context,
     mapping_to_fortune_row,
     mapping_to_item_row,
     mapping_to_world_row,
@@ -469,22 +468,18 @@ class AsyncpgWorldDriver:
         _raise_asyncpg_sync_unsupported()
 
     async def fetch_world_async(self, row_id: int) -> WorldRow:
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         return await _asyncpg_fetch_world(pool, row_id)
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         return await _asyncpg_fetch_worlds(pool, row_ids)
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         return await _asyncpg_update_worlds(pool, updates)
 
     async def fetch_fortunes_async(self) -> list[FortuneRow]:
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         return await _asyncpg_fetch_fortunes(pool)
 
@@ -492,7 +487,6 @@ class AsyncpgWorldDriver:
         resolved_limit = clamp_query_count(limit, default=50, maximum=50)
         if min_price > max_price:
             return []
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         return await _asyncpg_query_items(pool, min_price, max_price, resolved_limit)
 
@@ -612,7 +606,6 @@ class PsycopgAsyncWorldDriver:
             return _psycopg_sync_query_items(conn, min_price, max_price, resolved_limit)
 
     async def fetch_world_async(self, row_id: int) -> WorldRow:
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         async with pool.connection() as conn:
             cur = await conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,))
@@ -620,7 +613,6 @@ class PsycopgAsyncWorldDriver:
         return _record_to_world_row(rec, row_id)
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         rows: list[WorldRow] = []
         async with pool.connection() as conn:
@@ -631,7 +623,6 @@ class PsycopgAsyncWorldDriver:
         return rows
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         sorted_updates = sorted(updates, key=lambda pair: pair[0])
         async with pool.connection() as conn, conn.transaction():
@@ -642,7 +633,6 @@ class PsycopgAsyncWorldDriver:
         return [WorldRow(id=row_id, randomNumber=new_value) for row_id, new_value in updates]
 
     async def fetch_fortunes_async(self) -> list[FortuneRow]:
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         async with pool.connection() as conn:
             cur = await conn.execute(_PG_SELECT_FORTUNES_SQL)
@@ -653,7 +643,6 @@ class PsycopgAsyncWorldDriver:
         resolved_limit = clamp_query_count(limit, default=50, maximum=50)
         if min_price > max_price:
             return []
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         async with pool.connection() as conn:
             cur = await conn.execute(_PG_SELECT_ITEMS_PERCENT_SQL, (min_price, max_price, resolved_limit))
@@ -790,22 +779,18 @@ class PsycopgWorldDriver:
             return _psycopg_sync_query_items(conn, min_price, max_price, resolved_limit)
 
     async def fetch_world_async(self, row_id: int) -> WorldRow:
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         return await _asyncpg_fetch_world(pool, row_id)
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         return await _asyncpg_fetch_worlds(pool, row_ids)
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         return await _asyncpg_update_worlds(pool, updates)
 
     async def fetch_fortunes_async(self) -> list[FortuneRow]:
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         return await _asyncpg_fetch_fortunes(pool)
 
@@ -813,7 +798,6 @@ class PsycopgWorldDriver:
         resolved_limit = clamp_query_count(limit, default=50, maximum=50)
         if min_price > max_price:
             return []
-        await ensure_task_context()
         pool = await self._ensure_async_pool()
         return await _asyncpg_query_items(pool, min_price, max_price, resolved_limit)
 

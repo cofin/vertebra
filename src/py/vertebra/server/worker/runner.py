@@ -872,7 +872,6 @@ class Worker:
                 loop_pool,
                 async_native_items,
                 is_current_loop=is_current_loop,
-                use_local=use_local,
             )
         if async_coros:
             self._schedule_tracked_coros(loop_pool, async_coros)
@@ -898,49 +897,19 @@ class Worker:
         items: "list[tuple[int, Any, int, Any] | tuple[int, Any, int, Any, bytes | None, ResponseContentType]]",
         *,
         is_current_loop: bool = False,
-        use_local: bool | None = None,
     ) -> None:
-        """Drive native async items without wrapper coroutines on inline shard loops, or batch-tracked otherwise."""
+        """Drive native async items via ``_RequestTask``, which tracks in-flight count in Rust."""
         primary_loop = loop_pool.primary_loop
-        if is_current_loop:
-            is_inline = True
-        else:
-            running = ZPagesRegistry._running_loop_or_none()
-            is_inline = running is primary_loop or (loop_pool._inline_single and not primary_loop.is_running())
-        if is_inline and loop_pool.has_active_shard_factory(0):
-            bound_local = self._bind_inline_counter(primary_loop) if use_local is None else use_local
-            track_fn = self._track_inline_task if bound_local else self._lame_duck.track_task
-            hooks = loop_pool._stepped_task_hooks
-            prev_hook = hooks[0]
-            hooks[0] = track_fn
-            try:
-                if is_current_loop:
-                    drive_native_batch(items, loop_obj=primary_loop, is_current_loop=True)
-                else:
-                    drive_native_batch(items, loop_obj=primary_loop)
-            except BaseException:
-                for item in items:
-                    coro = item[1]
-                    if inspect.iscoroutine(coro) and inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
-                        coro.close()
-                raise
-            finally:
-                hooks[0] = prev_hook
-            return
-
-        tracked = self._lame_duck.track_coros([item[1] for item in items])
-        tracked_items: list[
-            tuple[int, Any, int, Any] | tuple[int, Any, int, Any, bytes | None, ResponseContentType]
-        ] = [
-            ((item[0], tc, item[2], item[3], item[4], item[5]) if len(item) == 6 else (item[0], tc, item[2], item[3]))
-            for item, tc in zip(items, tracked, strict=True)
-        ]
         try:
-            drive_native_batch(tracked_items, loop_obj=primary_loop)
+            if is_current_loop:
+                drive_native_batch(items, loop_obj=primary_loop, is_current_loop=True)
+            else:
+                drive_native_batch(items, loop_obj=primary_loop)
         except BaseException:
-            for tc in tracked:
-                if isinstance(tc, _TrackedCoroutine):
-                    tc.close_if_unstarted()
+            for item in items:
+                coro = item[1]
+                if inspect.iscoroutine(coro) and inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
+                    coro.close()
             raise
 
     def _schedule_tracked_coros(self, loop_pool: EventLoopPool, coros: list[Coroutine[Any, Any, None]]) -> None:

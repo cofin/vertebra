@@ -178,14 +178,35 @@ def _issued_shm_names() -> list[str]:
 
 
 _ISOLATED_ENV_KEYS: Final[tuple[str, ...]] = (
+    "ALL_PROXY",
     "FLASK_APP",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
     "LITESTAR_APP",
     "LITESTAR_APP_DIR",
     "VERTEBRA_APP",
     "VERTEBRA_APP_DIR",
     "VERTEBRA_RUST_OFFLOAD",
     "VERTEBRA_SERVER_ACTIVE",
+    "all_proxy",
+    "http_proxy",
+    "https_proxy",
 )
+_PROXY_ENV_KEYS: Final[tuple[str, ...]] = (
+    "ALL_PROXY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "http_proxy",
+    "https_proxy",
+)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Strip ambient HTTP proxy variables so loopback test clients connect directly."""
+    del config
+    for key in _PROXY_ENV_KEYS:
+        os.environ.pop(key, None)
 
 
 @pytest.fixture(autouse=True)

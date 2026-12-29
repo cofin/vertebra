@@ -10,7 +10,7 @@ import contextlib
 import sys
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext
@@ -137,9 +137,16 @@ async def run_stdio_server(
                     await _handle_line(raw_line)
             else:
                 while True:
-                    raw_line = await run_sync(sys.stdin.buffer.readline)
-                    if not raw_line:
+                    raw_line, truncated = await run_sync(
+                        _read_bounded_binary_line,
+                        sys.stdin.buffer,
+                        max_message_bytes,
+                    )
+                    if not raw_line and not truncated:
                         break
+                    if truncated:
+                        await _handle_line(b"x" * (max_message_bytes + 1))
+                        continue
                     await _handle_line(raw_line)
 
         if relay_started and created_session_id is not None:
@@ -173,6 +180,27 @@ def _extract_cancelled_key(decoded: Any) -> tuple[type[str] | type[int], str | i
     if isinstance(req_id, (str, int)) and not isinstance(req_id, bool):
         return (type(req_id), req_id)
     return None
+
+
+class _BinaryLineReader(Protocol):
+    """Minimal readable binary stream supporting bounded ``readline``."""
+
+    def readline(self, size: int = -1, /) -> bytes: ...
+
+
+def _read_bounded_binary_line(stream: _BinaryLineReader, max_bytes: int) -> tuple[bytes, bool]:
+    """Read one binary line capped at ``max_bytes + 2``, discarding any remainder to newline."""
+    limit = max_bytes + 2
+    chunk: bytes = stream.readline(limit)
+    if not chunk:
+        return b"", False
+    if chunk.endswith(b"\n") or len(chunk) < limit:
+        return chunk, len(chunk.strip()) > max_bytes
+    while True:
+        discard: bytes = stream.readline(65_536)
+        if not discard or discard.endswith(b"\n"):
+            break
+    return chunk, True
 
 
 async def _default_stdout_writer(data: bytes) -> None:

@@ -14,6 +14,8 @@ from google.protobuf.json_format import ParseDict
 from jwt.algorithms import ECAlgorithm
 
 from tests.unit.agent._sse import generator_stream
+from vertebra._vertebra import TestResponseSink as _ResponseSink
+from vertebra._vertebra import drive_native_batch, init_transport
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService, AgentCard
 from vertebra.agent.a2a.models import Message, Task, TaskStatus, TaskStatusUpdateEvent, TextPart
 from vertebra.agent.a2a.service import streaming, v03
@@ -1084,17 +1086,35 @@ def test_inline_read_completes_without_a_loop_yield() -> None:
     assert response[0] == 200 and decode_json(response[2])["id"] == task_id
 
 
-def test_send_message_enters_a_task_before_work() -> None:
-    """Yield to the loop before a native send touches the service."""
+async def test_send_message_runs_inside_request_task() -> None:
+    """Native send_message runs inside _RequestTask from step 1 via drive_native_batch."""
+    init_transport()
     service = A2AService()
     _, endpoint = _mounted(service)
-    finished, _ = _drive_once(endpoint(_NativeRequest("POST", "/rest/message:send", encode_json_bytes(message))))
-    assert not finished
-    assert service.task_store.owned_tasks(_anonymous_owner()) == ()
+    loop = asyncio.get_running_loop()
+    seen_task: list[bool] = []
+
+    async def _wrapped() -> Any:
+        seen_task.append(asyncio.current_task() is not None)
+        return await endpoint(_NativeRequest("POST", "/rest/message:send", encode_json_bytes(message)))
+
+    before = asyncio.all_tasks(loop)
+    try:
+        with _ResponseSink() as sink:
+            drive_native_batch([(4101, _wrapped(), 200)], loop_obj=loop)
+            spawned = asyncio.all_tasks(loop) - before
+            if spawned:
+                await asyncio.wait_for(asyncio.gather(*spawned), timeout=5.0)
+        assert seen_task == [True]
+        assert any(req_id == 4101 and status == 200 for req_id, status, _, _ in sink.raw_responses)
+        assert len(service.task_store.owned_tasks(_anonymous_owner())) == 1
+    finally:
+        await service.aclose()
 
 
-def test_identity_source_keeps_the_task_entry_for_reads() -> None:
-    """Yield before resolving identity for a read when an identity source is configured."""
+async def test_identity_source_resolves_inside_request_task_for_reads() -> None:
+    """A configured synchronous identity source resolves cleanly inside _RequestTask for native reads."""
+    init_transport()
     resolved: list[object] = []
 
     class SyncIdentitySource:
@@ -1105,9 +1125,19 @@ def test_identity_source_keeps_the_task_entry_for_reads() -> None:
     service = A2AService()
     _, endpoint = _mounted(service, SyncIdentitySource())
     request = _NativeRequest("GET", "/rest/tasks/task-1")
-    finished, _ = _drive_once(endpoint(request))
-    assert not finished
-    assert resolved == [] and request.scope_reads == 0
+    loop = asyncio.get_running_loop()
+    before = asyncio.all_tasks(loop)
+    try:
+        with _ResponseSink() as sink:
+            drive_native_batch([(4102, endpoint(request), 200)], loop_obj=loop)
+            spawned = asyncio.all_tasks(loop) - before
+            if spawned:
+                await asyncio.wait_for(asyncio.gather(*spawned), timeout=5.0)
+        assert len(resolved) == 1
+        assert request.scope_reads == 1
+        assert any(req_id == 4102 and status == 404 for req_id, status, _, _ in sink.raw_responses)
+    finally:
+        await service.aclose()
 
 
 def _anonymous_owner() -> str:

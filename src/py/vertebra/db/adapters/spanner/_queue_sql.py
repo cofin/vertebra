@@ -4,7 +4,7 @@ import base64
 import re
 from collections.abc import Mapping
 from functools import lru_cache
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from vertebra.db.driver.capabilities import QueueEntry
 from vertebra.db.driver.sql_queue import parse_headers, parse_metadata
@@ -43,10 +43,12 @@ __all__ = (
     "_build_reap_stale_dml",
     "_build_release_dml",
     "_build_renew_claims_dml",
+    "_build_replace_payload_dml",
     "_build_request_cancel_dml",
     "_build_reschedule_job",
     "_build_reservation_for_update",
     "_build_reset_identity",
+    "_build_statistics_query",
     "_build_touch_heartbeat_dml",
     "_build_update_reservation",
     "_compile_spanner_pg_template",
@@ -260,7 +262,7 @@ def _build_claim_select(
     WHERE lane IN UNNEST(@lanes)
       AND (
           (status = 'pending' AND (scheduled_at IS NULL OR scheduled_at <= @now_ts))
-          OR (status = 'running' AND locked_until <= @now_ts)
+          OR (status = 'running' AND locked_until <= @now_ts AND attempt < max_retries)
       )
     ORDER BY COALESCE(priority, 0) DESC, COALESCE(scheduled_at, enqueued_at) ASC, enqueued_at ASC
     LIMIT @batch_size
@@ -540,12 +542,76 @@ def _build_renew_claims_dml(
 
 
 def _build_reap_stale_dml(table_name: str, *, now_ts: float, is_pg: bool) -> tuple[str, Any]:
+    resolved_now_ms = int(now_ts * 1000)
     return _render_spanner_sql(
-        f"UPDATE {table_name} SET status = 'pending', locked_until = NULL, consumer_name = NULL, "
-        "worker_id = NULL, receipt_handle = NULL, cancel_requested = FALSE "
+        f"UPDATE {table_name} "
+        "SET status = CASE WHEN attempt >= max_retries THEN 'dead_letter' ELSE 'pending' END, "
+        "last_error = CASE WHEN attempt >= max_retries THEN COALESCE(last_error, 'Visibility lease expired') ELSE last_error END, "
+        "error = CASE WHEN attempt >= max_retries THEN COALESCE(error, last_error, 'Visibility lease expired') ELSE error END, "
+        "completed_at_ms = CASE WHEN attempt >= max_retries THEN @now_ms ELSE completed_at_ms END, "
+        "locked_until = NULL, consumer_name = NULL, worker_id = NULL, receipt_handle = NULL, cancel_requested = FALSE "
         "WHERE status = 'running' AND locked_until <= @now_ts",
-        {"now_ts": now_ts},
+        {"now_ts": now_ts, "now_ms": resolved_now_ms},
         is_pg=is_pg,
+        pg_order=("now_ms", "now_ts"),
+    )
+
+
+def _build_replace_payload_dml(
+    table_name: str,
+    *,
+    shard_id: int,
+    task_id: str,
+    attempt: int,
+    expected: str,
+    payload: str,
+    is_pg: bool,
+    status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+) -> tuple[str, Any]:
+    pending_attempt = int(attempt) - 1
+    params: dict[str, Any] = {
+        "payload": payload,
+        "shard_id": shard_id,
+        "task_id": task_id,
+        "expected": expected,
+    }
+    if status_scope == "unclaimed":
+        predicate = "status = 'pending' AND attempt = @pending_attempt"
+        params["pending_attempt"] = pending_attempt
+        pg_order: tuple[str, ...] = ("payload", "shard_id", "task_id", "expected", "pending_attempt")
+    elif status_scope == "claimed":
+        predicate = "status = 'running' AND attempt = @claimed_attempt"
+        params["claimed_attempt"] = int(attempt)
+        pg_order = ("payload", "shard_id", "task_id", "expected", "claimed_attempt")
+    else:
+        predicate = "((status = 'pending' AND attempt = @pending_attempt) OR (status = 'running' AND attempt = @claimed_attempt))"
+        params["pending_attempt"] = pending_attempt
+        params["claimed_attempt"] = int(attempt)
+        pg_order = ("payload", "shard_id", "task_id", "expected", "pending_attempt", "claimed_attempt")
+    return _render_spanner_sql(
+        f"UPDATE {table_name} SET payload = @payload "
+        f"WHERE shard_id = @shard_id AND task_id = @task_id AND payload = @expected AND {predicate}",
+        params,
+        is_pg=is_pg,
+        pg_order=pg_order,
+    )
+
+
+def _build_statistics_query(table_name: str, *, lane: str | None, now_ts: float, is_pg: bool) -> tuple[str, Any]:
+    params: dict[str, Any] = {"now_ts": now_ts}
+    where_clause = ""
+    pg_order: tuple[str, ...] = ("now_ts",)
+    if lane is not None:
+        where_clause = " WHERE lane = @lane"
+        params["lane"] = lane
+        pg_order = ("now_ts", "lane")
+    return _render_spanner_sql(
+        f"SELECT status, COUNT(*) AS cnt, "
+        "SUM(CASE WHEN status = 'pending' AND scheduled_at IS NOT NULL AND scheduled_at > @now_ts THEN 1 ELSE 0 END) AS scheduled_cnt "
+        f"FROM {table_name}{where_clause} GROUP BY status",
+        params,
+        is_pg=is_pg,
+        pg_order=pg_order,
     )
 
 
@@ -845,7 +911,7 @@ def _build_interrupt_task_dml(
 def _build_overdue_select(table_name: str, *, now_ms: int, limit: int, is_pg: bool) -> tuple[str, Any]:
     return _render_spanner_sql(
         f"SELECT shard_id, task_id FROM {table_name} "
-        "WHERE status IN ('pending', 'running') AND expires_at_ms IS NOT NULL AND expires_at_ms <= @now_ms "
+        "WHERE status = 'pending' AND expires_at_ms IS NOT NULL AND expires_at_ms <= @now_ms "
         "ORDER BY expires_at_ms ASC LIMIT @limit FOR UPDATE",
         {"now_ms": now_ms, "limit": limit},
         is_pg=is_pg,
@@ -868,7 +934,7 @@ def _build_expire_overdue_dml(table_name: str, *, now_ms: int, is_pg: bool) -> t
     return _render_spanner_sql(
         f"UPDATE {table_name} SET status = 'expired', locked_until = NULL, worker_id = NULL, "
         "consumer_name = NULL, completed_at_ms = @now_ms "
-        "WHERE status IN ('pending', 'running') AND expires_at_ms IS NOT NULL AND expires_at_ms <= @now_ms",
+        "WHERE status = 'pending' AND expires_at_ms IS NOT NULL AND expires_at_ms <= @now_ms",
         {"now_ms": now_ms},
         is_pg=is_pg,
     )

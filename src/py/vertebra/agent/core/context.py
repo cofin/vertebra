@@ -28,7 +28,6 @@ __all__ = [
     "ProgressReporter",
     "bind_agent_context",
     "current_agent_context",
-    "enter_request_task",
     "freeze_request_meta",
     "reset_agent_context",
     "sanitize_user_snapshot",
@@ -70,24 +69,6 @@ class LoweredHeaders(dict[str, str]):
         copy = type(self)((key, value) for key, value in self.items() if key != name)
         copy.duplicates = self.duplicates
         return copy
-
-
-async def enter_request_task() -> None:
-    """Yield once when a native handler runs outside an asyncio task.
-
-    The native ingress steps each handler coroutine with ``PyIter_Send`` outside any task and
-    in the shared ambient ``contextvars`` context. The yield moves the rest of the request into
-    a task for two reasons: concurrency primitives (thread offload, task groups, timeouts) need a
-    current task, and ``bind_agent_context`` before the first suspension would set the
-    caller's context in the ambient context, where the next stepped request would read it
-    through ``AgentContext.current()``. Code already running in a task returns at once.
-    """
-    try:
-        if asyncio.current_task() is not None:
-            return
-    except RuntimeError:
-        pass
-    await asyncio.sleep(0)
 
 
 class CallerIdentity(msgspec.Struct, frozen=True, kw_only=True):

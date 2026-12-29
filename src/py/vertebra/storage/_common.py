@@ -819,7 +819,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             else:
                 if idx > 0 and collapsed[idx - 1] != "**":
                     parts.append("/")
-                parts.append(fnmatch.translate(segment).removesuffix(r"\Z"))
+                parts.append(fnmatch.translate(segment).removesuffix(r"\z").removesuffix(r"\Z"))
         parts.append(r"\Z")
         return re.compile("".join(parts))
 

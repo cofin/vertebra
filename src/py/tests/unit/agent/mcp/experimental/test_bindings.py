@@ -1,8 +1,12 @@
 """Verify pinned experimental MCP subsets on the stateless native dispatch path."""
 
+import importlib
 from collections.abc import Mapping
 from typing import Any, cast
 
+import pytest
+
+import vertebra.agent.mcp.experimental as exp_pkg
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.mcp.experimental.resource_operations import (
     RESOURCE_OPERATIONS_EXTENSION,
@@ -438,3 +442,11 @@ async def test_file_targets_bind_verified_bytes_to_one_authorized_tool_call() ->
     assert store.download(urlsplit(download["url"]).path.rsplit("/", 1)[-1]) is None
     assert (await request(core, "tools/call", expired_retry, extensions=capabilities))["error"]["code"] == -32602
     assert calls == [content]
+
+
+@pytest.mark.parametrize(("name", "target"), sorted(exp_pkg._EXPORTS.items()))
+def test_experimental_package_exports_all_bindings(name: str, target: tuple[str, str]) -> None:
+    """Top-level vertebra.agent.mcp.experimental lazily exports every documented binding."""
+    mod_name, attr_name = target
+    assert name in exp_pkg.__all__
+    assert getattr(exp_pkg, name) is getattr(importlib.import_module(mod_name), attr_name)

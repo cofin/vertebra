@@ -15,16 +15,16 @@ use vertebra_core::ipc::{FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMI
 use vertebra_core::transport::{BatchSnapshot, decode_headers_raw, push_compact_pair};
 
 use crate::asgi::batch::{
-    ContextEnterGuard, CoroStep, copy_current_context, flush_and_gather_inline,
-    resolve_inline_loop, step_coro_once,
+    ContextEnterGuard, CoroStep, QueuedBatchRelease, complete_batch_future, copy_current_context,
+    run_callback_on_stopped_loop, step_coro_once,
 };
 use crate::asgi::finalize::log_snapshot_exception;
 use crate::asgi::protocol::{AsgiBodySource, create_loop_future};
 use crate::asgi::{
     BatchTargets, ERROR_500_BODY, ERROR_500_HEADERS_RAW, FlushedProtocolResponse,
-    LoopExecutionMode, PreparedRawBody, ProtocolFinalizer, classify_loop_mode,
-    collect_batch_targets, encode_py_headers_into, mark_immortal_if_supported,
-    spawn_stepped_coroutine,
+    LoopExecutionMode, PreparedRawBody, ProtocolFinalizer, RequestTaskScope, classify_loop_mode,
+    collect_batch_targets, decrement_active_request_tasks, encode_py_headers_into,
+    increment_active_request_tasks, mark_immortal_if_supported,
 };
 use crate::file_io::read_file_range_sync;
 use crate::response::Response;
@@ -666,6 +666,18 @@ impl RsgiHttpProtocol {
         maybe_unary
     }
 
+    #[inline]
+    pub(crate) fn is_streaming_open(&self) -> bool {
+        self.state.lock().is_ok_and(|st| {
+            st.stream.as_ref().is_some_and(|stream| {
+                stream
+                    .inner
+                    .lock()
+                    .is_ok_and(|g| g.stream_started && !g.stream_closed)
+            })
+        })
+    }
+
     pub(crate) fn finalize_async_return(&self, py: Python<'_>) -> PyResult<()> {
         if !self.direct_submit {
             return Ok(());
@@ -1110,39 +1122,59 @@ struct RsgiBatchLoopCallback {
     scheme: String,
     server: String,
     client: String,
+    done: Option<Py<PyAny>>,
+    pending_count: AtomicBool,
+}
+
+impl Drop for RsgiBatchLoopCallback {
+    fn drop(&mut self) {
+        if self.pending_count.swap(false, Ordering::AcqRel) {
+            decrement_active_request_tasks();
+        }
+    }
 }
 
 #[pymethods]
 impl RsgiBatchLoopCallback {
     fn __call__(&self, py: Python<'_>) -> PyResult<()> {
-        let _ = drive_rsgi_targets_inline(
+        let _release = QueuedBatchRelease(&self.pending_count);
+        let collect_spawned = self.done.is_some();
+        let res = drive_rsgi_targets_inline(
             py,
             self.app.bind(py),
             &self.targets,
             Some(self.loop_obj.bind(py)),
-            false,
+            collect_spawned,
             &self.root_path,
             &self.scheme,
             &self.server,
             &self.client,
-        )?;
+        );
+        if let Some(ref done) = self.done {
+            return complete_batch_future(py, done.bind(py), res);
+        }
+        let _ = res?;
         Ok(())
     }
 }
 
-fn drive_rsgi_targets_inline(
-    py: Python<'_>,
-    app: &Bound<'_, PyAny>,
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Flat internal batch driver mirrors drive_rsgi_batch arguments without wrapper allocation"
+)]
+fn drive_rsgi_targets_inline<'py>(
+    py: Python<'py>,
+    app: &Bound<'py, PyAny>,
     targets: &BatchTargets,
-    active_loop: Option<&Bound<'_, PyAny>>,
-    drive_until_complete: bool,
+    active_loop: Option<&Bound<'py, PyAny>>,
+    collect_spawned: bool,
     root_path: &str,
     scheme: &str,
     server: &str,
     client: &str,
-) -> PyResult<usize> {
+) -> PyResult<(usize, Vec<Bound<'py, PyAny>>)> {
     if targets.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
 
     let target_callable = match app.getattr(pyo3::intern!(py, "__rsgi__")) {
@@ -1159,8 +1191,9 @@ fn drive_rsgi_targets_inline(
     ));
     let loop_py_opt = active_loop.map(|l| l.clone().unbind());
     let mut ready_responses: Vec<FlushedProtocolResponse> = Vec::with_capacity(targets.len());
-    let mut spawned_tasks: Vec<Bound<'_, PyAny>> = Vec::new();
+    let mut spawned_tasks: Vec<Bound<'py, PyAny>> = Vec::new();
     let mut completed_inline = 0usize;
+    let mut tasks = RequestTaskScope::new(active_loop, "RSGI");
 
     targets.for_each(|snap, idx| {
         let scope = RsgiScope::from_batch_with_meta(snap, idx, Arc::clone(&shared_meta));
@@ -1177,10 +1210,15 @@ fn drive_rsgi_targets_inline(
 
         let ctx = copy_current_context(py)?;
         let ctx_guard = ContextEnterGuard::enter(py, &ctx)?;
+        tasks.begin(py, &ctx)?;
 
         let coro = match target_callable.call1((scope_py.bind(py), proto_bound)) {
-            Ok(c) => c,
+            Ok(c) => {
+                tasks.set_coro(py, &c);
+                c
+            }
             Err(err) => {
+                tasks.finish_error(py, &err)?;
                 log_snapshot_exception(py, "RSGI", &err, snap, idx);
                 if let Some(err_resp) = proto_bound.get().take_error_for_batch(py) {
                     ready_responses.push(err_resp);
@@ -1191,6 +1229,7 @@ fn drive_rsgi_targets_inline(
         };
 
         if coro.is_none() {
+            tasks.finish(py)?;
             if let Some(resp) = proto_bound.get().take_completed_for_batch(py, true)? {
                 ready_responses.push(resp);
             }
@@ -1198,7 +1237,13 @@ fn drive_rsgi_targets_inline(
             return Ok(());
         }
 
-        match step_coro_once(py, &coro) {
+        let step = step_coro_once(py, &coro);
+        match &step {
+            CoroStep::Yielded(_) => {}
+            CoroStep::Error(err) => tasks.finish_error(py, err)?,
+            CoroStep::Return(_) => tasks.finish(py)?,
+        }
+        match step {
             CoroStep::Return(_) => {
                 if let Some(resp) = proto_bound.get().take_completed_for_batch(py, true)? {
                     ready_responses.push(resp);
@@ -1216,18 +1261,15 @@ fn drive_rsgi_targets_inline(
                 if let Some(resp) = proto_bound.get().take_completed_for_batch(py, false)? {
                     ready_responses.push(resp);
                 }
-                let lp = resolve_inline_loop(py, active_loop)?;
                 drop(ctx_guard);
-                let task = spawn_stepped_coroutine(
+                let task = tasks.suspend(
                     py,
-                    &lp,
                     coro.unbind(),
                     first_yielded,
                     ProtocolFinalizer::Rsgi(proto_py),
-                    "RSGI",
                     ctx,
                 )?;
-                if drive_until_complete {
+                if collect_spawned {
                     spawned_tasks.push(task);
                 }
             }
@@ -1235,15 +1277,11 @@ fn drive_rsgi_targets_inline(
         Ok(())
     })?;
 
-    flush_and_gather_inline(
-        py,
-        ready_responses,
-        &spawned_tasks,
-        active_loop,
-        drive_until_complete,
-    )?;
+    if !ready_responses.is_empty() {
+        ResponseSubmitter::submit_batch_flushed(py, ready_responses)?;
+    }
 
-    Ok(completed_inline)
+    Ok((completed_inline, spawned_tasks))
 }
 
 /// Drive a batch of RSGI v1.6 HTTP requests using C-API `PyIter_Send` single-step execution.
@@ -1261,6 +1299,10 @@ fn drive_rsgi_targets_inline(
         client="127.0.0.1:0",
         indices=None
     )
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 signature exposes flat keyword-only hot-path arguments without wrapper allocation"
 )]
 pub fn drive_rsgi_batch(
     py: Python<'_>,
@@ -1280,20 +1322,42 @@ pub fn drive_rsgi_batch(
 
     match classify_loop_mode(py, loop_obj)? {
         LoopExecutionMode::Inline {
-            active_loop,
-            drive_until_complete,
-        } => drive_rsgi_targets_inline(
-            py,
-            app,
-            &targets,
-            active_loop.as_ref(),
-            drive_until_complete,
-            root_path,
-            scheme,
-            server,
-            client,
-        ),
+            active_loop: Some(lp),
+            drive_until_complete: true,
+        } => {
+            let done = lp.call_method0(pyo3::intern!(py, "create_future"))?;
+            let cb = Bound::new(
+                py,
+                RsgiBatchLoopCallback {
+                    app: app.clone().unbind(),
+                    targets,
+                    loop_obj: lp.clone().unbind(),
+                    root_path: root_path.to_string(),
+                    scheme: scheme.to_string(),
+                    server: server.to_string(),
+                    client: client.to_string(),
+                    done: Some(done.clone().unbind()),
+                    pending_count: AtomicBool::new(false),
+                },
+            )?;
+            run_callback_on_stopped_loop(py, &lp, &done, cb.as_any())
+        }
+        LoopExecutionMode::Inline { active_loop, .. } => {
+            let (completed, _) = drive_rsgi_targets_inline(
+                py,
+                app,
+                &targets,
+                active_loop.as_ref(),
+                false,
+                root_path,
+                scheme,
+                server,
+                client,
+            )?;
+            Ok(completed)
+        }
         LoopExecutionMode::CrossThread(lp) => {
+            increment_active_request_tasks();
             let cb = Py::new(
                 py,
                 RsgiBatchLoopCallback {
@@ -1304,6 +1368,8 @@ pub fn drive_rsgi_batch(
                     scheme: scheme.to_string(),
                     server: server.to_string(),
                     client: client.to_string(),
+                    done: None,
+                    pending_count: AtomicBool::new(true),
                 },
             )?;
             lp.call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cb,))?;

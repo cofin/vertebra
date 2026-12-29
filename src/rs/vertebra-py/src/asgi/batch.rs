@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pyo3::exceptions::{PyIndexError, PyTypeError};
 use pyo3::ffi;
@@ -22,8 +23,10 @@ use super::finalize::{
     try_submit_native_special,
 };
 use super::protocol::AsgiProtocol;
+use super::request_task::{
+    RequestTaskScope, decrement_active_request_tasks, increment_active_request_tasks,
+};
 use super::scope::AsgiScope;
-use super::stepped::spawn_stepped_coroutine;
 
 #[derive(Clone)]
 pub(crate) enum BatchTargets {
@@ -176,6 +179,100 @@ pub(crate) fn classify_loop_mode<'py>(
     }
 }
 
+pub(crate) struct QueuedBatchRelease<'a>(pub(crate) &'a AtomicBool);
+
+impl Drop for QueuedBatchRelease<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0.swap(false, Ordering::AcqRel) {
+            decrement_active_request_tasks();
+        }
+    }
+}
+
+#[pyclass(name = "_GatherDoneCallback", frozen, immutable_type)]
+struct GatherDoneCallback {
+    done: Py<PyAny>,
+    completed_inline: usize,
+}
+
+#[pymethods]
+impl GatherDoneCallback {
+    fn __call__(&self, py: Python<'_>, fut: &Bound<'_, PyAny>) -> PyResult<()> {
+        let done = self.done.bind(py);
+        if done.call_method0(pyo3::intern!(py, "done"))?.is_truthy()? {
+            return Ok(());
+        }
+        if fut
+            .call_method0(pyo3::intern!(py, "cancelled"))?
+            .is_truthy()?
+        {
+            let _ = done.call_method0(pyo3::intern!(py, "cancel"));
+            return Ok(());
+        }
+        match fut.call_method0(pyo3::intern!(py, "exception")) {
+            Ok(exc) if !exc.is_none() => {
+                let _ = done.call_method1(pyo3::intern!(py, "set_exception"), (exc,));
+            }
+            Ok(_) => {
+                let _ =
+                    done.call_method1(pyo3::intern!(py, "set_result"), (self.completed_inline,));
+            }
+            Err(err) => {
+                let _ =
+                    done.call_method1(pyo3::intern!(py, "set_exception"), (err.into_value(py),));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn complete_batch_future(
+    py: Python<'_>,
+    done: &Bound<'_, PyAny>,
+    result: PyResult<(usize, Vec<Bound<'_, PyAny>>)>,
+) -> PyResult<()> {
+    match result {
+        Err(err) => {
+            if !done.call_method0(pyo3::intern!(py, "done"))?.is_truthy()? {
+                done.call_method1(pyo3::intern!(py, "set_exception"), (err.into_value(py),))?;
+            }
+        }
+        Ok((completed_inline, spawned_tasks)) => {
+            if spawned_tasks.is_empty() {
+                if !done.call_method0(pyo3::intern!(py, "done"))?.is_truthy()? {
+                    done.call_method1(pyo3::intern!(py, "set_result"), (completed_inline,))?;
+                }
+            } else {
+                let asyncio = py.import(pyo3::intern!(py, "asyncio"))?;
+                let gather = asyncio.getattr(pyo3::intern!(py, "gather"))?;
+                let args = PyTuple::new(py, &spawned_tasks)?;
+                let gathered = gather.call1(args)?;
+                let cb = Py::new(
+                    py,
+                    GatherDoneCallback {
+                        done: done.clone().unbind(),
+                        completed_inline,
+                    },
+                )?;
+                gathered.call_method1(pyo3::intern!(py, "add_done_callback"), (cb,))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn run_callback_on_stopped_loop(
+    py: Python<'_>,
+    lp: &Bound<'_, PyAny>,
+    done: &Bound<'_, PyAny>,
+    callback: &Bound<'_, PyAny>,
+) -> PyResult<usize> {
+    lp.call_method1(pyo3::intern!(py, "call_soon"), (callback,))?;
+    let res = lp.call_method1(pyo3::intern!(py, "run_until_complete"), (done,))?;
+    res.extract::<usize>()
+}
+
 #[pyclass(name = "_AsgiBatchLoopCallback", frozen, immutable_type)]
 struct AsgiBatchLoopCallback {
     app: Py<PyAny>,
@@ -183,20 +280,36 @@ struct AsgiBatchLoopCallback {
     loop_obj: Py<PyAny>,
     root_path: String,
     lifespan_state: Option<Py<PyDict>>,
+    done: Option<Py<PyAny>>,
+    pending_count: AtomicBool,
+}
+
+impl Drop for AsgiBatchLoopCallback {
+    fn drop(&mut self) {
+        if self.pending_count.swap(false, Ordering::AcqRel) {
+            decrement_active_request_tasks();
+        }
+    }
 }
 
 #[pymethods]
 impl AsgiBatchLoopCallback {
     fn __call__(&self, py: Python<'_>) -> PyResult<()> {
-        let _ = drive_asgi_targets_inline(
+        let _release = QueuedBatchRelease(&self.pending_count);
+        let collect_spawned = self.done.is_some();
+        let res = drive_asgi_targets_inline(
             py,
             self.app.bind(py),
             &self.targets,
             Some(self.loop_obj.bind(py)),
-            false,
+            collect_spawned,
             &self.root_path,
             self.lifespan_state.as_ref().map(|d| d.bind(py)),
-        )?;
+        );
+        if let Some(ref done) = self.done {
+            return complete_batch_future(py, done.bind(py), res);
+        }
+        let _ = res?;
         Ok(())
     }
 }
@@ -320,41 +433,17 @@ pub(crate) fn resolve_inline_loop<'py>(
     }
 }
 
-pub(crate) fn flush_and_gather_inline(
-    py: Python<'_>,
-    ready_responses: Vec<FlushedProtocolResponse>,
-    spawned_tasks: &[Bound<'_, PyAny>],
-    active_loop: Option<&Bound<'_, PyAny>>,
-    drive_until_complete: bool,
-) -> PyResult<()> {
-    if !ready_responses.is_empty() {
-        ResponseSubmitter::submit_batch_flushed(py, ready_responses)?;
-    }
-
-    if drive_until_complete
-        && !spawned_tasks.is_empty()
-        && let Some(lp) = active_loop
-    {
-        let asyncio = py.import(pyo3::intern!(py, "asyncio"))?;
-        let gather = asyncio.getattr(pyo3::intern!(py, "gather"))?;
-        let args = PyTuple::new(py, spawned_tasks)?;
-        let gathered = gather.call1(args)?;
-        lp.call_method1(pyo3::intern!(py, "run_until_complete"), (gathered,))?;
-    }
-    Ok(())
-}
-
-fn drive_asgi_targets_inline(
-    py: Python<'_>,
-    app: &Bound<'_, PyAny>,
+fn drive_asgi_targets_inline<'py>(
+    py: Python<'py>,
+    app: &Bound<'py, PyAny>,
     targets: &BatchTargets,
-    active_loop: Option<&Bound<'_, PyAny>>,
-    drive_until_complete: bool,
+    active_loop: Option<&Bound<'py, PyAny>>,
+    collect_spawned: bool,
     root_path: &str,
-    lifespan_state: Option<&Bound<'_, PyDict>>,
-) -> PyResult<usize> {
+    lifespan_state: Option<&Bound<'py, PyDict>>,
+) -> PyResult<(usize, Vec<Bound<'py, PyAny>>)> {
     if targets.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
 
     let normalized_root = root_path.trim_end_matches('/');
@@ -365,8 +454,9 @@ fn drive_asgi_targets_inline(
         .map(|d| d.clone().unbind());
     let loop_py_opt = active_loop.map(|l| l.clone().unbind());
     let mut ready_responses: Vec<FlushedProtocolResponse> = Vec::with_capacity(targets.len());
-    let mut spawned_tasks: Vec<Bound<'_, PyAny>> = Vec::new();
+    let mut spawned_tasks: Vec<Bound<'py, PyAny>> = Vec::new();
     let mut completed_inline = 0usize;
+    let mut tasks = RequestTaskScope::new(active_loop, "ASGI");
 
     targets.for_each(|snap, idx| {
         let root = match &shared_root {
@@ -389,10 +479,15 @@ fn drive_asgi_targets_inline(
 
         let ctx = copy_current_context(py)?;
         let ctx_guard = ContextEnterGuard::enter(py, &ctx)?;
+        tasks.begin(py, &ctx)?;
 
         let coro = match app.call1((scope_py.bind(py), receive_fn, proto_bound)) {
-            Ok(c) => c,
+            Ok(c) => {
+                tasks.set_coro(py, &c);
+                c
+            }
             Err(err) => {
+                tasks.finish_error(py, &err)?;
                 if !is_payload_too_large(py, &err) {
                     log_snapshot_exception(py, "ASGI", &err, snap, idx);
                 }
@@ -404,7 +499,13 @@ fn drive_asgi_targets_inline(
             }
         };
 
-        match step_coro_once(py, &coro) {
+        let step = step_coro_once(py, &coro);
+        match &step {
+            CoroStep::Yielded(_) => {}
+            CoroStep::Error(err) => tasks.finish_error(py, err)?,
+            CoroStep::Return(_) => tasks.finish(py)?,
+        }
+        match step {
             CoroStep::Return(_) => {
                 if let Some(resp) = proto_bound.get().take_completed_for_batch(py, true)? {
                     ready_responses.push(resp);
@@ -424,18 +525,15 @@ fn drive_asgi_targets_inline(
                 if let Some(resp) = proto_bound.get().take_completed_for_batch(py, false)? {
                     ready_responses.push(resp);
                 }
-                let lp = resolve_inline_loop(py, active_loop)?;
                 drop(ctx_guard);
-                let task = spawn_stepped_coroutine(
+                let task = tasks.suspend(
                     py,
-                    &lp,
                     coro.unbind(),
                     first_yielded,
                     ProtocolFinalizer::Asgi(proto_py),
-                    "ASGI",
                     ctx,
                 )?;
-                if drive_until_complete {
+                if collect_spawned {
                     spawned_tasks.push(task);
                 }
             }
@@ -443,15 +541,11 @@ fn drive_asgi_targets_inline(
         Ok(())
     })?;
 
-    flush_and_gather_inline(
-        py,
-        ready_responses,
-        &spawned_tasks,
-        active_loop,
-        drive_until_complete,
-    )?;
+    if !ready_responses.is_empty() {
+        ResponseSubmitter::submit_batch_flushed(py, ready_responses)?;
+    }
 
-    Ok(completed_inline)
+    Ok((completed_inline, spawned_tasks))
 }
 
 /// Drive a batch of ASGI 3.0 HTTP requests using C-API `PyIter_Send` single-step execution.
@@ -483,7 +577,7 @@ pub fn drive_asgi_batch(
         && let Some(lp) = loop_obj
         && !lp.is_none()
     {
-        return drive_asgi_targets_inline(
+        let (completed, _) = drive_asgi_targets_inline(
             py,
             app,
             &targets,
@@ -491,23 +585,44 @@ pub fn drive_asgi_batch(
             false,
             root_path,
             lifespan_state,
-        );
+        )?;
+        return Ok(completed);
     }
 
     match classify_loop_mode(py, loop_obj)? {
         LoopExecutionMode::Inline {
-            active_loop,
-            drive_until_complete,
-        } => drive_asgi_targets_inline(
-            py,
-            app,
-            &targets,
-            active_loop.as_ref(),
-            drive_until_complete,
-            root_path,
-            lifespan_state,
-        ),
+            active_loop: Some(lp),
+            drive_until_complete: true,
+        } => {
+            let done = lp.call_method0(pyo3::intern!(py, "create_future"))?;
+            let cb = Bound::new(
+                py,
+                AsgiBatchLoopCallback {
+                    app: app.clone().unbind(),
+                    targets,
+                    loop_obj: lp.clone().unbind(),
+                    root_path: root_path.to_string(),
+                    lifespan_state: lifespan_state.map(|d| d.clone().unbind()),
+                    done: Some(done.clone().unbind()),
+                    pending_count: AtomicBool::new(false),
+                },
+            )?;
+            run_callback_on_stopped_loop(py, &lp, &done, cb.as_any())
+        }
+        LoopExecutionMode::Inline { active_loop, .. } => {
+            let (completed, _) = drive_asgi_targets_inline(
+                py,
+                app,
+                &targets,
+                active_loop.as_ref(),
+                false,
+                root_path,
+                lifespan_state,
+            )?;
+            Ok(completed)
+        }
         LoopExecutionMode::CrossThread(lp) => {
+            increment_active_request_tasks();
             let cb = Py::new(
                 py,
                 AsgiBatchLoopCallback {
@@ -516,6 +631,8 @@ pub fn drive_asgi_batch(
                     loop_obj: lp.clone().unbind(),
                     root_path: root_path.to_string(),
                     lifespan_state: lifespan_state.map(|d| d.clone().unbind()),
+                    done: None,
+                    pending_count: AtomicBool::new(true),
                 },
             )?;
             lp.call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cb,))?;
@@ -528,17 +645,33 @@ pub fn drive_asgi_batch(
 struct BatchLoopCallback {
     items: Py<PyAny>,
     loop_obj: Py<PyAny>,
+    done: Option<Py<PyAny>>,
+    pending_count: AtomicBool,
+}
+
+impl Drop for BatchLoopCallback {
+    fn drop(&mut self) {
+        if self.pending_count.swap(false, Ordering::AcqRel) {
+            decrement_active_request_tasks();
+        }
+    }
 }
 
 #[pymethods]
 impl BatchLoopCallback {
     fn __call__(&self, py: Python<'_>) -> PyResult<()> {
-        let _ = drive_native_items_inline(
+        let _release = QueuedBatchRelease(&self.pending_count);
+        let collect_spawned = self.done.is_some();
+        let res = drive_native_items_inline(
             py,
             self.items.bind(py),
             Some(self.loop_obj.bind(py)),
-            false,
-        )?;
+            collect_spawned,
+        );
+        if let Some(ref done) = self.done {
+            return complete_batch_future(py, done.bind(py), res);
+        }
+        let _ = res?;
         Ok(())
     }
 }
@@ -582,19 +715,20 @@ fn extract_request_meta(
     })
 }
 
-fn drive_native_items_inline(
-    py: Python<'_>,
-    items: &Bound<'_, PyAny>,
-    active_loop: Option<&Bound<'_, PyAny>>,
-    drive_until_complete: bool,
-) -> PyResult<usize> {
+fn drive_native_items_inline<'py>(
+    py: Python<'py>,
+    items: &Bound<'py, PyAny>,
+    active_loop: Option<&Bound<'py, PyAny>>,
+    collect_spawned: bool,
+) -> PyResult<(usize, Vec<Bound<'py, PyAny>>)> {
     let cap = items.len().unwrap_or(8);
     if cap == 0 {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let mut ready_responses: Vec<FlushedProtocolResponse> = Vec::with_capacity(cap);
-    let mut spawned_tasks: Vec<Bound<'_, PyAny>> = Vec::new();
+    let mut spawned_tasks: Vec<Bound<'py, PyAny>> = Vec::new();
     let mut completed_inline = 0usize;
+    let mut tasks = RequestTaskScope::new(active_loop, "Native");
 
     for entry in items.try_iter()? {
         let entry = entry?;
@@ -640,8 +774,16 @@ fn drive_native_items_inline(
 
         let ctx = copy_current_context(py)?;
         let ctx_guard = ContextEnterGuard::enter(py, &ctx)?;
+        tasks.begin(py, &ctx)?;
+        tasks.set_coro(py, &coro);
+        let step = step_coro_once(py, &coro);
+        match &step {
+            CoroStep::Yielded(_) => {}
+            CoroStep::Error(err) => tasks.finish_error(py, err)?,
+            CoroStep::Return(_) => tasks.finish(py)?,
+        }
 
-        match step_coro_once(py, &coro) {
+        match step {
             CoroStep::Return(ret_bound) => {
                 let special_meta = req_opt.map(|rb| {
                     let r = rb.get();
@@ -659,7 +801,15 @@ fn drive_native_items_inline(
                     }
                     Ok(SpecialOutcome::StreamCoro(stream_coro)) => {
                         let req_meta = extract_request_meta(req_opt);
-                        match step_coro_once(py, &stream_coro) {
+                        tasks.begin(py, &ctx)?;
+                        tasks.set_coro(py, &stream_coro);
+                        let stream_step = step_coro_once(py, &stream_coro);
+                        match &stream_step {
+                            CoroStep::Yielded(_) => {}
+                            CoroStep::Error(err) => tasks.finish_error(py, err)?,
+                            CoroStep::Return(_) => tasks.finish(py)?,
+                        }
+                        match stream_step {
                             CoroStep::Return(_) => {
                                 completed_inline += 1;
                             }
@@ -687,9 +837,8 @@ fn drive_native_items_inline(
                                 };
                                 let lp = resolve_inline_loop(py, active_loop)?;
                                 drop(ctx_guard);
-                                let task = spawn_stepped_coroutine(
+                                let task = tasks.suspend(
                                     py,
-                                    &lp,
                                     stream_coro.unbind(),
                                     first_yielded,
                                     ProtocolFinalizer::StreamDone {
@@ -697,7 +846,6 @@ fn drive_native_items_inline(
                                         method,
                                         path,
                                     },
-                                    "ResponseStream",
                                     ctx,
                                 )?;
                                 if crate::transport::shm_transport_initialized()
@@ -711,7 +859,7 @@ fn drive_native_items_inline(
                                 {
                                     let _ = task.call_method0(pyo3::intern!(py, "cancel"));
                                 }
-                                if drive_until_complete {
+                                if collect_spawned {
                                     spawned_tasks.push(task);
                                 }
                             }
@@ -748,11 +896,9 @@ fn drive_native_items_inline(
             }
             CoroStep::Yielded(first_yielded) => {
                 let error_meta = extract_request_meta(req_opt);
-                let lp = resolve_inline_loop(py, active_loop)?;
                 drop(ctx_guard);
-                let task = spawn_stepped_coroutine(
+                let task = tasks.suspend(
                     py,
-                    &lp,
                     coro.unbind(),
                     first_yielded,
                     ProtocolFinalizer::Native {
@@ -762,25 +908,20 @@ fn drive_native_items_inline(
                         raw_header: raw_header_item.map(Bound::unbind),
                         content_type: content_type_item.map(Bound::unbind),
                     },
-                    "Native",
                     ctx,
                 )?;
-                if drive_until_complete {
+                if collect_spawned {
                     spawned_tasks.push(task);
                 }
             }
         }
     }
 
-    flush_and_gather_inline(
-        py,
-        ready_responses,
-        &spawned_tasks,
-        active_loop,
-        drive_until_complete,
-    )?;
+    if !ready_responses.is_empty() {
+        ResponseSubmitter::submit_batch_flushed(py, ready_responses)?;
+    }
 
-    Ok(completed_inline)
+    Ok((completed_inline, spawned_tasks))
 }
 
 /// Step a batch of native `async def` handler coroutines in C via `PyIter_Send`.
@@ -799,19 +940,39 @@ pub fn drive_native_batch(
         && let Some(lp) = loop_obj
         && !lp.is_none()
     {
-        return drive_native_items_inline(py, items, Some(lp), false);
+        let (completed, _) = drive_native_items_inline(py, items, Some(lp), false)?;
+        return Ok(completed);
     }
     match classify_loop_mode(py, loop_obj)? {
         LoopExecutionMode::Inline {
-            active_loop,
-            drive_until_complete,
-        } => drive_native_items_inline(py, items, active_loop.as_ref(), drive_until_complete),
+            active_loop: Some(lp),
+            drive_until_complete: true,
+        } => {
+            let done = lp.call_method0(pyo3::intern!(py, "create_future"))?;
+            let cb = Bound::new(
+                py,
+                BatchLoopCallback {
+                    items: items.clone().unbind(),
+                    loop_obj: lp.clone().unbind(),
+                    done: Some(done.clone().unbind()),
+                    pending_count: AtomicBool::new(false),
+                },
+            )?;
+            run_callback_on_stopped_loop(py, &lp, &done, cb.as_any())
+        }
+        LoopExecutionMode::Inline { active_loop, .. } => {
+            let (completed, _) = drive_native_items_inline(py, items, active_loop.as_ref(), false)?;
+            Ok(completed)
+        }
         LoopExecutionMode::CrossThread(lp) => {
+            increment_active_request_tasks();
             let cb = Py::new(
                 py,
                 BatchLoopCallback {
                     items: items.clone().unbind(),
                     loop_obj: lp.clone().unbind(),
+                    done: None,
+                    pending_count: AtomicBool::new(true),
                 },
             )?;
             lp.call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cb,))?;

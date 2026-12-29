@@ -2,7 +2,7 @@
 
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vertebra.db.driver import NotSupportedError
 from vertebra.db.driver.capabilities import (
@@ -362,6 +362,34 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
         )
         return sql, params
 
+    def _replace_payload_sql(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> tuple[str, dict[str, Any]]:
+        status_predicate = {
+            "unfinished": "status IN ('ready', 'claimed')",
+            "unclaimed": "status = 'ready'",
+            "claimed": "status = 'claimed'",
+        }[status_scope]
+        sql = (
+            f"UPDATE {self._table_name} SET payload = :payload, updated_at_ms = :now_ms "
+            "WHERE job_id = :job_id AND attempt = :attempt "
+            "AND DBMS_LOB.COMPARE(payload, :expected) = 0 "
+            f"AND {status_predicate}"
+        )
+        return sql, {
+            "payload": payload,
+            "now_ms": self._now_ms(),
+            "job_id": job_id,
+            "attempt": attempt,
+            "expected": expected,
+        }
+
     def _reap_stale_sql(self) -> tuple[str, dict[str, int]]:
         cancel_clear = (
             f",\n            {self._cancel_request_column} = 0" if self._cancel_request_column is not None else ""
@@ -374,6 +402,11 @@ class _BaseOracleQueueStore(_BaseSqlQueueStore):
                 WHEN attempt >= max_attempts THEN COALESCE(last_error, TO_CLOB('Visibility lease expired'))
                 ELSE last_error
             END,
+            error = CASE
+                WHEN attempt >= max_attempts THEN COALESCE(error, last_error, TO_CLOB('Visibility lease expired'))
+                ELSE error
+            END,
+            completed_at_ms = CASE WHEN attempt >= max_attempts THEN :now_ms ELSE completed_at_ms END,
             worker_id = NULL,
             lease_until_ms = 0{cancel_clear},
             updated_at_ms = :now_ms

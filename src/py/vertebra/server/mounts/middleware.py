@@ -19,7 +19,7 @@ from vertebra._vertebra import (
     encode_sse_message,
 )
 from vertebra.framework.middleware.pipeline import compile_middleware_chain
-from vertebra.server.dispatch.batch import _WORKER_MW_SPECIAL, _run_worker_middleware_request
+from vertebra.server.dispatch.batch import _run_worker_middleware_request
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, apply_before_send_async
 from vertebra.server.loops import get_loop_task_set, spawn_loop_task
 from vertebra.server.mounts.spec import _AsgiMountRunner
@@ -30,7 +30,7 @@ from vertebra.server.protocols.asgi.queues import (
 from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
 from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
-from vertebra.server.responses import get_worker_executor, submit_response
+from vertebra.server.responses import PendingStream, get_worker_executor, submit_response
 
 if TYPE_CHECKING:
     from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
@@ -435,12 +435,15 @@ class _StreamHolder:
             An empty-body placeholder ``Response``, or ``None`` when the request is buffered or
             runs outside the worker middleware dispatcher, so the caller reads ``stream`` whole.
         """
-        special = _WORKER_MW_SPECIAL.get()
-        if self.buffered or special is None:
+        pending = PendingStream.current()
+        if self.buffered or pending is None:
             return None
         placeholder = Response(status, b"", headers, request_id)
-        special.append((placeholder, (status, list(placeholder.headers), self.register(stream)), status))
-        return placeholder
+        return pending.mark(
+            (status, list(placeholder.headers), self.register(stream)),
+            placeholder,
+            status_code=status,
+        )
 
     async def aclose_if_unconsumed(self) -> None:
         """Close each recorded stream no consumer took, once."""

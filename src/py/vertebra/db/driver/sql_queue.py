@@ -11,12 +11,14 @@ import msgspec
 from vertebra.db.driver import NotSupportedError
 from vertebra.db.driver.capabilities import (
     AsyncQueueCancelRequestCapable,
+    AsyncQueuePayloadCapable,
     AsyncQueueStore,
     QueueEntry,
     QueueExtraColumn,
     QueueHeartbeatResult,
     QueueReservation,
     SyncQueueCancelRequestCapable,
+    SyncQueuePayloadCapable,
     SyncQueueStore,
 )
 from vertebra.utils.serializers import decode_json, encode_json
@@ -27,6 +29,7 @@ __all__ = (
     "BaseSyncSqlQueueStore",
     "SqlQueueDialect",
     "SqlStatement",
+    "build_queue_statistics",
     "build_renewal_result",
     "compute_next_due_delay",
     "normalize_job_ids",
@@ -180,6 +183,42 @@ def build_renewal_result(
     )
 
 
+_QUEUE_STATISTICS_STATUSES: tuple[str, ...] = (
+    "ready",
+    "scheduled",
+    "claimed",
+    "completed",
+    "dead_letter",
+    "cancelled",
+    "expired",
+)
+
+
+def build_queue_statistics(
+    status_rows: Sequence[Mapping[str, Any]],
+    *,
+    status_map: Mapping[str, str] | None = None,
+) -> dict[str, int]:
+    """Assemble normalized per-status, ``dlq``, and ``total`` counts from grouped status rows."""
+    stats: dict[str, int] = dict.fromkeys(_QUEUE_STATISTICS_STATUSES, 0)
+    total = 0
+    for row in status_rows:
+        lowered = {k.lower(): v for k, v in row.items()}
+        raw_status = str(lowered["status"])
+        key = status_map.get(raw_status, raw_status) if status_map is not None else raw_status
+        cnt = int(lowered["cnt"])
+        scheduled_cnt = int(lowered.get("scheduled_cnt") or 0)
+        if key == "ready" and scheduled_cnt > 0:
+            stats["ready"] += max(0, cnt - scheduled_cnt)
+            stats["scheduled"] += scheduled_cnt
+        else:
+            stats[key] = stats.get(key, 0) + cnt
+        total += cnt
+    stats["dlq"] = stats["dead_letter"]
+    stats["total"] = total
+    return stats
+
+
 def compute_next_due_delay(
     due: int | float | None,
     now: int | float,
@@ -310,6 +349,7 @@ class _BaseSqlQueueStore:
     _lease_table_name: str
     _unique_keys_table_name: str
     _sql_dialect: ClassVar[SqlQueueDialect]
+    _statistics_status_map: ClassVar[Mapping[str, str] | None] = None
 
     @property
     def table_name(self) -> str:
@@ -651,11 +691,49 @@ class _BaseSqlQueueStore:
             return self._sql_dialect.statement(sql, job_id=job_id, now_ms=self._now_ms())
         return self._sql_dialect.statement(sql, job_id=job_id, now_ms=self._now_ms(), error=error)
 
+    def _replace_payload_sql(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> SqlStatement:
+        status_predicate = {
+            "unfinished": "status IN ('ready', 'claimed')",
+            "unclaimed": "status = 'ready'",
+            "claimed": "status = 'claimed'",
+        }[status_scope]
+        return self._sql_dialect.statement(
+            f"UPDATE {self._table_name} SET payload = :payload, updated_at_ms = :now_ms "
+            f"WHERE {self._sql_dialect.id_column} = :job_id AND attempt = :attempt "
+            f"AND payload = :expected AND {status_predicate}",
+            payload=payload,
+            now_ms=self._now_ms(),
+            job_id=job_id,
+            attempt=attempt,
+            expected=expected,
+        )
+
+    def _get_statistics_sql(self, queue: str | None) -> SqlStatement:
+        now_ms = self._now_ms()
+        where = " WHERE queue = :queue" if queue is not None else ""
+        sql = (
+            "SELECT status, COUNT(*) AS cnt, "
+            "SUM(CASE WHEN status = 'ready' AND scheduled_at_ms IS NOT NULL "
+            "AND scheduled_at_ms > :now_ms THEN 1 ELSE 0 END) AS scheduled_cnt "
+            f"FROM {self._table_name}{where} GROUP BY status"
+        )
+        if queue is not None:
+            return self._sql_dialect.statement(sql, now_ms=now_ms, queue=queue)
+        return self._sql_dialect.statement(sql, now_ms=now_ms)
+
     def _expire_overdue_sql(self, now_ms: int, limit: int | None) -> SqlStatement:
         return self._maintenance_sql(
             f"UPDATE {self._table_name} SET status = 'expired', lease_until_ms = 0, worker_id = NULL, "
             "completed_at_ms = :now_ms, updated_at_ms = :now_ms",
-            "status IN ('ready', 'claimed') AND expires_at_ms IS NOT NULL AND expires_at_ms <= :now_ms",
+            "status = 'ready' AND expires_at_ms IS NOT NULL AND expires_at_ms <= :now_ms",
             order_by="expires_at_ms",
             limit=limit,
             now_ms=now_ms,
@@ -683,7 +761,7 @@ class _BaseSqlQueueStore:
         )
 
 
-class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelRequestCapable):
+class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelRequestCapable, SyncQueuePayloadCapable):
     """Execute common synchronous queue operations with adapter-specific SQL hooks."""
 
     __slots__ = ()
@@ -803,6 +881,26 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelR
         rows = self._driver.select(*self._list_entries_sql(queue, status, limit))
         return [self._decode_entry(row) for row in rows]
 
+    def get_statistics(self, queue: str | None = None) -> dict[str, int]:
+        """Return aggregated per-status, DLQ, and total counts."""
+        rows = self._driver.select(*self._get_statistics_sql(queue))
+        return build_queue_statistics(rows, status_map=self._statistics_status_map)
+
+    def replace_payload(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> bool:
+        """Atomically replace a job's payload when status scope, attempt, and expected bytes match."""
+        sql, params = self._replace_payload_sql(
+            job_id, attempt=attempt, expected=expected, payload=payload, status_scope=status_scope
+        )
+        return bool(self._driver.execute(sql, params) > 0)
+
     def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
         """Prune terminal jobs and expired reservations, preserving permanent reservations."""
         if limit is not None:
@@ -876,7 +974,9 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelR
         self._driver.close()
 
 
-class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCancelRequestCapable):
+class BaseAsyncSqlQueueStore(
+    _BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCancelRequestCapable, AsyncQueuePayloadCapable
+):
     """Execute common asynchronous queue operations with adapter-specific SQL hooks."""
 
     __slots__ = ()
@@ -999,6 +1099,26 @@ class BaseAsyncSqlQueueStore(_BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCanc
         validate_positive_limit(limit)
         rows = await self._driver.select(*self._list_entries_sql(queue, status, limit))
         return [self._decode_entry(row) for row in rows]
+
+    async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
+        """Return aggregated per-status, DLQ, and total counts."""
+        rows = await self._driver.select(*self._get_statistics_sql(queue))
+        return build_queue_statistics(rows, status_map=self._statistics_status_map)
+
+    async def replace_payload(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> bool:
+        """Atomically replace a job's payload when status scope, attempt, and expected bytes match."""
+        sql, params = self._replace_payload_sql(
+            job_id, attempt=attempt, expected=expected, payload=payload, status_scope=status_scope
+        )
+        return bool((await self._driver.execute(sql, params)) > 0)
 
     async def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
         """Prune terminal jobs and expired reservations, preserving permanent reservations."""

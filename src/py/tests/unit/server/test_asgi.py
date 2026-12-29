@@ -27,6 +27,7 @@ from vertebra._vertebra import (
     Request,
     Response,
     ValueAwaitable,
+    _RequestTask,
     _set_stream_sink,
     drive_asgi_batch,
     drive_native_batch,
@@ -706,11 +707,14 @@ async def test_drive_asgi_batch_unary_zero_task_and_suspending_fallback() -> Non
     task_creations.clear()
     setattr(loop, create_task_attr, tracked_create_task)
     try:
+        before_tasks = asyncio.all_tasks(loop)
         inline_mixed = drive_asgi_batch(mixed_app, mixed_reqs, loop_obj=loop)
         assert inline_mixed == 2
-        assert len(task_creations) == 1
+        assert len(task_creations) == 0
+        pending = [t for t in cast("set[Any]", asyncio.all_tasks(loop) - before_tasks) if isinstance(t, _RequestTask)]
+        assert len(pending) == 1
         release_sleep.set()
-        await asyncio.gather(*task_creations)
+        await asyncio.gather(*pending)
     finally:
         setattr(loop, create_task_attr, orig_create_task)
 
@@ -851,6 +855,7 @@ async def test_drive_native_batch_and_flattened_compile_handler_spec() -> None:
     create_task_attr = "create_task"
     setattr(loop, create_task_attr, tracked_create_task)
     try:
+        before_tasks = asyncio.all_tasks(loop)
         inline = drive_native_batch(
             [
                 (710, fast_coro(), 200),
@@ -859,9 +864,11 @@ async def test_drive_native_batch_and_flattened_compile_handler_spec() -> None:
             loop_obj=loop,
         )
         assert inline == 1
-        assert len(task_creations) == 1
+        assert len(task_creations) == 0
+        pending = [t for t in cast("set[Any]", asyncio.all_tasks(loop) - before_tasks) if isinstance(t, _RequestTask)]
+        assert len(pending) == 1
         release_slow.set()
-        await asyncio.gather(*task_creations)
+        await asyncio.gather(*pending)
     finally:
         setattr(loop, create_task_attr, orig_create_task)
 

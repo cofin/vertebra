@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import tracemalloc
+import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -20,14 +21,14 @@ from typing import Any, cast
 import pytest
 
 from tests._support.http import make_request
-from vertebra._vertebra import Request, Response
+from vertebra._vertebra import Request, Response, drive_native_batch, init_transport
+from vertebra._vertebra import TestResponseSink as _ResponseSink
 from vertebra.di import Provider
 from vertebra.framework.app import Vertebra
 from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.framework.middleware import CORSConfig, NextHandler
 from vertebra.framework.routing.router import get, handler_id
 from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
-from vertebra.server import loops as server_loops_module
 from vertebra.server import responses, worker
 from vertebra.server import worker as server_worker_module
 from vertebra.server.dispatch.batch import (
@@ -2146,28 +2147,60 @@ def test_shard_task_factory_caches_cr_code_once_per_call(
         pool.stop()
 
 
-@pytest.mark.parametrize(
-    ("module_name", "expected_match"),
-    [
-        ("builtins", True),
-        ("vertebra._vertebra", True),
-        ("some_other_module", False),
-    ],
-    ids=["builtins-native", "vertebra-native", "foreign-rejected"],
-)
-def test_is_stepped_coroutine_type_caches_only_native_types(
-    monkeypatch: pytest.MonkeyPatch,
-    module_name: str,
-    expected_match: bool,
-) -> None:
-    """Verify _is_stepped_coroutine_type caches native _SteppedCoroutine types and matches by identity afterward."""
-    monkeypatch.setattr(server_loops_module, "_STEPPED_COROUTINE_TYPE", None)
-    candidate = type("_SteppedCoroutine", (), {"__module__": module_name})
-    assert server_loops_module._is_stepped_coroutine_type(candidate) is expected_match
-    if expected_match:
-        assert server_loops_module._STEPPED_COROUTINE_TYPE is candidate
-        assert server_loops_module._is_stepped_coroutine_type(candidate) is True
-        other = type("_SteppedCoroutine", (), {"__module__": module_name})
-        assert server_loops_module._is_stepped_coroutine_type(other) is False
-    else:
-        assert server_loops_module._STEPPED_COROUTINE_TYPE is None
+async def test_request_task_reuse_isolates_weakrefs_names_and_done_callbacks() -> None:
+    """Non-suspending handlers in one batch never leak weakref state, custom names, or done callbacks."""
+    init_transport()
+    loop = asyncio.get_running_loop()
+    registry: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
+    seen_registry_hits: list[str | None] = []
+    seen_names: list[str] = []
+    callbacks_fired: list[int] = []
+
+    async def _touch_weakref(req_id: int) -> bytes:
+        task = asyncio.current_task()
+        assert task is not None
+        seen_registry_hits.append(registry.get(task))
+        registry[task] = f"req-{req_id}"
+        return b"ok"
+
+    async def _touch_name(req_id: int) -> bytes:
+        task = asyncio.current_task()
+        assert task is not None
+        seen_names.append(task.get_name())
+        task.set_name(f"custom-{req_id}")
+        return b"ok"
+
+    async def _touch_callback(req_id: int) -> bytes:
+        task = asyncio.current_task()
+        assert task is not None
+
+        def _record_done(_done: Any, rid: int = req_id) -> None:
+            callbacks_fired.append(rid)
+
+        task.add_done_callback(_record_done)
+        return b"ok"
+
+    async def _untouched() -> bytes:
+        task = asyncio.current_task()
+        assert task is not None
+        seen_registry_hits.append(registry.get(task))
+        seen_names.append(task.get_name())
+        return b"ok"
+
+    items = [
+        (1, _touch_weakref(1), 200),
+        (2, _touch_weakref(2), 200),
+        (3, _touch_name(3), 200),
+        (4, _touch_name(4), 200),
+        (5, _touch_callback(5), 200),
+        (6, _touch_callback(6), 200),
+        (7, _untouched(), 200),
+    ]
+    with _ResponseSink() as sink:
+        completed = drive_native_batch(items, loop_obj=loop)
+    await asyncio.sleep(0)
+    assert completed == len(items)
+    assert len(sink.raw_responses) == len(items)
+    assert seen_registry_hits == [None, None, None]
+    assert all(not name.startswith("custom-") for name in seen_names)
+    assert sorted(callbacks_fired) == [5, 6]

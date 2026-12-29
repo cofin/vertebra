@@ -164,7 +164,7 @@ def http_error(request: Any, exc: HTTPException) -> dict[str, str | int]:
 
 
 api = Router(
-    prefix="/api",
+    path="/api",
     route_handlers=[read_item],
     exception_handlers={404: not_found},
 )

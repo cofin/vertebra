@@ -42,9 +42,11 @@ from vertebra.db.adapters.spanner._queue_sql import (
     _build_overdue_select,
     _build_reap_stale_dml,
     _build_renew_claims_dml,
+    _build_replace_payload_dml,
     _build_request_cancel_dml,
     _build_reservation_for_update,
     _build_reset_identity,
+    _build_statistics_query,
     _build_touch_heartbeat_dml,
     _build_update_reservation,
     _encode_payload,
@@ -137,6 +139,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
 
     __slots__ = ("_cleanup_on_ack", "_dialect", "_shard_count")
     _sql_dialect = SqlQueueDialect("spanner", "at", named_params=True)
+    _statistics_status_map = {"pending": "ready", "running": "claimed", "acked": "completed"}
     _dialect: Literal["googlesql", "spangres"]
     _shard_count: int
     _cleanup_on_ack: bool
@@ -255,6 +258,29 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
     def _list_entries_sql(self, queue: str | None, status: str | None, limit: int) -> SqlStatement:
         return _build_list_jobs(
             self._table_name, lane=queue, status=_normalize_status_filter(status), limit=limit, is_pg=self._is_pg
+        )
+
+    def _get_statistics_sql(self, queue: str | None) -> SqlStatement:
+        return _build_statistics_query(self._table_name, lane=queue, now_ts=time.time(), is_pg=self._is_pg)
+
+    def _replace_payload_sql(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> SqlStatement:
+        return _build_replace_payload_dml(
+            self._table_name,
+            shard_id=self._shard_for(job_id),
+            task_id=job_id,
+            attempt=attempt,
+            expected=_encode_payload(expected),
+            payload=_encode_payload(payload),
+            is_pg=self._is_pg,
+            status_scope=status_scope,
         )
 
     def _get_entry_by_key_sql(self, key: str, queue: str | None) -> SqlStatement:

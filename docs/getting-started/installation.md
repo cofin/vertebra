@@ -52,7 +52,7 @@ Prebuilt `vertebra-server` wheels include the `vertebra-server` binary. On Linux
 
 ## Optional Extras
 
-The base `vertebra-core` package depends only on `msgspec` and uses Python's standard `asyncio` runtime with automatic event-loop detection (`uvloop`, `winloop`, `rloop`, or `zuvloop`). Both `vertebra-server` and `vertebra-core` expose all 16 companion driver, storage, and bundler extras plus `pack` (`vacpack>=0.2.0`) for standalone single-file packaging. `vertebra-core` also exposes `server`, and `vertebra-server` adds `click`.
+The base `vertebra-core` package depends only on `msgspec` and uses Python's standard `asyncio` runtime with automatic event-loop detection (`uvloop`, `winloop`, `rloop`, or `zuvloop`). Both `vertebra-server` and `vertebra-core` expose all 16 companion driver, storage, and bundler extras plus `pack` (`vacpack>=0.3.0`) for standalone single-file packaging. `vertebra-core` also exposes `server`, and `vertebra-server` adds `click`.
 
 ### Databases & Caches
 
@@ -79,7 +79,7 @@ The base `vertebra-core` package depends only on `msgspec` and uses Python's sta
 | --- | --- |
 | `storage` | Cloud and local object storage (S3, GCS, Azure, R2, OCI, HTTP, local, memory) |
 | `bundler` | Embedded JavaScript/TypeScript bundler and QuickJS SSR |
-| `pack` | Standalone single-file executable packaging via `vacpack` (`>=0.2.0`) |
+| `pack` | Standalone single-file executable packaging via `vacpack` (`>=0.3.0`) |
 
 ### Data, AI, Auth, Telemetry & Event Loops
 

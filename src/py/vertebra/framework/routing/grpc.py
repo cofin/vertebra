@@ -69,7 +69,6 @@ def grpc_unary_route[RequestT](
             if timeout_seconds is None:
                 payload = await call(message, request)
             else:
-                await _ensure_task()
                 scope = asyncio.timeout(timeout_seconds)
                 try:
                     async with scope:
@@ -128,7 +127,10 @@ def grpc_stream_route[RequestT](
     validated_limit = _validate_max_message_bytes(max_message_bytes)
 
     async def endpoint(request: Request) -> GrpcResponseStream:
-        task = await _ensure_task()
+        task = asyncio.current_task()
+        if task is None:
+            msg = "gRPC route endpoint requires a running asyncio task"
+            raise RuntimeError(msg)
         stream = GrpcResponseStream(request.request_id, _CONTENT_TYPE, validated_limit)
         timeout_seconds, timeout_error = _parse_request_timeout(request)
         if timeout_error is not None:
@@ -277,18 +279,6 @@ def _decode[RequestT](
         _logger.debug("Failed to decode gRPC request frame", exc_info=True)
         return None, (GrpcStatus.INVALID_ARGUMENT, _UNDECODABLE)
     return decoded, None
-
-
-async def _ensure_task() -> asyncio.Task[object]:
-    """Return the running task, yielding once when the coroutine is stepped inline without one."""
-    task = asyncio.current_task()
-    if task is None:
-        await asyncio.sleep(0)
-        task = asyncio.current_task()
-    if task is None:
-        msg = "gRPC route endpoint requires a running asyncio task"
-        raise RuntimeError(msg)
-    return task
 
 
 async def _pump(stream: GrpcResponseStream, items: AsyncIterator[Buffer]) -> GrpcStatus | None:

@@ -1669,14 +1669,12 @@ def test_lame_duck_inline_drive_native_batch_uses_unwrapped_coro_and_closes_on_e
         assert pool.has_active_shard_factory(0) is True
         worker = Worker({})
         seen_coros: list[Any] = []
-        hook_active: list[bool] = []
 
         async def _sample() -> bytes:
             return b"ok"
 
         def _fake_drive(items: list[Any], *, loop_obj: Any = None) -> int:
             _ = loop_obj
-            hook_active.append(pool._stepped_task_hooks[0] is not None)
             for item in items:
                 seen_coros.append(item[1])
                 item[1].close()
@@ -1686,8 +1684,6 @@ def test_lame_duck_inline_drive_native_batch_uses_unwrapped_coro_and_closes_on_e
         raw_coro = _sample()
         worker._drive_tracked_native_batch(pool, [(1, raw_coro, 200, None)])
         assert seen_coros == [raw_coro]
-        assert hook_active == [True]
-        assert pool._stepped_task_hooks[0] is None
         assert worker.lame_duck.in_flight == 0
 
         def _failing_drive(_items: list[Any], *, loop_obj: Any = None) -> int:
@@ -1699,7 +1695,6 @@ def test_lame_duck_inline_drive_native_batch_uses_unwrapped_coro_and_closes_on_e
         with pytest.raises(RuntimeError, match="boom"):
             worker._drive_tracked_native_batch(pool, [(2, err_coro, 200, None)])
         assert inspect.getcoroutinestate(err_coro) == inspect.CORO_CLOSED
-        assert pool._stepped_task_hooks[0] is None
         assert worker.lame_duck.in_flight == 0
     finally:
         pool.stop()
@@ -2046,8 +2041,8 @@ async def test_drive_asgi_and_rsgi_isolate_sync_middleware_and_handlers() -> Non
 
 
 @pytest.mark.parametrize("factory_kind", ["two-arg", "eager-start"])
-def test_spawn_stepped_coroutine_supports_two_arg_task_factory_and_eager_start(factory_kind: str) -> None:
-    """spawn_stepped_coroutine works with both legacy 2-arg task factories and eager_start=True."""
+def test_drive_native_batch_supports_two_arg_task_factory_and_eager_start(factory_kind: str) -> None:
+    """drive_native_batch preserves per-request context alongside custom loop task factories."""
     init_transport()
     req_var: ContextVar[str] = ContextVar(f"vtb_factory_{factory_kind}", default="ambient")
     observed: list[str] = []

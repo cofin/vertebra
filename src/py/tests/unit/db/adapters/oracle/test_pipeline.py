@@ -298,23 +298,13 @@ def test_oracledb_crate_ttc_pipeline_capability_probe() -> None:
     ("symbol_name", "target_module", "expected_module"),
     [
         ("SyncOracleDriver", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.driver"),
-        ("SyncOracleDriver", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.driver"),
-        ("SyncOracleDriver", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.driver"),
         ("AsyncOracleDriver", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.driver"),
-        ("AsyncOracleDriver", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.driver"),
-        ("AsyncOracleDriver", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.driver"),
         ("SyncOraclePipeline", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.pipeline"),
         ("SyncOraclePipeline", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.pipeline"),
-        ("SyncOraclePipeline", "vertebra.db.adapters.oracle.pipeline", "vertebra.db.adapters.oracle.pipeline"),
         ("AsyncOraclePipeline", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.pipeline"),
         ("AsyncOraclePipeline", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.pipeline"),
-        ("AsyncOraclePipeline", "vertebra.db.adapters.oracle.pipeline", "vertebra.db.adapters.oracle.pipeline"),
         ("SyncOraclePool", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.driver"),
-        ("SyncOraclePool", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.driver"),
-        ("SyncOraclePool", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.driver"),
         ("AsyncOraclePool", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.driver"),
-        ("AsyncOraclePool", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.driver"),
-        ("AsyncOraclePool", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.driver"),
     ],
 )
 def test_oracle_driver_and_pipeline_resolution_identity(

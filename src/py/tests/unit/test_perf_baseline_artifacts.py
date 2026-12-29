@@ -52,6 +52,8 @@ from tools.benchmarks.revision import get_git_commit
 from tools.benchmarks.scenarios import SCENARIOS
 from tools.benchmarks.targets import ALL_TARGETS
 
+from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra._vertebra import drive_native_batch, init_transport
 from vertebra.utils.serializers import decode_json, encode_json_bytes, format_json
 
 REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[4]
@@ -1152,26 +1154,17 @@ async def test_data_native_registers_httpx_asyncpg_and_loop_health(monkeypatch: 
 
     await app.startup()
     try:
-        coro = routes[("GET", "/httpx-get")]()
-        stepped: asyncio.Future[tuple[bool, object, int, asyncio.Task[Any]]] = running.create_future()
-
-        def _step_outside_task() -> None:
-            had_task = asyncio.current_task() is not None
-            yielded = coro.send(None)
-            urls_before_task = len(seen_urls)
-            stepped.set_result((had_task, yielded, urls_before_task, running.create_task(coro)))
-
-        running.call_soon(_step_outside_task)
-        had_task, yielded, urls_before_task, promoted_task = await asyncio.wait_for(stepped, timeout=2.0)
-        assert had_task is False
-        assert yielded is None
-        assert urls_before_task == 0
-        httpx_resp_1 = await promoted_task
+        init_transport()
+        with NativeSink() as sink:
+            inline_count = drive_native_batch([(101, routes[("GET", "/httpx-get")](), 200)], loop_obj=running)
+            assert inline_count == 1
+            responses = sink.responses
+        assert len(responses) == 1
+        assert responses[0].status == 201
+        assert (b"content-type", b"text/plain") in responses[0].headers
+        assert responses[0].body == b"pong"
         httpx_resp_2 = await routes[("GET", "/httpx-get")]()
-        assert httpx_resp_1.status == 201
         assert httpx_resp_2.status == 201
-        assert (b"content-type", b"text/plain") in httpx_resp_1.headers
-        assert bytes(httpx_resp_1.body) == b"pong"
         assert seen_urls == ["http://127.0.0.1:8199/ok", "http://127.0.0.1:8199/ok"]
         assert saw_task_in_get == [True, True]
         assert httpx_logger.level == logging.WARNING

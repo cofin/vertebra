@@ -4,12 +4,13 @@ import asyncio
 import inspect
 import logging
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 import pytest
 
 import vertebra.extensions.grpc.registry as grpc_registry_mod
+from vertebra._vertebra import _RequestTask, drive_native_batch, init_transport
 from vertebra.extensions.grpc import (
     GrpcServiceRegistry,
     decode_lpm_frames,
@@ -516,7 +517,7 @@ async def test_slow_unary_rpc_cancels_cleanly_on_disconnect() -> None:
 
 
 async def test_direct_driven_unary_handle_asgi_promotes_task_for_timeout_and_disconnect() -> None:
-    """Direct-driven handle_asgi (current_task() is None) promotes before asyncio.timeout() and watches disconnect."""
+    """Direct-driven handle_asgi inside a native _RequestTask supports asyncio.timeout() and watches disconnect."""
     entered = asyncio.Event()
     gate = asyncio.Event()
     cancelled = False
@@ -560,29 +561,22 @@ async def test_direct_driven_unary_handle_asgi_promotes_task_for_timeout_and_dis
         "headers": [(b"content-type", b"application/grpc+msgpack"), (b"grpc-timeout", b"5S")],
     }
 
+    init_transport()
     loop = asyncio.get_running_loop()
-    promoted: asyncio.Future[asyncio.Task[None]] = loop.create_future()
 
-    def _step_outside_task() -> None:
+    async def _run_call() -> bytes:
         observed_initial_task.append(asyncio.current_task())
-        coro = registry.handle_asgi(scope, receive, send)
-        try:
-            first_yield = coro.send(None)
-        except StopIteration:
-            promoted.set_exception(AssertionError("expected promotion yield"))
-            return
+        await registry.handle_asgi(scope, receive, send)
+        return b""
 
-        async def _resume() -> None:
-            await grpc_registry_mod._ResumedCoroutine(coro, first_yield)
-
-        promoted.set_result(loop.create_task(_resume()))
-
-    loop.call_soon(_step_outside_task)
-    call_task = await asyncio.wait_for(promoted, 2.0)
-    assert observed_initial_task == [None]
+    before = asyncio.all_tasks(loop)
+    drive_native_batch([(9902, _run_call(), 200)], loop_obj=loop)
+    request_tasks = [t for t in cast("set[Any]", asyncio.all_tasks(loop) - before) if isinstance(t, _RequestTask)]
+    assert len(request_tasks) == 1
+    assert observed_initial_task[0] is not None
     await asyncio.wait_for(entered.wait(), 2.0)
     disconnect_ev.set()
-    await asyncio.wait_for(call_task, 2.0)
+    await asyncio.wait_for(asyncio.gather(*request_tasks), 2.0)
     assert cancelled is True
     assert sent == []
 
@@ -645,30 +639,23 @@ async def test_unary_rpc_uncancels_when_handler_swallows_disconnect_cancellation
     assert sent == []
 
 
-async def test_run_with_deadline_closes_unawaited_coroutine_on_cancel_during_promotion() -> None:
-    """_run_with_deadline closes its unawaited coroutine if cancelled while yielding with no current task."""
+async def test_run_with_deadline_closes_unawaited_coroutine_on_cancel() -> None:
+    """_run_with_deadline closes its coroutine when cancelled inside a request task."""
+    gate = asyncio.Event()
+    started = asyncio.Event()
 
     async def _inner() -> int:
+        started.set()
+        await gate.wait()
         return 1
 
     inner = _inner()
     loop = asyncio.get_running_loop()
-    done: asyncio.Future[bool] = loop.create_future()
-
-    def _drive() -> None:
-        outer = grpc_registry_mod._run_with_deadline(inner, loop.time() + 5.0)
-        try:
-            assert asyncio.current_task() is None
-            outer.send(None)
-            with pytest.raises(asyncio.CancelledError):
-                outer.throw(asyncio.CancelledError())
-            done.set_result(True)
-        except (AssertionError, RuntimeError, StopIteration, TypeError, ValueError) as exc:
-            outer.close()
-            done.set_exception(exc)
-
-    loop.call_soon(_drive)
-    assert await asyncio.wait_for(done, 2.0) is True
+    task = asyncio.create_task(grpc_registry_mod._run_with_deadline(inner, loop.time() + 5.0))
+    await asyncio.wait_for(started.wait(), 2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2.0)
     assert inspect.getcoroutinestate(inner) == inspect.CORO_CLOSED
 
 
@@ -779,57 +766,32 @@ async def test_asgi_disconnect_plus_external_cancel_propagates_cancelled_error(m
     assert sent == []
 
 
-async def test_run_with_deadline_outside_task_raises_deadline_exceeded_signal() -> None:
-    """_run_with_deadline driven outside an asyncio.Task delegates to a task and raises _DeadlineExceededSignal."""
+async def test_run_with_deadline_in_request_task_raises_deadline_exceeded_signal() -> None:
+    """_run_with_deadline inside a native _RequestTask raises _DeadlineExceededSignal and closes its coroutine."""
+    init_transport()
     never = asyncio.Event()
+    observed: list[str] = []
 
     async def _hang() -> None:
         await never.wait()
 
     inner = _hang()
     loop = asyncio.get_running_loop()
-    done: asyncio.Future[bool] = loop.create_future()
-    outer = grpc_registry_mod._run_with_deadline(inner, loop.time() - 1.0)
 
-    def _step(fut: asyncio.Future[Any] | None = None) -> None:
-        if done.done():
-            return
+    async def _handler() -> bytes:
         try:
-            assert asyncio.current_task() is None
-            if fut is None:
-                yielded = outer.send(None)
-            elif fut.cancelled():
-                yielded = outer.throw(asyncio.CancelledError())
-            else:
-                exc = fut.exception()
-                yielded = outer.throw(exc) if exc is not None else outer.send(fut.result())
+            await grpc_registry_mod._run_with_deadline(inner, loop.time() - 1.0)
         except grpc_registry_mod._DeadlineExceededSignal:
-            done.set_result(True)
-            return
-        except (
-            AssertionError,
-            RuntimeError,
-            StopIteration,
-            TimeoutError,
-            TypeError,
-            ValueError,
-            asyncio.CancelledError,
-        ) as exc:
-            outer.close()
-            done.set_exception(exc)
-            return
-        if yielded is None:
-            loop.call_soon(_step)
-        elif asyncio.isfuture(yielded):
-            yielded.add_done_callback(_step)
-        else:
-            outer.close()
-            done.set_exception(AssertionError(f"Unexpected yielded value: {yielded!r}"))
+            observed.append("deadline")
+        return b"ok"
 
-    loop.call_soon(_step)
+    before = asyncio.all_tasks(loop)
+    drive_native_batch([(9901, _handler(), 200)], loop_obj=loop)
+    spawned = asyncio.all_tasks(loop) - before
     try:
-        assert await asyncio.wait_for(done, timeout=5.0) is True
+        if spawned:
+            await asyncio.wait_for(asyncio.gather(*spawned), timeout=5.0)
     finally:
-        outer.close()
         never.set()
+    assert observed == ["deadline"]
     assert inspect.getcoroutinestate(inner) == inspect.CORO_CLOSED

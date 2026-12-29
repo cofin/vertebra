@@ -141,7 +141,7 @@ async def send_receipt(
 
 `QueueService` exposes runtime inspection, control, dead-letter recovery, and event streaming across backends (including `SQLiteQueueBackend`, which provides durable single-node WAL storage via `QueueBackendSettings(kind="sqlite", dsn="sqlite:///jobs.db")` or `SQLiteQueueBackend("jobs.db")`):
 
-- **Inspect & control**: `get_statistics()`, `list_tasks(status=..., queue=..., lane=..., task_name=..., key=...)`, `get_task(task_id)`, `cancel_task(task_id, include_running=True)`, `retry_task(task_id)`, and `purge_terminal(older_than_seconds=86400)`.
+- **Inspect & control**: `get_statistics()`, `list_tasks(status=..., queue=..., lane=..., task_name=..., key=...)`, `get_task(task_id)`, `cancel_task(task_id, include_running=True)`, `retry_task(task_id)`, and `purge_terminal(older_than_seconds=86400)`. Every durable queue store (PostgreSQL, MySQL, MSSQL, DuckDB, SQLite, Oracle, Spanner, MongoDB, Redis, and Valkey) implements server-side `get_statistics(queue=...)`, ready-only `expire_overdue(...)`, and compare-and-swap `replace_payload(job_id, attempt=..., expected=..., payload=...)` via `SyncQueuePayloadCapable` and `AsyncQueuePayloadCapable`.
 - **Dead-letter queue**: `list_dlq(limit=...)` and `replay_dlq(dlq_id)`.
 - **Events & SSE**: `list_events(task_id)` and `stream_events(task_id, replay=True, stop_on_terminal=True)` paired with `format_sse_event(event)` to stream task progress and logs over Server-Sent Events.
 - **After-response enqueue**: return `BackgroundResponse(content=..., background=send_receipt.defer(order_id=42))` from any HTTP route handler to enqueue tasks immediately after the HTTP response is submitted.

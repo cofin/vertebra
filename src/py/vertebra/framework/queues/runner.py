@@ -933,21 +933,24 @@ class WorkerRunner:
             )
 
     async def _maybe_reap_stale(self, *, force: bool = False) -> int:
-        """Run store.reap_stale() at most once per reap_interval_seconds maintenance window."""
+        """Run backend.reap_stale() (or store.reap_stale()) at most once per reap_interval_seconds window."""
         if self._queue_service is None:
             return 0
         now = time.monotonic()
         if not force and self._last_reap_at > 0.0 and (now - self._last_reap_at) < self._reap_interval_seconds:
             return 0
         backend = self._queue_service.backend
-        store = getattr(backend, "store", None) or getattr(backend, "_store", None)
-        if store is None or not hasattr(store, "reap_stale") or not callable(store.reap_stale):
+        reap_fn = getattr(backend, "reap_stale", None)
+        if not callable(reap_fn):
+            store = getattr(backend, "store", None) or getattr(backend, "_store", None)
+            reap_fn = getattr(store, "reap_stale", None) if store is not None else None
+        if not callable(reap_fn):
             self._last_reap_at = now
             return 0
         self._last_reap_at = now
         started = time.monotonic()
         try:
-            res = cast("_ReapStaleFn", store.reap_stale)()
+            res = cast("_ReapStaleFn", reap_fn)()
             reaped = int(await res) if inspect.isawaitable(res) else int(res)
         except Exception:
             log.warning("WorkerRunner stale lease reap sweep failed", exc_info=True)

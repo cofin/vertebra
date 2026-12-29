@@ -12,6 +12,8 @@ All notable changes to Vertebra are documented on this page.
 - Added `QueueHeartbeatResult.locked_job_ids`, `QueueConfig.heartbeat_miss_threshold` (default `2`), `QueueConfig.retry_policy`, `QueueConfig.retry_backoff`, `QueueConfig.error_sanitizer`, `MaintenanceSweepResult`, and `on_maintenance_complete` callbacks on `QueueConfig`, `QueuePlugin`, and `WorkerRunner`.
 - Exposed `maintenance_coordination` and `native_uuid_id` in `create_sqlspec_queue_config`.
 - Added 3-letter month (`JAN` to `DEC`) and weekday (`SUN` to `SAT`) name parsing in `CronExpression` alongside direct `UTC` and `Etc/UTC` resolution and `tzdata` error guidance.
+- Added `SyncQueuePayloadCapable` and `AsyncQueuePayloadCapable` (`replace_payload`) and grouped `get_statistics` across SQL, SQLite, Oracle, Spanner, MongoDB, and RESP queue stores, plus `PendingStream` in `vertebra.server.responses`.
+- Added cross-process execution-reference and external-dispatch methods (`set_execution_ref`, `clear_execution_ref`, `replace_execution_ref`, `reserve_external_dispatch`, `reserve_scheduled_execution_ref`, `release_external_dispatch`, `finalize_external_dispatch`, `set_execution_backend`, `list_dispatch_repair_candidates`) and worker-derived `lease_seconds` on `StoreQueueBackend` ([#682](https://github.com/cofin/vertebra/issues/682)).
 
 ### Changed
 
@@ -30,6 +32,14 @@ All notable changes to Vertebra are documented on this page.
 - Aligned Python and Rust SPA fallback negotiation (`Accept` specificity on `/`, `Vary: Accept`, `Content-Type: text/plain; charset=utf-8` on Rust static 404 responses, discovery exclusions on `/.well-known/*`, `/robots.txt`, and `/sitemap.xml`, and CSS/module `crossorigin` and `integrity` attributes on HTML tags and `Link` headers).
 - Fixed workspace-hoisted `node_modules`/`.bin`/lockfile resolution, `include_in_schema=False` opt-in codegen (`opt["vertebra_route"]` and `opt["type_gen"]`), Litestar `ASGIMiddleware` offload checks, and Tauri `localhost`/`127.0.0.1` host matching and `vtb doctor` configuration checks.
 - Fixed `Task.using(retry_policy=...)` forwarding, worker teardown exception masking, `_SqlQueueBackendBase.heartbeat` per-ID fallback probing, and Litestar `StoreQueueBackend` / `SharedQueueBackend` stale `execution_ref` clearing, bounded `requeue_stale_running`, `list_running_external` pending/scheduled inclusion, and `expected_execution_ref` fencing.
+- Fixed Python 3.14 `\z` regex glob suffix matching in `vertebra.storage._common` and retry jitter tolerance in queue worker tests ([#681](https://github.com/cofin/vertebra/issues/681)).
+- Replaced `_SteppedCoroutine` with native `_RequestTask` (`RequestTaskScope`) across `drive_native_batch`, `drive_asgi_batch`, and `drive_rsgi_batch` so every async request runs inside an active task from its first step, fixing `RuntimeError: No current task` 500s under FastAPI `@app.middleware("http")` and Starlette `BaseHTTPMiddleware`.
+- Unified streamed response ownership and cleanup across app, route, flattened mount, and nested mount middleware in `PendingStream` and collapsed middleware response coercion in `vertebra.server.responses.coercion`.
+- Fixed Litestar `StoreQueueBackend` cross-process `execution_ref` persistence via `replace_payload`, worker-derived claim leases, unified heartbeat-aware `requeue_stale_running`, uncapped `get_statistics` and `cancel_tasks`, and batched `touch_heartbeats` ([#682](https://github.com/cofin/vertebra/issues/682)).
+- Restricted queue store `expire_overdue` to unclaimed rows across all engines, capped Spanner claim and reap attempts at `max_retries`, populated Oracle `reap_stale` `error` and `completed_at_ms`, and raised `RuntimeError` after lost SQLite `reserve_identity` retries.
+- Routed `WorkerRunner` stale reaping through `backend.reap_stale()` and returned the stored `TaskEnvelope` on duplicate `SharedQueueBackend.enqueue_sync` idempotency keys.
+- Bounded stdio JSON-RPC line lengths in `vertebra.agent.mcp.stdio`, kept reading ASGI disconnects in `vertebra.agent.mcp.routes`, and exported `vertebra.agent.mcp.experimental` symbols lazily.
+- Forwarded `vite_config` in `vertebra.extensions.starlette.VertebraPlugin` and measured worker restart crash windows from the first crash in `vertebra-http`.
 
 ## 0.13.0
 

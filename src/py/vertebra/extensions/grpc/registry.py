@@ -306,8 +306,6 @@ class GrpcServiceRegistry:
             unary_task: asyncio.Task[Any] | None = None
             if spec.kind is GrpcMethodKind.UNARY:
                 unary_task = asyncio.current_task()
-                if unary_task is None:
-                    unary_task = await _promote_unary_task(deadline_at)
 
             if spec.kind is GrpcMethodKind.UNARY and unary_task is not None:
                 assert unary_payload is not None
@@ -919,39 +917,13 @@ class _CallResponder:
             return not self.disconnected
 
 
-async def _promote_unary_task(deadline_at: float | None) -> asyncio.Task[Any] | None:
-    """Yield once so a direct-drive runner can promote the caller into an ``asyncio.Task``."""
-    if deadline_at is not None and asyncio.get_running_loop().time() >= deadline_at:
-        raise _DeadlineExceededSignal
-    await asyncio.sleep(0)
-    return asyncio.current_task()
-
-
 async def _run_with_deadline[T](awaitable: "Awaitable[T]", deadline_at: float | None) -> T:
     if deadline_at is None:
         return await awaitable
-    delegated_task: asyncio.Task[T] | None = None
     try:
-        if asyncio.current_task() is None:
-            await asyncio.sleep(0)
-            if asyncio.current_task() is None:
-                delegated_task = asyncio.create_task(_await_with_deadline_scope(awaitable, deadline_at))
-                try:
-                    return await delegated_task
-                except GeneratorExit:
-                    if not delegated_task.done():
-                        delegated_task.cancel()
-                    raise
-                except BaseException:
-                    if not delegated_task.done():
-                        await _cancel_and_await(delegated_task)
-                    raise
         return await _await_with_deadline_scope(awaitable, deadline_at)
     finally:
-        if delegated_task is None or delegated_task.done():
-            _close_awaitable(awaitable)
-        else:
-            delegated_task.add_done_callback(lambda _done: _close_awaitable(awaitable))
+        _close_awaitable(awaitable)
 
 
 async def _await_with_deadline_scope[T](awaitable: "Awaitable[T]", deadline_at: float) -> T:

@@ -140,9 +140,9 @@ sources:
   - id: src-extensions-web-wsgi-fastpath-py
     resource: repo:src/py/vertebra/extensions/web/wsgi_fastpath.py
     title: "Shared WSGI/ASGI DirectRouteDispatcher base class (src/py/vertebra/extensions/web/wsgi_fastpath.py)"
-  - id: src-agent-core-context-py
-    resource: repo:src/py/vertebra/agent/core/context.py::enter_request_task
-    title: "Task entry before agent context binding on the native eager path"
+  - id: src-vertebra-py-src-request-task-rs
+    resource: repo:src/rs/vertebra-py/src/asgi/request_task.rs::RequestTaskScope
+    title: "Native _RequestTask and RequestTaskScope for task-scoped batch stepping"
   - id: src-vertebra-py-src-asgi-rs
     resource: repo:src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch
     title: "Eager native coroutine stepping with PyIter_Send"
@@ -159,7 +159,7 @@ sources:
 - Startup defers optional Litestar, Redis/Valkey, mount, offload, and welcome-page imports via `ensure_module` in `stores.py` and `app/core.py`; serializer typed-decoder and custom-encoder caches use copy-on-write lock-free snapshots (`_json.py`, `_msgpack.py`), child `DIContext` scopes lazily initialize `_lock` under a 64-stripe guard plus `_cells`/`_teardown`, `MemoryCache` uses `threading.Lock` with in-place overwrites and conditional clock skips, and verified acyclic security structs in `principal.py` set `gc=False`.
 - Pure-sync (`all_sync_native`) and mixed sync/async (`native_only`) routes share a single pass in `Worker._process_batch`, forwarding pre-composed `_WorkerRuntime.app_middleware_pipeline` into `dispatch_batch`, flushing sync replies via `submit_batch_raw`, and stepping async coroutines via 4-tuple `drive_native_batch` (with `HandlerSpec.error_method`/`error_path` deferring `_AsyncErrorStub` when `not self._exception_context.has_custom_pipeline` and `loop_pool.size == 1`) without `ThreadPoolExecutor` hops.
 - `Worker._run_inline_event_loop` splits `_on_notify_readable` and `_drain_batches` (up to `_INLINE_DRAIN_BUDGET = 16` batches/turn) with a 1-turn `call_soon` grace check before re-arming Dekker `prepare_request_sleep` / `cancel_request_sleep` barriers on `loop.add_reader(notify_fd)`.
-- `drive_native_batch`, `drive_asgi_batch`, and `drive_rsgi_batch` step initial `PyIter_Send` (along with sync ASGI/RSGI call entry, `try_submit_native_special`, and inline `StreamCoro` first step) inside a copied `contextvars.Context` (`ContextEnterGuard`) that is dropped before `create_task(..., context=ctx)` (falling back to 2-arg `task_factory` on `PyTypeError` while entered). Native MCP and A2A handlers still await `enter_request_task()` once before any task-dependent `asyncio` primitive (`asyncio.timeout`, `TaskGroup`, `CancelScope`) or `bind_agent_context`; rejections answered from headers alone return before that yield.
+- `drive_native_batch`, `drive_asgi_batch`, and `drive_rsgi_batch` open one `RequestTaskScope` per batch so every async request executes inside an active native `_RequestTask` with its own `contextvars.Context` from the first `PyIter_Send` step. Requests that finish without waiting reuse the task object on GIL builds only when unreferenced (no weakref, done callback, custom name, or pending cancel); suspending requests remain in `asyncio.all_tasks()` until done, and free-threaded builds create one task per request [^src-vertebra-py-src-request-task-rs] [^src-vertebra-py-src-asgi-rs].
 - `Request::body` returns Python `bytes` directly from the underlying `BatchSnapshot` slice, and suspended `async_native` coroutines drop `Request` references (using `HandlerSpec.error_method`/`error_path` on the default 4-tuple path or `_AsyncErrorStub` in `_await_async_item`) so in-flight I/O never pins `Arc<BatchSnapshot>` buffers.
 - `_classify_return_type` caches up to 512 type classifications in a lock-free `CopyOnWriteBoundedCache` (handling `StructMeta` and unhashable/dynamic types cleanly). `DIContext._create_fast` initializes the request scope on the compiled path using a plain `dict` cache for single-request scopes [^type-cache][^scope-lifecycle].
 - `AsgiSend.__call__` processes each message synchronously and returns an `EmptyAwaitable`. Mounted response streams use `AsgiStreamChannel` for backpressure [^send-asgi][^asgi-mount].
@@ -198,14 +198,13 @@ Native `App` registrations hold route metadata on an app-owned callable. At star
 - **Loop-Local & Fused Fast Paths**: Use [`SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]`](../../../../../src/py/vertebra/utils/concurrency/_pool.py) to shard non-thread-safe primitives across `EventLoopPool` loops on free-threaded Python `3.14t`/`3.15t`. Host-framework fast paths share [`AsgiDirectRouteBase`](../../../../../src/py/vertebra/extensions/web/fastpath_base.py)[^src-extensions-web-fastpath-base-py] across Litestar, Starlette, and FastAPI and [`WsgiDirectRouteBase`](../../../../../src/py/vertebra/extensions/web/wsgi_fastpath.py)[^src-extensions-web-wsgi-fastpath-py] across Flask and Django, while Litestar pairs [`DirectRouteDispatcher` / `dispatch_handler_direct`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-fastpath-py] with [`compile_direct_signature_plan` / `execute_direct_signature_plan`](../../../../../src/py/vertebra/extensions/litestar/_direct_plan.py)[^src-extensions-litestar-direct-plan-py] for fused direct dispatch.
 - **Prepared Database & Tool Boundaries**: Prepared statement retention, native parameter bind modes, and Arrow zero-copy rules are documented in [Database Drivers, Native Dialers & Arrow Zero-Copy](../../domains/data/database-drivers-and-dialers.md), while typed tool schema compilation and confirmation gates live in [MCP, WebMCP & A2A Protocol Harness](../../domains/agent/mcp-and-a2a-protocol-harness.md).
 
-## 4. Task Entry Before Agent Context Binding
+## 4. Native `_RequestTask` & Task-Scoped First Step
 
-`drive_native_batch` steps each native `async def` handler with `PyIter_Send` (`step_coro_once`) outside any `asyncio.Task` and without a private `contextvars.Context`. [^src-vertebra-py-src-asgi-rs] Two things break if agent protocol code runs in that state:
+`drive_native_batch`, `drive_asgi_batch`, and `drive_rsgi_batch` open a [`RequestTaskScope`](../../../../../src/rs/vertebra-py/src/asgi/request_task.rs)[^src-vertebra-py-src-request-task-rs] per batch so every async request runs inside a native `_RequestTask` with its own `contextvars.Context` from its first step (`PyIter_Send`). [^src-vertebra-py-src-asgi-rs]
 
-- Task-scoped `asyncio` primitives (`TaskGroup`, `CancelScope`, `asyncio.timeout`) require an active `asyncio.Task` to propagate cancellations cleanly.
-- `bind_agent_context` before the first suspension sets the caller's context in the ambient context, where the next stepped request reads it through `AgentContext.current()`, leaking one caller's identity into another request.
-
-[`enter_request_task()`](../../../../../src/py/vertebra/agent/core/context.py)[^src-agent-core-context-py] returns at once when a task is running and otherwise yields with `asyncio.sleep(0)`, so the continuation runs in a task with its own context copy. Keep the yield for every request that reaches dispatch. Skip it only for responses produced from headers alone: the native MCP mount calls the synchronous `MCPCore.reject_early` (host, origin, unsupported version and stateless `GET`/`DELETE`) before the yield, and builds the request context only after it. Removing the yield for dispatched requests requires the stepper to give each coroutine its own context and pass it to the continuation task.
+- Task-scoped `asyncio` and `anyio` primitives (`asyncio.timeout`, `TaskGroup`, `CancelScope`, Starlette `BaseHTTPMiddleware`, and FastAPI `@app.middleware("http")`) see an active current task immediately with zero manual task-promotion yields.
+- Request-scoped context variables (`bind_agent_context`, trace spans, and `PendingStream`) stay isolated per request and travel automatically into the task if it suspends.
+- Non-suspending requests on GIL builds recycle the task object only when no external reference, weakref, done callback, custom name, or pending cancellation exists; free-threaded builds allocate a task per request. Rust tracks active request tasks directly (`_active_request_tasks()`) for draining.
 
 Provenance sources: [^src-server-rsgi-adapter-py], [^src-server-wsgi-adapter-py], [^src-utils-concurrency-py].
 
@@ -235,7 +234,7 @@ Provenance sources: [^src-server-rsgi-adapter-py], [^src-server-wsgi-adapter-py]
 [^src-extensions-litestar-direct-plan-py]: `src/py/vertebra/extensions/litestar/_direct_plan.py` — Litestar direct signature plan compilation and execution.
 [^src-extensions-web-fastpath-base-py]: `src/py/vertebra/extensions/web/fastpath_base.py` — Shared ASGI DirectRouteDispatcher skeleton (`AsgiDirectRouteBase`) for Litestar, Starlette, and FastAPI.
 [^src-extensions-web-wsgi-fastpath-py]: `src/py/vertebra/extensions/web/wsgi_fastpath.py` — Shared WSGI/ASGI DirectRouteDispatcher skeleton (`WsgiDirectRouteBase`) for Flask and Django.
-[^src-agent-core-context-py]: `src/py/vertebra/agent/core/context.py::enter_request_task` — Task entry before agent context binding on the native eager path.
+[^src-vertebra-py-src-request-task-rs]: `src/rs/vertebra-py/src/asgi/request_task.rs::RequestTaskScope` — Native `_RequestTask` and `RequestTaskScope` for task-scoped batch stepping.
 [^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch` — Eager native coroutine stepping with `PyIter_Send`.
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Rust Request PyO3 binding and direct Request::body access (src/rs/vertebra-py/src/request.rs).
 [^type-cache]: `src/py/vertebra/server/responses/coercion.py::_classify_return_type` — Return type classification via `CopyOnWriteBoundedCache`.

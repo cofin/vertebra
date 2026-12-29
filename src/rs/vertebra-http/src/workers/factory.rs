@@ -36,6 +36,7 @@ pub struct WorkerLifecycle {
     pub ring_pair: Arc<RingPair>,
     pub state: WorkerHealth,
     pub crash_count: u32,
+    pub first_crash: Option<std::time::Instant>,
     pub last_crash: Option<std::time::Instant>,
     pub last_spawn: Option<std::time::Instant>,
     pub worker_id: usize,
@@ -79,6 +80,7 @@ impl WorkerLifecycle {
             ring_pair,
             state: WorkerHealth::Running,
             crash_count: 0,
+            first_crash: None,
             last_crash: None,
             last_spawn: Some(std::time::Instant::now()),
             worker_id,
@@ -166,14 +168,23 @@ impl WorkerLifecycle {
     /// Record a crash and update backoff state.
     pub fn record_crash(&mut self) {
         let now = std::time::Instant::now();
+        let window = std::time::Duration::from_secs(300);
 
-        // If worker ran for > 60s before crashing, reset crash count (not a crash loop)
-        if let Some(spawn_time) = self.last_spawn
-            && now.duration_since(spawn_time) > std::time::Duration::from_secs(60)
-        {
+        // Reset crash count if the worker ran > 60s or the 5-minute crash window elapsed.
+        let ran_healthy = self.last_spawn.is_some_and(|spawn_time| {
+            now.duration_since(spawn_time) > std::time::Duration::from_secs(60)
+        });
+        let window_expired = self
+            .first_crash
+            .is_some_and(|first| now.duration_since(first) >= window);
+        if ran_healthy || window_expired {
             self.crash_count = 0;
+            self.first_crash = None;
         }
 
+        if self.first_crash.is_none() {
+            self.first_crash = Some(now);
+        }
         self.crash_count += 1;
         self.last_crash = Some(now);
         self.state = WorkerHealth::Dead;
@@ -192,7 +203,7 @@ impl WorkerLifecycle {
         if self.crash_count <= 10 {
             return false;
         }
-        if let Some(first_crash) = self.last_crash {
+        if let Some(first_crash) = self.first_crash {
             let window = std::time::Duration::from_secs(300);
             if first_crash.elapsed() < window {
                 return true;
@@ -664,6 +675,7 @@ struct EmbeddedWorkerEntry {
     last_pid: u32,
     state: WorkerHealth,
     crash_count: u32,
+    first_crash: Option<std::time::Instant>,
     last_crash: Option<std::time::Instant>,
     last_spawn: Option<std::time::Instant>,
 }
@@ -686,10 +698,19 @@ impl EmbeddedWorkerEntry {
 
     fn record_crash(&mut self) {
         let now = std::time::Instant::now();
-        if let Some(spawn_time) = self.last_spawn
-            && now.duration_since(spawn_time) > std::time::Duration::from_secs(60)
-        {
+        let window = std::time::Duration::from_secs(300);
+        let ran_healthy = self.last_spawn.is_some_and(|spawn_time| {
+            now.duration_since(spawn_time) > std::time::Duration::from_secs(60)
+        });
+        let window_expired = self
+            .first_crash
+            .is_some_and(|first| now.duration_since(first) >= window);
+        if ran_healthy || window_expired {
             self.crash_count = 0;
+            self.first_crash = None;
+        }
+        if self.first_crash.is_none() {
+            self.first_crash = Some(now);
         }
         self.crash_count += 1;
         self.last_crash = Some(now);
@@ -705,8 +726,8 @@ impl EmbeddedWorkerEntry {
         if self.crash_count <= 10 {
             return false;
         }
-        if let Some(last_crash) = self.last_crash {
-            return last_crash.elapsed() < std::time::Duration::from_secs(300);
+        if let Some(first_crash) = self.first_crash {
+            return first_crash.elapsed() < std::time::Duration::from_secs(300);
         }
         false
     }
@@ -836,6 +857,7 @@ impl EmbeddedSupervisor {
                         last_pid: pid,
                         state: WorkerHealth::Running,
                         crash_count: 0,
+                        first_crash: None,
                         last_crash: None,
                         last_spawn: Some(std::time::Instant::now()),
                     });
@@ -1065,6 +1087,33 @@ mod tests {
             lifecycle.circuit_breaker_tripped(),
             "11 crashes should trip"
         );
+    }
+
+    #[test]
+    fn circuit_breaker_window_measures_from_first_crash() {
+        let pair = Arc::new(RingPair::create(RingPairConfig::default()).unwrap());
+        let child = spawn_dummy_child();
+        let mut lifecycle = WorkerLifecycle::new(child, pair, 0, "app:app".into(), "python".into());
+
+        for _ in 0..11 {
+            lifecycle.record_crash();
+        }
+        assert!(lifecycle.circuit_breaker_tripped());
+
+        let Some(expired) =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(301))
+        else {
+            return;
+        };
+        lifecycle.first_crash = Some(expired);
+        assert!(
+            !lifecycle.circuit_breaker_tripped(),
+            "window past 5 minutes from first crash must not stay tripped"
+        );
+
+        lifecycle.record_crash();
+        assert_eq!(lifecycle.crash_count, 1);
+        assert!(!lifecycle.circuit_breaker_tripped());
     }
 
     #[test]

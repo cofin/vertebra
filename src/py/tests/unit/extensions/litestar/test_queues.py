@@ -1,12 +1,14 @@
 """Unit tests for Vertebra litestar-queues integration."""
 
 import asyncio
+import logging
 import multiprocessing
 import subprocess
 import sys
 import time
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 from uuid import UUID, uuid4
 
@@ -21,7 +23,15 @@ from sqlspec import SQLSpec
 
 from tests._support.broker import StatefulAsyncQueueStore
 from vertebra._vertebra import SharedQueue
-from vertebra.db.driver.capabilities import AsyncQueueStore, QueueEntry, QueueHeartbeatResult, QueueReservation
+from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig
+from vertebra.db.adapters.sqlite.queue import AsyncSQLiteQueueStore
+from vertebra.db.driver.capabilities import (
+    AsyncQueuePayloadCapable,
+    AsyncQueueStore,
+    QueueEntry,
+    QueueHeartbeatResult,
+    QueueReservation,
+)
 from vertebra.di import (
     DIContext,
     DIRegistrationError,
@@ -102,7 +112,7 @@ def _spawn_concurrent_claimer(ring_name: str, worker_tag: str, result_queue: Any
     result_queue.put(asyncio.run(_run()))
 
 
-class InMemoryAsyncQueueStore(AsyncQueueStore):
+class InMemoryAsyncQueueStore(AsyncQueueStore, AsyncQueuePayloadCapable):
     """In-memory AsyncQueueStore implementation for testing StoreQueueBackend."""
 
     def __init__(self) -> None:
@@ -114,6 +124,8 @@ class InMemoryAsyncQueueStore(AsyncQueueStore):
         self.unique_keys: set[str] = set()
         self.leases: dict[str, tuple[str, float]] = {}
         self.enqueue_many_calls: int = 0
+        self.get_entry_calls: int = 0
+        self.get_entry_status_calls: int = 0
         self.closed: bool = False
 
     async def enqueue(self, entry: QueueEntry) -> str:
@@ -277,9 +289,11 @@ class InMemoryAsyncQueueStore(AsyncQueueStore):
         return reaped
 
     async def get_entry(self, job_id: str) -> QueueEntry | None:
+        self.get_entry_calls += 1
         return self.entries.get(job_id)
 
     async def get_entry_status(self, job_id: str) -> str | None:
+        self.get_entry_status_calls += 1
         return self.statuses.get(job_id)
 
     async def list_entries(
@@ -460,6 +474,53 @@ class InMemoryAsyncQueueStore(AsyncQueueStore):
             del self.leases[lease_key]
             return True
         return False
+
+    async def replace_payload(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
+    ) -> bool:
+        entry = self.entries.get(job_id)
+        allowed = (
+            {"ready", "scheduled"}
+            if status_scope == "unclaimed"
+            else ({"claimed"} if status_scope == "claimed" else {"ready", "scheduled", "claimed"})
+        )
+        if entry is None or self.statuses.get(job_id) not in allowed:
+            return False
+        if entry.attempt != attempt or entry.payload != expected:
+            return False
+        self.entries[job_id] = msgspec.structs.replace(entry, payload=bytes(payload))
+        return True
+
+    async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
+        now_ms = int(time.time() * 1000)
+        counts: dict[str, int] = {
+            "ready": 0,
+            "scheduled": 0,
+            "claimed": 0,
+            "completed": 0,
+            "dead_letter": 0,
+            "cancelled": 0,
+            "expired": 0,
+        }
+        total = 0
+        for jid, entry in self.entries.items():
+            if queue is not None and entry.queue != queue:
+                continue
+            status = self.statuses.get(jid, "ready")
+            if status == "ready" and entry.scheduled_at_ms is not None and entry.scheduled_at_ms > now_ms:
+                counts["scheduled"] += 1
+            elif status in counts:
+                counts[status] += 1
+            total += 1
+        counts["dlq"] = counts["dead_letter"]
+        counts["total"] = total
+        return counts
 
     async def ensure_schema(self) -> None:
         pass
@@ -1920,6 +1981,17 @@ async def test_store_queue_backend_renew_claims_limit_requeue_running_external_a
     await backend.claim_task(r1.id)
     await backend.claim_task(r2.id)
     store.locked_ids.add(str(r2.id))
+    reads_before = (store.get_entry_calls, store.get_entry_status_calls)
+    hb_claimed = await backend.touch_heartbeats(
+        [
+            HeartbeatTouch(task_id=r2.id, expected_retry_count=0),
+            HeartbeatTouch(task_id=r1.id, expected_retry_count=0),
+        ]
+    )
+    assert (store.get_entry_calls, store.get_entry_status_calls) == reads_before
+    assert hb_claimed.touched_task_ids == {r1.id, r2.id}
+    assert hb_claimed.missed_task_ids == set()
+
     hb = await backend.touch_heartbeats(
         [
             HeartbeatTouch(task_id=r2.id, expected_retry_count=0),
@@ -1927,7 +1999,8 @@ async def test_store_queue_backend_renew_claims_limit_requeue_running_external_a
             HeartbeatTouch(task_id=r3.id, expected_retry_count=0),
         ]
     )
-    assert store.renew_calls[-1] == sorted([str(r1.id), str(r2.id)])
+    assert (store.get_entry_calls, store.get_entry_status_calls) == (reads_before[0] + 1, reads_before[1])
+    assert store.renew_calls[-1] == sorted([str(r1.id), str(r2.id), str(r3.id)])
     assert hb.touched_task_ids == {r1.id, r2.id}
     assert hb.missed_task_ids == {r3.id}
 
@@ -1991,7 +2064,483 @@ def test_create_sqlspec_queue_config_maintenance_coordination_and_native_uuid_id
     if hasattr(SQLSpecBackendConfig, "native_uuid_id"):
         cfg_uuid = create_sqlspec_queue_config(sqlspec_config=primary_cfg, native_uuid_id=True)
         assert isinstance(cfg_uuid.queue_backend, SQLSpecBackendConfig)
-        assert cfg_uuid.queue_backend.native_uuid_id is True
+        assert cast("Any", cfg_uuid.queue_backend).native_uuid_id is True
     else:
         with pytest.raises(TypeError, match="native_uuid_id"):
             create_sqlspec_queue_config(sqlspec_config=primary_cfg, native_uuid_id=True)
+
+
+@pytest.mark.parametrize(
+    ("worker_cfg", "expected_lease"),
+    [
+        (None, 99.0),
+        (WorkerConfig(), 99.0),
+        (WorkerConfig(stale_after=120.0), 120.0),
+        (WorkerConfig(stale_after=10.0), 30.0),
+        (WorkerConfig(heartbeat_interval=5.0, heartbeat_jitter_fraction=0.0, heartbeat_miss_threshold=1), 30.0),
+        (WorkerConfig(heartbeat_interval=40.0, heartbeat_jitter_fraction=0.1, heartbeat_miss_threshold=2), 132.0),
+    ],
+)
+def test_store_queue_backend_derives_lease_seconds_from_worker_config(
+    worker_cfg: WorkerConfig | None,
+    expected_lease: float,
+) -> None:
+    """StoreQueueBackend derives visibility lease seconds from WorkerConfig with a 30s floor."""
+    store = InMemoryAsyncQueueStore()
+    cfg = QueueConfig(worker=worker_cfg) if worker_cfg is not None else None
+    backend = StoreQueueBackend(config=cfg, store=store)
+    assert backend.lease_seconds == pytest.approx(expected_lease)
+
+
+async def test_store_queue_backend_two_backends_sqlite_lease_refs_and_recovery(tmp_path: Path) -> None:
+    """Verify two StoreQueueBackend instances sharing one SQLite store see persisted refs, 99s lease, and unified recovery."""
+    db_path = str(tmp_path / "store_queue_two_backends.db")
+    driver_a = AsyncSQLiteDriver(SQLiteConfig(database=db_path))
+    driver_b = AsyncSQLiteDriver(SQLiteConfig(database=db_path))
+    store_a = AsyncSQLiteQueueStore(driver_a)
+    store_b = AsyncSQLiteQueueStore(driver_b)
+    await store_a.ensure_schema()
+
+    backend_a = StoreQueueBackend(config=QueueConfig(), store=store_a)
+    backend_b = StoreQueueBackend(config=QueueConfig(), store=store_b)
+    try:
+        assert backend_a.lease_seconds == pytest.approx(99.0)
+
+        long_task = await backend_a.enqueue("long.job", queue="default", max_retries=2)
+        claimed_a = await backend_a.claim_task(long_task.id)
+        assert claimed_a is not None
+        claimed_entry = await store_b.get_entry(str(long_task.id))
+        assert claimed_entry is not None
+        now_ms = int(time.time() * 1000)
+        assert claimed_entry.lease_until_ms >= now_ms + 90_000
+        assert await store_b.reap_stale(now_ms=now_ms + 40_000) == 0
+        assert await backend_b.claim_many(limit=5, queues=("default",)) == []
+        assert await backend_a.complete_task(long_task.id) is not None
+
+        ref_task = await backend_a.enqueue("ext.job", queue="ext", max_retries=2, execution_backend="cloud_run")
+        set_rec = await backend_a.set_execution_ref(
+            ref_task.id,
+            "cloud_run",
+            "exec-initial",
+            execution_profile="gpu",
+        )
+        assert set_rec is not None and set_rec.execution_ref == "exec-initial"
+        seen_by_b = await backend_b.get_task(ref_task.id)
+        assert seen_by_b is not None
+        assert seen_by_b.execution_ref == "exec-initial"
+        assert seen_by_b.execution_profile == "gpu"
+
+        claimed_ref = await backend_a.claim_task(ref_task.id, expected_execution_ref="exec-initial")
+        assert claimed_ref is not None
+        failed = await backend_a.fail_task(
+            ref_task.id,
+            error="transient",
+            retry=True,
+            expected_execution_ref="exec-initial",
+            clear_execution_ref=True,
+        )
+        assert failed is not None and failed.execution_ref is None
+        seen_cleared_by_b = await backend_b.get_task(ref_task.id)
+        assert seen_cleared_by_b is not None
+        assert seen_cleared_by_b.execution_ref is None
+        assert seen_cleared_by_b.retry_count == 1
+
+        stale_requeue = await backend_a.enqueue(
+            "stale.requeue", queue="rec", max_retries=2, execution_backend="cloud_run"
+        )
+        assert await backend_a.set_execution_ref(stale_requeue.id, "cloud_run", "stale-ref-1") is not None
+        assert await backend_a.claim_task(stale_requeue.id) is not None
+
+        stale_exhausted = await backend_a.enqueue("stale.exhausted", queue="rec", max_retries=0)
+        assert await backend_a.claim_task(stale_exhausted.id) is not None
+
+        stale_no_requeue = await backend_a.enqueue(
+            "stale.handler",
+            queue="rec",
+            max_retries=2,
+            metadata={"requeue_on_stale": False},
+        )
+        assert await backend_a.claim_task(stale_no_requeue.id) is not None
+
+        healthy_running = await backend_a.enqueue("healthy.running", queue="rec", max_retries=2)
+        assert await backend_a.claim_task(healthy_running.id) is not None
+        await backend_a.touch_heartbeats([HeartbeatTouch(task_id=healthy_running.id, expected_retry_count=0)])
+
+        stale_hb_ms = int(time.time() * 1000) - 600_000
+        await store_a.touch_heartbeats(
+            [str(stale_requeue.id), str(stale_exhausted.id), str(stale_no_requeue.id)],
+            heartbeat_at_ms=stale_hb_ms,
+        )
+
+        recovery = await backend_b.requeue_stale_running(stale_after=timedelta(seconds=60))
+        assert recovery.requeued == 1
+        assert recovery.requeued_task_ids == [stale_requeue.id]
+        assert recovery.failed == 2
+        assert set(recovery.failed_task_ids) == {stale_exhausted.id, stale_no_requeue.id}
+        assert recovery.handler_needed == 1
+        assert recovery.handler_needed_task_ids == [stale_no_requeue.id]
+
+        reloaded_requeue_a = await backend_a.get_task(stale_requeue.id)
+        reloaded_requeue_b = await backend_b.get_task(stale_requeue.id)
+        assert reloaded_requeue_a is not None and reloaded_requeue_a.execution_ref is None
+        assert reloaded_requeue_b is not None and reloaded_requeue_b.execution_ref is None
+        assert reloaded_requeue_b.status == "pending"
+
+        reloaded_healthy = await backend_b.get_task(healthy_running.id)
+        assert reloaded_healthy is not None and reloaded_healthy.status == "running"
+    finally:
+        await backend_a.close()
+        await backend_b.close()
+
+
+async def test_store_queue_backend_external_dispatch_and_repair_methods_across_backends(tmp_path: Path) -> None:
+    """Verify all execution-ref, external-dispatch, and repair-candidate methods persist across backends on SQLite."""
+    db_path = str(tmp_path / "store_queue_external_dispatch.db")
+    driver_a = AsyncSQLiteDriver(SQLiteConfig(database=db_path))
+    driver_b = AsyncSQLiteDriver(SQLiteConfig(database=db_path))
+    store_a = AsyncSQLiteQueueStore(driver_a)
+    store_b = AsyncSQLiteQueueStore(driver_b)
+    await store_a.ensure_schema()
+
+    backend_a = StoreQueueBackend(store=store_a)
+    backend_b = StoreQueueBackend(store=store_b)
+    try:
+        t1 = await backend_a.enqueue("dispatch.due", queue="ext", execution_backend="cloud_run")
+        t2 = await backend_a.enqueue(
+            "dispatch.future",
+            queue="ext",
+            execution_backend="cloud_run",
+            scheduled_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+        t_expired = await backend_a.enqueue(
+            "dispatch.expired",
+            queue="ext",
+            execution_backend="cloud_run",
+            expires_at=datetime.now(UTC) - timedelta(seconds=5),
+        )
+
+        assert await backend_a.reserve_external_dispatch(t_expired.id, "cloud_run", "res-exp") is None
+        expired_check = await backend_b.get_task(t_expired.id)
+        assert expired_check is not None and expired_check.status == "expired"
+
+        reserved = await backend_a.reserve_external_dispatch(
+            t1.id, "cloud_run", "res-1", execution_profile="standard", expected_retry_count=0
+        )
+        assert reserved is not None and reserved.execution_ref == "res-1"
+        assert await backend_b.reserve_external_dispatch(t1.id, "cloud_run", "res-2") is None
+
+        released = await backend_b.release_external_dispatch(t1.id, "res-1", "cloud_run", execution_profile="standard")
+        assert released is not None and released.execution_ref is None
+        assert (await backend_a.get_task(t1.id)) is not None
+        assert cast("QueuedTaskRecord", await backend_a.get_task(t1.id)).execution_ref is None
+
+        reserved_again = await backend_a.reserve_external_dispatch(t1.id, "cloud_run", "res-3")
+        assert reserved_again is not None
+        assert await backend_b.finalize_external_dispatch(t1.id, "wrong-res", "cloud_run", "exec-1") is None
+        finalized = await backend_b.finalize_external_dispatch(
+            t1.id, "res-3", "cloud_run", "exec-1", execution_profile="large"
+        )
+        assert finalized is not None and finalized.execution_ref == "exec-1"
+        assert finalized.execution_profile == "large"
+
+        assert await backend_a.replace_execution_ref(t1.id, 0, "wrong-ref", "exec-2") is None
+        rotated = await backend_a.replace_execution_ref(t1.id, 0, "exec-1", "exec-2")
+        assert rotated is not None and rotated.execution_ref == "exec-2"
+
+        cleared = await backend_b.clear_execution_ref(t1.id, 0, "exec-2")
+        assert cleared is not None and cleared.execution_ref is None
+
+        sched_res = await backend_a.reserve_scheduled_execution_ref(
+            t2.id,
+            "cloud_run",
+            "sched-exec-1",
+            expected_retry_count=0,
+            expected_execution_ref=None,
+        )
+        assert sched_res is not None and sched_res.execution_ref == "sched-exec-1"
+        assert (
+            await backend_b.reserve_scheduled_execution_ref(
+                t2.id,
+                "cloud_run",
+                "sched-exec-2",
+                expected_retry_count=0,
+                expected_execution_ref=None,
+            )
+            is None
+        )
+
+        with pytest.raises(QueueConfigurationError):
+            await backend_a.list_dispatch_repair_candidates("cloud_run", limit=-1)
+
+        empty_repair = await backend_a.list_dispatch_repair_candidates("cloud_run", limit=0)
+        assert empty_repair.records == ()
+
+        repair_page = await backend_a.list_dispatch_repair_candidates("cloud_run", limit=5)
+        assert {rec.id for rec in repair_page.records} == {t1.id, t2.id}
+        t2_after_repair = await backend_b.get_task(t2.id)
+        assert t2_after_repair is not None and t2_after_repair.dispatch_checked_at is not None
+
+        rebound = await backend_b.set_execution_backend(t2.id, "local", execution_profile=None)
+        assert rebound is not None
+        assert rebound.execution_backend == "local"
+        assert rebound.execution_ref is None
+        rebound_a = await backend_a.get_task(t2.id)
+        assert rebound_a is not None
+        assert rebound_a.execution_backend == "local"
+        assert rebound_a.execution_ref is None
+    finally:
+        await backend_a.close()
+        await backend_b.close()
+
+
+async def test_store_queue_backend_uncapped_statistics_and_cancel_tasks() -> None:
+    """Verify StoreQueueBackend.get_statistics and cancel_tasks operate past 1,000 entries."""
+    store = InMemoryAsyncQueueStore()
+    backend = StoreQueueBackend(store=store)
+    requests = [TaskRequest(task_name="bulk.job", queue="bulk") for _ in range(1050)]
+    await backend.enqueue_many(requests)
+    await backend.enqueue("bulk.expired", queue="bulk", expires_at=datetime.now(UTC) - timedelta(seconds=5))
+    await backend.expire_overdue()
+
+    stats = await backend.get_statistics(queue="bulk")
+    assert stats.pending == 1050
+    assert stats.expired == 1
+    assert stats.total == 1051
+
+    cancelled = await backend.cancel_tasks(queue="bulk")
+    assert cancelled == 1050
+    stats_after = await backend.get_statistics(queue="bulk")
+    assert stats_after.pending == 0
+    assert stats_after.cancelled == 1050
+
+
+async def test_store_queue_backend_warns_once_when_store_lacks_replace_payload(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify a third-party AsyncQueueStore without replace_payload logs one warning and keeps references."""
+
+    class _NoPayloadCasStore(AsyncQueueStore):
+        def __init__(self) -> None:
+            self._inner = InMemoryAsyncQueueStore()
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "replace_payload":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+        async def enqueue(self, entry: QueueEntry) -> str:
+            return await self._inner.enqueue(entry)
+
+        async def enqueue_many(self, entries: Sequence[QueueEntry]) -> list[str]:
+            return await self._inner.enqueue_many(entries)
+
+        async def claim(
+            self, queues: Sequence[str], *, limit: int = 1, worker_id: str, lease_seconds: float = 30.0
+        ) -> list[QueueEntry]:
+            return await self._inner.claim(queues, limit=limit, worker_id=worker_id, lease_seconds=lease_seconds)
+
+        async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+            return await self._inner.ack(job_id, attempt=attempt, worker_id=worker_id)
+
+        async def nack(
+            self,
+            job_id: str,
+            *,
+            attempt: int,
+            error: str,
+            retry_delay_s: float | None = None,
+            worker_id: str | None = None,
+        ) -> bool:
+            return await self._inner.nack(
+                job_id, attempt=attempt, error=error, retry_delay_s=retry_delay_s, worker_id=worker_id
+            )
+
+        async def cancel(self, job_id: str) -> bool:
+            return await self._inner.cancel(job_id)
+
+        async def heartbeat(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> int:
+            return await self._inner.heartbeat(job_ids, worker_id=worker_id, lease_seconds=lease_seconds)
+
+        async def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
+            return await self._inner.reap_stale(lease_seconds=lease_seconds)
+
+        async def get_entry(self, job_id: str) -> QueueEntry | None:
+            return await self._inner.get_entry(job_id)
+
+        async def list_entries(
+            self, queue: str | None = None, *, status: str | None = "ready", limit: int = 100
+        ) -> list[QueueEntry]:
+            return await self._inner.list_entries(queue, status=status, limit=limit)
+
+        async def cleanup_terminal(self, *, before_ms: int, limit: int | None = None) -> int:
+            return await self._inner.cleanup_terminal(before_ms=before_ms, limit=limit)
+
+        async def get_entry_by_key(self, key: str, *, queue: str | None = None) -> QueueEntry | None:
+            return await self._inner.get_entry_by_key(key, queue=queue)
+
+        async def reserve_identity(
+            self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
+        ) -> QueueReservation | None:
+            return await self._inner.reserve_identity(key, job_id=job_id, task_name=task_name, ttl_seconds=ttl_seconds)
+
+        async def get_reservation(self, key: str) -> QueueReservation | None:
+            return await self._inner.get_reservation(key)
+
+        async def reset_identity(self, key: str, *, expected_job_id: str | None = None) -> bool:
+            return await self._inner.reset_identity(key, expected_job_id=expected_job_id)
+
+        async def assign_worker(self, job_id: str, *, worker_id: str, attempt: int) -> bool:
+            return await self._inner.assign_worker(job_id, worker_id=worker_id, attempt=attempt)
+
+        async def touch_heartbeats(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> int:
+            return await self._inner.touch_heartbeats(job_ids, heartbeat_at_ms=heartbeat_at_ms)
+
+        async def null_heartbeats(self, job_ids: Sequence[str]) -> int:
+            return await self._inner.null_heartbeats(job_ids)
+
+        async def interrupt_task(self, job_id: str, *, error: str | None = None) -> bool:
+            return await self._inner.interrupt_task(job_id, error=error)
+
+        async def expire_overdue(self, *, now_ms: int, limit: int | None = None) -> int:
+            return await self._inner.expire_overdue(now_ms=now_ms, limit=limit)
+
+        async def next_due_delay(self, queues: Sequence[str]) -> float | None:
+            return await self._inner.next_due_delay(queues)
+
+        async def promote_scheduled(self, *, limit: int = 100) -> int:
+            return await self._inner.promote_scheduled(limit=limit)
+
+        async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
+            return await self._inner.reserve_unique_key(key, ttl_seconds=ttl_seconds)
+
+        async def release_unique_key(self, key: str) -> bool:
+            return await self._inner.release_unique_key(key)
+
+        async def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
+            return await self._inner.acquire_lease(lease_key, owner_id=owner_id, ttl_seconds=ttl_seconds)
+
+        async def release_lease(self, lease_key: str, *, owner_id: str) -> bool:
+            return await self._inner.release_lease(lease_key, owner_id=owner_id)
+
+        async def ensure_schema(self) -> None:
+            await self._inner.ensure_schema()
+
+        async def aclose(self) -> None:
+            await self._inner.aclose()
+
+    store = _NoPayloadCasStore()
+    assert not isinstance(store, AsyncQueuePayloadCapable)
+    backend = StoreQueueBackend(store=store)
+    rec = await backend.enqueue("third.party", queue="q", max_retries=2)
+    payload = msgspec.json.decode(store._inner.entries[str(rec.id)].payload)
+    payload["execution_ref"] = "kept-ref"
+    store._inner.entries[str(rec.id)] = msgspec.structs.replace(
+        store._inner.entries[str(rec.id)],
+        payload=msgspec.json.encode(payload),
+    )
+    claimed = await backend.claim_many(limit=1, queues=("q",))
+    assert [item.id for item in claimed] == [rec.id]
+
+    with caplog.at_level(logging.WARNING, logger="vertebra.extensions.litestar.queues.backend"):
+        assert await backend.set_execution_ref(rec.id, "cloud_run", "new-ref") is None
+        failed = await backend.fail_task(rec.id, error="retry", retry=True, clear_execution_ref=True)
+        assert failed is not None and failed.execution_ref == "kept-ref"
+
+    warnings = [record.message for record in caplog.records if "replace_payload" in record.message]
+    assert len(warnings) == 1
+
+
+async def test_store_queue_backend_touch_heartbeats_fences_across_instances_and_reused_workers(tmp_path: Path) -> None:
+    """touch_heartbeats enforces expected_retry_count on cache misses and reused worker IDs across instances."""
+    db_path = tmp_path / "hb_fence.db"
+    driver = AsyncSQLiteDriver(SQLiteConfig(database=str(db_path)))
+    store = AsyncSQLiteQueueStore(driver)
+    await store.ensure_schema()
+    backend_a = StoreQueueBackend(store=store)
+    backend_b = StoreQueueBackend(store=store)
+    try:
+        rec = await backend_a.enqueue("fence.job", queue="q", max_retries=3)
+        claimed_a = await backend_a.claim_many(limit=1, queues=("q",))
+        assert [item.id for item in claimed_a] == [rec.id]
+        assert await store.assign_worker(str(rec.id), worker_id="worker-shared", attempt=1) is True
+        backend_a._claimed_state[str(rec.id)] = ("worker-shared", 1, int(time.time() * 1000) + 60_000)
+
+        cross_ok = await backend_b.touch_heartbeats(
+            [HeartbeatTouch(task_id=rec.id, expected_retry_count=0)],
+            worker_id=None,
+        )
+        assert cross_ok.touched_task_ids == {rec.id}
+        assert cross_ok.missed_task_ids == set()
+
+        failed = await backend_a.fail_task(rec.id, error="retry-1", retry=True)
+        assert failed is not None and failed.retry_count == 1
+        claimed_b = await backend_b.claim_many(limit=1, queues=("q",))
+        assert [item.id for item in claimed_b] == [rec.id]
+        assert await store.assign_worker(str(rec.id), worker_id="worker-shared", attempt=2) is True
+
+        stale_cross = await backend_b.touch_heartbeats(
+            [HeartbeatTouch(task_id=rec.id, expected_retry_count=0)],
+            worker_id="worker-shared",
+        )
+        assert stale_cross.touched_task_ids == set()
+        assert stale_cross.missed_task_ids == {rec.id}
+
+        backend_a._claimed_state[str(rec.id)] = ("worker-shared", 1, int(time.time() * 1000) + 60_000)
+        stale_reused = await backend_a.touch_heartbeats(
+            [HeartbeatTouch(task_id=rec.id, expected_retry_count=0)],
+            worker_id="worker-shared",
+        )
+        assert stale_reused.touched_task_ids == set()
+        assert stale_reused.missed_task_ids == {rec.id}
+
+        current_ok = await backend_b.touch_heartbeats(
+            [HeartbeatTouch(task_id=rec.id, expected_retry_count=1)],
+            worker_id="worker-shared",
+        )
+        assert current_ok.touched_task_ids == {rec.id}
+    finally:
+        await backend_a.close()
+        await backend_b.close()
+        await driver.close()
+
+
+async def test_store_queue_backend_external_dispatch_rejects_concurrent_local_claim(tmp_path: Path) -> None:
+    """replace_payload status_scope='unclaimed' blocks reserving a job claimed between read and CAS."""
+    db_path = tmp_path / "cas_race.db"
+    driver = AsyncSQLiteDriver(SQLiteConfig(database=str(db_path)))
+    store = AsyncSQLiteQueueStore(driver)
+    await store.ensure_schema()
+    backend_local = StoreQueueBackend(store=store)
+    backend_ext = StoreQueueBackend(store=store)
+    try:
+        rec = await backend_ext.enqueue("race.job", queue="q", max_retries=2)
+        entry = await store.get_entry(str(rec.id))
+        assert entry is not None
+
+        claimed = await backend_local.claim_many(limit=1, queues=("q",))
+        assert [item.id for item in claimed] == [rec.id]
+
+        assert (
+            await store.replace_payload(
+                str(rec.id),
+                attempt=entry.attempt,
+                expected=entry.payload,
+                payload=entry.payload + b" ",
+                status_scope="unclaimed",
+            )
+            is False
+        )
+        assert (
+            await store.replace_payload(
+                str(rec.id),
+                attempt=entry.attempt,
+                expected=entry.payload,
+                payload=entry.payload + b" ",
+                status_scope="claimed",
+            )
+            is True
+        )
+    finally:
+        await backend_local.close()
+        await backend_ext.close()
+        await driver.close()

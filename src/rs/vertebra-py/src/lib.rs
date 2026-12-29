@@ -37,8 +37,8 @@ pub mod wsgi;
 
 pub use agent::{SchemaDigestCache, classify_jsonrpc_frame};
 pub use asgi::{
-    AsgiProtocol, AsgiScope, AsgiScopeIterator, EmptyAwaitable, ValueAwaitable, drive_asgi_batch,
-    drive_native_batch,
+    AsgiProtocol, AsgiScope, AsgiScopeIterator, EmptyAwaitable, RequestTask, ValueAwaitable,
+    active_request_tasks, drive_asgi_batch, drive_native_batch,
 };
 pub use async_bridge::{TaskAwaitable, TaskPanicError};
 pub use broker::{
@@ -131,6 +131,7 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<asgi::AsgiScope>()?;
     m.add_class::<asgi::AsgiScopeIterator>()?;
     m.add_class::<asgi::AsgiProtocol>()?;
+    m.add_class::<asgi::RequestTask>()?;
     m.add_class::<asgi::channel::AsgiStreamChannel>()?;
     m.add_function(wrap_pyfunction!(asgi::channel::encode_sse_message, m)?)?;
     m.add_class::<asgi::EmptyAwaitable>()?;
@@ -204,6 +205,7 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(wsgi::shutdown_wsgi_executor, m)?)?;
     m.add_function(wrap_pyfunction!(asgi::drive_asgi_batch, m)?)?;
     m.add_function(wrap_pyfunction!(asgi::drive_native_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(asgi::active_request_tasks, m)?)?;
     m.add_function(wrap_pyfunction!(rsgi::drive_rsgi_batch, m)?)?;
 
     // Telemetry helpers

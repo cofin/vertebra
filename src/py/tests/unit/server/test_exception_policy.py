@@ -55,9 +55,10 @@ from vertebra.server.dispatch.exceptions import (
     log_exception_event,
     prepare_response_coercer,
 )
-from vertebra.server.dispatch.handlers import _coerce_middleware_response, compile_handler_spec
+from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.server.mounts.nested import MountedAppRunner
 from vertebra.server.responses import _AsyncErrorStub, _coerce_response, _format_default_native_error
+from vertebra.server.responses.coercion import _coerce_middleware_response
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import decode_json
 

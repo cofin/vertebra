@@ -67,6 +67,8 @@ from vertebra.extensions.starlette import (
     SyncStorageRegistry,
     VertebraConfig,
     VertebraPlugin,
+    ViteConfig,
+    ViteExtension,
     WebMCPConfig,
     attach_cache_store,
     attach_channels,
@@ -92,6 +94,7 @@ from vertebra.extensions.starlette.queues import (
 from vertebra.extensions.starlette.queues import (
     queue_lifespan as starlette_queue_lifespan,
 )
+from vertebra.extensions.starlette.vite import clear_vite_bridges
 from vertebra.extensions.web import threadpool as _web_threadpool
 from vertebra.framework.queues import MemoryQueueBackend, task
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
@@ -1354,3 +1357,20 @@ def test_starlette_cache_store_multithreaded_eviction_and_invalidation() -> None
 
     assert not store._entries
     assert store._sync_cache is not None and store._sync_cache.stats().size <= 32
+
+
+def test_starlette_plugin_initializes_vite_config() -> None:
+    """VertebraPlugin.init_app attaches ViteExtension when vite_config is set on VertebraConfig."""
+    clear_vite_bridges()
+    try:
+        app = Starlette()
+        plugin = VertebraPlugin(
+            config=VertebraConfig(
+                vite_config=ViteConfig(dev_mode=True, dev_server_url="http://localhost:5173"),
+            )
+        )
+        plugin.init_app(app)
+        assert isinstance(app.state.vite, ViteExtension)
+        assert app.state.vite_bridge is app.state.vite.bridge
+    finally:
+        clear_vite_bridges()

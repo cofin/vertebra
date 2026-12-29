@@ -10,17 +10,25 @@ from uuid import UUID
 import msgspec
 
 from vertebra._vertebra import SharedQueue
-from vertebra.extensions.litestar.queues._time import (
+from vertebra.extensions.litestar.queues._records import (
     _build_task_record,
     _bytes_to_record,
+    _dispatch_repair_sort_key,
+    _expire_record,
     _filter_completed_by_task,
     _filter_due_pending_records,
     _fmt_dt,
+    _is_dispatch_repair_candidate,
     _lq_base,
     _lq_models,
+    _mutate_fenced_execution_ref,
+    _mutate_finalize_external_dispatch,
+    _mutate_release_external_dispatch,
+    _mutate_scheduled_execution_ref,
     _paginate_task_records,
     _parse_dt,
     _record_to_bytes,
+    _set_execution_fields,
     _utc_now,
 )
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
@@ -858,11 +866,9 @@ class _SharedQueueBackendImpl:
         candidates = [
             (rec_key, raw, record)
             for rec_key, raw, record in self._all_records_with_raw()
-            if record.execution_backend == execution_backend
-            and record.status in {"pending", "scheduled"}
-            and (record.expires_at is None or record.expires_at > now)
+            if _is_dispatch_repair_candidate(record, execution_backend, now)
         ]
-        candidates.sort(key=lambda item: (item[2].dispatch_checked_at or item[2].created_at, str(item[2].id)))
+        candidates.sort(key=lambda item: _dispatch_repair_sort_key(item[2]))
         selected: list[QueuedTaskRecord] = []
         for rec_key, raw, record in candidates[:limit]:
             if record.dispatch_checked_at is None or record.dispatch_checked_at < now:
@@ -884,21 +890,16 @@ class _SharedQueueBackendImpl:
         expected_execution_ref: str | None,
     ) -> "QueuedTaskRecord | None":
         """Atomically reserve an unexpired pending/scheduled attempt for external dispatch."""
-
-        def _mutate(record: "QueuedTaskRecord") -> bool:
-            now = _utc_now()
-            if (
-                record.execution_backend != execution_backend
-                or record.retry_count != expected_retry_count
-                or record.execution_ref != expected_execution_ref
-                or record.status not in {"pending", "scheduled"}
-                or (record.expires_at is not None and record.expires_at <= now)
-            ):
-                return False
-            record.execution_ref = execution_ref
-            return True
-
-        return await self._cas_task_record(task_id, _mutate)
+        return await self._cas_task_record(
+            task_id,
+            lambda record: _mutate_scheduled_execution_ref(
+                record,
+                execution_backend,
+                execution_ref,
+                expected_retry_count=expected_retry_count,
+                expected_execution_ref=expected_execution_ref,
+            ),
+        )
 
     async def reserve_external_dispatch(
         self,
@@ -970,9 +971,8 @@ class _SharedQueueBackendImpl:
         """Release a provisional external-dispatch reservation back to the queue."""
         return await self._cas_task_record(
             task_id,
-            lambda record: (
-                record.execution_ref == reservation_ref
-                and _set_execution_fields(record, execution_backend, execution_profile, None)
+            lambda record: _mutate_release_external_dispatch(
+                record, reservation_ref, execution_backend, execution_profile=execution_profile
             ),
             notify=True,
         )
@@ -989,10 +989,8 @@ class _SharedQueueBackendImpl:
         """Commit the concrete provider execution_ref for a dispatch reservation."""
         return await self._cas_task_record(
             task_id,
-            lambda record: (
-                record.execution_ref == reservation_ref
-                and record.status in {"pending", "scheduled"}
-                and _set_execution_fields(record, execution_backend, execution_profile, execution_ref)
+            lambda record: _mutate_finalize_external_dispatch(
+                record, reservation_ref, execution_backend, execution_ref, execution_profile=execution_profile
             ),
         )
 
@@ -1326,40 +1324,6 @@ def _bytes_to_reservation(raw: bytes) -> "TaskReservation":
             created_at=_parse_dt(data.get("created_at")) or _utc_now(),
         ),
     )
-
-
-def _expire_record(record: "QueuedTaskRecord", completed_at: datetime) -> None:
-    record.status = "expired"
-    record.completed_at = completed_at
-    record.heartbeat_at = None
-
-
-def _set_execution_fields(
-    record: "QueuedTaskRecord",
-    execution_backend: str,
-    execution_profile: str | None,
-    execution_ref: str | None,
-) -> bool:
-    record.execution_backend = execution_backend
-    record.execution_profile = execution_profile
-    record.execution_ref = execution_ref
-    return True
-
-
-def _mutate_fenced_execution_ref(
-    record: "QueuedTaskRecord",
-    expected_retry_count: int,
-    expected_execution_ref: str,
-    execution_ref: str | None,
-) -> bool:
-    if (
-        record.status not in {"pending", "scheduled"}
-        or record.retry_count != expected_retry_count
-        or record.execution_ref != expected_execution_ref
-    ):
-        return False
-    record.execution_ref = execution_ref
-    return True
 
 
 def _register_shm_queue_backend(cls: type[Any]) -> None:

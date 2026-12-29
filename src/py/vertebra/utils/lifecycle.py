@@ -8,6 +8,8 @@ from collections.abc import Coroutine, Generator, Sequence
 from concurrent.futures import Future
 from typing import Any, Final
 
+from vertebra._vertebra import _active_request_tasks
+
 __all__ = ("LameDuckController",)
 
 _IN_FLIGHT_SHARD_COUNT: Final[int] = 32
@@ -64,6 +66,7 @@ class LameDuckController:
                         total += counter.value
                 if len(alive) != len(self._local_counters):
                     self._local_counters = alive
+            total += _active_request_tasks()
             return total
 
     @property
