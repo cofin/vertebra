@@ -1,6 +1,15 @@
-import { rpcObject } from "../agent/json";
+import { cancelUnusedBody, isPlainObject } from "../internal/http";
 import { readSseEvents } from "../internal/sse_events";
-import { extractRpcError, isValidRequestId, requestKey } from "./parsers";
+import {
+  extractRpcError,
+  isValidRequestId,
+  registerPendingRequest,
+  requestKey,
+  rewriteUrlProtocol,
+  settlePendingFrame,
+  startAbortScope,
+  toAcpError,
+} from "./parsers";
 import {
   ACP_REQUEST_CANCELLED,
   ACP_RESOURCE_NOT_FOUND,
@@ -63,22 +72,7 @@ export class ACPHttpTransport {
 
   resolveHttpUrl(): string {
     const raw = this.host.httpUrlOption && this.host.httpUrlOption.length > 0 ? this.host.httpUrlOption : this.host.url;
-    const base = globalThis.location?.href;
-    const lower = raw.toLowerCase();
-    let normalized = raw;
-    if (lower.startsWith("ws://")) {
-      normalized = `http://${raw.slice(5)}`;
-    } else if (lower.startsWith("wss://")) {
-      normalized = `https://${raw.slice(6)}`;
-    }
-    if (base) {
-      try {
-        return new URL(normalized, base).toString();
-      } catch {
-        return normalized;
-      }
-    }
-    return normalized;
+    return rewriteUrlProtocol(raw, "http");
   }
 
   async openHttpConnection(wasReconnecting: boolean, signal?: AbortSignal): Promise<void> {
@@ -151,7 +145,7 @@ export class ACPHttpTransport {
       });
 
       if (controller.signal.aborted || this.host.isClosedOrManuallyClosed()) {
-        this.cancelUnusedBody(response);
+        cancelUnusedBody(response);
         throw new ACPClientError("ACP HTTP SSE connection aborted", { code: ACP_REQUEST_CANCELLED });
       }
       if (!response.ok) {
@@ -179,72 +173,55 @@ export class ACPHttpTransport {
     }
   }
 
-  async sendHttpNotification(method: string, params: Record<string, unknown>): Promise<void> {
-    const fetchImpl = this.resolveFetch();
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort();
-    }, this.host.requestTimeoutMs);
+  private async sendHttpEnvelope(
+    method: "POST" | "DELETE",
+    extraHeaders: Record<string, string>,
+    body: Record<string, unknown> | undefined,
+    options: { readonly captureSession?: boolean; readonly checkOk?: boolean } = {},
+  ): Promise<void> {
+    const scope = startAbortScope(this.host.requestTimeoutMs);
     try {
+      const fetchImpl = this.resolveFetch();
       const response = await fetchImpl(this.resolveHttpUrl(), {
-        method: "POST",
-        headers: this.buildHttpHeaders({
-          "content-type": "application/json",
-          accept: "application/json, text/event-stream",
-        }),
-        body: JSON.stringify({ jsonrpc: "2.0", method, params }),
-        signal: controller.signal,
+        method,
+        headers: this.buildHttpHeaders(extraHeaders),
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        signal: scope.signal,
       });
-      this.captureHttpSessionId(response);
-      if (!response.ok) {
+      if (options.captureSession) {
+        this.captureHttpSessionId(response);
+      }
+      if (options.checkOk && !response.ok) {
         throw await this.parseHttpErrorResponse(response);
       }
-      this.cancelUnusedBody(response);
+      cancelUnusedBody(response);
     } finally {
-      clearTimeout(timer);
+      scope.cleanup();
     }
+  }
+
+  async sendHttpNotification(method: string, params: Record<string, unknown>): Promise<void> {
+    await this.sendHttpEnvelope(
+      "POST",
+      { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      { jsonrpc: "2.0", method, params },
+      { captureSession: true, checkOk: true },
+    );
   }
 
   async postHttpReply(payload: Record<string, unknown>): Promise<void> {
-    const fetchImpl = this.resolveFetch();
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort();
-    }, this.host.requestTimeoutMs);
-    try {
-      const response = await fetchImpl(this.resolveHttpUrl(), {
-        method: "POST",
-        headers: this.buildHttpHeaders({
-          "content-type": "application/json",
-          accept: "application/json, text/event-stream",
-        }),
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      this.cancelUnusedBody(response);
-    } finally {
-      clearTimeout(timer);
-    }
+    await this.sendHttpEnvelope(
+      "POST",
+      { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      payload,
+    );
   }
 
   async sendHttpDeleteBestEffort(sessionId: string): Promise<void> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort();
-    }, this.host.requestTimeoutMs);
     try {
-      const fetchImpl = this.resolveFetch();
-      const headers = this.buildHttpHeaders({ "acp-session-id": sessionId });
-      const response = await fetchImpl(this.resolveHttpUrl(), {
-        method: "DELETE",
-        headers,
-        signal: controller.signal,
-      });
-      this.cancelUnusedBody(response);
+      await this.sendHttpEnvelope("DELETE", { "acp-session-id": sessionId }, undefined);
     } catch {
       // Best-effort HTTP session cleanup on close.
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -256,39 +233,16 @@ export class ACPHttpTransport {
   ): Promise<unknown> {
     const id = this.host.nextRequestId();
     const key = requestKey(id);
-    const requestController = new AbortController();
-
-    return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.host.takePending(key);
-        requestController.abort();
-        reject(new ACPClientError(`ACP request "${method}" timed out`, { code: ACP_REQUEST_CANCELLED }));
-      }, this.host.requestTimeoutMs);
-
-      let cleanupAbort: (() => void) | undefined;
-      if (signal) {
-        const onAbort = () => {
-          this.host.takePending(key);
-          requestController.abort();
-          onAbortNotify?.();
-          reject(new ACPClientError(`ACP request "${method}" aborted`, { code: ACP_REQUEST_CANCELLED }));
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        cleanupAbort = () => {
-          signal.removeEventListener("abort", onAbort);
-        };
-      }
-
-      this.host.setPending(key, {
-        resolve,
-        reject,
-        timer,
-        cleanupAbort,
-        abort: () => requestController.abort(),
-      });
-
-      void this.executeHttpPostRequest(id, key, method, params, requestController.signal);
-    });
+    return registerPendingRequest(
+      method,
+      this.host.requestTimeoutMs,
+      (entry) => this.host.setPending(key, entry),
+      () => this.host.takePending(key),
+      (requestSignal) => {
+        void this.executeHttpPostRequest(id, key, method, params, requestSignal);
+      },
+      { signal, onAbortNotify },
+    );
   }
 
   private isHttpCapableTarget(rawUrl: string): boolean {
@@ -331,12 +285,6 @@ export class ACPHttpTransport {
     return headers;
   }
 
-  private cancelUnusedBody(response: Response): void {
-    if (response.body && !response.body.locked) {
-      void response.body.cancel().catch(() => undefined);
-    }
-  }
-
   private captureHttpSessionId(response: Response): void {
     const header = response.headers.get("acp-session-id")?.trim();
     if (header) {
@@ -352,7 +300,7 @@ export class ACPHttpTransport {
         this.host.isClosedOrManuallyClosed() ||
         this.httpSseAbortController !== controller
       ) {
-        this.cancelUnusedBody(response);
+        cancelUnusedBody(response);
         return;
       }
       if (!response.ok) {
@@ -437,7 +385,7 @@ export class ACPHttpTransport {
       if (contentType.includes("text/event-stream")) {
         const frame = await this.readHttpPostSseResponse(key, method, response, signal);
         await this.host.waitForNotificationQueue();
-        this.settlePendingJsonRpcFrame(key, frame);
+        settlePendingFrame(this.host.takePending(key), frame);
         return;
       }
 
@@ -448,23 +396,17 @@ export class ACPHttpTransport {
       } catch {
         throw new ACPClientError("Invalid ACP HTTP JSON-RPC response", { code: JSONRPC_PARSE_ERROR });
       }
-      if (!rpcObject(parsed) || (!("result" in parsed) && !("error" in parsed))) {
+      if (!isPlainObject(parsed) || (!("result" in parsed) && !("error" in parsed))) {
         throw new ACPClientError("Invalid ACP HTTP JSON-RPC response", { code: JSONRPC_INVALID_REQUEST });
       }
       await this.host.waitForNotificationQueue();
-      this.settlePendingJsonRpcFrame(key, parsed);
+      settlePendingFrame(this.host.takePending(key), parsed);
     } catch (error) {
       const entry = this.host.takePending(key);
       if (!entry) {
         return;
       }
-      entry.reject(
-        error instanceof ACPClientError
-          ? error
-          : new ACPClientError(error instanceof Error ? error.message : String(error), {
-              code: ACP_REQUEST_CANCELLED,
-            }),
-      );
+      entry.reject(toAcpError(error, ACP_REQUEST_CANCELLED));
     }
   }
 
@@ -493,7 +435,7 @@ export class ACPHttpTransport {
           return false;
         }
         if (
-          rpcObject(parsed) &&
+          isPlainObject(parsed) &&
           !("method" in parsed) &&
           ("result" in parsed || "error" in parsed) &&
           isValidRequestId(parsed.id) &&
@@ -531,8 +473,8 @@ export class ACPHttpTransport {
     if (text) {
       try {
         const parsed: unknown = JSON.parse(text);
-        if (rpcObject(parsed)) {
-          if ("error" in parsed && rpcObject(parsed.error)) {
+        if (isPlainObject(parsed)) {
+          if ("error" in parsed && isPlainObject(parsed.error)) {
             return extractRpcError(parsed.error);
           }
           const detail = typeof parsed.detail === "string" ? parsed.detail : undefined;
@@ -549,17 +491,5 @@ export class ACPHttpTransport {
     return new ACPClientError(`ACP HTTP request failed with status ${response.status}`, {
       code: response.status === 404 ? ACP_RESOURCE_NOT_FOUND : JSONRPC_INTERNAL_ERROR,
     });
-  }
-
-  private settlePendingJsonRpcFrame(key: string, frame: Record<string, unknown>): void {
-    const entry = this.host.takePending(key);
-    if (!entry) {
-      return;
-    }
-    if ("error" in frame && frame.error !== null && frame.error !== undefined) {
-      entry.reject(extractRpcError(frame.error));
-    } else {
-      entry.resolve(frame.result);
-    }
   }
 }

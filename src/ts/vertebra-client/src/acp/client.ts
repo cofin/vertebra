@@ -1,5 +1,5 @@
 import { name as sdkName, version as sdkVersion } from "../../package.json";
-import { rpcObject } from "../agent/json";
+import { isPlainObject } from "../internal/http";
 import { ReconnectScheduler } from "../internal/reconnect";
 import { ACPHttpTransport } from "./http_transport";
 import {
@@ -12,6 +12,7 @@ import {
   parseImplementationInfo,
   parseSessionModes,
   parseUsage,
+  registerPendingRequest,
   requestKey,
   validateConnectTokenParam,
   validatePositiveFinite,
@@ -61,6 +62,12 @@ const DEFAULT_MAX_RECONNECT_ATTEMPTS = 20;
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 500;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 30_000;
 const VALID_TRANSPORTS: ReadonlySet<string> = new Set(["websocket", "http", "auto"]);
+const SESSION_CAP_KEYS = {
+  "session/list": "list",
+  "session/resume": "resume",
+  "session/fork": "fork",
+  "session/close": "close",
+} as const;
 
 /** Browser-ready bidirectional WebSocket and Streamable HTTP client for Agent Client Protocol (ACP) v1. */
 export class ACPClient {
@@ -323,7 +330,7 @@ export class ACPClient {
       clientInfo: options.clientInfo ?? this.clientInfo,
     };
     const raw = await this.sendRequest("initialize", params, options.signal);
-    if (!rpcObject(raw) || !Number.isInteger(raw.protocolVersion) || typeof raw.protocolVersion !== "number") {
+    if (!isPlainObject(raw) || !Number.isInteger(raw.protocolVersion) || typeof raw.protocolVersion !== "number") {
       throw new ACPClientError("Invalid ACP initialize response", { code: JSONRPC_INTERNAL_ERROR });
     }
     if (raw.protocolVersion !== ACP_PROTOCOL_VERSION) {
@@ -345,25 +352,31 @@ export class ACPClient {
     return result;
   }
 
+  private async requestAuthPayload(
+    method: "authenticate" | "auth/status",
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown> & { authenticated: boolean }> {
+    const raw = await this.sendRequest(method, params, signal);
+    if (!isPlainObject(raw) || typeof raw.authenticated !== "boolean") {
+      throw new ACPClientError(`Invalid ACP ${method} response`, { code: JSONRPC_INTERNAL_ERROR });
+    }
+    return { ...raw, authenticated: raw.authenticated };
+  }
+
   /** Authenticate the ACP connection using an advertised authentication method. */
   async authenticate(
     methodId: string,
     params: Record<string, unknown> = {},
     signal?: AbortSignal,
   ): Promise<ACPAuthenticateResult> {
-    const raw = await this.sendRequest("authenticate", { ...params, methodId }, signal);
-    if (!rpcObject(raw) || typeof raw.authenticated !== "boolean") {
-      throw new ACPClientError("Invalid ACP authenticate response", { code: JSONRPC_INTERNAL_ERROR });
-    }
+    const raw = await this.requestAuthPayload("authenticate", { ...params, methodId }, signal);
     return { authenticated: raw.authenticated };
   }
 
   /** Query authentication status for the active ACP connection. */
   async authStatus(signal?: AbortSignal): Promise<ACPAuthStatusResult> {
-    const raw = await this.sendRequest("auth/status", {}, signal);
-    if (!rpcObject(raw) || typeof raw.authenticated !== "boolean") {
-      throw new ACPClientError("Invalid ACP auth/status response", { code: JSONRPC_INTERNAL_ERROR });
-    }
+    const raw = await this.requestAuthPayload("auth/status", {}, signal);
     return {
       authenticated: raw.authenticated,
       userId: optionalNullableString(raw.userId),
@@ -384,9 +397,7 @@ export class ACPClient {
     return this.parseSessionResult(raw, "session/new");
   }
 
-  private assertSessionCapability(
-    method: "session/load" | "session/resume" | "session/list" | "session/fork" | "session/close",
-  ): void {
+  private assertSessionCapability(method: "session/load" | keyof typeof SESSION_CAP_KEYS): void {
     const caps = this.cachedAgentCapabilities;
     if (caps === undefined) {
       return;
@@ -394,13 +405,7 @@ export class ACPClient {
     const supported =
       method === "session/load"
         ? caps.loadSession === true
-        : method === "session/list"
-          ? caps.sessionCapabilities?.list != null
-          : method === "session/resume"
-            ? caps.sessionCapabilities?.resume != null
-            : method === "session/fork"
-              ? caps.sessionCapabilities?.fork != null
-              : caps.sessionCapabilities?.close != null;
+        : caps.sessionCapabilities?.[SESSION_CAP_KEYS[method]] != null;
     if (!supported) {
       throw new ACPClientError(`ACP agent does not advertise capability for ${method}`, {
         code: JSONRPC_METHOD_NOT_FOUND,
@@ -408,25 +413,39 @@ export class ACPClient {
     }
   }
 
-  /** Load an existing ACP session and replay history updates to `options.onUpdate` in FIFO order. */
-  async loadSession(sessionId: string, cwd: string, options: ACPLoadSessionOptions = {}): Promise<ACPSessionResult> {
-    this.assertSessionCapability("session/load");
+  private async withSessionUpdates(
+    sessionId: string,
+    method: string,
+    params: Record<string, unknown>,
+    options: { readonly onUpdate?: ACPUpdateHandler; readonly signal?: AbortSignal },
+  ): Promise<unknown> {
     const unsubscribe = options.onUpdate ? this.addSessionUpdateHandler(sessionId, options.onUpdate) : null;
     try {
-      const raw = await this.sendRequest(
-        "session/load",
-        {
-          sessionId,
-          cwd,
-          mcpServers: options.mcpServers ?? [],
-        },
-        options.signal,
-        () => this.sendCancelBestEffort(sessionId),
-      );
-      return this.parseSessionResult(raw, "session/load");
+      return await this.sendRequest(method, params, options.signal, () => this.sendCancelBestEffort(sessionId));
     } finally {
       unsubscribe?.();
     }
+  }
+
+  private async sendObjectRequest(
+    method: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const raw = await this.sendRequest(method, params, signal);
+    return isPlainObject(raw) ? raw : {};
+  }
+
+  /** Load an existing ACP session and replay history updates to `options.onUpdate` in FIFO order. */
+  async loadSession(sessionId: string, cwd: string, options: ACPLoadSessionOptions = {}): Promise<ACPSessionResult> {
+    this.assertSessionCapability("session/load");
+    const raw = await this.withSessionUpdates(
+      sessionId,
+      "session/load",
+      { sessionId, cwd, mcpServers: options.mcpServers ?? [] },
+      options,
+    );
+    return this.parseSessionResult(raw, "session/load");
   }
 
   /** Reattach to an existing ACP session without history replay. */
@@ -447,12 +466,12 @@ export class ACPClient {
       params.cursor = options.cursor;
     }
     const raw = await this.sendRequest("session/list", params, options.signal);
-    if (!rpcObject(raw) || !Array.isArray(raw.sessions)) {
+    if (!isPlainObject(raw) || !Array.isArray(raw.sessions)) {
       throw new ACPClientError("Invalid ACP session/list response", { code: JSONRPC_INTERNAL_ERROR });
     }
     const sessions: ACPSessionInfo[] = [];
     for (const item of raw.sessions) {
-      if (rpcObject(item) && typeof item.sessionId === "string" && typeof item.cwd === "string") {
+      if (isPlainObject(item) && typeof item.sessionId === "string" && typeof item.cwd === "string") {
         const entry: ACPSessionInfo = { sessionId: item.sessionId, cwd: item.cwd };
         if (item.title !== undefined) {
           entry.title = optionalNullableString(item.title);
@@ -487,8 +506,7 @@ export class ACPClient {
   /** Close and delete a session on the ACP server. */
   async closeSession(sessionId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
     this.assertSessionCapability("session/close");
-    const raw = await this.sendRequest("session/close", { sessionId }, signal);
-    return rpcObject(raw) ? raw : {};
+    return this.sendObjectRequest("session/close", { sessionId }, signal);
   }
 
   /** Send a user prompt turn and stream `session/update` notifications until completion. */
@@ -498,29 +516,16 @@ export class ACPClient {
     options: ACPPromptOptions = {},
   ): Promise<ACPPromptResult> {
     const blocks: ACPContentBlock[] = typeof content === "string" ? [{ type: "text", text: content }] : [...content];
-    const unsubscribe = options.onUpdate ? this.addSessionUpdateHandler(sessionId, options.onUpdate) : null;
-    try {
-      const raw = await this.sendRequest(
-        "session/prompt",
-        {
-          sessionId,
-          prompt: blocks,
-        },
-        options.signal,
-        () => this.sendCancelBestEffort(sessionId),
-      );
-      if (!rpcObject(raw) || !isStopReason(raw.stopReason)) {
-        throw new ACPClientError("Invalid ACP session/prompt response", { code: JSONRPC_INTERNAL_ERROR });
-      }
-      const result: ACPPromptResult = { stopReason: raw.stopReason };
-      const usage = parseUsage(raw.usage);
-      if (usage !== undefined) {
-        result.usage = usage;
-      }
-      return result;
-    } finally {
-      unsubscribe?.();
+    const raw = await this.withSessionUpdates(sessionId, "session/prompt", { sessionId, prompt: blocks }, options);
+    if (!isPlainObject(raw) || !isStopReason(raw.stopReason)) {
+      throw new ACPClientError("Invalid ACP session/prompt response", { code: JSONRPC_INTERNAL_ERROR });
     }
+    const result: ACPPromptResult = { stopReason: raw.stopReason };
+    const usage = parseUsage(raw.usage);
+    if (usage !== undefined) {
+      result.usage = usage;
+    }
+    return result;
   }
 
   /** Send a `session/cancel` JSON-RPC notification to abort an active turn. */
@@ -530,8 +535,7 @@ export class ACPClient {
 
   /** Switch the active mode for a session. */
   async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
-    const raw = await this.sendRequest("session/set_mode", { sessionId, modeId }, signal);
-    return rpcObject(raw) ? raw : {};
+    return this.sendObjectRequest("session/set_mode", { sessionId, modeId }, signal);
   }
 
   /** Update a session configuration option. */
@@ -542,7 +546,7 @@ export class ACPClient {
     signal?: AbortSignal,
   ): Promise<ACPSetConfigOptionResult> {
     const raw = await this.sendRequest("session/set_config_option", { sessionId, configId, value }, signal);
-    if (!rpcObject(raw) || !Array.isArray(raw.configOptions)) {
+    if (!isPlainObject(raw) || !Array.isArray(raw.configOptions)) {
       throw new ACPClientError("Invalid ACP session/set_config_option response", { code: JSONRPC_INTERNAL_ERROR });
     }
     return { configOptions: parseConfigOptions(raw.configOptions) ?? [] };
@@ -588,6 +592,12 @@ export class ACPClient {
     }
   }
 
+  private closeWithError(code: number, reason: string, error: ACPClientError): void {
+    this.state = "closed";
+    this.failAllPending(error);
+    this.emitCloseOnce({ code, reason });
+  }
+
   private handleConnectFailure(wasReconnecting: boolean, error: unknown, signal?: AbortSignal): void {
     if (this.state !== "connecting") {
       return;
@@ -597,13 +607,13 @@ export class ACPClient {
       if (this.scheduleReconnect(1006, reason)) {
         return;
       }
-      this.state = "closed";
-      this.failAllPending(
+      this.closeWithError(
+        1006,
+        reason,
         error instanceof ACPClientError
           ? error
           : new ACPClientError("ACP reconnect exhausted", { code: ACP_REQUEST_CANCELLED }),
       );
-      this.emitCloseOnce({ code: 1006, reason });
       return;
     }
     this.state = "closed";
@@ -682,9 +692,11 @@ export class ACPClient {
     if (this.autoReconnect && this.httpTransport.sessionId) {
       const reason = error instanceof Error ? error.message : "ACP HTTP SSE stream closed";
       if (!this.scheduleReconnect(1006, reason)) {
-        this.state = "closed";
-        this.failAllPending(new ACPClientError("ACP HTTP SSE reconnect exhausted", { code: ACP_REQUEST_CANCELLED }));
-        this.emitCloseOnce({ code: 1006, reason });
+        this.closeWithError(
+          1006,
+          reason,
+          new ACPClientError("ACP HTTP SSE reconnect exhausted", { code: ACP_REQUEST_CANCELLED }),
+        );
       }
     }
   }
@@ -723,13 +735,13 @@ export class ACPClient {
       }
       const nextReason = error instanceof Error ? error.message : lastReason;
       if (!this.scheduleReconnect(lastCode, nextReason)) {
-        this.state = "closed";
-        this.failAllPending(
+        this.closeWithError(
+          lastCode,
+          nextReason,
           error instanceof ACPClientError
             ? error
             : new ACPClientError("ACP reconnect exhausted", { code: ACP_REQUEST_CANCELLED }),
         );
-        this.emitCloseOnce({ code: lastCode, reason: nextReason });
       }
     } finally {
       this.isReconnectingAttempt = false;
@@ -749,7 +761,7 @@ export class ACPClient {
 
   private failAllPending(error: ACPClientError): void {
     for (const entry of this.pending.values()) {
-      clearTimeout(entry.timer);
+      if (entry.timer !== undefined) clearTimeout(entry.timer);
       entry.cleanupAbort?.();
       entry.abort?.();
       entry.reject(error);
@@ -761,7 +773,7 @@ export class ACPClient {
     const pending = this.pending.get(key);
     if (pending) {
       this.pending.delete(key);
-      clearTimeout(pending.timer);
+      if (pending.timer !== undefined) clearTimeout(pending.timer);
       pending.cleanupAbort?.();
     }
     return pending;
@@ -818,41 +830,18 @@ export class ACPClient {
     this.nextId += 1;
     const id = this.nextId;
     const key = requestKey(id);
-
-    return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.takePending(key);
-        reject(new ACPClientError(`ACP request "${method}" timed out`, { code: ACP_REQUEST_CANCELLED }));
-      }, this.requestTimeoutMs);
-
-      let cleanupAbort: (() => void) | undefined;
-      if (signal) {
-        const onAbort = () => {
-          this.takePending(key);
-          onAbortNotify?.();
-          reject(new ACPClientError(`ACP request "${method}" aborted`, { code: ACP_REQUEST_CANCELLED }));
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        cleanupAbort = () => {
-          signal.removeEventListener("abort", onAbort);
-        };
-      }
-
-      this.pending.set(key, { resolve, reject, timer, cleanupAbort });
-
-      try {
+    return registerPendingRequest(
+      method,
+      this.requestTimeoutMs,
+      (entry) => {
+        this.pending.set(key, entry);
+      },
+      () => this.takePending(key),
+      () => {
         this.wsTransport.sendFrame({ jsonrpc: "2.0", id, method, params });
-      } catch (error) {
-        this.takePending(key);
-        reject(
-          error instanceof ACPClientError
-            ? error
-            : new ACPClientError(error instanceof Error ? error.message : String(error), {
-                code: ACP_REQUEST_CANCELLED,
-              }),
-        );
-      }
-    });
+      },
+      { signal, onAbortNotify },
+    );
   }
 
   private assertOpenForSend(): void {
@@ -870,50 +859,37 @@ export class ACPClient {
     }
   }
 
-  private sendSuccessReply(id: RequestId, result: unknown): void {
+  private sendReply(payload: Record<string, unknown>, allowHttp: boolean): void {
     if (this.state === "closed") {
       return;
     }
     if (this.activeTransport === "http") {
-      if (!this.httpTransport.sessionId) {
+      if (!allowHttp || !this.httpTransport.sessionId) {
         return;
       }
-      void this.httpTransport.postHttpReply({ jsonrpc: "2.0", id, result }).catch(() => undefined);
+      void this.httpTransport.postHttpReply(payload).catch(() => undefined);
       return;
     }
     if (!this.wsTransport.isOpen) {
       return;
     }
     try {
-      this.wsTransport.sendFrame({ jsonrpc: "2.0", id, result });
+      this.wsTransport.sendFrame(payload);
     } catch {
       // Transport closed while attempting to send reply.
     }
   }
 
+  private sendSuccessReply(id: RequestId, result: unknown): void {
+    this.sendReply({ jsonrpc: "2.0", id, result }, true);
+  }
+
   private sendErrorReply(id: RequestId | null, code: number, message: string, data?: unknown): void {
-    if (this.state === "closed") {
-      return;
-    }
     const errorObj: Record<string, unknown> = { code, message };
     if (data !== undefined) {
       errorObj.data = data;
     }
-    if (this.activeTransport === "http") {
-      if (id === null || !this.httpTransport.sessionId) {
-        return;
-      }
-      void this.httpTransport.postHttpReply({ jsonrpc: "2.0", id, error: errorObj }).catch(() => undefined);
-      return;
-    }
-    if (!this.wsTransport.isOpen) {
-      return;
-    }
-    try {
-      this.wsTransport.sendFrame({ jsonrpc: "2.0", id, error: errorObj });
-    } catch {
-      // Transport closed while attempting to send error reply.
-    }
+    this.sendReply({ jsonrpc: "2.0", id, error: errorObj }, id !== null);
   }
 
   private collectUpdateHandlers(sessionId: string): readonly ACPUpdateHandler[] {
@@ -942,7 +918,7 @@ export class ACPClient {
   }
 
   private parseSessionResult(raw: unknown, method: string): ACPSessionResult {
-    if (!rpcObject(raw) || typeof raw.sessionId !== "string" || !raw.sessionId) {
+    if (!isPlainObject(raw) || typeof raw.sessionId !== "string" || !raw.sessionId) {
       throw new ACPClientError(`Invalid ACP ${method} response`, { code: JSONRPC_INTERNAL_ERROR });
     }
     const result: ACPSessionResult = { sessionId: raw.sessionId };

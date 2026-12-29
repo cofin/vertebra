@@ -3,29 +3,24 @@
 import argparse
 import asyncio
 import contextlib
-import sys
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Final, Literal, cast
 
 import msgspec
 
 from tools.benchmarks.adapters.base import (
     ADAPTER_SCHEMA_VERSION,
-    DEFAULT_MAX_LATENCY_RATIO,
-    DEFAULT_MIN_THROUGHPUT_RATIO,
     AdapterBenchmarkCase,
     AdapterBenchmarkReport,
-    DriverMode,
     assert_free_threaded_gil_disabled,
-    compare_adapter_reports,
+    build_adapter_cli_parser,
     compute_adapter_case_stats,
-    format_capture,
-    parse_adapter_report_bytes,
     redact_target_uri,
+    run_compare_cli,
     sample_async,
     sample_sync,
     sample_threaded,
+    write_capture_report,
 )
 from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig, RedisNotifyConfig, SyncRedisDriver
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver, ValkeyConfig, ValkeyNotifyConfig
@@ -176,19 +171,9 @@ async def capture_cache_report(
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for capturing and comparing Redis/Valkey standalone adapter benchmarks."""
-    parser = argparse.ArgumentParser(
-        prog="tools.benchmarks.adapters.cache",
-        description="Capture and compare Redis/Valkey standalone adapter benchmark reports.",
-    )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    capture_cmd = subparsers.add_parser("capture", help="Capture a live cache adapter benchmark report.")
+def _configure_capture(capture_cmd: argparse.ArgumentParser) -> None:
     capture_cmd.add_argument("--engine", choices=("redis", "valkey"), default="redis", help="Target cache engine.")
     capture_cmd.add_argument("--url", required=True, help="Redis or Valkey connection URL.")
-    capture_cmd.add_argument("--iterations", type=int, default=100, help="Measured iterations per workload.")
-    capture_cmd.add_argument("--warmup", type=int, default=10, help="Warmup iterations per workload.")
     capture_cmd.add_argument("--threads", type=int, default=1, help="Thread count for free-threaded scaling.")
     capture_cmd.add_argument(
         "--pipeline-sizes",
@@ -196,38 +181,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Comma-separated pipeline batch sizes.",
     )
     capture_cmd.add_argument("--no-pubsub", action="store_true", help="Skip Pub/Sub fanout benchmarks.")
-    capture_cmd.add_argument("--no-external", action="store_true", help="Skip optional redis-py comparators.")
-    capture_cmd.add_argument(
-        "--strict-free-threading",
-        action="store_true",
-        help="Fail immediately if the Python GIL is active or re-enabled.",
-    )
-    capture_cmd.add_argument("--output", type=Path, default=None, help="Optional output path for JSON report.")
 
-    compare_cmd = subparsers.add_parser("compare", help="Compare candidate and baseline cache benchmark reports.")
-    compare_cmd.add_argument("--candidate", type=Path, required=True, help="Candidate JSON report path.")
-    compare_cmd.add_argument("--baseline", type=Path, required=True, help="Baseline JSON report path.")
-    compare_cmd.add_argument("--candidate-driver", default=None, help="Candidate driver label within report.")
-    compare_cmd.add_argument("--baseline-driver", default=None, help="Baseline driver label within report.")
-    compare_cmd.add_argument(
-        "--driver-mode",
-        choices=("async_native", "sync_blocking"),
-        default=None,
-        help="Optional driver mode filter.",
-    )
-    compare_cmd.add_argument(
-        "--min-throughput-ratio",
-        type=float,
-        default=DEFAULT_MIN_THROUGHPUT_RATIO,
-        help="Minimum allowed candidate/baseline ops/sec ratio.",
-    )
-    compare_cmd.add_argument(
-        "--max-latency-ratio",
-        type=float,
-        default=DEFAULT_MAX_LATENCY_RATIO,
-        help="Maximum allowed candidate/baseline p99 latency ratio.",
-    )
 
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for capturing and comparing Redis/Valkey standalone adapter benchmarks."""
+    parser = build_adapter_cli_parser(
+        prog="tools.benchmarks.adapters.cache",
+        description="Capture and compare Redis/Valkey standalone adapter benchmark reports.",
+        capture_help="Capture a live cache adapter benchmark report.",
+        compare_help="Compare candidate and baseline cache benchmark reports.",
+        configure_capture=_configure_capture,
+    )
     args = parser.parse_args(argv)
     if args.command == "capture":
         pipeline_sizes = _parse_pipeline_sizes(args.pipeline_sizes)
@@ -244,36 +208,8 @@ def main(argv: list[str] | None = None) -> int:
                 strict_free_threading=args.strict_free_threading,
             )
         )
-        encoded = format_capture(report)
-        if args.output is not None:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_bytes(encoded + b"\n")
-        else:
-            sys.stdout.write(encoded.decode("utf-8") + "\n")
-        return 0
-
-    candidate_report = parse_adapter_report_bytes(args.candidate.read_bytes())
-    baseline_report = parse_adapter_report_bytes(args.baseline.read_bytes())
-    outcomes = compare_adapter_reports(
-        candidate_report,
-        baseline_report,
-        candidate_driver=args.candidate_driver,
-        baseline_driver=args.baseline_driver,
-        driver_mode=cast("DriverMode | None", args.driver_mode),
-        min_throughput_ratio=args.min_throughput_ratio,
-        max_latency_ratio=args.max_latency_ratio,
-    )
-    failures = [outcome for outcome in outcomes if not outcome.passed]
-    for outcome in outcomes:
-        status = "PASS" if outcome.passed else "FAIL"
-        line = (
-            f"[{status}] {outcome.case} ({outcome.candidate_driver} vs {outcome.baseline_driver}): "
-            f"throughput_ratio={outcome.throughput_ratio:.3f}, p99_ratio={outcome.p99_ratio:.3f}"
-        )
-        if outcome.reason:
-            line += f" ({outcome.reason})"
-        sys.stdout.write(line + "\n")
-    return 1 if failures else 0
+        return write_capture_report(report, args.output)
+    return run_compare_cli(args)
 
 
 def _validate_capture_inputs(

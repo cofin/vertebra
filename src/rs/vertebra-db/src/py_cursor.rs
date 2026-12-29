@@ -741,15 +741,176 @@ macro_rules! impl_async_buffered_cursor_methods {
 
 pub use crate::{impl_async_buffered_cursor_methods, impl_sync_buffered_cursor_methods};
 
+/// Inline slot capacity of [`SmallPyArgs`] before spilling to the heap.
+pub const SMALL_PY_ARGS_CAP: usize = 32;
+
+/// Stack-or-heap vectorcall argument buffer reserving slot 0 for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline 33-slot stack buffer avoids heap allocation on calls with <= 32 arguments"
+)]
+pub enum SmallPyArgs {
+    Stack {
+        buf: [*mut ffi::PyObject; SMALL_PY_ARGS_CAP + 1],
+        len: usize,
+    },
+    Heap(Vec<*mut ffi::PyObject>),
+}
+
+impl SmallPyArgs {
+    #[inline]
+    #[must_use]
+    pub fn with_len(len: usize) -> Self {
+        if len <= SMALL_PY_ARGS_CAP {
+            Self::Stack {
+                buf: [std::ptr::null_mut(); SMALL_PY_ARGS_CAP + 1],
+                len,
+            }
+        } else {
+            Self::Heap(vec![std::ptr::null_mut(); len + 1])
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Stack { len, .. } => *len,
+            Self::Heap(v) => v.len() - 1,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn set(&mut self, idx: usize, ptr_val: *mut ffi::PyObject) {
+        match self {
+            Self::Stack { buf, .. } => buf[idx + 1] = ptr_val,
+            Self::Heap(v) => v[idx + 1] = ptr_val,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_mut_buf_ptr(&mut self) -> *mut *mut ffi::PyObject {
+        match self {
+            Self::Stack { buf, .. } => buf.as_mut_ptr(),
+            Self::Heap(v) => v.as_mut_ptr(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_items_slice(&self) -> &[*mut ffi::PyObject] {
+        match self {
+            Self::Stack { buf, len } => &buf[1..=*len],
+            Self::Heap(v) => &v[1..],
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_items_mut_slice(&mut self) -> &mut [*mut ffi::PyObject] {
+        match self {
+            Self::Stack { buf, len } => &mut buf[1..=*len],
+            Self::Heap(v) => &mut v[1..],
+        }
+    }
+
+    /// Invoke `callable_ptr` via `PyObject_Vectorcall` with slot 0 reserved for the offset flag.
+    ///
+    /// # Safety
+    /// `callable_ptr` must be a valid callable `PyObject*`, all active slots `1..=len` must hold
+    /// valid `PyObject*` references kept alive across the call, and `kwnames_ptr` must be null or
+    /// a valid `PyTuple*` of length `len - n_pos`.
+    #[inline]
+    pub unsafe fn invoke(
+        &mut self,
+        callable_ptr: *mut ffi::PyObject,
+        n_pos: usize,
+        kwnames_ptr: *mut ffi::PyObject,
+    ) -> *mut ffi::PyObject {
+        // SAFETY: Slot 0 is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
+        unsafe {
+            ffi::PyObject_Vectorcall(
+                callable_ptr,
+                self.as_mut_buf_ptr().add(1),
+                n_pos | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                kwnames_ptr,
+            )
+        }
+    }
+
+    /// Invoke `callable_ptr` via `PyObject_VectorcallDict` with slot 0 reserved for the offset flag.
+    ///
+    /// # Safety
+    /// `callable_ptr` must be a valid callable `PyObject*`, all active slots `1..=n_pos` must hold
+    /// valid `PyObject*` references kept alive across the call, and `kwargs_ptr` must be a valid
+    /// non-null `PyDict*`.
+    #[inline]
+    pub unsafe fn invoke_dict(
+        &mut self,
+        callable_ptr: *mut ffi::PyObject,
+        n_pos: usize,
+        kwargs_ptr: *mut ffi::PyObject,
+    ) -> *mut ffi::PyObject {
+        // SAFETY: Slot 0 is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
+        unsafe {
+            ffi::PyObject_VectorcallDict(
+                callable_ptr,
+                self.as_mut_buf_ptr().add(1),
+                n_pos | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                kwargs_ptr,
+            )
+        }
+    }
+}
+
+/// Invoke `callable_ptr` with zero arguments via `PyObject_Vectorcall`.
+///
+/// # Safety
+/// `callable_ptr` must be a valid callable `PyObject*` under an attached thread state.
+#[inline]
+pub unsafe fn call_vectorcall_noargs(callable_ptr: *mut ffi::PyObject) -> *mut ffi::PyObject {
+    let mut buf: [*mut ffi::PyObject; 1] = [std::ptr::null_mut()];
+    // SAFETY: Slot 0 is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
+    unsafe {
+        ffi::PyObject_Vectorcall(
+            callable_ptr,
+            buf.as_mut_ptr().add(1),
+            ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+            std::ptr::null_mut(),
+        )
+    }
+}
+
+/// Convert a nullable vectorcall result pointer into `PyResult`.
+#[inline]
+pub fn check_vectorcall_ptr(
+    py: Python<'_>,
+    res: *mut ffi::PyObject,
+) -> PyResult<*mut ffi::PyObject> {
+    if res.is_null() {
+        Err(PyErr::fetch(py))
+    } else {
+        Ok(res)
+    }
+}
+
 const STRUCT_PLAN_CACHE_CAPACITY: usize = 256;
 
-enum StructHydrationPlan {
+/// Compiled column-to-argument binding plan for invoking a struct constructor via vectorcall.
+pub enum StructHydrationPlan {
     Identity,
     Permuted(Box<[usize]>),
     Keywords(Py<PyTuple>),
 }
 
-struct CachedStructPlan {
+pub struct CachedStructPlan {
     type_ptr: usize,
     weakref: Py<PyWeakrefReference>,
     columns: Box<[Box<str>]>,
@@ -817,14 +978,15 @@ fn columns_equal<S: AsRef<str>>(cached: &[Box<str>], columns: &[S]) -> bool {
             .all(|(lhs, rhs)| lhs.as_ref() == rhs.as_ref())
 }
 
-enum ResolvedStructPlan {
+pub enum ResolvedStructPlan {
     Cached(Arc<CachedStructPlan>),
     Uncached(StructHydrationPlan),
 }
 
 impl ResolvedStructPlan {
     #[inline]
-    fn as_plan(&self) -> &StructHydrationPlan {
+    #[must_use]
+    pub fn as_plan(&self) -> &StructHydrationPlan {
         match self {
             Self::Cached(entry) => &entry.plan,
             Self::Uncached(plan) => plan,
@@ -904,7 +1066,7 @@ impl StructHydrationPlan {
         })
     }
 
-    fn resolve<S: AsRef<str>>(
+    pub fn resolve<S: AsRef<str>>(
         py: Python<'_>,
         schema: &Bound<'_, PyAny>,
         columns: &[S],
@@ -993,14 +1155,7 @@ where
     // concurrent free-threaded GC walks never observe NULL-initialized list elements.
     let mut instances: Vec<Py<PyAny>> = Vec::with_capacity(rows.len());
     let mut cells = Vec::with_capacity(width);
-    let mut stack = [std::ptr::null_mut(); 33];
-    let mut heap;
-    let args = if width < stack.len() {
-        &mut stack[..=width]
-    } else {
-        heap = vec![std::ptr::null_mut(); width + 1];
-        heap.as_mut_slice()
-    };
+    let mut args = SmallPyArgs::with_len(width);
 
     for (row_idx, row) in rows.iter().enumerate() {
         if row.len() != width {
@@ -1012,26 +1167,19 @@ where
         for (index, cell) in row.iter().enumerate() {
             cells.push(convert_cell(py, index, cell).map_err(StructHydrationFailure::Error)?);
         }
+        let items = args.as_items_mut_slice();
         if let StructHydrationPlan::Permuted(order) = plan {
-            for (slot, &index) in args[1..].iter_mut().zip(order.iter()) {
+            for (slot, &index) in items.iter_mut().zip(order.iter()) {
                 *slot = cells[index].as_ptr();
             }
         } else {
-            for (slot, value) in args[1..].iter_mut().zip(&cells) {
+            for (slot, value) in items.iter_mut().zip(&cells) {
                 *slot = value.as_ptr();
             }
         }
         // SAFETY: The attached thread owns `cells` and `resolved` (keeping any `Keywords` tuple
-        // alive) throughout the call. `args` has one writable scratch slot before the `width`
-        // initialized pointers and is private even on free-threaded Python.
-        let instance_ptr = unsafe {
-            ffi::PyObject_Vectorcall(
-                schema_type.as_ptr(),
-                args.as_mut_ptr().add(1),
-                nargs | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                names,
-            )
-        };
+        // alive) throughout the call. `args` reserves slot 0 and is private to this call.
+        let instance_ptr = unsafe { args.invoke(schema_type.as_ptr(), nargs, names) };
         if instance_ptr.is_null() {
             let err = PyErr::fetch(py);
             if capture_mismatch && err.is_instance_of::<PyTypeError>(py) {

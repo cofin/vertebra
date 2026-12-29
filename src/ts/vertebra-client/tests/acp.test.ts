@@ -31,7 +31,9 @@ import {
   parseSessionModes,
   parseSessionUpdate,
   parseUsage,
+  registerPendingRequest,
   requestKey,
+  startAbortScope,
   validateConnectTokenParam,
   validateConnectTokenTarget,
   validatePositiveFinite,
@@ -1464,5 +1466,54 @@ describe("ACPClient", () => {
     await flushMicrotasks(12);
     expect(updates).toEqual(["recovered"]);
     client.close();
+  });
+
+  it("handles abort during webSocketFactory construction and pre-aborted pending requests without leaking timers", async () => {
+    vi.useFakeTimers();
+    try {
+      const connectAbort = new AbortController();
+      const createdSockets: FakeWebSocket[] = [];
+      const connectClient = new ACPClient("wss://agent.example.com/acp", {
+        connectTimeoutMs: 500,
+        webSocketFactory: (url) => {
+          const s = new FakeWebSocket(url);
+          createdSockets.push(s);
+          connectAbort.abort();
+          return s;
+        },
+      });
+      await expect(connectClient.connect(connectAbort.signal)).rejects.toThrow(
+        new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED }),
+      );
+      expect(createdSockets[0]?.closedWith).toEqual({ code: 1000, reason: "Connection aborted" });
+      expect(vi.getTimerCount()).toBe(0);
+
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const onTimeout = vi.fn();
+      const onAbort = vi.fn();
+      const scope = startAbortScope(500, { signal: preAborted.signal, onTimeout, onAbort });
+      expect(onAbort).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(1000);
+      expect(onTimeout).not.toHaveBeenCalled();
+      scope.cleanup();
+
+      const setPending = vi.fn();
+      const dispatch = vi.fn();
+      const onAbortNotify = vi.fn();
+      await expect(
+        registerPendingRequest("session/prompt", 500, setPending, () => undefined, dispatch, {
+          signal: preAborted.signal,
+          onAbortNotify,
+        }),
+      ).rejects.toThrow(new ACPClientError('ACP request "session/prompt" aborted', { code: ACP_REQUEST_CANCELLED }));
+      expect(setPending).not.toHaveBeenCalled();
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(onAbortNotify).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

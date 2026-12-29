@@ -1,3 +1,5 @@
+import { cancelUnusedBody } from "./http";
+
 /**
  * Event-stream reader for `fetch` responses, following the WHATWG line and field rules.
  */
@@ -29,12 +31,6 @@ function assertSignalNotAborted(signal?: AbortSignal): void {
   }
 }
 
-function cancelUnlockedBody(response: Response): void {
-  if (response.body && !response.body.locked) {
-    void response.body.cancel().catch(() => undefined);
-  }
-}
-
 function hasEventStreamMediaType(contentType: string | null): boolean {
   if (contentType === null) {
     return false;
@@ -45,11 +41,11 @@ function hasEventStreamMediaType(contentType: string | null): boolean {
 
 function acquireEventStreamReader(response: Response): ReadableStreamDefaultReader<Uint8Array> {
   if (!response.ok) {
-    cancelUnlockedBody(response);
+    cancelUnusedBody(response);
     throw new TypeError(`Event stream request failed with status ${response.status}`);
   }
   if (!hasEventStreamMediaType(response.headers.get("content-type"))) {
-    cancelUnlockedBody(response);
+    cancelUnusedBody(response);
     throw new TypeError("Event stream response must have content-type text/event-stream");
   }
   if (!response.body) {
@@ -79,7 +75,7 @@ interface SseReadLimits {
 function resolveByteLimit(value: number | undefined, fallback: number, name: string, response: Response): number {
   if (value === undefined) return fallback;
   if (!Number.isSafeInteger(value) || value < 1) {
-    cancelUnlockedBody(response);
+    cancelUnusedBody(response);
     throw new RangeError(`Event stream ${name} must be a positive safe integer`);
   }
   return value;
@@ -224,7 +220,7 @@ export async function readSseEvents(
 ): Promise<number> {
   const { signal, flushAtEnd, maxLineBytes, maxEventBytes, onLastEventId, onRetry } = options;
   if (signal?.aborted) {
-    cancelUnlockedBody(response);
+    cancelUnusedBody(response);
     throw signal.reason ?? new Error("The operation was aborted");
   }
   const limits: SseReadLimits = {

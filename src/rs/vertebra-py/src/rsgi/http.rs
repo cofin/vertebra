@@ -25,8 +25,8 @@ use crate::asgi::{
     collect_batch_targets, decrement_active_request_tasks, encode_py_headers_into,
     increment_active_request_tasks,
 };
-use crate::file_io::read_file_range_sync;
 use crate::response::Response;
+use crate::response::read_file_range_sync;
 use crate::rsgi::scope::{RsgiScope, RsgiServerMeta};
 use crate::transport::{
     ResponseSubmitter, closed_streams, shm_transport_initialized, with_buffer_slice,
@@ -1406,7 +1406,7 @@ mod tests {
                 "10.0.0.5:41234",
                 "/v2/",
             ));
-            let plain_snap = crate::synthetic::SyntheticRequest::build(
+            let plain_snap = crate::request::SyntheticRequest::build(
                 "GET",
                 "/v2/items",
                 Some("q=1"),

@@ -1,4 +1,4 @@
-"""CLI entrypoint for standalone SQL and ORM adapter benchmarks."""
+"""CLI entrypoint and PostgreSQL capture for standalone SQL and ORM adapter benchmarks."""
 
 import argparse
 import asyncio
@@ -7,13 +7,19 @@ from pathlib import Path
 from typing import Any
 
 from tools.benchmarks.adapters.base import (
-    DEFAULT_MAX_LATENCY_RATIO,
-    DEFAULT_MIN_THROUGHPUT_RATIO,
+    ADAPTER_SCHEMA_VERSION,
+    AdapterBenchmarkCase,
     AdapterBenchmarkReport,
     DriverMode,
-    compare_adapter_reports,
-    format_capture,
+    assert_free_threaded_gil_disabled,
+    build_adapter_cli_parser,
+    compute_adapter_case_stats,
     parse_adapter_report_bytes,
+    redact_target_uri,
+    run_compare_cli,
+    sample_async,
+    sample_sync,
+    write_capture_report,
 )
 from tools.benchmarks.adapters.sql.advanced_alchemy import capture_advanced_alchemy_report
 from tools.benchmarks.adapters.sql.common import (
@@ -23,6 +29,8 @@ from tools.benchmarks.adapters.sql.common import (
     AdvancedAlchemyEngine,
     MySQLEngine,
     SqlSpecEngine,
+    _utc_now_iso,
+    _validate_sampling,
 )
 from tools.benchmarks.adapters.sql.comparators import (
     ComparatorCheckOutcome,
@@ -34,16 +42,85 @@ from tools.benchmarks.adapters.sql.gcp import capture_bigquery_report, capture_s
 from tools.benchmarks.adapters.sql.mssql import capture_mssql_report
 from tools.benchmarks.adapters.sql.mysql import capture_mysql_report
 from tools.benchmarks.adapters.sql.oracle import capture_oracle_report
-from tools.benchmarks.adapters.sql.postgres import capture_postgres_adapter_report
 from tools.benchmarks.adapters.sql.sqlalchemy import capture_sqlalchemy_report
 from tools.benchmarks.adapters.sql.sqlite import capture_sqlite_report
 from tools.benchmarks.adapters.sql.sqlspec import capture_sqlspec_report
+from vertebra.db.adapters.postgres import (
+    AsyncPostgreSQLDriver,
+    PostgreSQLConfig,
+    SyncPostgreSQLDriver,
+)
+from vertebra.utils.module_loader import import_optional
 
-__all__ = ("main",)
+__all__ = ("capture_postgres_adapter_report", "main")
+
+
+async def capture_postgres_adapter_report(
+    dsn: str,
+    *,
+    iterations: int = 100,
+    warmup: int = 10,
+    include_external: bool = True,
+    strict_free_threading: bool = False,
+) -> AdapterBenchmarkReport:
+    """Measure Vertebra PostgreSQL drivers and optional ``psycopg``/``asyncpg`` baselines."""
+    _validate_sampling(iterations, warmup)
+    gil_enabled = assert_free_threaded_gil_disabled(strict=strict_free_threading)
+    cfg = PostgreSQLConfig.from_url(dsn)
+    cases: list[AdapterBenchmarkCase] = []
+
+    cases.append(
+        _measure_sync_vertebra_point_select(cfg, iterations=iterations, warmup=warmup, gil_enabled=gil_enabled)
+    )
+    cases.append(
+        await _measure_async_vertebra_point_select(cfg, iterations=iterations, warmup=warmup, gil_enabled=gil_enabled)
+    )
+    cases.append(
+        await _measure_async_vertebra_pipeline_batch(
+            cfg,
+            iterations=max(10, iterations // 5),
+            warmup=warmup,
+            gil_enabled=gil_enabled,
+        )
+    )
+
+    if include_external:
+        psycopg_mod = import_optional("psycopg")
+        asyncpg_mod = import_optional("asyncpg")
+        gil_enabled = assert_free_threaded_gil_disabled(strict=strict_free_threading)
+        if psycopg_mod is not None:
+            cases.append(
+                _measure_psycopg_sync_point_select(
+                    psycopg_mod, dsn, iterations=iterations, warmup=warmup, gil_enabled=gil_enabled
+                )
+            )
+            cases.append(
+                await _measure_psycopg_async_point_select(
+                    psycopg_mod, dsn, iterations=iterations, warmup=warmup, gil_enabled=gil_enabled
+                )
+            )
+        if asyncpg_mod is not None:
+            cases.append(
+                await _measure_asyncpg_point_select(
+                    asyncpg_mod, dsn, iterations=iterations, warmup=warmup, gil_enabled=gil_enabled
+                )
+            )
+
+    _, host, port, database, user, *_ = cfg.pool_key()
+    prefix = f"{user}@" if user else ""
+    return AdapterBenchmarkReport(
+        schema_version=ADAPTER_SCHEMA_VERSION,
+        category="sql",
+        engine="postgres",
+        generated_at=_utc_now_iso(),
+        target_redacted=redact_target_uri(f"postgresql://{prefix}{host}:{port}/{database}"),
+        gil_enabled=gil_enabled,
+        cases=tuple(cases),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run CLI `capture`, `check`, or `compare` commands returning exit status `0` (pass) or non-zero (failure)."""
+    """Run CLI ``capture``, ``check``, or ``compare`` commands returning exit status ``0`` or non-zero."""
     parser = _build_parser()
     args = parser.parse_args(argv)
 
@@ -54,13 +131,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
         report = asyncio.run(_dispatch_capture(args))
-        encoded = format_capture(report)
-        if args.output is not None:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_bytes(encoded + b"\n")
-        else:
-            sys.stdout.write(encoded.decode("utf-8") + "\n")
-        return 0
+        return write_capture_report(report, args.output)
 
     if args.command == "check":
         check_outcomes: list[ComparatorCheckOutcome] = []
@@ -82,29 +153,7 @@ def main(argv: list[str] | None = None) -> int:
                 has_failure = True
         return 1 if has_failure else 0
 
-    candidate_report = parse_adapter_report_bytes(args.candidate.read_bytes())
-    baseline_report = parse_adapter_report_bytes(args.baseline.read_bytes())
-    driver_mode: DriverMode | None = args.driver_mode
-    outcomes = compare_adapter_reports(
-        candidate_report,
-        baseline_report,
-        candidate_driver=args.candidate_driver,
-        baseline_driver=args.baseline_driver,
-        driver_mode=driver_mode,
-        min_throughput_ratio=args.min_throughput_ratio,
-        max_latency_ratio=args.max_latency_ratio,
-    )
-    failures = [outcome for outcome in outcomes if not outcome.passed]
-    for outcome in outcomes:
-        status = "PASS" if outcome.passed else "FAIL"
-        line = (
-            f"[{status}] {outcome.case} ({outcome.candidate_driver} vs {outcome.baseline_driver}): "
-            f"throughput_ratio={outcome.throughput_ratio:.3f}, p99_ratio={outcome.p99_ratio:.3f}"
-        )
-        if outcome.reason:
-            line += f" ({outcome.reason})"
-        sys.stdout.write(line + "\n")
-    return 1 if failures else 0
+    return run_compare_cli(args)
 
 
 async def _dispatch_capture(args: argparse.Namespace) -> AdapterBenchmarkReport:
@@ -153,11 +202,7 @@ async def _dispatch_capture(args: argparse.Namespace) -> AdapterBenchmarkReport:
     raise ValueError(msg)
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Standalone SQL and ORM adapter benchmark harness.")
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    capture_cmd = subparsers.add_parser("capture", help="Run SQL/ORM adapter benchmarks and emit JSON.")
+def _configure_capture(capture_cmd: argparse.ArgumentParser) -> None:
     capture_cmd.add_argument("--engine", required=True, help="Target engine name.")
     capture_cmd.add_argument("--dsn", required=True, help="Target DSN, URL, or database path.")
     capture_cmd.add_argument(
@@ -172,8 +217,6 @@ def _build_parser() -> argparse.ArgumentParser:
         default="sqlite",
         help="Underlying database engine when --engine=advanced_alchemy.",
     )
-    capture_cmd.add_argument("--iterations", type=int, default=100, help="Measured iterations per workload.")
-    capture_cmd.add_argument("--warmup", type=int, default=10, help="Warmup iterations per workload.")
     capture_cmd.add_argument(
         "--use-broker-pool",
         action="store_true",
@@ -185,18 +228,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default="on",
         help="In-process TNS relay for Vertebra Oracle drivers when --engine=oracle.",
     )
-    capture_cmd.add_argument(
-        "--no-external",
-        action="store_true",
-        help="Benchmark Vertebra drivers only without optional third-party comparators.",
-    )
-    capture_cmd.add_argument(
-        "--strict-free-threading",
-        action="store_true",
-        help="Fail if the Python GIL is enabled or re-enabled during capture.",
-    )
-    capture_cmd.add_argument("--output", type=Path, default=None, help="Optional output file path.")
 
+
+def _configure_check_subparser(subparsers: Any) -> None:
     check_cmd = subparsers.add_parser(
         "check",
         help="Check Vertebra cases in captured reports against their comparator drivers.",
@@ -220,27 +254,172 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Do not fail when a Vertebra case has no comparator case in the report.",
     )
 
-    compare_cmd = subparsers.add_parser("compare", help="Compare candidate and baseline adapter benchmark reports.")
-    compare_cmd.add_argument("--candidate", type=Path, required=True, help="Candidate JSON report path.")
-    compare_cmd.add_argument("--baseline", type=Path, required=True, help="Baseline JSON report path.")
-    compare_cmd.add_argument("--candidate-driver", default=None, help="Candidate driver label within report.")
-    compare_cmd.add_argument("--baseline-driver", default=None, help="Baseline driver label within report.")
-    compare_cmd.add_argument(
-        "--driver-mode",
-        choices=("async_native", "sync_blocking"),
-        default=None,
-        help="Optional driver mode filter for comparison.",
+
+def _build_parser() -> argparse.ArgumentParser:
+    return build_adapter_cli_parser(
+        description="Standalone SQL and ORM adapter benchmark harness.",
+        capture_help="Run SQL/ORM adapter benchmarks and emit JSON.",
+        compare_help="Compare candidate and baseline adapter benchmark reports.",
+        configure_capture=_configure_capture,
+        configure_extra_subparsers=_configure_check_subparser,
     )
-    compare_cmd.add_argument(
-        "--min-throughput-ratio",
-        type=float,
-        default=DEFAULT_MIN_THROUGHPUT_RATIO,
-        help="Minimum allowed candidate/baseline ops/sec ratio.",
+
+
+def _pg_case(
+    *,
+    case: str,
+    driver: str,
+    driver_mode: DriverMode,
+    latencies_ns: list[int],
+    gil_enabled: bool,
+) -> AdapterBenchmarkCase:
+    return compute_adapter_case_stats(
+        case=case,
+        driver=driver,
+        category="sql",
+        driver_mode=driver_mode,
+        latencies_ns=latencies_ns,
+        gil_enabled=gil_enabled,
     )
-    compare_cmd.add_argument(
-        "--max-latency-ratio",
-        type=float,
-        default=DEFAULT_MAX_LATENCY_RATIO,
-        help="Maximum allowed candidate/baseline p99 latency ratio.",
+
+
+def _measure_sync_vertebra_point_select(
+    config: PostgreSQLConfig,
+    *,
+    iterations: int,
+    warmup: int,
+    gil_enabled: bool,
+) -> AdapterBenchmarkCase:
+    with SyncPostgreSQLDriver(config) as driver:
+        samples = sample_sync(
+            lambda: driver.select_value("SELECT $1::int4", (42,), value_type=int),
+            iterations=iterations,
+            warmup=warmup,
+        )
+    return _pg_case(
+        case="point_select_1",
+        driver="vertebra-sync",
+        driver_mode="sync_blocking",
+        latencies_ns=samples,
+        gil_enabled=gil_enabled,
     )
-    return parser
+
+
+async def _measure_async_vertebra_point_select(
+    config: PostgreSQLConfig,
+    *,
+    iterations: int,
+    warmup: int,
+    gil_enabled: bool,
+) -> AdapterBenchmarkCase:
+    async with AsyncPostgreSQLDriver(config) as driver:
+        samples = await sample_async(
+            lambda: driver.select_value("SELECT $1::int4", (42,), value_type=int),
+            iterations=iterations,
+            warmup=warmup,
+        )
+    return _pg_case(
+        case="point_select_1",
+        driver="vertebra-async",
+        driver_mode="async_native",
+        latencies_ns=samples,
+        gil_enabled=gil_enabled,
+    )
+
+
+async def _measure_async_vertebra_pipeline_batch(
+    config: PostgreSQLConfig,
+    *,
+    iterations: int,
+    warmup: int,
+    gil_enabled: bool,
+) -> AdapterBenchmarkCase:
+    async with AsyncPostgreSQLDriver(config) as driver:
+
+        async def _run_batch() -> None:
+            async with driver.pipeline() as pipe:
+                for val in range(16):
+                    pipe.select("SELECT $1::int4 AS val", (val,))
+                await pipe.results()
+
+        samples = await sample_async(_run_batch, iterations=iterations, warmup=warmup)
+    return _pg_case(
+        case="pipeline_select_16",
+        driver="vertebra-async",
+        driver_mode="async_native",
+        latencies_ns=samples,
+        gil_enabled=gil_enabled,
+    )
+
+
+def _measure_psycopg_sync_point_select(
+    psycopg_mod: Any,
+    dsn: str,
+    *,
+    iterations: int,
+    warmup: int,
+    gil_enabled: bool,
+) -> AdapterBenchmarkCase:
+    with psycopg_mod.connect(dsn) as conn:
+        samples = sample_sync(
+            lambda: conn.execute("SELECT %s::int4", (42,)).fetchone(),
+            iterations=iterations,
+            warmup=warmup,
+        )
+    return _pg_case(
+        case="point_select_1",
+        driver="psycopg-sync",
+        driver_mode="sync_blocking",
+        latencies_ns=samples,
+        gil_enabled=gil_enabled,
+    )
+
+
+async def _measure_psycopg_async_point_select(
+    psycopg_mod: Any,
+    dsn: str,
+    *,
+    iterations: int,
+    warmup: int,
+    gil_enabled: bool,
+) -> AdapterBenchmarkCase:
+    async with await psycopg_mod.AsyncConnection.connect(dsn) as conn:
+
+        async def _step() -> Any:
+            cur = await conn.execute("SELECT %s::int4", (42,))
+            return await cur.fetchone()
+
+        samples = await sample_async(_step, iterations=iterations, warmup=warmup)
+    return _pg_case(
+        case="point_select_1",
+        driver="psycopg-async",
+        driver_mode="async_native",
+        latencies_ns=samples,
+        gil_enabled=gil_enabled,
+    )
+
+
+async def _measure_asyncpg_point_select(
+    asyncpg_mod: Any,
+    dsn: str,
+    *,
+    iterations: int,
+    warmup: int,
+    gil_enabled: bool,
+) -> AdapterBenchmarkCase:
+    conn = await asyncpg_mod.connect(dsn)
+    try:
+        samples = await sample_async(
+            lambda: conn.fetchval("SELECT $1::int4", 42),
+            iterations=iterations,
+            warmup=warmup,
+        )
+    finally:
+        await conn.close()
+    return _pg_case(
+        case="point_select_1",
+        driver="asyncpg",
+        driver_mode="async_native",
+        latencies_ns=samples,
+        gil_enabled=gil_enabled,
+    )

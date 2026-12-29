@@ -16,8 +16,9 @@ use vertebra_core::ipc::{
 };
 use vertebra_core::transport::{BatchSnapshot, decode_headers_raw, push_compact_pair};
 
-use crate::file_io::read_file_range_sync;
+use super::channel::encode_sse_message_into;
 use crate::response::Response;
+use crate::response::read_file_range_sync;
 use crate::transport::{
     ResponseSubmitter, closed_streams, shm_transport_initialized, with_buffer_slice,
 };
@@ -223,120 +224,6 @@ pub(crate) fn encode_py_headers_into(
             })
         })
     })
-}
-
-/// Split an SSE field value on CRLF, LF, or standalone CR, preserving trailing empty lines.
-fn for_each_sse_line(text: &str, mut emit: impl FnMut(&str)) {
-    let bytes = text.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                emit(&text[start..i]);
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                start = i;
-            }
-            b'\n' => {
-                emit(&text[start..i]);
-                i += 1;
-                start = i;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    emit(&text[start..]);
-}
-
-fn encode_sse_message_into(message: &Bound<'_, PyDict>, out: &mut Vec<u8>) -> PyResult<()> {
-    let data_opt = message.get_item("data")?;
-    let event_opt = message.get_item("event")?;
-    let id_opt = message.get_item("id")?;
-    let retry_opt = message.get_item("retry")?;
-    let comment_opt = message.get_item("comment")?;
-
-    let data_str = match data_opt {
-        Some(ref v) if !v.is_none() => Some(v.str()?.to_str()?.to_owned()),
-        _ => None,
-    };
-    let has_event = event_opt.as_ref().is_some_and(|v| !v.is_none());
-    let has_id = id_opt.as_ref().is_some_and(|v| !v.is_none());
-    let has_retry = retry_opt.as_ref().is_some_and(|v| !v.is_none());
-    let has_comment = comment_opt.as_ref().is_some_and(|v| !v.is_none());
-
-    if data_str.as_deref().unwrap_or("").is_empty()
-        && !has_event
-        && !has_id
-        && !has_retry
-        && !has_comment
-    {
-        return Ok(());
-    }
-
-    if let Some(ref c) = comment_opt
-        && !c.is_none()
-    {
-        let c_str = c.str()?;
-        let s = c_str.to_str()?;
-        for_each_sse_line(s, |line| {
-            out.extend_from_slice(b": ");
-            out.extend_from_slice(line.as_bytes());
-            out.extend_from_slice(b"\r\n");
-        });
-    }
-    if let Some(ref id_v) = id_opt
-        && !id_v.is_none()
-    {
-        let id_s = id_v.str()?;
-        let clean: String = id_s
-            .to_str()?
-            .chars()
-            .filter(|&ch| ch != '\r' && ch != '\n' && ch != '\0')
-            .collect();
-        if !clean.is_empty() {
-            out.extend_from_slice(b"id: ");
-            out.extend_from_slice(clean.as_bytes());
-            out.extend_from_slice(b"\r\n");
-        }
-    }
-    if let Some(ref ev_v) = event_opt
-        && !ev_v.is_none()
-    {
-        let ev_s = ev_v.str()?;
-        let clean: String = ev_s
-            .to_str()?
-            .chars()
-            .filter(|&ch| ch != '\r' && ch != '\n' && ch != '\0')
-            .collect();
-        if !clean.is_empty() {
-            out.extend_from_slice(b"event: ");
-            out.extend_from_slice(clean.as_bytes());
-            out.extend_from_slice(b"\r\n");
-        }
-    }
-    if let Some(ref r_v) = retry_opt
-        && let Ok(retry_num) = r_v.extract::<i64>()
-        && retry_num >= 0
-    {
-        out.extend_from_slice(b"retry: ");
-        out.extend_from_slice(retry_num.to_string().as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    if let Some(ref d) = data_str {
-        for_each_sse_line(d, |line| {
-            out.extend_from_slice(b"data: ");
-            out.extend_from_slice(line.as_bytes());
-            out.extend_from_slice(b"\r\n");
-        });
-    }
-    out.extend_from_slice(b"\r\n");
-    Ok(())
 }
 
 /// Rust-native ASGI 3.0 HTTP protocol state machine (`receive`, `send`).

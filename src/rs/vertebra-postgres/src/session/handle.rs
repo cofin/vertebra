@@ -24,6 +24,20 @@ use super::{
     SessionOperationGuard, SessionShared, TransactionStatus, validate_single_copy_sql,
 };
 
+enum TxDispositionCommand {
+    Begin,
+    Commit,
+    Savepoint(u64),
+    ReleaseSavepoint(u64),
+    RollbackToSavepoint(u64),
+}
+
+enum CockroachRestartCommand {
+    Savepoint,
+    Release,
+    RollbackTo,
+}
+
 /// Explicit PostgreSQL session lifecycle handle (`Disconnected -> Connecting -> Ready -> Closed`).
 pub struct SessionHandle {
     pub(crate) shared: Arc<SessionShared>,
@@ -1570,6 +1584,63 @@ impl SessionHandle {
         f(conn, mode).await
     }
 
+    async fn run_tx_disposition(
+        &self,
+        op_gen: OperationGeneration,
+        owner: Option<TransactionOwner>,
+        cmd: TxDispositionCommand,
+    ) -> Result<TransactionDisposition, PostgresError> {
+        self.run_cancellable_operation(op_gen, SessionAccess::Ordinary, owner, move |conn, meta| {
+            Box::pin(async move {
+                match cmd {
+                    TxDispositionCommand::Begin => {
+                        let disp = conn.begin().await?;
+                        if let Some(pin) = owner {
+                            meta.pin_owner_on_ok = Some(pin);
+                        }
+                        Ok(disp)
+                    }
+                    TxDispositionCommand::Commit => conn.commit().await,
+                    TxDispositionCommand::Savepoint(token) => conn.savepoint(token).await,
+                    TxDispositionCommand::ReleaseSavepoint(token) => {
+                        conn.release_savepoint(token).await
+                    }
+                    TxDispositionCommand::RollbackToSavepoint(token) => {
+                        conn.rollback_to_savepoint(token).await
+                    }
+                }
+            })
+        })
+        .await
+    }
+
+    async fn run_cockroach_restart_command(
+        &self,
+        owner: TransactionOwner,
+        cmd: CockroachRestartCommand,
+    ) -> Result<(), PostgresError> {
+        let op_gen = self.reserve_operation_generation();
+        self.run_cancellable_operation(
+            op_gen,
+            SessionAccess::Ordinary,
+            Some(owner),
+            move |conn, _meta| {
+                Box::pin(async move {
+                    match cmd {
+                        CockroachRestartCommand::Savepoint => {
+                            conn.savepoint_cockroach_restart().await
+                        }
+                        CockroachRestartCommand::Release => conn.release_cockroach_restart().await,
+                        CockroachRestartCommand::RollbackTo => {
+                            conn.rollback_to_cockroach_restart().await
+                        }
+                    }
+                })
+            },
+        )
+        .await
+    }
+
     /// Start an explicit transaction (`BEGIN`) pinned to `owner`.
     pub async fn begin_as(
         &self,
@@ -1584,16 +1655,8 @@ impl SessionHandle {
         op_gen: OperationGeneration,
         owner: Option<TransactionOwner>,
     ) -> Result<TransactionDisposition, PostgresError> {
-        self.run_cancellable_operation(op_gen, SessionAccess::Ordinary, owner, move |conn, meta| {
-            Box::pin(async move {
-                let disp = conn.begin().await?;
-                if let Some(pin) = owner {
-                    meta.pin_owner_on_ok = Some(pin);
-                }
-                Ok(disp)
-            })
-        })
-        .await
+        self.run_tx_disposition(op_gen, owner, TxDispositionCommand::Begin)
+            .await
     }
 
     /// Commit an active transaction (`COMMIT`) pinned to `owner`.
@@ -1610,10 +1673,8 @@ impl SessionHandle {
         op_gen: OperationGeneration,
         owner: Option<TransactionOwner>,
     ) -> Result<TransactionDisposition, PostgresError> {
-        self.run_cancellable_operation(op_gen, SessionAccess::Ordinary, owner, |conn, _meta| {
-            Box::pin(async move { conn.commit().await })
-        })
-        .await
+        self.run_tx_disposition(op_gen, owner, TxDispositionCommand::Commit)
+            .await
     }
 
     /// Roll back an active transaction (`ROLLBACK`) pinned to `owner`.
@@ -1684,13 +1745,8 @@ impl SessionHandle {
         owner: Option<TransactionOwner>,
         token: u64,
     ) -> Result<TransactionDisposition, PostgresError> {
-        self.run_cancellable_operation(
-            op_gen,
-            SessionAccess::Ordinary,
-            owner,
-            move |conn, _meta| Box::pin(async move { conn.savepoint(token).await }),
-        )
-        .await
+        self.run_tx_disposition(op_gen, owner, TxDispositionCommand::Savepoint(token))
+            .await
     }
 
     /// Release a numeric savepoint (`RELEASE SAVEPOINT vtb_sp_<token>`) under `owner`.
@@ -1710,13 +1766,8 @@ impl SessionHandle {
         owner: Option<TransactionOwner>,
         token: u64,
     ) -> Result<TransactionDisposition, PostgresError> {
-        self.run_cancellable_operation(
-            op_gen,
-            SessionAccess::Ordinary,
-            owner,
-            move |conn, _meta| Box::pin(async move { conn.release_savepoint(token).await }),
-        )
-        .await
+        self.run_tx_disposition(op_gen, owner, TxDispositionCommand::ReleaseSavepoint(token))
+            .await
     }
 
     /// Roll back to a numeric savepoint (`ROLLBACK TO SAVEPOINT vtb_sp_<token>`) under `owner`.
@@ -1736,11 +1787,10 @@ impl SessionHandle {
         owner: Option<TransactionOwner>,
         token: u64,
     ) -> Result<TransactionDisposition, PostgresError> {
-        self.run_cancellable_operation(
+        self.run_tx_disposition(
             op_gen,
-            SessionAccess::Ordinary,
             owner,
-            move |conn, _meta| Box::pin(async move { conn.rollback_to_savepoint(token).await }),
+            TxDispositionCommand::RollbackToSavepoint(token),
         )
         .await
     }
@@ -1750,14 +1800,8 @@ impl SessionHandle {
         &self,
         owner: TransactionOwner,
     ) -> Result<(), PostgresError> {
-        let op_gen = self.reserve_operation_generation();
-        self.run_cancellable_operation(
-            op_gen,
-            SessionAccess::Ordinary,
-            Some(owner),
-            move |conn, _meta| Box::pin(async move { conn.savepoint_cockroach_restart().await }),
-        )
-        .await
+        self.run_cockroach_restart_command(owner, CockroachRestartCommand::Savepoint)
+            .await
     }
 
     /// Release the CockroachDB retry savepoint (`RELEASE SAVEPOINT cockroach_restart`) under `owner`.
@@ -1765,14 +1809,8 @@ impl SessionHandle {
         &self,
         owner: TransactionOwner,
     ) -> Result<(), PostgresError> {
-        let op_gen = self.reserve_operation_generation();
-        self.run_cancellable_operation(
-            op_gen,
-            SessionAccess::Ordinary,
-            Some(owner),
-            move |conn, _meta| Box::pin(async move { conn.release_cockroach_restart().await }),
-        )
-        .await
+        self.run_cockroach_restart_command(owner, CockroachRestartCommand::Release)
+            .await
     }
 
     /// Roll back to the CockroachDB retry savepoint (`ROLLBACK TO SAVEPOINT cockroach_restart`) under `owner`.
@@ -1780,14 +1818,8 @@ impl SessionHandle {
         &self,
         owner: TransactionOwner,
     ) -> Result<(), PostgresError> {
-        let op_gen = self.reserve_operation_generation();
-        self.run_cancellable_operation(
-            op_gen,
-            SessionAccess::Ordinary,
-            Some(owner),
-            move |conn, _meta| Box::pin(async move { conn.rollback_to_cockroach_restart().await }),
-        )
-        .await
+        self.run_cockroach_restart_command(owner, CockroachRestartCommand::RollbackTo)
+            .await
     }
 
     pub(crate) async fn cleanup_deadline_expired_command(

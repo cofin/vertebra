@@ -1,5 +1,5 @@
+import { isPlainObject } from "../../internal/http";
 import { isSingleSlashRelative } from "../../internal/url";
-import { rpcObject } from "../json";
 import { resolveA2UIBinding } from "./pointer";
 import {
   type A2UIComponent,
@@ -36,7 +36,7 @@ function resolveChildIds(component: A2UIComponent): string[] {
         ids.push(childId);
       }
     }
-  } else if (rpcObject(component.children) && Array.isArray(component.children.explicitList)) {
+  } else if (isPlainObject(component.children) && Array.isArray(component.children.explicitList)) {
     for (const childId of component.children.explicitList) {
       if (typeof childId === "string" && childId.length > 0) {
         ids.push(childId);
@@ -158,7 +158,7 @@ function renderTableHtml(node: A2UIRenderNode, baseAttrs: string): string {
       if (Array.isArray(row)) {
         return `<tr>${row.map((cell) => `<td>${escapeA2UIText(cell)}</td>`).join("")}</tr>`;
       }
-      if (rpcObject(row) && columns.length > 0) {
+      if (isPlainObject(row) && columns.length > 0) {
         return `<tr>${columns
           .map((col) => {
             const key = String(col);

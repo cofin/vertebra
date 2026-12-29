@@ -13,7 +13,6 @@ use crate::shm::ShmRegion;
 pub const VECTOR_SLAB_MAGIC: [u8; 8] = *b"VTBVSLAB";
 pub const VECTOR_SLAB_VERSION: u32 = 1;
 pub const VECTOR_SLAB_HEADER_BYTES: usize = 64;
-pub const VECTOR_FLAG_L2_NORMALIZED: u8 = 1 << 0;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

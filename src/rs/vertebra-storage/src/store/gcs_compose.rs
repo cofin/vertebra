@@ -11,9 +11,9 @@ use serde::Deserialize;
 use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 
+use super::StorageError;
 use super::config::{HttpTimeoutConfig, StoredObjectMeta, select_http_client};
 use super::engine::{ObjectStoreEngine, runtime_handle};
-use super::error::StorageError;
 
 /// Maximum number of source objects accepted by one GCS JSON `compose` call.
 pub(super) const GCS_COMPOSE_MAX_SOURCES: usize = 32;

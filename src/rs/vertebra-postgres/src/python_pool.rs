@@ -194,515 +194,9 @@ impl SyncPostgresPool {
     pub const fn pool(&self) -> &Arc<PostgresPool> {
         &self.pool
     }
-}
 
-#[pymethods]
-impl SyncPostgresPool {
-    #[new]
-    #[pyo3(signature = (
-        *,
-        user,
-        database,
-        host = "localhost",
-        port = 5432,
-        password = None,
-        unix_socket = None,
-        sslmode = "verify-full",
-        tls_profile = "compatible",
-        ca_pem = None,
-        client_cert_pem = None,
-        client_key_pem = None,
-        server_name = None,
-        channel_binding = "prefer",
-        connect_timeout = 10.0,
-        application_name = "vertebra",
-        session_gucs = None,
-        keepalives = true,
-        keepalives_idle = None,
-        keepalives_interval = None,
-        keepalives_count = None,
-        cloud_sql_instance = None,
-        cloud_sql_ip_type = "PRIVATE",
-        alloydb_instance_uri = None,
-        alloydb_ip_type = "PRIVATE",
-        enable_iam_auth = false,
-        cloud_auth_options = None,
-        iam_auth_options = None,
-        pooler_mode = "direct",
-        protocol_level_pooler_cache = false,
-        statement_cache_size = 256,
-        min_size = 1,
-        max_size = 10,
-        acquire_timeout = 30.0,
-        reset_timeout = 10.0,
-        close_timeout = 30.0
-    ))]
-    pub fn new(
-        py: Python<'_>,
-        user: String,
-        database: String,
-        host: &str,
-        #[pyo3(from_py_with = extract_strict_i64)] port: i64,
-        password: Option<String>,
-        unix_socket: Option<String>,
-        sslmode: &str,
-        tls_profile: &str,
-        ca_pem: Option<Vec<u8>>,
-        client_cert_pem: Option<Vec<u8>>,
-        client_key_pem: Option<Vec<u8>>,
-        server_name: Option<String>,
-        channel_binding: &str,
-        #[pyo3(from_py_with = extract_strict_f64)] connect_timeout: f64,
-        application_name: &str,
-        #[pyo3(from_py_with = extract_session_gucs)] session_gucs: Option<HashMap<String, String>>,
-        keepalives: bool,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_idle: Option<i64>,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_interval: Option<i64>,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_count: Option<i64>,
-        cloud_sql_instance: Option<String>,
-        cloud_sql_ip_type: &str,
-        alloydb_instance_uri: Option<String>,
-        alloydb_ip_type: &str,
-        enable_iam_auth: bool,
-        #[pyo3(from_py_with = extract_cloud_auth_options)] cloud_auth_options: Option<
-            HashMap<String, String>,
-        >,
-        #[pyo3(from_py_with = extract_iam_auth_options)] iam_auth_options: Option<
-            HashMap<String, String>,
-        >,
-        pooler_mode: &str,
-        protocol_level_pooler_cache: bool,
-        #[pyo3(from_py_with = extract_strict_i64)] statement_cache_size: i64,
-        #[pyo3(from_py_with = extract_strict_i64)] min_size: i64,
-        #[pyo3(from_py_with = extract_strict_i64)] max_size: i64,
-        #[pyo3(from_py_with = extract_strict_f64)] acquire_timeout: f64,
-        #[pyo3(from_py_with = extract_strict_f64)] reset_timeout: f64,
-        #[pyo3(from_py_with = extract_strict_f64)] close_timeout: f64,
-    ) -> PyResult<Self> {
-        let (config, options) = build_validated_pool_config_and_options(
-            py,
-            user,
-            database,
-            host,
-            port,
-            password,
-            unix_socket,
-            sslmode,
-            tls_profile,
-            ca_pem,
-            client_cert_pem,
-            client_key_pem,
-            server_name,
-            channel_binding,
-            connect_timeout,
-            application_name,
-            session_gucs,
-            keepalives,
-            keepalives_idle,
-            keepalives_interval,
-            keepalives_count,
-            cloud_sql_instance,
-            cloud_sql_ip_type,
-            alloydb_instance_uri,
-            alloydb_ip_type,
-            enable_iam_auth,
-            cloud_auth_options,
-            iam_auth_options,
-            pooler_mode,
-            protocol_level_pooler_cache,
-            statement_cache_size,
-            min_size,
-            max_size,
-            acquire_timeout,
-            reset_timeout,
-            close_timeout,
-        )?;
-        let pool = PostgresPool::new(config, options).map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(Self { pool })
-    }
-
-    /// Acquire a pooled physical session lease, returning a connected `SyncPostgresClient`.
-    pub fn acquire(&self, py: Python<'_>) -> PyResult<SyncPostgresClient> {
-        let pool = Arc::clone(&self.pool);
-        let lease = py
-            .detach(move || block_on_db(async move { pool.acquire().await }))
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(SyncPostgresClient::from_session(Arc::new(
-            SessionHandle::from_pooled(lease),
-        )))
-    }
-
-    /// Create a synchronous PEP 249 cursor backed by this pool's one-shot path without I/O.
-    #[pyo3(signature = (*, lazy_begin = false))]
-    pub fn cursor(&self, py: Python<'_>, lazy_begin: bool) -> PyResult<SyncPostgresCursor> {
-        if lazy_begin {
-            return Err(cursor_interface_err(
-                py,
-                "a pool cursor has no session; lazy_begin needs a client cursor",
-            ));
-        }
-        Ok(SyncPostgresCursor::from_pool(Arc::clone(&self.pool)))
-    }
-
-    /// Run one statement and return its rows and column names.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, list_names = false),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, json_decode_mode='decode', timeout=None, list_names=False)"
-    )]
-    pub fn fetch_rows(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        parameter_oids: Option<&Bound<'_, PyAny>>,
-        json_decode_mode: Option<&str>,
-        timeout: Option<&Bound<'_, PyAny>>,
-        list_names: bool,
-    ) -> PyResult<Py<PyAny>> {
-        let builder = crate::cursor::rows_builder_with_options(json_decode_mode, list_names)?;
-        crate::cursor::run_single_call(
-            py,
-            crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            builder,
-        )
-    }
-
-    /// Encode all rows as a JSON response.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
-    )]
-    pub fn fetch_json_bytes(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        parameter_oids: Option<&Bound<'_, PyAny>>,
-        status: i64,
-        timeout: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        crate::cursor::run_single_call(
-            py,
-            crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::WireFetch::Json.with_status(status)?,
-        )
-    }
-
-    /// Encode all rows as a MessagePack response.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
-    )]
-    pub fn fetch_msgpack_bytes(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        parameter_oids: Option<&Bound<'_, PyAny>>,
-        status: i64,
-        timeout: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        crate::cursor::run_single_call(
-            py,
-            crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::WireFetch::MsgPack.with_status(status)?,
-        )
-    }
-
-    /// Return a single JSON value as a response, or None for no rows.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
-    )]
-    pub fn fetch_raw_json_value(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        parameter_oids: Option<&Bound<'_, PyAny>>,
-        status: i64,
-        timeout: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        crate::cursor::run_single_call(
-            py,
-            crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::WireFetch::RawJson.with_status(status)?,
-        )
-    }
-
-    /// Hydrate the result into instances of the requested msgspec struct.
-    #[pyo3(
-        signature = (sql, params, schema_type, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, return_raw_on_mismatch = false),
-        text_signature = "($self, sql, params, schema_type, *, parameter_oids=None, json_decode_mode='decode', timeout=None, return_raw_on_mismatch=False)"
-    )]
-    pub fn fetch_structs(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        schema_type: &Bound<'_, PyAny>,
-        parameter_oids: Option<&Bound<'_, PyAny>>,
-        json_decode_mode: Option<&str>,
-        timeout: Option<&Bound<'_, PyAny>>,
-        return_raw_on_mismatch: bool,
-    ) -> PyResult<Py<PyAny>> {
-        crate::cursor::run_single_call(
-            py,
-            crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::struct_builder(schema_type, json_decode_mode, return_raw_on_mismatch)?,
-        )
-    }
-
-    /// Run one statement and return one dictionary per row.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
-    )]
-    pub fn fetch_dicts(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        parameter_oids: Option<&Bound<'_, PyAny>>,
-        timeout: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        crate::cursor::run_single_call(
-            py,
-            crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::row_dicts,
-        )
-    }
-
-    /// Run one statement and return the first column of the first row.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
-    )]
-    pub fn fetch_value(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        parameter_oids: Option<&Bound<'_, PyAny>>,
-        timeout: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        crate::cursor::run_single_call(
-            py,
-            crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::first_value,
-        )
-    }
-
-    /// Run one statement and return its row count and no last row id.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
-    )]
-    pub fn execute_dml(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        parameter_oids: Option<&Bound<'_, PyAny>>,
-        timeout: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        crate::cursor::run_single_call(
-            py,
-            crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::dml_outcome,
-        )
-    }
-
-    /// Drain and close the connection pool under configured `close_timeout`.
-    pub fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let pool = Arc::clone(&self.pool);
-        let deadline = pool.options().close_timeout;
-        py.detach(move || block_on_db(async move { pool.close(deadline).await }))
-            .map_err(|e| postgres_error_to_py(py, e))
-    }
-
-    /// Compare candidate connection and preparation policy options against this pool without I/O.
-    #[pyo3(signature = (
-        *,
-        user,
-        database,
-        host = "localhost",
-        port = 5432,
-        password = None,
-        unix_socket = None,
-        sslmode = "verify-full",
-        tls_profile = "compatible",
-        ca_pem = None,
-        client_cert_pem = None,
-        client_key_pem = None,
-        server_name = None,
-        channel_binding = "prefer",
-        connect_timeout = 10.0,
-        application_name = "vertebra",
-        session_gucs = None,
-        keepalives = true,
-        keepalives_idle = None,
-        keepalives_interval = None,
-        keepalives_count = None,
-        cloud_sql_instance = None,
-        cloud_sql_ip_type = "PRIVATE",
-        alloydb_instance_uri = None,
-        alloydb_ip_type = "PRIVATE",
-        enable_iam_auth = false,
-        cloud_auth_options = None,
-        iam_auth_options = None,
-        pooler_mode = "direct",
-        protocol_level_pooler_cache = false,
-        statement_cache_size = 256,
-        min_size = 1,
-        max_size = 10,
-        acquire_timeout = 30.0,
-        reset_timeout = 10.0,
-        close_timeout = 30.0
-    ))]
-    pub fn validate_configuration(
-        &self,
-        py: Python<'_>,
-        user: String,
-        database: String,
-        host: &str,
-        #[pyo3(from_py_with = extract_strict_i64)] port: i64,
-        password: Option<String>,
-        unix_socket: Option<String>,
-        sslmode: &str,
-        tls_profile: &str,
-        ca_pem: Option<Vec<u8>>,
-        client_cert_pem: Option<Vec<u8>>,
-        client_key_pem: Option<Vec<u8>>,
-        server_name: Option<String>,
-        channel_binding: &str,
-        #[pyo3(from_py_with = extract_strict_f64)] connect_timeout: f64,
-        application_name: &str,
-        #[pyo3(from_py_with = extract_session_gucs)] session_gucs: Option<HashMap<String, String>>,
-        keepalives: bool,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_idle: Option<i64>,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_interval: Option<i64>,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_count: Option<i64>,
-        cloud_sql_instance: Option<String>,
-        cloud_sql_ip_type: &str,
-        alloydb_instance_uri: Option<String>,
-        alloydb_ip_type: &str,
-        enable_iam_auth: bool,
-        #[pyo3(from_py_with = extract_cloud_auth_options)] cloud_auth_options: Option<
-            HashMap<String, String>,
-        >,
-        #[pyo3(from_py_with = extract_iam_auth_options)] iam_auth_options: Option<
-            HashMap<String, String>,
-        >,
-        pooler_mode: &str,
-        protocol_level_pooler_cache: bool,
-        #[pyo3(from_py_with = extract_strict_i64)] statement_cache_size: i64,
-        #[pyo3(from_py_with = extract_strict_i64)] min_size: i64,
-        #[pyo3(from_py_with = extract_strict_i64)] max_size: i64,
-        #[pyo3(from_py_with = extract_strict_f64)] acquire_timeout: f64,
-        #[pyo3(from_py_with = extract_strict_f64)] reset_timeout: f64,
-        #[pyo3(from_py_with = extract_strict_f64)] close_timeout: f64,
-    ) -> PyResult<()> {
-        let (config, options) = build_validated_pool_config_and_options(
-            py,
-            user,
-            database,
-            host,
-            port,
-            password,
-            unix_socket,
-            sslmode,
-            tls_profile,
-            ca_pem,
-            client_cert_pem,
-            client_key_pem,
-            server_name,
-            channel_binding,
-            connect_timeout,
-            application_name,
-            session_gucs,
-            keepalives,
-            keepalives_idle,
-            keepalives_interval,
-            keepalives_count,
-            cloud_sql_instance,
-            cloud_sql_ip_type,
-            alloydb_instance_uri,
-            alloydb_ip_type,
-            enable_iam_auth,
-            cloud_auth_options,
-            iam_auth_options,
-            pooler_mode,
-            protocol_level_pooler_cache,
-            statement_cache_size,
-            min_size,
-            max_size,
-            acquire_timeout,
-            reset_timeout,
-            close_timeout,
-        )?;
-        self.pool
-            .validate_configuration(&config, &options)
-            .map_err(|e| postgres_error_to_py(py, e))
-    }
-
-    #[getter]
-    pub fn closed(&self) -> bool {
-        self.pool.is_closed()
-    }
-
-    fn __repr__(&self) -> String {
-        let cfg = self.pool.config();
-        let opts = self.pool.options();
-        format!(
-            "SyncPostgresPool(host={:?}, port={}, database={:?}, user={:?}, max_size={}, closed={})",
-            cfg.host,
-            cfg.port,
-            cfg.database,
-            cfg.user,
-            opts.max_size,
-            self.pool.is_closed()
-        )
+    fn pool_rows_target(&self) -> crate::cursor::CursorSource {
+        crate::cursor::CursorSource::Pool(Arc::clone(&self.pool))
     }
 }
 
@@ -723,528 +217,593 @@ impl AsyncPostgresPool {
     pub const fn pool(&self) -> &Arc<PostgresPool> {
         &self.pool
     }
+
+    fn pool_rows_target(&self) -> Arc<PostgresPool> {
+        Arc::clone(&self.pool)
+    }
 }
 
-#[pymethods]
-impl AsyncPostgresPool {
-    #[new]
-    #[pyo3(signature = (
-        *,
-        user,
-        database,
-        host = "localhost",
-        port = 5432,
-        password = None,
-        unix_socket = None,
-        sslmode = "verify-full",
-        tls_profile = "compatible",
-        ca_pem = None,
-        client_cert_pem = None,
-        client_key_pem = None,
-        server_name = None,
-        channel_binding = "prefer",
-        connect_timeout = 10.0,
-        application_name = "vertebra",
-        session_gucs = None,
-        keepalives = true,
-        keepalives_idle = None,
-        keepalives_interval = None,
-        keepalives_count = None,
-        cloud_sql_instance = None,
-        cloud_sql_ip_type = "PRIVATE",
-        alloydb_instance_uri = None,
-        alloydb_ip_type = "PRIVATE",
-        enable_iam_auth = false,
-        cloud_auth_options = None,
-        iam_auth_options = None,
-        pooler_mode = "direct",
-        protocol_level_pooler_cache = false,
-        statement_cache_size = 256,
-        min_size = 1,
-        max_size = 10,
-        acquire_timeout = 30.0,
-        reset_timeout = 10.0,
-        close_timeout = 30.0
-    ))]
-    pub fn new(
-        py: Python<'_>,
-        user: String,
-        database: String,
-        host: &str,
-        #[pyo3(from_py_with = extract_strict_i64)] port: i64,
-        password: Option<String>,
-        unix_socket: Option<String>,
-        sslmode: &str,
-        tls_profile: &str,
-        ca_pem: Option<Vec<u8>>,
-        client_cert_pem: Option<Vec<u8>>,
-        client_key_pem: Option<Vec<u8>>,
-        server_name: Option<String>,
-        channel_binding: &str,
-        #[pyo3(from_py_with = extract_strict_f64)] connect_timeout: f64,
-        application_name: &str,
-        #[pyo3(from_py_with = extract_session_gucs)] session_gucs: Option<HashMap<String, String>>,
-        keepalives: bool,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_idle: Option<i64>,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_interval: Option<i64>,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_count: Option<i64>,
-        cloud_sql_instance: Option<String>,
-        cloud_sql_ip_type: &str,
-        alloydb_instance_uri: Option<String>,
-        alloydb_ip_type: &str,
-        enable_iam_auth: bool,
-        #[pyo3(from_py_with = extract_cloud_auth_options)] cloud_auth_options: Option<
-            HashMap<String, String>,
-        >,
-        #[pyo3(from_py_with = extract_iam_auth_options)] iam_auth_options: Option<
-            HashMap<String, String>,
-        >,
-        pooler_mode: &str,
-        protocol_level_pooler_cache: bool,
-        #[pyo3(from_py_with = extract_strict_i64)] statement_cache_size: i64,
-        #[pyo3(from_py_with = extract_strict_i64)] min_size: i64,
-        #[pyo3(from_py_with = extract_strict_i64)] max_size: i64,
-        #[pyo3(from_py_with = extract_strict_f64)] acquire_timeout: f64,
-        #[pyo3(from_py_with = extract_strict_f64)] reset_timeout: f64,
-        #[pyo3(from_py_with = extract_strict_f64)] close_timeout: f64,
-    ) -> PyResult<Self> {
-        let (config, options) = build_validated_pool_config_and_options(
-            py,
-            user,
-            database,
-            host,
-            port,
-            password,
-            unix_socket,
-            sslmode,
-            tls_profile,
-            ca_pem,
-            client_cert_pem,
-            client_key_pem,
-            server_name,
-            channel_binding,
-            connect_timeout,
-            application_name,
-            session_gucs,
-            keepalives,
-            keepalives_idle,
-            keepalives_interval,
-            keepalives_count,
-            cloud_sql_instance,
-            cloud_sql_ip_type,
-            alloydb_instance_uri,
-            alloydb_ip_type,
-            enable_iam_auth,
-            cloud_auth_options,
-            iam_auth_options,
-            pooler_mode,
-            protocol_level_pooler_cache,
-            statement_cache_size,
-            min_size,
-            max_size,
-            acquire_timeout,
-            reset_timeout,
-            close_timeout,
-        )?;
-        let pool = PostgresPool::new(config, options).map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(Self { pool })
-    }
+macro_rules! impl_pg_pool_pymethods {
+    (
+        $ty:ty,
+        repr = $repr_name:literal,
+        cursor = $cursor_ty:ty,
+        rows_call = $rows_call:path,
+        wire_call = $wire_call:path,
+        wire_ret = $wire_ret:ty,
+        { $($extra:tt)* }
+    ) => {
+        #[pymethods]
+        impl $ty {
+            #[new]
+            #[pyo3(signature = (
+                *,
+                user,
+                database,
+                host = "localhost",
+                port = 5432,
+                password = None,
+                unix_socket = None,
+                sslmode = "verify-full",
+                tls_profile = "compatible",
+                ca_pem = None,
+                client_cert_pem = None,
+                client_key_pem = None,
+                server_name = None,
+                channel_binding = "prefer",
+                connect_timeout = 10.0,
+                application_name = "vertebra",
+                session_gucs = None,
+                keepalives = true,
+                keepalives_idle = None,
+                keepalives_interval = None,
+                keepalives_count = None,
+                cloud_sql_instance = None,
+                cloud_sql_ip_type = "PRIVATE",
+                alloydb_instance_uri = None,
+                alloydb_ip_type = "PRIVATE",
+                enable_iam_auth = false,
+                cloud_auth_options = None,
+                iam_auth_options = None,
+                pooler_mode = "direct",
+                protocol_level_pooler_cache = false,
+                statement_cache_size = 256,
+                min_size = 1,
+                max_size = 10,
+                acquire_timeout = 30.0,
+                reset_timeout = 10.0,
+                close_timeout = 30.0
+            ))]
+            pub fn new(
+                py: Python<'_>,
+                user: String,
+                database: String,
+                host: &str,
+                #[pyo3(from_py_with = extract_strict_i64)] port: i64,
+                password: Option<String>,
+                unix_socket: Option<String>,
+                sslmode: &str,
+                tls_profile: &str,
+                ca_pem: Option<Vec<u8>>,
+                client_cert_pem: Option<Vec<u8>>,
+                client_key_pem: Option<Vec<u8>>,
+                server_name: Option<String>,
+                channel_binding: &str,
+                #[pyo3(from_py_with = extract_strict_f64)] connect_timeout: f64,
+                application_name: &str,
+                #[pyo3(from_py_with = extract_session_gucs)] session_gucs: Option<HashMap<String, String>>,
+                keepalives: bool,
+                #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_idle: Option<i64>,
+                #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_interval: Option<i64>,
+                #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_count: Option<i64>,
+                cloud_sql_instance: Option<String>,
+                cloud_sql_ip_type: &str,
+                alloydb_instance_uri: Option<String>,
+                alloydb_ip_type: &str,
+                enable_iam_auth: bool,
+                #[pyo3(from_py_with = extract_cloud_auth_options)] cloud_auth_options: Option<
+                    HashMap<String, String>,
+                >,
+                #[pyo3(from_py_with = extract_iam_auth_options)] iam_auth_options: Option<
+                    HashMap<String, String>,
+                >,
+                pooler_mode: &str,
+                protocol_level_pooler_cache: bool,
+                #[pyo3(from_py_with = extract_strict_i64)] statement_cache_size: i64,
+                #[pyo3(from_py_with = extract_strict_i64)] min_size: i64,
+                #[pyo3(from_py_with = extract_strict_i64)] max_size: i64,
+                #[pyo3(from_py_with = extract_strict_f64)] acquire_timeout: f64,
+                #[pyo3(from_py_with = extract_strict_f64)] reset_timeout: f64,
+                #[pyo3(from_py_with = extract_strict_f64)] close_timeout: f64,
+            ) -> PyResult<Self> {
+                let (config, options) = build_validated_pool_config_and_options(
+                    py,
+                    user,
+                    database,
+                    host,
+                    port,
+                    password,
+                    unix_socket,
+                    sslmode,
+                    tls_profile,
+                    ca_pem,
+                    client_cert_pem,
+                    client_key_pem,
+                    server_name,
+                    channel_binding,
+                    connect_timeout,
+                    application_name,
+                    session_gucs,
+                    keepalives,
+                    keepalives_idle,
+                    keepalives_interval,
+                    keepalives_count,
+                    cloud_sql_instance,
+                    cloud_sql_ip_type,
+                    alloydb_instance_uri,
+                    alloydb_ip_type,
+                    enable_iam_auth,
+                    cloud_auth_options,
+                    iam_auth_options,
+                    pooler_mode,
+                    protocol_level_pooler_cache,
+                    statement_cache_size,
+                    min_size,
+                    max_size,
+                    acquire_timeout,
+                    reset_timeout,
+                    close_timeout,
+                )?;
+                let pool =
+                    PostgresPool::new(config, options).map_err(|e| postgres_error_to_py(py, e))?;
+                Ok(Self { pool })
+            }
 
-    /// Acquire a pooled physical session lease asynchronously, recovering the lease safely on cancelled `Future`s.
-    pub fn acquire(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let pool = Arc::clone(&self.pool);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { pool.acquire().await.map(ArmedPooledLease::new) },
-            |py, mut armed| {
-                let lease = armed.take();
-                let client =
-                    AsyncPostgresClient::from_session(Arc::new(SessionHandle::from_pooled(lease)));
-                Ok(Py::new(py, client)?.into_any())
-            },
-            postgres_error_to_py,
-            POSTGRES_COMPLETION_DRAINER_ATTR,
-        )
-    }
+            /// Create a PEP 249 cursor backed by this pool's one-shot path without I/O.
+            #[pyo3(signature = (*, lazy_begin = false))]
+            pub fn cursor(&self, py: Python<'_>, lazy_begin: bool) -> PyResult<$cursor_ty> {
+                if lazy_begin {
+                    return Err(cursor_interface_err(
+                        py,
+                        "a pool cursor has no session; lazy_begin needs a client cursor",
+                    ));
+                }
+                Ok(<$cursor_ty>::from_pool(Arc::clone(&self.pool)))
+            }
 
-    /// Create an asynchronous PEP 249 cursor backed by this pool's one-shot path without I/O.
-    #[pyo3(signature = (*, lazy_begin = false))]
-    pub fn cursor(&self, py: Python<'_>, lazy_begin: bool) -> PyResult<AsyncPostgresCursor> {
-        if lazy_begin {
-            return Err(cursor_interface_err(
-                py,
-                "a pool cursor has no session; lazy_begin needs a client cursor",
-            ));
+            /// Run one statement and return its rows and column names.
+            #[pyo3(
+                signature = (sql, params = None, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, list_names = false),
+                text_signature = "($self, sql, params=(), *, parameter_oids=None, json_decode_mode='decode', timeout=None, list_names=False)"
+            )]
+            pub fn fetch_rows<'py>(
+                &self,
+                py: Python<'py>,
+                sql: &str,
+                params: Option<&Bound<'py, PyAny>>,
+                parameter_oids: Option<&Bound<'py, PyAny>>,
+                json_decode_mode: Option<&str>,
+                timeout: Option<&Bound<'py, PyAny>>,
+                list_names: bool,
+            ) -> PyResult<Py<PyAny>> {
+                let builder =
+                    crate::cursor::rows_builder_with_options(json_decode_mode, list_names)?;
+                $rows_call(
+                    py,
+                    self.pool_rows_target(),
+                    "cannot run a statement on a closed pool",
+                    sql,
+                    params,
+                    parameter_oids,
+                    timeout,
+                    builder,
+                )
+            }
+
+            /// Encode all rows as a JSON response.
+            #[pyo3(
+                signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
+                text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
+            )]
+            pub fn fetch_json_bytes<'py>(
+                &self,
+                py: Python<'py>,
+                sql: &str,
+                params: Option<&Bound<'py, PyAny>>,
+                parameter_oids: Option<&Bound<'py, PyAny>>,
+                status: i64,
+                timeout: Option<&Bound<'py, PyAny>>,
+            ) -> PyResult<$wire_ret> {
+                $wire_call(
+                    py,
+                    crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
+                    "cannot run a statement on a closed pool",
+                    sql,
+                    params,
+                    parameter_oids,
+                    timeout,
+                    crate::cursor::WireFetch::Json.with_status(status)?,
+                )
+            }
+
+            /// Encode all rows as a MessagePack response.
+            #[pyo3(
+                signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
+                text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
+            )]
+            pub fn fetch_msgpack_bytes<'py>(
+                &self,
+                py: Python<'py>,
+                sql: &str,
+                params: Option<&Bound<'py, PyAny>>,
+                parameter_oids: Option<&Bound<'py, PyAny>>,
+                status: i64,
+                timeout: Option<&Bound<'py, PyAny>>,
+            ) -> PyResult<$wire_ret> {
+                $wire_call(
+                    py,
+                    crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
+                    "cannot run a statement on a closed pool",
+                    sql,
+                    params,
+                    parameter_oids,
+                    timeout,
+                    crate::cursor::WireFetch::MsgPack.with_status(status)?,
+                )
+            }
+
+            /// Return a single JSON value as a response, or None for no rows.
+            #[pyo3(
+                signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
+                text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
+            )]
+            pub fn fetch_raw_json_value<'py>(
+                &self,
+                py: Python<'py>,
+                sql: &str,
+                params: Option<&Bound<'py, PyAny>>,
+                parameter_oids: Option<&Bound<'py, PyAny>>,
+                status: i64,
+                timeout: Option<&Bound<'py, PyAny>>,
+            ) -> PyResult<$wire_ret> {
+                $wire_call(
+                    py,
+                    crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
+                    "cannot run a statement on a closed pool",
+                    sql,
+                    params,
+                    parameter_oids,
+                    timeout,
+                    crate::cursor::WireFetch::RawJson.with_status(status)?,
+                )
+            }
+
+            /// Hydrate the result into instances of the requested msgspec struct.
+            #[pyo3(
+                signature = (sql, params, schema_type, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, return_raw_on_mismatch = false),
+                text_signature = "($self, sql, params, schema_type, *, parameter_oids=None, json_decode_mode='decode', timeout=None, return_raw_on_mismatch=False)"
+            )]
+            pub fn fetch_structs<'py>(
+                &self,
+                py: Python<'py>,
+                sql: &str,
+                params: Option<&Bound<'py, PyAny>>,
+                schema_type: &Bound<'py, PyAny>,
+                parameter_oids: Option<&Bound<'py, PyAny>>,
+                json_decode_mode: Option<&str>,
+                timeout: Option<&Bound<'py, PyAny>>,
+                return_raw_on_mismatch: bool,
+            ) -> PyResult<$wire_ret> {
+                $wire_call(
+                    py,
+                    crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
+                    "cannot run a statement on a closed pool",
+                    sql,
+                    params,
+                    parameter_oids,
+                    timeout,
+                    crate::cursor::struct_builder(
+                        schema_type,
+                        json_decode_mode,
+                        return_raw_on_mismatch,
+                    )?,
+                )
+            }
+
+            /// Run one statement and return one dictionary per row.
+            #[pyo3(
+                signature = (sql, params = None, *, parameter_oids = None, timeout = None),
+                text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
+            )]
+            pub fn fetch_dicts<'py>(
+                &self,
+                py: Python<'py>,
+                sql: &str,
+                params: Option<&Bound<'py, PyAny>>,
+                parameter_oids: Option<&Bound<'py, PyAny>>,
+                timeout: Option<&Bound<'py, PyAny>>,
+            ) -> PyResult<Py<PyAny>> {
+                $rows_call(
+                    py,
+                    self.pool_rows_target(),
+                    "cannot run a statement on a closed pool",
+                    sql,
+                    params,
+                    parameter_oids,
+                    timeout,
+                    crate::cursor::row_dicts,
+                )
+            }
+
+            /// Run one statement and return the first column of the first row.
+            #[pyo3(
+                signature = (sql, params = None, *, parameter_oids = None, timeout = None),
+                text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
+            )]
+            pub fn fetch_value<'py>(
+                &self,
+                py: Python<'py>,
+                sql: &str,
+                params: Option<&Bound<'py, PyAny>>,
+                parameter_oids: Option<&Bound<'py, PyAny>>,
+                timeout: Option<&Bound<'py, PyAny>>,
+            ) -> PyResult<Py<PyAny>> {
+                $rows_call(
+                    py,
+                    self.pool_rows_target(),
+                    "cannot run a statement on a closed pool",
+                    sql,
+                    params,
+                    parameter_oids,
+                    timeout,
+                    crate::cursor::first_value,
+                )
+            }
+
+            /// Run one statement and return its row count and no last row id.
+            #[pyo3(
+                signature = (sql, params = None, *, parameter_oids = None, timeout = None),
+                text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
+            )]
+            pub fn execute_dml<'py>(
+                &self,
+                py: Python<'py>,
+                sql: &str,
+                params: Option<&Bound<'py, PyAny>>,
+                parameter_oids: Option<&Bound<'py, PyAny>>,
+                timeout: Option<&Bound<'py, PyAny>>,
+            ) -> PyResult<Py<PyAny>> {
+                $rows_call(
+                    py,
+                    self.pool_rows_target(),
+                    "cannot run a statement on a closed pool",
+                    sql,
+                    params,
+                    parameter_oids,
+                    timeout,
+                    crate::cursor::dml_outcome,
+                )
+            }
+
+            /// Compare candidate connection and preparation policy options against this pool without I/O.
+            #[pyo3(signature = (
+                *,
+                user,
+                database,
+                host = "localhost",
+                port = 5432,
+                password = None,
+                unix_socket = None,
+                sslmode = "verify-full",
+                tls_profile = "compatible",
+                ca_pem = None,
+                client_cert_pem = None,
+                client_key_pem = None,
+                server_name = None,
+                channel_binding = "prefer",
+                connect_timeout = 10.0,
+                application_name = "vertebra",
+                session_gucs = None,
+                keepalives = true,
+                keepalives_idle = None,
+                keepalives_interval = None,
+                keepalives_count = None,
+                cloud_sql_instance = None,
+                cloud_sql_ip_type = "PRIVATE",
+                alloydb_instance_uri = None,
+                alloydb_ip_type = "PRIVATE",
+                enable_iam_auth = false,
+                cloud_auth_options = None,
+                iam_auth_options = None,
+                pooler_mode = "direct",
+                protocol_level_pooler_cache = false,
+                statement_cache_size = 256,
+                min_size = 1,
+                max_size = 10,
+                acquire_timeout = 30.0,
+                reset_timeout = 10.0,
+                close_timeout = 30.0
+            ))]
+            pub fn validate_configuration(
+                &self,
+                py: Python<'_>,
+                user: String,
+                database: String,
+                host: &str,
+                #[pyo3(from_py_with = extract_strict_i64)] port: i64,
+                password: Option<String>,
+                unix_socket: Option<String>,
+                sslmode: &str,
+                tls_profile: &str,
+                ca_pem: Option<Vec<u8>>,
+                client_cert_pem: Option<Vec<u8>>,
+                client_key_pem: Option<Vec<u8>>,
+                server_name: Option<String>,
+                channel_binding: &str,
+                #[pyo3(from_py_with = extract_strict_f64)] connect_timeout: f64,
+                application_name: &str,
+                #[pyo3(from_py_with = extract_session_gucs)] session_gucs: Option<HashMap<String, String>>,
+                keepalives: bool,
+                #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_idle: Option<i64>,
+                #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_interval: Option<i64>,
+                #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_count: Option<i64>,
+                cloud_sql_instance: Option<String>,
+                cloud_sql_ip_type: &str,
+                alloydb_instance_uri: Option<String>,
+                alloydb_ip_type: &str,
+                enable_iam_auth: bool,
+                #[pyo3(from_py_with = extract_cloud_auth_options)] cloud_auth_options: Option<
+                    HashMap<String, String>,
+                >,
+                #[pyo3(from_py_with = extract_iam_auth_options)] iam_auth_options: Option<
+                    HashMap<String, String>,
+                >,
+                pooler_mode: &str,
+                protocol_level_pooler_cache: bool,
+                #[pyo3(from_py_with = extract_strict_i64)] statement_cache_size: i64,
+                #[pyo3(from_py_with = extract_strict_i64)] min_size: i64,
+                #[pyo3(from_py_with = extract_strict_i64)] max_size: i64,
+                #[pyo3(from_py_with = extract_strict_f64)] acquire_timeout: f64,
+                #[pyo3(from_py_with = extract_strict_f64)] reset_timeout: f64,
+                #[pyo3(from_py_with = extract_strict_f64)] close_timeout: f64,
+            ) -> PyResult<()> {
+                let (config, options) = build_validated_pool_config_and_options(
+                    py,
+                    user,
+                    database,
+                    host,
+                    port,
+                    password,
+                    unix_socket,
+                    sslmode,
+                    tls_profile,
+                    ca_pem,
+                    client_cert_pem,
+                    client_key_pem,
+                    server_name,
+                    channel_binding,
+                    connect_timeout,
+                    application_name,
+                    session_gucs,
+                    keepalives,
+                    keepalives_idle,
+                    keepalives_interval,
+                    keepalives_count,
+                    cloud_sql_instance,
+                    cloud_sql_ip_type,
+                    alloydb_instance_uri,
+                    alloydb_ip_type,
+                    enable_iam_auth,
+                    cloud_auth_options,
+                    iam_auth_options,
+                    pooler_mode,
+                    protocol_level_pooler_cache,
+                    statement_cache_size,
+                    min_size,
+                    max_size,
+                    acquire_timeout,
+                    reset_timeout,
+                    close_timeout,
+                )?;
+                self.pool
+                    .validate_configuration(&config, &options)
+                    .map_err(|e| postgres_error_to_py(py, e))
+            }
+
+            #[getter]
+            pub fn closed(&self) -> bool {
+                self.pool.is_closed()
+            }
+
+            fn __repr__(&self) -> String {
+                let cfg = self.pool.config();
+                let opts = self.pool.options();
+                format!(
+                    "{}(host={:?}, port={}, database={:?}, user={:?}, max_size={}, closed={})",
+                    $repr_name,
+                    cfg.host,
+                    cfg.port,
+                    cfg.database,
+                    cfg.user,
+                    opts.max_size,
+                    self.pool.is_closed()
+                )
+            }
+
+            $($extra)*
         }
-        Ok(AsyncPostgresCursor::from_pool(Arc::clone(&self.pool)))
-    }
-
-    /// Run one statement asynchronously and return its rows and column names.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, list_names = false),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, json_decode_mode='decode', timeout=None, list_names=False)"
-    )]
-    pub fn fetch_rows<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        json_decode_mode: Option<&str>,
-        timeout: Option<&Bound<'py, PyAny>>,
-        list_names: bool,
-    ) -> PyResult<Py<PyAny>> {
-        let builder = crate::cursor::rows_builder_with_options(json_decode_mode, list_names)?;
-        crate::cursor::spawn_pool_single_call(
-            py,
-            Arc::clone(self.pool()),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            builder,
-        )
-    }
-
-    /// Encode all rows as a JSON response.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
-    )]
-    pub fn fetch_json_bytes<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        status: i64,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::cursor::spawn_single_call(
-            py,
-            crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::WireFetch::Json.with_status(status)?,
-        )
-    }
-
-    /// Encode all rows as a MessagePack response.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
-    )]
-    pub fn fetch_msgpack_bytes<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        status: i64,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::cursor::spawn_single_call(
-            py,
-            crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::WireFetch::MsgPack.with_status(status)?,
-        )
-    }
-
-    /// Return a single JSON value as a response, or None for no rows.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
-    )]
-    pub fn fetch_raw_json_value<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        status: i64,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::cursor::spawn_single_call(
-            py,
-            crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::WireFetch::RawJson.with_status(status)?,
-        )
-    }
-
-    /// Hydrate the result into instances of the requested msgspec struct.
-    #[pyo3(
-        signature = (sql, params, schema_type, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, return_raw_on_mismatch = false),
-        text_signature = "($self, sql, params, schema_type, *, parameter_oids=None, json_decode_mode='decode', timeout=None, return_raw_on_mismatch=False)"
-    )]
-    pub fn fetch_structs<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        schema_type: &Bound<'_, PyAny>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        json_decode_mode: Option<&str>,
-        timeout: Option<&Bound<'py, PyAny>>,
-        return_raw_on_mismatch: bool,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::cursor::spawn_single_call(
-            py,
-            crate::cursor::CursorSource::Pool(Arc::clone(self.pool())),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::struct_builder(schema_type, json_decode_mode, return_raw_on_mismatch)?,
-        )
-    }
-
-    /// Run one statement asynchronously and return one dictionary per row.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
-    )]
-    pub fn fetch_dicts<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        crate::cursor::spawn_pool_single_call(
-            py,
-            Arc::clone(self.pool()),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::row_dicts,
-        )
-    }
-
-    /// Run one statement asynchronously and return the first column of the first row.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
-    )]
-    pub fn fetch_value<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        crate::cursor::spawn_pool_single_call(
-            py,
-            Arc::clone(self.pool()),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::first_value,
-        )
-    }
-
-    /// Run one statement asynchronously and return its row count and no last row id.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
-    )]
-    pub fn execute_dml<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        crate::cursor::spawn_pool_single_call(
-            py,
-            Arc::clone(self.pool()),
-            "cannot run a statement on a closed pool",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::dml_outcome,
-        )
-    }
-
-    /// Drain and close the connection pool asynchronously under configured `close_timeout`.
-    pub fn close(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let pool = Arc::clone(&self.pool);
-        let deadline = pool.options().close_timeout;
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { pool.close(deadline).await },
-            |py, ()| Ok(py.None()),
-            postgres_error_to_py,
-            POSTGRES_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    /// Compare candidate connection and preparation policy options against this pool without I/O.
-    #[pyo3(signature = (
-        *,
-        user,
-        database,
-        host = "localhost",
-        port = 5432,
-        password = None,
-        unix_socket = None,
-        sslmode = "verify-full",
-        tls_profile = "compatible",
-        ca_pem = None,
-        client_cert_pem = None,
-        client_key_pem = None,
-        server_name = None,
-        channel_binding = "prefer",
-        connect_timeout = 10.0,
-        application_name = "vertebra",
-        session_gucs = None,
-        keepalives = true,
-        keepalives_idle = None,
-        keepalives_interval = None,
-        keepalives_count = None,
-        cloud_sql_instance = None,
-        cloud_sql_ip_type = "PRIVATE",
-        alloydb_instance_uri = None,
-        alloydb_ip_type = "PRIVATE",
-        enable_iam_auth = false,
-        cloud_auth_options = None,
-        iam_auth_options = None,
-        pooler_mode = "direct",
-        protocol_level_pooler_cache = false,
-        statement_cache_size = 256,
-        min_size = 1,
-        max_size = 10,
-        acquire_timeout = 30.0,
-        reset_timeout = 10.0,
-        close_timeout = 30.0
-    ))]
-    pub fn validate_configuration(
-        &self,
-        py: Python<'_>,
-        user: String,
-        database: String,
-        host: &str,
-        #[pyo3(from_py_with = extract_strict_i64)] port: i64,
-        password: Option<String>,
-        unix_socket: Option<String>,
-        sslmode: &str,
-        tls_profile: &str,
-        ca_pem: Option<Vec<u8>>,
-        client_cert_pem: Option<Vec<u8>>,
-        client_key_pem: Option<Vec<u8>>,
-        server_name: Option<String>,
-        channel_binding: &str,
-        #[pyo3(from_py_with = extract_strict_f64)] connect_timeout: f64,
-        application_name: &str,
-        #[pyo3(from_py_with = extract_session_gucs)] session_gucs: Option<HashMap<String, String>>,
-        keepalives: bool,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_idle: Option<i64>,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_interval: Option<i64>,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_count: Option<i64>,
-        cloud_sql_instance: Option<String>,
-        cloud_sql_ip_type: &str,
-        alloydb_instance_uri: Option<String>,
-        alloydb_ip_type: &str,
-        enable_iam_auth: bool,
-        #[pyo3(from_py_with = extract_cloud_auth_options)] cloud_auth_options: Option<
-            HashMap<String, String>,
-        >,
-        #[pyo3(from_py_with = extract_iam_auth_options)] iam_auth_options: Option<
-            HashMap<String, String>,
-        >,
-        pooler_mode: &str,
-        protocol_level_pooler_cache: bool,
-        #[pyo3(from_py_with = extract_strict_i64)] statement_cache_size: i64,
-        #[pyo3(from_py_with = extract_strict_i64)] min_size: i64,
-        #[pyo3(from_py_with = extract_strict_i64)] max_size: i64,
-        #[pyo3(from_py_with = extract_strict_f64)] acquire_timeout: f64,
-        #[pyo3(from_py_with = extract_strict_f64)] reset_timeout: f64,
-        #[pyo3(from_py_with = extract_strict_f64)] close_timeout: f64,
-    ) -> PyResult<()> {
-        let (config, options) = build_validated_pool_config_and_options(
-            py,
-            user,
-            database,
-            host,
-            port,
-            password,
-            unix_socket,
-            sslmode,
-            tls_profile,
-            ca_pem,
-            client_cert_pem,
-            client_key_pem,
-            server_name,
-            channel_binding,
-            connect_timeout,
-            application_name,
-            session_gucs,
-            keepalives,
-            keepalives_idle,
-            keepalives_interval,
-            keepalives_count,
-            cloud_sql_instance,
-            cloud_sql_ip_type,
-            alloydb_instance_uri,
-            alloydb_ip_type,
-            enable_iam_auth,
-            cloud_auth_options,
-            iam_auth_options,
-            pooler_mode,
-            protocol_level_pooler_cache,
-            statement_cache_size,
-            min_size,
-            max_size,
-            acquire_timeout,
-            reset_timeout,
-            close_timeout,
-        )?;
-        self.pool
-            .validate_configuration(&config, &options)
-            .map_err(|e| postgres_error_to_py(py, e))
-    }
-
-    #[getter]
-    pub fn closed(&self) -> bool {
-        self.pool.is_closed()
-    }
-
-    fn __repr__(&self) -> String {
-        let cfg = self.pool.config();
-        let opts = self.pool.options();
-        format!(
-            "AsyncPostgresPool(host={:?}, port={}, database={:?}, user={:?}, max_size={}, closed={})",
-            cfg.host,
-            cfg.port,
-            cfg.database,
-            cfg.user,
-            opts.max_size,
-            self.pool.is_closed()
-        )
-    }
+    };
 }
+
+impl_pg_pool_pymethods!(
+    SyncPostgresPool,
+    repr = "SyncPostgresPool",
+    cursor = SyncPostgresCursor,
+    rows_call = crate::cursor::run_single_call,
+    wire_call = crate::cursor::run_single_call,
+    wire_ret = Py<PyAny>,
+    {
+        /// Acquire a pooled physical session lease, returning a connected `SyncPostgresClient`.
+        pub fn acquire(&self, py: Python<'_>) -> PyResult<SyncPostgresClient> {
+            let pool = Arc::clone(&self.pool);
+            let lease = py
+                .detach(move || block_on_db(async move { pool.acquire().await }))
+                .map_err(|e| postgres_error_to_py(py, e))?;
+            Ok(SyncPostgresClient::from_session(Arc::new(
+                SessionHandle::from_pooled(lease),
+            )))
+        }
+
+        /// Drain and close the connection pool under configured `close_timeout`.
+        pub fn close(&self, py: Python<'_>) -> PyResult<()> {
+            let pool = Arc::clone(&self.pool);
+            let deadline = pool.options().close_timeout;
+            py.detach(move || block_on_db(async move { pool.close(deadline).await }))
+                .map_err(|e| postgres_error_to_py(py, e))
+        }
+    }
+);
+
+impl_pg_pool_pymethods!(
+    AsyncPostgresPool,
+    repr = "AsyncPostgresPool",
+    cursor = AsyncPostgresCursor,
+    rows_call = crate::cursor::spawn_pool_single_call,
+    wire_call = crate::cursor::spawn_single_call,
+    wire_ret = Bound<'py, TaskAwaitable>,
+    {
+        /// Acquire a pooled physical session lease asynchronously, recovering the lease safely on cancelled `Future`s.
+        pub fn acquire(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            let pool = Arc::clone(&self.pool);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { pool.acquire().await.map(ArmedPooledLease::new) },
+                |py, mut armed| {
+                    let lease = armed.take();
+                    let client = AsyncPostgresClient::from_session(Arc::new(
+                        SessionHandle::from_pooled(lease),
+                    ));
+                    Ok(Py::new(py, client)?.into_any())
+                },
+                postgres_error_to_py,
+                POSTGRES_COMPLETION_DRAINER_ATTR,
+            )
+        }
+
+        /// Drain and close the connection pool asynchronously under configured `close_timeout`.
+        pub fn close(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            let pool = Arc::clone(&self.pool);
+            let deadline = pool.options().close_timeout;
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { pool.close(deadline).await },
+                |py, ()| Ok(py.None()),
+                postgres_error_to_py,
+                POSTGRES_COMPLETION_DRAINER_ATTR,
+            )
+        }
+    }
+);
 
 /// Register `SyncPostgresPool` and `AsyncPostgresPool` on the `vertebra.db.adapters.postgres._native` module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

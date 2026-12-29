@@ -1,3 +1,4 @@
+import { isPlainObject } from "../internal/http";
 import {
   fnv1aFieldId,
   LiveStateClient,
@@ -45,12 +46,8 @@ const SNAKE_FIELD_ID_TO_CAMEL = new Map<number, number>(
 
 const PENDING_INTERRUPTS_FIELD_ID = fnv1aFieldId("pendingInterrupts");
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function normalizePendingInterrupt(entry: unknown): unknown {
-  if (!isPlainRecord(entry)) return entry;
+  if (!isPlainObject(entry)) return entry;
   if (
     "interruptId" in entry &&
     "nodeName" in entry &&
@@ -69,11 +66,11 @@ function normalizePendingInterrupt(entry: unknown): unknown {
   const nodeName =
     typeof entry.nodeName === "string" ? entry.nodeName : typeof entry.node_name === "string" ? entry.node_name : "";
   const message = typeof entry.message === "string" ? entry.message : "";
-  const payload = isPlainRecord(entry.payload) ? entry.payload : {};
+  const payload = isPlainObject(entry.payload) ? entry.payload : {};
   let responseSchema: Record<string, unknown> | null = null;
-  if (isPlainRecord(entry.responseSchema)) {
+  if (isPlainObject(entry.responseSchema)) {
     responseSchema = entry.responseSchema;
-  } else if (isPlainRecord(entry.response_schema)) {
+  } else if (isPlainObject(entry.response_schema)) {
     responseSchema = entry.response_schema;
   }
   return {
@@ -109,7 +106,7 @@ function normalizeWorkflowDelta(delta: StateDeltaMessage): StateDeltaMessage {
     delta.opcode === StateOpcode.SyncResponse ||
     (delta.opcode === StateOpcode.ObjectReplace && delta.fieldId === undefined)
   ) {
-    if (!isPlainRecord(delta.value)) return delta;
+    if (!isPlainObject(delta.value)) return delta;
     return { ...delta, value: normalizeRecordPayload(delta.value) };
   }
   if (

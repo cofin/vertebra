@@ -34,6 +34,46 @@ const CODE_NAMES: [&str; 17] = [
 
 pub use crate::install_rustls_provider;
 
+/// Error returned while constructing a strict TLS client configuration for Google Cloud APIs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrictTlsConfigError {
+    InvalidCaPem(String),
+    Profile(String),
+}
+
+/// Build a `TlsProfile::Strict` `rustls::ClientConfig` trusting webpki roots plus optional custom CA PEM certificates.
+pub fn build_strict_tls_config(
+    ca_pem: Option<&[u8]>,
+) -> Result<rustls::ClientConfig, StrictTlsConfigError> {
+    install_rustls_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    if let Some(pem) = ca_pem {
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut std::io::BufReader::new(pem))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| StrictTlsConfigError::InvalidCaPem(e.to_string()))?;
+        if certs.is_empty() {
+            return Err(StrictTlsConfigError::InvalidCaPem(
+                "no PEM certificate blocks found".to_owned(),
+            ));
+        }
+        let (added, _) = roots.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(StrictTlsConfigError::InvalidCaPem(
+                "no valid X.509 certificates found".to_owned(),
+            ));
+        }
+    }
+    let provider = std::sync::Arc::new(vertebra_core::TlsProfile::Strict.crypto_provider());
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(vertebra_core::TlsProfile::Strict.protocol_versions())
+        .map_err(|e| StrictTlsConfigError::Profile(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tls_config)
+}
+
 /// Return the canonical uppercase gRPC status name for `code` (`0..=16`), or `"UNKNOWN"`.
 pub fn code_name(code: i32) -> &'static str {
     if (0..=16).contains(&code) {

@@ -16,10 +16,6 @@ pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const STATUS_NORMAL: u8 = 0x00;
 /// End-of-message bit.
 pub const STATUS_EOM: u8 = 0x01;
-/// Attention acknowledgement bit.
-pub const STATUS_ATTNACK: u8 = 0x02;
-/// Event notification bit.
-pub const STATUS_EVENT: u8 = 0x04;
 
 /// TDS 5.0 packet types carried in byte 0 of the 8-byte header.
 #[repr(u8)]

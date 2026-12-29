@@ -1,6 +1,9 @@
 """Build and verify standalone companion and optional extension wheel isolation."""
 
 import argparse
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -11,6 +14,10 @@ import msgspec
 
 from tools.scripts._wheel_verify import (
     build_dist,
+    crate_dir_for_package,
+    extension_binary_prefix,
+    extension_module_name,
+    extension_stub_entry,
     verify_core_wheel_excludes,
     verify_extension_wheel_contents,
     verify_isolated_wheel_pair,
@@ -19,6 +26,8 @@ from tools.scripts._wheel_verify import (
     verify_slim_core_wheel,
     verify_standalone_extension_wheel,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 CompanionPackage = Literal["storage", "bigquery", "databricks", "db2", "spanner", "bundler", "oracle", "postgres"]
 StandalonePackage = Literal["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey", "mongodb", "sybase"]
@@ -70,6 +79,8 @@ __all__ = (
     "StandaloneWheelSpec",
     "WheelPackage",
     "main",
+    "run_core_cli_smoke",
+    "run_vtb_smoke",
     "verify_companion_package",
     "verify_companion_sdist_contents",
     "verify_companion_wheel_contents",
@@ -114,15 +125,74 @@ class StandaloneWheelSpec(msgspec.Struct, frozen=True, gc=False):
 
 _POSTGRES_CLASSES_LITERAL = ", ".join(repr(name) for name in POSTGRES_EXPORTED_CLASSES)
 
+
+def _companion_paths(package: CompanionPackage) -> tuple[str, str, str, str]:
+    """Derive ``(crate_dir, module_name, stub_entry, binary_prefix)`` from crate manifests."""
+    crate_name = crate_dir_for_package(package)
+    crate_dir = f"src/rs/{crate_name}"
+    module_name = extension_module_name(_REPO_ROOT / crate_dir / "Cargo.toml")
+    return (
+        crate_dir,
+        module_name,
+        extension_stub_entry(module_name),
+        extension_binary_prefix(module_name),
+    )
+
+
+def _companion_spec(
+    package: CompanionPackage,
+    *,
+    core_sentinel: str,
+    exports: tuple[str, ...],
+    leaked_core_attr: str,
+    preinstall_probe: str,
+    postinstall_probe: str,
+    python_owner: Literal["core", "server"] = "core",
+    forbidden_native_libs: tuple[str, ...] = (),
+    required_entries: tuple[str, ...] = (),
+) -> CompanionWheelSpec:
+    """Build a ``CompanionWheelSpec`` whose paths and module name come from ``pyproject.toml``."""
+    crate_dir, module_name, stub_entry, binary_prefix = _companion_paths(package)
+    return CompanionWheelSpec(
+        package=package,
+        crate_dir=crate_dir,
+        module_name=module_name,
+        stub_entry=stub_entry,
+        binary_prefix=binary_prefix,
+        core_sentinel=core_sentinel,
+        install_target=f"vertebra-core[{package}]",
+        exports=exports,
+        leaked_core_attr=leaked_core_attr,
+        preinstall_probe=preinstall_probe,
+        postinstall_probe=postinstall_probe,
+        python_owner=python_owner,
+        forbidden_native_libs=forbidden_native_libs,
+        required_entries=required_entries,
+    )
+
+
+def _standalone_spec(
+    package: StandalonePackage,
+    *,
+    forbid_python_files: bool = False,
+) -> StandaloneWheelSpec:
+    """Build a ``StandaloneWheelSpec`` whose paths come from ``pyproject.toml``."""
+    crate_name = crate_dir_for_package(package)
+    crate_dir = f"src/rs/{crate_name}"
+    module_name = extension_module_name(_REPO_ROOT / crate_dir / "Cargo.toml")
+    return StandaloneWheelSpec(
+        package=package,
+        crate_dir=crate_dir,
+        wheel_glob=f"vertebra_{package}-*.whl",
+        extension_prefix=extension_binary_prefix(module_name),
+        forbid_python_files=forbid_python_files,
+    )
+
+
 COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
-    "storage": CompanionWheelSpec(
-        package="storage",
-        crate_dir="src/rs/vertebra-storage",
-        module_name="vertebra.storage._native",
-        stub_entry="vertebra/storage/_native.pyi",
-        binary_prefix="vertebra/storage/_native",
+    "storage": _companion_spec(
+        "storage",
         core_sentinel="vertebra/storage/_sync.py",
-        install_target="vertebra-core[storage]",
         exports=("SyncObjectStore", "AsyncObjectStore", "FREE_THREADED", "GIL_USED"),
         leaked_core_attr="SyncObjectStore",
         preinstall_probe=(
@@ -137,14 +207,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         ),
         postinstall_probe="assert mod.SyncObjectStore('memory://').scheme == 'memory'\n",
     ),
-    "bigquery": CompanionWheelSpec(
-        package="bigquery",
-        crate_dir="src/rs/vertebra-bigquery",
-        module_name="vertebra.db.adapters.bigquery._native",
-        stub_entry="vertebra/db/adapters/bigquery/_native.pyi",
-        binary_prefix="vertebra/db/adapters/bigquery/_native",
+    "bigquery": _companion_spec(
+        "bigquery",
         core_sentinel="vertebra/db/adapters/bigquery/driver.py",
-        install_target="vertebra-core[bigquery]",
         exports=("SyncBigQueryClient", "AsyncBigQueryClient", "FREE_THREADED", "GIL_USED"),
         leaked_core_attr="SyncBigQueryClient",
         preinstall_probe=(
@@ -160,14 +225,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         ),
         postinstall_probe="assert hasattr(mod, 'SyncBigQueryClient') and hasattr(mod, 'AsyncBigQueryClient')\n",
     ),
-    "databricks": CompanionWheelSpec(
-        package="databricks",
-        crate_dir="src/rs/vertebra-databricks",
-        module_name="vertebra.db.adapters.databricks._native",
-        stub_entry="vertebra/db/adapters/databricks/_native.pyi",
-        binary_prefix="vertebra/db/adapters/databricks/_native",
+    "databricks": _companion_spec(
+        "databricks",
         core_sentinel="vertebra/db/adapters/databricks/driver.py",
-        install_target="vertebra-core[databricks]",
         exports=(
             "SyncDatabricksClient",
             "AsyncDatabricksClient",
@@ -199,14 +259,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
             "assert mod.GIL_USED is False\n"
         ),
     ),
-    "db2": CompanionWheelSpec(
-        package="db2",
-        crate_dir="src/rs/vertebra-db2",
-        module_name="vertebra.db.adapters.db2._native",
-        stub_entry="vertebra/db/adapters/db2/_native.pyi",
-        binary_prefix="vertebra/db/adapters/db2/_native",
+    "db2": _companion_spec(
+        "db2",
         core_sentinel="vertebra/db/adapters/db2/driver.py",
-        install_target="vertebra-core[db2]",
         exports=(
             "SyncDB2Client",
             "AsyncDB2Client",
@@ -261,14 +316,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
             "assert sync_pool.closed is True\n"
         ),
     ),
-    "spanner": CompanionWheelSpec(
-        package="spanner",
-        crate_dir="src/rs/vertebra-spanner",
-        module_name="vertebra.db.adapters.spanner._native",
-        stub_entry="vertebra/db/adapters/spanner/_native.pyi",
-        binary_prefix="vertebra/db/adapters/spanner/_native",
+    "spanner": _companion_spec(
+        "spanner",
         core_sentinel="vertebra/db/adapters/spanner/driver.py",
-        install_target="vertebra-core[spanner]",
         exports=("SyncSpannerClient", "AsyncSpannerClient", "FREE_THREADED", "GIL_USED"),
         leaked_core_attr="SyncSpannerClient",
         preinstall_probe=(
@@ -284,14 +334,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         ),
         postinstall_probe="assert hasattr(mod, 'SyncSpannerClient') and hasattr(mod, 'AsyncSpannerClient')\n",
     ),
-    "bundler": CompanionWheelSpec(
-        package="bundler",
-        crate_dir="src/rs/vertebra-bundler",
-        module_name="vertebra.build._native",
-        stub_entry="vertebra/build/_native.pyi",
-        binary_prefix="vertebra/build/_native",
+    "bundler": _companion_spec(
+        "bundler",
         core_sentinel="vertebra/build/_orchestrator.py",
-        install_target="vertebra-core[bundler]",
         exports=("Bundler", "BundleConfig", "FREE_THREADED", "GIL_USED", "minify_css"),
         leaked_core_attr="Bundler",
         python_owner="server",
@@ -307,14 +352,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         ),
         postinstall_probe="assert 'body{color:red;}' in mod.minify_css('body { color: red; }')\n",
     ),
-    "oracle": CompanionWheelSpec(
-        package="oracle",
-        crate_dir="src/rs/vertebra-oracle",
-        module_name="vertebra.db.adapters.oracle._native",
-        stub_entry="vertebra/db/adapters/oracle/_native.pyi",
-        binary_prefix="vertebra/db/adapters/oracle/_native",
+    "oracle": _companion_spec(
+        "oracle",
         core_sentinel="vertebra/db/adapters/oracle/driver.py",
-        install_target="vertebra-core[oracle]",
         exports=(
             "SyncOracleClient",
             "AsyncOracleClient",
@@ -384,14 +424,9 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
             "assert async_pool.closed is False\n"
         ),
     ),
-    "postgres": CompanionWheelSpec(
-        package="postgres",
-        crate_dir="src/rs/vertebra-postgres",
-        module_name="vertebra.db.adapters.postgres._native",
-        stub_entry="vertebra/db/adapters/postgres/_native.pyi",
-        binary_prefix="vertebra/db/adapters/postgres/_native",
+    "postgres": _companion_spec(
+        "postgres",
         core_sentinel="vertebra/db/adapters/postgres/driver.py",
-        install_target="vertebra-core[postgres]",
         exports=POSTGRES_EXPORTED_CLASSES,
         leaked_core_attr="SyncPostgresClient",
         forbidden_native_libs=("libpq", "libecpg"),
@@ -489,62 +524,14 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
 }
 
 STANDALONE_SPECS: dict[StandalonePackage, StandaloneWheelSpec] = {
-    "sqlite": StandaloneWheelSpec(
-        package="sqlite",
-        crate_dir="src/rs/vertebra-sqlite",
-        wheel_glob="vertebra_sqlite-*.whl",
-        extension_prefix="vertebra/db/adapters/sqlite/_native",
-        forbid_python_files=False,
-    ),
-    "duckdb": StandaloneWheelSpec(
-        package="duckdb",
-        crate_dir="src/rs/vertebra-duckdb",
-        wheel_glob="vertebra_duckdb-*.whl",
-        extension_prefix="vertebra/db/adapters/duckdb/_native",
-        forbid_python_files=False,
-    ),
-    "mysql": StandaloneWheelSpec(
-        package="mysql",
-        crate_dir="src/rs/vertebra-mysql",
-        wheel_glob="vertebra_mysql-*.whl",
-        extension_prefix="vertebra/db/adapters/mysql/_native",
-        forbid_python_files=True,
-    ),
-    "mssql": StandaloneWheelSpec(
-        package="mssql",
-        crate_dir="src/rs/vertebra-mssql",
-        wheel_glob="vertebra_mssql-*.whl",
-        extension_prefix="vertebra/db/adapters/mssql/_native",
-        forbid_python_files=True,
-    ),
-    "redis": StandaloneWheelSpec(
-        package="redis",
-        crate_dir="src/rs/vertebra-redis",
-        wheel_glob="vertebra_redis-*.whl",
-        extension_prefix="vertebra/db/adapters/redis/_native",
-        forbid_python_files=True,
-    ),
-    "valkey": StandaloneWheelSpec(
-        package="valkey",
-        crate_dir="src/rs/vertebra-valkey",
-        wheel_glob="vertebra_valkey-*.whl",
-        extension_prefix="vertebra/db/adapters/valkey/_native",
-        forbid_python_files=True,
-    ),
-    "mongodb": StandaloneWheelSpec(
-        package="mongodb",
-        crate_dir="src/rs/vertebra-mongodb",
-        wheel_glob="vertebra_mongodb-*.whl",
-        extension_prefix="vertebra/db/adapters/mongodb/_native",
-        forbid_python_files=True,
-    ),
-    "sybase": StandaloneWheelSpec(
-        package="sybase",
-        crate_dir="src/rs/vertebra-sybase",
-        wheel_glob="vertebra_sybase-*.whl",
-        extension_prefix="vertebra/db/adapters/sybase/_native",
-        forbid_python_files=True,
-    ),
+    "sqlite": _standalone_spec("sqlite", forbid_python_files=False),
+    "duckdb": _standalone_spec("duckdb", forbid_python_files=False),
+    "mysql": _standalone_spec("mysql", forbid_python_files=True),
+    "mssql": _standalone_spec("mssql", forbid_python_files=True),
+    "redis": _standalone_spec("redis", forbid_python_files=True),
+    "valkey": _standalone_spec("valkey", forbid_python_files=True),
+    "mongodb": _standalone_spec("mongodb", forbid_python_files=True),
+    "sybase": _standalone_spec("sybase", forbid_python_files=True),
 }
 
 
@@ -648,23 +635,88 @@ def verify_isolated_venv_contract(
     )
 
 
+def _venv_scripts_dir(venv_dir: Path) -> Path:
+    return venv_dir / ("Scripts" if os.name == "nt" else "bin")
+
+
+def _require_uv() -> str:
+    uv_bin = shutil.which("uv")
+    if uv_bin is None:
+        msg = "`uv` executable not found on PATH for isolated wheel smoke verification"
+        raise RuntimeError(msg)
+    return uv_bin
+
+
+def run_core_cli_smoke(core_wheel: Path) -> None:
+    """Verify installing ``vertebra-core`` alone leaves ``vtb --help`` failing loudly."""
+    uv_bin = _require_uv()
+    with tempfile.TemporaryDirectory(prefix="vtb-core-cli-smoke-") as tmp:
+        venv_dir = Path(tmp) / "venv"
+        subprocess.run([uv_bin, "venv", "--python", sys.executable, str(venv_dir)], check=True)
+        scripts_dir = _venv_scripts_dir(venv_dir)
+        py_bin = scripts_dir / ("python.exe" if os.name == "nt" else "python")
+        vtb_bin = scripts_dir / ("vtb.exe" if os.name == "nt" else "vtb")
+        subprocess.run([uv_bin, "pip", "install", "--python", str(py_bin), str(core_wheel)], check=True)
+        probe = subprocess.run([str(vtb_bin), "--help"], capture_output=True, text=True, check=False)
+        if probe.returncode == 0:
+            msg = "Expected `vtb --help` to fail when vertebra-server is not installed"
+            raise RuntimeError(msg)
+
+
+def run_vtb_smoke(repo_root: Path, core_wheel: Path, server_wheel: Path) -> None:
+    """Install core and server wheels in an isolated venv and run ``smoke_vtb_run.py``."""
+    uv_bin = _require_uv()
+    with tempfile.TemporaryDirectory(prefix="vtb-server-smoke-") as tmp:
+        tmp_root = Path(tmp)
+        venv_dir = tmp_root / "venv"
+        workdir = tmp_root / "app"
+        subprocess.run([uv_bin, "venv", "--python", sys.executable, str(venv_dir)], check=True)
+        scripts_dir = _venv_scripts_dir(venv_dir)
+        py_bin = scripts_dir / ("python.exe" if os.name == "nt" else "python")
+        vtb_bin = scripts_dir / ("vtb.exe" if os.name == "nt" else "vtb")
+        subprocess.run(
+            [uv_bin, "pip", "install", "--python", str(py_bin), str(core_wheel), str(server_wheel)],
+            cwd=repo_root,
+            check=True,
+        )
+        subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "tools" / "scripts" / "smoke_vtb_run.py"),
+                "--vtb",
+                str(vtb_bin),
+                "--workdir",
+                str(workdir),
+            ],
+            cwd=repo_root,
+            check=True,
+        )
+
+
 def verify_slim_core_package(
     *,
     repo_root: Path,
     core_wheel: Path | None = None,
     wheel_dir: Path | None = None,
+    smoke: bool = False,
 ) -> Path:
     """Build if needed and verify slim ``vertebra-core`` archive exclusions and dependencies."""
     if core_wheel is not None:
         verify_slim_core_wheel(core_wheel)
+        if smoke:
+            run_core_cli_smoke(core_wheel)
         return core_wheel
     resolved_core = _find_optional_archive(wheel_dir, "vertebra_core-*.whl")
     if resolved_core is not None:
         verify_slim_core_wheel(resolved_core)
+        if smoke:
+            run_core_cli_smoke(resolved_core)
         return resolved_core
     with tempfile.TemporaryDirectory(prefix="vtb-core-wheel-check-") as tmp:
         built_core = build_dist(repo_root, repo_root, Path(tmp) / "core", kind="wheel")
         verify_slim_core_wheel(built_core)
+        if smoke:
+            run_core_cli_smoke(built_core)
         return built_core
 
 
@@ -674,6 +726,7 @@ def verify_server_package(
     core_wheel: Path | None = None,
     server_wheel: Path | None = None,
     wheel_dir: Path | None = None,
+    smoke: bool = False,
 ) -> None:
     """Build if needed and verify ``vertebra-core`` and ``vertebra-server`` split, pin, and non-overlap."""
     with tempfile.TemporaryDirectory(prefix="vtb-server-wheel-check-") as tmp:
@@ -693,6 +746,8 @@ def verify_server_package(
 
         verify_slim_core_wheel(resolved_core)
         verify_server_wheel(resolved_server, resolved_core)
+        if smoke:
+            run_vtb_smoke(repo_root, resolved_core, resolved_server)
 
 
 def verify_companion_package(
@@ -812,17 +867,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Directory containing prebuilt companion sdist archives.",
     )
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help="Run isolated-venv CLI smoke checks for core or server packages.",
+    )
     args = parser.parse_args(argv)
 
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = _REPO_ROOT
     package: str = args.package
     if package == "core":
-        verify_slim_core_package(repo_root=repo_root, wheel_dir=args.wheel_dir)
+        verify_slim_core_package(repo_root=repo_root, wheel_dir=args.wheel_dir, smoke=args.smoke)
         sys.stdout.write("Verified slim vertebra-core wheel isolation.\n")
         return 0
 
     if package == "server":
-        verify_server_package(repo_root=repo_root, wheel_dir=args.wheel_dir)
+        verify_server_package(repo_root=repo_root, wheel_dir=args.wheel_dir, smoke=args.smoke)
         sys.stdout.write("Verified vertebra-core and vertebra-server wheel split and isolation.\n")
         return 0
 

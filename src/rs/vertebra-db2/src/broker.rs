@@ -141,24 +141,6 @@ fn db2_cell_to_scalar(cell: &Db2CellValue) -> Result<DbRpcScalar, Db2Error> {
     }
 }
 
-fn db2_error_class(kind: Db2ErrorKind) -> &'static str {
-    match kind {
-        Db2ErrorKind::Database => "DatabaseError",
-        Db2ErrorKind::Interface => "InterfaceError",
-        Db2ErrorKind::Data => "DataError",
-        Db2ErrorKind::NotFound => "NotFoundError",
-        Db2ErrorKind::Operational => "OperationalError",
-        Db2ErrorKind::ConnectionFailure => "ConnectionFailure",
-        Db2ErrorKind::PoolExhausted => "PoolExhaustedError",
-        Db2ErrorKind::QueryCancelled => "QueryCancelledError",
-        Db2ErrorKind::SerializationFailure => "SerializationFailure",
-        Db2ErrorKind::Integrity => "IntegrityError",
-        Db2ErrorKind::Internal => "InternalError",
-        Db2ErrorKind::Programming => "ProgrammingError",
-        Db2ErrorKind::NotSupported => "NotSupportedError",
-    }
-}
-
 fn db2_outcome_to_broker(outcome: Db2StatementOutcome) -> Result<BrokerExecOutcome, Db2Error> {
     if outcome.has_result_set {
         let cols = outcome.columns.into_iter().map(|c| c.name).collect();
@@ -466,7 +448,10 @@ impl BrokerDialect for Db2BrokerDialect {
     }
 
     fn classify_error(&self, err: &Self::Error) -> (&'static str, Option<String>) {
-        (db2_error_class(err.kind), err.sqlstate.clone())
+        (
+            err.kind.as_db_error_class().class_name(),
+            err.sqlstate.clone(),
+        )
     }
 }
 
@@ -549,25 +534,9 @@ impl Db2BrokerBackend {
 
     /// Return current lease table telemetry counters.
     pub fn lease_stats(&self) -> LeaseTableStats {
-        match self.lease_table.as_ref() {
-            Some(table) => table.stats(),
-            None => LeaseTableStats {
-                pool_size: 0,
-                max_overflow: 0,
-                active_leases: 0,
-                primary_in_use: 0,
-                overflow_in_use: 0,
-                waiting_threads: 0,
-                quarantined: 0,
-                total_acquired: 0,
-                total_released: 0,
-                total_expired: 0,
-                total_timeouts: 0,
-                total_reclaimed: 0,
-                total_quarantined: 0,
-                total_disposed: 0,
-            },
-        }
+        self.lease_table
+            .as_deref()
+            .map_or_else(LeaseTableStats::default, ShmLeaseTable::stats)
     }
 
     /// Return current statement cache telemetry counters, if enabled.
@@ -699,7 +668,7 @@ mod tests {
         sql: Option<&str>,
         savepoint: Option<&str>,
     ) -> Vec<u8> {
-        vertebra_db::dbrpc_test_codec::encode_request_frame(op, request_id, 0, 1, sql, savepoint)
+        vertebra_test_support::broker::encode_request_frame(op, request_id, 0, 1, sql, savepoint)
     }
 
     #[test]

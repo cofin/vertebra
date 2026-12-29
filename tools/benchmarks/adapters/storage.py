@@ -2,30 +2,26 @@
 
 import argparse
 import asyncio
-import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal
 
 import msgspec
 
 from tools.benchmarks.adapters.base import (
     ADAPTER_SCHEMA_VERSION,
-    DEFAULT_MAX_LATENCY_RATIO,
-    DEFAULT_MIN_THROUGHPUT_RATIO,
     AdapterBenchmarkCase,
     AdapterBenchmarkReport,
-    DriverMode,
     assert_free_threaded_gil_disabled,
-    compare_adapter_reports,
+    build_adapter_cli_parser,
     compute_adapter_case_stats,
-    format_capture,
-    parse_adapter_report_bytes,
     redact_target_uri,
+    run_compare_cli,
     sample_async,
     sample_sync,
+    write_capture_report,
 )
 from vertebra.storage import (
     AsyncObjectStore,
@@ -339,12 +335,7 @@ async def capture_storage_report(
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run CLI `capture` or `compare` commands for multicloud ObjectStore benchmarks."""
-    parser = argparse.ArgumentParser(description="Multicloud ObjectStore benchmark harness and threshold comparator.")
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    capture_cmd = subparsers.add_parser("capture", help="Run storage benchmark suite and emit JSON.")
+def _configure_capture(capture_cmd: argparse.ArgumentParser) -> None:
     capture_cmd.add_argument(
         "--backend",
         required=True,
@@ -356,42 +347,20 @@ def main(argv: list[str] | None = None) -> int:
     capture_cmd.add_argument("--region", default="us-east-1", help="Cloud region name.")
     capture_cmd.add_argument("--account", default="devstoreaccount1", help="Azure account or R2 account ID.")
     capture_cmd.add_argument("--namespace", default="bench", help="Memory or OCI namespace.")
-    capture_cmd.add_argument("--iterations", type=int, default=50, help="Measured iterations per workload.")
-    capture_cmd.add_argument("--warmup", type=int, default=5, help="Warmup iterations per workload.")
     capture_cmd.add_argument("--sizes", default="4kib,1mib", help="Comma-separated payload size labels (4kib,1mib).")
     capture_cmd.add_argument("--no-range", action="store_true", help="Skip range_read workload cases.")
-    capture_cmd.add_argument("--no-external", action="store_true", help="Skip optional external comparator libraries.")
-    capture_cmd.add_argument(
-        "--strict-free-threading",
-        action="store_true",
-        help="Fail if the Python GIL is active during execution.",
-    )
-    capture_cmd.add_argument("--output", type=Path, default=None, help="Optional output file path.")
 
-    compare_cmd = subparsers.add_parser("compare", help="Compare candidate and baseline schema_version=1 reports.")
-    compare_cmd.add_argument("--candidate", type=Path, required=True, help="Candidate JSON report path.")
-    compare_cmd.add_argument("--baseline", type=Path, required=True, help="Baseline JSON report path.")
-    compare_cmd.add_argument(
-        "--driver-mode",
-        choices=("async_native", "sync_blocking"),
-        default=None,
-        help="Optional driver_mode filter for stratified comparisons.",
-    )
-    compare_cmd.add_argument("--candidate-driver", default=None, help="Candidate driver label within report.")
-    compare_cmd.add_argument("--baseline-driver", default=None, help="Baseline driver label within report.")
-    compare_cmd.add_argument(
-        "--min-throughput-ratio",
-        type=float,
-        default=DEFAULT_MIN_THROUGHPUT_RATIO,
-        help="Minimum allowed candidate/baseline ops/sec ratio.",
-    )
-    compare_cmd.add_argument(
-        "--max-latency-ratio",
-        type=float,
-        default=DEFAULT_MAX_LATENCY_RATIO,
-        help="Maximum allowed candidate/baseline p99 latency ratio.",
-    )
 
+def main(argv: list[str] | None = None) -> int:
+    """Run CLI ``capture`` or ``compare`` commands for multicloud ObjectStore benchmarks."""
+    parser = build_adapter_cli_parser(
+        description="Multicloud ObjectStore benchmark harness and threshold comparator.",
+        capture_help="Run storage benchmark suite and emit JSON.",
+        compare_help="Compare candidate and baseline schema_version=1 reports.",
+        default_iterations=50,
+        default_warmup=5,
+        configure_capture=_configure_capture,
+    )
     args = parser.parse_args(argv)
     if args.command == "capture":
         sizes = tuple(part.strip() for part in args.sizes.split(",") if part.strip())
@@ -415,37 +384,8 @@ def main(argv: list[str] | None = None) -> int:
                 strict_free_threading=args.strict_free_threading,
             )
         )
-        encoded = format_capture(report)
-        if args.output is not None:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_bytes(encoded + b"\n")
-        else:
-            sys.stdout.write(encoded.decode("utf-8") + "\n")
-        return 0
-
-    candidate_report = parse_adapter_report_bytes(args.candidate.read_bytes())
-    baseline_report = parse_adapter_report_bytes(args.baseline.read_bytes())
-    driver_mode = cast("DriverMode | None", args.driver_mode)
-    outcomes = compare_adapter_reports(
-        candidate_report,
-        baseline_report,
-        candidate_driver=args.candidate_driver,
-        baseline_driver=args.baseline_driver,
-        driver_mode=driver_mode,
-        min_throughput_ratio=args.min_throughput_ratio,
-        max_latency_ratio=args.max_latency_ratio,
-    )
-    failures = [outcome for outcome in outcomes if not outcome.passed]
-    for outcome in outcomes:
-        status = "PASS" if outcome.passed else "FAIL"
-        line = (
-            f"[{status}] {outcome.case} ({outcome.candidate_driver} vs {outcome.baseline_driver}): "
-            f"throughput_ratio={outcome.throughput_ratio:.3f}, p99_ratio={outcome.p99_ratio:.3f}"
-        )
-        if outcome.reason:
-            line += f" ({outcome.reason})"
-        sys.stdout.write(line + "\n")
-    return 1 if failures else 0
+        return write_capture_report(report, args.output)
+    return run_compare_cli(args)
 
 
 def _build_payload(size_bytes: int) -> bytes:

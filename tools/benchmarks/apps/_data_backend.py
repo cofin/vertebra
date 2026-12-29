@@ -12,9 +12,9 @@ import random
 import sys
 import tempfile
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 from urllib.parse import parse_qs
 
 import msgspec
@@ -40,7 +40,17 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.redis.driver import AsyncRedisDriver
 
 __all__ = (
+    "BINARY_MEDIA_TYPE",
     "FORBIDDEN_STORAGE_BACKENDS",
+    "HEALTH_OK_PAYLOAD",
+    "HTML_MEDIA_TYPE",
+    "HTTP_STATUS_TEXT",
+    "JSON_MEDIA_TYPE",
+    "METHOD_NOT_ALLOWED_PAYLOAD",
+    "NOT_FOUND_PAYLOAD",
+    "OBJECT_ROUTE_PREFIX",
+    "PLAINTEXT_PAYLOAD",
+    "TEXT_MEDIA_TYPE",
     "VALID_DB_ADAPTERS",
     "VALID_DB_ADAPTER_FLAVORS",
     "VALID_DB_BACKENDS",
@@ -48,15 +58,24 @@ __all__ = (
     "AsyncDbItem",
     "AsyncDbRating",
     "AsyncDbResponse",
+    "BenchHttpResponse",
     "DataBackend",
     "DataBackendConfig",
+    "DataEndpointBundle",
     "FortuneRow",
     "HelloMessage",
+    "ResponseFactory",
     "WorldRow",
     "assert_free_threaded_runtime",
+    "build_http_headers",
+    "build_http_headers_map",
     "clamp_query_count",
+    "dispatch_http_async",
+    "dispatch_http_sync",
     "encode_json_hello",
     "get_default_backend",
+    "handle_object_async",
+    "handle_object_sync",
     "load_backend_config",
     "parse_async_db_params",
     "parse_query_count",
@@ -65,6 +84,27 @@ __all__ = (
 )
 
 WORLD_ROW_COUNT: Final[int] = 10_000
+JSON_MEDIA_TYPE: Final[str] = "application/json"
+TEXT_MEDIA_TYPE: Final[str] = "text/plain"
+HTML_MEDIA_TYPE: Final[str] = "text/html; charset=utf-8"
+BINARY_MEDIA_TYPE: Final[str] = "application/octet-stream"
+OBJECT_ROUTE_PREFIX: Final[str] = "/object/"
+PLAINTEXT_PAYLOAD: Final[bytes] = b"Hello, World!"
+NOT_FOUND_PAYLOAD: Final[bytes] = b"Not Found"
+METHOD_NOT_ALLOWED_PAYLOAD: Final[bytes] = b"Method Not Allowed"
+HEALTH_OK_PAYLOAD: Final[bytes] = b"ok"
+HTTP_STATUS_TEXT: Final[dict[int, str]] = {
+    200: "200 OK",
+    404: "404 Not Found",
+    405: "405 Method Not Allowed",
+}
+_MEDIA_TYPES: Final[tuple[str, ...]] = (
+    JSON_MEDIA_TYPE,
+    TEXT_MEDIA_TYPE,
+    HTML_MEDIA_TYPE,
+    BINARY_MEDIA_TYPE,
+)
+type ResponseFactory = Callable[[bytes, int, str], Any]
 FORBIDDEN_STORAGE_BACKENDS: Final[frozenset[str]] = frozenset({"minio"})
 VALID_CACHE_BACKENDS: Final[frozenset[str]] = frozenset({"memory", "redis"})
 VALID_DB_BACKENDS: Final[frozenset[str]] = frozenset({"memory", "sqlite", "postgres"})
@@ -128,6 +168,14 @@ class AsyncDbResponse(msgspec.Struct, frozen=True):
 
     items: list[AsyncDbItem]
     count: int
+
+
+class BenchHttpResponse(msgspec.Struct, frozen=True, gc=False):
+    """Protocol-neutral HTTP response returned by shared benchmark route handlers."""
+
+    status: int
+    media_type: str
+    body: bytes
 
 
 class DataBackendConfig(msgspec.Struct, frozen=True, gc=False):
@@ -796,6 +844,319 @@ class DataBackend:
         if redis_driver is not None:
             await redis_driver.close()
         self._close_stores()
+
+
+def build_http_headers(content_type: str, server_header: str = "") -> list[tuple[str, str]]:
+    """Build response header pairs with an optional ``Server`` header."""
+    headers: list[tuple[str, str]] = [("content-type", content_type)]
+    if server_header:
+        headers.append(("server", server_header))
+    return headers
+
+
+def build_http_headers_map(server_header: str = "") -> dict[str, list[tuple[str, str]]]:
+    """Precompute response header lists for all standard benchmark media types."""
+    return {media_type: build_http_headers(media_type, server_header) for media_type in _MEDIA_TYPES}
+
+
+def _object_not_found() -> BenchHttpResponse:
+    return BenchHttpResponse(status=404, media_type=TEXT_MEDIA_TYPE, body=NOT_FOUND_PAYLOAD)
+
+
+def _method_not_allowed() -> BenchHttpResponse:
+    return BenchHttpResponse(status=405, media_type=TEXT_MEDIA_TYPE, body=METHOD_NOT_ALLOWED_PAYLOAD)
+
+
+async def handle_object_async(
+    backend: "DataBackend",
+    key: str,
+    method: str,
+    read_body: Callable[[], Awaitable[bytes]],
+) -> BenchHttpResponse:
+    """Dispatch asynchronous ``GET``/``PUT /object/{key}`` requests."""
+    if not key:
+        return _object_not_found()
+    if method == "GET":
+        payload = await backend.get_object(key)
+        if payload is None:
+            return _object_not_found()
+        return BenchHttpResponse(status=200, media_type=BINARY_MEDIA_TYPE, body=payload)
+    if method == "PUT":
+        size = await backend.put_object(key, await read_body())
+        return BenchHttpResponse(
+            status=200, media_type=JSON_MEDIA_TYPE, body=encode_json_bytes({"key": key, "size": size})
+        )
+    return _method_not_allowed()
+
+
+def handle_object_sync(
+    backend: "DataBackend",
+    key: str,
+    method: str,
+    read_body: Callable[[], bytes],
+) -> BenchHttpResponse:
+    """Dispatch synchronous ``GET``/``PUT /object/{key}`` requests."""
+    if not key:
+        return _object_not_found()
+    if method == "GET":
+        payload = backend.get_object_sync(key)
+        if payload is None:
+            return _object_not_found()
+        return BenchHttpResponse(status=200, media_type=BINARY_MEDIA_TYPE, body=payload)
+    if method == "PUT":
+        size = backend.put_object_sync(key, read_body())
+        return BenchHttpResponse(
+            status=200, media_type=JSON_MEDIA_TYPE, body=encode_json_bytes({"key": key, "size": size})
+        )
+    return _method_not_allowed()
+
+
+async def dispatch_http_async(
+    backend: "DataBackend",
+    path: str,
+    method: str,
+    raw_query_string: bytes | bytearray | str,
+    read_body: Callable[[], Awaitable[bytes]],
+) -> BenchHttpResponse:
+    """Dispatch the 10 shared HTTP benchmark routes asynchronously."""
+    if path == "/json":
+        return BenchHttpResponse(status=200, media_type=JSON_MEDIA_TYPE, body=encode_json_hello())
+    if path == "/plaintext":
+        return BenchHttpResponse(status=200, media_type=TEXT_MEDIA_TYPE, body=PLAINTEXT_PAYLOAD)
+    if path == "/db":
+        return BenchHttpResponse(
+            status=200, media_type=JSON_MEDIA_TYPE, body=encode_json_bytes(await backend.get_world())
+        )
+    if path == "/queries":
+        rows = await backend.get_worlds(parse_query_count(raw_query_string, "queries"))
+        return BenchHttpResponse(status=200, media_type=JSON_MEDIA_TYPE, body=encode_json_bytes(rows))
+    if path == "/updates":
+        rows = await backend.update_worlds(parse_query_count(raw_query_string, "queries"))
+        return BenchHttpResponse(status=200, media_type=JSON_MEDIA_TYPE, body=encode_json_bytes(rows))
+    if path == "/cached-queries":
+        rows = await backend.get_cached_worlds(parse_query_count(raw_query_string, "count"))
+        return BenchHttpResponse(status=200, media_type=JSON_MEDIA_TYPE, body=encode_json_bytes(rows))
+    if path == "/fortunes":
+        return BenchHttpResponse(
+            status=200,
+            media_type=HTML_MEDIA_TYPE,
+            body=render_fortunes_html(await backend.get_fortunes()),
+        )
+    if path == "/async-db":
+        min_price, max_price, limit = parse_async_db_params(raw_query_string)
+        items = await backend.query_items(min_price, max_price, limit)
+        return BenchHttpResponse(
+            status=200,
+            media_type=JSON_MEDIA_TYPE,
+            body=encode_json_bytes(AsyncDbResponse(items=items, count=len(items))),
+        )
+    if path == "/health":
+        return BenchHttpResponse(status=200, media_type=TEXT_MEDIA_TYPE, body=HEALTH_OK_PAYLOAD)
+    if path.startswith(OBJECT_ROUTE_PREFIX):
+        return await handle_object_async(backend, path.removeprefix(OBJECT_ROUTE_PREFIX), method.upper(), read_body)
+    return _object_not_found()
+
+
+def dispatch_http_sync(
+    backend: "DataBackend",
+    path: str,
+    method: str,
+    raw_query_string: bytes | bytearray | str,
+    read_body: Callable[[], bytes],
+) -> BenchHttpResponse:
+    """Dispatch the 10 shared HTTP benchmark routes synchronously."""
+    if path == "/json":
+        return BenchHttpResponse(status=200, media_type=JSON_MEDIA_TYPE, body=encode_json_hello())
+    if path == "/plaintext":
+        return BenchHttpResponse(status=200, media_type=TEXT_MEDIA_TYPE, body=PLAINTEXT_PAYLOAD)
+    if path == "/db":
+        return BenchHttpResponse(
+            status=200, media_type=JSON_MEDIA_TYPE, body=encode_json_bytes(backend.get_world_sync())
+        )
+    if path == "/queries":
+        rows = backend.get_worlds_sync(parse_query_count(raw_query_string, "queries"))
+        return BenchHttpResponse(status=200, media_type=JSON_MEDIA_TYPE, body=encode_json_bytes(rows))
+    if path == "/updates":
+        rows = backend.update_worlds_sync(parse_query_count(raw_query_string, "queries"))
+        return BenchHttpResponse(status=200, media_type=JSON_MEDIA_TYPE, body=encode_json_bytes(rows))
+    if path == "/cached-queries":
+        rows = backend.get_cached_worlds_sync(parse_query_count(raw_query_string, "count"))
+        return BenchHttpResponse(status=200, media_type=JSON_MEDIA_TYPE, body=encode_json_bytes(rows))
+    if path == "/fortunes":
+        return BenchHttpResponse(
+            status=200,
+            media_type=HTML_MEDIA_TYPE,
+            body=render_fortunes_html(backend.get_fortunes_sync()),
+        )
+    if path == "/async-db":
+        min_price, max_price, limit = parse_async_db_params(raw_query_string)
+        items = backend.query_items_sync(min_price, max_price, limit)
+        return BenchHttpResponse(
+            status=200,
+            media_type=JSON_MEDIA_TYPE,
+            body=encode_json_bytes(AsyncDbResponse(items=items, count=len(items))),
+        )
+    if path == "/health":
+        return BenchHttpResponse(status=200, media_type=TEXT_MEDIA_TYPE, body=HEALTH_OK_PAYLOAD)
+    if path.startswith(OBJECT_ROUTE_PREFIX):
+        return handle_object_sync(backend, path.removeprefix(OBJECT_ROUTE_PREFIX), method.upper(), read_body)
+    return _object_not_found()
+
+
+class DataEndpointBundle:
+    """Shared async/sync route handler constructors across benchmark web frameworks."""
+
+    __slots__ = ("_backend", "_make_response")
+
+    def __init__(self, backend: "DataBackend", make_response: ResponseFactory) -> None:
+        self._backend = backend
+        self._make_response = make_response
+
+    def make_async_core(self) -> dict[str, Any]:
+        """Build independent async handler closures for signature-bound frameworks."""
+        backend = self._backend
+        resp = self._make_response
+
+        async def json_endpoint() -> Any:
+            return resp(encode_json_hello(), 200, JSON_MEDIA_TYPE)
+
+        async def plaintext_endpoint() -> Any:
+            return resp(PLAINTEXT_PAYLOAD, 200, TEXT_MEDIA_TYPE)
+
+        async def db_endpoint() -> Any:
+            return resp(encode_json_bytes(await backend.get_world()), 200, JSON_MEDIA_TYPE)
+
+        async def queries_endpoint(queries: str | None = None) -> Any:
+            return resp(encode_json_bytes(await backend.get_worlds(clamp_query_count(queries))), 200, JSON_MEDIA_TYPE)
+
+        async def updates_endpoint(queries: str | None = None) -> Any:
+            return resp(
+                encode_json_bytes(await backend.update_worlds(clamp_query_count(queries))), 200, JSON_MEDIA_TYPE
+            )
+
+        async def cached_queries_endpoint(count: str | None = None) -> Any:
+            return resp(
+                encode_json_bytes(await backend.get_cached_worlds(clamp_query_count(count))), 200, JSON_MEDIA_TYPE
+            )
+
+        async def fortunes_endpoint() -> Any:
+            return resp(render_fortunes_html(await backend.get_fortunes()), 200, HTML_MEDIA_TYPE)
+
+        async def async_db_endpoint(
+            min: str | None = None,
+            max: str | None = None,
+            min_price: str | None = None,
+            max_price: str | None = None,
+            limit: str | None = None,
+        ) -> Any:
+            resolved_min, resolved_max, resolved_limit = parse_async_db_params(
+                min_value=min,
+                max_value=max,
+                min_price=min_price,
+                max_price=max_price,
+                limit=limit,
+            )
+            items = await backend.query_items(resolved_min, resolved_max, resolved_limit)
+            return resp(encode_json_bytes(AsyncDbResponse(items=items, count=len(items))), 200, JSON_MEDIA_TYPE)
+
+        async def get_object_endpoint(key: str) -> Any:
+            payload = await backend.get_object(key)
+            if payload is None:
+                return resp(NOT_FOUND_PAYLOAD, 404, TEXT_MEDIA_TYPE)
+            return resp(payload, 200, BINARY_MEDIA_TYPE)
+
+        async def health_endpoint() -> Any:
+            return resp(HEALTH_OK_PAYLOAD, 200, TEXT_MEDIA_TYPE)
+
+        return {
+            "json": json_endpoint,
+            "plaintext": plaintext_endpoint,
+            "db": db_endpoint,
+            "queries": queries_endpoint,
+            "updates": updates_endpoint,
+            "cached": cached_queries_endpoint,
+            "fortunes": fortunes_endpoint,
+            "async_db": async_db_endpoint,
+            "get_object": get_object_endpoint,
+            "health": health_endpoint,
+        }
+
+    def make_sync_core(self) -> dict[str, Any]:
+        """Build independent sync handler closures for WSGI and native static routes."""
+        backend = self._backend
+        resp = self._make_response
+
+        def json_endpoint() -> Any:
+            return resp(encode_json_hello(), 200, JSON_MEDIA_TYPE)
+
+        def plaintext_endpoint() -> Any:
+            return resp(PLAINTEXT_PAYLOAD, 200, TEXT_MEDIA_TYPE)
+
+        def db_endpoint() -> Any:
+            return resp(encode_json_bytes(backend.get_world_sync()), 200, JSON_MEDIA_TYPE)
+
+        def queries_endpoint(queries: str | None = None) -> Any:
+            return resp(encode_json_bytes(backend.get_worlds_sync(clamp_query_count(queries))), 200, JSON_MEDIA_TYPE)
+
+        def updates_endpoint(queries: str | None = None) -> Any:
+            return resp(encode_json_bytes(backend.update_worlds_sync(clamp_query_count(queries))), 200, JSON_MEDIA_TYPE)
+
+        def cached_queries_endpoint(count: str | None = None) -> Any:
+            return resp(
+                encode_json_bytes(backend.get_cached_worlds_sync(clamp_query_count(count))), 200, JSON_MEDIA_TYPE
+            )
+
+        def fortunes_endpoint() -> Any:
+            return resp(render_fortunes_html(backend.get_fortunes_sync()), 200, HTML_MEDIA_TYPE)
+
+        def async_db_endpoint(
+            min: str | None = None,
+            max: str | None = None,
+            min_price: str | None = None,
+            max_price: str | None = None,
+            limit: str | None = None,
+        ) -> Any:
+            resolved_min, resolved_max, resolved_limit = parse_async_db_params(
+                min_value=min,
+                max_value=max,
+                min_price=min_price,
+                max_price=max_price,
+                limit=limit,
+            )
+            items = backend.query_items_sync(resolved_min, resolved_max, resolved_limit)
+            return resp(encode_json_bytes(AsyncDbResponse(items=items, count=len(items))), 200, JSON_MEDIA_TYPE)
+
+        def get_object_endpoint(key: str) -> Any:
+            payload = backend.get_object_sync(key)
+            if payload is None:
+                return resp(NOT_FOUND_PAYLOAD, 404, TEXT_MEDIA_TYPE)
+            return resp(payload, 200, BINARY_MEDIA_TYPE)
+
+        def health_endpoint() -> Any:
+            return resp(HEALTH_OK_PAYLOAD, 200, TEXT_MEDIA_TYPE)
+
+        return {
+            "json": json_endpoint,
+            "plaintext": plaintext_endpoint,
+            "db": db_endpoint,
+            "queries": queries_endpoint,
+            "updates": updates_endpoint,
+            "cached": cached_queries_endpoint,
+            "fortunes": fortunes_endpoint,
+            "async_db": async_db_endpoint,
+            "get_object": get_object_endpoint,
+            "health": health_endpoint,
+        }
+
+    async def put_payload_async(self, key: str, data: bytes) -> Any:
+        """Persist an object asynchronously and return a JSON response."""
+        size = await self._backend.put_object(key, data)
+        return self._make_response(encode_json_bytes({"key": key, "size": size}), 200, JSON_MEDIA_TYPE)
+
+    def put_payload_sync(self, key: str, data: bytes) -> Any:
+        """Persist an object synchronously and return a JSON response."""
+        size = self._backend.put_object_sync(key, data)
+        return self._make_response(encode_json_bytes({"key": key, "size": size}), 200, JSON_MEDIA_TYPE)
 
 
 _DEFAULT_BACKEND_LOCK = threading.Lock()

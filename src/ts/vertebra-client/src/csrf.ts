@@ -1,5 +1,5 @@
 import { abortReason, isRequestCompatibleSignal, raceWithAbort } from "./internal/abort";
-import { isSingleSlashRelative } from "./internal/url";
+import { isSingleSlashRelative, normalizeHttpOrigin, resolveCurrentLocationOrigin } from "./internal/url";
 
 /** Default CSRF cookie name matching Vertebra's server-side `CsrfConfig.cookie_name`. */
 export const DEFAULT_CSRF_COOKIE_NAME = "vtb_csrf";
@@ -141,42 +141,8 @@ function hasCredentials(url: URL): boolean {
   return url.username !== "" || url.password !== "";
 }
 
-function normalizeHttpOrigin(value: string, allowPath = false): string | null {
-  const trimmed = value.trim();
-  if (trimmed === "" || trimmed === "null") {
-    return null;
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return null;
-  }
-  if (!isHttpProtocol(parsed.protocol) || hasCredentials(parsed)) {
-    return null;
-  }
-  if (!allowPath && (parsed.pathname !== "/" || parsed.search !== "" || parsed.hash !== "")) {
-    return null;
-  }
-  return parsed.origin === "null" ? null : parsed.origin;
-}
-
 function resolveCurrentOrigin(currentOrigin?: string): string | null {
-  if (currentOrigin !== undefined) {
-    return normalizeHttpOrigin(currentOrigin);
-  }
-  if (typeof globalThis.location !== "object" || globalThis.location === null) {
-    return null;
-  }
-  const locationOrigin = globalThis.location.origin;
-  if (typeof locationOrigin === "string" && locationOrigin !== "" && locationOrigin !== "null") {
-    return normalizeHttpOrigin(locationOrigin);
-  }
-  const locationHref = globalThis.location.href;
-  if (typeof locationHref === "string" && locationHref !== "") {
-    return normalizeHttpOrigin(locationHref, true);
-  }
-  return null;
+  return currentOrigin !== undefined ? normalizeHttpOrigin(currentOrigin) : resolveCurrentLocationOrigin();
 }
 
 function isUrlLike(value: unknown): value is URL {

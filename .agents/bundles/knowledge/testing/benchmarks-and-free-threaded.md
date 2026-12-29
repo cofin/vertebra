@@ -107,9 +107,6 @@ sources:
   - id: src-tools-benchmarks-reports-py
     resource: repo:tools/benchmarks/reports.py
     title: "Click and ANSI table report rendering (tools/benchmarks/reports.py)"
-  - id: src-tools-benchmarks-postgres-py
-    resource: repo:tools/benchmarks/postgres.py
-    title: "PostgreSQL comparative benchmark capture and comparator CLI"
   - id: src-tools-benchmarks-adapters-base-py
     resource: repo:tools/benchmarks/adapters/base.py
     title: "Shared standalone adapter comparator contract, schema_version=1, and driver_mode stratification"
@@ -191,7 +188,7 @@ sources:
 - `python -m tools.benchmarks.adapters.sql check` pairs Vertebra cases (including `advanced_alchemy` SQLite and PostgreSQL sync/async via `capture_advanced_alchemy_report`) against comparators through `COMPARATOR_PAIRS`, defaults to `--max-median-ratio 1.0`, prints `[ALLOW]` for `COMPARATOR_ALLOW_LIST` drivers and `[SKIP]` for `COMPARATORLESS_CASES`, and exits non-zero on any slower unlisted case or missing comparator unless `--allow-missing` is set.
 <!-- truth: end -->
 
-Vertebra has Rust Criterion microbenchmarks (`src/rs/vertebra-core/benches/`, `src/rs/vertebra-http/benches/`, `src/rs/vertebra-postgres/benches/`), standalone adapter comparators in [`tools/benchmarks/adapters/`](../../../../tools/benchmarks/adapters/base.py)[^src-tools-benchmarks-adapters-base-py] and [`tools/benchmarks/postgres.py`](../../../../tools/benchmarks/postgres.py)[^src-tools-benchmarks-postgres-py], and a full-stack HTTP/1.1, HTTP/2, HTTP/3, and gRPC harness in [`tools/benchmarks/`](../../../../tools/benchmarks/cli.py)[^src-tools-benchmarks-cli-py]. No throughput figures are recorded in the repository outside `tools/benchmarks/results/`.
+Vertebra has Rust Criterion microbenchmarks (`src/rs/vertebra-core/benches/`, `src/rs/vertebra-http/benches/`, `src/rs/vertebra-postgres/benches/`), standalone adapter comparators in [`tools/benchmarks/adapters/`](../../../../tools/benchmarks/adapters/base.py)[^src-tools-benchmarks-adapters-base-py], and a full-stack HTTP/1.1, HTTP/2, HTTP/3, and gRPC harness in [`tools/benchmarks/`](../../../../tools/benchmarks/cli.py)[^src-tools-benchmarks-cli-py]. No throughput figures are recorded in the repository outside `tools/benchmarks/results/`.
 
 ## 1. Benchmark Targets (`Makefile` & `tools.benchmarks`)
 
@@ -232,7 +229,7 @@ On an Apple M1 Max running CPython 3.12.13, the median of five fresh processes a
 
 ## 3. Standalone Adapter Comparators & Container Fixtures
 
-- [`adapters/base.py`](../../../../tools/benchmarks/adapters/base.py)[^src-tools-benchmarks-adapters-base-py]: Defines `AdapterBenchmarkCase`, `AdapterBenchmarkReport` (`ADAPTER_SCHEMA_VERSION = 1`), `from_postgres_report()` for backward-compatible `postgres.py` conversion, `detect_gil_enabled()`, and `compare_adapter_reports()` with `driver_mode` (`async_native` vs `sync_blocking`) stratification so sync and async drivers are never compared across modes by accident.
+- [`adapters/base.py`](../../../../tools/benchmarks/adapters/base.py)[^src-tools-benchmarks-adapters-base-py]: Defines `AdapterBenchmarkCase`, `AdapterBenchmarkReport` (`ADAPTER_SCHEMA_VERSION = 1`), `detect_gil_enabled()`, `compare_adapter_reports()` with `driver_mode` (`async_native` vs `sync_blocking`) stratification so sync and async drivers are never compared across modes by accident, and shared `capture`/`compare` CLI helpers (`build_adapter_cli_parser`, `write_capture_report`, `run_compare_cli`).
 - [`adapters/sql/`](../../../../tools/benchmarks/adapters/sql/__init__.py)[^src-tools-benchmarks-adapters-sql-py]: Measures Vertebra SQL and ORM drivers against external comparators (`psycopg`, `asyncpg`, `sqlite3`/`aiosqlite`, `duckdb`, `pymysql`/`aiomysql`, `oracledb`, `pymssql`, SQLAlchemy, upstream SQLSpec, and Advanced Alchemy via `capture_advanced_alchemy_report` and `--engine advanced_alchemy --aa-engine sqlite|postgres`, registering `vertebra-aa-{sqlite,postgres}-{sync,async}` in `COMPARATOR_PAIRS`); SQLite (`:memory:` and file-backed) runs completely offline.
   - The `check` subcommand reads one or more captured reports and pairs each Vertebra driver with its comparators through `COMPARATOR_PAIRS`. It exits non-zero when a Vertebra median exceeds a comparator median outside `COMPARATOR_ALLOW_LIST`.
   - Flags: `--max-median-ratio` sets the allowed ratio ceiling (default `1.0`), `--allow-missing` suppresses failure on missing comparators, and `capture --oracle-reset-relay {on,off}` controls the Oracle TNS reset relay during capture.
@@ -365,7 +362,7 @@ The following checks remain external to this repository:
 - `tfb --mode verify`, upstream HttpArena CI, and upstream The Benchmarker `rake config` and `.Makefile test` checks inside their upstream repositories.
 - Default `INSTALL_SOURCE=pypi` builds for the HttpArena `vertebra` entry, which calls `WebSocket.receive()` shipping in the release after `0.12.0`.
 
-Provenance sources: [^src-makefile], [^src-pyproject-toml], [^src-tools-benchmarks-cli-py], [^src-tools-benchmarks-drivers-py], [^src-tools-benchmarks-fixtures-py], [^src-tools-benchmarks-runner-py], [^src-tools-benchmarks-postgres-py], [^src-tools-benchmarks-scenarios-py], [^src-tools-benchmarks-targets-py], [^src-tools-benchmarks-store-py], [^src-tools-benchmarks-reports-py], [^src-tools-benchmarks-adapters-base-py], [^src-tools-benchmarks-adapters-sql-py], [^src-tools-benchmarks-adapters-cache-py], [^src-tools-benchmarks-adapters-storage-py], [^src-tools-benchmarks-data-backend-py], [^src-tools-pgo-init-py], [^src-benchmark-yml], [^src-tests-unit-db-test-optional-driver-wheels-py], [^src-vertebra-core-cargo-toml], [^src-vertebra-http-cargo-toml], [^src-vertebra-postgres-cargo-toml], [^src-postgres-native-bench-rs].
+Provenance sources: [^src-makefile], [^src-pyproject-toml], [^src-tools-benchmarks-cli-py], [^src-tools-benchmarks-drivers-py], [^src-tools-benchmarks-fixtures-py], [^src-tools-benchmarks-runner-py], [^src-tools-benchmarks-scenarios-py], [^src-tools-benchmarks-targets-py], [^src-tools-benchmarks-store-py], [^src-tools-benchmarks-reports-py], [^src-tools-benchmarks-adapters-base-py], [^src-tools-benchmarks-adapters-sql-py], [^src-tools-benchmarks-adapters-cache-py], [^src-tools-benchmarks-adapters-storage-py], [^src-tools-benchmarks-data-backend-py], [^src-tools-pgo-init-py], [^src-benchmark-yml], [^src-tests-unit-db-test-optional-driver-wheels-py], [^src-vertebra-core-cargo-toml], [^src-vertebra-http-cargo-toml], [^src-vertebra-postgres-cargo-toml], [^src-postgres-native-bench-rs].
 
 [^src-makefile]: `Makefile` — Canonical polyglot build, test, lint, docs, and benchmark targets.
 [^src-pyproject-toml]: `pyproject.toml` — Python package metadata, dependencies, and tool configuration.
@@ -374,7 +371,6 @@ Provenance sources: [^src-makefile], [^src-pyproject-toml], [^src-tools-benchmar
 [^src-tools-benchmarks-drivers-py]: `tools/benchmarks/drivers.py` — Unified closed-loop and open-loop load-generator drivers (oha, h2load, ghz, k6).
 [^src-tools-benchmarks-fixtures-py]: `tools/benchmarks/fixtures.py` — Container fixture specs (RustFS, Floci, Azurite, SQL, cache) and storage config builders.
 [^src-tools-benchmarks-runner-py]: `tools/benchmarks/runner.py` — Repository tooling module (tools/benchmarks/runner.py).
-[^src-tools-benchmarks-postgres-py]: `tools/benchmarks/postgres.py` — PostgreSQL comparative benchmark capture and comparator CLI.
 [^src-tools-benchmarks-scenarios-py]: `tools/benchmarks/scenarios.py` — Repository tooling module (tools/benchmarks/scenarios.py).
 [^src-tools-benchmarks-targets-py]: `tools/benchmarks/targets.py` — Repository tooling module (tools/benchmarks/targets.py).
 [^src-tools-benchmarks-store-py]: `tools/benchmarks/store.py` — Repository tooling module (tools/benchmarks/store.py).

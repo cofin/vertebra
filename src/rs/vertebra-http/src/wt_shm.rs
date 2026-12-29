@@ -26,9 +26,7 @@ use crate::batcher::PendingRequest;
 use crate::body::{FrameReceiver, PendingResponse};
 use crate::dispatcher::ShmDispatcher;
 use crate::response::{CorrelationCancelGuard, encode_response_headers};
-use crate::webtransport::{
-    WebTransportRecvStream, WebTransportSendStream, WebTransportSession, WebTransportStream,
-};
+use crate::webtransport::{WebTransportSession, WtRecvHalf, WtSendHalf};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -141,8 +139,7 @@ enum StreamWriteCmd {
 }
 
 type WriterMap = Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<StreamWriteCmd>>>>;
-type RecvMap = Arc<StdMutex<HashMap<u64, Arc<WebTransportRecvStream>>>>;
-type BidiRecvMap = Arc<StdMutex<HashMap<u64, Arc<WebTransportStream>>>>;
+type RecvMap = Arc<StdMutex<HashMap<u64, Arc<WtRecvHalf>>>>;
 
 #[derive(Clone)]
 struct WtSessionCtx {
@@ -172,66 +169,9 @@ impl WtSessionCtx {
     }
 }
 
-enum WtWriteHalf {
-    Bidi(Arc<WebTransportStream>),
-    Uni(Arc<WebTransportSendStream>),
-}
-
-impl WtWriteHalf {
-    async fn send(&self, data: &[u8]) -> Result<(), crate::webtransport::WebTransportError> {
-        match self {
-            Self::Bidi(s) => s.send(data).await,
-            Self::Uni(s) => s.send(data).await,
-        }
-    }
-
-    async fn finish(&self) -> Result<(), crate::webtransport::WebTransportError> {
-        match self {
-            Self::Bidi(s) => s.finish().await,
-            Self::Uni(s) => s.finish().await,
-        }
-    }
-
-    async fn reset(&self, error_code: u64) {
-        match self {
-            Self::Bidi(s) => s.reset(error_code).await,
-            Self::Uni(s) => s.reset(error_code).await,
-        }
-    }
-}
-
-enum WtReadHalf {
-    Bidi(Arc<WebTransportStream>, BidiRecvMap),
-    Uni(Arc<WebTransportRecvStream>, RecvMap),
-}
-
-impl WtReadHalf {
-    async fn recv(&self, limit: usize) -> Result<Bytes, crate::webtransport::WebTransportError> {
-        match self {
-            Self::Bidi(s, _) => s.recv(limit).await,
-            Self::Uni(s, _) => s.recv(limit).await,
-        }
-    }
-
-    fn remove(&self, stream_id: u64) {
-        match self {
-            Self::Bidi(_, map) => {
-                map.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&stream_id);
-            }
-            Self::Uni(_, map) => {
-                map.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&stream_id);
-            }
-        }
-    }
-}
-
 fn spawn_stream_writer(
     stream_id: u64,
-    stream: WtWriteHalf,
+    stream: Arc<WtSendHalf>,
     writers: &WriterMap,
     cancel: CancellationToken,
     tasks: &mut JoinSet<()>,
@@ -278,7 +218,8 @@ fn spawn_stream_writer(
 fn spawn_stream_reader(
     stream_id: u64,
     ctx: WtSessionCtx,
-    stream: WtReadHalf,
+    stream: Arc<WtRecvHalf>,
+    recvs: RecvMap,
     cancel: CancellationToken,
     tasks: &mut JoinSet<()>,
 ) {
@@ -309,7 +250,10 @@ fn spawn_stream_reader(
                 }
             }
         }
-        stream.remove(stream_id);
+        recvs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&stream_id);
     });
 }
 
@@ -353,7 +297,6 @@ pub(crate) async fn run_shm_webtransport_session(
     let bidi_writers: WriterMap = Arc::new(StdMutex::new(HashMap::new()));
     let uni_writers: WriterMap = Arc::new(StdMutex::new(HashMap::new()));
     let recv_streams: RecvMap = Arc::new(StdMutex::new(HashMap::new()));
-    let bidi_recvs: BidiRecvMap = Arc::new(StdMutex::new(HashMap::new()));
     let mut bg_tasks = JoinSet::new();
 
     let mut frame_rx = frame_receiver.into_inner();
@@ -395,7 +338,7 @@ pub(crate) async fn run_shm_webtransport_session(
     let bi_session = Arc::clone(&session);
     let bi_ctx = ctx.clone();
     let bi_writers = Arc::clone(&bidi_writers);
-    let bi_recvs = Arc::clone(&bidi_recvs);
+    let bi_recvs = Arc::clone(&recv_streams);
     let bi_cancel = session_cancel.clone();
     let bi_handle = tokio::spawn(async move {
         let mut reader_tasks = JoinSet::new();
@@ -409,14 +352,14 @@ pub(crate) async fn run_shm_webtransport_session(
                 }
             };
             let stream_id = wt_stream.stream_id();
-            let wt_stream = Arc::new(wt_stream);
+            let recv_half = wt_stream.recv_half();
             bi_recvs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(stream_id, Arc::clone(&wt_stream));
+                .insert(stream_id, Arc::clone(&recv_half));
             spawn_stream_writer(
                 stream_id,
-                WtWriteHalf::Bidi(Arc::clone(&wt_stream)),
+                wt_stream.send_half(),
                 &bi_writers,
                 bi_cancel.clone(),
                 &mut reader_tasks,
@@ -426,7 +369,8 @@ pub(crate) async fn run_shm_webtransport_session(
                 spawn_stream_reader(
                     stream_id,
                     bi_ctx.clone(),
-                    WtReadHalf::Bidi(wt_stream, Arc::clone(&bi_recvs)),
+                    recv_half,
+                    Arc::clone(&bi_recvs),
                     bi_cancel.clone(),
                     &mut reader_tasks,
                 );
@@ -457,17 +401,18 @@ pub(crate) async fn run_shm_webtransport_session(
                 }
             };
             let stream_id = recv_stream.stream_id();
-            let recv_stream = Arc::new(recv_stream);
+            let recv_half = recv_stream.recv_half();
             uni_recvs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(stream_id, Arc::clone(&recv_stream));
+                .insert(stream_id, Arc::clone(&recv_half));
             let body = encode_wt_in_stream_open(WT_IN_UNI_OPEN, uni_ctx.wt_conn_id, stream_id);
             if matches!(uni_ctx.send_op(body, OP_TIMEOUT).await, Ok(resp) if resp.status < 400) {
                 spawn_stream_reader(
                     stream_id,
                     uni_ctx.clone(),
-                    WtReadHalf::Uni(recv_stream, Arc::clone(&uni_recvs)),
+                    recv_half,
+                    Arc::clone(&uni_recvs),
                     uni_cancel.clone(),
                     &mut reader_tasks,
                 );
@@ -515,21 +460,21 @@ pub(crate) async fn run_shm_webtransport_session(
                     let s = Arc::clone(&session);
                     let task_ctx = ctx.clone();
                     let writers = Arc::clone(&bidi_writers);
-                    let recvs = Arc::clone(&bidi_recvs);
+                    let recvs = Arc::clone(&recv_streams);
                     let cancel = session_cancel.clone();
                     out_tasks.spawn(async move {
                         let mut stream_tasks = JoinSet::new();
                         match s.open_bi().await {
                             Ok(wt_stream) => {
                                 let stream_id = wt_stream.stream_id();
-                                let wt_stream = Arc::new(wt_stream);
+                                let recv_half = wt_stream.recv_half();
                                 recvs
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
-                                    .insert(stream_id, Arc::clone(&wt_stream));
+                                    .insert(stream_id, Arc::clone(&recv_half));
                                 spawn_stream_writer(
                                     stream_id,
-                                    WtWriteHalf::Bidi(Arc::clone(&wt_stream)),
+                                    wt_stream.send_half(),
                                     &writers,
                                     cancel.clone(),
                                     &mut stream_tasks,
@@ -549,7 +494,8 @@ pub(crate) async fn run_shm_webtransport_session(
                                     spawn_stream_reader(
                                         stream_id,
                                         task_ctx,
-                                        WtReadHalf::Bidi(wt_stream, recvs),
+                                        recv_half,
+                                        recvs,
                                         cancel,
                                         &mut stream_tasks,
                                     );
@@ -583,7 +529,7 @@ pub(crate) async fn run_shm_webtransport_session(
                                 let stream_id = send_stream.stream_id();
                                 spawn_stream_writer(
                                     stream_id,
-                                    WtWriteHalf::Uni(Arc::new(send_stream)),
+                                    send_stream.send_half(),
                                     &writers,
                                     cancel,
                                     &mut stream_tasks,
@@ -643,15 +589,6 @@ pub(crate) async fn run_shm_webtransport_session(
                     {
                         out_tasks.spawn(async move {
                             recv_stream.stop_sending(error_code).await;
-                        });
-                    } else if let Some(bidi_stream) = bidi_recvs
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get(&stream_id)
-                        .cloned()
-                    {
-                        out_tasks.spawn(async move {
-                            bidi_stream.stop_sending(error_code).await;
                         });
                     }
                 }

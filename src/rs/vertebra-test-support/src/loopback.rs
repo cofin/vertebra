@@ -79,66 +79,18 @@ impl EventLog {
     }
 }
 
-/// Shared fault-injection switches and query-blocking barrier for loopback protocol servers.
+/// Shared query-blocking barrier for loopback protocol servers.
 #[derive(Debug, Default, Clone)]
 pub struct FaultController {
-    fail_commit: Arc<AtomicBool>,
-    fail_rollback: Arc<AtomicBool>,
-    block_query: Arc<AtomicBool>,
     blocked_entered: Arc<AtomicUsize>,
     release_blocked: Arc<Notify>,
 }
 
 impl FaultController {
-    /// Create a controller with all fault switches disabled.
+    /// Create a controller with zero blocked handlers.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Enable or disable failing the next commit.
-    pub fn set_fail_commit(&self, fail: bool) {
-        self.fail_commit.store(fail, Ordering::Release);
-    }
-
-    /// Check whether commit failure is currently armed without clearing it.
-    #[must_use]
-    pub fn should_fail_commit(&self) -> bool {
-        self.fail_commit.load(Ordering::Acquire)
-    }
-
-    /// Atomically consume and return the `fail_commit` flag.
-    #[must_use]
-    pub fn take_fail_commit(&self) -> bool {
-        self.fail_commit.swap(false, Ordering::AcqRel)
-    }
-
-    /// Enable or disable failing the next rollback.
-    pub fn set_fail_rollback(&self, fail: bool) {
-        self.fail_rollback.store(fail, Ordering::Release);
-    }
-
-    /// Check whether rollback failure is currently armed without clearing it.
-    #[must_use]
-    pub fn should_fail_rollback(&self) -> bool {
-        self.fail_rollback.load(Ordering::Acquire)
-    }
-
-    /// Atomically consume and return the `fail_rollback` flag.
-    #[must_use]
-    pub fn take_fail_rollback(&self) -> bool {
-        self.fail_rollback.swap(false, Ordering::AcqRel)
-    }
-
-    /// Enable or disable blocking incoming slow queries at the barrier.
-    pub fn set_block_query(&self, block: bool) {
-        self.block_query.store(block, Ordering::Release);
-    }
-
-    /// Check whether incoming queries should block at the barrier.
-    #[must_use]
-    pub fn should_block_query(&self) -> bool {
-        self.block_query.load(Ordering::Acquire)
     }
 
     /// Increment and return the count of handlers that have entered the blocked query state.
@@ -150,11 +102,6 @@ impl FaultController {
     #[must_use]
     pub fn blocked_count(&self) -> usize {
         self.blocked_entered.load(Ordering::Acquire)
-    }
-
-    /// Reset the blocked-query counter to zero.
-    pub fn reset_blocked_count(&self) {
-        self.blocked_entered.store(0, Ordering::Release);
     }
 
     /// Block the calling test thread until at least `expected` handlers have entered the blocked state.

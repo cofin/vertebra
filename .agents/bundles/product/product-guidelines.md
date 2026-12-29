@@ -75,7 +75,7 @@ sources:
 - **Public-Seam Vertical-Slice TDD & Cold-Reader Docs**: Ship vertical slices with observable public-seam tests in canonical test files; keep `docs/` conceptual (`4–6` node Mermaid diagrams, `pymdownx.tabbed` install blocks, zero contributor `make` commands in user docs).
 - **Boundary-Only Validation & Public-Surface Approval (`PY-13`, `PY-14`)**: Validate only at untrusted boundaries (public API arguments, wire/protocol decode, FFI, optional imports, and host-framework objects); internal re-checks fail `make lint-all`. Public-surface changes require an approved register row before execution.
 - **Compact CLI Surface (`PY-15`)**: Reuse top-level `vtb` verbs (`run`, `dev`, `build`, `doctor`, `routes`, `schema`, `shell`, `convert`) via flags before adding any new command; ban single-command subgroups and per-framework top-level groups.
-- **Polyglot Router Parity & Git Discipline (`HTTP-10`)**: Keep FNV-1a route hashing identical between Rust (`routing.rs`) and Python (`_router.py`), and land all changes on dedicated branches via signed conventional commits (`commit.gpgsign=true`).
+- **Polyglot Router Parity & Git Discipline (`HTTP-10`)**: Keep FNV-1a route hashing identical between Rust (`vertebra-core/src/router.rs`) and Python (`_router.py`), and land all changes on dedicated branches via signed conventional commits (`commit.gpgsign=true`).
 - Quote individual forward references. Python modules omit `from __future__ import annotations`.
 <!-- truth: end -->
 
@@ -128,7 +128,7 @@ Per-request and per-batch paths minimize heap allocations, copies, and cross-thr
 
 ## 5. Polyglot Boundary & Git Discipline
 
-- **Single FNV-1a Route Identity**: Rust ([`routing.rs`](../../../src/rs/vertebra-http/src/routing.rs)) matches routes and passes a `u64` handler ID to Python workers. Any path normalization or FNV-1a change must keep Rust and [`_router.py`](../../../src/py/vertebra/framework/routing/router.py)[^src-framework-router-py] identical.
+- **Single FNV-1a Route Identity**: Rust ([`router.rs`](../../../src/rs/vertebra-core/src/router.rs), re-exported as `vertebra_http::routing`) matches routes and passes a `u64` handler ID to Python workers. Any path normalization or FNV-1a change must keep Rust and [`_router.py`](../../../src/py/vertebra/framework/routing/router.py)[^src-framework-router-py] identical.
 - **Dependency Hygiene**: Keep benchmark-only packages (`duckdb`, `granian`, `uvicorn[standard]`, `asyncpg`, `psycopg[binary,pool]`, and comparator drivers) in `[dependency-groups].bench` / `bench-*` and documentation tools (`click`, `msgspec>=0.23.0`, `zensical`, `mkdocstrings-python`, `pymdown-extensions`, `ruff`) in `[dependency-groups].doc` in [`pyproject.toml`](../../../pyproject.toml), never in `dev`.
 - **Boundary-Only Validation**: Validate only at untrusted boundaries (public API arguments, wire and protocol decode, FFI, optional imports, and host-framework objects). Do not add redundant `isinstance`, `hasattr`, `getattr`-with-default, `callable`, or `inspect.isawaitable` re-checks on values produced by Vertebra code or declared in its stubs; internal re-checks fail `make lint-all`.
 - **Public-Surface Change Approval**: Any change to a documented public name, argument, return value, error contract, or fallback requires an approved register row in the governing spec before implementation proceeds.

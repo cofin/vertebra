@@ -9,20 +9,19 @@ import contextlib
 import logging
 import os
 import threading
-import weakref
 from typing import Protocol, cast
 
 from tools.benchmarks.apps._data_backend import (
-    AsyncDbResponse,
+    JSON_MEDIA_TYPE,
+    TEXT_MEDIA_TYPE,
     DataBackend,
+    DataEndpointBundle,
     assert_free_threaded_runtime,
-    clamp_query_count,
-    encode_json_hello,
+    build_http_headers_map,
     get_default_backend,
     parse_async_db_params,
-    render_fortunes_html,
 )
-from tools.benchmarks.apps.db.core import WorldDriver, aclose_loop_resources
+from tools.benchmarks.apps.db.core import LoopResourceCache, WorldDriver, aclose_loop_resources
 from vertebra._vertebra import RawJsonResponse, Response
 from vertebra.framework.app import Vertebra
 from vertebra.framework.params import FromPath, RequestBody
@@ -47,10 +46,15 @@ def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
     """
     resolved_backend = get_default_backend() if backend is None else backend
     server_header = resolved_backend.config.server_header.strip()
-    json_headers = _build_headers("application/json", server_header)
-    text_headers = _build_headers("text/plain", server_header)
-    html_headers = _build_headers("text/html; charset=utf-8", server_header)
-    binary_headers = _build_headers("application/octet-stream", server_header)
+    headers_by_type = build_http_headers_map(server_header)
+    json_headers = headers_by_type[JSON_MEDIA_TYPE]
+    text_headers = headers_by_type[TEXT_MEDIA_TYPE]
+    bundle = DataEndpointBundle(
+        resolved_backend,
+        lambda body, status, media_type: Response(status, body, headers_by_type[media_type]),
+    )
+    sync_handlers = bundle.make_sync_core()
+    async_handlers = bundle.make_async_core()
     aux_clients = _AuxiliaryClients(resolved_backend)
     app = Vertebra()
 
@@ -67,67 +71,15 @@ def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
         """Release pooled database connections, HTTP clients, brokers, and object stores on shutdown."""
         await aux_clients.aclose_all()
 
-    @app.get("/json")
-    def json_endpoint() -> Response:
-        """Return the TechEmpower JSON hello payload."""
-        return Response(200, encode_json_hello(), json_headers)
-
-    @app.get("/plaintext")
-    def plaintext_endpoint() -> Response:
-        """Return the TechEmpower plaintext payload."""
-        return Response(200, b"Hello, World!", text_headers)
-
-    @app.get("/db")
-    async def db_endpoint() -> Response:
-        """Return a single randomly selected World row as JSON."""
-        row = await resolved_backend.get_world()
-        return Response(200, encode_json_bytes(row), json_headers)
-
-    @app.get("/queries")
-    async def queries_endpoint(queries: str | None = None) -> Response:
-        """Return ``queries`` randomly selected World rows as JSON."""
-        count = clamp_query_count(queries)
-        rows = await resolved_backend.get_worlds(count)
-        return Response(200, encode_json_bytes(rows), json_headers)
-
-    @app.get("/updates")
-    async def updates_endpoint(queries: str | None = None) -> Response:
-        """Read and update ``queries`` random World rows and return them as JSON."""
-        count = clamp_query_count(queries)
-        rows = await resolved_backend.update_worlds(count)
-        return Response(200, encode_json_bytes(rows), json_headers)
-
-    @app.get("/cached-queries")
-    async def cached_queries_endpoint(count: str | None = None) -> Response:
-        """Return ``count`` cached World rows as JSON."""
-        resolved_count = clamp_query_count(count)
-        rows = await resolved_backend.get_cached_worlds(resolved_count)
-        return Response(200, encode_json_bytes(rows), json_headers)
-
-    @app.get("/fortunes")
-    async def fortunes_endpoint() -> Response:
-        """Return the TechEmpower / HttpArena Fortunes HTML table."""
-        rows = await resolved_backend.get_fortunes()
-        return Response(200, render_fortunes_html(rows), html_headers)
-
-    @app.get("/async-db")
-    async def async_db_endpoint(
-        min: str | None = None,
-        max: str | None = None,
-        min_price: str | None = None,
-        max_price: str | None = None,
-        limit: str | None = None,
-    ) -> Response:
-        """Query filtered catalog items and return an ``{items, count}`` JSON response."""
-        resolved_min, resolved_max, resolved_limit = parse_async_db_params(
-            min_value=min,
-            max_value=max,
-            min_price=min_price,
-            max_price=max_price,
-            limit=limit,
-        )
-        items = await resolved_backend.query_items(resolved_min, resolved_max, resolved_limit)
-        return Response(200, encode_json_bytes(AsyncDbResponse(items=items, count=len(items))), json_headers)
+    app.get("/json")(sync_handlers["json"])
+    app.get("/plaintext")(sync_handlers["plaintext"])
+    app.get("/db")(async_handlers["db"])
+    app.get("/queries")(async_handlers["queries"])
+    app.get("/updates")(async_handlers["updates"])
+    app.get("/cached-queries")(async_handlers["cached"])
+    app.get("/fortunes")(async_handlers["fortunes"])
+    app.get("/async-db")(async_handlers["async_db"])
+    app.get("/object/{key}")(async_handlers["get_object"])
 
     @app.get("/async-db-json")
     async def async_db_json_endpoint(
@@ -150,19 +102,10 @@ def create_native_data_app(backend: DataBackend | None = None) -> Vertebra:
             return Response(200, bytes(raw.body), json_headers)
         return raw
 
-    @app.get("/object/{key}")
-    async def get_object_endpoint(key: str) -> Response:
-        """Fetch an object payload by key or return HTTP 404 when absent."""
-        payload = await resolved_backend.get_object(key)
-        if payload is None:
-            return Response(404, b"Not Found", text_headers)
-        return Response(200, payload, binary_headers)
-
     @app.put("/object/{key}")
     async def put_object_endpoint(key: FromPath[str], body: RequestBody[bytes] = b"") -> Response:
         """Store an object payload by key and return its persisted byte length."""
-        size = await resolved_backend.put_object(key, body)
-        return Response(200, encode_json_bytes({"key": key, "size": size}), json_headers)
+        return cast("Response", await bundle.put_payload_async(key, body))
 
     @app.get("/redis-get")
     async def redis_get_endpoint() -> Response:
@@ -203,23 +146,20 @@ class _AuxiliaryClients:
     def __init__(self, backend: DataBackend) -> None:
         self._backend = backend
         self._lock = threading.Lock()
-        self._httpx_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _HttpClientProtocol] = (
-            weakref.WeakKeyDictionary()
-        )
+        self._httpx_clients: LoopResourceCache[_HttpClientProtocol] = LoopResourceCache()
         self._asyncpg_driver: WorldDriver | None = None
 
     def ensure_httpx_client(self, loop: asyncio.AbstractEventLoop) -> _HttpClientProtocol:
         """Return the ``httpx2.AsyncClient`` bound to ``loop``, creating it on first use."""
-        with self._lock:
-            client = self._httpx_clients.get(loop)
-            if client is None:
-                httpx_mod = ensure_module("httpx2")
-                logging.getLogger("httpx2").setLevel(logging.WARNING)
-                logging.getLogger("httpcore2").setLevel(logging.WARNING)
-                limits = httpx_mod.Limits(max_connections=128, max_keepalive_connections=128)
-                client = cast("_HttpClientProtocol", httpx_mod.AsyncClient(trust_env=False, limits=limits))
-                self._httpx_clients[loop] = client
-            return client
+
+        def _create() -> _HttpClientProtocol:
+            httpx_mod = ensure_module("httpx2")
+            logging.getLogger("httpx2").setLevel(logging.WARNING)
+            logging.getLogger("httpcore2").setLevel(logging.WARNING)
+            limits = httpx_mod.Limits(max_connections=128, max_keepalive_connections=128)
+            return cast("_HttpClientProtocol", httpx_mod.AsyncClient(trust_env=False, limits=limits))
+
+        return self._httpx_clients.get_or_create_sync(loop, _create)
 
     def ensure_asyncpg_driver(self) -> WorldDriver:
         """Return the shared ``AsyncpgWorldDriver``, creating it on first use."""
@@ -239,9 +179,8 @@ class _AuxiliaryClients:
         closing the remaining resources.
         """
         current_loop = asyncio.get_running_loop()
+        clients = self._httpx_clients.drain_items()
         with self._lock:
-            clients = list(self._httpx_clients.items())
-            self._httpx_clients.clear()
             asyncpg_driver = self._asyncpg_driver
             self._asyncpg_driver = None
         async with contextlib.AsyncExitStack() as stack:
@@ -329,14 +268,6 @@ def _assert_expected_loop(loop: asyncio.AbstractEventLoop) -> str:
         msg = f"Expected event loop matching VERTEBRA_LOOP={raw!r}, got {loop_name}"
         raise RuntimeError(msg)
     return loop_name
-
-
-def _build_headers(content_type: str, server_header: str) -> list[tuple[str, str]]:
-    """Build response header pairs with an optional ``Server`` header."""
-    headers: list[tuple[str, str]] = [("content-type", content_type)]
-    if server_header:
-        headers.append(("server", server_header))
-    return headers
 
 
 native_data_app: Vertebra = create_native_data_app()

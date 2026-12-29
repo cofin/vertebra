@@ -1,5 +1,6 @@
-import { type CsrfFetchOptions, csrfFetch } from "../csrf";
-import { assertNotAborted, combineSignals, isRequestCompatibleSignal, raceWithAbort } from "../internal/abort";
+import type { CsrfFetchOptions } from "../csrf";
+import { combineSignals, raceWithAbort } from "../internal/abort";
+import { cancelUnusedBody, dispatchWithSignal, isPlainObject } from "../internal/http";
 import { readSseEvents, type SseEventMeta } from "../internal/sse_events";
 
 export type { SseEventMeta } from "../internal/sse_events";
@@ -184,16 +185,12 @@ const AGENT_STREAM_EVENT_TYPES = new Set<string>([
   "error",
 ]);
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function isOptionalStringOrNull(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
 }
 
 export function isAgentStreamFrame(value: unknown): value is AgentStreamFrame {
-  if (!isPlainRecord(value)) return false;
+  if (!isPlainObject(value)) return false;
   if (typeof value.turn_id !== "string" || typeof value.event_type !== "string") return false;
   if (!AGENT_STREAM_EVENT_TYPES.has(value.event_type)) return false;
   if (value.agent_name !== undefined && typeof value.agent_name !== "string") return false;
@@ -211,11 +208,11 @@ export function createLiveContextUpdateFrame(text: string, role = "user"): Gemin
 }
 
 export function isGeminiLiveGoAwayEvent(value: unknown): value is GeminiLiveGoAwayEvent {
-  if (!isPlainRecord(value)) return false;
+  if (!isPlainObject(value)) return false;
   if (value.type === "live.go_away") {
     return isOptionalStringOrNull(value.timeLeft) && isOptionalStringOrNull(value.resumptionHandle);
   }
-  if (isPlainRecord(value.goAway)) {
+  if (isPlainObject(value.goAway)) {
     return value.goAway.timeLeft === undefined || typeof value.goAway.timeLeft === "string";
   }
   return false;
@@ -224,9 +221,9 @@ export function isGeminiLiveGoAwayEvent(value: unknown): value is GeminiLiveGoAw
 export function isGeminiLiveSessionResumptionUpdateEvent(
   value: unknown,
 ): value is GeminiLiveSessionResumptionUpdateEvent {
-  if (!isPlainRecord(value)) return false;
+  if (!isPlainObject(value)) return false;
   const update = value.sessionResumptionUpdate;
-  if (!isPlainRecord(update)) return false;
+  if (!isPlainObject(update)) return false;
   return (
     (update.newHandle === undefined || typeof update.newHandle === "string") &&
     (update.resumable === undefined || typeof update.resumable === "boolean") &&
@@ -323,12 +320,11 @@ export class AgentStreamClient {
     };
   }
 
-  private async dispatch(
+  private dispatch(
     path: string,
     method: "GET" | "POST",
     options: { accept: string; body?: unknown; signal?: AbortSignal },
   ): Promise<Response> {
-    assertNotAborted(options.signal);
     const headers = new Headers(this.configuredHeaders);
     headers.set("accept", options.accept);
     if (method === "POST") headers.set("content-type", "application/json");
@@ -338,30 +334,22 @@ export class AgentStreamClient {
       this.configuredHeaders !== undefined ||
       this.credentials !== undefined ||
       (this.csrf !== undefined && this.csrf !== false);
-    const attachSignal = options.signal !== undefined && isRequestCompatibleSignal(options.signal);
     const init: RequestInit = {
       method,
       headers,
       ...(this.credentials !== undefined ? { credentials: this.credentials } : {}),
       ...(isProtected ? { redirect: "manual" } : {}),
       ...(method === "POST" ? { body: JSON.stringify(options.body) } : {}),
-      ...(attachSignal ? { signal: options.signal } : {}),
     };
-
-    const run = (): Promise<Response> => {
-      if (this.csrf !== undefined && this.csrf !== false) {
-        const csrfOpts = typeof this.csrf === "object" ? this.csrf : {};
-        const fetchAdapter: typeof globalThis.fetch = (input, reqInit) => {
-          const req = input instanceof Request && reqInit === undefined ? input : new Request(input, reqInit);
-          return this.transport(req);
-        };
-        return csrfFetch(url, { ...csrfOpts, ...init, fetch: fetchAdapter });
-      }
-      return this.transport(new Request(url, init));
+    const fetchAdapter: typeof globalThis.fetch = (input, reqInit) => {
+      const req = input instanceof Request && reqInit === undefined ? input : new Request(input, reqInit);
+      return this.transport(req);
     };
-
-    const pending = run();
-    return !attachSignal && options.signal !== undefined ? raceWithAbort(pending, options.signal) : pending;
+    return dispatchWithSignal(url, init, {
+      signal: options.signal,
+      csrf: this.csrf,
+      fetchImpl: fetchAdapter,
+    });
   }
 
   private async requestJson(
@@ -374,7 +362,7 @@ export class AgentStreamClient {
     try {
       const resp = await this.dispatch(path, method, { accept: "application/json", body, signal: scope.signal });
       if (!resp.ok) {
-        await resp.body?.cancel().catch(() => undefined);
+        cancelUnusedBody(resp);
         throw new Error(`Agent request failed: ${resp.status}`);
       }
       try {
@@ -401,7 +389,7 @@ export class AgentStreamClient {
         signal: scope.signal,
       });
       if (!resp.ok) {
-        await resp.body?.cancel().catch(() => undefined);
+        cancelUnusedBody(resp);
         throw new Error(`Chat stream failed: ${resp.status}`);
       }
       if (!resp.body) {
@@ -409,7 +397,7 @@ export class AgentStreamClient {
       }
       const contentType = resp.headers.get("content-type")?.toLowerCase() ?? "";
       if (!contentType.includes("text/event-stream")) {
-        await resp.body.cancel().catch(() => undefined);
+        cancelUnusedBody(resp);
         throw new Error("Chat stream requires text/event-stream content-type");
       }
       await readSseEvents(

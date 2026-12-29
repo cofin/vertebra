@@ -1,9 +1,12 @@
 import type { HttpClient } from "../client/client";
 import type { ClientCallOptions } from "../client/types";
 import { combineSignals } from "./abort";
-import { toError } from "./async_runner";
 import { pickCallOptions } from "./call_options";
 import { QueryCache } from "./query_cache";
+
+export function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
 
 export interface QueryStateSink<TOutput> {
   onLoading(): void;
@@ -210,11 +213,13 @@ export interface MutationControllerConfig<TOutput> {
   method: string;
   path: string;
   options: ClientCallOptions & {
+    onCommitSuccess?: (data: TOutput) => void;
     onSuccess?: (data: TOutput) => void;
     onError?: (err: Error) => void;
   };
   sink: MutationStateSink<TOutput>;
   abortable?: boolean;
+  getOptions?: () => MutationControllerConfig<TOutput>["options"];
 }
 
 export interface MutationController<TInput, TOutput> {
@@ -226,9 +231,9 @@ export interface MutationController<TInput, TOutput> {
 export function createMutationController<TInput = unknown, TOutput = unknown>(
   config: MutationControllerConfig<TOutput>,
 ): MutationController<TInput, TOutput> {
-  const { client, method, path, options, sink, abortable = false } = config;
+  const { client, method, path, options, sink, abortable = false, getOptions } = config;
   const activeControllers = abortable ? new Set<AbortController>() : null;
-  const staticCallOptions = abortable ? null : pickCallOptions(options);
+  const staticCallOptions = abortable || getOptions ? null : pickCallOptions(options);
   let mutationSeq = 0;
   let resetSeq = 0;
   let disposed = false;
@@ -258,6 +263,7 @@ export function createMutationController<TInput = unknown, TOutput = unknown>(
   const mutate = async (input?: TInput): Promise<TOutput> => {
     const seq = ++mutationSeq;
     const epoch = resetSeq;
+    const currentOptions = getOptions ? getOptions() : options;
     let controller: AbortController | null = null;
     let cleanup: (() => void) | undefined;
     let callOptions: ClientCallOptions | undefined;
@@ -265,11 +271,11 @@ export function createMutationController<TInput = unknown, TOutput = unknown>(
     if (activeControllers) {
       controller = new AbortController();
       activeControllers.add(controller);
-      const combined = combineSignals(controller.signal, options.signal);
+      const combined = combineSignals(controller.signal, currentOptions.signal);
       cleanup = combined.cleanup;
-      callOptions = pickCallOptions(options, combined.signal);
+      callOptions = pickCallOptions(currentOptions, combined.signal);
     } else {
-      callOptions = staticCallOptions ?? undefined;
+      callOptions = getOptions ? pickCallOptions(currentOptions) : (staticCallOptions ?? undefined);
     }
 
     if (!disposed) {
@@ -277,11 +283,14 @@ export function createMutationController<TInput = unknown, TOutput = unknown>(
     }
     try {
       const result = await client.call<TInput, TOutput>(method, path, input, callOptions);
+      if (!disposed) {
+        currentOptions.onCommitSuccess?.(result);
+      }
       if (!disposed && seq === mutationSeq) {
         sink.onSuccess(result);
       }
       if (!disposed && epoch === resetSeq) {
-        options.onSuccess?.(result);
+        currentOptions.onSuccess?.(result);
       }
       return result;
     } catch (err: unknown) {
@@ -290,7 +299,7 @@ export function createMutationController<TInput = unknown, TOutput = unknown>(
         sink.onError(normalized);
       }
       if (!disposed && epoch === resetSeq) {
-        options.onError?.(normalized);
+        currentOptions.onError?.(normalized);
       }
       throw err;
     } finally {

@@ -752,7 +752,7 @@ mod tests {
                 b"val".to_vec(),
             ),
         ]);
-        let snapshot = crate::synthetic::SyntheticRequest::build(
+        let snapshot = crate::request::SyntheticRequest::build(
             "GET",
             "/items",
             None,

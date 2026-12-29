@@ -104,6 +104,59 @@ pub fn encode_rows<E: RowWireEncoder>(
     }
 }
 
+/// Extract a single-row, single-column raw JSON payload, returning `Ok(None)` when empty.
+///
+/// String/JSON cells returned by `as_json_str` are validated via [`validate_json`] and copied
+/// verbatim; all other cells are serialized via `emit_other`.
+pub fn extract_raw_json_value<T, R, S, F>(
+    column_count: usize,
+    rows: &[R],
+    first_cell: impl FnOnce(&R) -> Option<&T>,
+    as_json_str: S,
+    emit_other: F,
+) -> Result<Option<Vec<u8>>, String>
+where
+    S: FnOnce(&T) -> Option<&str>,
+    F: FnOnce(&T, &mut Vec<u8>) -> Result<(), String>,
+{
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    if column_count != 1 || rows.len() > 1 {
+        return Err("Expected one column and at most one row for a JSON value".to_owned());
+    }
+    let Some(cell) = first_cell(&rows[0]) else {
+        return Err("Expected one JSON column".to_owned());
+    };
+    let data = if let Some(s) = as_json_str(cell) {
+        validate_json(s.as_bytes())?;
+        s.as_bytes().to_vec()
+    } else {
+        let mut out = Vec::new();
+        emit_other(cell, &mut out)?;
+        out
+    };
+    Ok(Some(data))
+}
+
+/// Encode a query result according to [`WireQuery`], delegating [`WireQuery::JsonValue`] to `extract_json`.
+pub fn encode_wire_result<E: RowWireEncoder>(
+    encoder: &E,
+    row_count: u64,
+    query: WireQuery,
+    extract_json: impl FnOnce() -> Result<Option<Vec<u8>>, String>,
+) -> WireResult {
+    let (format, payload) = match query {
+        WireQuery::Rows(format) => (format, encode_rows(encoder, format).map(Some)),
+        WireQuery::JsonValue => (WireOutputFormat::JsonBytes, extract_json()),
+    };
+    WireResult {
+        payload,
+        format,
+        row_count,
+    }
+}
+
 /// Check that untrusted text contains exactly one JSON value and borrow its original spelling.
 pub fn validate_json(raw: &[u8]) -> Result<&[u8], String> {
     serde_json::from_slice::<&RawValue>(raw)
@@ -377,7 +430,8 @@ impl WireCellSink for MsgPackRowSink<'_> {
     }
 }
 
-fn check_mp_len(len: usize) -> Result<(), String> {
+/// Verify a MessagePack string, binary, array, or map length fits in `u32`.
+pub fn check_mp_len(len: usize) -> Result<(), String> {
     if len > u32::MAX as usize {
         return Err("MessagePack length exceeds u32::MAX".into());
     }
@@ -565,7 +619,7 @@ impl<'de> Visitor<'de> for MsgPackJsonVisitor<'_, '_> {
 
 /// Stream a JSON byte slice directly into MessagePack bytes without allocating an intermediate
 /// `serde_json::Value` DOM tree.
-fn stream_json_to_msgpack(out: &mut Vec<u8>, raw: &[u8]) -> Result<(), String> {
+pub fn stream_json_to_msgpack(out: &mut Vec<u8>, raw: &[u8]) -> Result<(), String> {
     let mut de = serde_json::Deserializer::from_slice(raw);
     let mut source = Some(raw);
     de.deserialize_any(MsgPackJsonVisitor {
@@ -577,12 +631,12 @@ fn stream_json_to_msgpack(out: &mut Vec<u8>, raw: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("Invalid JSON value: {error}"))
 }
 
-pub(crate) fn write_mp_f64(buf: &mut Vec<u8>, v: f64) {
+pub fn write_mp_f64(buf: &mut Vec<u8>, v: f64) {
     buf.push(0xcb);
     buf.extend_from_slice(&v.to_be_bytes());
 }
 
-pub(crate) fn write_mp_u64(buf: &mut Vec<u8>, v: u64) {
+pub fn write_mp_u64(buf: &mut Vec<u8>, v: u64) {
     if v <= 0x7f {
         buf.push(v as u8);
     } else if v <= u64::from(u8::MAX) {
@@ -600,7 +654,7 @@ pub(crate) fn write_mp_u64(buf: &mut Vec<u8>, v: u64) {
     }
 }
 
-pub(crate) fn write_mp_i64(buf: &mut Vec<u8>, v: i64) {
+pub fn write_mp_i64(buf: &mut Vec<u8>, v: i64) {
     if v >= 0 {
         write_mp_u64(buf, v as u64);
     } else if v >= -32 {
@@ -620,7 +674,7 @@ pub(crate) fn write_mp_i64(buf: &mut Vec<u8>, v: i64) {
     }
 }
 
-pub(crate) fn write_mp_str(buf: &mut Vec<u8>, s: &str) {
+pub fn write_mp_str(buf: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     let len = bytes.len();
     if len <= 31 {
@@ -638,7 +692,14 @@ pub(crate) fn write_mp_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(bytes);
 }
 
-pub(crate) fn write_mp_bin(buf: &mut Vec<u8>, bytes: &[u8]) {
+/// Write a MessagePack UTF-8 string after verifying its byte length fits in `u32`.
+pub fn write_mp_str_checked(buf: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    check_mp_len(s.len())?;
+    write_mp_str(buf, s);
+    Ok(())
+}
+
+pub fn write_mp_bin(buf: &mut Vec<u8>, bytes: &[u8]) {
     let len = bytes.len();
     if len <= usize::from(u8::MAX) {
         buf.push(0xc4);
@@ -653,15 +714,22 @@ pub(crate) fn write_mp_bin(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
-fn write_mp_map_hdr(buf: &mut Vec<u8>, len: usize) {
+/// Write a MessagePack binary blob after verifying its byte length fits in `u32`.
+pub fn write_mp_bin_checked(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    check_mp_len(bytes.len())?;
+    write_mp_bin(buf, bytes);
+    Ok(())
+}
+
+pub fn write_mp_map_hdr(buf: &mut Vec<u8>, len: usize) {
     write_mp_container(buf, len, 0x80, 0xde, 0xdf);
 }
 
-pub(crate) fn write_mp_array_hdr(buf: &mut Vec<u8>, len: usize) {
+pub fn write_mp_array_hdr(buf: &mut Vec<u8>, len: usize) {
     write_mp_container(buf, len, 0x90, 0xdc, 0xdd);
 }
 
-fn write_mp_container(buf: &mut Vec<u8>, len: usize, fix: u8, tag16: u8, tag32: u8) {
+pub fn write_mp_container(buf: &mut Vec<u8>, len: usize, fix: u8, tag16: u8, tag32: u8) {
     if len <= 15 {
         buf.push(fix | len as u8);
     } else if let Ok(n) = u16::try_from(len) {

@@ -1,14 +1,9 @@
 import { MCPClient, MCPClientError, type MCPClientOptions } from "./agent/mcp";
 import { MCP_CONFIRMATION_REQUIRED_CODE, MCP_CONFIRMATION_TOKEN_META_KEY } from "./agent/mcp_protocol";
-import { type CsrfFetchOptions, csrfFetch } from "./csrf";
-import {
-  assertNotAborted,
-  combineSignals,
-  forwardAbort,
-  isRequestCompatibleSignal,
-  raceWithAbort,
-} from "./internal/abort";
-import { isSingleSlashRelative } from "./internal/url";
+import type { CsrfFetchOptions } from "./csrf";
+import { assertNotAborted, combineSignals, forwardAbort, raceWithAbort } from "./internal/abort";
+import { dispatchWithSignal, isPlainObject } from "./internal/http";
+import { isSingleSlashRelative, normalizeOrigin } from "./internal/url";
 
 export type WebMCPConfirmationMode = "auto" | "client" | "server";
 
@@ -147,24 +142,6 @@ function getBrowserModelContext(explicit?: BrowserModelContext | null): BrowserM
     return (navigator as unknown as { modelContext?: BrowserModelContext }).modelContext ?? null;
   }
   return null;
-}
-
-async function fetchWithCrossRealmSignal(
-  fetchFn: typeof fetch,
-  input: RequestInfo | URL,
-  init: RequestInit,
-  signal?: AbortSignal,
-): Promise<Response> {
-  assertNotAborted(signal);
-  if (signal !== undefined && fetchFn === globalThis.fetch && !isRequestCompatibleSignal(signal)) {
-    const { signal: _omitted, ...initWithoutSignal } = init;
-    return raceWithAbort(fetchFn(input, initWithoutSignal), signal);
-  }
-  const resolvedInit: RequestInit = signal !== undefined ? { ...init, signal } : init;
-  if (signal !== undefined && !isRequestCompatibleSignal(signal)) {
-    return raceWithAbort(fetchFn(input, resolvedInit), signal);
-  }
-  return fetchFn(input, resolvedInit);
 }
 
 function isWebMCPManifest(value: WebMCPManifest | RegisterWebMCPOptions | undefined): value is WebMCPManifest {
@@ -356,10 +333,6 @@ interface ExecuteToolContext {
 
 type SharedToolContext = Omit<ExecuteToolContext, "descriptor" | "endpoint" | "toolSignal">;
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function validateToolDescriptor(raw: unknown, seenNames: Set<string>): WebMCPToolDescriptor {
   if (!isPlainObject(raw)) {
     throw new TypeError("WebMCP tool descriptor must be an object");
@@ -434,14 +407,13 @@ async function loadWebMCPManifest(
     return { manifest: validateWebMCPManifest(manifestOrOptions), manifestBase: null };
   }
   const url = resolvedOptions.manifestUrl ?? "/.well-known/webmcp.json";
-  const resp = await fetchWithCrossRealmSignal(
-    fetchFn,
+  const resp = await dispatchWithSignal(
     url,
     {
       method: "GET",
       headers: { Accept: "application/json", ...(resolvedOptions.headers ?? {}) },
     },
-    resolvedOptions.signal,
+    { signal: resolvedOptions.signal, fetchImpl: fetchFn, passForeignSignalToCustomFetch: true },
   );
   if (!resp.ok) {
     throw new Error(`Failed to fetch WebMCP manifest from ${url}: HTTP ${resp.status}`);
@@ -463,9 +435,9 @@ function createHeaderTrust(
     trusted.add(baseOrigin);
   }
   for (const origin of trustedOrigins ?? []) {
-    const parsed = parseHttpUrl(origin);
-    if (parsed !== null) {
-      trusted.add(parsed.origin);
+    const normalized = normalizeOrigin(origin, { allowPath: true, allowCredentials: true });
+    if (normalized !== null) {
+      trusted.add(normalized);
     }
   }
   return (endpoint) => trusted.has(endpoint.origin);
@@ -494,31 +466,24 @@ function createMcpClientResolver(
         transport: async (request, signal) => {
           const body = request.body ? await request.text() : undefined;
           const activeSignal = signal ?? request.signal;
-          if (resolvedOptions.csrf === false) {
-            return fetchWithCrossRealmSignal(
-              fetchFn,
-              request.url,
-              {
-                method: request.method,
-                headers: request.headers,
-                credentials: request.credentials,
-                redirect: request.redirect,
-                body,
-              },
-              activeSignal,
-            );
-          }
-          const csrfOpts = resolvedOptions.csrf ?? {};
-          return csrfFetch(request.url, {
-            ...csrfOpts,
-            fetch: csrfOpts.fetch ?? fetchFn,
-            method: request.method,
-            headers: request.headers,
-            credentials: request.credentials,
-            redirect: request.redirect,
-            body,
-            signal: activeSignal,
-          });
+          const csrfOpt = resolvedOptions.csrf === false ? false : (resolvedOptions.csrf ?? true);
+          const effectiveFetch = typeof csrfOpt === "object" && csrfOpt.fetch !== undefined ? csrfOpt.fetch : fetchFn;
+          return dispatchWithSignal(
+            request.url,
+            {
+              method: request.method,
+              headers: request.headers,
+              credentials: request.credentials,
+              redirect: request.redirect,
+              body,
+            },
+            {
+              signal: activeSignal,
+              csrf: csrfOpt,
+              fetchImpl: effectiveFetch,
+              passForeignSignalToCustomFetch: true,
+            },
+          );
         },
       });
       clients.set(resolved, client);
@@ -572,26 +537,21 @@ async function submitConfirmationDecision(
   };
   const body = JSON.stringify({ decision });
 
-  let response: Response;
-  if (ctx.resolvedOptions.csrf === false) {
-    response = await raceWithAbort(
-      fetchWithCrossRealmSignal(ctx.fetchFn, confirmationUrl, { method: "POST", headers, body }, callSignal),
-      callSignal,
-    );
-  } else {
-    const csrfOptions = ctx.resolvedOptions.csrf ?? {};
-    response = await raceWithAbort(
-      csrfFetch(confirmationUrl, {
-        ...csrfOptions,
-        fetch: csrfOptions.fetch ?? ctx.fetchFn,
-        method: "POST",
-        headers,
-        body,
+  const csrfOpt = ctx.resolvedOptions.csrf === false ? false : (ctx.resolvedOptions.csrf ?? true);
+  const effectiveFetch = typeof csrfOpt === "object" && csrfOpt.fetch !== undefined ? csrfOpt.fetch : ctx.fetchFn;
+  const response = await raceWithAbort(
+    dispatchWithSignal(
+      confirmationUrl,
+      { method: "POST", headers, body },
+      {
         signal: callSignal,
-      }),
-      callSignal,
-    );
-  }
+        csrf: csrfOpt,
+        fetchImpl: effectiveFetch,
+        passForeignSignalToCustomFetch: true,
+      },
+    ),
+    callSignal,
+  );
 
   if (decision === "approve" && !response.ok) {
     throw new MCPClientError(`Failed to submit WebMCP confirmation decision: HTTP ${response.status}`, {

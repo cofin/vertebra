@@ -13,8 +13,8 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::wire_encode::{
-    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
-    validate_json, write_json_cell,
+    RowWireEncoder, WireCell, WireCellSink, WireQuery, encode_wire_result, extract_raw_json_value,
+    write_json_cell,
 };
 use vertebra_db::{AuthType, CloudSqlInstanceUri, IpType, LeaseGuard, TlsProfile};
 
@@ -39,19 +39,6 @@ struct MssqlResultWireEncoder<'a> {
     result: &'a MssqlQueryResult,
 }
 
-impl MssqlResultWireEncoder<'_> {
-    fn encode_row_with<S: WireCellSink + ?Sized>(
-        &self,
-        row_idx: usize,
-        sink: &mut S,
-    ) -> Result<(), String> {
-        for (idx, cell) in self.result.rows[row_idx].iter().enumerate() {
-            emit_mssql_cell(cell, |wc| sink.write_cell(idx, wc))?;
-        }
-        Ok(())
-    }
-}
-
 impl RowWireEncoder for MssqlResultWireEncoder<'_> {
     fn column_names(&self) -> &[String] {
         &[]
@@ -70,11 +57,10 @@ impl RowWireEncoder for MssqlResultWireEncoder<'_> {
     }
 
     fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
-        self.encode_row_with(row_idx, sink)
-    }
-
-    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
-        self.encode_row_with(row_idx, sink)
+        for (idx, cell) in self.result.rows[row_idx].iter().enumerate() {
+            emit_mssql_cell(cell, |wc| sink.write_cell(idx, wc))?;
+        }
+        Ok(())
     }
 }
 
@@ -115,30 +101,6 @@ fn emit_mssql_cell(
     write(wc)
 }
 
-fn extract_mssql_raw_json_value(result: &MssqlQueryResult) -> Result<Option<Vec<u8>>, String> {
-    if result.rows.is_empty() {
-        return Ok(None);
-    }
-    if result.columns.len() != 1 || result.rows.len() > 1 {
-        return Err("Expected one column and at most one row for a JSON value".to_owned());
-    }
-    let Some(cell) = result.rows[0].first() else {
-        return Err("Expected one JSON column".to_owned());
-    };
-    let data = match cell {
-        MssqlCellValue::String(s) => {
-            validate_json(s.as_bytes())?;
-            s.as_bytes().to_vec()
-        }
-        other => {
-            let mut out = Vec::new();
-            emit_mssql_cell(other, |c| write_json_cell(&mut out, c))?;
-            out
-        }
-    };
-    Ok(Some(data))
-}
-
 fn encode_mssql_wire(result: &MssqlQueryResult, query: WireQuery) -> WireResult {
     let row_count = if result.columns.is_empty() {
         result.rows_affected
@@ -146,18 +108,18 @@ fn encode_mssql_wire(result: &MssqlQueryResult, query: WireQuery) -> WireResult 
         result.rows.len() as u64
     };
     let encoder = MssqlResultWireEncoder { result };
-    let (format, payload) = match query {
-        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
-        WireQuery::JsonValue => (
-            WireOutputFormat::JsonBytes,
-            extract_mssql_raw_json_value(result),
-        ),
-    };
-    WireResult {
-        payload,
-        format,
-        row_count,
-    }
+    encode_wire_result(&encoder, row_count, query, || {
+        extract_raw_json_value(
+            result.columns.len(),
+            &result.rows,
+            |row| row.first(),
+            |cell| match cell {
+                MssqlCellValue::String(s) => Some(s.as_str()),
+                _ => None,
+            },
+            |cell, out| emit_mssql_cell(cell, |c| write_json_cell(out, c)),
+        )
+    })
 }
 
 fn extract_arrow_ingest_source(
@@ -420,476 +382,497 @@ impl SyncMSSQLClient {
     }
 }
 
-#[pymethods]
-impl SyncMSSQLClient {
-    #[new]
-    #[pyo3(signature = (
-        dsn=None,
-        *,
-        host=None,
-        port=None,
-        instance_name=None,
-        database=None,
-        user=None,
-        password=None,
-        application_name=None,
-        encryption=None,
-        trust_server_certificate=None,
-        tls_profile=None,
-        ca_pem=None,
-        client_cert_pem=None,
-        client_key_pem=None,
-        server_name=None,
-        connect_timeout_ms=None,
-        query_timeout_ms=None,
-        pool_size=5,
-        max_overflow=10,
-        statement_cache_capacity=128,
-        read_only_intent=false,
-        cloudsql_instance=None,
-        cloudsql_ip_type="PUBLIC",
-        cloudsql_auth_type="PASSWORD",
-        cloudsql_proxy_addr=None,
-        aad_token=None
-    ))]
-    fn new(
-        py: Python<'_>,
-        dsn: Option<&str>,
-        host: Option<String>,
-        port: Option<i64>,
-        instance_name: Option<String>,
-        database: Option<String>,
-        user: Option<String>,
-        password: Option<String>,
-        application_name: Option<String>,
-        encryption: Option<&str>,
-        trust_server_certificate: Option<bool>,
-        tls_profile: Option<&str>,
-        ca_pem: Option<Vec<u8>>,
-        client_cert_pem: Option<Vec<u8>>,
-        client_key_pem: Option<Vec<u8>>,
-        server_name: Option<String>,
-        connect_timeout_ms: Option<u64>,
-        query_timeout_ms: Option<u64>,
-        pool_size: u32,
-        max_overflow: u32,
-        statement_cache_capacity: u32,
-        read_only_intent: bool,
-        cloudsql_instance: Option<String>,
-        cloudsql_ip_type: &str,
-        cloudsql_auth_type: &str,
-        cloudsql_proxy_addr: Option<String>,
-        aad_token: Option<String>,
-    ) -> PyResult<Self> {
-        let cfg = build_mssql_config(
-            dsn,
-            host,
-            port,
-            instance_name,
-            database,
-            user,
-            password,
-            application_name,
-            encryption,
-            trust_server_certificate,
-            tls_profile,
-            ca_pem,
-            client_cert_pem,
-            client_key_pem,
-            server_name,
-            connect_timeout_ms,
-            query_timeout_ms,
-            pool_size,
-            max_overflow,
-            statement_cache_capacity,
-            read_only_intent,
-            cloudsql_instance,
-            cloudsql_ip_type,
-            cloudsql_auth_type,
-            cloudsql_proxy_addr,
-            aad_token,
-        )
-        .map_err(|e| mssql_error_to_py(py, e))?;
-        let client = MssqlClient::new(cfg).map_err(|e| mssql_error_to_py(py, e))?;
-        Ok(Self {
-            inner: Arc::new(client),
-            lease: Arc::new(Mutex::new(None)),
-        })
-    }
+macro_rules! impl_mssql_client_pymethods {
+    (
+        $ty:ty,
+        repr = $repr_name:literal,
+        cursor = $cursor_ty:ty,
+        wire_ret = $wire_ret:ty,
+        { $($extra:tt)* }
+    ) => {
+        #[pymethods]
+        impl $ty {
+            #[new]
+            #[pyo3(signature = (
+                dsn=None,
+                *,
+                host=None,
+                port=None,
+                instance_name=None,
+                database=None,
+                user=None,
+                password=None,
+                application_name=None,
+                encryption=None,
+                trust_server_certificate=None,
+                tls_profile=None,
+                ca_pem=None,
+                client_cert_pem=None,
+                client_key_pem=None,
+                server_name=None,
+                connect_timeout_ms=None,
+                query_timeout_ms=None,
+                pool_size=5,
+                max_overflow=10,
+                statement_cache_capacity=128,
+                read_only_intent=false,
+                cloudsql_instance=None,
+                cloudsql_ip_type="PUBLIC",
+                cloudsql_auth_type="PASSWORD",
+                cloudsql_proxy_addr=None,
+                aad_token=None
+            ))]
+            fn new(
+                py: Python<'_>,
+                dsn: Option<&str>,
+                host: Option<String>,
+                port: Option<i64>,
+                instance_name: Option<String>,
+                database: Option<String>,
+                user: Option<String>,
+                password: Option<String>,
+                application_name: Option<String>,
+                encryption: Option<&str>,
+                trust_server_certificate: Option<bool>,
+                tls_profile: Option<&str>,
+                ca_pem: Option<Vec<u8>>,
+                client_cert_pem: Option<Vec<u8>>,
+                client_key_pem: Option<Vec<u8>>,
+                server_name: Option<String>,
+                connect_timeout_ms: Option<u64>,
+                query_timeout_ms: Option<u64>,
+                pool_size: u32,
+                max_overflow: u32,
+                statement_cache_capacity: u32,
+                read_only_intent: bool,
+                cloudsql_instance: Option<String>,
+                cloudsql_ip_type: &str,
+                cloudsql_auth_type: &str,
+                cloudsql_proxy_addr: Option<String>,
+                aad_token: Option<String>,
+            ) -> PyResult<Self> {
+                let cfg = build_mssql_config(
+                    dsn,
+                    host,
+                    port,
+                    instance_name,
+                    database,
+                    user,
+                    password,
+                    application_name,
+                    encryption,
+                    trust_server_certificate,
+                    tls_profile,
+                    ca_pem,
+                    client_cert_pem,
+                    client_key_pem,
+                    server_name,
+                    connect_timeout_ms,
+                    query_timeout_ms,
+                    pool_size,
+                    max_overflow,
+                    statement_cache_capacity,
+                    read_only_intent,
+                    cloudsql_instance,
+                    cloudsql_ip_type,
+                    cloudsql_auth_type,
+                    cloudsql_proxy_addr,
+                    aad_token,
+                )
+                .map_err(|e| mssql_error_to_py(py, e))?;
+                let client = MssqlClient::new(cfg).map_err(|e| mssql_error_to_py(py, e))?;
+                Ok(Self {
+                    inner: Arc::new(client),
+                    lease: Arc::new(Mutex::new(None)),
+                })
+            }
 
-    #[getter]
-    fn dsn(&self) -> &str {
-        &self.inner.config().dsn
-    }
+            #[getter]
+            fn dsn(&self) -> &str {
+                &self.inner.config().dsn
+            }
 
-    #[getter]
-    fn host(&self) -> &str {
-        &self.inner.config().host
-    }
+            #[getter]
+            fn host(&self) -> &str {
+                &self.inner.config().host
+            }
 
-    #[getter]
-    fn port(&self) -> Option<u16> {
-        self.inner.config().port
-    }
+            #[getter]
+            fn port(&self) -> Option<u16> {
+                self.inner.config().port
+            }
 
-    #[getter]
-    fn instance_name(&self) -> Option<&str> {
-        self.inner.config().instance_name.as_deref()
-    }
+            #[getter]
+            fn instance_name(&self) -> Option<&str> {
+                self.inner.config().instance_name.as_deref()
+            }
 
-    #[getter]
-    fn database(&self) -> &str {
-        &self.inner.config().database
-    }
+            #[getter]
+            fn database(&self) -> &str {
+                &self.inner.config().database
+            }
 
-    #[getter]
-    fn user(&self) -> &str {
-        &self.inner.config().user
-    }
+            #[getter]
+            fn user(&self) -> &str {
+                &self.inner.config().user
+            }
 
-    #[getter]
-    fn application_name(&self) -> &str {
-        &self.inner.config().application_name
-    }
+            #[getter]
+            fn application_name(&self) -> &str {
+                &self.inner.config().application_name
+            }
 
-    #[getter]
-    fn encryption(&self) -> &str {
-        self.inner.config().encryption.as_str()
-    }
+            #[getter]
+            fn encryption(&self) -> &str {
+                self.inner.config().encryption.as_str()
+            }
 
-    #[getter]
-    fn trust_server_certificate(&self) -> bool {
-        self.inner.config().trust_server_certificate
-    }
+            #[getter]
+            fn trust_server_certificate(&self) -> bool {
+                self.inner.config().trust_server_certificate
+            }
 
-    #[getter]
-    fn tls_profile(&self) -> &'static str {
-        self.inner.config().tls_profile.as_str()
-    }
+            #[getter]
+            fn tls_profile(&self) -> &'static str {
+                self.inner.config().tls_profile.as_str()
+            }
 
-    #[getter]
-    fn pool_size(&self) -> u32 {
-        self.inner.config().pool_size
-    }
+            #[getter]
+            fn pool_size(&self) -> u32 {
+                self.inner.config().pool_size
+            }
 
-    #[getter]
-    fn max_overflow(&self) -> u32 {
-        self.inner.config().max_overflow
-    }
+            #[getter]
+            fn max_overflow(&self) -> u32 {
+                self.inner.config().max_overflow
+            }
 
-    #[getter]
-    fn statement_cache_capacity(&self) -> u32 {
-        self.inner.config().statement_cache_capacity
-    }
+            #[getter]
+            fn statement_cache_capacity(&self) -> u32 {
+                self.inner.config().statement_cache_capacity
+            }
 
-    #[getter]
-    fn read_only_intent(&self) -> bool {
-        self.inner.config().read_only_intent
-    }
+            #[getter]
+            fn read_only_intent(&self) -> bool {
+                self.inner.config().read_only_intent
+            }
 
-    #[getter]
-    fn cloudsql_instance(&self) -> Option<String> {
-        self.inner.config().cloudsql.as_ref().map(|c| {
-            format!(
-                "{}:{}:{}",
-                c.instance_uri.project, c.instance_uri.region, c.instance_uri.instance
-            )
-        })
-    }
+            #[getter]
+            fn cloudsql_instance(&self) -> Option<String> {
+                self.inner.config().cloudsql.as_ref().map(|c| {
+                    format!(
+                        "{}:{}:{}",
+                        c.instance_uri.project, c.instance_uri.region, c.instance_uri.instance
+                    )
+                })
+            }
 
-    #[getter]
-    fn in_transaction(&self) -> bool {
-        self.inner.in_transaction()
-    }
+            #[getter]
+            fn in_transaction(&self) -> bool {
+                self.inner.in_transaction()
+            }
 
-    #[getter]
-    fn routing_destination(&self) -> Option<(String, u16)> {
-        self.inner.routing_destination()
-    }
+            #[getter]
+            fn routing_destination(&self) -> Option<(String, u16)> {
+                self.inner.routing_destination()
+            }
 
-    #[getter]
-    fn closed(&self) -> bool {
-        self.inner.is_closed()
-    }
+            #[getter]
+            fn closed(&self) -> bool {
+                self.inner.is_closed()
+            }
 
-    fn __repr__(&self) -> String {
-        let cfg = self.inner.config();
-        let aad_token = cfg.effective_aad_token().as_ref().map(|_| "[REDACTED]");
-        format!(
-            "SyncMSSQLClient(dsn={cfg}, host={:?}, port={:?}, instance_name={:?}, database={:?}, user={:?}, password=\"[REDACTED]\", aad_token={:?}, encryption={:?}, cloudsql_instance={:?}, closed={})",
-            cfg.host,
-            cfg.port,
-            cfg.instance_name,
-            cfg.database,
-            cfg.user,
-            aad_token,
-            cfg.encryption.as_str(),
-            self.cloudsql_instance(),
-            self.inner.is_closed()
-        )
-    }
+            fn __repr__(&self) -> String {
+                let cfg = self.inner.config();
+                let aad_token = cfg.effective_aad_token().as_ref().map(|_| "[REDACTED]");
+                format!(
+                    "{}(dsn={cfg}, host={:?}, port={:?}, instance_name={:?}, database={:?}, user={:?}, password=\"[REDACTED]\", aad_token={:?}, encryption={:?}, cloudsql_instance={:?}, closed={})",
+                    $repr_name,
+                    cfg.host,
+                    cfg.port,
+                    cfg.instance_name,
+                    cfg.database,
+                    cfg.user,
+                    aad_token,
+                    cfg.encryption.as_str(),
+                    self.cloudsql_instance(),
+                    self.inner.is_closed()
+                )
+            }
 
-    #[pyo3(signature = (aad_token=None))]
-    fn set_aad_token(&self, py: Python<'_>, aad_token: Option<String>) -> PyResult<()> {
-        self.inner
-            .config()
-            .set_aad_token(aad_token)
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
+            #[pyo3(signature = (aad_token=None))]
+            fn set_aad_token(&self, py: Python<'_>, aad_token: Option<String>) -> PyResult<()> {
+                self.inner
+                    .config()
+                    .set_aad_token(aad_token)
+                    .map_err(|e| mssql_error_to_py(py, e))
+            }
 
-    fn connect(&self, py: Python<'_>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.connect().await })
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
-
-    fn ping(&self, py: Python<'_>) -> PyResult<bool> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.ping().await })
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
-
-    fn reset_session(&self, py: Python<'_>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.reset_session().await })
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
-
-    fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        let res = run_sync_with_completion_queue(py, async move { client.close().await })
-            .map_err(|e| mssql_error_to_py(py, e));
-        self.release_lease(py);
-        res
-    }
-
-    fn attach_lease(&self, py: Python<'_>, release: Py<PyAny>) {
-        let prev = {
-            let mut guard = self
-                .lease
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.replace(LeaseGuard::new(release))
-        };
-        if let Some(mut old) = prev {
-            old.release(py);
-        }
-    }
-
-    fn release_lease(&self, py: Python<'_>) {
-        let prev = {
-            let mut guard = self
-                .lease
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.take()
-        };
-        if let Some(mut old) = prev {
-            old.release(py);
-        }
-    }
-
-    #[pyo3(signature = (*, lazy_begin = false))]
-    fn cursor(&self, lazy_begin: bool) -> cursor::SyncMSSQLCursor {
-        cursor::SyncMSSQLCursor::new(Arc::clone(&self.inner), lazy_begin)
-    }
-
-    fn cancel(&self, py: Python<'_>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.cancel().await })
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
-
-    #[pyo3(signature = (sql, parameters=None))]
-    fn execute(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<u64> {
-        let (rewritten, params) =
-            prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.execute(rewritten, params).await })
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
-
-    #[pyo3(signature = (sql, params=None, *, status=200))]
-    fn fetch_json_bytes(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        status: i64,
-    ) -> PyResult<Py<PyAny>> {
-        self.fetch_wire(
-            py,
-            sql,
-            params,
-            status,
-            WireQuery::Rows(WireOutputFormat::JsonBytes),
-        )
-    }
-
-    #[pyo3(signature = (sql, params=None, *, status=200))]
-    fn fetch_msgpack_bytes(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        status: i64,
-    ) -> PyResult<Py<PyAny>> {
-        self.fetch_wire(
-            py,
-            sql,
-            params,
-            status,
-            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
-        )
-    }
-
-    #[pyo3(signature = (sql, params=None, *, status=200))]
-    fn fetch_raw_json_value(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        status: i64,
-    ) -> PyResult<Py<PyAny>> {
-        self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
-    }
-
-    fn execute_many(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameter_sets: &Bound<'_, PyAny>,
-    ) -> PyResult<u64> {
-        let batches = prepare_many_sql_and_params(sql, parameter_sets)
-            .map_err(|e| mssql_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.execute_many(batches).await })
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
-
-    #[pyo3(signature = (isolation_level=None))]
-    fn begin(&self, py: Python<'_>, isolation_level: Option<String>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move {
-            client.begin_transaction(isolation_level).await
-        })
-        .map_err(|e| mssql_error_to_py(py, e))
-    }
-
-    fn commit(&self, py: Python<'_>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.commit_transaction().await })
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
-
-    fn rollback(&self, py: Python<'_>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.rollback_transaction().await })
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
-
-    fn savepoint(&self, py: Python<'_>, name: String) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.savepoint(name).await })
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
-
-    fn rollback_to_savepoint(&self, py: Python<'_>, name: String) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.rollback_to_savepoint(name).await })
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
-
-    fn release_savepoint(&self, py: Python<'_>, name: String) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.release_savepoint(name).await })
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
-
-    #[pyo3(signature = (sql, parameters=None))]
-    fn select_to_arrow(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        let (rewritten, params) =
-            prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        let (shm_name, byte_len, row_count, region) =
-            run_sync_with_completion_queue(py, async move {
-                client.select_to_arrow(rewritten, params).await
-            })
-            .map_err(|e| mssql_error_to_py(py, e))?;
-        construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
-    }
-
-    #[pyo3(signature = (sql, parameters=None, batch_size=1024))]
-    fn stream_arrow_batches(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-        batch_size: usize,
-    ) -> PyResult<Py<PyAny>> {
-        let (rewritten, params) =
-            prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        let batches = run_sync_with_completion_queue(py, async move {
-            client
-                .stream_arrow_batches(rewritten, params, batch_size)
-                .await
-        })
-        .map_err(|e| mssql_error_to_py(py, e))?;
-
-        let list = PyList::empty(py);
-        for (shm_name, byte_len, row_count, region) in batches {
-            let cursor = construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)?;
-            list.append(cursor)?;
-        }
-        Ok(list.into_any().unbind())
-    }
-
-    #[pyo3(signature = (table, source, columns=None))]
-    fn load_from_arrow(
-        &self,
-        py: Python<'_>,
-        table: String,
-        source: &Bound<'_, PyAny>,
-        columns: Option<Vec<String>>,
-    ) -> PyResult<u64> {
-        let ingest_source =
-            extract_arrow_ingest_source(py, source).map_err(|e| mssql_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move {
-            match ingest_source {
-                ArrowIngestSource::FfiStream(input) => {
-                    client.load_from_arrow_stream(table, input, columns).await
-                }
-                ArrowIngestSource::IpcBytes(bytes) => {
-                    client.load_from_arrow_ipc(table, bytes, columns).await
-                }
-                ArrowIngestSource::ShmName(name) => {
-                    client.load_from_arrow_shm(table, name, columns).await
+            fn attach_lease(&self, py: Python<'_>, release: Py<PyAny>) {
+                let prev = {
+                    let mut guard = self
+                        .lease
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.replace(LeaseGuard::new(release))
+                };
+                if let Some(mut old) = prev {
+                    old.release(py);
                 }
             }
-        })
-        .map_err(|e| mssql_error_to_py(py, e))
-    }
 
-    fn lease_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        lease_stats_to_py(py, &self.inner)
-    }
+            fn release_lease(&self, py: Python<'_>) {
+                let prev = {
+                    let mut guard = self
+                        .lease
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.take()
+                };
+                if let Some(mut old) = prev {
+                    old.release(py);
+                }
+            }
 
-    fn statement_cache_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        stmt_cache_stats_to_py(py, &self.inner)
-    }
+            #[pyo3(signature = (*, lazy_begin = false))]
+            fn cursor(&self, lazy_begin: bool) -> $cursor_ty {
+                <$cursor_ty>::new(Arc::clone(&self.inner), lazy_begin)
+            }
+
+            #[pyo3(signature = (sql, params=None, *, status=200))]
+            fn fetch_json_bytes(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                status: i64,
+            ) -> PyResult<$wire_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    WireQuery::Rows(vertebra_db::wire_encode::WireOutputFormat::JsonBytes),
+                )
+            }
+
+            #[pyo3(signature = (sql, params=None, *, status=200))]
+            fn fetch_msgpack_bytes(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                status: i64,
+            ) -> PyResult<$wire_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    WireQuery::Rows(vertebra_db::wire_encode::WireOutputFormat::MsgPackBytes),
+                )
+            }
+
+            #[pyo3(signature = (sql, params=None, *, status=200))]
+            fn fetch_raw_json_value(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params: Option<&Bound<'_, PyAny>>,
+                status: i64,
+            ) -> PyResult<$wire_ret> {
+                self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
+            }
+
+            fn lease_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+                lease_stats_to_py(py, &self.inner)
+            }
+
+            fn statement_cache_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+                stmt_cache_stats_to_py(py, &self.inner)
+            }
+
+            $($extra)*
+        }
+    };
 }
+
+impl_mssql_client_pymethods!(
+    SyncMSSQLClient,
+    repr = "SyncMSSQLClient",
+    cursor = cursor::SyncMSSQLCursor,
+    wire_ret = Py<PyAny>,
+    {
+        fn connect(&self, py: Python<'_>) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.connect().await })
+                .map_err(|e| mssql_error_to_py(py, e))
+        }
+
+        fn ping(&self, py: Python<'_>) -> PyResult<bool> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.ping().await })
+                .map_err(|e| mssql_error_to_py(py, e))
+        }
+
+        fn reset_session(&self, py: Python<'_>) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.reset_session().await })
+                .map_err(|e| mssql_error_to_py(py, e))
+        }
+
+        fn close(&self, py: Python<'_>) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            let res = run_sync_with_completion_queue(py, async move { client.close().await })
+                .map_err(|e| mssql_error_to_py(py, e));
+            self.release_lease(py);
+            res
+        }
+
+        fn cancel(&self, py: Python<'_>) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.cancel().await })
+                .map_err(|e| mssql_error_to_py(py, e))
+        }
+
+        #[pyo3(signature = (sql, parameters=None))]
+        fn execute(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<u64> {
+            let (rewritten, params) =
+                prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.execute(rewritten, params).await })
+                .map_err(|e| mssql_error_to_py(py, e))
+        }
+
+        fn execute_many(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameter_sets: &Bound<'_, PyAny>,
+        ) -> PyResult<u64> {
+            let batches = prepare_many_sql_and_params(sql, parameter_sets)
+                .map_err(|e| mssql_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.execute_many(batches).await })
+                .map_err(|e| mssql_error_to_py(py, e))
+        }
+
+        #[pyo3(signature = (isolation_level=None))]
+        fn begin(&self, py: Python<'_>, isolation_level: Option<String>) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move {
+                client.begin_transaction(isolation_level).await
+            })
+            .map_err(|e| mssql_error_to_py(py, e))
+        }
+
+        fn commit(&self, py: Python<'_>) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.commit_transaction().await })
+                .map_err(|e| mssql_error_to_py(py, e))
+        }
+
+        fn rollback(&self, py: Python<'_>) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.rollback_transaction().await })
+                .map_err(|e| mssql_error_to_py(py, e))
+        }
+
+        fn savepoint(&self, py: Python<'_>, name: String) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.savepoint(name).await })
+                .map_err(|e| mssql_error_to_py(py, e))
+        }
+
+        fn rollback_to_savepoint(&self, py: Python<'_>, name: String) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.rollback_to_savepoint(name).await })
+                .map_err(|e| mssql_error_to_py(py, e))
+        }
+
+        fn release_savepoint(&self, py: Python<'_>, name: String) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.release_savepoint(name).await })
+                .map_err(|e| mssql_error_to_py(py, e))
+        }
+
+        #[pyo3(signature = (sql, parameters=None))]
+        fn select_to_arrow(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Py<PyAny>> {
+            let (rewritten, params) =
+                prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            let (shm_name, byte_len, row_count, region) =
+                run_sync_with_completion_queue(py, async move {
+                    client.select_to_arrow(rewritten, params).await
+                })
+                .map_err(|e| mssql_error_to_py(py, e))?;
+            construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
+        }
+
+        #[pyo3(signature = (sql, parameters=None, batch_size=1024))]
+        fn stream_arrow_batches(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+            batch_size: usize,
+        ) -> PyResult<Py<PyAny>> {
+            let (rewritten, params) =
+                prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            let batches = run_sync_with_completion_queue(py, async move {
+                client
+                    .stream_arrow_batches(rewritten, params, batch_size)
+                    .await
+            })
+            .map_err(|e| mssql_error_to_py(py, e))?;
+
+            let list = PyList::empty(py);
+            for (shm_name, byte_len, row_count, region) in batches {
+                let cursor = construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)?;
+                list.append(cursor)?;
+            }
+            Ok(list.into_any().unbind())
+        }
+
+        #[pyo3(signature = (table, source, columns=None))]
+        fn load_from_arrow(
+            &self,
+            py: Python<'_>,
+            table: String,
+            source: &Bound<'_, PyAny>,
+            columns: Option<Vec<String>>,
+        ) -> PyResult<u64> {
+            let ingest_source =
+                extract_arrow_ingest_source(py, source).map_err(|e| mssql_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move {
+                match ingest_source {
+                    ArrowIngestSource::FfiStream(input) => {
+                        client.load_from_arrow_stream(table, input, columns).await
+                    }
+                    ArrowIngestSource::IpcBytes(bytes) => {
+                        client.load_from_arrow_ipc(table, bytes, columns).await
+                    }
+                    ArrowIngestSource::ShmName(name) => {
+                        client.load_from_arrow_shm(table, name, columns).await
+                    }
+                }
+            })
+            .map_err(|e| mssql_error_to_py(py, e))
+        }
+    }
+);
 
 /// Asynchronous pure-Rust Microsoft SQL Server (TDS 7.4) client exposed to Python (`vertebra.db.adapters.mssql._native.AsyncMSSQLClient`).
 #[pyclass(
@@ -935,560 +918,270 @@ impl AsyncMSSQLClient {
     }
 }
 
-#[pymethods]
-impl AsyncMSSQLClient {
-    #[new]
-    #[pyo3(signature = (
-        dsn=None,
-        *,
-        host=None,
-        port=None,
-        instance_name=None,
-        database=None,
-        user=None,
-        password=None,
-        application_name=None,
-        encryption=None,
-        trust_server_certificate=None,
-        tls_profile=None,
-        ca_pem=None,
-        client_cert_pem=None,
-        client_key_pem=None,
-        server_name=None,
-        connect_timeout_ms=None,
-        query_timeout_ms=None,
-        pool_size=5,
-        max_overflow=10,
-        statement_cache_capacity=128,
-        read_only_intent=false,
-        cloudsql_instance=None,
-        cloudsql_ip_type="PUBLIC",
-        cloudsql_auth_type="PASSWORD",
-        cloudsql_proxy_addr=None,
-        aad_token=None
-    ))]
-    fn new(
-        py: Python<'_>,
-        dsn: Option<&str>,
-        host: Option<String>,
-        port: Option<i64>,
-        instance_name: Option<String>,
-        database: Option<String>,
-        user: Option<String>,
-        password: Option<String>,
-        application_name: Option<String>,
-        encryption: Option<&str>,
-        trust_server_certificate: Option<bool>,
-        tls_profile: Option<&str>,
-        ca_pem: Option<Vec<u8>>,
-        client_cert_pem: Option<Vec<u8>>,
-        client_key_pem: Option<Vec<u8>>,
-        server_name: Option<String>,
-        connect_timeout_ms: Option<u64>,
-        query_timeout_ms: Option<u64>,
-        pool_size: u32,
-        max_overflow: u32,
-        statement_cache_capacity: u32,
-        read_only_intent: bool,
-        cloudsql_instance: Option<String>,
-        cloudsql_ip_type: &str,
-        cloudsql_auth_type: &str,
-        cloudsql_proxy_addr: Option<String>,
-        aad_token: Option<String>,
-    ) -> PyResult<Self> {
-        let cfg = build_mssql_config(
-            dsn,
-            host,
-            port,
-            instance_name,
-            database,
-            user,
-            password,
-            application_name,
-            encryption,
-            trust_server_certificate,
-            tls_profile,
-            ca_pem,
-            client_cert_pem,
-            client_key_pem,
-            server_name,
-            connect_timeout_ms,
-            query_timeout_ms,
-            pool_size,
-            max_overflow,
-            statement_cache_capacity,
-            read_only_intent,
-            cloudsql_instance,
-            cloudsql_ip_type,
-            cloudsql_auth_type,
-            cloudsql_proxy_addr,
-            aad_token,
-        )
-        .map_err(|e| mssql_error_to_py(py, e))?;
-        let client = MssqlClient::new(cfg).map_err(|e| mssql_error_to_py(py, e))?;
-        Ok(Self {
-            inner: Arc::new(client),
-            lease: Arc::new(Mutex::new(None)),
-        })
-    }
-
-    #[getter]
-    fn dsn(&self) -> &str {
-        &self.inner.config().dsn
-    }
-
-    #[getter]
-    fn host(&self) -> &str {
-        &self.inner.config().host
-    }
-
-    #[getter]
-    fn port(&self) -> Option<u16> {
-        self.inner.config().port
-    }
-
-    #[getter]
-    fn instance_name(&self) -> Option<&str> {
-        self.inner.config().instance_name.as_deref()
-    }
-
-    #[getter]
-    fn database(&self) -> &str {
-        &self.inner.config().database
-    }
-
-    #[getter]
-    fn user(&self) -> &str {
-        &self.inner.config().user
-    }
-
-    #[getter]
-    fn application_name(&self) -> &str {
-        &self.inner.config().application_name
-    }
-
-    #[getter]
-    fn encryption(&self) -> &str {
-        self.inner.config().encryption.as_str()
-    }
-
-    #[getter]
-    fn trust_server_certificate(&self) -> bool {
-        self.inner.config().trust_server_certificate
-    }
-
-    #[getter]
-    fn tls_profile(&self) -> &'static str {
-        self.inner.config().tls_profile.as_str()
-    }
-
-    #[getter]
-    fn pool_size(&self) -> u32 {
-        self.inner.config().pool_size
-    }
-
-    #[getter]
-    fn max_overflow(&self) -> u32 {
-        self.inner.config().max_overflow
-    }
-
-    #[getter]
-    fn statement_cache_capacity(&self) -> u32 {
-        self.inner.config().statement_cache_capacity
-    }
-
-    #[getter]
-    fn read_only_intent(&self) -> bool {
-        self.inner.config().read_only_intent
-    }
-
-    #[getter]
-    fn cloudsql_instance(&self) -> Option<String> {
-        self.inner.config().cloudsql.as_ref().map(|c| {
-            format!(
-                "{}:{}:{}",
-                c.instance_uri.project, c.instance_uri.region, c.instance_uri.instance
+impl_mssql_client_pymethods!(
+    AsyncMSSQLClient,
+    repr = "AsyncMSSQLClient",
+    cursor = cursor::AsyncMSSQLCursor,
+    wire_ret = TaskAwaitable,
+    {
+        fn connect(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.connect().await },
+                |py, ()| Ok(py.None()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
             )
-        })
-    }
+        }
 
-    #[getter]
-    fn in_transaction(&self) -> bool {
-        self.inner.in_transaction()
-    }
+        fn ping(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.ping().await },
+                |py, ok| Ok(ok.into_pyobject(py)?.to_owned().into_any().unbind()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[getter]
-    fn routing_destination(&self) -> Option<(String, u16)> {
-        self.inner.routing_destination()
-    }
+        fn reset_session(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.reset_session().await },
+                |py, ()| Ok(py.None()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[getter]
-    fn closed(&self) -> bool {
-        self.inner.is_closed()
-    }
+        fn close(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            let client = Arc::clone(&self.inner);
+            let lease = Arc::clone(&self.lease);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    let res = client.close().await;
+                    let guard = lease
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    drop(guard);
+                    res
+                },
+                |py, ()| Ok(py.None()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    fn __repr__(&self) -> String {
-        let cfg = self.inner.config();
-        let aad_token = cfg.effective_aad_token().as_ref().map(|_| "[REDACTED]");
-        format!(
-            "AsyncMSSQLClient(dsn={cfg}, host={:?}, port={:?}, instance_name={:?}, database={:?}, user={:?}, password=\"[REDACTED]\", aad_token={:?}, encryption={:?}, cloudsql_instance={:?}, closed={})",
-            cfg.host,
-            cfg.port,
-            cfg.instance_name,
-            cfg.database,
-            cfg.user,
-            aad_token,
-            cfg.encryption.as_str(),
-            self.cloudsql_instance(),
-            self.inner.is_closed()
-        )
-    }
+        fn cancel(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.cancel().await },
+                |py, ()| Ok(py.None()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    #[pyo3(signature = (aad_token=None))]
-    fn set_aad_token(&self, py: Python<'_>, aad_token: Option<String>) -> PyResult<()> {
-        self.inner
-            .config()
-            .set_aad_token(aad_token)
-            .map_err(|e| mssql_error_to_py(py, e))
-    }
+        #[pyo3(signature = (sql, parameters=None))]
+        fn execute(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<TaskAwaitable> {
+            let (rewritten, params) =
+                prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.execute(rewritten, params).await },
+                |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    fn connect(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.connect().await },
-            |py, ()| Ok(py.None()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        fn execute_many(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameter_sets: &Bound<'_, PyAny>,
+        ) -> PyResult<TaskAwaitable> {
+            let batches = prepare_many_sql_and_params(sql, parameter_sets)
+                .map_err(|e| mssql_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.execute_many(batches).await },
+                |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    fn ping(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.ping().await },
-            |py, ok| Ok(ok.into_pyobject(py)?.to_owned().into_any().unbind()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        #[pyo3(signature = (isolation_level=None))]
+        fn begin(
+            &self,
+            py: Python<'_>,
+            isolation_level: Option<String>,
+        ) -> PyResult<TaskAwaitable> {
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.begin_transaction(isolation_level).await },
+                |py, ()| Ok(py.None()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    fn reset_session(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.reset_session().await },
-            |py, ()| Ok(py.None()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        fn commit(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.commit_transaction().await },
+                |py, ()| Ok(py.None()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    fn close(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let client = Arc::clone(&self.inner);
-        let lease = Arc::clone(&self.lease);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                let res = client.close().await;
-                let guard = lease
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                drop(guard);
-                res
-            },
-            |py, ()| Ok(py.None()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
+        fn rollback(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.rollback_transaction().await },
+                |py, ()| Ok(py.None()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
 
-    fn attach_lease(&self, py: Python<'_>, release: Py<PyAny>) {
-        let prev = {
-            let mut guard = self
-                .lease
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.replace(LeaseGuard::new(release))
-        };
-        if let Some(mut old) = prev {
-            old.release(py);
+        fn savepoint(&self, py: Python<'_>, name: String) -> PyResult<TaskAwaitable> {
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.savepoint(name).await },
+                |py, ()| Ok(py.None()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
+
+        fn rollback_to_savepoint(&self, py: Python<'_>, name: String) -> PyResult<TaskAwaitable> {
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.rollback_to_savepoint(name).await },
+                |py, ()| Ok(py.None()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
+
+        fn release_savepoint(&self, py: Python<'_>, name: String) -> PyResult<TaskAwaitable> {
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.release_savepoint(name).await },
+                |py, ()| Ok(py.None()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
+
+        #[pyo3(signature = (sql, parameters=None))]
+        fn select_to_arrow(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<TaskAwaitable> {
+            let (rewritten, params) =
+                prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.select_to_arrow(rewritten, params).await },
+                |py, (shm_name, byte_len, row_count, region)| {
+                    construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
+                },
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
+
+        #[pyo3(signature = (sql, parameters=None, batch_size=1024))]
+        fn stream_arrow_batches(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+            batch_size: usize,
+        ) -> PyResult<TaskAwaitable> {
+            let (rewritten, params) =
+                prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    client
+                        .stream_arrow_batches(rewritten, params, batch_size)
+                        .await
+                },
+                |py, batches| {
+                    let list = PyList::empty(py);
+                    for (shm_name, byte_len, row_count, region) in batches {
+                        let cursor =
+                            construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)?;
+                        list.append(cursor)?;
+                    }
+                    Ok(list.into_any().unbind())
+                },
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
+        }
+
+        #[pyo3(signature = (table, source, columns=None))]
+        fn load_from_arrow(
+            &self,
+            py: Python<'_>,
+            table: String,
+            source: &Bound<'_, PyAny>,
+            columns: Option<Vec<String>>,
+        ) -> PyResult<TaskAwaitable> {
+            let ingest_source =
+                extract_arrow_ingest_source(py, source).map_err(|e| mssql_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    match ingest_source {
+                        ArrowIngestSource::FfiStream(input) => {
+                            client.load_from_arrow_stream(table, input, columns).await
+                        }
+                        ArrowIngestSource::IpcBytes(bytes) => {
+                            client.load_from_arrow_ipc(table, bytes, columns).await
+                        }
+                        ArrowIngestSource::ShmName(name) => {
+                            client.load_from_arrow_shm(table, name, columns).await
+                        }
+                    }
+                },
+                |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
+                mssql_error_to_py,
+                MSSQL_COMPLETION_DRAINER_ATTR,
+            )
         }
     }
-
-    fn release_lease(&self, py: Python<'_>) {
-        let prev = {
-            let mut guard = self
-                .lease
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.take()
-        };
-        if let Some(mut old) = prev {
-            old.release(py);
-        }
-    }
-
-    #[pyo3(signature = (*, lazy_begin = false))]
-    fn cursor(&self, lazy_begin: bool) -> cursor::AsyncMSSQLCursor {
-        cursor::AsyncMSSQLCursor::new(Arc::clone(&self.inner), lazy_begin)
-    }
-
-    fn cancel(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.cancel().await },
-            |py, ()| Ok(py.None()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    #[pyo3(signature = (sql, parameters=None))]
-    fn execute(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<TaskAwaitable> {
-        let (rewritten, params) =
-            prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.execute(rewritten, params).await },
-            |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    #[pyo3(signature = (sql, params=None, *, status=200))]
-    fn fetch_json_bytes(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        status: i64,
-    ) -> PyResult<TaskAwaitable> {
-        self.fetch_wire(
-            py,
-            sql,
-            params,
-            status,
-            WireQuery::Rows(WireOutputFormat::JsonBytes),
-        )
-    }
-
-    #[pyo3(signature = (sql, params=None, *, status=200))]
-    fn fetch_msgpack_bytes(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        status: i64,
-    ) -> PyResult<TaskAwaitable> {
-        self.fetch_wire(
-            py,
-            sql,
-            params,
-            status,
-            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
-        )
-    }
-
-    #[pyo3(signature = (sql, params=None, *, status=200))]
-    fn fetch_raw_json_value(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        status: i64,
-    ) -> PyResult<TaskAwaitable> {
-        self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
-    }
-
-    fn execute_many(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameter_sets: &Bound<'_, PyAny>,
-    ) -> PyResult<TaskAwaitable> {
-        let batches = prepare_many_sql_and_params(sql, parameter_sets)
-            .map_err(|e| mssql_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.execute_many(batches).await },
-            |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    #[pyo3(signature = (isolation_level=None))]
-    fn begin(&self, py: Python<'_>, isolation_level: Option<String>) -> PyResult<TaskAwaitable> {
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.begin_transaction(isolation_level).await },
-            |py, ()| Ok(py.None()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    fn commit(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.commit_transaction().await },
-            |py, ()| Ok(py.None()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    fn rollback(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.rollback_transaction().await },
-            |py, ()| Ok(py.None()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    fn savepoint(&self, py: Python<'_>, name: String) -> PyResult<TaskAwaitable> {
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.savepoint(name).await },
-            |py, ()| Ok(py.None()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    fn rollback_to_savepoint(&self, py: Python<'_>, name: String) -> PyResult<TaskAwaitable> {
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.rollback_to_savepoint(name).await },
-            |py, ()| Ok(py.None()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    fn release_savepoint(&self, py: Python<'_>, name: String) -> PyResult<TaskAwaitable> {
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.release_savepoint(name).await },
-            |py, ()| Ok(py.None()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    #[pyo3(signature = (sql, parameters=None))]
-    fn select_to_arrow(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<TaskAwaitable> {
-        let (rewritten, params) =
-            prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move { client.select_to_arrow(rewritten, params).await },
-            |py, (shm_name, byte_len, row_count, region)| {
-                construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
-            },
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    #[pyo3(signature = (sql, parameters=None, batch_size=1024))]
-    fn stream_arrow_batches(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-        batch_size: usize,
-    ) -> PyResult<TaskAwaitable> {
-        let (rewritten, params) =
-            prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                client
-                    .stream_arrow_batches(rewritten, params, batch_size)
-                    .await
-            },
-            |py, batches| {
-                let list = PyList::empty(py);
-                for (shm_name, byte_len, row_count, region) in batches {
-                    let cursor =
-                        construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)?;
-                    list.append(cursor)?;
-                }
-                Ok(list.into_any().unbind())
-            },
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    #[pyo3(signature = (table, source, columns=None))]
-    fn load_from_arrow(
-        &self,
-        py: Python<'_>,
-        table: String,
-        source: &Bound<'_, PyAny>,
-        columns: Option<Vec<String>>,
-    ) -> PyResult<TaskAwaitable> {
-        let ingest_source =
-            extract_arrow_ingest_source(py, source).map_err(|e| mssql_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                match ingest_source {
-                    ArrowIngestSource::FfiStream(input) => {
-                        client.load_from_arrow_stream(table, input, columns).await
-                    }
-                    ArrowIngestSource::IpcBytes(bytes) => {
-                        client.load_from_arrow_ipc(table, bytes, columns).await
-                    }
-                    ArrowIngestSource::ShmName(name) => {
-                        client.load_from_arrow_shm(table, name, columns).await
-                    }
-                }
-            },
-            |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),
-            mssql_error_to_py,
-            MSSQL_COMPLETION_DRAINER_ATTR,
-        )
-    }
-
-    fn lease_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        lease_stats_to_py(py, &self.inner)
-    }
-
-    fn statement_cache_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        stmt_cache_stats_to_py(py, &self.inner)
-    }
-}
+);
 
 #[cfg(test)]
 mod tests {
@@ -1620,6 +1313,7 @@ mod wire_encode_tests {
     use super::*;
     use crate::codecs::MssqlColumnMeta;
     use tiberius::ColumnType;
+    use vertebra_db::wire_encode::WireOutputFormat;
 
     #[test]
     fn encodes_mssql_rows_json_msgpack_and_non_finite() {

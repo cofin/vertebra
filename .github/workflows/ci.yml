@@ -236,17 +236,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/cache@v6
+      - uses: $/.github/actions/build-ts
         with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('src/ts/vertebra-client/bun.lock') }}
-          restore-keys: |
-            bun-${{ runner.os }}-
-      - name: Install and check TypeScript package
-        run: |
-          (cd src/ts/vertebra-client && bun install --frozen-lockfile)
-          make lint-ts
+          build: "false"
+      - name: Check TypeScript package
+        run: make lint-ts
 
   build-ts:
     runs-on: ubuntu-slim
@@ -263,27 +257,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/cache@v6
+      - uses: $/.github/actions/build-ts
         with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('src/ts/vertebra-client/bun.lock') }}
-          restore-keys: |
-            bun-${{ runner.os }}-
-      - name: Build TypeScript client bundle once
-        working-directory: src/ts/vertebra-client
-        run: |
-          bun install --frozen-lockfile
-          bun run build
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ts-bundle
-          path: |
-            src/py/vertebra/server/_js/bundle/
-            src/ts/vertebra-client/dist/
-          retention-days: 1
-          compression-level: 6
-          if-no-files-found: error
+          artifact-name: ts-bundle
+          retention-days: "1"
 
   lint-python:
     runs-on: ubuntu-latest
@@ -311,7 +288,7 @@ jobs:
             .venv
             .mypy_cache
             .ruff_cache
-          key: py-lint-venv-${{ runner.os }}-3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          key: py-lint-venv-${{ runner.os }}-3.12-${{ hashFiles('uv.lock') }}
           restore-keys: |
             py-lint-venv-${{ runner.os }}-3.12-
       - name: Install Python lint dependencies without compiling Rust
@@ -362,21 +339,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/cache@v6
+      - uses: $/.github/actions/build-ts
         with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('src/ts/vertebra-client/bun.lock') }}
-          restore-keys: |
-            bun-${{ runner.os }}-
+          build: "false"
       - uses: actions/download-artifact@v8
         with:
           name: ts-bundle
           path: src
       - name: Run TypeScript tests with coverage thresholds
-        run: |
-          (cd src/ts/vertebra-client && bun install --frozen-lockfile)
-          make ts-coverage
+        run: make ts-coverage
 
   build-docs:
     runs-on: ubuntu-slim
@@ -400,7 +371,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .venv
-          key: venv-doc-${{ runner.os }}-3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          key: venv-doc-${{ runner.os }}-3.12-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            venv-doc-${{ runner.os }}-3.12-
       - name: Install documentation dependencies
         if: steps.doc-venv.outputs.cache-hit != 'true'
         run: uv sync --frozen --no-install-project --only-group doc
@@ -449,25 +422,12 @@ jobs:
           sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
           sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
           sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
-      - uses: $/.github/actions/setup-python-env
+      - uses: $/.github/actions/setup-python-wheels
         with:
           python-version: "3.14"
-          enable-cache: false
-          save-cache: false
-      - name: Cache Python 3.14 test and build environment
-        id: py314-venv
-        uses: actions/cache@v6
-        with:
-          path: .venv
-          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-      - name: Download prebuilt TypeScript client bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: ts-bundle
-          path: src
-      - name: Install Python 3.14 build, lint, and test dependencies
-        if: steps.py314-venv.outputs.cache-hit != 'true'
-        run: uv sync --frozen --no-install-local --group dev
+          save-venv: "true"
+          sync-mode: "dev"
+          ts-artifact: "ts-bundle"
       - name: Build native wheels, sdists, and server binary for Python 3.14
         if: steps.wheels-cache.outputs.cache-hit != 'true'
         env:
@@ -521,36 +481,19 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: $/.github/actions/setup-python-env
+      - uses: $/.github/actions/setup-python-wheels
         with:
           python-version: "3.14"
-          enable-cache: false
-          save-cache: false
-      - name: Restore Python 3.14 environment
-        id: py314-venv
-        uses: actions/cache/restore@v6
-        with:
-          path: .venv
-          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          save-venv: "false"
+          sync-mode: "test"
+          wheel-artifact: "ci-wheels-3.14"
+          ts-artifact: "ts-bundle"
+          install-wheels: "true"
       - name: Set up Node.js for generated-project tests
         uses: actions/setup-node@v7
         with:
           node-version: "24"
           package-manager-cache: false
-      - name: Download prebuilt wheels and TS bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: ci-wheels-3.14
-          path: dist/wheels
-      - uses: actions/download-artifact@v8
-        with:
-          name: ts-bundle
-          path: src
-      - name: Install missing test dependencies if cache missed
-        if: steps.py314-venv.outputs.cache-hit != 'true'
-        run: uv sync --frozen --no-install-local --extra server --group test
-      - name: Install prebuilt 3.14 wheels
-        run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
       - name: Run Python 3.14 canary tests with sys.monitoring branch coverage
         run: |
           rm -f .coverage .coverage.* coverage.xml coverage.json
@@ -614,41 +557,19 @@ jobs:
       - uses: $/.github/actions/setup-rust-build
         if: steps.wheels-cache.outputs.cache-hit != 'true'
         with:
-          shared-key: "vertebra-dev"
-          save-cache: false
+          shared-key: ${{ matrix.python-version == '3.14t' && 'vertebra-dev-3.14t' || 'vertebra-dev' }}
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.python-version == '3.14t' }}
+          cache-on-failure: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.python-version == '3.14t' }}
           sccache-backend: ${{ vars.SCCACHE_BACKEND }}
           sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
           sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
           sccache-region: ${{ vars.SCCACHE_REGION || 'auto' }}
-      - uses: $/.github/actions/setup-python-env
+      - uses: $/.github/actions/setup-python-wheels
         with:
           python-version: ${{ matrix.python-version }}
-          enable-cache: false
-          cache-python: ${{ matrix.python-version == '3.14t' }}
-          save-cache: false
-      - name: Cache Python ${{ matrix.python-version }} environment
-        id: py-venv
-        uses: actions/cache@v6
-        with:
-          path: .venv
-          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}${{ endsWith(matrix.python-version, 't') && '-nodev' || '' }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-      - name: Download prebuilt TypeScript client bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: ts-bundle
-          path: src
-      - name: Install build, lint, and test dependencies
-        if: steps.py-venv.outputs.cache-hit != 'true'
-        env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
-        run: |
-          if [[ "$PYTHON_VERSION" == *t ]]; then
-            CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
-            export CXXFLAGS
-            uv sync --frozen --no-install-local --no-dev --group test --group build --group lint
-          else
-            uv sync --frozen --no-install-local --group dev
-          fi
+          save-venv: "true"
+          sync-mode: "dev"
+          ts-artifact: "ts-bundle"
       - name: Build native wheels and server binary for Python ${{ matrix.python-version }}
         if: steps.wheels-cache.outputs.cache-hit != 'true'
         env:
@@ -694,46 +615,19 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: $/.github/actions/setup-python-env
+      - uses: $/.github/actions/setup-python-wheels
         with:
           python-version: ${{ matrix.python-version }}
-          enable-cache: false
-          cache-python: ${{ matrix.python-version == '3.14t' }}
-          save-cache: false
-      - name: Restore Python ${{ matrix.python-version }} environment
-        id: py-venv
-        uses: actions/cache/restore@v6
-        with:
-          path: .venv
-          key: venv-ci-${{ runner.os }}-py${{ matrix.python-version }}${{ endsWith(matrix.python-version, 't') && '-nodev' || '' }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+          save-venv: "false"
+          sync-mode: "test"
+          wheel-artifact: ci-wheels-${{ matrix.python-version }}
+          ts-artifact: "ts-bundle"
+          install-wheels: "true"
       - name: Set up Node.js for generated-project tests
         uses: actions/setup-node@v7
         with:
           node-version: "24"
           package-manager-cache: false
-      - name: Download prebuilt wheels and TS bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: ci-wheels-${{ matrix.python-version }}
-          path: dist/wheels
-      - uses: actions/download-artifact@v8
-        with:
-          name: ts-bundle
-          path: src
-      - name: Install test dependencies if cache missed
-        if: steps.py-venv.outputs.cache-hit != 'true'
-        env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
-        run: |
-          if [[ "$PYTHON_VERSION" == *t ]]; then
-            CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
-            export CXXFLAGS
-            uv sync --frozen --no-install-local --no-dev --extra server --group test
-          else
-            uv sync --frozen --no-install-local --extra server --group test
-          fi
-      - name: Install prebuilt wheels
-        run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
       - name: Run Python tests
         run: |
           uv run --no-sync pytest -n auto --dist loadscope -m "not repo_meta" src/py/tests/unit -q
@@ -760,28 +654,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: $/.github/actions/setup-python-env
+      - uses: $/.github/actions/setup-python-wheels
         with:
           python-version: "3.14"
-          enable-cache: false
-          save-cache: false
-      - name: Restore Python 3.14 environment
-        id: py314-venv
-        uses: actions/cache/restore@v6
-        with:
-          path: .venv
-          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-      - uses: actions/download-artifact@v8
-        with:
-          name: ci-wheels-3.14
-          path: dist/wheels
-      - uses: actions/download-artifact@v8
-        with:
-          name: ci-sdists-3.14
-          path: dist/sdist
-      - name: Install runtime verification tools if cache missed
-        if: steps.py314-venv.outputs.cache-hit != 'true'
-        run: uv sync --frozen --no-install-local --no-dev --group build
+          save-venv: "false"
+          sync-mode: "build"
+          wheel-artifact: "ci-wheels-3.14"
+          sdist-artifact: "ci-sdists-3.14"
       - name: Verify prebuilt wheels, sdists, linkage, isolation, and vtb smoke
         run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist
       - name: Smoke test onefile executable with bundled bun and node
@@ -891,20 +770,11 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: nextest,cargo-llvm-cov
-      - uses: $/.github/actions/setup-python-env
+      - uses: $/.github/actions/setup-python-wheels
         with:
           python-version: "3.14"
-          enable-cache: false
-          save-cache: false
-      - name: Restore Python 3.14 environment
-        id: py314-venv
-        uses: actions/cache/restore@v6
-        with:
-          path: .venv
-          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-      - name: Provision Python runtime if cache missed
-        if: steps.py314-venv.outputs.cache-hit != 'true'
-        run: uv venv --python 3.14 .venv && uv pip install --python .venv/bin/python "msgspec>=0.23.0" "pydantic>=2.9.0" "attrs>=24.0.0" "sqlalchemy>=2.1.0" "django>=6.0"
+          save-venv: "false"
+          sync-mode: "rust"
       - name: Check Windows target portability
         working-directory: src/rs
         run: cargo check -p vertebra-core --target x86_64-pc-windows-msvc --no-default-features
@@ -912,6 +782,7 @@ jobs:
         run: make rs-coverage
       - name: Run Rust doc tests and non-http3 checks
         run: |
+          set -eo pipefail
           rm -rf /dev/shm/test-* /dev/shm/*vertebra* 2>/dev/null || true
           PY_BIN="$(realpath "$PWD/.venv/bin/python")"
           PY_HOME="$("$PY_BIN" -c 'import sys; print(sys.base_prefix)')"
@@ -921,7 +792,11 @@ jobs:
           export PYTHONPATH="$PWD/src/py:$PY_SITE"
           export LD_LIBRARY_PATH="${PY_LIB}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export PYO3_PYTHON="$PY_BIN"
+          export CARGO_TARGET_DIR="$PWD/src/rs/target/llvm-cov-target"
           cd src/rs
+          llvm_cov_env="$(cargo llvm-cov show-env --sh)"
+          eval "$llvm_cov_env"
+          export LLVM_PROFILE_FILE=/dev/null
           cargo test --doc --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
           cargo nextest run -p vertebra-http --features tls,compression --lib config::tests
           cargo nextest run -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
@@ -951,30 +826,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: $/.github/actions/setup-python-env
+      - uses: $/.github/actions/setup-python-wheels
         with:
           python-version: "3.14"
-          enable-cache: false
-          save-cache: false
-      - name: Restore Python 3.14 environment
-        id: py314-venv
-        uses: actions/cache/restore@v6
-        with:
-          path: .venv
-          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-      - name: Download prebuilt wheels
-        uses: actions/download-artifact@v8
-        with:
-          name: ci-wheels-3.14
-          path: dist/wheels
-      - name: Install missing test dependencies and postgres wheels
-        env:
-          CACHE_HIT: ${{ steps.py314-venv.outputs.cache-hit }}
-        run: |
-          if [ "$CACHE_HIT" != "true" ]; then
-            uv sync --frozen --no-install-local --extra server --group test
-          fi
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,server,postgres,duckdb
+          save-venv: "false"
+          sync-mode: "test"
+          wheel-artifact: "ci-wheels-3.14"
+          install-wheels: "true"
+          wheel-packages: "core,server,postgres,duckdb"
       - name: Record Docker diagnostics start time
         run: echo "DOCKER_EVENTS_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Run zero-skip PostgreSQL ${{ matrix.pg_version }} conformance
@@ -1016,31 +875,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: $/.github/actions/setup-python-env
+      - uses: $/.github/actions/setup-python-wheels
         with:
           python-version: "3.14"
-          enable-cache: false
-          save-cache: false
-      - name: Restore Python 3.14 environment
-        id: py314-venv
-        uses: actions/cache/restore@v6
-        with:
-          path: .venv
-          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-      - name: Download prebuilt wheels
-        uses: actions/download-artifact@v8
-        with:
-          name: ci-wheels-3.14
-          path: dist/wheels
-      - name: Install missing test dependencies and engine wheel
-        env:
-          WHEEL_PACKAGE: ${{ matrix.package }}
-          CACHE_HIT: ${{ steps.py314-venv.outputs.cache-hit }}
-        run: |
-          if [ "$CACHE_HIT" != "true" ]; then
-            uv sync --frozen --no-install-local --extra server --group test
-          fi
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages "core,server,${WHEEL_PACKAGE}"
+          save-venv: "false"
+          sync-mode: "test"
+          wheel-artifact: "ci-wheels-3.14"
+          install-wheels: "true"
+          wheel-packages: core,server,${{ matrix.package }}
       - name: Record Docker diagnostics start time
         if: matrix.engine != 'sqlite' && matrix.engine != 'duckdb'
         run: echo "DOCKER_EVENTS_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
@@ -1070,30 +912,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: $/.github/actions/setup-python-env
+      - uses: $/.github/actions/setup-python-wheels
         with:
           python-version: "3.14"
-          enable-cache: false
-          save-cache: false
-      - name: Restore Python 3.14 environment
-        id: py314-venv
-        uses: actions/cache/restore@v6
-        with:
-          path: .venv
-          key: venv-ci-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-      - name: Download prebuilt wheels
-        uses: actions/download-artifact@v8
-        with:
-          name: ci-wheels-3.14
-          path: dist/wheels
-      - name: Install missing test dependencies and prebuilt oracle wheel
-        env:
-          CACHE_HIT: ${{ steps.py314-venv.outputs.cache-hit }}
-        run: |
-          if [ "$CACHE_HIT" != "true" ]; then
-            uv sync --frozen --no-install-local --extra server --group test
-          fi
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels --packages core,server,oracle
+          save-venv: "false"
+          sync-mode: "test"
+          wheel-artifact: "ci-wheels-3.14"
+          install-wheels: "true"
+          wheel-packages: "core,server,oracle"
       - name: Record Docker diagnostics start time
         run: echo "DOCKER_EVENTS_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Run zero-skip Oracle 23ai conformance

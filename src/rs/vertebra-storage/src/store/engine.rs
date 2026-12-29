@@ -25,7 +25,6 @@ use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 pub use vertebra_core::py_async::{block_on_runtime as block_on_storage, runtime_handle};
 
 use crate::oci::{OciCavageCredentials, OciObjectStore};
-use crate::r2::{R2_UNIFORM_PART_SIZE, UniformPartAccumulator, requires_uniform_part_size};
 
 use super::config::{
     BackendConfig, GcsKmsHttpConnector, GcsKmsKeyOverride, PutConditionalOptions, StoredObjectMeta,
@@ -35,11 +34,12 @@ use super::config::{
     validate_tls_profile_endpoint,
 };
 use super::digest::{DigestAccumulator, VerifyingStream, validate_expected_hex};
-use super::error::{ObjectStoreError, StorageError};
 use super::gcs_compose::{DEFAULT_GCS_BASE_URL, GcsComposeContext};
 use super::multipart::{
     LocalCreateOnlyUpload, MemoryConditionalUpload, MultipartCondition, MultipartUploadSession,
+    R2_UNIFORM_PART_SIZE, UniformPartAccumulator, requires_uniform_part_size,
 };
+use super::{ObjectStoreError, StorageError};
 
 /// Files larger than this stream through multipart uploads in chunks of the same size.
 const FILE_TRANSFER_CHUNK_SIZE: usize = 8 * 1024 * 1024;

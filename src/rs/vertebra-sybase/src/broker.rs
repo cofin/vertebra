@@ -305,24 +305,6 @@ fn sybase_cell_to_scalar(cell: &SybaseCellValue) -> DbRpcScalar {
     }
 }
 
-fn sybase_error_class(kind: SybaseErrorKind) -> &'static str {
-    match kind {
-        SybaseErrorKind::Database => "DatabaseError",
-        SybaseErrorKind::Interface => "InterfaceError",
-        SybaseErrorKind::Data => "DataError",
-        SybaseErrorKind::NotFound => "NotFoundError",
-        SybaseErrorKind::Operational => "OperationalError",
-        SybaseErrorKind::ConnectionFailure => "ConnectionFailure",
-        SybaseErrorKind::PoolExhausted => "PoolExhaustedError",
-        SybaseErrorKind::QueryCancelled => "QueryCancelledError",
-        SybaseErrorKind::SerializationFailure => "SerializationFailure",
-        SybaseErrorKind::Integrity => "IntegrityError",
-        SybaseErrorKind::Internal => "InternalError",
-        SybaseErrorKind::Programming => "ProgrammingError",
-        SybaseErrorKind::NotSupported => "NotSupportedError",
-    }
-}
-
 fn sybase_result_to_outcome(res: SybaseQueryResult) -> BrokerExecOutcome {
     if res.columns.is_empty() {
         BrokerExecOutcome::Count {
@@ -592,7 +574,10 @@ impl BrokerDialect for SybaseBrokerDialect {
     }
 
     fn classify_error(&self, err: &Self::Error) -> (&'static str, Option<String>) {
-        (sybase_error_class(err.kind), err.sqlstate.clone())
+        (
+            err.kind.as_db_error_class().class_name(),
+            err.sqlstate.clone(),
+        )
     }
 }
 
@@ -677,25 +662,9 @@ impl SybaseBrokerBackend {
     /// Return current lease table telemetry counters.
     #[must_use]
     pub fn lease_stats(&self) -> LeaseTableStats {
-        match self.lease_table.as_ref() {
-            Some(table) => table.stats(),
-            None => LeaseTableStats {
-                pool_size: 0,
-                max_overflow: 0,
-                active_leases: 0,
-                primary_in_use: 0,
-                overflow_in_use: 0,
-                waiting_threads: 0,
-                quarantined: 0,
-                total_acquired: 0,
-                total_released: 0,
-                total_expired: 0,
-                total_timeouts: 0,
-                total_reclaimed: 0,
-                total_quarantined: 0,
-                total_disposed: 0,
-            },
-        }
+        self.lease_table
+            .as_deref()
+            .map_or_else(LeaseTableStats::default, ShmLeaseTable::stats)
     }
 
     /// Return current statement cache telemetry counters, if statement caching is enabled.
@@ -750,8 +719,8 @@ mod tests {
     use super::*;
     use crate::errors::SybaseErrorKind;
     use vertebra_core::dbrpc::DbRpcOp;
-    use vertebra_db::dbrpc_test_codec::decode_response;
     use vertebra_db::{DbRpcEncodedResponse, encode_dbrpc_response_frame};
+    use vertebra_test_support::broker::decode_response;
 
     #[test]
     fn dialect_tag_is_16() {
@@ -813,7 +782,7 @@ mod tests {
         request_id: u64,
         sql: Option<&str>,
     ) -> Vec<u8> {
-        vertebra_db::dbrpc_test_codec::encode_request_frame(op, request_id, 0, 0, sql, None)
+        vertebra_test_support::broker::encode_request_frame(op, request_id, 0, 0, sql, None)
     }
 
     fn push_done(buf: &mut Vec<u8>, status: u16, count: i32) {

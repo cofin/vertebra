@@ -3,8 +3,9 @@
  */
 
 import { computeBackoffDelay } from "./client/retry";
-import { type CsrfFetchOptions, csrfFetch } from "./csrf";
+import type { CsrfFetchOptions } from "./csrf";
 import { abortableDelay, forwardAbort } from "./internal/abort";
+import { cancelUnusedBody, dispatchWithSignal } from "./internal/http";
 
 export const ARROW_STREAM_MIME = "application/vnd.apache.arrow.stream";
 export const ARROW_FILE_MIME = "application/vnd.apache.arrow.file";
@@ -53,12 +54,6 @@ function buildHeadersRecord(base: HeadersInit | undefined, override?: HeadersIni
     }
   });
   return record;
-}
-
-function cancelUnusedBody(response: Response): void {
-  if (response.body && !response.body.locked) {
-    void response.body.cancel().catch(() => undefined);
-  }
 }
 
 function validateArrowResponse(response: Response): void {
@@ -195,16 +190,13 @@ export class ArrowStreamClient {
       const requestInit: RequestInit = {
         ...init,
         headers,
-        ...(requestSignal !== undefined ? { signal: requestSignal } : {}),
       };
-      if (this.csrfConfig !== null) {
-        return await csrfFetch(this.endpoint, {
-          ...this.csrfConfig,
-          fetch: this.csrfConfig.fetch ?? fetchFn,
-          ...requestInit,
-        });
-      }
-      return await fetchFn(this.endpoint, requestInit);
+      const effectiveFetch = this.csrfConfig !== null ? (this.csrfConfig.fetch ?? fetchFn) : fetchFn;
+      return await dispatchWithSignal(this.endpoint, requestInit, {
+        signal: requestSignal,
+        csrf: this.csrfConfig ?? undefined,
+        fetchImpl: effectiveFetch,
+      });
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);

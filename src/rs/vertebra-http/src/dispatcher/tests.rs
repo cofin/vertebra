@@ -15,7 +15,7 @@ use crate::body::PendingResponse;
 #[test]
 fn correlation_shards_have_independent_cache_lines_and_preserve_capacity() {
     use std::sync::Mutex;
-    use vertebra_core::layout::{CACHELINE_BYTES, CacheLine};
+    use vertebra_core::buffer::{CACHELINE_BYTES, CacheLine};
     type Shard = Mutex<super::InFlightRequests>;
 
     const {

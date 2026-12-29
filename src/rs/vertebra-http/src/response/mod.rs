@@ -9,7 +9,10 @@ mod ws_upgrade;
 mod zpages;
 
 pub use crate::body::{FrameReceiver, HttpResponse, ResponseBody, full_body, stream_body};
-pub use encode::{build_response, encode_header_map_compact, encode_response_headers};
+pub use encode::{
+    McpObservabilityHeaders, build_response, encode_header_map_compact, encode_response_headers,
+    extract_mcp_observability_headers,
+};
 pub(crate) use zpages::CorrelationCancelGuard;
 
 use crate::backpressure::AdmissionPermit;

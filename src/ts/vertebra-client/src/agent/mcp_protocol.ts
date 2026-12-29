@@ -1,6 +1,7 @@
 import { name as sdkName, version as sdkVersion } from "../../package.json";
+import { cancelUnusedBody, isPlainObject } from "../internal/http";
 import type { TraceContext } from "../telemetry";
-import { consumeRpcSse, extractJsonRpcErrorObject, type JsonObject, rpcObject } from "./json";
+import { consumeRpcSse, extractJsonRpcErrorObject, type JsonObject } from "./json";
 
 export const MCP_PROTOCOL_VERSION = "2026-07-28";
 export const MCP_SESSION_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -131,7 +132,7 @@ function parseMcpHeaderAnnotation(
 function mcpSchemaChildDefinitions(node: JsonObject, key: string): unknown[] {
   const child = node[key];
   if (Array.isArray(child)) return child;
-  if (rpcObject(child) && MCP_SCHEMA_MAP_CHILDREN.has(key)) return Object.values(child);
+  if (isPlainObject(child) && MCP_SCHEMA_MAP_CHILDREN.has(key)) return Object.values(child);
   return [child];
 }
 
@@ -141,15 +142,15 @@ export function mcpParameterHeaders(schema: JsonObject): ParameterHeader[] {
   function visit(node: JsonObject, path: string[], reachable: boolean): void {
     const header = parseMcpHeaderAnnotation(node, path, reachable, seen);
     if (header) result.push(header);
-    if (rpcObject(node.properties)) {
+    if (isPlainObject(node.properties)) {
       const childReachable = reachable && !("$ref" in node);
       for (const [key, child] of Object.entries(node.properties)) {
-        if (rpcObject(child)) visit(child, [...path, key], childReachable);
+        if (isPlainObject(child)) visit(child, [...path, key], childReachable);
       }
     }
     for (const key of MCP_SCHEMA_CHILDREN) {
       for (const definition of mcpSchemaChildDefinitions(node, key)) {
-        if (rpcObject(definition)) visit(definition, path, false);
+        if (isPlainObject(definition)) visit(definition, path, false);
       }
     }
   }
@@ -160,7 +161,7 @@ export function mcpParameterHeaders(schema: JsonObject): ParameterHeader[] {
 export function setMcpParameterHeaders(headers: Headers, declarations: ParameterHeader[], args: unknown): void {
   for (const { name, path, type } of declarations) {
     let value = args;
-    for (const part of path) value = rpcObject(value) && Object.hasOwn(value, part) ? value[part] : undefined;
+    for (const part of path) value = isPlainObject(value) && Object.hasOwn(value, part) ? value[part] : undefined;
     if (value === undefined || value === null) continue;
     if (type === "integer" ? !Number.isSafeInteger(value) : typeof value !== type) {
       throw new MCPClientError(`Invalid body parameter for ${name}`);
@@ -170,7 +171,7 @@ export function setMcpParameterHeaders(headers: Headers, declarations: Parameter
 }
 
 function mcpEnvelope(frame: unknown, status: number, id?: string | number): JsonObject {
-  if (!rpcObject(frame) || frame.jsonrpc !== "2.0") {
+  if (!isPlainObject(frame) || frame.jsonrpc !== "2.0") {
     throw new MCPClientError("Invalid MCP JSON-RPC envelope", { status });
   }
   if ("error" in frame) {
@@ -181,7 +182,7 @@ function mcpEnvelope(frame: unknown, status: number, id?: string | number): Json
     throw new MCPClientError(error.message, { code: error.code, status, data: error.data });
   }
   if (status < 200 || status >= 300) throw new MCPClientError(`MCP HTTP error ${status}`, { status });
-  if ((id !== undefined && frame.id !== id) || !rpcObject(frame.result)) {
+  if ((id !== undefined && frame.id !== id) || !isPlainObject(frame.result)) {
     throw new MCPClientError("Invalid MCP JSON-RPC response", { status });
   }
   return frame.result;
@@ -195,16 +196,14 @@ export async function parseMcpJsonRpcResponse(
   try {
     if (response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
       if (!response.ok) {
-        if (response.body && !response.body.locked) {
-          void response.body.cancel().catch(() => undefined);
-        }
+        cancelUnusedBody(response);
         throw new MCPClientError(`MCP HTTP error ${response.status}`, { status: response.status });
       }
       let result: JsonObject | undefined;
       await consumeRpcSse(
         response,
         async (frame) => {
-          if (rpcObject(frame) && "method" in frame) {
+          if (isPlainObject(frame) && "method" in frame) {
             if (
               frame.jsonrpc !== "2.0" ||
               typeof frame.method !== "string" ||
@@ -264,7 +263,7 @@ export interface MCPTask extends JsonObject {
 }
 
 export function mcpTask(result: JsonObject): MCPTask {
-  const task = rpcObject(result.task) ? result.task : result;
+  const task = isPlainObject(result.task) ? result.task : result;
   if (
     typeof task.taskId !== "string" ||
     !["working", "input_required", "completed", "failed", "cancelled"].some((status) => status === task.status)

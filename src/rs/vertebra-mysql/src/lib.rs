@@ -83,13 +83,6 @@ fn mysql_cell_to_scalar(cell: &DecodedCell) -> DbRpcScalar {
     }
 }
 
-fn mysql_error_class(kind: MySQLErrorKind) -> &'static str {
-    match kind {
-        MySQLErrorKind::ImproperConfiguration => "DatabaseError",
-        other => other.python_exception_name(),
-    }
-}
-
 enum MySqlBrokerError {
     MySql(MySQLError),
     NotSupported(&'static str),
@@ -467,7 +460,11 @@ impl BrokerDialect for MySQLBrokerDialect {
     fn classify_error(&self, err: &Self::Error) -> (&'static str, Option<String>) {
         match err {
             MySqlBrokerError::MySql(inner) => {
-                (mysql_error_class(inner.kind), inner.sqlstate.clone())
+                let class = match inner.kind {
+                    MySQLErrorKind::ImproperConfiguration => "DatabaseError",
+                    other => other.as_db_error_class().class_name(),
+                };
+                (class, inner.sqlstate.clone())
             }
             MySqlBrokerError::NotSupported(_) => ("NotSupportedError", None),
         }

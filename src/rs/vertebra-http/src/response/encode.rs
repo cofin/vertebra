@@ -9,7 +9,6 @@ use crate::cors::CompiledCorsOffload;
 use crate::grpc::{
     GRPC_HEADER_LEN, GrpcError, GrpcStatus, GrpcWireFormat, build_grpc_trailers_only_response,
 };
-use crate::mcp_bridge::extract_mcp_observability_headers;
 use crate::multipart::validate_multipart_body;
 use crate::payload::{
     PayloadError, collect_bounded_body, decode_buffered_body, is_active_content_encoding,
@@ -55,6 +54,31 @@ impl<const N: usize> std::fmt::Write for StackText<N> {
         self.len = end;
         Ok(())
     }
+}
+
+/// MCP JSON-RPC 2.0 observability headers extracted from POST request bodies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpObservabilityHeaders {
+    pub mcp_method: Option<String>,
+    pub mcp_name: Option<String>,
+}
+
+/// Extract `method` and `params.name` from a JSON-RPC 2.0 MCP request payload.
+pub fn extract_mcp_observability_headers(payload: &[u8]) -> Option<McpObservabilityHeaders> {
+    let parsed: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    let mcp_method = parsed
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let mcp_name = parsed
+        .get("params")
+        .and_then(|p| p.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    Some(McpObservabilityHeaders {
+        mcp_method,
+        mcp_name,
+    })
 }
 
 pub(super) struct CapturedRequestLog {

@@ -2,16 +2,23 @@
 //!
 //! Exposes the batch FFI API, protocol scopes, native runners, and telemetry.
 
+use std::future::Future;
+
 use pyo3::prelude::*;
+
+pub use vertebra_core::py_async::{
+    CompletedTask as CompletedDbTask, CompletionDrainer as DbCompletionDrainer,
+    OutcomeProducer as DbOutcomeProducer, ReadyAwaitable, TaskAwaitable,
+    block_on_runtime as block_on_db, ready_err, ready_ok, runtime_handle as db_runtime_handle,
+    spawn_rust_task_with_attr as spawn_rust_db_task_with_attr,
+};
 
 pub mod agent;
 pub mod asgi;
-pub mod async_bridge;
 pub mod broker;
 pub mod db;
 pub mod discovery;
 pub mod errors;
-pub mod file_io;
 pub mod gcp_auth;
 pub mod gcp_identity;
 pub mod grpc;
@@ -26,21 +33,45 @@ pub mod response;
 pub mod router;
 pub mod rsgi;
 pub mod sse;
-pub mod synthetic;
 pub mod telemetry;
 pub mod text;
 pub mod transport;
 pub mod vector;
 pub mod webtransport;
-pub mod webtransport_shm;
 pub mod wsgi;
+
+/// Event-loop attribute name storing the `_vertebra` core completion drainer.
+pub const CORE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_core_completion_drainer";
+
+pyo3::create_exception!(
+    vertebra._vertebra,
+    TaskPanicError,
+    pyo3::exceptions::PyRuntimeError,
+    "Raised when a Rust background task panics before producing a result."
+);
+
+/// Spawn a background Tokio task and resolve its Python `asyncio.Future` via `AsyncCompletionQueue`.
+pub fn spawn_rust_db_task<F, T, E, M, EMap>(
+    py: Python<'_>,
+    fut: F,
+    map_ok: M,
+    map_err: EMap,
+) -> PyResult<TaskAwaitable>
+where
+    F: Future<Output = Result<T, E>> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+    M: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
+    EMap: FnOnce(Python<'_>, E) -> PyErr + Send + 'static,
+{
+    spawn_rust_db_task_with_attr(py, fut, map_ok, map_err, CORE_COMPLETION_DRAINER_ATTR)
+}
 
 pub use agent::{SchemaDigestCache, classify_jsonrpc_frame};
 pub use asgi::{
     AsgiProtocol, AsgiScope, AsgiScopeIterator, EmptyAwaitable, RequestTask, ValueAwaitable,
     active_request_tasks, drive_asgi_batch, drive_native_batch,
 };
-pub use async_bridge::{TaskAwaitable, TaskPanicError};
 pub use broker::{
     BrokerAttachClient, BrokerAttachServer, BrokerEngineRegistry, BrokerStats, LeaseBroker,
     LeaseGrant, PartitionStats, ReclaimedLease, SharedCache, SharedCacheStats, StatementCache,
@@ -236,7 +267,9 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(grpc::grpc_timeout_seconds, m)?)?;
 
     // Native database dialers, wire codecs, and SHM Arrow IPC cursors
-    async_bridge::register(m)?;
+    m.add("ReadyAwaitable", m.py().get_type::<ReadyAwaitable>())?;
+    m.add("TaskAwaitable", m.py().get_type::<TaskAwaitable>())?;
+    m.add("TaskPanicError", m.py().get_type::<TaskPanicError>())?;
     errors::register(m)?;
     gcp_auth::register(m)?;
     gcp_identity::register(m)?;
@@ -280,4 +313,101 @@ pub(crate) fn ensure_embedded_vertebra_module(py: Python<'_>) {
             .set_item("vertebra._vertebra", &core)
             .expect("register _vertebra");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use pyo3::prelude::*;
+    use pyo3::types::{PyCFunction, PyDict, PyTuple};
+
+    use super::{ensure_embedded_vertebra_module, spawn_rust_db_task};
+
+    fn run_coroutine<'py>(
+        py: Python<'py>,
+        spawn: Bound<'py, PyCFunction>,
+        body: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        ensure_embedded_vertebra_module(py);
+        let globals = PyDict::new(py);
+        globals.set_item("spawn", spawn)?;
+        let script = CString::new(format!("import asyncio\n{body}")).expect("valid script cstring");
+        py.run(&script, Some(&globals), None)?;
+        globals
+            .get_item("result")?
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("result"))
+    }
+
+    #[test]
+    fn panicking_task_raises_task_panic_error() {
+        Python::attach(|py| {
+            let spawn = PyCFunction::new_closure(py, None, None, |args: &Bound<'_, PyTuple>, _| {
+                spawn_rust_db_task(
+                    args.py(),
+                    async {
+                        if std::hint::black_box(true) {
+                            panic!("boom");
+                        }
+                        Ok::<i64, String>(1)
+                    },
+                    |py, v| Ok(v.into_pyobject(py)?.into_any().unbind()),
+                    |_, e| pyo3::exceptions::PyRuntimeError::new_err(e),
+                )
+            })
+            .expect("closure");
+            let result = run_coroutine(
+                py,
+                spawn,
+                concat!(
+                    "async def main():\n",
+                    "    try:\n",
+                    "        await spawn()\n",
+                    "    except Exception as exc:\n",
+                    "        return (type(exc).__name__, str(exc))\n",
+                    "result = asyncio.run(main())\n",
+                ),
+            )
+            .expect("run coroutine");
+            let (name, message): (String, String) = result.extract().expect("extract");
+            assert_eq!(name, "TaskPanicError");
+            assert_eq!(message, "Rust task panicked: boom");
+        });
+    }
+
+    #[test]
+    fn panicking_map_ok_raises_task_panic_error() {
+        Python::attach(|py| {
+            let spawn = PyCFunction::new_closure(py, None, None, |args: &Bound<'_, PyTuple>, _| {
+                spawn_rust_db_task(
+                    args.py(),
+                    async { Ok::<i64, String>(1) },
+                    |py, v| {
+                        if std::hint::black_box(true) {
+                            panic!("map boom");
+                        }
+                        Ok(v.into_pyobject(py)?.into_any().unbind())
+                    },
+                    |_, e| pyo3::exceptions::PyRuntimeError::new_err(e),
+                )
+            })
+            .expect("closure");
+            let result = run_coroutine(
+                py,
+                spawn,
+                concat!(
+                    "async def main():\n",
+                    "    try:\n",
+                    "        await spawn()\n",
+                    "    except Exception as exc:\n",
+                    "        return (type(exc).__name__, str(exc))\n",
+                    "result = asyncio.run(main())\n",
+                ),
+            )
+            .expect("run coroutine");
+            let (name, message): (String, String) = result.extract().expect("extract");
+            assert_eq!(name, "TaskPanicError");
+            assert_eq!(message, "Rust task panicked: map boom");
+        });
+    }
 }

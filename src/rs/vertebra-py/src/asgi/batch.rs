@@ -931,7 +931,7 @@ pub fn drive_native_batch(
     loop_obj: Option<&Bound<'_, PyAny>>,
     is_current_loop: bool,
 ) -> PyResult<usize> {
-    if items.len().unwrap_or(0) == 0 {
+    if matches!(items.len(), Ok(0)) {
         return Ok(0);
     }
     if is_current_loop

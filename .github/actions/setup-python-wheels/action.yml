@@ -1,0 +1,146 @@
+name: Setup Python Environment and Prebuilt Wheels
+description: Provision Python/uv, restore or cache .venv using uv.lock keys with prefix fallback, download artifacts, sync on miss, and optionally install prebuilt wheels.
+
+inputs:
+  python-version:
+    description: Target Python version (for example 3.12, 3.14, 3.14t, 3.15t)
+    required: true
+  save-venv:
+    description: Whether to save the .venv cache entry on miss (true) or restore-only (false)
+    required: false
+    default: "false"
+  sync-mode:
+    description: Dependency sync profile on cache miss (dev, test, build, rust, or none)
+    required: false
+    default: "test"
+  wheel-artifact:
+    description: Optional wheel artifact name to download into dist/wheels
+    required: false
+    default: ""
+  sdist-artifact:
+    description: Optional sdist artifact name to download into dist/sdist
+    required: false
+    default: ""
+  ts-artifact:
+    description: Optional TypeScript bundle artifact name to download into src
+    required: false
+    default: ""
+  install-wheels:
+    description: Whether to install prebuilt wheels from dist/wheels after syncing
+    required: false
+    default: "false"
+  wheel-packages:
+    description: Comma-separated package list passed to build_ci_wheels.py install (or 'all')
+    required: false
+    default: "all"
+
+outputs:
+  cache-hit:
+    description: Whether the exact .venv cache key matched
+    value: ${{ inputs.save-venv == 'true' && steps.py-venv-save.outputs.cache-hit || steps.py-venv-restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Setup uv and Python toolchain
+      uses: $/.github/actions/setup-python-env
+      with:
+        python-version: ${{ inputs.python-version }}
+        enable-cache: false
+        cache-python: ${{ endsWith(inputs.python-version, 't') }}
+        save-cache: false
+
+    - name: Cache Python environment
+      id: py-venv-save
+      if: inputs.save-venv == 'true'
+      uses: actions/cache@v6
+      with:
+        path: .venv
+        key: venv-ci-${{ runner.os }}-py${{ inputs.python-version }}${{ endsWith(inputs.python-version, 't') && '-nodev' || '' }}-${{ hashFiles('uv.lock') }}
+        restore-keys: |
+          venv-ci-${{ runner.os }}-py${{ inputs.python-version }}${{ endsWith(inputs.python-version, 't') && '-nodev' || '' }}-
+
+    - name: Restore Python environment
+      id: py-venv-restore
+      if: inputs.save-venv != 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: .venv
+        key: venv-ci-${{ runner.os }}-py${{ inputs.python-version }}${{ endsWith(inputs.python-version, 't') && '-nodev' || '' }}-${{ hashFiles('uv.lock') }}
+        restore-keys: |
+          venv-ci-${{ runner.os }}-py${{ inputs.python-version }}${{ endsWith(inputs.python-version, 't') && '-nodev' || '' }}-
+
+    - name: Download prebuilt wheels
+      if: inputs.wheel-artifact != ''
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.wheel-artifact }}
+        path: dist/wheels
+
+    - name: Download prebuilt companion sdists
+      if: inputs.sdist-artifact != ''
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.sdist-artifact }}
+        path: dist/sdist
+
+    - name: Download prebuilt TypeScript client bundle
+      if: inputs.ts-artifact != ''
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.ts-artifact }}
+        path: src
+
+    - name: Sync Python environment on cache miss
+      if: >-
+        inputs.sync-mode != 'none' &&
+        (
+          (inputs.save-venv == 'true' && steps.py-venv-save.outputs.cache-hit != 'true') ||
+          (inputs.save-venv != 'true' && steps.py-venv-restore.outputs.cache-hit != 'true')
+        )
+      shell: bash
+      env:
+        PYTHON_VERSION: ${{ inputs.python-version }}
+        SYNC_MODE: ${{ inputs.sync-mode }}
+      run: |
+        if [[ "$PYTHON_VERSION" == *t ]] && [[ "$SYNC_MODE" == "dev" || "$SYNC_MODE" == "test" ]]; then
+          CXXFLAGS="$(uv run --no-project --python "$PYTHON_VERSION" python -c 'import sysconfig; print(sysconfig.get_config_var("CFLAGS") or "")') -include x86gprintrin.h"
+          export CXXFLAGS
+        fi
+        case "$SYNC_MODE" in
+          dev)
+            if [[ "$PYTHON_VERSION" == *t ]]; then
+              uv sync --frozen --no-install-local --no-dev --group test --group build --group lint
+            else
+              uv sync --frozen --no-install-local --group dev
+            fi
+            ;;
+          test)
+            if [[ "$PYTHON_VERSION" == *t ]]; then
+              uv sync --frozen --no-install-local --no-dev --extra server --group test
+            else
+              uv sync --frozen --no-install-local --extra server --group test
+            fi
+            ;;
+          build)
+            uv sync --frozen --no-install-local --no-dev --group build
+            ;;
+          rust)
+            uv venv --allow-existing --python "$PYTHON_VERSION" .venv
+            uv pip install --python .venv/bin/python "msgspec>=0.23.0" "pydantic>=2.9.0" "attrs>=24.0.0" "sqlalchemy>=2.1.0" "django>=6.0"
+            ;;
+          *)
+            echo "Unknown sync-mode: $SYNC_MODE" >&2
+            exit 2
+            ;;
+        esac
+
+    - name: Install prebuilt wheels
+      if: inputs.install-wheels == 'true' && inputs.wheel-artifact != ''
+      shell: bash
+      env:
+        WHEEL_PACKAGES: ${{ inputs.wheel-packages }}
+      run: |
+        PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install \
+          --wheel-dir dist/wheels \
+          --packages "$WHEEL_PACKAGES"

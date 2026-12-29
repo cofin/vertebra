@@ -93,7 +93,7 @@ After [`server.rs`](../../../../../src/rs/vertebra-http/src/server.rs)[^src-vert
 ```mermaid
 flowchart LR
     Handle["response::handle_with_peer_shard"] --> BP["BackpressureController (zero-Arc permit + coarse clock)"]
-    BP --> Router["Router::lookup_method"]
+    BP --> Router["Router::resolve_method"]
     Router --> Batcher["Connection-pinned RequestBatcher shards (1..8)"]
     Batcher --> Disp["Dispatcher"]
     Disp -->|Bridge| Bridge["BatchBridge (InProcessRequest + BatchResponseSink)"]

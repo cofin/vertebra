@@ -112,27 +112,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/cache@v6
+      - uses: $/.github/actions/build-ts
         with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('src/ts/vertebra-client/bun.lock') }}
-          restore-keys: |
-            bun-${{ runner.os }}-
-      - name: Build TypeScript client bundle once
-        working-directory: src/ts/vertebra-client
-        run: |
-          bun install --frozen-lockfile
-          bun run build
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-ts-bundle
-          path: |
-            src/py/vertebra/server/_js/bundle/
-            src/ts/vertebra-client/dist/
-          retention-days: 3
-          compression-level: 6
-          if-no-files-found: error
+          artifact-name: release-ts-bundle
+          retention-days: "3"
 
   build_core_canary:
     name: Build core and server canary on ${{ matrix.platform.os }} (${{ matrix.platform.arch }}, ${{ matrix.platform.libc }})

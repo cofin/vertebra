@@ -3,6 +3,8 @@
 
 #[cfg(feature = "broker")]
 pub mod broker;
+#[cfg(feature = "broker")]
+mod dbrpc_codec;
 #[cfg(feature = "loopback")]
 pub mod loopback;
 #[cfg(feature = "tls")]

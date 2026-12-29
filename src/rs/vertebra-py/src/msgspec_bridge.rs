@@ -21,6 +21,9 @@ use pyo3::types::{
     PyByteArray, PyBytes, PyCFunction, PyDict, PyList, PyMemoryView, PySlice, PyString, PyTuple,
     PyType, PyWeakrefMethods, PyWeakrefReference,
 };
+use vertebra_db::py_cursor::{
+    SMALL_PY_ARGS_CAP, SmallPyArgs, call_vectorcall_noargs, check_vectorcall_ptr,
+};
 
 /// Length of the gRPC 5-byte Length-Prefixed Message (LPM) header.
 pub use vertebra_core::grpc::GRPC_HEADER_LEN as GRPC_LPM_HEADER_LEN;
@@ -1403,141 +1406,6 @@ impl Drop for PyListSnapshot {
                 }
             }
         }
-    }
-}
-
-const SMALL_PY_ARGS_CAP: usize = 32;
-
-/// Stack-or-heap vectorcall argument buffer reserving slot 0 for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "inline 33-slot stack buffer avoids heap allocation on calls with <= 32 arguments"
-)]
-enum SmallPyArgs {
-    Stack {
-        buf: [*mut ffi::PyObject; SMALL_PY_ARGS_CAP + 1],
-        len: usize,
-    },
-    Heap(Vec<*mut ffi::PyObject>),
-}
-
-impl SmallPyArgs {
-    #[inline]
-    fn with_len(len: usize) -> Self {
-        if len <= SMALL_PY_ARGS_CAP {
-            Self::Stack {
-                buf: [ptr::null_mut(); SMALL_PY_ARGS_CAP + 1],
-                len,
-            }
-        } else {
-            Self::Heap(vec![ptr::null_mut(); len + 1])
-        }
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        match self {
-            Self::Stack { len, .. } => *len,
-            Self::Heap(v) => v.len() - 1,
-        }
-    }
-
-    #[inline]
-    fn set(&mut self, idx: usize, ptr_val: *mut ffi::PyObject) {
-        match self {
-            Self::Stack { buf, .. } => buf[idx + 1] = ptr_val,
-            Self::Heap(v) => v[idx + 1] = ptr_val,
-        }
-    }
-
-    #[inline]
-    fn as_mut_buf_ptr(&mut self) -> *mut *mut ffi::PyObject {
-        match self {
-            Self::Stack { buf, .. } => buf.as_mut_ptr(),
-            Self::Heap(v) => v.as_mut_ptr(),
-        }
-    }
-
-    #[inline]
-    fn as_items_slice(&self) -> &[*mut ffi::PyObject] {
-        match self {
-            Self::Stack { buf, len } => &buf[1..=*len],
-            Self::Heap(v) => &v[1..],
-        }
-    }
-
-    #[inline]
-    fn as_items_mut_slice(&mut self) -> &mut [*mut ffi::PyObject] {
-        match self {
-            Self::Stack { buf, len } => &mut buf[1..=*len],
-            Self::Heap(v) => &mut v[1..],
-        }
-    }
-
-    #[inline]
-    // SAFETY: `callable_ptr` is a valid callable `PyObject*`, all active slots `1..=len` hold
-    // valid `PyObject*` references kept alive across the call, and `kwnames_ptr` is either null
-    // or a valid `PyTuple*` of length `len - n_pos`.
-    unsafe fn invoke(
-        &mut self,
-        callable_ptr: *mut ffi::PyObject,
-        n_pos: usize,
-        kwnames_ptr: *mut ffi::PyObject,
-    ) -> *mut ffi::PyObject {
-        // SAFETY: Slot 0 is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
-        unsafe {
-            ffi::PyObject_Vectorcall(
-                callable_ptr,
-                self.as_mut_buf_ptr().add(1),
-                n_pos | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                kwnames_ptr,
-            )
-        }
-    }
-
-    #[inline]
-    // SAFETY: `callable_ptr` is a valid callable `PyObject*`, all active slots `1..=n_pos` hold
-    // valid `PyObject*` references kept alive across the call, and `kwargs_ptr` is a valid
-    // non-null `PyDict*`.
-    unsafe fn invoke_dict(
-        &mut self,
-        callable_ptr: *mut ffi::PyObject,
-        n_pos: usize,
-        kwargs_ptr: *mut ffi::PyObject,
-    ) -> *mut ffi::PyObject {
-        // SAFETY: Slot 0 is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
-        unsafe {
-            ffi::PyObject_VectorcallDict(
-                callable_ptr,
-                self.as_mut_buf_ptr().add(1),
-                n_pos | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                kwargs_ptr,
-            )
-        }
-    }
-}
-
-#[inline]
-// SAFETY: `callable_ptr` is a valid callable `PyObject*` under an attached thread state.
-unsafe fn call_vectorcall_noargs(callable_ptr: *mut ffi::PyObject) -> *mut ffi::PyObject {
-    let mut buf: [*mut ffi::PyObject; 1] = [ptr::null_mut()];
-    // SAFETY: Slot 0 is reserved for `PY_VECTORCALL_ARGUMENTS_OFFSET`.
-    unsafe {
-        ffi::PyObject_Vectorcall(
-            callable_ptr,
-            buf.as_mut_ptr().add(1),
-            ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-            ptr::null_mut(),
-        )
-    }
-}
-
-#[inline]
-fn check_vectorcall_ptr(py: Python<'_>, res: *mut ffi::PyObject) -> PyResult<*mut ffi::PyObject> {
-    if res.is_null() {
-        Err(PyErr::fetch(py))
-    } else {
-        Ok(res)
     }
 }
 

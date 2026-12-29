@@ -9,7 +9,7 @@ use pyo3::types::{PyBytes, PyString};
 
 use crate::asgi::awaitables::{EmptyAwaitable, ValueAwaitable, get_empty_awaitable};
 use crate::asgi::channel::EventQueue;
-use crate::file_io::read_file_range_sync;
+use crate::response::read_file_range_sync;
 use crate::response::{Response, extract_buffer_bytes};
 
 type Object = Py<PyAny>;

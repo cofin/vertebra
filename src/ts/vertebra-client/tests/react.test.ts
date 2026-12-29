@@ -814,6 +814,45 @@ describe("React adapter", () => {
         deferred.resolve(jsonResponse({ id: 99 }));
         await expect(inFlight).resolves.toEqual({ id: 99 });
         expect(invalidateSpy).toHaveBeenCalledWith("GET:/widgets");
+
+        invalidateSpy.mockClear();
+        const afterResetDeferred = createDeferred<Response>();
+        const stalePathDeferred = createDeferred<Response>();
+        const freshPathDeferred = createDeferred<Response>();
+        vi.mocked(fetch)
+          .mockReset()
+          .mockReturnValueOnce(afterResetDeferred.promise)
+          .mockReturnValueOnce(stalePathDeferred.promise)
+          .mockReturnValueOnce(freshPathDeferred.promise);
+
+        const raceInstance = reactRuntime.createInstance();
+        const renderForPath = (targetPath: string) =>
+          raceInstance.run(() =>
+            reactAdapter.useMutation<{ name: string }, { from: string }>("POST", targetPath, {
+              invalidatePattern: "GET:/items",
+            }),
+          );
+
+        const first = renderForPath("/a");
+        const pendingReset = first.mutate({ name: "one" });
+        first.reset();
+        afterResetDeferred.resolve(jsonResponse({ from: "reset" }));
+        await expect(pendingReset).resolves.toEqual({ from: "reset" });
+        expect(invalidateSpy).toHaveBeenCalledWith("GET:/items");
+        expect(renderForPath("/a").data).toBeNull();
+
+        const pathA = renderForPath("/a");
+        const pendingA = pathA.mutate({ name: "a" });
+        const pathB = renderForPath("/b");
+        const pendingB = pathB.mutate({ name: "b" });
+        freshPathDeferred.resolve(jsonResponse({ from: "b" }));
+        await expect(pendingB).resolves.toEqual({ from: "b" });
+        stalePathDeferred.resolve(jsonResponse({ from: "a" }));
+        await expect(pendingA).resolves.toEqual({ from: "a" });
+        const finalState = renderForPath("/b");
+        expect(finalState.data).toEqual({ from: "b" });
+        expect(finalState.loading).toBe(false);
+        expect(finalState.error).toBeNull();
       });
     });
   });

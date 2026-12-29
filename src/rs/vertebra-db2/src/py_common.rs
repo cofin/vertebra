@@ -10,8 +10,8 @@ use vertebra_db::py_async::{WireResult, db_runtime_handle};
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::py_cursor::{DEFAULT_PLAN_CACHE_CAPACITY, lock_state, names_to_py_list};
 use vertebra_db::wire_encode::{
-    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
-    validate_json, write_json_cell,
+    RowWireEncoder, WireCell, WireCellSink, WireQuery, encode_wire_result, extract_raw_json_value,
+    write_json_cell,
 };
 
 pub(crate) use vertebra_db::lease_guard::{LeaseGuard, LeaseSlot};
@@ -35,8 +35,8 @@ use crate::py_codecs::{cell_to_py, row_to_py_tuple, rows_to_py_dicts};
 use crate::runner::{Db2StatementOutcome, Db2StatementRunner, extract_first_scalar};
 use crate::secrets::Db2StagedSecrets;
 use crate::streaming::{
-    Db2ArrowBatchChannel, Db2LobChannel, Db2OwnedConn, open_arrow_batch_stream, open_lob_stream,
-    run_to_arrow_shm,
+    Db2ArrowBatchChannel, Db2LobChannel, Db2LobChunkSource, Db2OwnedConn, open_arrow_batch_stream,
+    open_lob_stream, run_to_arrow_shm,
 };
 
 fn extract_str_opt(key: &str, val: &Bound<'_, PyAny>) -> Result<Option<String>, Db2Error> {
@@ -573,19 +573,6 @@ struct Db2OutcomeWireEncoder<'a> {
     outcome: &'a Db2StatementOutcome,
 }
 
-impl Db2OutcomeWireEncoder<'_> {
-    fn encode_row_with<S: WireCellSink + ?Sized>(
-        &self,
-        row_idx: usize,
-        sink: &mut S,
-    ) -> Result<(), String> {
-        for (idx, cell) in self.outcome.rows[row_idx].iter().enumerate() {
-            emit_db2_cell(cell, |wc| sink.write_cell(idx, wc))?;
-        }
-        Ok(())
-    }
-}
-
 impl RowWireEncoder for Db2OutcomeWireEncoder<'_> {
     fn column_names(&self) -> &[String] {
         &[]
@@ -604,11 +591,10 @@ impl RowWireEncoder for Db2OutcomeWireEncoder<'_> {
     }
 
     fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
-        self.encode_row_with(row_idx, sink)
-    }
-
-    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
-        self.encode_row_with(row_idx, sink)
+        for (idx, cell) in self.outcome.rows[row_idx].iter().enumerate() {
+            emit_db2_cell(cell, |wc| sink.write_cell(idx, wc))?;
+        }
+        Ok(())
     }
 }
 
@@ -644,30 +630,6 @@ fn emit_db2_cell(
     write(wc)
 }
 
-fn extract_db2_raw_json_value(outcome: &Db2StatementOutcome) -> Result<Option<Vec<u8>>, String> {
-    if outcome.rows.is_empty() {
-        return Ok(None);
-    }
-    if outcome.columns.len() != 1 || outcome.rows.len() > 1 {
-        return Err("Expected one column and at most one row for a JSON value".to_owned());
-    }
-    let Some(cell) = outcome.rows[0].first() else {
-        return Err("Expected one JSON column".to_owned());
-    };
-    let data = match cell {
-        Db2CellValue::String(s) => {
-            validate_json(s.as_bytes())?;
-            s.as_bytes().to_vec()
-        }
-        other => {
-            let mut out = Vec::new();
-            emit_db2_cell(other, |c| write_json_cell(&mut out, c))?;
-            out
-        }
-    };
-    Ok(Some(data))
-}
-
 pub(crate) fn encode_db2_wire(outcome: &Db2StatementOutcome, query: WireQuery) -> WireResult {
     let row_count = if outcome.columns.is_empty() {
         outcome.rowcount.max(0) as u64
@@ -675,18 +637,18 @@ pub(crate) fn encode_db2_wire(outcome: &Db2StatementOutcome, query: WireQuery) -
         outcome.rows.len() as u64
     };
     let encoder = Db2OutcomeWireEncoder { outcome };
-    let (format, payload) = match query {
-        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
-        WireQuery::JsonValue => (
-            WireOutputFormat::JsonBytes,
-            extract_db2_raw_json_value(outcome),
-        ),
-    };
-    WireResult {
-        payload,
-        format,
-        row_count,
-    }
+    encode_wire_result(&encoder, row_count, query, || {
+        extract_raw_json_value(
+            outcome.columns.len(),
+            &outcome.rows,
+            |row| row.first(),
+            |cell| match cell {
+                Db2CellValue::String(s) => Some(s.as_str()),
+                _ => None,
+            },
+            |cell, out| emit_db2_cell(cell, |c| write_json_cell(out, c)),
+        )
+    })
 }
 
 /// Convert a [`Db2StatementOutcome`] into `list[dict[str, Any]]`.
@@ -1207,6 +1169,479 @@ pub(crate) fn finish_stream_owner_on_drop(
     }
 }
 
+pub(crate) fn parse_lob_read_size(size: Option<i64>) -> Result<Option<usize>, Db2Error> {
+    match size {
+        None => Ok(None),
+        Some(n) if n <= 0 => Err(Db2Error::programming(
+            "read size must be a positive integer",
+        )),
+        Some(n) => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
+    }
+}
+
+pub(crate) struct LobReaderInner {
+    channel: Option<Db2LobChannel>,
+    leftover: Vec<u8>,
+    owner: Option<Arc<Db2ClientCore>>,
+}
+
+impl LobReaderInner {
+    pub(crate) fn new(channel: Db2LobChannel, owner: Option<Arc<Db2ClientCore>>) -> Self {
+        Self {
+            channel: Some(channel),
+            leftover: Vec::new(),
+            owner,
+        }
+    }
+
+    pub(crate) async fn read_chunk_async(
+        state: Arc<tokio::sync::Mutex<Self>>,
+        size: Option<usize>,
+    ) -> Result<Vec<u8>, Db2Error> {
+        let mut guard = state.lock().await;
+        match size {
+            None => {
+                if !guard.leftover.is_empty() {
+                    return Ok(std::mem::take(&mut guard.leftover));
+                }
+                let next = match guard.channel.as_mut() {
+                    Some(chan) => chan.next_chunk().await,
+                    None => return Ok(Vec::new()),
+                };
+                match next {
+                    Ok(Some(chunk)) => Ok(chunk),
+                    Ok(None) => {
+                        let owner = guard.owner.take();
+                        let conn = match guard.channel.take() {
+                            Some(mut chan) => chan.close_async().await,
+                            None => None,
+                        };
+                        drop(guard);
+                        finish_stream_owner(owner, conn).await;
+                        Ok(Vec::new())
+                    }
+                    Err(err) => {
+                        let owner = guard.owner.take();
+                        let conn = match guard.channel.take() {
+                            Some(mut chan) => chan.close_async().await,
+                            None => None,
+                        };
+                        drop(guard);
+                        finish_stream_owner(owner, conn).await;
+                        Err(err)
+                    }
+                }
+            }
+            Some(target) => {
+                let mut out = Vec::with_capacity(target.min(65_536));
+                if !guard.leftover.is_empty() {
+                    if guard.leftover.len() <= target {
+                        out.extend_from_slice(&guard.leftover);
+                        guard.leftover.clear();
+                    } else {
+                        out.extend_from_slice(&guard.leftover[..target]);
+                        guard.leftover.drain(..target);
+                        return Ok(out);
+                    }
+                }
+                while out.len() < target {
+                    let next = match guard.channel.as_mut() {
+                        Some(chan) => chan.next_chunk().await,
+                        None => break,
+                    };
+                    match next {
+                        Ok(Some(chunk)) => {
+                            let need = target - out.len();
+                            if chunk.len() <= need {
+                                out.extend_from_slice(&chunk);
+                            } else {
+                                out.extend_from_slice(&chunk[..need]);
+                                guard.leftover.extend_from_slice(&chunk[need..]);
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            let owner = guard.owner.take();
+                            let conn = match guard.channel.take() {
+                                Some(mut chan) => chan.close_async().await,
+                                None => None,
+                            };
+                            drop(guard);
+                            finish_stream_owner(owner, conn).await;
+                            break;
+                        }
+                        Err(err) => {
+                            let owner = guard.owner.take();
+                            let conn = match guard.channel.take() {
+                                Some(mut chan) => chan.close_async().await,
+                                None => None,
+                            };
+                            drop(guard);
+                            finish_stream_owner(owner, conn).await;
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    pub(crate) async fn close_async(state: Arc<tokio::sync::Mutex<Self>>) {
+        let mut guard = state.lock().await;
+        guard.leftover.clear();
+        let owner = guard.owner.take();
+        let conn = match guard.channel.take() {
+            Some(mut chan) => chan.close_async().await,
+            None => None,
+        };
+        drop(guard);
+        finish_stream_owner(owner, conn).await;
+    }
+
+    pub(crate) fn drop_state(closed: &AtomicBool, state: &Arc<tokio::sync::Mutex<Self>>) {
+        closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = state.try_lock() {
+            guard.leftover.clear();
+            let owner = guard.owner.take();
+            let conn = guard.channel.take().and_then(|mut chan| chan.close());
+            drop(guard);
+            finish_stream_owner_on_drop(owner, conn);
+        } else {
+            let state = Arc::clone(state);
+            db_runtime_handle().spawn(async move {
+                Self::close_async(state).await;
+            });
+        }
+    }
+}
+
+pub(crate) struct ArrowStreamInner {
+    channel: Option<Db2ArrowBatchChannel>,
+    owner: Option<Arc<Db2ClientCore>>,
+}
+
+impl ArrowStreamInner {
+    pub(crate) fn new(channel: Db2ArrowBatchChannel, owner: Option<Arc<Db2ClientCore>>) -> Self {
+        Self {
+            channel: Some(channel),
+            owner,
+        }
+    }
+
+    pub(crate) async fn next_batch_async(
+        state: Arc<tokio::sync::Mutex<Self>>,
+        closed: Arc<AtomicBool>,
+    ) -> Result<Option<ShmArrowBatchPart>, Db2Error> {
+        let mut guard = state.lock().await;
+        let next = match guard.channel.as_mut() {
+            Some(chan) => chan.next_batch().await,
+            None => Ok(None),
+        };
+        match next {
+            Ok(Some(part)) => Ok(Some(part)),
+            Ok(None) => {
+                closed.store(true, Ordering::Release);
+                let owner = guard.owner.take();
+                let conn = match guard.channel.take() {
+                    Some(mut chan) => chan.close_async().await,
+                    None => None,
+                };
+                drop(guard);
+                finish_stream_owner(owner, conn).await;
+                Ok(None)
+            }
+            Err(err) => {
+                closed.store(true, Ordering::Release);
+                let owner = guard.owner.take();
+                let conn = match guard.channel.take() {
+                    Some(mut chan) => chan.close_async().await,
+                    None => None,
+                };
+                drop(guard);
+                finish_stream_owner(owner, conn).await;
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) async fn close_async(state: Arc<tokio::sync::Mutex<Self>>) {
+        let mut guard = state.lock().await;
+        let owner = guard.owner.take();
+        let conn = match guard.channel.take() {
+            Some(mut chan) => chan.close_async().await,
+            None => None,
+        };
+        drop(guard);
+        finish_stream_owner(owner, conn).await;
+    }
+
+    pub(crate) fn drop_state(closed: &AtomicBool, state: &Arc<tokio::sync::Mutex<Self>>) {
+        closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = state.try_lock() {
+            let owner = guard.owner.take();
+            let conn = guard.channel.take().and_then(|mut chan| chan.close());
+            drop(guard);
+            finish_stream_owner_on_drop(owner, conn);
+        } else {
+            let state = Arc::clone(state);
+            db_runtime_handle().spawn(async move {
+                Self::close_async(state).await;
+            });
+        }
+    }
+}
+
+macro_rules! impl_db2_lob_reader_pymethods {
+    ($ty:ty, { $($extra:tt)* }) => {
+        #[pymethods]
+        impl $ty {
+            #[getter]
+            fn is_binary(&self) -> bool {
+                self.is_binary
+            }
+
+            #[getter]
+            fn total_length(&self) -> Option<u64> {
+                Some(self.total_length)
+            }
+
+            #[getter]
+            fn closed(&self) -> bool {
+                self.closed.load(std::sync::atomic::Ordering::Acquire)
+            }
+
+            $($extra)*
+        }
+    };
+}
+
+macro_rules! impl_db2_arrow_stream_pymethods {
+    ($ty:ty, { $($extra:tt)* }) => {
+        #[pymethods]
+        impl $ty {
+            #[getter]
+            fn closed(&self) -> bool {
+                self.closed.load(std::sync::atomic::Ordering::Acquire)
+            }
+
+            $($extra)*
+        }
+    };
+}
+
+macro_rules! impl_db2_client_pymethods {
+    (
+        $ty:ty,
+        repr = $repr_name:literal,
+        cursor = $cursor_ty:ty,
+        { $($extra:tt)* }
+    ) => {
+        #[pymethods]
+        impl $ty {
+            #[new]
+            #[pyo3(
+                signature = (dsn = None, **kwargs),
+                text_signature = "(dsn=None, *, host=None, port=None, database=None, user=None, password=None, application_name=None, current_schema=None, security=None, secmec=None, tls_enabled=None, tls_profile=None, trust_server_certificate=None, ca_pem=None, server_name=None, krb_token=None, krb_principal=None, token_provider=None, connect_timeout_ms=None, query_timeout_ms=None, pool_min_size=None, pool_max_size=None, statement_cache_capacity=None, fetch_batch_size=None, lob_chunk_size=None, enable_lowercase_column_names=None)"
+            )]
+            fn new(
+                py: pyo3::Python<'_>,
+                dsn: Option<&str>,
+                kwargs: Option<&pyo3::Bound<'_, pyo3::types::PyDict>>,
+            ) -> pyo3::PyResult<Self> {
+                let cfg = crate::py_common::build_config_from_kwargs(dsn, kwargs)
+                    .map_err(|e| crate::errors::db2_error_to_py(py, e))?;
+                let core = crate::py_common::Db2ClientCore::new_standalone(cfg)
+                    .map_err(|e| crate::errors::db2_error_to_py(py, e))?;
+                Ok(Self { core })
+            }
+
+            #[getter]
+            fn dsn(&self) -> &str {
+                &self.core.config.dsn
+            }
+
+            #[getter]
+            fn host(&self) -> &str {
+                &self.core.config.host
+            }
+
+            #[getter]
+            fn port(&self) -> u16 {
+                self.core.config.port
+            }
+
+            #[getter]
+            fn database(&self) -> &str {
+                &self.core.config.database
+            }
+
+            #[getter]
+            fn application_name(&self) -> &str {
+                &self.core.config.application_name
+            }
+
+            #[getter]
+            fn security(&self) -> &str {
+                self.core.config.security.as_str()
+            }
+
+            #[getter]
+            fn tls_enabled(&self) -> bool {
+                self.core.config.tls_enabled
+            }
+
+            #[getter]
+            fn tls_profile(&self) -> &str {
+                self.core.config.tls_profile.as_str()
+            }
+
+            #[getter]
+            fn in_transaction(&self) -> bool {
+                self.core.in_transaction.load(std::sync::atomic::Ordering::Acquire)
+            }
+
+            #[getter]
+            fn closed(&self) -> bool {
+                self.core.closed.load(std::sync::atomic::Ordering::Acquire)
+            }
+
+            #[getter]
+            fn cancel_supported(&self) -> bool {
+                self.core.cancel_supported()
+            }
+
+            #[getter]
+            fn enable_lowercase_column_names(&self) -> bool {
+                self.core.config.enable_lowercase_column_names
+            }
+
+            fn __repr__(&self) -> String {
+                crate::py_common::redacted_repr($repr_name, &self.core.config)
+            }
+
+            fn attach_lease(
+                &self,
+                py: pyo3::Python<'_>,
+                release: pyo3::Py<pyo3::PyAny>,
+            ) -> pyo3::PyResult<()> {
+                if !release.bind(py).is_callable() {
+                    return Err(crate::errors::db2_error_to_py(
+                        py,
+                        crate::errors::Db2Error::programming(
+                            "lease release callback must be callable",
+                        ),
+                    ));
+                }
+                self.core
+                    .lease
+                    .attach(py, crate::py_common::LeaseGuard::new(release));
+                Ok(())
+            }
+
+            fn release_lease(&self, py: pyo3::Python<'_>) {
+                self.core.lease.release(py);
+            }
+
+            fn cancel(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<()> {
+                self.core
+                    .cancel()
+                    .map_err(|err| crate::errors::db2_error_to_py(py, err))
+            }
+
+            #[pyo3(signature = (*, lazy_begin = false))]
+            fn cursor(&self, py: pyo3::Python<'_>, lazy_begin: bool) -> pyo3::PyResult<$cursor_ty> {
+                self.core
+                    .check_usable()
+                    .map_err(|err| crate::errors::db2_error_to_py(py, err))?;
+                Ok(<$cursor_ty>::new(
+                    std::sync::Arc::clone(&self.core.conn),
+                    std::sync::Arc::clone(&self.core.config),
+                    std::sync::Arc::clone(&self.core.secrets),
+                    std::sync::Arc::clone(&self.core.cancel_slot),
+                    std::sync::Arc::clone(&self.core.in_transaction),
+                    std::sync::Arc::clone(&self.core.closed),
+                    std::sync::Arc::clone(&self.core.stream_active),
+                    self.core.is_pooled,
+                    lazy_begin,
+                ))
+            }
+
+            #[pyo3(signature = (sql, params = None, *, status = 200))]
+            fn fetch_json_bytes(
+                &self,
+                py: pyo3::Python<'_>,
+                sql: &str,
+                params: Option<&pyo3::Bound<'_, pyo3::PyAny>>,
+                status: i64,
+            ) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    vertebra_db::wire_encode::WireQuery::Rows(
+                        vertebra_db::wire_encode::WireOutputFormat::JsonBytes,
+                    ),
+                )
+            }
+
+            #[pyo3(signature = (sql, params = None, *, status = 200))]
+            fn fetch_msgpack_bytes(
+                &self,
+                py: pyo3::Python<'_>,
+                sql: &str,
+                params: Option<&pyo3::Bound<'_, pyo3::PyAny>>,
+                status: i64,
+            ) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    vertebra_db::wire_encode::WireQuery::Rows(
+                        vertebra_db::wire_encode::WireOutputFormat::MsgPackBytes,
+                    ),
+                )
+            }
+
+            #[pyo3(signature = (sql, params = None, *, status = 200))]
+            fn fetch_raw_json_value(
+                &self,
+                py: pyo3::Python<'_>,
+                sql: &str,
+                params: Option<&pyo3::Bound<'_, pyo3::PyAny>>,
+                status: i64,
+            ) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    vertebra_db::wire_encode::WireQuery::JsonValue,
+                )
+            }
+
+            fn lease_stats(&self, py: pyo3::Python<'_>) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>> {
+                crate::py_common::lease_stats_to_py(py, &self.core.broker)
+            }
+
+            fn statement_cache_stats(
+                &self,
+                py: pyo3::Python<'_>,
+            ) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>> {
+                crate::py_common::stmt_cache_stats_to_py(py, &self.core.broker)
+            }
+
+            $($extra)*
+        }
+    };
+}
+
+pub(crate) use impl_db2_arrow_stream_pymethods;
+pub(crate) use impl_db2_client_pymethods;
+pub(crate) use impl_db2_lob_reader_pymethods;
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CString;
@@ -1394,6 +1829,7 @@ mod tests {
 mod wire_encode_tests {
     use super::*;
     use crate::codecs::{Db2ColumnMeta, Db2SqlType};
+    use vertebra_db::wire_encode::WireOutputFormat;
 
     #[test]
     fn encodes_db2_rows_json_msgpack_and_dml() {

@@ -21,7 +21,6 @@ impl DoneStatus {
     pub const MORE: u16 = 0x0001;
     pub const ERROR: u16 = 0x0002;
     pub const INXACT: u16 = 0x0004;
-    pub const PROC: u16 = 0x0008;
     pub const COUNT: u16 = 0x0010;
     pub const ATTN: u16 = 0x0020;
     pub const EVENT: u16 = 0x0040;

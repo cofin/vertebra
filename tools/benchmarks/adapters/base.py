@@ -1,5 +1,6 @@
 """Shared adapter benchmark schemas, timing samplers, URI redaction, and comparator."""
 
+import argparse
 import math
 import statistics
 import sys
@@ -8,16 +9,13 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import Any, Final, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import msgspec
 
 from tools.benchmarks.revision import get_git_commit
 from vertebra.utils.serializers import decode_json, encode_json_bytes
-
-if TYPE_CHECKING:
-    from tools.benchmarks.postgres import PostgresBenchmarkReport
 
 ADAPTER_SCHEMA_VERSION: Final[int] = 1
 DEFAULT_MIN_THROUGHPUT_RATIO: Final[float] = 0.90
@@ -36,17 +34,19 @@ __all__ = (
     "AdapterComparisonOutcome",
     "DriverMode",
     "assert_free_threaded_gil_disabled",
+    "build_adapter_cli_parser",
     "compare_adapter_reports",
     "compute_adapter_case_stats",
     "detect_gil_enabled",
     "format_adapter_report_bytes",
     "format_capture",
-    "from_postgres_report",
     "parse_adapter_report_bytes",
     "redact_target_uri",
+    "run_compare_cli",
     "sample_async",
     "sample_sync",
     "sample_threaded",
+    "write_capture_report",
 )
 
 
@@ -339,48 +339,112 @@ def compare_adapter_reports(
     return tuple(outcomes)
 
 
-def from_postgres_report(
-    report: "PostgresBenchmarkReport",
+def build_adapter_cli_parser(
     *,
-    gil_enabled: bool | None = None,
-) -> AdapterBenchmarkReport:
-    """Convert a `PostgresBenchmarkReport` into an `AdapterBenchmarkReport`."""
-    cases = tuple(
-        AdapterBenchmarkCase(
-            case=entry.case,
-            driver=entry.driver,
-            category="sql",
-            driver_mode=_infer_postgres_driver_mode(entry.driver),
-            iterations=entry.iterations,
-            median_ms=entry.median_ms,
-            p99_ms=entry.p99_ms,
-            ops_per_sec=entry.ops_per_sec,
-            gil_enabled=gil_enabled,
-            threads=1,
+    description: str,
+    capture_help: str,
+    compare_help: str,
+    prog: str | None = None,
+    default_iterations: int = 100,
+    default_warmup: int = 10,
+    configure_capture: Callable[[argparse.ArgumentParser], None] | None = None,
+    configure_extra_subparsers: Callable[[Any], None] | None = None,
+) -> argparse.ArgumentParser:
+    """Build an adapter benchmark CLI parser with shared ``capture`` and ``compare`` subcommands."""
+    parser = argparse.ArgumentParser(prog=prog, description=description)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    capture_cmd = subparsers.add_parser("capture", help=capture_help)
+    if configure_capture is not None:
+        configure_capture(capture_cmd)
+    capture_cmd.add_argument(
+        "--iterations",
+        type=int,
+        default=default_iterations,
+        help="Measured iterations per workload.",
+    )
+    capture_cmd.add_argument(
+        "--warmup",
+        type=int,
+        default=default_warmup,
+        help="Warmup iterations per workload.",
+    )
+    capture_cmd.add_argument(
+        "--no-external",
+        action="store_true",
+        help="Benchmark Vertebra drivers only without optional external comparators.",
+    )
+    capture_cmd.add_argument(
+        "--strict-free-threading",
+        action="store_true",
+        help="Fail if the Python GIL is enabled or re-enabled during capture.",
+    )
+    capture_cmd.add_argument("--output", type=Path, default=None, help="Optional output file path.")
+
+    if configure_extra_subparsers is not None:
+        configure_extra_subparsers(subparsers)
+
+    compare_cmd = subparsers.add_parser("compare", help=compare_help)
+    compare_cmd.add_argument("--candidate", type=Path, required=True, help="Candidate JSON report path.")
+    compare_cmd.add_argument("--baseline", type=Path, required=True, help="Baseline JSON report path.")
+    compare_cmd.add_argument("--candidate-driver", default=None, help="Candidate driver label within report.")
+    compare_cmd.add_argument("--baseline-driver", default=None, help="Baseline driver label within report.")
+    compare_cmd.add_argument(
+        "--driver-mode",
+        choices=("async_native", "sync_blocking"),
+        default=None,
+        help="Optional driver_mode filter for stratified comparisons.",
+    )
+    compare_cmd.add_argument(
+        "--min-throughput-ratio",
+        type=float,
+        default=DEFAULT_MIN_THROUGHPUT_RATIO,
+        help="Minimum allowed candidate/baseline ops/sec ratio.",
+    )
+    compare_cmd.add_argument(
+        "--max-latency-ratio",
+        type=float,
+        default=DEFAULT_MAX_LATENCY_RATIO,
+        help="Maximum allowed candidate/baseline p99 latency ratio.",
+    )
+    return parser
+
+
+def write_capture_report(report: AdapterBenchmarkReport, output: Path | None) -> int:
+    """Stamp the checkout commit onto a captured report and write JSON to ``output`` or stdout."""
+    encoded = format_capture(report)
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(encoded + b"\n")
+    else:
+        sys.stdout.write(encoded.decode("utf-8") + "\n")
+    return 0
+
+
+def run_compare_cli(args: argparse.Namespace) -> int:
+    """Compare candidate and baseline reports from CLI arguments and print outcomes."""
+    candidate_report = parse_adapter_report_bytes(args.candidate.read_bytes())
+    baseline_report = parse_adapter_report_bytes(args.baseline.read_bytes())
+    outcomes = compare_adapter_reports(
+        candidate_report,
+        baseline_report,
+        candidate_driver=args.candidate_driver,
+        baseline_driver=args.baseline_driver,
+        driver_mode=cast("DriverMode | None", args.driver_mode),
+        min_throughput_ratio=args.min_throughput_ratio,
+        max_latency_ratio=args.max_latency_ratio,
+    )
+    failures = [outcome for outcome in outcomes if not outcome.passed]
+    for outcome in outcomes:
+        status = "PASS" if outcome.passed else "FAIL"
+        line = (
+            f"[{status}] {outcome.case} ({outcome.candidate_driver} vs {outcome.baseline_driver}): "
+            f"throughput_ratio={outcome.throughput_ratio:.3f}, p99_ratio={outcome.p99_ratio:.3f}"
         )
-        for entry in report.cases
-    )
-    converted = AdapterBenchmarkReport(
-        schema_version=report.schema_version,
-        category="sql",
-        engine="postgres",
-        generated_at=report.generated_at,
-        target_redacted=redact_target_uri(report.dsn_redacted),
-        gil_enabled=gil_enabled,
-        cases=cases,
-    )
-    _validate_adapter_report(converted)
-    return converted
-
-
-def _infer_postgres_driver_mode(driver: str) -> DriverMode:
-    normalized = driver.lower()
-    if "async" in normalized:
-        return "async_native"
-    if "sync" in normalized:
-        return "sync_blocking"
-    msg = f"Cannot infer driver_mode for PostgreSQL driver {driver!r}"
-    raise ValueError(msg)
+        if outcome.reason:
+            line += f" ({outcome.reason})"
+        sys.stdout.write(line + "\n")
+    return 1 if failures else 0
 
 
 def _check_driver_mode_stratification(

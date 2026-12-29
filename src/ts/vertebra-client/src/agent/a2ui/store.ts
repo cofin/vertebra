@@ -1,4 +1,4 @@
-import { rpcObject } from "../json";
+import { isPlainObject } from "../../internal/http";
 import {
   applyPointerUpdate,
   cloneObjectSafe,
@@ -22,7 +22,7 @@ import {
 } from "./types";
 
 function parseComponent(raw: unknown): A2UIComponent | null {
-  if (!rpcObject(raw) || typeof raw.id !== "string" || raw.id.length === 0) {
+  if (!isPlainObject(raw) || typeof raw.id !== "string" || raw.id.length === 0) {
     return null;
   }
   if (typeof raw.component !== "string" || raw.component.length === 0) {
@@ -152,7 +152,7 @@ export class A2UISurfaceStore {
 
   /** Process a single A2UI v1.0 message (`createSurface`, `updateComponents`, `updateDataModel`, `deleteSurface`). */
   processMessage(message: A2UIMessage | unknown): A2UIProcessResult {
-    if (!rpcObject(message)) {
+    if (!isPlainObject(message)) {
       return this.recordError({
         code: "INVALID_MESSAGE",
         message: "A2UI message must be a JSON object",
@@ -195,7 +195,7 @@ export class A2UISurfaceStore {
   }
 
   private handleCreateSurface(raw: unknown): A2UIProcessResult {
-    if (!rpcObject(raw) || typeof raw.surfaceId !== "string" || raw.surfaceId.length === 0) {
+    if (!isPlainObject(raw) || typeof raw.surfaceId !== "string" || raw.surfaceId.length === 0) {
       return this.recordError({
         code: "INVALID_MESSAGE",
         message: "createSurface requires a non-empty surfaceId",
@@ -238,7 +238,7 @@ export class A2UISurfaceStore {
 
     let dataModel: Record<string, unknown> = {};
     if (raw.dataModel !== undefined) {
-      if (!rpcObject(raw.dataModel)) {
+      if (!isPlainObject(raw.dataModel)) {
         return this.recordError({
           code: "INVALID_MESSAGE",
           message: "createSurface dataModel must be a JSON object",
@@ -255,7 +255,7 @@ export class A2UISurfaceStore {
       catalogId,
       rootId: resolveDefaultRootId(explicitRoot, components),
       sendDataModel: raw.sendDataModel === true,
-      ...(rpcObject(raw.theme) ? { theme: cloneObjectSafe(raw.theme) } : {}),
+      ...(isPlainObject(raw.theme) ? { theme: cloneObjectSafe(raw.theme) } : {}),
       components,
       dataModel,
       revision: (previous?.revision ?? 0) + 1,
@@ -267,7 +267,7 @@ export class A2UISurfaceStore {
   }
 
   private handleUpdateComponents(raw: unknown): A2UIProcessResult {
-    if (!rpcObject(raw) || typeof raw.surfaceId !== "string" || raw.surfaceId.length === 0) {
+    if (!isPlainObject(raw) || typeof raw.surfaceId !== "string" || raw.surfaceId.length === 0) {
       return this.recordError({
         code: "INVALID_MESSAGE",
         message: "updateComponents requires a non-empty surfaceId",
@@ -303,7 +303,7 @@ export class A2UISurfaceStore {
   }
 
   private handleUpdateDataModel(raw: unknown): A2UIProcessResult {
-    if (!rpcObject(raw) || typeof raw.surfaceId !== "string" || raw.surfaceId.length === 0) {
+    if (!isPlainObject(raw) || typeof raw.surfaceId !== "string" || raw.surfaceId.length === 0) {
       return this.recordError({
         code: "INVALID_MESSAGE",
         message: "updateDataModel requires a non-empty surfaceId",
@@ -365,7 +365,7 @@ export class A2UISurfaceStore {
       if (value === null || value === undefined) {
         return { ok: true, dataModel: mode === "merge" ? current : {} };
       }
-      if (!rpcObject(value)) {
+      if (!isPlainObject(value)) {
         return {
           ok: false,
           error: {
@@ -398,7 +398,7 @@ export class A2UISurfaceStore {
   }
 
   private handleDeleteSurface(raw: unknown): A2UIProcessResult {
-    if (!rpcObject(raw) || typeof raw.surfaceId !== "string" || raw.surfaceId.length === 0) {
+    if (!isPlainObject(raw) || typeof raw.surfaceId !== "string" || raw.surfaceId.length === 0) {
       return this.recordError({
         code: "INVALID_MESSAGE",
         message: "deleteSurface requires a non-empty surfaceId",

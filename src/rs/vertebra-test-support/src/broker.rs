@@ -1,8 +1,6 @@
 //! Generic broker-pinning conformance traits, contract runners, and `broker_pinning_suite!` macro.
 
-use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcOp};
-use vertebra_db::BrokerPoolBackend;
-pub use vertebra_db::dbrpc_test_codec::{
+pub use crate::dbrpc_codec::{
     BrokerContractOptions, CANONICAL_ERROR_CLASSES, DecodedResponse,
     assert_broker_concurrent_slot_pinning_and_begin_race,
     assert_broker_higher_gen_eviction_contract, assert_broker_tx_pinning_contract,
@@ -10,6 +8,8 @@ pub use vertebra_db::dbrpc_test_codec::{
     decode_single_int_rows, encode_request_frame, encode_request_frame_with_chunk_rows,
     encode_request_frame_with_named_params, encode_request_frame_with_params,
 };
+use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcOp};
+use vertebra_db::BrokerPoolBackend;
 
 /// Base fixture trait for broker-pinning conformance suites.
 pub trait BrokerPinningFixture: Sized {

@@ -2,10 +2,9 @@
 //! Python `DatabaseError` exception translation.
 
 use pyo3::prelude::*;
-use pyo3::types::PyType;
 use vertebra_core::broker::BrokerError;
 use vertebra_db::py_errors::{
-    DbPyExceptionTypes, SqlStateCategory, classify_sqlstate as classify_shared_sqlstate,
+    DbErrorClass, SqlStateCategory, classify_sqlstate as classify_shared_sqlstate,
     instantiate_db_exc, resolve_db_exceptions,
 };
 
@@ -25,6 +24,28 @@ pub enum Db2ErrorKind {
     Internal,
     Programming,
     NotSupported,
+}
+
+impl Db2ErrorKind {
+    /// Map this Db2 error category to its canonical [`DbErrorClass`].
+    #[must_use]
+    pub const fn as_db_error_class(self) -> DbErrorClass {
+        match self {
+            Self::Database => DbErrorClass::Database,
+            Self::Interface => DbErrorClass::Interface,
+            Self::Data => DbErrorClass::Data,
+            Self::NotFound => DbErrorClass::NotFound,
+            Self::Operational => DbErrorClass::Operational,
+            Self::ConnectionFailure => DbErrorClass::ConnectionFailure,
+            Self::PoolExhausted => DbErrorClass::PoolExhausted,
+            Self::QueryCancelled => DbErrorClass::QueryCancelled,
+            Self::SerializationFailure => DbErrorClass::SerializationFailure,
+            Self::Integrity => DbErrorClass::Integrity,
+            Self::Internal => DbErrorClass::Internal,
+            Self::Programming => DbErrorClass::Programming,
+            Self::NotSupported => DbErrorClass::NotSupported,
+        }
+    }
 }
 
 /// Structured native IBM Db2 error carrying SQLSTATE, SQLCODE (`vendor_code`), and transience.
@@ -298,24 +319,6 @@ impl From<std::io::Error> for Db2Error {
     }
 }
 
-fn select_py_exception(types: &DbPyExceptionTypes, kind: Db2ErrorKind) -> &Py<PyType> {
-    match kind {
-        Db2ErrorKind::Database => &types.database,
-        Db2ErrorKind::Interface => &types.interface,
-        Db2ErrorKind::Data => &types.data,
-        Db2ErrorKind::NotFound => &types.not_found,
-        Db2ErrorKind::Operational => &types.operational,
-        Db2ErrorKind::ConnectionFailure => &types.connection_failure,
-        Db2ErrorKind::PoolExhausted => &types.pool_exhausted,
-        Db2ErrorKind::QueryCancelled => &types.query_cancelled,
-        Db2ErrorKind::SerializationFailure => &types.serialization_failure,
-        Db2ErrorKind::Integrity => &types.integrity,
-        Db2ErrorKind::Internal => &types.internal,
-        Db2ErrorKind::Programming => &types.programming,
-        Db2ErrorKind::NotSupported => &types.not_supported,
-    }
-}
-
 /// Convert a [`Db2Error`] into its canonical Python `vertebra._vertebra` exception instance
 /// populated with `.sqlstate`, `.vendor_code`, and `.is_transient`.
 pub fn db2_error_to_py(py: Python<'_>, err: Db2Error) -> PyErr {
@@ -323,7 +326,7 @@ pub fn db2_error_to_py(py: Python<'_>, err: Db2Error) -> PyErr {
         Ok(types) => types,
         Err(py_err) => return py_err,
     };
-    let ty = select_py_exception(types, err.kind);
+    let ty = err.kind.as_db_error_class().exception_type(types);
     instantiate_db_exc(
         py,
         ty,

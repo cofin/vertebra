@@ -1,0 +1,53 @@
+name: Build TypeScript Client
+description: Set up Bun with lockfile-scoped caching, install dependencies, and optionally build and upload @vertebra/client.
+
+inputs:
+  build:
+    description: Whether to run `bun run build` after installing dependencies
+    required: false
+    default: "true"
+  artifact-name:
+    description: Optional artifact name to upload the built bundle (empty skips upload)
+    required: false
+    default: ""
+  retention-days:
+    description: Artifact retention period in days when artifact-name is set
+    required: false
+    default: "1"
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@v2
+
+    - name: Cache Bun install cache
+      uses: actions/cache@v6
+      with:
+        path: ~/.bun/install/cache
+        key: bun-${{ runner.os }}-${{ hashFiles('src/ts/vertebra-client/bun.lock') }}
+        restore-keys: |
+          bun-${{ runner.os }}-
+
+    - name: Install and optionally build TypeScript client
+      shell: bash
+      working-directory: src/ts/vertebra-client
+      env:
+        RUN_BUILD: ${{ inputs.build }}
+      run: |
+        bun install --frozen-lockfile
+        if [ "$RUN_BUILD" = "true" ]; then
+          bun run build
+        fi
+
+    - name: Upload TypeScript client bundle
+      if: inputs.artifact-name != ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: |
+          src/py/vertebra/server/_js/bundle/
+          src/ts/vertebra-client/dist/
+        retention-days: ${{ fromJSON(inputs.retention-days) }}
+        compression-level: 6
+        if-no-files-found: error

@@ -8,8 +8,8 @@ use vertebra_core::gcp_identity::{
 };
 use vertebra_core::util::unix_now_ms;
 
-use crate::async_bridge::{TaskAwaitable, block_on_db, spawn_rust_db_task};
 use crate::errors::auth_error_to_py;
+use crate::{TaskAwaitable, block_on_db, spawn_rust_db_task};
 
 #[pyclass(name = "GcpIdTokenSnapshot", frozen, immutable_type, from_py_object)]
 #[derive(Clone)]

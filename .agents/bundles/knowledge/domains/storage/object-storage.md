@@ -65,7 +65,7 @@ sources:
   resource: repo:src/rs/vertebra-storage/src/oci.rs
   title: Streaming OCI REST v2 ObjectStore and PAR support
 - id: storage-r2
-  resource: repo:src/rs/vertebra-storage/src/r2.rs
+  resource: repo:src/rs/vertebra-storage/src/store/multipart.rs
   title: Cloudflare R2 uniform multipart chunking
 - id: storage-signing
   resource: repo:src/rs/vertebra-storage/src/signing.rs
@@ -154,7 +154,7 @@ Known caveats (R2 custom domains, non-atomic cloud rename, unsupported condition
 ## Rust Engine & Signing (`vertebra-storage`)
 
 - **`ObjectStoreEngine` (`store/engine.rs`, `store/multipart.rs`, `store/gcs_compose.rs`)**: Wraps `object_store` across `memory`, `file`, `s3`/`b2`, `r2`, `oci`, `gs`/`gcs`, `az`/`azure`/`abfs`, and `http`/`https`, adding conditional `put_opts`, multipart uploads (including create-only `LocalCreateOnlyUpload` and `MemoryCreateOnlyUpload` for `if_not_exists`/`if_none_match="*"`), durable `get_file`/`put_file` (>8 MiB part streaming), `rename_with_options`, fast synchronous `memory://` polling (`try_{put,get,get_range}_memory_sync`) without Tokio runtime entry, and 32-way folded GCS `compose` (cleaning temporary objects on success, failure, or cancellation) [^storage-store]. `.to_async()` and `.to_sync()` share the underlying `Arc` (including memory data and HTTP pools) [^storage-lib].
-- **GCS, OCI & R2 Behavior**: `allow_ambient_adc=false` uses `GoogleCloudStorageBuilder::new()`; `quota_project_id` attaches `x-goog-user-project`; GCS `if_match` resolves ETag to generation when non-numeric [^storage-store]. [`OciObjectStore`](../../../../../src/rs/vertebra-storage/src/oci.rs)[^storage-oci] streams GET bodies via `bytes_stream`. [`MultipartUploadSession`](../../../../../src/rs/vertebra-storage/src/store/multipart.rs)[^storage-store] delegates S3/B2/R2/GCS/OCI part buffering to [`UniformPartAccumulator`](../../../../../src/rs/vertebra-storage/src/r2.rs)[^storage-r2] (8 MiB chunks) so non-final parts meet the 5 MiB minimum.
+- **GCS, OCI & R2 Behavior**: `allow_ambient_adc=false` uses `GoogleCloudStorageBuilder::new()`; `quota_project_id` attaches `x-goog-user-project`; GCS `if_match` resolves ETag to generation when non-numeric [^storage-store]. [`OciObjectStore`](../../../../../src/rs/vertebra-storage/src/oci.rs)[^storage-oci] streams GET bodies via `bytes_stream`. [`MultipartUploadSession`](../../../../../src/rs/vertebra-storage/src/store/multipart.rs)[^storage-store] delegates S3/B2/R2/GCS/OCI part buffering to [`UniformPartAccumulator`](../../../../../src/rs/vertebra-storage/src/store/multipart.rs)[^storage-r2] (8 MiB chunks) so non-final parts meet the 5 MiB minimum.
 - **Checksums & Buffers**: Uploads return `PutResult` (`sha256`, `crc32c`, `md5` computed over verified bytes; never populated from user metadata); `checksum=True` hashes locally, and reads verify `expected_sha256` (`VerifyingStream`) raising `IntegrityError` on mismatch. `get_range` rejects `offset + length` overflow and answers `length == 0` with `head` + empty bytes.
 - **Presigning & Verification (`signing.rs`)**: Implements Vertebra HMAC URLs, AWS/R2 SigV4 (1–604,800 s, `virtual_hosted_style`, sharing canonical SigV4 primitives in `vertebra-core/src/sigv4.rs` and HMAC/SHA-256/constant-time helpers in `vertebra-core/src/util.rs`), GCS V4 `GOOG4-RSA-SHA256` (local PKCS#8 or IAM `signBlob`, honoring `GCSConfig.endpoint`), Azure service SAS, and OCI PAR/Cavage signatures, plus matching `verify_presigned_url` verifiers [^storage-signing] [^storage-oci].
 
@@ -189,7 +189,7 @@ Rust engine, streaming, and signing tests live in [`tests/it/main.rs`](../../../
 [^storage-store]: `src/rs/vertebra-storage/src/store/engine.rs` — `ObjectStoreEngine`, GCS compose, file transfers, and HTTP clients.
 [^storage-gcp-auth]: `src/rs/vertebra-storage/src/gcp_auth.rs` — `RefreshingGcpCredentialProvider`.
 [^storage-oci]: `src/rs/vertebra-storage/src/oci.rs` — Streaming OCI REST v2 `ObjectStore` and PAR support.
-[^storage-r2]: `src/rs/vertebra-storage/src/r2.rs` — Cloudflare R2 uniform multipart chunking.
+[^storage-r2]: `src/rs/vertebra-storage/src/store/multipart.rs` — Cloudflare R2 uniform multipart chunking.
 [^storage-signing]: `src/rs/vertebra-storage/src/signing.rs` — Multicloud URL and header signing with pooled IAM clients.
 [^storage-pyi]: `src/py/vertebra/storage/_native.pyi` — Type stubs for `vertebra.storage._native`.
 [^py-async-store]: `src/py/vertebra/storage/_async.py` — Memory dispatch and cancellation checkpoints.

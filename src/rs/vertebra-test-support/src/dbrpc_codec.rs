@@ -1,45 +1,13 @@
 //! Shared DBRPC MessagePack request/response test codec for broker pinning test suites.
-//!
-//! Enabled only under the opt-in `test-support` feature (intended for `[dev-dependencies]`).
 
 use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcHeader, DbRpcOp};
-
-/// Encode an unsigned integer in MessagePack wire format.
-pub fn mp_write_u64(buf: &mut Vec<u8>, v: u64) {
-    if v <= 0x7f {
-        buf.push(v as u8);
-    } else if v <= u64::from(u8::MAX) {
-        buf.push(0xcc);
-        buf.push(v as u8);
-    } else if v <= u64::from(u16::MAX) {
-        buf.push(0xcd);
-        buf.extend_from_slice(&(v as u16).to_be_bytes());
-    } else if v <= u64::from(u32::MAX) {
-        buf.push(0xce);
-        buf.extend_from_slice(&(v as u32).to_be_bytes());
-    } else {
-        buf.push(0xcf);
-        buf.extend_from_slice(&v.to_be_bytes());
-    }
-}
+use vertebra_db::wire_encode::{write_mp_str, write_mp_u64};
 
 /// Encode an optional UTF-8 string in MessagePack wire format (`nil` or `fixstr`/`str8`/`str16`).
-pub fn mp_write_opt_str(buf: &mut Vec<u8>, val: Option<&str>) {
+fn mp_write_opt_str(buf: &mut Vec<u8>, val: Option<&str>) {
     match val {
         None => buf.push(0xc0),
-        Some(s) => {
-            let b = s.as_bytes();
-            if b.len() <= 31 {
-                buf.push(0xa0 | (b.len() as u8));
-            } else if b.len() <= usize::from(u8::MAX) {
-                buf.push(0xd9);
-                buf.push(b.len() as u8);
-            } else {
-                buf.push(0xda);
-                buf.extend_from_slice(&(b.len() as u16).to_be_bytes());
-            }
-            buf.extend_from_slice(b);
-        }
+        Some(s) => write_mp_str(buf, s),
     }
 }
 
@@ -90,11 +58,11 @@ pub fn encode_request_frame_with_chunk_rows(
         .encode()
         .to_vec();
     out.push(0x9a);
-    mp_write_u64(&mut out, u64::from(DBRPC_VERSION));
-    mp_write_u64(&mut out, u64::from(op as u8));
-    mp_write_u64(&mut out, request_id);
-    mp_write_u64(&mut out, u64::from(lease_slot));
-    mp_write_u64(&mut out, lease_generation);
+    write_mp_u64(&mut out, u64::from(DBRPC_VERSION));
+    write_mp_u64(&mut out, u64::from(op as u8));
+    write_mp_u64(&mut out, request_id);
+    write_mp_u64(&mut out, u64::from(lease_slot));
+    write_mp_u64(&mut out, lease_generation);
     mp_write_opt_str(&mut out, sql);
     match params {
         None => out.push(0xc0),
@@ -105,12 +73,12 @@ pub fn encode_request_frame_with_chunk_rows(
             );
             out.push(0x90 | (slice.len() as u8));
             for p in slice {
-                mp_write_u64(&mut out, *p);
+                write_mp_u64(&mut out, *p);
             }
         }
     }
     mp_write_opt_str(&mut out, savepoint);
-    mp_write_u64(&mut out, chunk_rows);
+    write_mp_u64(&mut out, chunk_rows);
     out.push(0xc0);
     out
 }
@@ -135,15 +103,15 @@ pub fn encode_request_frame_with_named_params(
         .encode()
         .to_vec();
     out.push(0x9a);
-    mp_write_u64(&mut out, u64::from(DBRPC_VERSION));
-    mp_write_u64(&mut out, u64::from(op as u8));
-    mp_write_u64(&mut out, request_id);
-    mp_write_u64(&mut out, u64::from(lease_slot));
-    mp_write_u64(&mut out, lease_generation);
+    write_mp_u64(&mut out, u64::from(DBRPC_VERSION));
+    write_mp_u64(&mut out, u64::from(op as u8));
+    write_mp_u64(&mut out, request_id);
+    write_mp_u64(&mut out, u64::from(lease_slot));
+    write_mp_u64(&mut out, lease_generation);
     mp_write_opt_str(&mut out, sql);
     out.push(0xc0);
     mp_write_opt_str(&mut out, savepoint);
-    mp_write_u64(&mut out, chunk_rows);
+    write_mp_u64(&mut out, chunk_rows);
     assert!(
         named_params.len() <= 15,
         "test helper supports up to 15 named params"
@@ -151,7 +119,7 @@ pub fn encode_request_frame_with_named_params(
     out.push(0x80 | (named_params.len() as u8));
     for (k, v) in named_params {
         mp_write_opt_str(&mut out, Some(k));
-        mp_write_u64(&mut out, *v);
+        write_mp_u64(&mut out, *v);
     }
     out
 }
@@ -497,9 +465,9 @@ pub const CANONICAL_ERROR_CLASSES: &[&str] = &[
     "NotFoundError",
 ];
 
-/// Shared DBRPC v2 wire contract assertions runnable against any [`crate::BrokerPoolBackend`].
+/// Shared DBRPC v2 wire contract assertions runnable against any [`vertebra_db::BrokerPoolBackend`].
 #[cfg(feature = "broker")]
-pub fn assert_broker_v2_wire_contract<B: crate::BrokerPoolBackend>(
+pub fn assert_broker_v2_wire_contract<B: vertebra_db::BrokerPoolBackend>(
     backend: &B,
     pool_id: u64,
     opts: &BrokerContractOptions,
@@ -624,9 +592,9 @@ pub fn assert_broker_v2_wire_contract<B: crate::BrokerPoolBackend>(
 }
 
 /// Shared DBRPC v2 transaction lifecycle and generation fencing assertions runnable against any
-/// [`crate::BrokerPoolBackend`].
+/// [`vertebra_db::BrokerPoolBackend`].
 #[cfg(feature = "broker")]
-pub fn assert_broker_tx_pinning_contract<B: crate::BrokerPoolBackend>(
+pub fn assert_broker_tx_pinning_contract<B: vertebra_db::BrokerPoolBackend>(
     backend: &B,
     pool_id: u64,
     opts: &BrokerContractOptions,
@@ -849,9 +817,9 @@ pub fn assert_broker_tx_pinning_contract<B: crate::BrokerPoolBackend>(
 }
 
 /// Shared DBRPC v2 higher-generation eviction assertions runnable against any
-/// [`crate::BrokerPoolBackend`].
+/// [`vertebra_db::BrokerPoolBackend`].
 #[cfg(feature = "broker")]
-pub fn assert_broker_higher_gen_eviction_contract<B: crate::BrokerPoolBackend>(
+pub fn assert_broker_higher_gen_eviction_contract<B: vertebra_db::BrokerPoolBackend>(
     backend: &B,
     pool_id: u64,
     slot: u32,
@@ -986,9 +954,11 @@ pub fn assert_broker_higher_gen_eviction_contract<B: crate::BrokerPoolBackend>(
 }
 
 /// Shared barrier-synchronized concurrent multi-slot pinning and same-slot generation `Begin`
-/// race assertions runnable against any multi-connection [`crate::BrokerPoolBackend`].
+/// race assertions runnable against any multi-connection [`vertebra_db::BrokerPoolBackend`].
 #[cfg(feature = "broker")]
-pub fn assert_broker_concurrent_slot_pinning_and_begin_race<B: crate::BrokerPoolBackend + Sync>(
+pub fn assert_broker_concurrent_slot_pinning_and_begin_race<
+    B: vertebra_db::BrokerPoolBackend + Sync,
+>(
     backend: &B,
     pool_id: u64,
     slot_a: u32,

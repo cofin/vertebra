@@ -3,28 +3,30 @@
 //! [`BatchResponseSink`](vertebra_core::bridge::BatchResponseSink) and
 //! [`ResponseSink`](vertebra_core::bridge::ResponseSink) outside the shard locks.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, warn};
+use tracing::{error, warn};
 use vertebra_core::bridge::{BatchBridge, BridgeResponse, StreamDelivery};
+#[cfg(test)]
 use vertebra_core::buffer::CacheLine;
-use vertebra_core::layout::CacheLine as LayoutCacheLine;
 use vertebra_core::protocol::flags;
 use vertebra_core::transport::{InProcessRequest, METHOD_TAG_CUSTOM, node_request_flags};
 
-use super::correlation::{CorrelationId, InFlightRequests};
+#[cfg(test)]
+use super::correlation::InFlightRequests;
+use super::correlation::{
+    CORRELATION_SHARD_MASK, CORRELATION_SHARDS, CorrelationId, CorrelationTable,
+};
 use super::streams::{DEFAULT_STREAM_QUEUE_DEPTH, ResponseStreamRegistry};
 use super::types::service_unavailable_response;
 use crate::batcher::PendingRequest;
 use crate::body::PendingResponse;
 
-const BRIDGE_SHARDS: usize = 8;
-const BRIDGE_SHARD_MASK: usize = BRIDGE_SHARDS - 1;
 pub(super) const DEFAULT_BRIDGE_MAX_INFLIGHT: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,9 +38,7 @@ enum PendingProbe {
 
 /// Sharded O(1) in-flight correlation table for embedded bridge mode.
 pub struct BridgeCorrelation {
-    shards: [LayoutCacheLine<Mutex<InFlightRequests>>; BRIDGE_SHARDS],
-    next_batch: AtomicUsize,
-    active_requests: CacheLine<AtomicUsize>,
+    table: CorrelationTable,
     sink_registered: AtomicBool,
     streams: ResponseStreamRegistry,
 }
@@ -57,21 +57,17 @@ impl BridgeCorrelation {
 
     /// Construct an 8-shard correlation slab with total capacity `max_inflight` and stream queue depth.
     pub fn with_capacity_and_queue_depth(max_inflight: usize, stream_queue_depth: usize) -> Self {
-        let per_shard = (max_inflight / BRIDGE_SHARDS).max(64);
+        let per_shard = (max_inflight / CORRELATION_SHARDS).max(64);
         Self {
-            shards: std::array::from_fn(|_| {
-                LayoutCacheLine::new(Mutex::new(InFlightRequests::new(per_shard)))
-            }),
-            next_batch: AtomicUsize::new(0),
-            active_requests: CacheLine(AtomicUsize::new(0)),
+            table: CorrelationTable::new(per_shard),
             sink_registered: AtomicBool::new(false),
             streams: ResponseStreamRegistry::with_capacity(stream_queue_depth),
         }
     }
 
     #[cfg(test)]
-    pub(super) fn correlation_shards(&self) -> &[LayoutCacheLine<Mutex<InFlightRequests>>] {
-        &self.shards
+    pub(super) fn correlation_shards(&self) -> &[CacheLine<std::sync::Mutex<InFlightRequests>>] {
+        &self.table.shards
     }
 
     /// Return `true` when zero requests are currently in flight.
@@ -83,7 +79,7 @@ impl BridgeCorrelation {
     /// Return the total number of in-flight requests across all shards.
     #[inline]
     pub fn in_flight(&self) -> usize {
-        self.active_requests.0.load(Ordering::Acquire)
+        self.table.in_flight(Ordering::Acquire)
     }
 
     /// Shared progressive delivery state for this correlation table.
@@ -93,17 +89,17 @@ impl BridgeCorrelation {
 
     /// Allocate a correlation, answering with 503 when every shard is full.
     pub fn register_pending(&self, reply: oneshot::Sender<PendingResponse>) -> Option<u64> {
-        let start = self.next_batch.fetch_add(1, Ordering::Relaxed) & BRIDGE_SHARD_MASK;
-        for attempt in 0..BRIDGE_SHARDS {
-            let shard_idx = (start + attempt) & BRIDGE_SHARD_MASK;
-            let mut shard = self.shards[shard_idx]
+        let start = self.table.next_batch.fetch_add(1, Ordering::Relaxed) & CORRELATION_SHARD_MASK;
+        for attempt in 0..CORRELATION_SHARDS {
+            let shard_idx = (start + attempt) & CORRELATION_SHARD_MASK;
+            let mut shard = self.table.shards[shard_idx]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if shard.in_flight() < shard.capacity() {
                 let cid = shard
                     .insert(shard_idx as u8, reply, 0)
                     .expect("correlation slot available after capacity check");
-                self.active_requests.0.fetch_add(1, Ordering::Release);
+                self.table.add_active(1, Ordering::Release);
                 return Some(cid.raw());
             }
         }
@@ -175,9 +171,9 @@ impl BridgeCorrelation {
 
     fn probe_pending_open(&self, correlation_id: u64) -> PendingProbe {
         let cid = CorrelationId::from_raw(correlation_id);
-        let shard_idx = cid.shard() & BRIDGE_SHARD_MASK;
+        let shard_idx = cid.shard() & CORRELATION_SHARD_MASK;
         let outcome = {
-            let mut slab = self.shards[shard_idx]
+            let mut slab = self.table.shards[shard_idx]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             slab.probe_pending(cid)
@@ -185,7 +181,7 @@ impl BridgeCorrelation {
         match outcome {
             Some((true, _)) => PendingProbe::Open,
             Some((false, _)) => {
-                self.active_requests.0.fetch_sub(1, Ordering::Release);
+                self.table.sub_active(1);
                 PendingProbe::Closed
             }
             None => PendingProbe::Missing,
@@ -195,20 +191,7 @@ impl BridgeCorrelation {
     /// Complete a single correlation ID, releasing the shard `Mutex` before `oneshot::send`.
     #[inline]
     pub fn complete(&self, correlation_id: u64, response: PendingResponse) -> bool {
-        let cid = CorrelationId::from_raw(correlation_id);
-        let shard_idx = cid.shard() & BRIDGE_SHARD_MASK;
-        let tx = {
-            let mut slab = self.shards[shard_idx]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            slab.take_completed(cid)
-        };
-        if let Some(tx) = tx {
-            self.active_requests.0.fetch_sub(1, Ordering::Release);
-            tx.send(response).is_ok()
-        } else {
-            false
-        }
+        self.table.complete(correlation_id, response)
     }
 
     /// Dispatch a single request directly through the in-process `BatchBridge`.
@@ -259,26 +242,12 @@ impl BridgeCorrelation {
     /// had already been completed or cancelled.
     #[inline]
     pub fn cancel_correlation(&self, correlation_id: u64) -> bool {
-        let cid = CorrelationId::from_raw(correlation_id);
-        let shard_idx = cid.shard() & BRIDGE_SHARD_MASK;
-        let tx = {
-            let mut slab = self.shards[shard_idx]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            slab.take_completed(cid)
-        };
-        if let Some(tx) = tx {
-            drop(tx);
-            self.active_requests.0.fetch_sub(1, Ordering::Release);
-            true
-        } else {
-            false
-        }
+        self.table.cancel_correlation(correlation_id).is_some()
     }
 
     /// Complete a batch of `BridgeResponse` items directly from `BatchResponseSink`.
     pub fn complete_bridge_batch(&self, mut responses: Vec<BridgeResponse>) {
-        self.complete_many_inner(
+        self.table.complete_many_inner(
             &mut responses,
             |r| r.request_id,
             |r| PendingResponse {
@@ -287,128 +256,48 @@ impl BridgeCorrelation {
                 body: r.body,
                 stream_rx: None,
             },
+            |tx, resp, _| {
+                let _ = tx.send(resp);
+            },
+            |ready| {
+                for (tx, resp, _) in ready.drain(..) {
+                    let _ = tx.send(resp);
+                }
+            },
         );
     }
 
     /// Complete a batch of responses grouped by shard, draining `responses` while preserving
     /// its allocation and releasing each shard lock before `oneshot::send`.
     pub fn complete_many(&self, responses: &mut Vec<(u64, PendingResponse)>) {
-        self.complete_many_inner(responses, |r| r.0, |r| r.1);
-    }
-
-    #[inline]
-    fn drain_shard_bucket(
-        &self,
-        shard_idx: usize,
-        items: impl IntoIterator<Item = (CorrelationId, PendingResponse)>,
-        ready: &mut Vec<(oneshot::Sender<PendingResponse>, PendingResponse)>,
-    ) {
-        ready.clear();
-        {
-            let mut slab = self.shards[shard_idx]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (cid, resp) in items {
-                if let Some(tx) = slab.take_completed(cid) {
-                    ready.push((tx, resp));
-                } else {
-                    debug!(
-                        id = cid.raw(),
-                        shard = shard_idx,
-                        "no pending bridge request for correlation ID"
-                    );
-                }
-            }
-        }
-        if !ready.is_empty() {
-            self.active_requests
-                .0
-                .fetch_sub(ready.len(), Ordering::Release);
-            for (tx, resp) in ready.drain(..) {
+        self.table.complete_many_inner(
+            responses,
+            |r| r.0,
+            |r| r.1,
+            |tx, resp, _| {
                 let _ = tx.send(resp);
-            }
-        }
-    }
-
-    #[inline]
-    fn complete_many_inner<T, FId, FResp>(
-        &self,
-        responses: &mut Vec<T>,
-        get_id: FId,
-        into_resp: FResp,
-    ) where
-        FId: Fn(&T) -> u64,
-        FResp: Fn(T) -> PendingResponse,
-    {
-        if responses.is_empty() {
-            return;
-        }
-        if responses.len() == 1 {
-            if let Some(item) = responses.pop() {
-                let raw_id = get_id(&item);
-                let _ = self.complete(raw_id, into_resp(item));
-            }
-            return;
-        }
-
-        let first_shard =
-            CorrelationId::from_raw(get_id(&responses[0])).shard() & BRIDGE_SHARD_MASK;
-        let all_same_shard = responses[1..].iter().all(|item| {
-            (CorrelationId::from_raw(get_id(item)).shard() & BRIDGE_SHARD_MASK) == first_shard
-        });
-
-        if all_same_shard {
-            let mut ready = Vec::with_capacity(responses.len());
-            self.drain_shard_bucket(
-                first_shard,
-                responses
-                    .drain(..)
-                    .map(|item| (CorrelationId::from_raw(get_id(&item)), into_resp(item))),
-                &mut ready,
-            );
-            return;
-        }
-
-        let mut buckets: [Vec<(CorrelationId, PendingResponse)>; BRIDGE_SHARDS] =
-            std::array::from_fn(|_| Vec::new());
-        for item in responses.drain(..) {
-            let cid = CorrelationId::from_raw(get_id(&item));
-            buckets[cid.shard() & BRIDGE_SHARD_MASK].push((cid, into_resp(item)));
-        }
-
-        let mut ready = Vec::new();
-        for (shard_idx, bucket) in buckets.into_iter().enumerate() {
-            if !bucket.is_empty() {
-                self.drain_shard_bucket(shard_idx, bucket, &mut ready);
-            }
-        }
+            },
+            |ready| {
+                for (tx, resp, _) in ready.drain(..) {
+                    let _ = tx.send(resp);
+                }
+            },
+        );
     }
 
     /// Sweep expired entries across all shards, sending `504 Gateway Timeout` outside locks.
     pub fn sweep_expired(&self, timeout: Duration) -> usize {
         self.streams.sweep_closed();
-        let mut total = 0usize;
-        for shard in &self.shards {
-            let expired = {
-                let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
-                slab.take_expired(timeout)
-            };
-            if !expired.is_empty() {
-                total += expired.len();
-                self.active_requests
-                    .0
-                    .fetch_sub(expired.len(), Ordering::Release);
-                for tx in expired {
-                    let _ = tx.send(PendingResponse {
-                        status: 504,
-                        headers_mp: Bytes::new(),
-                        body: Bytes::from_static(b"Gateway Timeout"),
-                        stream_rx: None,
-                    });
-                }
+        self.table.sweep_expired(timeout, |expired| {
+            for (tx, _) in expired {
+                let _ = tx.send(PendingResponse {
+                    status: 504,
+                    headers_mp: Bytes::new(),
+                    body: Bytes::from_static(b"Gateway Timeout"),
+                    stream_rx: None,
+                });
             }
-        }
-        total
+        })
     }
 
     /// Spawn a periodic background correlation sweeper holding a `Weak` reference.
@@ -470,12 +359,13 @@ pub(super) fn dispatch_bridge_vec(
     let mut rejected_replies: Vec<oneshot::Sender<PendingResponse>> = Vec::new();
 
     let start = batcher_shard
-        .unwrap_or_else(|| bridge_corr.next_batch.fetch_add(1, Ordering::Relaxed))
-        & BRIDGE_SHARD_MASK;
+        .unwrap_or_else(|| bridge_corr.table.next_batch.fetch_add(1, Ordering::Relaxed))
+        & CORRELATION_SHARD_MASK;
 
     let mut current_attempt = 0usize;
     let mut current_shard_idx = start;
     let mut current_guard = None;
+    let mut shard_allocated = 0usize;
     let now = std::time::Instant::now();
 
     for req in requests.drain(..) {
@@ -486,9 +376,9 @@ pub(super) fn dispatch_bridge_vec(
             let mut allocated = None;
             let mut reply = Some(req.reply);
 
-            while current_attempt < BRIDGE_SHARDS {
+            while current_attempt < CORRELATION_SHARDS {
                 let guard = current_guard.get_or_insert_with(|| {
-                    bridge_corr.shards[current_shard_idx]
+                    bridge_corr.table.shards[current_shard_idx]
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                 });
@@ -496,13 +386,20 @@ pub(super) fn dispatch_bridge_vec(
                     let cid = guard
                         .insert_with_now(current_shard_idx as u8, reply.take().unwrap(), 0, now)
                         .expect("correlation slot available after capacity check");
+                    shard_allocated += 1;
                     allocated = Some(cid.raw());
                     break;
                 }
+                if shard_allocated > 0 {
+                    bridge_corr
+                        .table
+                        .add_active(shard_allocated, Ordering::Release);
+                    shard_allocated = 0;
+                }
                 current_guard = None;
                 current_attempt += 1;
-                if current_attempt < BRIDGE_SHARDS {
-                    current_shard_idx = (start + current_attempt) & BRIDGE_SHARD_MASK;
+                if current_attempt < CORRELATION_SHARDS {
+                    current_shard_idx = (start + current_attempt) & CORRELATION_SHARD_MASK;
                 }
             }
 
@@ -535,14 +432,12 @@ pub(super) fn dispatch_bridge_vec(
         inproc_reqs.push(inproc_req);
     }
 
-    drop(current_guard);
-
-    if !allocated_ids.is_empty() {
+    if shard_allocated > 0 {
         bridge_corr
-            .active_requests
-            .0
-            .fetch_add(allocated_ids.len(), Ordering::Release);
+            .table
+            .add_active(shard_allocated, Ordering::Release);
     }
+    drop(current_guard);
 
     if !rejected_replies.is_empty() {
         warn!(
@@ -572,7 +467,7 @@ pub(super) fn dispatch_bridge_vec(
 pub(super) mod tests {
     use super::*;
 
-    static TEST_BRIDGE_LOCK: Mutex<()> = Mutex::new(());
+    static TEST_BRIDGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     pub(in crate::dispatcher) struct TestBridgeGuard {
         _guard: std::sync::MutexGuard<'static, ()>,
@@ -784,14 +679,14 @@ pub(super) mod tests {
         let mut ids_s0 = Vec::new();
         let mut rxs_s0 = Vec::new();
         {
-            let mut shard0 = corr.shards[0].lock().unwrap();
+            let mut shard0 = corr.table.shards[0].lock().unwrap();
             for _ in 0..8 {
                 let (tx, rx) = oneshot::channel();
                 let cid = shard0.insert(0, tx, 0).unwrap();
                 ids_s0.push(cid.raw());
                 rxs_s0.push(rx);
             }
-            corr.active_requests.0.fetch_add(8, Ordering::Release);
+            corr.table.add_active(8, Ordering::Release);
         }
 
         let mut single_batch: Vec<(u64, PendingResponse)> = ids_s0
@@ -828,12 +723,12 @@ pub(super) mod tests {
         let mut mixed_rxs = Vec::new();
         for shard_idx in [0u8, 1u8, 3u8] {
             let (tx, rx) = oneshot::channel();
-            let cid = corr.shards[shard_idx as usize]
+            let cid = corr.table.shards[shard_idx as usize]
                 .lock()
                 .unwrap()
                 .insert(shard_idx, tx, 0)
                 .unwrap();
-            corr.active_requests.0.fetch_add(1, Ordering::Release);
+            corr.table.add_active(1, Ordering::Release);
             mixed_batch.push((
                 cid.raw(),
                 PendingResponse {

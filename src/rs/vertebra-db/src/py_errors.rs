@@ -31,6 +31,69 @@ pub struct DbPyExceptionTypes {
     pub spanner_aborted: Py<PyType>,
 }
 
+/// Canonical database exception class shared by native driver crates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DbErrorClass {
+    Database,
+    Interface,
+    Data,
+    NotFound,
+    Operational,
+    ConnectionFailure,
+    PoolExhausted,
+    QueryCancelled,
+    SerializationFailure,
+    Integrity,
+    Internal,
+    Programming,
+    NotSupported,
+    ImproperConfiguration,
+}
+
+impl DbErrorClass {
+    /// Return the Python exception class name exported by `vertebra._vertebra` / `vertebra.typing`.
+    #[must_use]
+    pub const fn class_name(self) -> &'static str {
+        match self {
+            Self::Database => "DatabaseError",
+            Self::Interface => "InterfaceError",
+            Self::Data => "DataError",
+            Self::NotFound => "NotFoundError",
+            Self::Operational => "OperationalError",
+            Self::ConnectionFailure => "ConnectionFailure",
+            Self::PoolExhausted => "PoolExhaustedError",
+            Self::QueryCancelled => "QueryCancelledError",
+            Self::SerializationFailure => "SerializationFailure",
+            Self::Integrity => "IntegrityError",
+            Self::Internal => "InternalError",
+            Self::Programming => "ProgrammingError",
+            Self::NotSupported => "NotSupportedError",
+            Self::ImproperConfiguration => "ImproperConfigurationError",
+        }
+    }
+
+    /// Select the resolved Python exception type matching this class.
+    #[must_use]
+    pub fn exception_type(self, types: &DbPyExceptionTypes) -> &Py<PyType> {
+        match self {
+            Self::Database => &types.database,
+            Self::Interface => &types.interface,
+            Self::Data => &types.data,
+            Self::NotFound => &types.not_found,
+            Self::Operational => &types.operational,
+            Self::ConnectionFailure => &types.connection_failure,
+            Self::PoolExhausted => &types.pool_exhausted,
+            Self::QueryCancelled => &types.query_cancelled,
+            Self::SerializationFailure => &types.serialization_failure,
+            Self::Integrity => &types.integrity,
+            Self::Internal => &types.internal,
+            Self::Programming => &types.programming,
+            Self::NotSupported => &types.not_supported,
+            Self::ImproperConfiguration => &types.improper_configuration,
+        }
+    }
+}
+
 static DB_PY_EXCEPTIONS: PyOnceLock<DbPyExceptionTypes> = PyOnceLock::new();
 
 fn new_stand_in_class<'py>(

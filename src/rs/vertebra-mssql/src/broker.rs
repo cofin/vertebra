@@ -322,24 +322,6 @@ fn mssql_sql_returns_rows(sql: &str) -> bool {
     classify_mssql_statement(sql).0
 }
 
-fn mssql_error_class(kind: MssqlErrorKind) -> &'static str {
-    match kind {
-        MssqlErrorKind::Database => "DatabaseError",
-        MssqlErrorKind::Interface => "InterfaceError",
-        MssqlErrorKind::Data => "DataError",
-        MssqlErrorKind::NotFound => "NotFoundError",
-        MssqlErrorKind::Operational => "OperationalError",
-        MssqlErrorKind::ConnectionFailure => "ConnectionFailure",
-        MssqlErrorKind::PoolExhausted => "PoolExhaustedError",
-        MssqlErrorKind::QueryCancelled => "QueryCancelledError",
-        MssqlErrorKind::SerializationFailure => "SerializationFailure",
-        MssqlErrorKind::Integrity => "IntegrityError",
-        MssqlErrorKind::Internal => "InternalError",
-        MssqlErrorKind::Programming => "ProgrammingError",
-        MssqlErrorKind::NotSupported => "NotSupportedError",
-    }
-}
-
 fn query_result_to_outcome(res: MssqlQueryResult) -> BrokerExecOutcome {
     let cols = res.columns.into_iter().map(|c| c.name).collect();
     let rows = res
@@ -609,7 +591,10 @@ impl BrokerDialect for MssqlBrokerDialect {
     }
 
     fn classify_error(&self, err: &Self::Error) -> (&'static str, Option<String>) {
-        (mssql_error_class(err.kind), err.sqlstate.clone())
+        (
+            err.kind.as_db_error_class().class_name(),
+            err.sqlstate.clone(),
+        )
     }
 }
 
@@ -694,25 +679,9 @@ impl MssqlBrokerBackend {
 
     /// Return current lease table telemetry counters.
     pub fn lease_stats(&self) -> LeaseTableStats {
-        match self.lease_table.as_ref() {
-            Some(table) => table.stats(),
-            None => LeaseTableStats {
-                pool_size: 0,
-                max_overflow: 0,
-                active_leases: 0,
-                primary_in_use: 0,
-                overflow_in_use: 0,
-                waiting_threads: 0,
-                quarantined: 0,
-                total_acquired: 0,
-                total_released: 0,
-                total_expired: 0,
-                total_timeouts: 0,
-                total_reclaimed: 0,
-                total_quarantined: 0,
-                total_disposed: 0,
-            },
-        }
+        self.lease_table
+            .as_deref()
+            .map_or_else(LeaseTableStats::default, ShmLeaseTable::stats)
     }
 
     /// Return current statement cache telemetry counters, if statement caching is enabled.

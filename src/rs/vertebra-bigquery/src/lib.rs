@@ -24,8 +24,10 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_bytes::copy_contiguous_buffer;
 use vertebra_db::wire_encode::{
-    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
-    encode_rows_to_msgpack, validate_json, write_json_cell,
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, check_mp_len,
+    encode_wire_result, extract_raw_json_value, stream_json_to_msgpack, write_json_cell,
+    write_mp_array_hdr, write_mp_bin_checked, write_mp_f64, write_mp_i64, write_mp_map_hdr,
+    write_mp_str_checked,
 };
 
 use crate::client::{
@@ -226,6 +228,7 @@ macro_rules! impl_bigquery_client_pymethods {
     (
         $client:ident,
         cursor = $cursor:ident,
+        wire_ret = $wire_ret:ty,
         extra = { $($extra:tt)* }
     ) => {
         impl $client {
@@ -410,6 +413,140 @@ macro_rules! impl_bigquery_client_pymethods {
                 ))
             }
 
+            #[pyo3(signature = (
+                sql,
+                params_json=None,
+                session_id=None,
+                *,
+                destination_table=None,
+                write_disposition=None,
+                maximum_bytes_billed=None,
+                job_timeout_ms=None,
+                priority=None,
+                labels=None,
+                status=200
+            ))]
+            fn fetch_json_bytes(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params_json: Option<&str>,
+                session_id: Option<String>,
+                destination_table: Option<String>,
+                write_disposition: Option<String>,
+                maximum_bytes_billed: Option<i64>,
+                job_timeout_ms: Option<u64>,
+                priority: Option<String>,
+                labels: Option<HashMap<String, String>>,
+                status: i64,
+            ) -> PyResult<$wire_ret> {
+                let opts = build_wire_query_options(
+                    self.inner.config(),
+                    session_id,
+                    destination_table,
+                    write_disposition,
+                    maximum_bytes_billed,
+                    job_timeout_ms,
+                    priority,
+                    labels,
+                );
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params_json,
+                    opts,
+                    status,
+                    WireQuery::Rows(WireOutputFormat::JsonBytes),
+                )
+            }
+
+            #[pyo3(signature = (
+                sql,
+                params_json=None,
+                session_id=None,
+                *,
+                destination_table=None,
+                write_disposition=None,
+                maximum_bytes_billed=None,
+                job_timeout_ms=None,
+                priority=None,
+                labels=None,
+                status=200
+            ))]
+            fn fetch_msgpack_bytes(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params_json: Option<&str>,
+                session_id: Option<String>,
+                destination_table: Option<String>,
+                write_disposition: Option<String>,
+                maximum_bytes_billed: Option<i64>,
+                job_timeout_ms: Option<u64>,
+                priority: Option<String>,
+                labels: Option<HashMap<String, String>>,
+                status: i64,
+            ) -> PyResult<$wire_ret> {
+                let opts = build_wire_query_options(
+                    self.inner.config(),
+                    session_id,
+                    destination_table,
+                    write_disposition,
+                    maximum_bytes_billed,
+                    job_timeout_ms,
+                    priority,
+                    labels,
+                );
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params_json,
+                    opts,
+                    status,
+                    WireQuery::Rows(WireOutputFormat::MsgPackBytes),
+                )
+            }
+
+            #[pyo3(signature = (
+                sql,
+                params_json=None,
+                session_id=None,
+                *,
+                destination_table=None,
+                write_disposition=None,
+                maximum_bytes_billed=None,
+                job_timeout_ms=None,
+                priority=None,
+                labels=None,
+                status=200
+            ))]
+            fn fetch_raw_json_value(
+                &self,
+                py: Python<'_>,
+                sql: &str,
+                params_json: Option<&str>,
+                session_id: Option<String>,
+                destination_table: Option<String>,
+                write_disposition: Option<String>,
+                maximum_bytes_billed: Option<i64>,
+                job_timeout_ms: Option<u64>,
+                priority: Option<String>,
+                labels: Option<HashMap<String, String>>,
+                status: i64,
+            ) -> PyResult<$wire_ret> {
+                let opts = build_wire_query_options(
+                    self.inner.config(),
+                    session_id,
+                    destination_table,
+                    write_disposition,
+                    maximum_bytes_billed,
+                    job_timeout_ms,
+                    priority,
+                    labels,
+                );
+                self.fetch_wire(py, sql, params_json, opts, status, WireQuery::JsonValue)
+            }
+
             $($extra)*
         }
     };
@@ -518,142 +655,16 @@ fn emit_bigquery_cell(
 fn extract_bigquery_raw_json_value(
     result: &BigQueryQueryResult,
 ) -> Result<Option<Vec<u8>>, String> {
-    if result.rows.is_empty() {
-        return Ok(None);
-    }
-    if result.columns.len() != 1 || result.rows.len() > 1 {
-        return Err("Expected one column and at most one row for a JSON value".to_owned());
-    }
-    let Some(cell) = result.rows[0].first() else {
-        return Err("Expected one JSON column".to_owned());
-    };
-    let data = match cell {
-        BigQueryCellValue::Json(s) | BigQueryCellValue::String(s) => {
-            validate_json(s.as_bytes())?;
-            s.as_bytes().to_vec()
-        }
-        other => {
-            let mut out = Vec::new();
-            emit_bigquery_cell(other, |c| write_json_cell(&mut out, c))?;
-            out
-        }
-    };
-    Ok(Some(data))
-}
-
-struct SingleJsonCell<'a>(&'a [u8]);
-
-impl RowWireEncoder for SingleJsonCell<'_> {
-    fn column_names(&self) -> &[String] {
-        &[]
-    }
-
-    fn column_count(&self) -> usize {
-        1
-    }
-
-    fn column_name(&self, _idx: usize) -> &str {
-        ""
-    }
-
-    fn row_count(&self) -> usize {
-        1
-    }
-
-    fn encode_row(&self, _row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
-        sink.write_cell(0, WireCell::JsonText(self.0))
-    }
-}
-
-fn check_mp_len(len: usize) -> Result<(), String> {
-    if len > u32::MAX as usize {
-        return Err("MessagePack length exceeds u32::MAX".to_owned());
-    }
-    Ok(())
-}
-
-fn write_mp_container(buf: &mut Vec<u8>, len: usize, fix: u8, tag16: u8, tag32: u8) {
-    if len <= 15 {
-        buf.push(fix | len as u8);
-    } else if let Ok(n) = u16::try_from(len) {
-        buf.push(tag16);
-        buf.extend_from_slice(&n.to_be_bytes());
-    } else {
-        buf.push(tag32);
-        buf.extend_from_slice(&(len as u32).to_be_bytes());
-    }
-}
-
-fn write_mp_str(buf: &mut Vec<u8>, s: &str) -> Result<(), String> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    check_mp_len(len)?;
-    if len <= 31 {
-        buf.push(0xa0 | (len as u8));
-    } else if len <= usize::from(u8::MAX) {
-        buf.push(0xd9);
-        buf.push(len as u8);
-    } else if len <= usize::from(u16::MAX) {
-        buf.push(0xda);
-        buf.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        buf.push(0xdb);
-        buf.extend_from_slice(&(len as u32).to_be_bytes());
-    }
-    buf.extend_from_slice(bytes);
-    Ok(())
-}
-
-fn write_mp_bin(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
-    let len = bytes.len();
-    check_mp_len(len)?;
-    if len <= usize::from(u8::MAX) {
-        buf.push(0xc4);
-        buf.push(len as u8);
-    } else if len <= usize::from(u16::MAX) {
-        buf.push(0xc5);
-        buf.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        buf.push(0xc6);
-        buf.extend_from_slice(&(len as u32).to_be_bytes());
-    }
-    buf.extend_from_slice(bytes);
-    Ok(())
-}
-
-fn write_mp_i64(buf: &mut Vec<u8>, v: i64) {
-    if v >= 0 {
-        let u = v as u64;
-        if u <= 0x7f {
-            buf.push(u as u8);
-        } else if u <= u64::from(u8::MAX) {
-            buf.push(0xcc);
-            buf.push(u as u8);
-        } else if u <= u64::from(u16::MAX) {
-            buf.push(0xcd);
-            buf.extend_from_slice(&(u as u16).to_be_bytes());
-        } else if u <= u64::from(u32::MAX) {
-            buf.push(0xce);
-            buf.extend_from_slice(&(u as u32).to_be_bytes());
-        } else {
-            buf.push(0xcf);
-            buf.extend_from_slice(&u.to_be_bytes());
-        }
-    } else if v >= -32 {
-        buf.push(v as i8 as u8);
-    } else if v >= i64::from(i8::MIN) {
-        buf.push(0xd0);
-        buf.push(v as i8 as u8);
-    } else if v >= i64::from(i16::MIN) {
-        buf.push(0xd1);
-        buf.extend_from_slice(&(v as i16).to_be_bytes());
-    } else if v >= i64::from(i32::MIN) {
-        buf.push(0xd2);
-        buf.extend_from_slice(&(v as i32).to_be_bytes());
-    } else {
-        buf.push(0xd3);
-        buf.extend_from_slice(&v.to_be_bytes());
-    }
+    extract_raw_json_value(
+        result.columns.len(),
+        &result.rows,
+        |row| row.first(),
+        |cell| match cell {
+            BigQueryCellValue::Json(s) | BigQueryCellValue::String(s) => Some(s.as_str()),
+            _ => None,
+        },
+        |other, out| emit_bigquery_cell(other, |c| write_json_cell(out, c)),
+    )
 }
 
 fn write_bigquery_msgpack_cell(out: &mut Vec<u8>, cell: &BigQueryCellValue) -> Result<(), String> {
@@ -661,33 +672,25 @@ fn write_bigquery_msgpack_cell(out: &mut Vec<u8>, cell: &BigQueryCellValue) -> R
         BigQueryCellValue::Null => out.push(0xc0),
         BigQueryCellValue::Bool(b) => out.push(if *b { 0xc3 } else { 0xc2 }),
         BigQueryCellValue::Int64(v) => write_mp_i64(out, *v),
-        BigQueryCellValue::Float64(v) => {
-            out.push(0xcb);
-            out.extend_from_slice(&v.to_be_bytes());
-        }
-        BigQueryCellValue::String(s) => write_mp_str(out, s)?,
-        BigQueryCellValue::Bytes(b) => write_mp_bin(out, b)?,
+        BigQueryCellValue::Float64(v) => write_mp_f64(out, *v),
+        BigQueryCellValue::String(s) => write_mp_str_checked(out, s)?,
+        BigQueryCellValue::Bytes(b) => write_mp_bin_checked(out, b)?,
         BigQueryCellValue::Json(s) => {
-            // Reuse vertebra-db's JSON-to-MessagePack encoder to preserve integer-range checks
-            // and key ordering; a 1-row, 1-column empty-key frame starts with [0x91, 0x81, 0xa0].
-            let framed = encode_rows_to_msgpack(&SingleJsonCell(s.as_bytes()))?;
-            let encoded = framed
-                .strip_prefix(&[0x91, 0x81, 0xa0])
-                .ok_or_else(|| "Unexpected MessagePack JSON frame header".to_owned())?;
-            out.extend_from_slice(encoded);
+            check_mp_len(s.len())?;
+            stream_json_to_msgpack(out, s.as_bytes())?;
         }
         BigQueryCellValue::Array(items) => {
             check_mp_len(items.len())?;
-            write_mp_container(out, items.len(), 0x90, 0xdc, 0xdd);
+            write_mp_array_hdr(out, items.len());
             for item in items {
                 write_bigquery_msgpack_cell(out, item)?;
             }
         }
         BigQueryCellValue::Struct(fields) => {
             check_mp_len(fields.len())?;
-            write_mp_container(out, fields.len(), 0x80, 0xde, 0xdf);
+            write_mp_map_hdr(out, fields.len());
             for (name, value) in fields {
-                write_mp_str(out, name)?;
+                write_mp_str_checked(out, name)?;
                 write_bigquery_msgpack_cell(out, value)?;
             }
         }
@@ -704,7 +707,7 @@ fn encode_bigquery_rows_msgpack(result: &BigQueryQueryResult) -> Result<Vec<u8>,
     let mut key_ranges = Vec::with_capacity(col_count);
     for name in &result.columns {
         let start = key_bytes.len();
-        write_mp_str(&mut key_bytes, name)?;
+        write_mp_str_checked(&mut key_bytes, name)?;
         key_ranges.push((start, key_bytes.len()));
     }
     let mut out = Vec::with_capacity(
@@ -712,7 +715,7 @@ fn encode_bigquery_rows_msgpack(result: &BigQueryQueryResult) -> Result<Vec<u8>,
             .saturating_add(5)
             .min(16 * 1024 * 1024),
     );
-    write_mp_container(&mut out, rows, 0x90, 0xdc, 0xdd);
+    write_mp_array_hdr(&mut out, rows);
     for row in &result.rows {
         if row.len() != col_count {
             return Err(format!(
@@ -720,7 +723,7 @@ fn encode_bigquery_rows_msgpack(result: &BigQueryQueryResult) -> Result<Vec<u8>,
                 row.len()
             ));
         }
-        write_mp_container(&mut out, col_count, 0x80, 0xde, 0xdf);
+        write_mp_map_hdr(&mut out, col_count);
         for (cell, &(start, end)) in row.iter().zip(&key_ranges) {
             out.extend_from_slice(&key_bytes[start..end]);
             write_bigquery_msgpack_cell(&mut out, cell)?;
@@ -738,34 +741,26 @@ fn encode_bigquery_wire(result: &BigQueryQueryResult, query: WireQuery) -> WireR
     } else {
         result.rows.len() as u64
     };
-    let encoder = BigQueryResultWireEncoder { result };
-    let (format, payload) = match query {
-        WireQuery::Rows(WireOutputFormat::MsgPackBytes)
-            if result.rows.iter().any(|row| {
-                row.iter().any(|cell| {
-                    matches!(
-                        cell,
-                        BigQueryCellValue::Array(_) | BigQueryCellValue::Struct(_)
-                    )
-                })
-            }) =>
-        {
-            (
-                WireOutputFormat::MsgPackBytes,
-                encode_bigquery_rows_msgpack(result).map(Some),
-            )
-        }
-        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
-        WireQuery::JsonValue => (
-            WireOutputFormat::JsonBytes,
-            extract_bigquery_raw_json_value(result),
-        ),
-    };
-    WireResult {
-        payload,
-        format,
-        row_count,
+    if matches!(query, WireQuery::Rows(WireOutputFormat::MsgPackBytes))
+        && result.rows.iter().any(|row| {
+            row.iter().any(|cell| {
+                matches!(
+                    cell,
+                    BigQueryCellValue::Array(_) | BigQueryCellValue::Struct(_)
+                )
+            })
+        })
+    {
+        return WireResult {
+            payload: encode_bigquery_rows_msgpack(result).map(Some),
+            format: WireOutputFormat::MsgPackBytes,
+            row_count,
+        };
     }
+    let encoder = BigQueryResultWireEncoder { result };
+    encode_wire_result(&encoder, row_count, query, || {
+        extract_bigquery_raw_json_value(result)
+    })
 }
 
 fn build_wire_query_options(
@@ -823,6 +818,7 @@ impl SyncBigQueryClient {
 impl_bigquery_client_pymethods!(
     SyncBigQueryClient,
     cursor = SyncBigQueryCursor,
+    wire_ret = Py<PyAny>,
     extra = {
         #[pyo3(signature = (
         sql,
@@ -871,140 +867,6 @@ impl_bigquery_client_pymethods!(
                 .detach(|| block_on_db(self.inner.query_with_options(sql, &params, &opts)))
                 .map_err(|e| bigquery_error_to_py(py, e))?;
             query_result_to_py(py, res)
-        }
-
-        #[pyo3(signature = (
-            sql,
-            params_json=None,
-            session_id=None,
-            *,
-            destination_table=None,
-            write_disposition=None,
-            maximum_bytes_billed=None,
-            job_timeout_ms=None,
-            priority=None,
-            labels=None,
-            status=200
-        ))]
-        fn fetch_json_bytes(
-            &self,
-            py: Python<'_>,
-            sql: &str,
-            params_json: Option<&str>,
-            session_id: Option<String>,
-            destination_table: Option<String>,
-            write_disposition: Option<String>,
-            maximum_bytes_billed: Option<i64>,
-            job_timeout_ms: Option<u64>,
-            priority: Option<String>,
-            labels: Option<HashMap<String, String>>,
-            status: i64,
-        ) -> PyResult<Py<PyAny>> {
-            let opts = build_wire_query_options(
-                self.inner.config(),
-                session_id,
-                destination_table,
-                write_disposition,
-                maximum_bytes_billed,
-                job_timeout_ms,
-                priority,
-                labels,
-            );
-            self.fetch_wire(
-                py,
-                sql,
-                params_json,
-                opts,
-                status,
-                WireQuery::Rows(WireOutputFormat::JsonBytes),
-            )
-        }
-
-        #[pyo3(signature = (
-            sql,
-            params_json=None,
-            session_id=None,
-            *,
-            destination_table=None,
-            write_disposition=None,
-            maximum_bytes_billed=None,
-            job_timeout_ms=None,
-            priority=None,
-            labels=None,
-            status=200
-        ))]
-        fn fetch_msgpack_bytes(
-            &self,
-            py: Python<'_>,
-            sql: &str,
-            params_json: Option<&str>,
-            session_id: Option<String>,
-            destination_table: Option<String>,
-            write_disposition: Option<String>,
-            maximum_bytes_billed: Option<i64>,
-            job_timeout_ms: Option<u64>,
-            priority: Option<String>,
-            labels: Option<HashMap<String, String>>,
-            status: i64,
-        ) -> PyResult<Py<PyAny>> {
-            let opts = build_wire_query_options(
-                self.inner.config(),
-                session_id,
-                destination_table,
-                write_disposition,
-                maximum_bytes_billed,
-                job_timeout_ms,
-                priority,
-                labels,
-            );
-            self.fetch_wire(
-                py,
-                sql,
-                params_json,
-                opts,
-                status,
-                WireQuery::Rows(WireOutputFormat::MsgPackBytes),
-            )
-        }
-
-        #[pyo3(signature = (
-            sql,
-            params_json=None,
-            session_id=None,
-            *,
-            destination_table=None,
-            write_disposition=None,
-            maximum_bytes_billed=None,
-            job_timeout_ms=None,
-            priority=None,
-            labels=None,
-            status=200
-        ))]
-        fn fetch_raw_json_value(
-            &self,
-            py: Python<'_>,
-            sql: &str,
-            params_json: Option<&str>,
-            session_id: Option<String>,
-            destination_table: Option<String>,
-            write_disposition: Option<String>,
-            maximum_bytes_billed: Option<i64>,
-            job_timeout_ms: Option<u64>,
-            priority: Option<String>,
-            labels: Option<HashMap<String, String>>,
-            status: i64,
-        ) -> PyResult<Py<PyAny>> {
-            let opts = build_wire_query_options(
-                self.inner.config(),
-                session_id,
-                destination_table,
-                write_disposition,
-                maximum_bytes_billed,
-                job_timeout_ms,
-                priority,
-                labels,
-            );
-            self.fetch_wire(py, sql, params_json, opts, status, WireQuery::JsonValue)
         }
 
         #[pyo3(signature = (sql, params_json=None))]
@@ -1119,8 +981,8 @@ impl AsyncBigQueryClient {
     fn fetch_wire(
         &self,
         py: Python<'_>,
-        sql: String,
-        params_json: Option<String>,
+        sql: &str,
+        params_json: Option<&str>,
         opts: BigQueryQueryOptions,
         status: i64,
         query: WireQuery,
@@ -1129,8 +991,9 @@ impl AsyncBigQueryClient {
         self.inner
             .ensure_open()
             .map_err(|e| bigquery_error_to_py(py, e))?;
-        let params = parse_query_parameters_json(params_json.as_deref())
-            .map_err(|e| bigquery_error_to_py(py, e))?;
+        let params =
+            parse_query_parameters_json(params_json).map_err(|e| bigquery_error_to_py(py, e))?;
+        let sql = sql.to_owned();
         let client = Arc::clone(&self.inner);
         spawn_rust_db_task_with_attr(
             py,
@@ -1148,6 +1011,7 @@ impl AsyncBigQueryClient {
 impl_bigquery_client_pymethods!(
     AsyncBigQueryClient,
     cursor = AsyncBigQueryCursor,
+    wire_ret = TaskAwaitable,
     extra = {
         #[pyo3(signature = (
         sql,
@@ -1200,140 +1064,6 @@ impl_bigquery_client_pymethods!(
                 bigquery_error_to_py,
                 BIGQUERY_COMPLETION_DRAINER_ATTR,
             )
-        }
-
-        #[pyo3(signature = (
-            sql,
-            params_json=None,
-            session_id=None,
-            *,
-            destination_table=None,
-            write_disposition=None,
-            maximum_bytes_billed=None,
-            job_timeout_ms=None,
-            priority=None,
-            labels=None,
-            status=200
-        ))]
-        fn fetch_json_bytes(
-            &self,
-            py: Python<'_>,
-            sql: String,
-            params_json: Option<String>,
-            session_id: Option<String>,
-            destination_table: Option<String>,
-            write_disposition: Option<String>,
-            maximum_bytes_billed: Option<i64>,
-            job_timeout_ms: Option<u64>,
-            priority: Option<String>,
-            labels: Option<HashMap<String, String>>,
-            status: i64,
-        ) -> PyResult<TaskAwaitable> {
-            let opts = build_wire_query_options(
-                self.inner.config(),
-                session_id,
-                destination_table,
-                write_disposition,
-                maximum_bytes_billed,
-                job_timeout_ms,
-                priority,
-                labels,
-            );
-            self.fetch_wire(
-                py,
-                sql,
-                params_json,
-                opts,
-                status,
-                WireQuery::Rows(WireOutputFormat::JsonBytes),
-            )
-        }
-
-        #[pyo3(signature = (
-            sql,
-            params_json=None,
-            session_id=None,
-            *,
-            destination_table=None,
-            write_disposition=None,
-            maximum_bytes_billed=None,
-            job_timeout_ms=None,
-            priority=None,
-            labels=None,
-            status=200
-        ))]
-        fn fetch_msgpack_bytes(
-            &self,
-            py: Python<'_>,
-            sql: String,
-            params_json: Option<String>,
-            session_id: Option<String>,
-            destination_table: Option<String>,
-            write_disposition: Option<String>,
-            maximum_bytes_billed: Option<i64>,
-            job_timeout_ms: Option<u64>,
-            priority: Option<String>,
-            labels: Option<HashMap<String, String>>,
-            status: i64,
-        ) -> PyResult<TaskAwaitable> {
-            let opts = build_wire_query_options(
-                self.inner.config(),
-                session_id,
-                destination_table,
-                write_disposition,
-                maximum_bytes_billed,
-                job_timeout_ms,
-                priority,
-                labels,
-            );
-            self.fetch_wire(
-                py,
-                sql,
-                params_json,
-                opts,
-                status,
-                WireQuery::Rows(WireOutputFormat::MsgPackBytes),
-            )
-        }
-
-        #[pyo3(signature = (
-            sql,
-            params_json=None,
-            session_id=None,
-            *,
-            destination_table=None,
-            write_disposition=None,
-            maximum_bytes_billed=None,
-            job_timeout_ms=None,
-            priority=None,
-            labels=None,
-            status=200
-        ))]
-        fn fetch_raw_json_value(
-            &self,
-            py: Python<'_>,
-            sql: String,
-            params_json: Option<String>,
-            session_id: Option<String>,
-            destination_table: Option<String>,
-            write_disposition: Option<String>,
-            maximum_bytes_billed: Option<i64>,
-            job_timeout_ms: Option<u64>,
-            priority: Option<String>,
-            labels: Option<HashMap<String, String>>,
-            status: i64,
-        ) -> PyResult<TaskAwaitable> {
-            let opts = build_wire_query_options(
-                self.inner.config(),
-                session_id,
-                destination_table,
-                write_disposition,
-                maximum_bytes_billed,
-                job_timeout_ms,
-                priority,
-                labels,
-            );
-            self.fetch_wire(py, sql, params_json, opts, status, WireQuery::JsonValue)
         }
 
         #[pyo3(signature = (sql, params_json=None))]

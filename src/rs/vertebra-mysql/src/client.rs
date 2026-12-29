@@ -21,8 +21,8 @@ use vertebra_db::py_async::{
     spawn_rust_db_task_with_attr,
 };
 use vertebra_db::wire_encode::{
-    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
-    validate_json, write_json_cell,
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_wire_result,
+    extract_raw_json_value, write_json_cell,
 };
 
 use crate::arrow_ipc::{
@@ -274,30 +274,6 @@ fn emit_mysql_cell(
     write(wc)
 }
 
-fn extract_mysql_raw_json_value(result: &DecodedResultSet) -> Result<Option<Vec<u8>>, String> {
-    if result.rows.is_empty() {
-        return Ok(None);
-    }
-    if result.columns.len() != 1 || result.rows.len() > 1 {
-        return Err("Expected one column and at most one row for a JSON value".to_owned());
-    }
-    let Some(cell) = result.rows[0].first() else {
-        return Err("Expected one JSON column".to_owned());
-    };
-    let data = match cell {
-        DecodedCell::Json(s) | DecodedCell::Text(s) => {
-            validate_json(s.as_bytes())?;
-            s.as_bytes().to_vec()
-        }
-        other => {
-            let mut out = Vec::new();
-            emit_mysql_cell(other, |c| write_json_cell(&mut out, c))?;
-            out
-        }
-    };
-    Ok(Some(data))
-}
-
 fn encode_mysql_wire(result: &DecodedResultSet, query: WireQuery) -> WireResult {
     let row_count = if result.columns.is_empty() {
         result.affected_rows
@@ -305,18 +281,18 @@ fn encode_mysql_wire(result: &DecodedResultSet, query: WireQuery) -> WireResult 
         result.rows.len() as u64
     };
     let encoder = MysqlResultWireEncoder { result };
-    let (format, payload) = match query {
-        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
-        WireQuery::JsonValue => (
-            WireOutputFormat::JsonBytes,
-            extract_mysql_raw_json_value(result),
-        ),
-    };
-    WireResult {
-        payload,
-        format,
-        row_count,
-    }
+    encode_wire_result(&encoder, row_count, query, || {
+        extract_raw_json_value(
+            result.columns.len(),
+            &result.rows,
+            |row| row.first(),
+            |cell| match cell {
+                DecodedCell::Json(s) | DecodedCell::Text(s) => Some(s.as_str()),
+                _ => None,
+            },
+            |cell, out| emit_mysql_cell(cell, |c| write_json_cell(out, c)),
+        )
+    })
 }
 
 /// Converts a single Python parameter object into a `mysql_async::Value` while holding the GIL.

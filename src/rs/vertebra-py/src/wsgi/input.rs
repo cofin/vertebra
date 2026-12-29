@@ -300,7 +300,7 @@ impl WsgiFileWrapper {
             let end = limit.and_then(|l| offset.checked_add(l as u64));
             let path_clone = path.clone();
             let bytes = py
-                .detach(|| crate::file_io::read_file_range_sync(&path_clone, Some(offset), end))
+                .detach(|| crate::response::read_file_range_sync(&path_clone, Some(offset), end))
                 .map_err(|e| PyIOError::new_err(format!("failed to read {path}: {e}")))?;
             return Ok(bytes.to_vec());
         }

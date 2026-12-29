@@ -5,11 +5,18 @@
 //! counter (upper 32 bits) to prevent ABA problems when slots are reused without
 //! truncating generation bits.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
+use tracing::debug;
+use vertebra_core::buffer::CacheLine;
 
 use crate::body::PendingResponse;
+
+pub(super) const CORRELATION_SHARDS: usize = 8;
+pub(super) const CORRELATION_SHARD_MASK: usize = CORRELATION_SHARDS - 1;
 
 /// Packed 64-bit correlation identifier encoding shard (8 bits), slot index (24 bits),
 /// and generation counter (32 bits).
@@ -284,6 +291,202 @@ impl InFlightRequests {
         if slot < self.capacity {
             self.generations[slot] = generation;
         }
+    }
+}
+
+/// Eight-shard O(1) correlation table shared by embedded bridge and SHM dispatchers.
+pub(super) struct CorrelationTable {
+    pub(super) shards: [CacheLine<Mutex<InFlightRequests>>; CORRELATION_SHARDS],
+    pub(super) next_batch: AtomicUsize,
+    pub(super) active_requests: CacheLine<AtomicUsize>,
+}
+
+impl CorrelationTable {
+    pub(super) fn new(per_shard_capacity: usize) -> Self {
+        Self {
+            shards: std::array::from_fn(|_| {
+                CacheLine::new(Mutex::new(InFlightRequests::new(per_shard_capacity)))
+            }),
+            next_batch: AtomicUsize::new(0),
+            active_requests: CacheLine::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn in_flight(&self, ordering: Ordering) -> usize {
+        self.active_requests.0.load(ordering)
+    }
+
+    #[inline]
+    pub(super) fn add_active(&self, count: usize, ordering: Ordering) {
+        if count > 0 {
+            self.active_requests.0.fetch_add(count, ordering);
+        }
+    }
+
+    #[inline]
+    pub(super) fn sub_active(&self, count: usize) {
+        if count > 0 {
+            let prev = self.active_requests.0.fetch_sub(count, Ordering::Release);
+            debug_assert!(
+                prev >= count,
+                "active_requests underflow: prev={prev}, count={count}"
+            );
+        }
+    }
+
+    #[inline]
+    pub(super) fn take_completed_with_hook(
+        &self,
+        correlation_id: u64,
+        on_taken_locked: impl FnOnce(u32),
+    ) -> Option<(oneshot::Sender<PendingResponse>, u32)> {
+        let cid = CorrelationId::from_raw(correlation_id);
+        let shard_idx = cid.shard() & CORRELATION_SHARD_MASK;
+        let completed = {
+            let mut slab = self.shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let completed = slab.take_completed_with_worker(cid);
+            if let Some((_, worker_id)) = &completed {
+                on_taken_locked(*worker_id);
+            }
+            completed
+        };
+        if completed.is_some() {
+            self.sub_active(1);
+        }
+        completed
+    }
+
+    #[inline]
+    pub(super) fn complete(&self, correlation_id: u64, response: PendingResponse) -> bool {
+        if let Some((tx, _)) = self.take_completed_with_hook(correlation_id, |_| {}) {
+            tx.send(response).is_ok()
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn cancel_correlation(&self, correlation_id: u64) -> Option<u32> {
+        let (tx, worker_id) = self.take_completed_with_hook(correlation_id, |_| {})?;
+        drop(tx);
+        Some(worker_id)
+    }
+
+    #[inline]
+    fn drain_shard_bucket(
+        &self,
+        shard_idx: usize,
+        items: impl IntoIterator<Item = (CorrelationId, PendingResponse)>,
+        ready: &mut Vec<(oneshot::Sender<PendingResponse>, PendingResponse, u32)>,
+        on_flush: &mut impl FnMut(&mut Vec<(oneshot::Sender<PendingResponse>, PendingResponse, u32)>),
+    ) {
+        ready.clear();
+        {
+            let mut slab = self.shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (cid, resp) in items {
+                if let Some((tx, worker_id)) = slab.take_completed_with_worker(cid) {
+                    ready.push((tx, resp, worker_id));
+                } else {
+                    debug!(
+                        id = cid.raw(),
+                        shard = shard_idx,
+                        "no pending request for correlation ID"
+                    );
+                }
+            }
+        }
+        if !ready.is_empty() {
+            self.sub_active(ready.len());
+            on_flush(ready);
+        }
+    }
+
+    #[inline]
+    pub(super) fn complete_many_inner<T, FId, FResp, FOne, FFlush>(
+        &self,
+        responses: &mut Vec<T>,
+        get_id: FId,
+        into_resp: FResp,
+        mut on_one: FOne,
+        mut on_flush: FFlush,
+    ) where
+        FId: Fn(&T) -> u64,
+        FResp: Fn(T) -> PendingResponse,
+        FOne: FnMut(oneshot::Sender<PendingResponse>, PendingResponse, u32),
+        FFlush: FnMut(&mut Vec<(oneshot::Sender<PendingResponse>, PendingResponse, u32)>),
+    {
+        if responses.is_empty() {
+            return;
+        }
+        if responses.len() == 1 {
+            if let Some(item) = responses.pop() {
+                let raw_id = get_id(&item);
+                let resp = into_resp(item);
+                if let Some((tx, worker_id)) = self.take_completed_with_hook(raw_id, |_| {}) {
+                    on_one(tx, resp, worker_id);
+                } else {
+                    debug!(id = raw_id, "no pending request for correlation ID");
+                }
+            }
+            return;
+        }
+
+        let first_shard =
+            CorrelationId::from_raw(get_id(&responses[0])).shard() & CORRELATION_SHARD_MASK;
+        let all_same_shard = responses[1..].iter().all(|item| {
+            (CorrelationId::from_raw(get_id(item)).shard() & CORRELATION_SHARD_MASK) == first_shard
+        });
+        if all_same_shard {
+            let mut ready = Vec::with_capacity(responses.len());
+            self.drain_shard_bucket(
+                first_shard,
+                responses
+                    .drain(..)
+                    .map(|item| (CorrelationId::from_raw(get_id(&item)), into_resp(item))),
+                &mut ready,
+                &mut on_flush,
+            );
+            return;
+        }
+
+        let mut buckets: [Vec<(CorrelationId, PendingResponse)>; CORRELATION_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for item in responses.drain(..) {
+            let cid = CorrelationId::from_raw(get_id(&item));
+            buckets[cid.shard() & CORRELATION_SHARD_MASK].push((cid, into_resp(item)));
+        }
+
+        let mut ready = Vec::new();
+        for (shard_idx, bucket) in buckets.into_iter().enumerate() {
+            if !bucket.is_empty() {
+                self.drain_shard_bucket(shard_idx, bucket, &mut ready, &mut on_flush);
+            }
+        }
+    }
+
+    pub(super) fn sweep_expired(
+        &self,
+        timeout: Duration,
+        mut on_expired: impl FnMut(Vec<(oneshot::Sender<PendingResponse>, u32)>),
+    ) -> usize {
+        let mut total = 0usize;
+        for shard in &self.shards {
+            let expired = {
+                let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
+                slab.take_expired_with_worker(timeout)
+            };
+            if !expired.is_empty() {
+                total += expired.len();
+                self.sub_active(expired.len());
+                on_expired(expired);
+            }
+        }
+        total
     }
 }
 

@@ -3,8 +3,8 @@ use futures::stream::BoxStream;
 use md5::Md5;
 use sha2::{Digest, Sha256};
 
+use super::StorageError;
 use super::config::PutConditionalOptions;
-use super::error::StorageError;
 
 const CRC32C_TABLES: [[u32; 256]; 8] = {
     let mut tables = [[0u32; 256]; 8];

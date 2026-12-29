@@ -418,7 +418,7 @@ export class ACPClientError extends Error {
 export interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer?: ReturnType<typeof setTimeout>;
   cleanupAbort?: () => void;
   abort?: () => void;
 }

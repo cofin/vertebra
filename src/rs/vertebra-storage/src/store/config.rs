@@ -18,8 +18,8 @@ use vertebra_core::util::url_is_local_endpoint;
 
 use crate::oci::OciCavageCredentials;
 
+use super::StorageError;
 use super::digest::validate_expected_hex;
-use super::error::StorageError;
 
 pub(super) const GCS_KMS_KEY_HEADER: &str = "x-goog-encryption-kms-key-name";
 

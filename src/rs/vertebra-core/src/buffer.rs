@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 
 /// Cache line size used to isolate hot atomics.
 ///
-/// ABI v3 uses 128 bytes only on Apple ARM64. Broker alignment is independent.
+/// ABI v3 uses 128 bytes only on Apple ARM64. Shared with broker lease headers.
 /// Keep this in sync with `CacheLine<T>` alignment below.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub const CACHELINE_BYTES: usize = 128;
@@ -36,6 +36,26 @@ pub enum RegionState {
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct CacheLine<T>(pub T);
+
+impl<T> CacheLine<T> {
+    pub const fn new(val: T) -> Self {
+        Self(val)
+    }
+}
+
+impl<T> core::ops::Deref for CacheLine<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for CacheLine<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 /// Fixed header layout for all shared-memory regions.
 ///

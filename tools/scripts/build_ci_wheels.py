@@ -6,13 +6,17 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from tools.scripts import verify_wheels
-from tools.scripts._wheel_verify import NATIVE_SUFFIXES, build_dist
+from tools.scripts._wheel_verify import (
+    NATIVE_SUFFIXES,
+    build_dist,
+    crate_dir_for_package,
+    discover_companion_packages,
+)
 from tools.scripts.build_server_binary import ServerBinaryBuilder, ServerBinaryTarget, retag_server_wheel
 
 if TYPE_CHECKING:
@@ -31,35 +35,10 @@ __all__ = (
 )
 
 
-COMPANION_PACKAGES: tuple[str, ...] = (
-    "bundler",
-    "storage",
-    "mysql",
-    "bigquery",
-    "databricks",
-    "db2",
-    "mssql",
-    "spanner",
-    "duckdb",
-    "oracle",
-    "postgres",
-    "sqlite",
-    "redis",
-    "valkey",
-    "mongodb",
-    "sybase",
-)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+COMPANION_PACKAGES: tuple[str, ...] = discover_companion_packages(_REPO_ROOT)
 ALL_PACKAGES: tuple[str, ...] = ("core", "server", *COMPANION_PACKAGES)
-SDIST_VERIFIED_PACKAGES: tuple[str, ...] = (
-    "bigquery",
-    "bundler",
-    "databricks",
-    "db2",
-    "oracle",
-    "postgres",
-    "spanner",
-    "storage",
-)
+SDIST_VERIFIED_PACKAGES: tuple[str, ...] = tuple(sorted(verify_wheels.COMPANION_SPECS))
 
 
 def parse_packages(raw: str | None) -> tuple[str, ...]:
@@ -158,8 +137,7 @@ def build_ci_distributions(
         for pkg in packages:
             if pkg not in SDIST_VERIFIED_PACKAGES:
                 continue
-            crate_dir_name = "vertebra-http" if pkg == "server" else f"vertebra-{pkg}"
-            crate_dir = resolved_root / "src" / "rs" / crate_dir_name
+            crate_dir = resolved_root / "src" / "rs" / crate_dir_for_package(pkg)
             pkg_sdist_out = sdist_dir / pkg
             sdist_path = build_dist(resolved_root, crate_dir, pkg_sdist_out, kind="sdist")
             dest = sdist_dir / sdist_path.name
@@ -299,7 +277,7 @@ def verify_prebuilt_wheels(
         sys.stdout.write(f"Verified standalone vertebra-{standalone_pkg} wheel layout.\n")
 
     if smoke_vtb:
-        _run_vtb_smoke(resolved_root, core_wheel, server_wheel)
+        verify_wheels.run_vtb_smoke(resolved_root, core_wheel, server_wheel)
 
 
 def main(argv: "Sequence[str] | None" = None) -> int:
@@ -416,8 +394,7 @@ def _maturin_build_command(
     if skip_auditwheel and sys.platform.startswith("linux"):
         cmd.extend(["--auditwheel", "skip"])
     if package != "core":
-        crate_dir_name = "vertebra-http" if package == "server" else f"vertebra-{package}"
-        manifest = repo_root / "src" / "rs" / crate_dir_name / "Cargo.toml"
+        manifest = repo_root / "src" / "rs" / crate_dir_for_package(package) / "Cargo.toml"
         cmd.extend(["--manifest-path", str(manifest)])
     if package == "mysql" and profile == "dev":
         cmd.extend(["--features", "test-server"])
@@ -430,37 +407,6 @@ def _find_single_archive(directory: Path, pattern: str) -> Path:
         msg = f"No archive matching {pattern!r} found in {directory}"
         raise FileNotFoundError(msg)
     return matches[-1]
-
-
-def _run_vtb_smoke(repo_root: Path, core_wheel: Path, server_wheel: Path) -> None:
-    uv_bin = shutil.which("uv")
-    if uv_bin is None:
-        msg = "`uv` executable not found on PATH for vtb smoke verification"
-        raise RuntimeError(msg)
-    with tempfile.TemporaryDirectory(prefix="vtb-core-smoke-") as tmp:
-        tmp_root = Path(tmp)
-        venv_dir = tmp_root / "venv"
-        workdir = tmp_root / "app"
-        subprocess.run([uv_bin, "venv", "--python", sys.executable, str(venv_dir)], check=True)
-        py_bin = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        vtb_bin = venv_dir / ("Scripts/vtb.exe" if os.name == "nt" else "bin/vtb")
-        subprocess.run(
-            [uv_bin, "pip", "install", "--python", str(py_bin), str(core_wheel), str(server_wheel)],
-            cwd=repo_root,
-            check=True,
-        )
-        subprocess.run(
-            [
-                sys.executable,
-                str(repo_root / "tools" / "scripts" / "smoke_vtb_run.py"),
-                "--vtb",
-                str(vtb_bin),
-                "--workdir",
-                str(workdir),
-            ],
-            cwd=repo_root,
-            check=True,
-        )
 
 
 def _sync_editable_pth(target_python: Path, src_py: Path, *, enabled: bool) -> None:

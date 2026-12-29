@@ -3,7 +3,6 @@
 //! `google-cloud-spanner` Rust client.
 
 use std::collections::HashMap;
-use std::io::BufReader;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -28,7 +27,9 @@ use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 use vertebra_db::arrow_ffi::{
     ArrowFfiInput, project_record_batch, resolve_column_indices, unpack_dictionary_batch,
 };
-use vertebra_db::gcp::{GcpErrorInfo, install_rustls_provider, official_credentials};
+use vertebra_db::gcp::{
+    GcpErrorInfo, StrictTlsConfigError, install_rustls_provider, official_credentials,
+};
 
 pub use crate::arrow_ipc::*;
 pub use crate::codec::{
@@ -207,37 +208,14 @@ fn parse_ca_pem_bundle(pem: &[u8]) -> Result<Vec<reqwest::Certificate>, SpannerE
 }
 
 fn build_strict_tls_config(ca_pem: Option<&[u8]>) -> Result<rustls::ClientConfig, SpannerError> {
-    install_rustls_provider();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    if let Some(pem) = ca_pem {
-        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut BufReader::new(pem))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| {
-                    SpannerError::InvalidArgument(format!(
-                        "invalid Spanner ca_pem certificate: {e}"
-                    ))
-                })?;
-        if certs.is_empty() {
-            return Err(SpannerError::InvalidArgument(
-                "invalid Spanner ca_pem certificate: no PEM certificate blocks found".to_string(),
-            ));
+    vertebra_db::gcp::build_strict_tls_config(ca_pem).map_err(|err| match err {
+        StrictTlsConfigError::InvalidCaPem(e) => {
+            SpannerError::InvalidArgument(format!("invalid Spanner ca_pem certificate: {e}"))
         }
-        let (added, _) = roots.add_parsable_certificates(certs);
-        if added == 0 {
-            return Err(SpannerError::InvalidArgument(
-                "invalid Spanner ca_pem certificate: no valid X.509 certificates found".to_string(),
-            ));
+        StrictTlsConfigError::Profile(e) => {
+            SpannerError::Protocol(format!("invalid Spanner TLS profile config: {e}"))
         }
-    }
-    let provider = Arc::new(TlsProfile::Strict.crypto_provider());
-    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(TlsProfile::Strict.protocol_versions())
-        .map_err(|e| SpannerError::Protocol(format!("invalid Spanner TLS profile config: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(tls_config)
+    })
 }
 
 fn validate_spanner_config(config: &SpannerClientConfig) -> Result<(), SpannerError> {
