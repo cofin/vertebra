@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import re
 import subprocess
 import sys
 import sysconfig
@@ -963,14 +964,22 @@ def test_release_workflow_owns_release_environment_and_linux_server_python_overr
                     f"{wf_path.name}:{job_id} uses gh-action-pypi-publish on ubuntu-slim without Docker"
                 )
 
+    verify_dists = release_wf["jobs"]["verify_dists"]
+    upload_release = release_wf["jobs"]["upload_release"]
     upload_pypi = release_wf["jobs"]["upload_pypi"]
+    test_wheels = release_wf["jobs"]["test_wheels"]
+    assert verify_dists["runs-on"] == "ubuntu-latest"
+    assert upload_release["runs-on"] == "ubuntu-latest"
     assert upload_pypi["runs-on"] == "ubuntu-latest"
+
     on_block = release_wf.get("on", release_wf.get(True, {}))
     dispatch_inputs = on_block["workflow_dispatch"]["inputs"]
     assert dispatch_inputs["include_macos_x86_64"]["type"] == "boolean"
     assert dispatch_inputs["include_macos_x86_64"]["default"] is True
     assert dispatch_inputs["publish_release_tag"]["type"] == "string"
     assert dispatch_inputs["publish_release_tag"]["default"] == ""
+    assert dispatch_inputs["resume_run_id"]["type"] == "string"
+    assert dispatch_inputs["resume_run_id"]["default"] == ""
 
     canary_platforms = {
         (entry["os"], entry["arch"], entry["libc"]) for entry in canary_job["strategy"]["matrix"]["platform"]
@@ -979,9 +988,51 @@ def test_release_workflow_owns_release_environment_and_linux_server_python_overr
     assert ("ubuntu-24.04-arm", "aarch64", "musllinux") in canary_platforms
     assert ("windows-11-arm", "ARM64", "default") in canary_platforms
     assert "github.event_name != 'workflow_dispatch'" in canary_job["env"]["CIBW_ARCHS_MACOS"]
+    assert "resume_run_id" in str(release_wf["jobs"]["validate_release_manifest"]["if"])
+    assert "resume_run_id" in str(test_wheels["if"])
+    assert "resume_run_id" in str(verify_dists["if"])
     assert "publish_release_tag" in str(release_wf["jobs"]["approve_release"]["if"])
+    assert "resume_run_id" in str(release_wf["jobs"]["approve_release"]["if"])
     assert "publish_release_tag" in str(upload_pypi["if"])
-    assert release_wf["jobs"]["upload_release"]["if"] == "github.event_name == 'release'"
+    assert "resume_run_id" in str(upload_pypi["if"])
+    upload_release_if = str(upload_release["if"])
+    assert "github.event_name == 'release'" in upload_release_if
+    assert "inputs.resume_run_id != ''" in upload_release_if
+    assert "inputs.publish_release_tag != ''" in upload_release_if
+    assert "needs.verify_dists.result == 'success'" in upload_release_if
+    assert "needs.approve_release.result == 'success'" in upload_release_if
+    for job_name, job_cfg in (
+        ("test_wheels", test_wheels),
+        ("verify_dists", verify_dists),
+        ("upload_release", upload_release),
+        ("upload_pypi", upload_pypi),
+    ):
+        assert job_cfg["permissions"]["actions"] == "read", f"{job_name} must grant actions: read for resume_run_id"
+
+    attach_step = next(
+        step for step in upload_release["steps"] if str(step.get("uses", "")).startswith("softprops/action-gh-release@")
+    )
+    assert "inputs.publish_release_tag" in str(attach_step["with"]["tag_name"])
+
+    nested_heredoc_re = re.compile(r"(?:<\(|\$\()[^\n]*<<")
+    workflow_files = [
+        *sorted(workflows_dir.glob("*.y*ml")),
+        *sorted((repo_root / ".github" / "actions").glob("*/action.yml")),
+    ]
+    for wf_path in workflow_files:
+        data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        step_groups = [
+            (job_id, job.get("steps", [])) for job_id, job in data.get("jobs", {}).items() if isinstance(job, dict)
+        ]
+        if isinstance(data.get("runs"), dict):
+            step_groups.append(("action", data["runs"].get("steps", [])))
+        for owner, steps in step_groups:
+            for step in steps:
+                run_script = step.get("run")
+                if isinstance(run_script, str):
+                    assert nested_heredoc_re.search(run_script) is None, (
+                        f"{wf_path.name}:{owner} nests a heredoc inside <(...) or $(...), which breaks macOS Bash 3.2"
+                    )
 
 
 def test_install_prebuilt_wheels_links_editable_source_for_subprocesses(
