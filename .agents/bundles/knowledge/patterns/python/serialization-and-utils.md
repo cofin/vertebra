@@ -178,7 +178,7 @@ Provenance sources: [^src-vertebra-py-src-text-rs], [^src-utils-serializers-nump
 
 ## API wire field names
 
-Code generation reads the serialized field name from each msgspec descriptor. TypeScript, Zod and Valibot keep aliases such as WebAuthn `clientDataJSON`. Nested validator declarations initialize before the parent declarations that reference them. `test_codegen_zod.py` checks emitted aliases and ordering.
+Code generation reads the serialized field name from each msgspec descriptor. TypeScript, Zod and Valibot keep aliases such as WebAuthn `clientDataJSON`. Nested validator declarations initialize before the parent declarations that reference them. `test_codegen_validators.py` checks emitted aliases and ordering.
 
 [^src-vertebra-core-src-text-rs]: `src/rs/vertebra-core/src/text.rs` — Rust implementation module (src/rs/vertebra-core/src/text.rs).
 [^src-vertebra-core-src-id-rs]: `src/rs/vertebra-core/src/id.rs` — Rust implementation module (src/rs/vertebra-core/src/id.rs).
