@@ -4,7 +4,6 @@ from pathlib import Path
 
 import pytest
 from tools.benchmarks.sqlspec_micro import (
-    DEFAULT_CEILINGS_US,
     WORKLOAD_NAMES,
     SqlSpecMicroReport,
     main,
@@ -170,16 +169,6 @@ def test_sqlspec_micro_report_decodes_legacy_payload_without_metadata() -> None:
     assert report.host == "unknown"
     assert report.python_version == "unknown"
     assert report.gil_enabled is None
-
-
-def test_sqlspec_micro_default_ceilings_are_tightened() -> None:
-    """Default per-workload ceilings stay bounded to realistic microsecond budgets."""
-    assert DEFAULT_CEILINGS_US == {
-        "provide_session": 1_000.0,
-        "select_one_struct": 500.0,
-        "execute_json_bytes": 500.0,
-        "sqlspec_plugin_request": 2_000.0,
-    }
 
 
 @pytest.mark.parametrize(

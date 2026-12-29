@@ -181,7 +181,7 @@ Provenance sources: [^src-cli-build-py], [^src-tools-pgo-init-py], [^src-makefil
 - **Signing & Compatibility**: `vacpack` runs ELF/Mach-O/PE compatibility verification by default (defaulting to a macOS `13.0` deployment target floor configurable via `--min-macos` / `min_macos_version`; `--skip-compat-check` opts out) and applies platform signing via `--sign-mode auto|adhoc|sign|none` and `--sign-identity`.
 - **Bench**: `tools/scripts/sidecar_startup_bench.py` builds a synthetic stage via `vacpack.OnefileBundler` with `--compression gzip|zstd`, `--compression-level`, and `--cache-dir`, records `compression` on `BenchResult`, and prints payload, build, cold, and warm launch timings as JSON.
 
-`src/py/vertebra/build/packaging/{standalone,plugin,onefile,targets}.py` own staging, plugin wiring, and programmatic `vacpack` integration, covered by `src/py/tests/unit/build/packaging/{test_plugin,test_onefile,test_standalone}.py` and `src/py/tests/unit/build/{test_sidecar_runtime,test_tauri_sidecar}.py`.
+`src/py/vertebra/build/packaging/{standalone,plugin,onefile,targets}.py` own staging, plugin wiring, and programmatic `vacpack` integration, covered by `src/py/tests/unit/build/packaging/{test_plugin,test_packaging_builders}.py` and `src/py/tests/unit/build/{test_sidecar_runtime,test_tauri_sidecar}.py`.
 
 [^src-build-packaging-init-py]: `src/py/vertebra/build/packaging/__init__.py` — Python implementation module (src/py/vertebra/build/packaging/__init__.py).
 [^src-build-packaging-standalone-py]: `src/py/vertebra/build/packaging/standalone.py` — Python implementation module (src/py/vertebra/build/packaging/standalone.py).

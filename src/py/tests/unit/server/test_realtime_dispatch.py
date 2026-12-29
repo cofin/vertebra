@@ -16,6 +16,7 @@ import pytest
 from vertebra.framework.app import Vertebra
 from vertebra.framework.realtime import auth as realtime_auth
 from vertebra.framework.realtime.auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy
+from vertebra.framework.realtime.channels import ChannelBus, ChannelMessage
 from vertebra.framework.realtime.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext
 from vertebra.server.realtime import sessions as realtime_sessions
@@ -982,3 +983,52 @@ def test_put_validates_digest_and_limits(
 )
 def test_put_with_missing_region_raises_runtime_error(grants_env: str) -> None:
     assert _put_grant(grants_env=grants_env) == ("RuntimeError", "no Vertebra ingress grant store is reachable")
+
+
+async def test_channel_bus_multi_subscriber_broadcast_and_unsubscribe_cleanup() -> None:
+    """ChannelBus broadcasts to multiple subscribers, drops closed queues, and cleans up on unsubscribe."""
+    bus = ChannelBus()
+    await bus.on_startup()
+    await bus.subscribe(["events"])
+
+    sub1_q = bus._register_stream_queue()
+    sub2_q = bus._register_stream_queue()
+    sub1_ref = weakref.ref(sub1_q)
+    sub2_ref = weakref.ref(sub2_q)
+
+    await bus.publish(b"hello", ["events"])
+    assert await sub1_q.get() == ("events", b"hello")
+    assert await sub2_q.get() == ("events", b"hello")
+
+    bus.close_subscriber(sub1_q)
+    del sub1_q
+    await bus.publish(b"second", ["events"])
+    assert await sub2_q.get() == ("events", b"second")
+
+    await bus.unsubscribe(["events"])
+    assert "events" not in bus._subscribers
+
+    bus.close_subscriber(sub2_q)
+    del sub2_q
+    await bus.unsubscribe(["events"])
+    assert not bus._queues
+    assert not bus._subscribers
+    assert sub1_ref() is None
+    assert sub2_ref() is None
+
+    received: list[ChannelMessage] = []
+
+    async def _consume_one() -> None:
+        async with bus.subscription(["live"]) as stream:
+            async for msg in stream:
+                received.append(msg)
+                break
+
+    task = asyncio.create_task(_consume_one())
+    await asyncio.sleep(0.02)
+    await bus.publish("payload-1", ["live"])
+    await task
+    assert received == [ChannelMessage(channel="live", data=b"payload-1")]
+    assert not bus._queues
+    assert not bus._subscribers
+    await bus.aclose()

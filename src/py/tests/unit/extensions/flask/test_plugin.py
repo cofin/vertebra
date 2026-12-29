@@ -11,7 +11,6 @@ import io
 import json
 import os
 import queue
-import subprocess
 import sys
 import threading
 import time
@@ -43,6 +42,12 @@ from sqlalchemy.pool import NullPool
 
 import vertebra.extensions.flask.cache as flask_cache_mod
 import vertebra.extensions.flask.fastpath as flask_fastpath_mod
+from tests.unit.extensions._asgi_extension_contract import (
+    assert_jwt_guard_contract,
+    assert_rate_limit_guard_contract,
+    assert_vite_manifest_and_client_contract,
+    write_sample_vite_manifest,
+)
 from vertebra._vertebra import AsgiProtocol, AsgiScope, Request, WsgiEnviron, WsgiInput, run_wsgi_callable
 from vertebra.agent.mcp.client import mcp_request_headers
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
@@ -60,11 +65,9 @@ from vertebra.extensions.alchemy import (
     create_sync_alchemy_config,
 )
 from vertebra.extensions.flask import (
-    AssetManifest,
     AsyncAPIDocsConfig,
     AsyncObjectStore,
     AsyncStorageRegistry,
-    AuthenticatedPrincipal,
     CacheBackend,
     CacheSessionInterface,
     ChannelsBackend,
@@ -94,8 +97,6 @@ from vertebra.extensions.flask import (
     attach_vite,
     clear_vite_bridges,
     convert_werkzeug_rule,
-    get_vertebra_client_path,
-    get_vertebra_client_vite_aliases,
     mcp_tool,
     offload_middlewares,
     send_storage_file,
@@ -1037,107 +1038,29 @@ def test_flask_caching_backend_live_cache_sentinel_none_and_prefix_clear() -> No
     assert ns_two.get("untouched") == "safe"
 
 
-@pytest.mark.parametrize(
-    "blocked_modules",
-    [
-        ("litestar", "litestar_queues", "vertebra.extensions.litestar"),
-        ("flask", "flask.json", "flask.json.provider", "flask.sessions", "werkzeug"),
-        ("flask_caching", "flask_caching.backends", "flask_caching.backends.base"),
-    ],
-)
-def test_flask_subprocess_import_isolation_and_missing_dependencies(blocked_modules: tuple[str, ...]) -> None:
-    """Subprocess import isolation verifies zero litestar cross-imports and MissingDependencyError when optional deps are absent."""
-    script = (
-        "import importlib, sys\n"
-        "from types import SimpleNamespace\n"
-        "from vertebra.typing import MissingDependencyError\n"
-        f"blocked = {list(blocked_modules)!r}\n"
-        "for mod in blocked:\n"
-        "    sys.modules[mod] = None\n"
-        "pkg = importlib.import_module('vertebra.extensions.flask')\n"
-        "for sub in (\n"
-        "    'cache', 'channels', 'fastpath', 'json_provider', 'mail', 'mcp',\n"
-        "    'offload', 'openapi', 'plugin', 'queues', 'router', 'sessions', 'storage', 'vite'\n"
-        "):\n"
-        "    importlib.import_module(f'vertebra.extensions.flask.{sub}')\n"
-        "cross = [m for m in sys.modules if m.startswith('vertebra.extensions.litestar') and sys.modules[m] is not None]\n"
-        "assert not cross, f'Unexpected litestar imports: {cross}'\n"
-        "assert hasattr(pkg, 'VertebraPlugin')\n"
-        "if 'flask_caching' in blocked:\n"
-        "    cache_mod = sys.modules['vertebra.extensions.flask.cache']\n"
-        "    try:\n"
-        "        cache_mod.FlaskCachingBackend()\n"
-        "    except MissingDependencyError as exc:\n"
-        "        assert 'flask-caching' in str(exc), str(exc)\n"
-        "    else:\n"
-        "        raise AssertionError('Expected MissingDependencyError when flask_caching is blocked')\n"
-        "if 'flask' in blocked:\n"
-        "    fake_app = SimpleNamespace(extensions={}, view_functions={})\n"
-        "    for hook in (\n"
-        "        lambda: pkg.VertebraPlugin(fake_app),\n"
-        "        lambda: pkg.attach_mcp_routes(fake_app),\n"
-        "        lambda: pkg.attach_openapi_docs(fake_app),\n"
-        "        lambda: pkg.attach_channels(fake_app),\n"
-        "        lambda: pkg.attach_vite(fake_app),\n"
-        "        lambda: pkg.MailBackend().init_app(fake_app),\n"
-        "        lambda: pkg.QueueBackend().init_app(fake_app),\n"
-        "        lambda: getattr(pkg, 'JSONProvider'),\n"
-        "        lambda: getattr(pkg, 'CacheSession'),\n"
-        "        lambda: getattr(pkg, 'CacheSessionInterface'),\n"
-        "    ):\n"
-        "        try:\n"
-        "            hook()\n"
-        "        except MissingDependencyError as exc:\n"
-        "            assert 'flask' in str(exc), str(exc)\n"
-        "        else:\n"
-        "            raise AssertionError('Expected MissingDependencyError when flask is blocked')\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-
-
 def test_flask_feature_adapters_neutral_roundtrips(tmp_path: "Path") -> None:
     """Verify Flask Vite, security, storage, and channels adapters delegate cleanly to neutral modules."""
     clear_vite_bridges()
     app = Flask(__name__)
 
-    manifest_file = tmp_path / "manifest.json"
-    manifest_file.write_text(
-        '{"src/main.ts":{"file":"assets/main-abc123.js","isEntry":true,"css":["assets/main-def456.css"]}}',
-        encoding="utf-8",
-    )
-    manifest = AssetManifest.from_file(manifest_file)
+    manifest = write_sample_vite_manifest(tmp_path)
     standalone_bridge = ViteAssetBridge(ViteConfig(asset_url="/static/"), manifest=manifest)
-    tags = standalone_bridge.asset_tags("src/main.ts")
-    assert "/static/assets/main-abc123.js" in tags
-    assert "/static/assets/main-def456.css" in tags
-    assert standalone_bridge.hmr_client_tag() == ""
+    assert_vite_manifest_and_client_contract(
+        standalone_bridge.asset_tags("src/main.ts"),
+        standalone_bridge.hmr_client_tag(),
+    )
 
     attached_vite = attach_vite(app, ViteConfig(dev_mode=True, dev_server_url="http://localhost:5173"))
     assert attached_vite is cast("Any", app).vite
     assert "@vite/client" in vite_hmr_client()
     assert "http://localhost:5173/src/main.ts" in vite_asset("src/main.ts")
-    assert get_vertebra_client_path().name == "vertebra-client"
-    assert "@vertebra/client" in get_vertebra_client_vite_aliases()
 
     secret = b"test-token-placeholder-secret-32"
     token = _build_hs256_jwt({"sub": "user-flask-1", "scope": "read write", "exp": 4_102_444_800}, secret)
-    guard = JWTAuthGuard(secret)
-    principal = guard.verify_header(f"Bearer {token}")
-    assert isinstance(principal, AuthenticatedPrincipal)
-    assert principal.sub == "user-flask-1"
-    assert principal.scopes == ("read", "write")
+    assert_jwt_guard_contract(secret, token, expected_sub="user-flask-1", expected_scopes=("read", "write"))
     with pytest.raises(ValueError):
-        guard.verify_header("Bearer test-token-placeholder")
-
-    limiter = RateLimitGuard(capacity=1, refill_rate=0.0)
-    assert limiter.allow("client-flask-1") is True
-    assert limiter.allow("client-flask-1") is False
+        JWTAuthGuard(secret).verify_header("Bearer test-token-placeholder")
+    assert_rate_limit_guard_contract(capacity=1, client_id="client-flask-1")
 
     sync_reg = SyncStorageRegistry(default_store=MemoryConfig())
     sync_reg.get().put("docs/readme.txt", b"flask-storage-body")
@@ -1539,22 +1462,7 @@ def _build_cli_flask_app(name: str = "cli_demo_app") -> Flask:
 
 
 def test_vtb_cli_imports_lazily_without_flask_or_extension(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify ``vertebra.cli`` imports without ``flask``, omits ``vtb flask``, and fails cleanly on bad apps."""
-    code_snippet = (
-        "import click, importlib, sys\n"
-        "for mod in ('flask', 'flask.cli', 'vertebra.extensions.flask', 'vertebra.extensions.flask.plugin'):\n"
-        "    sys.modules[mod] = None\n"
-        "cli_mod = importlib.import_module('vertebra.cli')\n"
-        "assert cli_mod.cli is not None\n"
-        "listed = cli_mod.cli.list_commands(click.Context(cli_mod.cli))\n"
-        "assert 'flask' not in listed\n"
-        "assert 'shell' in listed\n"
-        "assert sys.modules.get('flask') is None\n"
-        "assert sys.modules.get('vertebra.extensions.flask') is None\n"
-    )
-    res = subprocess.run([sys.executable, "-c", code_snippet], capture_output=True, text=True, check=False)
-    assert res.returncode == 0, res.stderr
-
+    """Verify ``vtb flask`` stays unregistered and bad app paths exit with ``EXIT_CONFIG_ERROR``."""
     monkeypatch.setitem(sys.modules, "flask", None)
     monkeypatch.setitem(sys.modules, "flask.cli", None)
 

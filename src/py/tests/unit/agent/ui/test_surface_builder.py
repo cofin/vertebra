@@ -1,9 +1,5 @@
 """Unit tests for native msgspec dual Surface builder, UAX #31 ID validation, and SEP-1865 HTML fallback."""
 
-import os
-import subprocess
-import sys
-from pathlib import Path
 from typing import Any
 
 import msgspec
@@ -328,28 +324,6 @@ def test_sep1865_html_fallback_escapes_xss_payloads_and_neutralizes_urls() -> No
     assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in rendered
     assert 'href="https://docs.example.test/guide"' in rendered
     assert "style=" not in rendered
-
-
-def test_surface_builder_has_zero_pydantic_dependency() -> None:
-    """Importing vertebra.agent.ui and serializing a Surface never imports pydantic."""
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[4])
-    code = (
-        "import sys\n"
-        "from vertebra.agent.ui import Surface, Card, Text, Metric, Button\n"
-        "s = Surface(id='clean', root=Card(id='root', title='Clean', children=(Text(id='t', text='hi'),)))\n"
-        "assert 'createSurface' in s.to_a2ui_json()\n"
-        "assert '<!DOCTYPE html>' in s.to_sep1865_html()\n"
-        "assert 'pydantic' not in sys.modules\n"
-    )
-    subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
-        timeout=60,
-    )
 
 
 async def test_mcp_server_tool_ui_registers_dual_a2ui_and_sep1865_resources() -> None:

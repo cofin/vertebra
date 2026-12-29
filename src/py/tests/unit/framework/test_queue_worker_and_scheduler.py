@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterator, Sequence
@@ -24,6 +25,7 @@ from tests._support.broker import (
     StatefulAsyncQueueStore,
     create_backend_by_url,
 )
+from vertebra import Vertebra
 from vertebra.db.driver.capabilities import QueueHeartbeatResult
 from vertebra.di import (
     Dependency,
@@ -53,18 +55,21 @@ from vertebra.framework.queues import (
     QueueService,
     SharedQueueBackend,
     TaskEnvelope,
+    TaskExecutionContext,
     TaskReleasedError,
     TaskRetryPolicy,
     attach_queue_service,
+    get_queue_service,
     queue_lifespan,
     task,
 )
 from vertebra.framework.queues.backends.sqlite import SQLiteQueueBackend
 from vertebra.framework.queues.base import DeadLetterEntry, TaskResultRecord
-from vertebra.framework.queues.events import require_current_task_context
+from vertebra.framework.queues.events import get_current_task_context, require_current_task_context
 from vertebra.framework.queues.runner import _detect_heartbeat_claim_loss
 from vertebra.framework.queues.scheduler import CronExpression, CronScheduler, _get_zoneinfo
-from vertebra.server.lanes import LaneConfig, WorkerRunner
+from vertebra.framework.queues.service import execution
+from vertebra.server.lanes import QUEUE_SERVICE_STATE_KEY, LaneConfig, WorkerRunner
 from vertebra.server.platform import LameDuckController
 from vertebra.telemetry.otel import SpanExporter, TraceContext
 
@@ -2445,3 +2450,375 @@ def test_cron_expression_utc_tzdata_and_named_fields(expr: str, dt: datetime, ex
 
     parsed = CronExpression.parse(expr)
     assert parsed.matches(dt, "Etc/UTC") is expected
+
+
+class _TrackedMemoryBackend(MemoryQueueBackend):
+    """MemoryQueueBackend recording close invocations for lifespan verification."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_calls = 0
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        await super().close()
+
+
+@pytest.mark.parametrize("raise_on_body", [False, True])
+async def test_asgi_queue_helpers_and_lifespan_cleanup(raise_on_body: bool) -> None:
+    """ASGI queue helpers attach services and close the backend on both normal and raising exits."""
+    app = SimpleNamespace(state=SimpleNamespace())
+    backend = _TrackedMemoryBackend()
+    service = QueueService(config=QueueConfig(), backend=backend)
+    attached = attach_queue_service(app, service)
+    assert attached is service
+    assert get_queue_service(app) is service
+
+    lanes = [LaneConfig(queue_name="default", concurrency=1, lane_kind="io")]
+    if raise_on_body:
+        with pytest.raises(RuntimeError, match="boom"):
+            async with queue_lifespan(app, lanes=lanes, run_worker=True) as active:
+                assert active is service
+                await asyncio.sleep(0.02)
+                msg = "boom"
+                raise RuntimeError(msg)
+    else:
+        async with queue_lifespan(app, lanes=lanes, run_worker=True) as active:
+            assert active is service
+            await asyncio.sleep(0.02)
+
+    assert backend.close_calls == 1
+
+
+async def test_run_due_schedules_uses_the_calendar_for_weekdays() -> None:
+    """Use an actual leap day and accept both cron spellings of Sunday."""
+    service = QueueService(backend=MemoryQueueBackend())
+
+    @task(cron=CronSchedule(expression="0 0 29 2 4"))
+    async def leap_day() -> str:
+        return "Thursday"
+
+    @task(cron=CronSchedule(expression="@weekly"))
+    async def weekly() -> str:
+        return "Sunday"
+
+    try:
+        service.register(leap_day)
+        service.register(weekly)
+        with pytest.raises(ValueError, match="does not match"):
+            await service.run_due_schedules(year=2024, month=2, day_of_month=29, day_of_week=3)
+        with pytest.raises(ValueError, match="between 0 and 7"):
+            await service.run_due_schedules(year=2024, month=2, day_of_month=29, day_of_week=11)
+        assert await service.run_due_schedules(year=2024, month=2, day_of_month=29) == ["Thursday"]
+        assert await service.run_due_schedules(year=2024, month=3, day_of_month=3, day_of_week=0) == ["Sunday"]
+        assert await service.run_due_schedules(year=2024, month=3, day_of_month=10, day_of_week=7) == ["Sunday"]
+    finally:
+        await service.close()
+
+
+class _WorkerAppConfig:
+    """Test DI service class for worker execution and DI fast-path tests."""
+
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+
+
+async def test_cancellation_while_logging_start_releases_the_claim() -> None:
+    """A worker interrupted before invocation leaves the task available for another attempt."""
+    started = asyncio.Event()
+
+    class PausedBackend(MemoryQueueBackend):
+        __slots__ = ()
+
+        async def append_event(self, task_id: str, event_type: str, *args: Any, **kwargs: Any) -> None:
+            if event_type == "started" and not started.is_set():
+                started.set()
+                await asyncio.Event().wait()
+
+    @task
+    async def queued_work() -> int:
+        return 42
+
+    service = QueueService(backend=PausedBackend())
+    try:
+        service.register(queued_work)
+        envelope = await service.enqueue("queued_work")
+        worker = asyncio.create_task(service.run_next())
+        async with asyncio.timeout(5):
+            await started.wait()
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        assert not service.mark_task_cancelled(envelope.task_id)
+        assert await service.run_next() == 42
+    finally:
+        await service.close()
+
+
+async def test_worker_execution_offloads_default_sync_task_to_thread() -> None:
+    """Verify QueueService runs default sync @task in a worker thread unless sync_to_thread=False."""
+    service = QueueService(QueueConfig(backend_url="memory://"))
+
+    @task
+    def default_sync_job(value: int) -> tuple[int, int]:
+        return value * 2, threading.get_ident()
+
+    @task(sync_to_thread=False)
+    def inline_sync_job(value: int) -> tuple[int, int]:
+        return value * 3, threading.get_ident()
+
+    service.register(default_sync_job)
+    service.register(inline_sync_job)
+
+    loop_tid = threading.get_ident()
+    await service.enqueue("default_sync_job", 21)
+    doubled, worker_tid = await service.run_next()
+    assert doubled == 42
+    assert worker_tid != loop_tid
+
+    await service.enqueue("inline_sync_job", 7)
+    tripled, inline_tid = await service.run_next()
+    assert tripled == 21
+    assert inline_tid == loop_tid
+    await service.close()
+
+
+async def test_run_next_and_process_envelope_inject_di_with_generator_teardown() -> None:
+    """Verify QueueService.run_next() and process_envelope() both inject DI providers and tear down generators."""
+    events: list[str] = []
+
+    def provide_sync_token() -> Iterator[str]:
+        events.append("sync-enter")
+        try:
+            yield "tok-1"
+        finally:
+            events.append("sync-exit")
+
+    async def provide_async_session(sync_tok: NamedDependency[str]) -> AsyncIterator[str]:
+        events.append(f"async-enter:{sync_tok}")
+        try:
+            yield f"sess({sync_tok})"
+        finally:
+            events.append("async-exit")
+
+    registry = DIRegistry(
+        "queue-di",
+        [
+            Provider.value(_WorkerAppConfig("prod"), key=_WorkerAppConfig, scope="app"),
+            Provider(provide_sync_token, key="sync_tok", scope="request"),
+            Provider(provide_async_session, key="session", scope="handler"),
+        ],
+    )
+    service = QueueService(QueueConfig(backend_url="memory://"), di_registry=registry)
+
+    @task(lane="io")
+    async def di_job(
+        payload: str,
+        cfg: TypeDependency[_WorkerAppConfig],
+        session: NamedDependency[str],
+        ctx: TaskExecutionContext,
+        env: TaskEnvelope,
+    ) -> str:
+        events.append(f"body:{payload}")
+        return f"{cfg.prefix}:{session}:{payload}:{ctx.task_id == env.task_id}"
+
+    service.register(di_job)
+
+    await service.enqueue("di_job", "via-run-next")
+    res_run_next = await service.run_next()
+    assert res_run_next == "prod:sess(tok-1):via-run-next:True"
+    assert events == [
+        "sync-enter",
+        "async-enter:tok-1",
+        "body:via-run-next",
+        "async-exit",
+        "sync-exit",
+    ]
+
+    events.clear()
+    await service.enqueue("di_job", "via-process")
+    drained = await service.drain_once()
+    assert drained == ["prod:sess(tok-1):via-process:True"]
+    assert events == [
+        "sync-enter",
+        "async-enter:tok-1",
+        "body:via-process",
+        "async-exit",
+        "sync-exit",
+    ]
+    await service.close()
+
+
+async def test_enqueue_rejects_di_parameter_overrides_while_direct_call_allows_them() -> None:
+    """Verify enqueue and enqueue_sync reject caller-supplied DI parameters with TypeError."""
+    service = QueueService(QueueConfig(backend_url="memory://"))
+
+    @task(lane="io")
+    async def guarded_task(
+        user_id: int,
+        cfg: TypeDependency[_WorkerAppConfig],
+        token: NamedDependency[str],
+        extra_dep: Annotated[str, Dependency(key="extra")],
+        envelope: TaskEnvelope,
+        ctx: TaskExecutionContext,
+        _task_context: Any,
+    ) -> str:
+        return f"{user_id}:{cfg.prefix}:{token}:{extra_dep}:{envelope.task_id}:{ctx.task_id}:{_task_context}"
+
+    service.register(guarded_task)
+    assert guarded_task.dependency_parameter_names() == frozenset(
+        {"cfg", "token", "extra_dep", "envelope", "ctx", "_task_context"}
+    )
+    assert list(guarded_task.payload_signature.parameters) == ["user_id"]
+
+    with pytest.raises(TypeError, match="cfg"):
+        await service.enqueue("guarded_task", 1, cfg=_WorkerAppConfig("fake"))
+    with pytest.raises(TypeError, match="token"):
+        service.enqueue_sync("guarded_task", 1, token="hack")
+    with pytest.raises(TypeError, match="extra_dep"):
+        await service.enqueue("guarded_task", 1, extra_dep="hack")
+    with pytest.raises(TypeError, match="envelope"):
+        await service.enqueue("guarded_task", 1, envelope="hack")
+    with pytest.raises(TypeError, match="ctx"):
+        await service.enqueue("guarded_task", 1, ctx="hack")
+    with pytest.raises(TypeError, match="_task_context"):
+        await service.enqueue("guarded_task", 1, _task_context="hack")
+    with pytest.raises(TypeError):
+        await service.enqueue("guarded_task", 1, _WorkerAppConfig("positional-override"))
+
+    fake_env = TaskEnvelope(task_id="direct-1", task_name="guarded_task", lane="io")
+    fake_ctx = TaskExecutionContext(task_id="direct-1", task_name="guarded_task")
+    direct = await guarded_task(
+        99,
+        _WorkerAppConfig("test"),
+        "tok",
+        "ex",
+        fake_env,
+        fake_ctx,
+        "raw-ctx",
+    )
+    assert direct == "99:test:tok:ex:direct-1:direct-1:raw-ctx"
+    await service.close()
+
+
+async def test_worker_runner_resolve_queue_service_auto_binds_app_di() -> None:
+    """Verify WorkerRunner.resolve_queue_service automatically binds native Vertebra app DI onto QueueService."""
+    qsvc = QueueService(QueueConfig(backend_url="memory://"))
+    assert qsvc.di_registry is None
+
+    app = Vertebra(
+        dependencies={_WorkerAppConfig: Provider.value(_WorkerAppConfig("auto"), key=_WorkerAppConfig, scope="app")},
+        state={QUEUE_SERVICE_STATE_KEY: qsvc},
+    )
+
+    resolved = WorkerRunner.resolve_queue_service(app)
+    assert resolved is qsvc
+    assert resolved.di_registry is app.dependency_registry
+    assert resolved.app_di_context is app.dependency_context
+
+    @task(lane="io")
+    async def read_cfg(cfg: TypeDependency[_WorkerAppConfig]) -> str:
+        return cfg.prefix
+
+    qsvc.register(read_cfg)
+    await qsvc.enqueue("read_cfg")
+    assert await qsvc.run_next() == "auto"
+    await app.shutdown()
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        QueueConfig(backend_url="memory://"),
+        QueueConfig(backend=QueueBackendSettings(kind="sqlite", dsn="sqlite:///:memory:")),
+    ],
+    ids=["memory", "sqlite"],
+)
+async def test_run_next_retries_and_acks_with_fencing_across_backends(config: QueueConfig) -> None:
+    """Verify deduplicated run_next retries transient failures and settles cleanly on success."""
+    service = QueueService(config)
+    attempts = 0
+
+    @task(lane="io", retry_policy=TaskRetryPolicy(max_retries=2, initial_backoff_seconds=0.0))
+    async def flaky_job(value: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            msg = "transient"
+            raise RuntimeError(msg)
+        return f"ok:{value}:{attempts}"
+
+    service.register(flaky_job)
+    env = await service.enqueue("flaky_job", "item")
+    assert await service.run_next() == "ok:item:2"
+    assert attempts == 2
+
+    rec = await service.get_task(env.task_id)
+    assert rec is not None
+    assert rec.status == "completed"
+    events = await service.list_events(env.task_id)
+    event_types = [evt.event_type for evt in events]
+    assert "failed" in event_types
+    assert event_types[-1] == "completed"
+    await service.close()
+
+
+async def test_queue_service_zero_di_fast_path_cached_metadata_and_bind_di_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 0-DI tasks skip DIContext allocation while DI tasks resolve normally and bind_di invalidates cache."""
+    registry = DIRegistry("queue-fast-path", ())
+    registry.register(
+        Provider(lambda: _WorkerAppConfig("prod"), key=_WorkerAppConfig, scope="app", sync_to_thread=False)
+    )
+    registry.freeze()
+
+    service = QueueService(backend=MemoryQueueBackend(QueueConfig()), di_registry=registry)
+    seen_task_ids: list[str] = []
+
+    @task(name="zero_di.fast", lane="io")
+    async def zero_di_task(value: int) -> int:
+        ctx = get_current_task_context()
+        assert ctx is not None
+        seen_task_ids.append(ctx.task_id)
+        return value * 2
+
+    @task(name="with_di.task", lane="io")
+    async def di_task(value: int, cfg: TypeDependency[_WorkerAppConfig]) -> str:
+        return f"{cfg.prefix}:{value}"
+
+    service.register(zero_di_task)
+    service.register(di_task)
+
+    di_ctx_creations = 0
+
+    class _CountingDIContext(DIContext):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            nonlocal di_ctx_creations
+            di_ctx_creations += 1
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "DIContext", _CountingDIContext)
+
+    env0 = await service.enqueue("zero_di.fast", 21)
+    assert await service.run_next() == 42
+    assert seen_task_ids == [env0.task_id]
+    assert di_ctx_creations == 0
+    assert len(service._task_inspection_cache) == 1
+
+    await service.enqueue("with_di.task", 7)
+    assert await service.run_next() == "prod:7"
+    assert di_ctx_creations >= 1
+    assert len(service._task_inspection_cache) == 2
+
+    new_registry = DIRegistry("queue-rebind", ())
+    new_registry.register(
+        Provider(lambda: _WorkerAppConfig("staging"), key=_WorkerAppConfig, scope="app", sync_to_thread=False)
+    )
+    new_registry.freeze()
+    service.bind_di(new_registry)
+    assert service._task_inspection_cache == {}
+
+    await service.enqueue("with_di.task", 9)
+    assert await service.run_next() == "staging:9"
+    await service.close()

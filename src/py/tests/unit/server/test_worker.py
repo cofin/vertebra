@@ -3,6 +3,8 @@
 import asyncio
 import contextlib
 import gc
+import inspect
+import logging
 import os
 import runpy
 import signal
@@ -12,12 +14,13 @@ import threading
 import time
 import tracemalloc
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
+import msgspec
 import pytest
 
 from tests._support.http import make_request
@@ -25,8 +28,10 @@ from vertebra._vertebra import Request, Response, drive_native_batch, init_trans
 from vertebra._vertebra import TestResponseSink as _ResponseSink
 from vertebra.di import Provider
 from vertebra.framework.app import Vertebra
+from vertebra.framework.exceptions import HTTPException, NotFoundException
 from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.framework.middleware import CORSConfig, NextHandler
+from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsException, ProblemDetailsPlugin
 from vertebra.framework.routing.router import get, handler_id
 from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.server import responses, worker
@@ -37,11 +42,14 @@ from vertebra.server.dispatch.batch import (
     get_worker_executor,
     shutdown_worker_executor,
 )
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_sync
+from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_table
 from vertebra.server.gil_audit import GilAuditReport
 from vertebra.server.loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool, LoopBackend
 from vertebra.server.mounts.middleware import MiddlewareMountRunner
 from vertebra.server.mounts.spec import _AsgiMountRunner, _instantiate_mount_runners
 from vertebra.server.platform import ZPagesPlugin, ZPagesRegistry
+from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.asgi.ws_bridge import (
     OP_BINARY,
     OP_CLOSE,
@@ -51,13 +59,16 @@ from vertebra.server.protocols.asgi.ws_bridge import (
     AsgiWebSocketRegistry,
     AsgiWebSocketRequest,
 )
-from vertebra.server.responses import _JSON_CONTENT_TYPE_COMPACT
+from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
+from vertebra.server.responses import _JSON_CONTENT_TYPE_COMPACT, _format_default_native_error
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.server.worker import lifespan as worker_lifespan
+from vertebra.server.worker import runner as worker_runner_module
 from vertebra.supervisor import _worker as worker_module
 from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import import_app
+from vertebra.utils.lifecycle import LameDuckController
+from vertebra.utils.module_loader import import_app, import_optional
 from vertebra.utils.serializers import decode_json
 
 
@@ -2204,3 +2215,1260 @@ async def test_request_task_reuse_isolates_weakrefs_names_and_done_callbacks() -
     assert seen_registry_hits == [None, None, None]
     assert all(not name.startswith("custom-") for name in seen_names)
     assert sorted(callbacks_fired) == [5, 6]
+
+
+_EXCEPTION_LOGGER = "vertebra.server.exceptions"
+_UNKNOWN_HANDLER_ID = 0xDEAD
+_RICH_BOX_CHARACTERS = "╭╮╰╯│─"
+
+
+class _DomainOutage(Exception):
+    """Domain failure mapped to a 503 Problem Details response."""
+
+
+class _WorkerExcHarness:
+    """Captured Worker._process_batch output for one or more batches."""
+
+    def __init__(self) -> None:
+        self.responses: list[Any] = []
+        self.raw: list[tuple[Any, ...]] = []
+        self.driven: list[int] = []
+
+    def response_for(self, request_id: int) -> Any:
+        matches = [resp for resp in self.responses if resp.request_id == request_id]
+        assert len(matches) == 1, f"expected one response for request {request_id}, got {len(matches)}"
+        return matches[0]
+
+    def raw_for(self, request_id: int) -> tuple[Any, ...]:
+        matches = [item for item in self.raw if item[0] == request_id]
+        assert len(matches) == 1, f"expected one raw item for request {request_id}, got {len(matches)}"
+        return matches[0]
+
+
+def _header_map(response: Any) -> dict[str, str]:
+    raw = response.headers or []
+    items = raw.items() if isinstance(raw, dict) else raw
+    return {
+        (k.decode() if isinstance(k, bytes) else k).lower(): (v.decode() if isinstance(v, bytes) else v)
+        for k, v in items
+    }
+
+
+def _policy_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name == _EXCEPTION_LOGGER]
+
+
+def _app_handler_id(app: Vertebra, path: str) -> int:
+    return next(hid for hid, info in app.handler_index.items() if info.path == path)
+
+
+def _app_request(
+    app: Vertebra,
+    path: str,
+    request_id: int,
+    headers: list[tuple[str, str]] | None = None,
+) -> Request:
+    return Request.from_parts("GET", path, b"", request_id, _app_handler_id(app, path), headers)
+
+
+def _has_running_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+async def _drain_scheduled() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def _process_exc_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    worker_obj: Worker,
+    batch: list[Any],
+    *,
+    compiled: dict[int, HandlerSpec] | None = None,
+    all_sync_native: bool = False,
+    native_only: bool = True,
+    allow_drive_native: bool = True,
+) -> _WorkerExcHarness:
+    """Run one batch through Worker._process_batch with submission seams captured."""
+    harness = _WorkerExcHarness()
+    loop_pool = EventLoopPool(size=1, inline_single_loop=True)
+
+    def fake_submit_response_raw(request_id: int, status: int, body: Any, *rest: Any) -> None:
+        harness.raw.append((request_id, status, bytes(body), *rest))
+
+    def fake_submit_batch_raw(items: list[tuple[Any, ...]]) -> None:
+        harness.raw.extend((item[0], item[1], bytes(item[2]), *item[3:]) for item in items)
+
+    def fake_drive_native_batch(items: Sequence[tuple[Any, ...]], *, loop_obj: Any = None) -> int:
+        if not allow_drive_native:
+            for item in items:
+                item[1].close()
+            msg = "custom pipeline routes must not use drive_native_batch"
+            raise AssertionError(msg)
+        for item in items:
+            req_id, coro, status, req, *_ = item
+            harness.driven.append(req_id)
+            try:
+                result = loop_obj.run_until_complete(coro)
+            except (HTTPException, RuntimeError, ValueError, _DomainOutage) as exc:
+                result = _format_default_native_error(exc, req_id, req.method, req.path)
+            if isinstance(result, Response):
+                if result.request_id == 0:
+                    result.request_id = req_id
+                harness.responses.append(result)
+            else:
+                harness.raw.append((req_id, status, result))
+        return len(items)
+
+    monkeypatch.setattr(worker.runner, "submit_response", harness.responses.append)
+    monkeypatch.setattr(worker.runner, "submit_response_raw", fake_submit_response_raw)
+    monkeypatch.setattr(worker.runner, "submit_batch_raw", fake_submit_batch_raw)
+    monkeypatch.setattr(worker.runner, "drive_native_batch", fake_drive_native_batch)
+
+    try:
+        worker_obj._process_batch(
+            batch,
+            compiled_handlers=compiled if compiled is not None else compile_handler_table(worker_obj._handlers),
+            mount_runners=[],
+            mount_lookup={},
+            all_sync_native=all_sync_native,
+            native_only=native_only,
+            loop_pool=loop_pool,
+        )
+        loop_pool.primary_loop.run_until_complete(_drain_scheduled())
+    finally:
+        loop_pool.stop()
+    return harness
+
+
+def _raising_invoker(_request: Any) -> Any:
+    msg = "pre-invoke boom"
+    raise RuntimeError(msg)
+
+
+@pytest.mark.parametrize("all_sync_native", [True, False], ids=["all-sync-native", "native-only"])
+def test_sync_crash_submits_500_and_logs_traceback_without_dropping_batch_items(
+    all_sync_native: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @get("/ok")
+    def ok() -> dict[str, bool]:
+        return {"ok": True}
+
+    @get("/boom")
+    def boom() -> dict[str, bool]:
+        msg = "worker boom"
+        raise RuntimeError(msg)
+
+    app = Vertebra(route_handlers=[ok, boom])
+    batch = [_app_request(app, "/ok", 11), _app_request(app, "/boom", 12), _app_request(app, "/ok", 13)]
+    with caplog.at_level(logging.DEBUG):
+        harness = _process_exc_batch(monkeypatch, Worker(app), batch, all_sync_native=all_sync_native)
+
+    assert sorted(item[0] for item in harness.raw) == [11, 13]
+    assert decode_json(harness.raw_for(11)[2]) == {"ok": True}
+    error = harness.response_for(12)
+    assert error.status == 500
+    assert _header_map(error)["content-type"].startswith("application/json")
+    assert decode_json(error.body)["status_code"] == 500
+    assert b"worker boom" not in bytes(error.body)
+
+    records = _policy_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.ERROR
+    assert isinstance(records[0].exc_info, tuple)
+    assert records[0].exc_info[0] is RuntimeError
+    message = records[0].getMessage()
+    assert "GET" in message
+    assert "/boom" in message
+    assert "request_id=12" in message
+
+
+def test_async_pre_invoke_crash_submits_500_and_logs_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @get("/ok")
+    def ok() -> bytes:
+        return b"fine"
+
+    @get("/guarded")
+    async def guarded() -> dict[str, bool]:
+        return {"ok": True}
+
+    app = Vertebra(route_handlers=[ok, guarded])
+    compiled = compile_handler_table(app._handlers)
+    guarded_id = _app_handler_id(app, "/guarded")
+    assert compiled[guarded_id].is_async
+    compiled[guarded_id] = msgspec.structs.replace(compiled[guarded_id], invoker=_raising_invoker)
+
+    batch = [_app_request(app, "/ok", 21), _app_request(app, "/guarded", 22)]
+    with caplog.at_level(logging.DEBUG):
+        harness = _process_exc_batch(monkeypatch, Worker(app), batch, compiled=compiled)
+
+    assert harness.raw_for(21)[:3] == (21, 200, b"fine")
+    assert harness.driven == []
+    error = harness.response_for(22)
+    assert error.status == 500
+    assert decode_json(error.body)["status_code"] == 500
+
+    records = _policy_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.ERROR
+    assert records[0].exc_info is not None
+    assert "/guarded" in records[0].getMessage()
+
+
+def test_hook_free_async_crash_is_guarded_inside_drive_native_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def async_ok() -> bytes:
+        return b"async-ok"
+
+    async def async_missing() -> bytes:
+        raise NotFoundException(detail="gone")
+
+    async def async_boom() -> bytes:
+        msg = "native boom"
+        raise RuntimeError(msg)
+
+    worker_obj = Worker({1: async_ok, 2: async_missing, 3: async_boom})
+    batch = [
+        Request.from_parts("GET", "/ok", b"", 31, 1),
+        Request.from_parts("GET", "/missing", b"", 32, 2),
+        Request.from_parts("GET", "/boom", b"", 33, 3),
+        Request.from_parts("GET", "/nowhere", b"", 34, _UNKNOWN_HANDLER_ID),
+    ]
+    with caplog.at_level(logging.DEBUG):
+        harness = _process_exc_batch(monkeypatch, worker_obj, batch)
+
+    assert harness.driven == [31, 32, 33]
+    assert harness.raw_for(31) == (31, 200, b"async-ok")
+    assert harness.raw_for(34) == (34, 404, b"not found")
+    missing = harness.response_for(32)
+    assert missing.status == 404
+    assert decode_json(missing.body) == {"status_code": 404, "detail": "gone"}
+    assert harness.response_for(33).status == 500
+
+    records = _policy_records(caplog)
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+    message = records[0].getMessage()
+    assert "/boom" in message
+    assert "request_id=33" in message
+
+
+def test_worker_real_drive_native_batch_maps_default_async_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Real drive_native_batch maps default async 404/500 exceptions lazily without monkeypatching drive_native_batch."""
+    init_transport()
+    captured: list[Response] = []
+    real_handle = handle_exception_sync
+
+    def spy_handle_exception_sync(*args: Any, **kwargs: Any) -> Any:
+        resp = real_handle(*args, **kwargs)
+        if isinstance(resp, Response):
+            captured.append(resp)
+        return resp
+
+    monkeypatch.setattr(responses.coercion, "handle_exception_sync", spy_handle_exception_sync)
+
+    async def async_ok() -> bytes:
+        return b"async-ok"
+
+    async def async_missing() -> bytes:
+        raise NotFoundException(detail="gone")
+
+    async def async_boom() -> bytes:
+        msg = "real native boom"
+        raise RuntimeError(msg)
+
+    worker_obj = Worker({1: async_ok, 2: async_missing, 3: async_boom})
+    compiled = compile_handler_table(worker_obj._handlers)
+    batch = [
+        Request.from_parts("GET", "/ok", b"", 41, 1),
+        Request.from_parts("GET", "/missing", b"", 42, 2),
+        Request.from_parts("GET", "/boom", b"", 43, 3),
+    ]
+    loop_pool = EventLoopPool(size=1, inline_single_loop=True)
+    try:
+        with caplog.at_level(logging.DEBUG):
+            worker_obj._process_batch(
+                batch,
+                compiled_handlers=compiled,
+                mount_runners=[],
+                mount_lookup={},
+                all_sync_native=False,
+                native_only=True,
+                loop_pool=loop_pool,
+            )
+            loop_pool.primary_loop.run_until_complete(_drain_scheduled())
+    finally:
+        loop_pool.stop()
+
+    by_id = {resp.request_id: resp for resp in captured}
+    assert sorted(by_id) == [42, 43]
+    assert by_id[42].status == 404
+    assert decode_json(by_id[42].body) == {"status_code": 404, "detail": "gone"}
+    assert by_id[43].status == 500
+    assert decode_json(by_id[43].body) == {"status_code": 500, "detail": "Internal Server Error"}
+
+    records = _policy_records(caplog)
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+    message = records[0].getMessage()
+    assert "GET" in message
+    assert "/boom" in message
+    assert "request_id=43" in message
+
+
+class _WorkerTag:
+    """Custom payload value serialized via Worker type_encoders."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+
+
+def test_worker_async_route_with_type_encoders_bypasses_drive_native_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker routes with custom type_encoders bypass drive_native_batch so HTTPException extra uses custom encoders."""
+    encoders: dict[Any, Callable[[Any], Any]] = {_WorkerTag: lambda tag: f"worker:{tag.label}"}
+
+    @get("/tagged", type_encoders=encoders)
+    async def tagged() -> dict[str, bool]:
+        raise HTTPException(status_code=422, detail="invalid tag", extra={"tag": _WorkerTag("beta")})
+
+    app = Vertebra(route_handlers=[tagged])
+    harness = _process_exc_batch(
+        monkeypatch,
+        Worker(app),
+        [_app_request(app, "/tagged", 55)],
+        allow_drive_native=False,
+    )
+    assert harness.driven == []
+    resp = harness.response_for(55)
+    assert resp.status == 422
+    assert decode_json(resp.body) == {
+        "status_code": 422,
+        "detail": "invalid tag",
+        "extra": {"tag": "worker:beta"},
+    }
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync-route", "async-route"])
+def test_problem_details_plugin_end_to_end(
+    is_async: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def _raise_missing() -> dict[str, bool]:
+        raise NotFoundException(detail="no such widget")
+
+    def _raise_outage() -> dict[str, bool]:
+        msg = "database offline"
+        raise _DomainOutage(msg)
+
+    async def _raise_missing_async() -> dict[str, bool]:
+        raise NotFoundException(detail="no such widget")
+
+    async def _raise_outage_async() -> dict[str, bool]:
+        msg = "database offline"
+        raise _DomainOutage(msg)
+
+    def _to_problem(exc: Any) -> ProblemDetailsException:
+        return ProblemDetailsException(detail=str(exc), status_code=503, title="Outage")
+
+    missing_fn: Callable[..., Any] = _raise_missing_async if is_async else _raise_missing
+    outage_fn: Callable[..., Any] = _raise_outage_async if is_async else _raise_outage
+    app = Vertebra(
+        route_handlers=[get("/missing")(missing_fn), get("/outage")(outage_fn)],
+        plugins=[
+            ProblemDetailsPlugin(
+                ProblemDetailsConfig(
+                    enable_for_all_http_exceptions=True,
+                    exception_to_problem_detail_map={_DomainOutage: _to_problem},
+                )
+            )
+        ],
+    )
+    worker_obj = Worker(app)
+
+    with caplog.at_level(logging.DEBUG):
+        missing_run = _process_exc_batch(
+            monkeypatch, worker_obj, [_app_request(app, "/missing", 41)], allow_drive_native=False
+        )
+    missing = missing_run.response_for(41)
+    assert missing.status == 404
+    assert _header_map(missing)["content-type"].startswith("application/problem+json")
+    assert decode_json(missing.body)["status"] == 404
+    assert decode_json(missing.body)["detail"] == "no such widget"
+    assert _policy_records(caplog) == []
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        outage_run = _process_exc_batch(
+            monkeypatch, worker_obj, [_app_request(app, "/outage", 42)], allow_drive_native=False
+        )
+    outage = outage_run.response_for(42)
+    assert outage.status == 503
+    assert _header_map(outage)["content-type"].startswith("application/problem+json")
+    assert decode_json(outage.body)["status"] == 503
+    assert decode_json(outage.body)["detail"] == "database offline"
+    records = _policy_records(caplog)
+    assert len(records) == 1
+    assert records[0].exc_info is None
+    assert "/outage" in records[0].getMessage()
+    assert "503" in records[0].getMessage()
+
+
+def test_sync_before_send_runs_inline_alongside_async_exception_handler(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    before_send_calls: list[tuple[int, bool]] = []
+    after_exception_calls: list[tuple[str, str]] = []
+    handler_calls: list[str] = []
+
+    def add_hook_header(response: Any, _request: Any) -> Any:
+        before_send_calls.append((response.status, _has_running_loop()))
+        return Response(
+            status=response.status,
+            body=bytes(response.body),
+            headers=[*_header_map(response).items(), ("x-hook", "1")],
+            request_id=response.request_id,
+        )
+
+    def record_exception(exc: Exception, request: Any) -> None:
+        after_exception_calls.append((type(exc).__name__, request.path))
+
+    async def bad_request_handler(request: Any, exc: Exception) -> Any:
+        await asyncio.sleep(0)
+        handler_calls.append(request.path)
+        return Response(status=400, body=b'{"custom":"bad"}', headers=[("content-type", "application/json")])
+
+    @get("/ok")
+    def ok() -> dict[str, bool]:
+        return {"ok": True}
+
+    @get("/bad")
+    def bad() -> dict[str, bool]:
+        raise HTTPException(detail="nope", status_code=400)
+
+    app = Vertebra(
+        route_handlers=[ok, bad],
+        exception_handlers={400: bad_request_handler},
+        after_exception=[record_exception],
+        before_send=[add_hook_header],
+    )
+    batch = [_app_request(app, "/ok", 51), _app_request(app, "/bad", 52)]
+    with caplog.at_level(logging.DEBUG):
+        harness = _process_exc_batch(monkeypatch, Worker(app), batch, all_sync_native=True)
+
+    assert harness.raw == []
+    ok_response = harness.response_for(51)
+    assert ok_response.status == 200
+    assert decode_json(ok_response.body) == {"ok": True}
+    assert _header_map(ok_response)["x-hook"] == "1"
+    bad_response = harness.response_for(52)
+    assert bad_response.status == 400
+    assert bytes(bad_response.body) == b'{"custom":"bad"}'
+    assert _header_map(bad_response)["x-hook"] == "1"
+
+    assert before_send_calls == [(200, False), (400, True)]
+    assert handler_calls == ["/bad"]
+    assert after_exception_calls == [("HTTPException", "/bad")]
+    assert _policy_records(caplog) == []
+
+
+def test_debug_async_crash_negotiates_plain_text_traceback_with_real_request(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @get("/bad-state")
+    async def bad_state() -> dict[str, bool]:
+        msg = "bad state"
+        raise ValueError(msg)
+
+    app = Vertebra(route_handlers=[bad_state], debug=True)
+    batch = [_app_request(app, "/bad-state", 61, [("accept", "text/plain")])]
+    with caplog.at_level(logging.DEBUG):
+        harness = _process_exc_batch(monkeypatch, Worker(app), batch, allow_drive_native=False)
+
+    assert harness.driven == []
+    response = harness.response_for(61)
+    assert response.status == 500
+    assert _header_map(response)["content-type"].startswith("text/plain")
+    text = bytes(response.body).decode("utf-8")
+    assert "Traceback (most recent call last)" in text
+    assert "ValueError: bad state" in text
+    assert not any(char in text for char in _RICH_BOX_CHARACTERS)
+    assert len(_policy_records(caplog)) == 1
+
+
+class _ForeignApp:
+    """Non-Vertebra application exposing same-named hook attributes with incompatible signatures."""
+
+    debug = True
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.exception_handlers = {404: self._record("exception_handler")}
+        self.after_exception = [self._record("after_exception")]
+        self.before_send = [self._record("before_send")]
+
+    def _record(self, name: str) -> Callable[..., Any]:
+        def _hook(*_args: Any, **_kwargs: Any) -> None:
+            self.calls.append(name)
+
+        return _hook
+
+
+@pytest.mark.parametrize(
+    "build_app_obj",
+    [pytest.param(lambda: None, id="no-app"), pytest.param(_ForeignApp, id="foreign-app")],
+)
+def test_handler_map_worker_keeps_raw_fast_path_and_default_policy(
+    build_app_obj: Callable[[], Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def ok() -> bytes:
+        return b"fine"
+
+    def teapot() -> bytes:
+        raise HTTPException(detail="short and stout", status_code=418)
+
+    def boom() -> bytes:
+        msg = "dict boom"
+        raise RuntimeError(msg)
+
+    app_obj = build_app_obj()
+    worker_obj = Worker({1: ok, 2: teapot, 3: boom}, app_obj=app_obj)
+    batch = [
+        Request.from_parts("GET", "/ok", b"", 81, 1),
+        Request.from_parts("GET", "/teapot", b"", 82, 2),
+        Request.from_parts("GET", "/boom", b"", 83, 3),
+        Request.from_parts("GET", "/nowhere", b"", 84, _UNKNOWN_HANDLER_ID),
+    ]
+    with caplog.at_level(logging.DEBUG):
+        harness = _process_exc_batch(monkeypatch, worker_obj, batch, all_sync_native=True)
+
+    assert harness.raw_for(81) == (81, 200, b"fine")
+    assert harness.raw_for(84) == (84, 404, b"not found")
+    teapot_response = harness.response_for(82)
+    assert teapot_response.status == 418
+    assert decode_json(teapot_response.body) == {"status_code": 418, "detail": "short and stout"}
+    crash = harness.response_for(83)
+    assert crash.status == 500
+    assert _header_map(crash)["content-type"].startswith("application/json")
+    assert b"dict boom" not in bytes(crash.body)
+
+    records = _policy_records(caplog)
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+    assert "request_id=83" in records[0].getMessage()
+    if app_obj is not None:
+        assert app_obj.calls == []
+
+
+def test_worker_error_handler_receives_real_request_on_sync_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, str]] = []
+
+    def boom() -> bytes:
+        msg = "worker boom"
+        raise RuntimeError(msg)
+
+    def worker_error_handler(request: Any, exc: Exception) -> Any:
+        seen.append((request.path, str(exc)))
+        return Response(status=418, body=b"handled", request_id=request.request_id)
+
+    worker_obj = Worker({1: boom}, error_handler=worker_error_handler)
+    assert not hasattr(worker_obj, "_error_handler")
+    assert worker_obj._exception_context.has_custom_pipeline is True
+    batch = [Request.from_parts("GET", "/worker-error", b"", 91, 1)]
+    harness = _process_exc_batch(monkeypatch, worker_obj, batch, all_sync_native=True)
+
+    assert seen == [("/worker-error", "worker boom")]
+    response = harness.response_for(91)
+    assert response.status == 418
+    assert bytes(response.body) == b"handled"
+
+
+def test_worker_unmatched_handler_id_uses_mapped_404_handler(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Worker._process_batch routes unknown handler IDs through mapped 404 handlers."""
+
+    def _sync_404(_request: Any, _exc: Exception) -> Any:
+        return Response(status=404, body=b'{"custom":"sync"}', headers=[("content-type", "application/json")])
+
+    @get("/ok")
+    def ok() -> bytes:
+        return b"fine"
+
+    app = Vertebra(route_handlers=[ok], exception_handlers={404: _sync_404})
+    batch = [_app_request(app, "/ok", 71), Request.from_parts("GET", "/nowhere", b"", 72, _UNKNOWN_HANDLER_ID)]
+    with caplog.at_level(logging.DEBUG):
+        harness = _process_exc_batch(monkeypatch, Worker(app), batch, all_sync_native=True)
+
+    assert harness.raw_for(71)[:3] == (71, 200, b"fine")
+    response = harness.response_for(72)
+    assert response.status == 404
+    assert _header_map(response)["content-type"].startswith("application/json")
+    assert b'"sync"' in bytes(response.body).replace(b" ", b"")
+    assert _policy_records(caplog) == []
+
+
+def test_asgi_event_loop_pool_sharded_mount_runners() -> None:
+    """Verify EventLoopPool exposes loop shards and _instantiate_mount_runners shards ASGI mounts."""
+    pool = EventLoopPool(size=2)
+    try:
+        assert len(pool.loops) == 2
+
+        async def _dummy_asgi(scope: Any, receive: Any, send: Any) -> None:
+            _ = (scope, receive)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        mounts = _instantiate_mount_runners([("/api", _dummy_asgi, "asgi")], pool)
+        assert len(mounts) == 1
+        prefix, runner, proto = mounts[0]
+        assert prefix == "/api"
+        assert proto == "asgi"
+        assert isinstance(runner, _AsgiMountRunner)
+        assert type(runner).__name__ == "_AsgiMountRunner"
+    finally:
+        pool.stop()
+
+
+def test_event_loop_pool_uses_uvloop_and_supports_inline_single_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify EventLoopPool uses uvloop on POSIX when available and inline_single_loop avoids extra threads."""
+    monkeypatch.delenv("VERTEBRA_LOOP", raising=False)
+    uvloop_mod = import_optional("uvloop")
+    inline_pool = EventLoopPool(size=1, inline_single_loop=True)
+    try:
+        assert inline_pool.size == 1
+        assert len(inline_pool._threads) == 0
+        if sys.platform != "win32" and uvloop_mod is not None:
+            assert isinstance(inline_pool.primary_loop, uvloop_mod.Loop)
+    finally:
+        inline_pool.stop()
+
+
+def test_asgi_runner_and_rsgi_adapter_spawn_batch_use_rust_drivers() -> None:
+    """Verify AsgiRunner.spawn_batch and RsgiAdapter.spawn_batch execute unary batches via Rust drivers."""
+    init_transport()
+    asgi_seen: list[str] = []
+    rsgi_seen: list[str] = []
+
+    async def fast_asgi(scope: Any, receive: Any, send: Any) -> None:
+        await receive()
+        asgi_seen.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    class FastRsgi:
+        async def __rsgi__(self, scope: Any, protocol: Any) -> None:
+            rsgi_seen.append(scope.path)
+            protocol.response_bytes(200, [], b"ok")
+
+    loop = asyncio.new_event_loop()
+    try:
+        runner = AsgiRunner(fast_asgi, loop=loop, mount_prefix="/v1")
+        rsgi_adapter = RsgiAdapter(cast("Any", FastRsgi()), mount_prefix="/v1")
+        reqs = [
+            Request.from_parts("GET", "/v1/one", b"", request_id=951),
+            Request.from_parts("GET", "/v1/two", b"", request_id=952),
+        ]
+        runner.spawn_batch(reqs)
+        inline_rsgi = rsgi_adapter.spawn_batch(reqs, loop=loop)
+        assert asgi_seen == ["/one", "/two"]
+        assert rsgi_seen == ["/one", "/two"]
+        assert inline_rsgi == 2
+    finally:
+        loop.close()
+
+
+def test_worker_native_only_mixed_sync_async_bypasses_partition_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Worker.run native_only executes mixed sync and async routes without partition_batch."""
+
+    def sync_ok() -> bytes:
+        return b"sync-ok"
+
+    async def async_ok() -> bytes:
+        return b"async-ok"
+
+    submitted_raw: list[Any] = []
+    driven_async: list[tuple[int, int, bytes]] = []
+
+    def fail_partition(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("partition_batch must not be called on native_only batches")
+
+    def fake_submit_batch_raw(items: list[Any]) -> None:
+        submitted_raw.extend(items)
+
+    def fake_drive_native_batch(items: list[tuple[Any, ...]], *, loop_obj: Any = None) -> int:
+        del loop_obj
+        for item in items:
+            req_id, coro, status = item[:3]
+            result = asyncio.run(coro)
+            driven_async.append((req_id, status, result))
+        return len(items)
+
+    batch = [
+        Request.from_parts("GET", "/sync", b"", request_id=101, handler_id=1),
+        Request.from_parts("GET", "/async", b"", request_id=102, handler_id=2),
+        Request.from_parts("GET", "/missing", b"", request_id=103, handler_id=99),
+    ]
+    monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker.runtime, "resolve_loop_shards", lambda **_kwargs: 1)
+    monkeypatch.setattr(worker.runner, "get_batch", lambda _timeout: batch)
+    monkeypatch.setattr(worker.runner, "partition_batch", fail_partition)
+    monkeypatch.setattr(worker.runner, "submit_batch_raw", fake_submit_batch_raw)
+    monkeypatch.setattr(worker.runner, "drive_native_batch", fake_drive_native_batch)
+
+    Worker({1: sync_ok, 2: async_ok}, max_batches=1, batch_timeout_ms=10).run()
+
+    assert submitted_raw == [(101, 200, b"sync-ok"), (103, 404, b"not found")]
+    assert driven_async == [(102, 200, b"async-ok")]
+
+
+def test_inline_event_loop_splits_notify_clear_and_grace_yield(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Worker.run inline event loop skips wakeup clear on call_soon turns and arms sleep when empty."""
+    clear_calls = 0
+    prepare_calls = 0
+    cancel_calls = 0
+    processed_batches: list[int] = []
+    stop_event = threading.Event()
+    batches: list[Any] = [
+        [Request.from_parts("GET", "/one", b"", request_id=1, handler_id=1)],
+        None,
+        None,
+    ]
+    poll_idx = 0
+
+    async def async_dummy() -> bytes:
+        return b"ok"
+
+    def fake_try_get_batch() -> Any:
+        nonlocal poll_idx
+        if poll_idx < len(batches):
+            item = batches[poll_idx]
+            poll_idx += 1
+            return item
+        return None
+
+    def fake_clear() -> None:
+        nonlocal clear_calls
+        clear_calls += 1
+
+    def fake_cancel() -> None:
+        nonlocal cancel_calls
+        cancel_calls += 1
+
+    def fake_prepare() -> bool:
+        nonlocal prepare_calls
+        prepare_calls += 1
+        stop_event.set()
+        return True
+
+    r_fd, w_fd = os.pipe()
+    monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: r_fd)
+    monkeypatch.setattr(worker.runtime, "resolve_loop_shards", lambda **_kwargs: 1)
+    monkeypatch.setattr(worker.runner, "try_get_batch", fake_try_get_batch)
+    monkeypatch.setattr(worker.runner, "cancel_and_clear_request_sleep", fake_clear)
+    monkeypatch.setattr(worker.runner, "cancel_request_sleep", fake_cancel)
+    monkeypatch.setattr(worker.runner, "prepare_request_sleep", fake_prepare)
+    monkeypatch.setattr(worker.runner, "submit_batch_raw", lambda items: processed_batches.append(len(items)))
+
+    worker_obj = Worker({1: lambda: b"ok", 2: async_dummy}, max_batches=10, stop_event=stop_event, batch_timeout_ms=50)
+    try:
+        worker_obj.run()
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+    assert processed_batches == [1]
+    assert clear_calls == 0
+    assert prepare_calls == 1
+    assert cancel_calls >= 1
+
+
+def test_worker_native_only_async_error_passes_request_to_custom_error_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Worker.run native_only passes the real Request to custom error_handler when an async route raises."""
+    seen_paths: list[str] = []
+    submitted: list[Any] = []
+    stop_event = threading.Event()
+
+    async def boom() -> bytes:
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    def custom_error_handler(request: Any, exc: Exception) -> Any:
+        del exc
+        seen_paths.append(request.path)
+        return Response(status=418, body=b"handled", request_id=request.request_id)
+
+    def fake_submit_response(resp: Any) -> None:
+        submitted.append(resp)
+        stop_event.set()
+
+    pending_batches: list[list[Request]] = [
+        [Request.from_parts("GET", "/failing-async", b"", request_id=77, handler_id=1)],
+    ]
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        if pending_batches:
+            return pending_batches.pop(0)
+        stop_event.wait(timeout=2.0)
+        return []
+
+    monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker.runtime, "resolve_loop_shards", lambda **_kwargs: 1)
+    monkeypatch.setattr(worker.runner, "get_batch", fake_get_batch)
+    monkeypatch.setattr(worker.runner, "submit_response", fake_submit_response)
+
+    Worker({1: boom}, error_handler=custom_error_handler, stop_event=stop_event, batch_timeout_ms=10).run()
+
+    assert seen_paths == ["/failing-async"]
+    assert len(submitted) == 1
+    assert submitted[0].status == 418
+    assert submitted[0].body == b"handled"
+
+
+def test_inline_event_loop_on_notify_readable_clears_eventfd_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Worker.run inline event loop invokes clear_request_notification on real reader wakeups."""
+    clear_calls = 0
+    processed_batches: list[int] = []
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+    woke = False
+
+    async def async_dummy() -> bytes:
+        return b"ok"
+
+    def fake_try_get_batch() -> Any:
+        if woke:
+            return [Request.from_parts("GET", "/woke", b"", request_id=2, handler_id=1)]
+        return None
+
+    def fake_clear() -> None:
+        nonlocal clear_calls
+        clear_calls += 1
+        os.read(r_fd, 64)
+
+    def fake_prepare() -> bool:
+        nonlocal woke
+        if not woke:
+            woke = True
+            os.write(w_fd, b"x")
+        return True
+
+    monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: r_fd)
+    monkeypatch.setattr(worker.runtime, "resolve_loop_shards", lambda **_kwargs: 1)
+    monkeypatch.setattr(worker.runner, "try_get_batch", fake_try_get_batch)
+    monkeypatch.setattr(worker.runner, "cancel_and_clear_request_sleep", fake_clear)
+    monkeypatch.setattr(worker.runner, "cancel_request_sleep", lambda: None)
+    monkeypatch.setattr(worker.runner, "prepare_request_sleep", fake_prepare)
+    monkeypatch.setattr(worker.runner, "submit_batch_raw", lambda items: processed_batches.append(len(items)))
+
+    worker_obj = Worker({1: lambda: b"ok", 2: async_dummy}, max_batches=1, batch_timeout_ms=50)
+    try:
+        worker_obj.run()
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+    assert clear_calls == 1
+    assert processed_batches == [1]
+
+
+def test_worker_multi_loop_pool_spawns_async_coros_without_drive_native_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Worker.run with multi-shard EventLoopPool skips drive_native_batch and spawns async handlers across the pool."""
+    submitted = threading.Event()
+    stop_event = threading.Event()
+    raw_items: list[tuple[Any, ...]] = []
+
+    async def async_ok() -> bytes:
+        await asyncio.sleep(0)
+        return b"multi-loop-ok"
+
+    def fail_drive_native(*_args: Any, **_kwargs: Any) -> int:
+        msg = "drive_native_batch must not run when loop_pool.size > 1"
+        raise AssertionError(msg)
+
+    def capture_raw(req_id: int, status: int, body: Any, *rest: Any) -> None:
+        raw_items.append((req_id, status, bytes(body), *rest))
+        submitted.set()
+        stop_event.set()
+
+    pending_batches: list[list[Request]] = [
+        [Request.from_parts("GET", "/async", b"", request_id=501, handler_id=1)],
+    ]
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        if pending_batches:
+            return pending_batches.pop(0)
+        submitted.wait(timeout=2.0)
+        return []
+
+    monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker.runtime, "resolve_loop_shards", lambda **_kwargs: 2)
+    monkeypatch.setattr(worker.runner, "get_batch", fake_get_batch)
+    monkeypatch.setattr(worker.runner, "drive_native_batch", fail_drive_native)
+    monkeypatch.setattr(worker.runner, "submit_response_raw", capture_raw)
+
+    Worker({1: async_ok}, stop_event=stop_event, batch_timeout_ms=10).run()
+
+    assert submitted.is_set()
+    assert raw_items == [(501, 200, b"multi-loop-ok")]
+
+
+def test_premerged_route_exception_context_skips_per_request_merge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Worker.run pre-merges route exception contexts once with zero per-request merges."""
+
+    class _CustomBoom(Exception):
+        pass
+
+    def route_exc_handler(request: Any, _exc: Exception) -> Response:
+        return Response(status=418, body=b"route-teapot", request_id=request.request_id)
+
+    def base_error_handler(request: Any, _exc: Exception) -> Response:
+        return Response(status=503, body=b"base-error", request_id=request.request_id)
+
+    @get("/boom", exception_handlers={_CustomBoom: route_exc_handler})
+    def boom() -> bytes:
+        raise _CustomBoom
+
+    app = Vertebra(route_handlers=[boom])
+    compiled = compile_handler_table(
+        app._handlers,
+        exception_context=ExceptionDispatchContext(error_handler=base_error_handler),
+    )
+    hid = next(iter(compiled))
+    merged_ctx = compiled[hid].exception_context
+    assert merged_ctx is not None
+    assert _CustomBoom in merged_ctx.exception_handlers
+    assert merged_ctx.error_handler is base_error_handler
+
+    orig_merge_route = ExceptionDispatchContext.merge_route
+    dispatch_started = False
+
+    def guarded_merge_route(
+        self: ExceptionDispatchContext,
+        route_ctx: ExceptionDispatchContext | None,
+    ) -> ExceptionDispatchContext:
+        if dispatch_started:
+            msg = "merge_route must not run per request when contexts are pre-merged"
+            raise AssertionError(msg)
+        return orig_merge_route(self, route_ctx)
+
+    def fake_get_batch(_timeout: int) -> list[Request]:
+        nonlocal dispatch_started
+        dispatch_started = True
+        return [
+            Request.from_parts("GET", "/boom", b"", request_id=11, handler_id=hid),
+            Request.from_parts("GET", "/boom", b"", request_id=12, handler_id=hid),
+        ]
+
+    submitted: list[Response] = []
+    monkeypatch.setattr(ExceptionDispatchContext, "merge_route", guarded_merge_route)
+    monkeypatch.setattr(worker.runtime, "get_request_notify_fd", lambda: -1)
+    monkeypatch.setattr(worker.runtime, "resolve_loop_shards", lambda **_kwargs: 2)
+    monkeypatch.setattr(worker.runner, "get_batch", fake_get_batch)
+    monkeypatch.setattr(worker.runner, "submit_response", submitted.append)
+
+    Worker(app, error_handler=base_error_handler, max_batches=1, batch_timeout_ms=10).run()
+
+    assert [(resp.request_id, resp.status, bytes(resp.body)) for resp in submitted] == [
+        (11, 418, b"route-teapot"),
+        (12, 418, b"route-teapot"),
+    ]
+
+
+@pytest.mark.parametrize("use_drive_native", [False, True], ids=["scheduled", "drive-native"])
+async def test_lame_duck_tracks_async_batch_tasks_until_completion(
+    monkeypatch: pytest.MonkeyPatch,
+    use_drive_native: bool,
+) -> None:
+    """Verify LameDuckController keeps in_flight == 1 across yielding async dispatches until completion."""
+    if use_drive_native:
+        init_transport()
+    submitted: list[Any] = []
+    monkeypatch.setattr(worker.runner, "submit_response", submitted.append)
+    monkeypatch.setattr(worker.runner, "submit_response_raw", lambda *args: submitted.append(args))
+
+    loop = asyncio.get_running_loop()
+    pool = EventLoopPool(size=1, inline_single_loop=True)
+    original_loop = pool._loops[0]
+    pool._loops[0] = loop
+    pool._close_on_exit = False
+    original_loop.close()
+    try:
+        gate = asyncio.Event()
+        started = asyncio.Event()
+
+        async def slow_handler() -> bytes:
+            started.set()
+            await gate.wait()
+            return b"done"
+
+        worker_obj = Worker({1: slow_handler})
+        compiled = compile_handler_table({1: slow_handler})
+        req = Request.from_parts("GET", "/slow", b"", request_id=301, handler_id=1)
+        before_tasks = set(asyncio.all_tasks(loop))
+
+        worker_obj._process_batch(
+            [req],
+            compiled_handlers=compiled,
+            mount_runners=[],
+            mount_lookup={},
+            all_sync_native=False,
+            native_only=True,
+            can_use_drive_native=use_drive_native,
+            loop_pool=pool,
+            contexts_premerged=True,
+        )
+
+        assert worker_obj.lame_duck.in_flight == 1
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        assert worker_obj.lame_duck.in_flight == 1
+
+        spawned = [task for task in asyncio.all_tasks(loop) if task not in before_tasks]
+        gate.set()
+        if spawned:
+            await asyncio.wait_for(asyncio.gather(*spawned), timeout=2.0)
+        drained: asyncio.Future[None] = loop.create_future()
+        loop.call_soon(drained.set_result, None)
+        await drained
+        assert worker_obj.lame_duck.in_flight == 0
+    finally:
+        pool.stop()
+
+
+async def test_lame_duck_tracks_cancellation_unstarted_coros_and_contention() -> None:
+    """Verify LameDuckController releases slots on cancellation, unstarted close/drop, and thread contention."""
+    loop = asyncio.get_running_loop()
+    controller = LameDuckController()
+    cancel_gate = asyncio.Event()
+
+    async def _cancellable() -> None:
+        await cancel_gate.wait()
+
+    task = asyncio.create_task(_cancellable())
+    controller.track_task(task)
+    assert controller.in_flight == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    drained: asyncio.Future[None] = loop.create_future()
+    loop.call_soon(drained.set_result, None)
+    await drained
+    assert controller.in_flight == 0
+    controller.release_request(5)
+    assert controller.in_flight == 0
+
+    closed_coro = controller.track_coro(_cancellable())
+    assert controller.in_flight == 1
+    closed_coro.close()
+    assert controller.in_flight == 0
+
+    dropped_coro = controller.track_coro(_cancellable())
+    assert controller.in_flight == 1
+    del dropped_coro
+    gc.collect()
+    assert controller.in_flight == 0
+
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+
+    def _contend() -> None:
+        barrier.wait(timeout=5.0)
+        for _ in range(200):
+            controller.acquire_request(1)
+            controller.release_request(1)
+
+    with ThreadPoolExecutor(max_workers=thread_count) as executor:
+        futures = [executor.submit(_contend) for _ in range(thread_count)]
+        for future in futures:
+            future.result(timeout=10.0)
+    assert controller.in_flight == 0
+
+
+def test_lame_duck_inline_drive_native_batch_uses_unwrapped_coro_and_closes_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inline _drive_tracked_native_batch avoids wrapper coroutines and closes unstarted coroutines on failure."""
+    pool = EventLoopPool(size=1, inline_single_loop=True)
+    try:
+        assert pool.has_active_shard_factory(0) is True
+        worker_obj = Worker({})
+        seen_coros: list[Any] = []
+
+        async def _sample() -> bytes:
+            return b"ok"
+
+        def _fake_drive(items: list[Any], *, loop_obj: Any = None) -> int:
+            _ = loop_obj
+            for item in items:
+                seen_coros.append(item[1])
+                item[1].close()
+            return len(items)
+
+        monkeypatch.setattr(worker.runner, "drive_native_batch", _fake_drive)
+        raw_coro = _sample()
+        worker_obj._drive_tracked_native_batch(pool, [(1, raw_coro, 200, None)])
+        assert seen_coros == [raw_coro]
+        assert worker_obj.lame_duck.in_flight == 0
+
+        def _failing_drive(_items: list[Any], *, loop_obj: Any = None) -> int:
+            _ = loop_obj
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(worker.runner, "drive_native_batch", _failing_drive)
+        err_coro = _sample()
+        with pytest.raises(RuntimeError, match="boom"):
+            worker_obj._drive_tracked_native_batch(pool, [(2, err_coro, 200, None)])
+        assert inspect.getcoroutinestate(err_coro) == inspect.CORO_CLOSED
+        assert worker_obj.lame_duck.in_flight == 0
+    finally:
+        pool.stop()
+
+
+def test_lame_duck_tracked_coroutine_reentrant_close_under_locks() -> None:
+    """_TrackedCoroutine.close() does not deadlock when called while holding controller and shard locks."""
+    controller = LameDuckController()
+    errors: list[BaseException] = []
+
+    async def _noop() -> None:
+        return None
+
+    def _run() -> None:
+        try:
+            tracked = controller.track_coro(_noop())
+            shard = cast("Any", tracked)._shard
+            assert shard is not None
+            with controller._lock, shard.lock:
+                tracked.close()
+            assert controller.in_flight == 0
+
+            tracked_cross = controller.track_coro(_noop())
+            cross_shard = cast("Any", tracked_cross)._shard
+            assert cross_shard is not None
+            other_shard = next(candidate for candidate in controller._shards if candidate is not cross_shard)
+            with controller._lock, cross_shard.lock, other_shard.lock:
+                cross_shard.value -= 1
+                other_shard.value += 1
+                tracked_cross.close()
+            assert controller.in_flight == 0
+        except (AssertionError, LookupError, RuntimeError, StopIteration, TypeError, ValueError) as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert errors == []
+
+
+def test_event_loop_pool_spawn_batch_closes_only_undispatched_and_inline_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """spawn_batch closes failing and later shards while leaving shard 0 open, and closes inline driver on failure."""
+
+    async def _noop() -> None:
+        return None
+
+    pool = EventLoopPool(size=3)
+    coros = [_noop() for _ in range(5)]
+    try:
+        shard0_calls: list[Any] = []
+        shard2_calls: list[Any] = []
+
+        def _fail_shard1(*_args: Any) -> None:
+            raise RuntimeError("shard 1 closed")
+
+        fake_loops = [
+            SimpleNamespace(call_soon_threadsafe=lambda *args: shard0_calls.append(args)),
+            SimpleNamespace(call_soon_threadsafe=_fail_shard1),
+            SimpleNamespace(call_soon_threadsafe=lambda *args: shard2_calls.append(args)),
+        ]
+        with monkeypatch.context() as mp:
+            mp.setattr(pool, "_loops", fake_loops)
+            with pytest.raises(RuntimeError, match="shard 1 closed"):
+                pool.spawn_batch(coros)
+
+        assert len(shard0_calls) == 1
+        assert shard2_calls == []
+        assert inspect.getcoroutinestate(coros[0]) == inspect.CORO_CREATED
+        assert inspect.getcoroutinestate(coros[3]) == inspect.CORO_CREATED
+        assert inspect.getcoroutinestate(coros[1]) == inspect.CORO_CLOSED
+        assert inspect.getcoroutinestate(coros[2]) == inspect.CORO_CLOSED
+        assert inspect.getcoroutinestate(coros[4]) == inspect.CORO_CLOSED
+    finally:
+        for coro in coros:
+            coro.close()
+        pool.stop()
+
+    inline_pool = EventLoopPool(size=1, inline_single_loop=True)
+    items = [_noop(), _noop()]
+    captured_drivers: list[Any] = []
+    try:
+
+        def _fail_create_task(coro: Any, **_kwargs: Any) -> Any:
+            captured_drivers.append(coro)
+            raise RuntimeError("create_task boom")
+
+        fake_inline = SimpleNamespace(is_running=lambda: False, create_task=_fail_create_task)
+        with monkeypatch.context() as mp:
+            mp.setattr(inline_pool, "_loops", [fake_inline])
+            with pytest.raises(RuntimeError, match="create_task boom"):
+                inline_pool.spawn_batch(items)
+
+        assert len(captured_drivers) == 1
+        assert inspect.getcoroutinestate(captured_drivers[0]) == inspect.CORO_CLOSED
+        assert all(inspect.getcoroutinestate(item) == inspect.CORO_CLOSED for item in items)
+    finally:
+        for coro in (*captured_drivers, *items):
+            coro.close()
+        inline_pool.stop()
+
+
+def test_worker_gc_freeze_refcount(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Worker startup freezes GC once on 0->1 and unfreezes only when the last worker exits."""
+    events: list[str] = []
+    fake_gc = SimpleNamespace(
+        collect=lambda: events.append("collect"),
+        freeze=lambda: events.append("freeze"),
+        unfreeze=lambda: events.append("unfreeze"),
+    )
+    monkeypatch.setattr(worker_runner_module, "gc", fake_gc)
+    monkeypatch.setattr(worker_runner_module, "_GC_FREEZE_WORKERS", 0)
+
+    worker_runner_module._release_gc_freeze()
+    assert events == []
+
+    worker_runner_module._acquire_gc_freeze()
+    worker_runner_module._acquire_gc_freeze()
+    assert events == ["collect", "freeze"]
+
+    worker_runner_module._release_gc_freeze()
+    assert events == ["collect", "freeze"]
+
+    worker_runner_module._release_gc_freeze()
+    assert events == ["collect", "freeze", "unfreeze"]

@@ -51,8 +51,7 @@ from vertebra.server.protocols.detect import InterfaceMode, detect_interface
 from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
 from vertebra.server.protocols.rsgi.websocket import RsgiWebSocketApp
 from vertebra.server.responses import PendingStream, _coerce_middleware_response
-from vertebra.server.worker.lifespan import _enter_shared_lifespan
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, import_module
 
 if TYPE_CHECKING:
     from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
@@ -713,6 +712,7 @@ def enter_mount_lifespans(
     Raises:
         WorkerStartupError: A child lifespan failed; ``prefix`` is its joined prefix.
     """
+    enter_shared_lifespan = import_module("vertebra.server.worker.lifespan")._enter_shared_lifespan
     loop = lifespan_loop(worker, runtime)
     for prefix, target, protocol in runtime.mount_tree[parent_key]:
         if protocol not in {"vertebra", "asgi"}:
@@ -721,7 +721,7 @@ def enter_mount_lifespans(
         if protocol == "vertebra":
             target._activate_discovery(joined_prefix, ancestors=ancestors)
         try:
-            state = runtime.lifespan_stack.enter_context(_enter_shared_lifespan(target, loop=loop))
+            state = runtime.lifespan_stack.enter_context(enter_shared_lifespan(target, loop=loop))
         except Exception as exc:
             raise WorkerStartupError(joined_prefix, "lifespan") from exc
         if lifespan_states is not None:

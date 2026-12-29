@@ -36,7 +36,7 @@ sources:
   resource: repo:src/py/vertebra/server/worker/runner.py::Worker._process_native_batch
   title: Worker native batch loop and exception context wiring
 - id: vtb-dispatch-tests
-  resource: repo:src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py
+  resource: repo:src/py/tests/unit/server/test_dispatch.py
   title: Guard binding and dispatch exception handling tests
 - id: vtb-http-tls
   resource: repo:src/rs/vertebra-http/src/tls.rs
@@ -162,7 +162,7 @@ sources:
 [^vtb-guards]: `src/py/vertebra/server/dispatch/guards.py::_GuardPlan` — Precompiled guard plans and security context resolution.
 [^vtb-responses]: `src/py/vertebra/server/responses/coercion.py::_await_async_item` — Async response completion and `before_send` predicate.
 [^vtb-worker]: `src/py/vertebra/server/worker/runner.py::Worker._process_native_batch` — Worker native batch loop and exception context wiring.
-[^vtb-dispatch-tests]: `src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py` — Guard binding and dispatch exception handling tests.
+[^vtb-dispatch-tests]: `src/py/tests/unit/server/test_dispatch.py` — Guard binding and dispatch exception handling tests.
 [^vtb-http-tls]: `src/rs/vertebra-http/src/tls.rs` — RFC 7239 `Forwarded` parsing and `CompiledProxyHeaders.identity_trusted` isolation.
 [^vtb-http-config]: `src/rs/vertebra-http/src/config/mod.rs` — `CompiledAllowedHosts` optional port matching and proxy header configuration.
 [^vtb-http-access-log]: `src/rs/vertebra-http/src/access_log.rs` — Default `obfuscate_cookies` set including `vtb_csrf`, `__host-vtb-session-binding`, and `inertia_flash`.

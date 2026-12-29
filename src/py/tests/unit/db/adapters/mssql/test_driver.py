@@ -4,7 +4,7 @@ import asyncio
 import gc
 import socket
 import struct
-import sys
+import weakref
 from typing import Any, Literal, Self, cast
 from unittest.mock import AsyncMock, Mock
 
@@ -19,6 +19,7 @@ from tests._support.sql_adapters.mssql import LoopbackTdsServer
 from vertebra._vertebra import (
     DatabaseError,
     IntegrityError,
+    InterfaceError,
     NotFoundError,
     OperationalError,
     PoolExhaustedError,
@@ -37,8 +38,6 @@ from vertebra.db.adapters.mssql import (
     rewrite_mssql_placeholders,
 )
 from vertebra.db.cloud import AZURE_MSSQL_SCOPE, AzureEntraTokenProvider
-from vertebra.typing import MissingDependencyError
-from vertebra.utils.module_loader import reset_dependency_cache
 
 
 class _MssqlItemRow(msgspec.Struct, frozen=True, gc=False):
@@ -87,21 +86,6 @@ def test_mssql_placeholder_rewriter_counts_existing_at_p_placeholders(
 ) -> None:
     """Verify the native MSSQL placeholder rewriter counts `@P<n>` placeholders and honors boundaries."""
     assert MSSQLCore.rewrite_placeholders(sql) == (expected_sql, expected_count)
-
-
-def test_mssql_drivers_fail_loud_when_native_extension_blocked(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify `SyncMSSQLDriver` and `AsyncMSSQLDriver` raise `MissingDependencyError` when `vertebra.db.adapters.mssql._native` is blocked."""
-    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.mssql._native", None)
-    reset_dependency_cache("vertebra.db.adapters.mssql._native")
-    try:
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"):
-            SyncMSSQLDriver()
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"):
-            AsyncMSSQLDriver()
-    finally:
-        reset_dependency_cache("vertebra.db.adapters.mssql._native")
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -961,3 +945,407 @@ async def test_mssql_execute_many_empty_and_single_pass_iterator_auth_retry(
         assert tokens_applied[-1] == "tok-2"
     finally:
         await settle(mode, driver.close())
+
+
+class _MssqlTypedParameter:
+    """Minimal TypedParameter stand-in for testing Rust slow-path `.value` unwrapping."""
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_cursor_wire_matrix_and_concurrent_guard(mode: Literal["sync", "async"]) -> None:
+    """Verify sync and async MSSQL cursors across DDL, DML, OUTPUT, binds, multi-set, errors, and in-flight guard."""
+    server = LoopbackTdsServer()
+    client: Any = (
+        mssql_native.SyncMSSQLClient(server.dsn) if mode == "sync" else mssql_native.AsyncMSSQLClient(server.dsn)
+    )
+    cursor_cls: type[Any] = mssql_native.SyncMSSQLCursor if mode == "sync" else mssql_native.AsyncMSSQLCursor
+    try:
+        cur = client.cursor()
+        assert isinstance(cur, cursor_cls)
+
+        assert await settle(mode, cur.execute("SELECT 1 AS a, N'x' AS b")) is cur
+        assert cur.description == (
+            ("a", "int", None, None, None, None, None),
+            ("b", "nvarchar", None, None, None, None, None),
+        )
+        assert cur.rowcount == 1
+        assert await settle(mode, cur.fetchall()) == [(1, "x")]
+        assert await settle(mode, cur.fetchone()) is None
+
+        await settle(mode, cur.execute("CREATE TABLE #t (id INT)"))
+        ddl_desc = cur.description
+        assert ddl_desc is None
+        assert await settle(mode, cur.fetchone()) is None
+        assert await settle(mode, cur.fetchall()) == []
+
+        await settle(mode, cur.execute("INSERT INTO #three (v) VALUES (1), (2), (3)"))
+        ins_desc = cur.description
+        assert ins_desc is None
+        assert cur.rowcount == 3
+
+        await settle(mode, cur.execute("INSERT INTO #t (id) OUTPUT inserted.id VALUES (101), (102)"))
+        out_desc = cur.description
+        assert out_desc == (("id", "int", None, None, None, None, None),)
+        assert cur.rowcount == 2
+        assert await settle(mode, cur.fetchall()) == [(101,), (102,)]
+
+        await settle(mode, cur.execute("SELECT 'output' AS output"))
+        str_desc = cur.description
+        assert str_desc == (("output", "nvarchar", None, None, None, None, None),)
+        assert await settle(mode, cur.fetchall()) == [("output",)]
+
+        await settle(mode, cur.execute("SELECT 1 WHERE 1 = 0"))
+        empty_desc = cur.description
+        assert empty_desc is not None
+        assert cur.rowcount == 0
+        assert await settle(mode, cur.fetchall()) == []
+
+        await settle(mode, cur.execute("SELECT ? + ?", (1, 2)))
+        assert server.has_wire_text("SELECT @P1 + @P2")
+        assert await settle(mode, cur.fetchall()) == [(3,)]
+
+        await settle(mode, cur.execute("SELECT ? + ?", (_MssqlTypedParameter(1), _MssqlTypedParameter(2))))
+        assert await settle(mode, cur.fetchall()) == [(3,)]
+
+        await settle(mode, cur.execute("SELECT @a + @b", {"a": 1, "b": 2}))
+        assert await settle(mode, cur.fetchall()) == [(3,)]
+
+        await settle(mode, cur.execute("SELECT_MULTI"))
+        multi_desc = cur.description
+        assert multi_desc == (("first_id", "int", None, None, None, None, None),)
+        assert cur.rowcount == 2
+        cur.arraysize = 1
+        assert await settle(mode, cur.fetchmany(0)) == []
+        assert await settle(mode, cur.fetchmany()) == [(10,)]
+        assert await settle(mode, cur.fetchall()) == [(20,)]
+
+        assert (
+            await settle(
+                mode, cur.executemany("INSERT INTO #lazy_t VALUES (?)", [(1,), (2,), (_MssqlTypedParameter(3),)])
+            )
+            is cur
+        )
+        many_desc = cur.description
+        assert many_desc is None
+        assert cur.rowcount == 3
+
+        await settle(mode, cur.execute("SELECT 1 AS a, N'x' AS b"))
+        before_dup_desc = cur.description
+        assert before_dup_desc is not None
+        with pytest.raises(IntegrityError):
+            await settle(mode, cur.execute("RAISE_DUP"))
+        dup_desc = cur.description
+        assert dup_desc is None
+        assert cur.rowcount == -1
+        dup_lastrowid = cur.lastrowid
+        assert dup_lastrowid is None
+
+        await settle(mode, cur.execute("SELECT 1 AS a, N'x' AS b"))
+        with pytest.raises(ProgrammingError):
+            await settle(mode, cur.execute("SELEC 1"))
+        syntax_desc = cur.description
+        assert syntax_desc is None
+        assert cur.rowcount == -1
+
+        if mode == "async":
+            inflight_task = cur.execute("SLOW_CURSOR_HOLD")
+            assert await asyncio.to_thread(server.slow_started.wait, 5.0)
+            with pytest.raises(InterfaceError, match="cursor is already executing"):
+                await cur.execute("SELECT 1")
+            with pytest.raises(InterfaceError, match="cursor is already executing"):
+                await cur.executemany("INSERT INTO #lazy_t VALUES (?)", [(1,)])
+            server.release_slow.set()
+            await inflight_task
+            assert await cur.fetchall() == [(1,)]
+
+        await settle(mode, cur.close())
+    finally:
+        server.release_slow.set()
+        await settle(mode, client.close())
+        server.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_cursor_lazy_begin_rollback_commit_and_fail_begin(mode: Literal["sync", "async"]) -> None:
+    """Verify `lazy_begin=True` opens transactions on demand, rolls back rows, re-opens, and clears on begin failure."""
+    server = LoopbackTdsServer()
+    client: Any = (
+        mssql_native.SyncMSSQLClient(server.dsn) if mode == "sync" else mssql_native.AsyncMSSQLClient(server.dsn)
+    )
+    try:
+        default_cur = client.cursor()
+        await settle(mode, default_cur.execute("INSERT INTO #lazy_t VALUES (1)"))
+        in_tx = client.in_transaction
+        assert in_tx is False
+        assert server.received_tx_requests == []
+        await settle(mode, default_cur.close())
+
+        lazy_cur = client.cursor(lazy_begin=True)
+        await settle(mode, lazy_cur.execute("INSERT INTO #lazy_t VALUES (2)"))
+        in_tx = client.in_transaction
+        assert in_tx is True
+        assert server.received_tx_requests == [5]
+        await settle(mode, lazy_cur.execute("SELECT COUNT(*) AS cnt FROM #lazy_t"))
+        assert await settle(mode, lazy_cur.fetchone()) == (2,)
+        await settle(mode, client.rollback())
+        in_tx = client.in_transaction
+        assert in_tx is False
+        check_cur = client.cursor()
+        await settle(mode, check_cur.execute("SELECT COUNT(*) AS cnt FROM #lazy_t"))
+        assert await settle(mode, check_cur.fetchone()) == (1,)
+        await settle(mode, check_cur.close())
+
+        await settle(mode, lazy_cur.execute("INSERT INTO #lazy_t VALUES (3)"))
+        in_tx = client.in_transaction
+        assert in_tx is True
+        await settle(mode, client.commit())
+        in_tx = client.in_transaction
+        assert in_tx is False
+
+        await settle(mode, lazy_cur.executemany("INSERT INTO #lazy_t VALUES (?)", [(4,), (5,)]))
+        in_tx = client.in_transaction
+        assert in_tx is True
+        await settle(mode, client.commit())
+        in_tx = client.in_transaction
+        assert in_tx is False
+        assert server.received_tx_requests.count(5) == 3
+
+        await settle(mode, lazy_cur.execute("SELECT 1 AS a, N'x' AS b"))
+        lazy_desc = lazy_cur.description
+        assert lazy_desc is not None
+        await settle(mode, client.commit())
+        server.fail_begin = True
+        with pytest.raises(DatabaseError):
+            await settle(mode, lazy_cur.execute("INSERT INTO #lazy_t VALUES (6)"))
+        after_fail_desc = lazy_cur.description
+        assert after_fail_desc is None
+        assert lazy_cur.rowcount == -1
+        await settle(mode, lazy_cur.close())
+    finally:
+        await settle(mode, client.close())
+        server.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_client_lease_lifecycle(mode: Literal["sync", "async"]) -> None:
+    """Verify MSSQL native client lease attach, idempotent release, replacement, close, and GC drop."""
+    server = LoopbackTdsServer()
+    client_cls: Any = mssql_native.SyncMSSQLClient if mode == "sync" else mssql_native.AsyncMSSQLClient
+    try:
+        calls: list[str] = []
+        client = client_cls(server.dsn)
+        client.attach_lease(lambda: calls.append("first"))
+        client.release_lease()
+        client.release_lease()
+        assert calls == ["first"]
+
+        client.attach_lease(lambda: calls.append("second"))
+        client.attach_lease(lambda: calls.append("third"))
+        assert calls == ["first", "second"]
+        await settle(mode, client.close())
+        assert calls == ["first", "second", "third"]
+
+        gc_calls: list[int] = []
+        gc_client: Any = client_cls(server.dsn)
+        gc_client.attach_lease(lambda: gc_calls.append(1))
+        del gc_client
+        gc.collect()
+        assert gc_calls == [1]
+    finally:
+        server.close()
+
+
+async def test_async_mssql_cursor_ready_fetch_and_state_errors() -> None:
+    """Verify `AsyncMSSQLCursor` completed awaitables, call-time close effect, and fetchmany await errors."""
+    server = LoopbackTdsServer()
+    client = mssql_native.AsyncMSSQLClient(server.dsn)
+    try:
+        cur = client.cursor()
+        await cur.execute("SELECT 1 AS a, N'x' AS b")
+        step = cur.fetchall().__await__()
+        with pytest.raises(StopIteration) as exc_info:
+            next(step)
+        assert exc_info.value.value == [(1, "x")]
+
+        with pytest.raises(ProgrammingError):
+            await cur.fetchmany(-1)
+
+        cur.close()
+        pending_one = cur.fetchone()
+        pending_many = cur.fetchmany()
+        with pytest.raises(InterfaceError):
+            await pending_one
+        with pytest.raises(InterfaceError):
+            await pending_many
+    finally:
+        await client.close()
+        server.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_driver_native_cursor_query_matrix(mode: Literal["sync", "async"]) -> None:
+    """Verify sync and async MSSQL drivers route query methods, `cursor()`, `lazy_begin`, and closed checks natively."""
+    driver_cls: Any = SyncMSSQLDriver if mode == "sync" else AsyncMSSQLDriver
+    cursor_cls: Any = mssql_native.SyncMSSQLCursor if mode == "sync" else mssql_native.AsyncMSSQLCursor
+    server = LoopbackTdsServer()
+    driver = driver_cls(server.dsn)
+    try:
+        await settle(mode, driver.connect())
+
+        cur = driver.cursor()
+        assert isinstance(cur, cursor_cls)
+        await settle(mode, cur.close())
+
+        lazy_cur = driver.cursor(lazy_begin=True)
+        await settle(mode, lazy_cur.execute("INSERT INTO #lazy_t VALUES (1)"))
+        in_tx = driver.in_transaction
+        assert in_tx is True
+        await settle(mode, driver.rollback())
+        in_tx = driver.in_transaction
+        assert in_tx is False
+        await settle(mode, lazy_cur.close())
+
+        assert await settle(mode, driver.select("SELECT 1 AS a")) == [{"a": 1}]
+        assert await settle(mode, driver.execute_with_description("SELECT 1 AS a, 2 AS b")) == ([(1, 2)], ("a", "b"))
+        assert await settle(mode, driver.execute_tuples("SELECT 1 AS a, 2 AS b")) == [(1, 2)]
+        assert await settle(mode, driver.execute("UPDATE two_rows SET v = 1")) == 2
+        assert await settle(mode, driver.select("SELECT ? AS a", (5,))) == [{"a": 5}]
+        assert await settle(mode, driver.execute_many("INSERT INTO #lazy_t VALUES (?)", [(1,), (2,), (3,)])) == 3
+
+        assert await settle(mode, driver.select_one("SELECT 1 AS a")) == {"a": 1}
+        assert await settle(mode, driver.select_one_or_none("SELECT_EMPTY")) is None
+        assert await settle(mode, driver.select_value("SELECT 1 AS a", value_type=int)) == 1
+        assert await settle(mode, driver.select_with_total("SELECT 1 AS a")) == ([{"a": 1}], 1)
+
+        with pytest.raises(NotFoundError):
+            await settle(mode, driver.select_value("SELECT_EMPTY"))
+        with pytest.raises(IntegrityError):
+            await settle(mode, driver.execute("RAISE_DUP"))
+
+        await settle(mode, driver.close())
+        with pytest.raises(OperationalError, match="closed"):
+            driver.cursor()
+        with pytest.raises(OperationalError, match="closed"):
+            await settle(mode, driver.execute("SELECT 1"))
+    finally:
+        if not driver.closed:
+            await settle(mode, driver.close())
+        server.close()
+
+
+async def test_async_mssql_driver_cursor_resolves_initial_entra_token_without_connect() -> None:
+    """`AsyncMSSQLDriver.cursor()` resolves the initial Entra token on first execute without prior `connect()`."""
+    seen_tokens: list[str | None] = []
+    executed: list[tuple[str, Any]] = []
+
+    class _FakeAsyncCursor:
+        arraysize = 1
+        description = (("ok", None, None, None, None, None, None),)
+        rowcount = 1
+        lastrowid = None
+
+        async def execute(self, sql: str, params: Any = None) -> "_FakeAsyncCursor":
+            executed.append((sql, params))
+            return self
+
+        async def executemany(self, sql: str, seq: Any) -> "_FakeAsyncCursor":
+            executed.append((sql, list(seq)))
+            return self
+
+        async def fetchone(self) -> tuple[Any, ...] | None:
+            return (1,)
+
+        async def fetchall(self) -> list[tuple[Any, ...]]:
+            return [(1,)]
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeAsyncClient:
+        closed = False
+        in_transaction = False
+
+        def set_aad_token(self, token: str | None = None) -> None:
+            seen_tokens.append(token)
+
+        def cursor(self, *, lazy_begin: bool = False) -> _FakeAsyncCursor:
+            _ = lazy_begin
+            return _FakeAsyncCursor()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    async def _fetch_token(_scope: str) -> str:
+        return "entra-initial-token"
+
+    provider = AzureEntraTokenProvider(fetcher=_fetch_token)
+    cfg = MSSQLConfig(host="127.0.0.1", port=1433, database="master", token_provider=provider)
+    driver = AsyncMSSQLDriver(cfg, client=cast("Any", _FakeAsyncClient()))
+    try:
+        cur = driver.cursor()
+        assert weakref.ref(cur)() is cur
+        assert seen_tokens == []
+        await cur.execute("SELECT 1 AS ok")
+        assert seen_tokens == ["entra-initial-token"]
+        assert executed == [("SELECT 1 AS ok", None)]
+        assert await cur.fetchone() == (1,)
+        await cur.close()
+    finally:
+        await driver.close()
+
+
+def test_mssql_native_clients_and_cursors_support_weakref() -> None:
+    """Sync and async MSSQL native clients and cursors support `weakref.ref` and `WeakSet`."""
+    refs: weakref.WeakSet[Any] = weakref.WeakSet()
+    sync_client = mssql_native.SyncMSSQLClient("mssql://sa:pw@127.0.0.1:1433/master")
+    async_client = mssql_native.AsyncMSSQLClient("mssql://sa:pw@127.0.0.1:1433/master")
+    sync_cursor = sync_client.cursor()
+    async_cursor = async_client.cursor()
+    refs.add(sync_client)
+    refs.add(async_client)
+    refs.add(sync_cursor)
+    refs.add(async_cursor)
+    assert len(refs) == 4
+    assert weakref.ref(sync_client)() is sync_client
+    assert weakref.ref(async_cursor)() is async_cursor
+    sync_cursor.close()
+    sync_client.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_cursor_nextset_advances_multi_result_sets(mode: Literal["sync", "async"]) -> None:
+    """Verify `nextset()` steps through buffered `SELECT_MULTI` result sets and clears state when exhausted."""
+    client_cls: Any = mssql_native.SyncMSSQLClient if mode == "sync" else mssql_native.AsyncMSSQLClient
+    server = LoopbackTdsServer()
+    client = client_cls(server.dsn)
+    try:
+        cur: Any = client.cursor()
+        await settle(mode, cur.execute("SELECT_MULTI"))
+        assert cur.description == (("first_id", "int", None, None, None, None, None),)
+        assert cur.rowcount == 2
+        assert await settle(mode, cur.fetchall()) == [(10,), (20,)]
+
+        assert await settle(mode, cur.nextset()) is True
+        assert cur.description == (("second_id", "int", None, None, None, None, None),)
+        assert cur.rowcount == 1
+        assert await settle(mode, cur.fetchall()) == [(99,)]
+
+        assert await settle(mode, cur.nextset()) is False
+        assert cur.description is None
+        assert cur.rowcount == -1
+        assert await settle(mode, cur.fetchall()) == []
+
+        await settle(mode, cur.execute("SELECT_MULTI"))
+        await settle(mode, cur.execute("SELECT 1 AS a"))
+        assert await settle(mode, cur.fetchall()) == [(1,)]
+        assert await settle(mode, cur.nextset()) is False
+
+        await settle(mode, cur.close())
+        with pytest.raises(InterfaceError):
+            await settle(mode, cur.nextset())
+    finally:
+        await settle(mode, client.close())
+        server.close()

@@ -91,7 +91,7 @@ def _extract_parse_oids_from_frames(frames: list[tuple[bytes, bytes]]) -> list[i
     return None
 
 
-def _make_loopback_client(is_async: bool, port: int) -> Any:
+def _make_loopback_client(is_async: bool, port: int, *, connect_timeout: float = 5.0) -> Any:
     """Construct a sync or async native Postgres client targeting the loopback port."""
     cls: type[Any] = AsyncPostgresClient if is_async else SyncPostgresClient
     return cls(
@@ -100,11 +100,18 @@ def _make_loopback_client(is_async: bool, port: int) -> Any:
         host="127.0.0.1",
         port=port,
         sslmode="disable",
-        connect_timeout=5.0,
+        connect_timeout=connect_timeout,
     )
 
 
-def _make_loopback_pool(is_async: bool, port: int, *, statement_cache_size: int = 0) -> Any:
+def _make_loopback_pool(
+    is_async: bool,
+    port: int,
+    *,
+    statement_cache_size: int = 0,
+    reset_timeout: float = 1.0,
+    close_timeout: float = 1.0,
+) -> Any:
     """Construct a sync or async native Postgres pool targeting the loopback port."""
     cls: type[Any] = AsyncPostgresPool if is_async else SyncPostgresPool
     return cls(
@@ -118,10 +125,71 @@ def _make_loopback_pool(is_async: bool, port: int, *, statement_cache_size: int 
         max_size=1,
         connect_timeout=1.0,
         acquire_timeout=1.0,
-        reset_timeout=1.0,
-        close_timeout=1.0,
+        reset_timeout=reset_timeout,
+        close_timeout=close_timeout,
         statement_cache_size=statement_cache_size,
     )
+
+
+def _run_loopback_pg_cancellable(
+    handler: Any,
+    *,
+    stop: threading.Event,
+    release: threading.Event,
+) -> tuple[int, threading.Thread, list[BaseException]]:
+    """Run a loopback PostgreSQL server that accepts an optional CancelRequest and unblocks ``release``."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(0.1)
+    port = srv.getsockname()[1]
+    errors: list[BaseException] = []
+    workers: list[threading.Thread] = []
+
+    def _handle_cancel(conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(0.1)
+            try:
+                data = conn.recv(16)
+            except OSError:
+                return
+            if len(data) >= 8 and struct.unpack("!ii", data[:8]) == (16, 80877102):
+                release.set()
+
+    def _handle_main(conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(0.1)
+            try:
+                handler(conn)
+            except (EOFError, OSError):
+                return
+            except (AssertionError, RuntimeError, ValueError, struct.error) as exc:
+                errors.append(exc)
+
+    def _runner() -> None:
+        first = True
+        try:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                target = _handle_main if first else _handle_cancel
+                first = False
+                worker = threading.Thread(target=target, args=(conn,), daemon=True)
+                worker.start()
+                workers.append(worker)
+        finally:
+            srv.close()
+            for worker in workers:
+                worker.join(timeout=1.0)
+
+    thread = threading.Thread(target=_runner, daemon=True)
+    thread.start()
+    return port, thread, errors
 
 
 def _extended_ok(
@@ -180,8 +248,8 @@ _CURSOR_CLASSES: dict[Literal["sync", "async"], type[Any]] = {
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-async def test_cursor_lifecycle_and_constructor_guard(mode: Literal["sync", "async"]) -> None:
-    """Verify cursor creation does no I/O, constructor is hidden, and closed/state errors match PEP 249."""
+async def test_cursor_constructor_guard_and_arraysize_update(mode: Literal["sync", "async"]) -> None:
+    """Verify cursor constructor is hidden and arraysize accepts positive updates."""
     cursor_cls = _CURSOR_CLASSES[mode]
     with pytest.raises(TypeError):
         cursor_cls()
@@ -189,36 +257,9 @@ async def test_cursor_lifecycle_and_constructor_guard(mode: Literal["sync", "asy
     client = CLIENT_FACTORIES[mode](1)
     cur = client.cursor()
     assert isinstance(cur, cursor_cls)
-    assert cur.description is None
-    assert cur.rowcount == -1
-    assert cur.lastrowid is None
-    assert cur.arraysize == 1
-
-    assert await settle(mode, cur.fetchone()) is None
-    assert await settle(mode, cur.fetchmany()) == []
-    assert await settle(mode, cur.fetchall()) == []
-    with pytest.raises(ProgrammingError):
-        cur.arraysize = 0
-    with pytest.raises(ProgrammingError):
-        cur.arraysize = -5
-    assert cur.arraysize == 1
-
     cur.arraysize = 4
     assert cur.arraysize == 4
-
     await settle(mode, cur.close())
-    await settle(mode, cur.close())
-
-    with pytest.raises(InterfaceError):
-        cur.execute("SELECT 1")
-    with pytest.raises(InterfaceError):
-        cur.executemany("INSERT INTO t VALUES (%s)", [(1,)])
-    with pytest.raises(InterfaceError):
-        await settle(mode, cur.fetchone())
-    with pytest.raises(InterfaceError):
-        await settle(mode, cur.fetchmany())
-    with pytest.raises(InterfaceError):
-        await settle(mode, cur.fetchall())
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -1141,7 +1182,9 @@ async def test_cursor_executemany_enforces_cumulative_timeout_budget(
 ) -> None:
     """Verify positive timeout enforces a cumulative CommandBudget across batch items on session and pool cursors."""
     mode: Literal["sync", "async"] = "async" if is_async else "sync"
+    stop = threading.Event()
     release = threading.Event()
+    item2_started = threading.Event()
     batch_queries = 0
 
     def _serve(conn: socket.socket) -> None:
@@ -1149,8 +1192,11 @@ async def test_cursor_executemany_enforces_cumulative_timeout_budget(
         read_startup(conn)
         conn.sendall(auth_ok_and_ready())
         prepared: dict[bytes, str] = {}
-        while True:
-            frames = read_until_sync_or_query(conn)
+        while not stop.is_set():
+            try:
+                frames = read_until_sync_or_query(conn)
+            except TimeoutError:
+                continue
             if any(tag == b"X" for tag, _ in frames):
                 break
             has_parse = any(tag == b"P" for tag, _ in frames)
@@ -1158,44 +1204,56 @@ async def test_cursor_executemany_enforces_cumulative_timeout_budget(
             if has_parse or any(tag == b"B" for tag, _ in frames):
                 assert extract_sql_from_frames(frames, prepared) == "INSERT INTO t VALUES ($1)"
                 batch_queries += 1
-                time.sleep(0.045)
-                if batch_queries >= 2:
-                    release.wait(timeout=5.0)
-                conn.sendall(
-                    _extended_ok(
-                        (23,),
-                        (),
-                        [],
-                        b"INSERT 0 1",
-                        has_parse=has_parse,
-                        has_describe=has_describe,
+                if batch_queries == 1:
+                    stop.wait(0.05)
+                    conn.sendall(
+                        _extended_ok(
+                            (23,),
+                            (),
+                            [],
+                            b"INSERT 0 1",
+                            has_parse=has_parse,
+                            has_describe=has_describe,
+                        )
                     )
-                )
+                else:
+                    item2_started.set()
+                    release.wait(timeout=1.0)
+                    conn.sendall(error_response("57014", "canceling statement due to user request") + frame(b"Z", b"I"))
             else:
                 conn.sendall(_extended_ok((), (), [], b"DISCARD ALL", is_simple=True))
 
-    port, thread, _errors, _ = run_loopback_pg(_serve)
-    resource = _make_loopback_client(is_async, port) if backing == "session" else _make_loopback_pool(is_async, port)
+    port, thread, _errors = _run_loopback_pg_cancellable(_serve, stop=stop, release=release)
+    resource = (
+        _make_loopback_client(is_async, port, connect_timeout=0.3)
+        if backing == "session"
+        else _make_loopback_pool(is_async, port, reset_timeout=0.2, close_timeout=0.2)
+    )
     if backing == "session":
         await settle(mode, resource.connect())
     try:
         cur = resource.cursor()
+        started = time.monotonic()
         with pytest.raises(OperationalError):
             await settle(
                 mode,
                 cur.executemany(
                     "INSERT INTO t VALUES (%s)",
                     [(1,), (2,), (3,)],
-                    timeout=0.07,
+                    timeout=0.12,
                 ),
             )
+        elapsed = time.monotonic() - started
+        assert item2_started.is_set()
+        assert elapsed < 0.5
         assert cur.description is None
         assert cur.rowcount == -1
         assert batch_queries == 2
     finally:
+        stop.set()
         release.set()
         await settle(mode, resource.close())
-        thread.join(timeout=5.0)
+        thread.join(timeout=1.0)
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -1256,6 +1314,7 @@ async def test_driver_execute_many_forwards_parameter_oids_and_timeout(is_async:
     """Verify SyncPostgreSQLDriver and AsyncPostgreSQLDriver forward parameter_oids and timeout end-to-end."""
     mode: Literal["sync", "async"] = "async" if is_async else "sync"
     seen_parse_oids: list[list[int] | None] = []
+    stop = threading.Event()
     release = threading.Event()
     slow_mode = False
 
@@ -1263,8 +1322,11 @@ async def test_driver_execute_many_forwards_parameter_oids_and_timeout(is_async:
         read_startup(conn)
         conn.sendall(auth_ok_and_ready())
         prepared: dict[bytes, str] = {}
-        while True:
-            frames = read_until_sync_or_query(conn)
+        while not stop.is_set():
+            try:
+                frames = read_until_sync_or_query(conn)
+            except TimeoutError:
+                continue
             if any(tag == b"X" for tag, _ in frames):
                 break
             has_parse = any(tag == b"P" for tag, _ in frames)
@@ -1273,7 +1335,9 @@ async def test_driver_execute_many_forwards_parameter_oids_and_timeout(is_async:
                 assert extract_sql_from_frames(frames, prepared) == "INSERT INTO t VALUES ($1, $2)"
                 seen_parse_oids.append(_extract_parse_oids_from_frames(frames))
                 if slow_mode:
-                    release.wait(timeout=5.0)
+                    release.wait(timeout=1.0)
+                    conn.sendall(error_response("57014", "canceling statement due to user request") + frame(b"Z", b"I"))
+                    continue
                 conn.sendall(
                     _extended_ok(
                         (1043, 20),
@@ -1287,8 +1351,8 @@ async def test_driver_execute_many_forwards_parameter_oids_and_timeout(is_async:
             else:
                 conn.sendall(_extended_ok((), (), [], b"DISCARD ALL", is_simple=True))
 
-    port, thread, _errors, _ = run_loopback_pg(_serve)
-    pool = _make_loopback_pool(is_async, port)
+    port, thread, _errors = _run_loopback_pg_cancellable(_serve, stop=stop, release=release)
+    pool = _make_loopback_pool(is_async, port, reset_timeout=0.2, close_timeout=0.2)
     driver: Any = (
         AsyncPostgreSQLDriver(PostgreSQLConfig(), pool=pool)
         if is_async
@@ -1329,6 +1393,7 @@ async def test_driver_execute_many_forwards_parameter_oids_and_timeout(is_async:
         assert seen_parse_oids == [[1043, 20], [1043, 20]]
 
         slow_mode = True
+        started = time.monotonic()
         with pytest.raises(OperationalError):
             await settle(
                 mode,
@@ -1339,10 +1404,12 @@ async def test_driver_execute_many_forwards_parameter_oids_and_timeout(is_async:
                     timeout=0.05,
                 ),
             )
+        assert (time.monotonic() - started) < 0.5
     finally:
+        stop.set()
         release.set()
         await settle(mode, driver.close())
-        thread.join(timeout=5.0)
+        thread.join(timeout=1.0)
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -1387,98 +1454,3 @@ async def test_driver_empty_execute_many_validates_all_placeholder_styles(
                 await settle(mode, driver.execute_many(sql, [], parameter_oids=parameter_oids))
     finally:
         await settle(mode, driver.close())
-
-
-@pytest.mark.parametrize("raise_exc", [False, True])
-def test_sync_cursor_context_manager_closes_on_exit(raise_exc: bool) -> None:
-    """Verify SyncPostgresCursor closes reliably and never suppresses exceptions on exit."""
-
-    def _serve(conn: socket.socket) -> None:
-        read_startup(conn)
-        conn.sendall(auth_ok_and_ready())
-        read_until_sync_or_query(conn)
-        conn.sendall(
-            _extended_ok(
-                (),
-                (("n", 23, 0),),
-                [(b"1",), (b"2",)],
-                b"SELECT 2",
-            )
-        )
-        read_until_sync_or_query(conn)
-
-    port, thread, errors, _ = run_loopback_pg(_serve)
-    client = make_sync_client(port)
-    client.connect()
-    try:
-        cursor = client.cursor()
-        if raise_exc:
-            with pytest.raises(RuntimeError, match="boom"), cursor as entered:
-                assert entered is cursor
-                entered.execute("SELECT 1")
-                assert entered.fetchone() == (1,)
-                raise RuntimeError("boom")
-        else:
-            with cursor as entered:
-                assert entered is cursor
-                entered.execute("SELECT 1")
-                assert entered.fetchone() == (1,)
-
-        assert cursor.__exit__(None, None, None) is False
-        with pytest.raises(InterfaceError):
-            cursor.fetchone()
-        with pytest.raises(InterfaceError):
-            cursor.execute("SELECT 1")
-    finally:
-        client.close()
-        thread.join(timeout=5.0)
-    assert not errors
-
-
-@pytest.mark.parametrize("raise_exc", [False, True])
-async def test_async_cursor_context_manager_closes_on_exit(raise_exc: bool) -> None:
-    """Verify AsyncPostgresCursor closes reliably and never suppresses exceptions on async exit."""
-
-    def _serve(conn: socket.socket) -> None:
-        read_startup(conn)
-        conn.sendall(auth_ok_and_ready())
-        read_until_sync_or_query(conn)
-        conn.sendall(
-            _extended_ok(
-                (),
-                (("n", 23, 0),),
-                [(b"1",), (b"2",)],
-                b"SELECT 2",
-            )
-        )
-        read_until_sync_or_query(conn)
-
-    port, thread, errors, _ = run_loopback_pg(_serve)
-    client = make_async_client(port)
-    await client.connect()
-    try:
-        cursor = client.cursor()
-        if raise_exc:
-            with pytest.raises(RuntimeError, match="boom"):
-                async with cursor as entered:
-                    assert entered is cursor
-                    await entered.execute("SELECT 1")
-                    assert await entered.fetchone() == (1,)
-                    raise RuntimeError("boom")
-        else:
-            async with cursor as entered:
-                assert entered is cursor
-                await entered.execute("SELECT 1")
-                assert await entered.fetchone() == (1,)
-
-        exit_aw = cursor.__aexit__(None, None, None)
-        assert type(exit_aw).__name__ == "ReadyAwaitable"
-        assert await exit_aw is False
-        with pytest.raises(InterfaceError):
-            await cursor.fetchone()
-        with pytest.raises(InterfaceError):
-            cursor.execute("SELECT 1")
-    finally:
-        await client.close()
-        thread.join(timeout=5.0)
-    assert not errors

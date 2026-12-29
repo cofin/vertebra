@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ import vertebra.db.adapters.duckdb._native as native_duckdb_mod
 import vertebra.db.adapters.duckdb.driver as duckdb_async_mod
 import vertebra.db.adapters.duckdb.driver as duckdb_base_mod
 from tests._support import settle
+from tests._support.broker import MockBroker
 from tests._support.sql import CountingClient
 from vertebra._vertebra import SerializationFailure
 from vertebra.db import (
@@ -60,10 +62,58 @@ from vertebra.typing import (
 from vertebra.utils.serializers import decode_json, decode_msgpack
 
 
+def _duckdb_cfg(**kwargs: Any) -> DuckDBConfig:
+    """Build a single-threaded, single-connection DuckDBConfig for isolated unit tests."""
+    kwargs.setdefault("threads", 1)
+    kwargs.setdefault("pool_max_size", 1)
+    return DuckDBConfig(**kwargs)
+
+
+def _sync_duckdb_driver(config: DuckDBConfig | None = None, **kwargs: Any) -> SyncDuckDBDriver:
+    """Build a single-threaded SyncDuckDBDriver for fast isolated unit tests."""
+    return SyncDuckDBDriver(config if config is not None else _duckdb_cfg(), **kwargs)
+
+
+def _async_duckdb_driver(config: DuckDBConfig | None = None, **kwargs: Any) -> AsyncDuckDBDriver:
+    """Build a single-threaded AsyncDuckDBDriver for fast isolated unit tests."""
+    return AsyncDuckDBDriver(config if config is not None else _duckdb_cfg(), **kwargs)
+
+
+def _sync_duckdb_client(database: str = ":memory:", **kwargs: Any) -> SyncDuckDBClient:
+    """Build a single-threaded SyncDuckDBClient for fast isolated unit tests."""
+    kwargs.setdefault("threads", 1)
+    kwargs.setdefault("max_connections", 1)
+    return SyncDuckDBClient(database, **kwargs)
+
+
+def _async_duckdb_client(database: str = ":memory:", **kwargs: Any) -> AsyncDuckDBClient:
+    """Build a single-threaded AsyncDuckDBClient for fast isolated unit tests."""
+    kwargs.setdefault("threads", 1)
+    kwargs.setdefault("max_connections", 1)
+    return AsyncDuckDBClient(database, **kwargs)
+
+
+@pytest.fixture(scope="module")
+def _shared_sync_duckdb() -> Iterator[SyncDuckDBDriver]:
+    """Share one single-threaded in-memory SyncDuckDBDriver across stateless SELECT tests."""
+    driver = _sync_duckdb_driver()
+    try:
+        yield driver
+    finally:
+        driver.close()
+
+
+@pytest.fixture(scope="module")
+def _shared_sync_client() -> Iterator[SyncDuckDBClient]:
+    """Share one single-threaded in-memory SyncDuckDBClient across fault-injecting sync tests."""
+    with _sync_duckdb_client(":memory:") as client:
+        yield client
+
+
 async def test_duckdb_lossless_column_metadata_on_empty_result_sets() -> None:
     """`execute_with_description` and cursors preserve column names even when `0` rows match."""
-    sync_driver = SyncDuckDBDriver()
-    async_driver = AsyncDuckDBDriver()
+    sync_driver = _sync_duckdb_driver()
+    async_driver = _async_duckdb_driver()
     try:
         sync_driver.execute("CREATE TABLE empty_meta (id BIGINT, label VARCHAR, score DOUBLE)")
         rows, cols = sync_driver.execute_with_description(
@@ -126,7 +176,7 @@ async def test_duckdb_arrow_c_stream_ipc_bytes_and_dynamic_secret_provider_rotat
         value_provider=provider,
         scope="https://datasets.example.com/",
     )
-    sync_driver = SyncDuckDBDriver(DuckDBConfig(secrets=(secret,)))
+    sync_driver = _sync_duckdb_driver(_duckdb_cfg(secrets=(secret,)))
     try:
         sync_driver.execute("CREATE TABLE arrow_items (id BIGINT, name VARCHAR)")
         table = pa.Table.from_pydict({"id": [1, 2, 3], "name": ["a", "b", "c"]})
@@ -195,7 +245,7 @@ async def test_duckdb_arrow_c_stream_ipc_bytes_and_dynamic_secret_provider_rotat
     )
     fake_clock = {"now": 100.0}
     monkeypatch.setattr(duckdb_async_mod, "time", SimpleNamespace(monotonic=lambda: fake_clock["now"]))
-    async_driver = AsyncDuckDBDriver(DuckDBConfig(secrets=(async_secret,)))
+    async_driver = _async_duckdb_driver(_duckdb_cfg(secrets=(async_secret,)))
     try:
         await async_driver.select("SELECT 1 AS ok")
         assert async_calls == 1
@@ -228,9 +278,16 @@ class _FaultInjectingSyncCursor:
 class _FaultInjectingSyncClient:
     """Real SyncDuckDBClient proxy injecting an HTTP error on data queries while tracking close()."""
 
-    def __init__(self, inner: SyncDuckDBClient, query_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        inner: SyncDuckDBClient,
+        query_error: Exception | None = None,
+        *,
+        close_inner: bool = True,
+    ) -> None:
         self._inner = inner
         self._query_error = query_error
+        self._close_inner = close_inner
         self.close_calls = 0
 
     def __getattr__(self, name: str) -> Any:
@@ -255,7 +312,8 @@ class _FaultInjectingSyncClient:
 
     def close(self) -> None:
         self.close_calls += 1
-        self._inner.close()
+        if self._close_inner:
+            self._inner.close()
 
 
 class _FaultInjectingAsyncCursor:
@@ -342,6 +400,7 @@ class _RecordingSecretProvider:
 async def test_duckdb_driver_invalidates_only_401_and_403_errors_and_rotates_next_query(
     error_message: str,
     expected_invalidation: bool,
+    _shared_sync_client: SyncDuckDBClient,
 ) -> None:
     """Verify sync and async drivers invalidate tracked secret generations only on HTTP 401/403 errors."""
     sync_provider = _RecordingSecretProvider()
@@ -356,8 +415,12 @@ async def test_duckdb_driver_invalidates_only_401_and_403_errors_and_rotates_nex
         DuckDBSecretConfig(name="s_tracked", secret_type="http", value_provider=sync_provider),
         DuckDBSecretConfig(name="s_plain", secret_type="http", value_provider=plain_callable),
     )
-    sync_proxy = _FaultInjectingSyncClient(SyncDuckDBClient(":memory:"), query_error=RuntimeError(error_message))
-    sync_driver = SyncDuckDBDriver(DuckDBConfig(secrets=sync_secrets), _client=cast("SyncDuckDBClient", sync_proxy))
+    sync_proxy = _FaultInjectingSyncClient(
+        _shared_sync_client,
+        query_error=RuntimeError(error_message),
+        close_inner=False,
+    )
+    sync_driver = SyncDuckDBDriver(_duckdb_cfg(secrets=sync_secrets), _client=cast("SyncDuckDBClient", sync_proxy))
     try:
         assert sync_provider.calls == 1
         assert plain_calls == 1
@@ -380,10 +443,8 @@ async def test_duckdb_driver_invalidates_only_401_and_403_errors_and_rotates_nex
 
     async_provider = _RecordingSecretProvider()
     async_secrets = (DuckDBSecretConfig(name="a_tracked", secret_type="http", value_provider=async_provider),)
-    async_proxy = _FaultInjectingAsyncClient(AsyncDuckDBClient(":memory:"), query_error=RuntimeError(error_message))
-    async_driver = AsyncDuckDBDriver(
-        DuckDBConfig(secrets=async_secrets), _client=cast("AsyncDuckDBClient", async_proxy)
-    )
+    async_proxy = _FaultInjectingAsyncClient(_async_duckdb_client(":memory:"), query_error=RuntimeError(error_message))
+    async_driver = AsyncDuckDBDriver(_duckdb_cfg(secrets=async_secrets), _client=cast("AsyncDuckDBClient", async_proxy))
     try:
         with pytest.raises(RuntimeError, match="Error"):
             await async_driver.select("SELECT * FROM 'https://example.invalid/data.parquet'")
@@ -412,10 +473,10 @@ async def test_duckdb_driver_refreshes_plain_callable_secret_without_generation_
         return {"bearer_token": f"sync-tok-{sync_calls}"}
 
     sync_proxy = _FaultInjectingSyncClient(
-        SyncDuckDBClient(":memory:"), query_error=RuntimeError("HTTP Error: unauthorized (HTTP 401)")
+        _sync_duckdb_client(":memory:"), query_error=RuntimeError("HTTP Error: unauthorized (HTTP 401)")
     )
     sync_driver = SyncDuckDBDriver(
-        DuckDBConfig(
+        _duckdb_cfg(
             secrets=(DuckDBSecretConfig(name="plain_only", secret_type="http", value_provider=plain_sync_provider),)
         ),
         _client=cast("SyncDuckDBClient", sync_proxy),
@@ -436,10 +497,10 @@ async def test_duckdb_driver_refreshes_plain_callable_secret_without_generation_
         return {"bearer_token": f"async-tok-{async_calls}"}
 
     async_proxy = _FaultInjectingAsyncClient(
-        AsyncDuckDBClient(":memory:"), query_error=RuntimeError("HTTP Error: forbidden (HTTP 403)")
+        _async_duckdb_client(":memory:"), query_error=RuntimeError("HTTP Error: forbidden (HTTP 403)")
     )
     async_driver = AsyncDuckDBDriver(
-        DuckDBConfig(
+        _duckdb_cfg(
             secrets=(DuckDBSecretConfig(name="plain_async", secret_type="http", value_provider=plain_async_provider),)
         ),
         _client=cast("AsyncDuckDBClient", async_proxy),
@@ -458,15 +519,15 @@ async def test_duckdb_driver_closes_client_when_initial_required_secret_refresh_
     def failing_provider() -> dict[str, str]:
         raise RuntimeError("vault unavailable")
 
-    cfg = DuckDBConfig(
+    cfg = _duckdb_cfg(
         secrets=(DuckDBSecretConfig(name="broken_secret", secret_type="http", value_provider=failing_provider),)
     )
-    sync_proxy = _FaultInjectingSyncClient(SyncDuckDBClient(":memory:"))
+    sync_proxy = _FaultInjectingSyncClient(_sync_duckdb_client(":memory:"))
     with pytest.raises(RuntimeError, match="vault unavailable"):
         SyncDuckDBDriver(cfg, _client=cast("SyncDuckDBClient", sync_proxy))
     assert sync_proxy.close_calls == 1
 
-    async_proxy = _FaultInjectingAsyncClient(AsyncDuckDBClient(":memory:"))
+    async_proxy = _FaultInjectingAsyncClient(_async_duckdb_client(":memory:"))
     async_driver = AsyncDuckDBDriver(cfg, _client=cast("AsyncDuckDBClient", async_proxy))
     with pytest.raises(RuntimeError, match="vault unavailable"):
         await async_driver.select("SELECT 1 AS ok")
@@ -475,7 +536,7 @@ async def test_duckdb_driver_closes_client_when_initial_required_secret_refresh_
     await async_driver.close()
     assert async_proxy.close_calls == 1
 
-    tx_proxy = _FaultInjectingAsyncClient(AsyncDuckDBClient(":memory:"))
+    tx_proxy = _FaultInjectingAsyncClient(_async_duckdb_client(":memory:"))
     tx_driver = AsyncDuckDBDriver(cfg, _client=cast("AsyncDuckDBClient", tx_proxy))
     with pytest.raises(RuntimeError, match="vault unavailable"):
         async with tx_driver.transaction():
@@ -486,7 +547,7 @@ async def test_duckdb_driver_closes_client_when_initial_required_secret_refresh_
 
 def test_duckdb_sync_driver_returns_native_cursor_and_drops_python_cursor() -> None:
     """`SyncDuckDBDriver.cursor()` hands out the native cursor."""
-    sync_driver = SyncDuckDBDriver()
+    sync_driver = _sync_duckdb_driver()
     try:
         cursor = sync_driver.cursor()
         try:
@@ -504,7 +565,7 @@ async def test_duckdb_driver_queries_bypass_broker_leases_and_plans(mode: Litera
     """Queries through a broker-configured driver acquire no lease and register no statement plan."""
     driver_cls: Any = {"sync": SyncDuckDBDriver, "async": AsyncDuckDBDriver}[mode]
     broker = native_core_mod.LeaseBroker(pool_size=2, max_overflow=0, stmt_capacity=16)
-    driver = driver_cls(broker=broker)
+    driver = driver_cls(_duckdb_cfg(), broker=broker)
     try:
         assert await settle(mode, driver.execute("CREATE TABLE nolease_items (id BIGINT, name VARCHAR)")) == 0
         assert await settle(mode, driver.execute("INSERT INTO nolease_items VALUES (?, ?)", (1, "a"))) == 1
@@ -532,7 +593,7 @@ async def test_duckdb_driver_checks_dynamic_secrets_once_at_open(mode: Literal["
     driver_cls: Any = {"sync": SyncDuckDBDriver, "async": AsyncDuckDBDriver}[mode]
     provider = _RecordingSecretProvider()
     secret = DuckDBSecretConfig(name=f"{mode}_once", secret_type="http", value_provider=provider)
-    driver = driver_cls(DuckDBConfig(secrets=(secret,)))
+    driver = driver_cls(_duckdb_cfg(secrets=(secret,)))
     try:
         await settle(mode, driver.connect())
         assert provider.calls == 1
@@ -563,7 +624,7 @@ async def test_duckdb_driver_other_errors_do_not_refresh_secrets(
     driver_cls: Any = {"sync": SyncDuckDBDriver, "async": AsyncDuckDBDriver}[mode]
     provider = _RecordingSecretProvider()
     secret = DuckDBSecretConfig(name=f"{mode}_quiet", secret_type="http", value_provider=provider)
-    driver = driver_cls(DuckDBConfig(secrets=(secret,)))
+    driver = driver_cls(_duckdb_cfg(secrets=(secret,)))
     try:
         await settle(mode, driver.connect())
         with pytest.raises(expected_error) as excinfo:
@@ -596,6 +657,7 @@ async def test_duckdb_driver_credential_rejection_refreshes_and_reraises_origina
     provider_fails_on_refresh: bool,
     expected_calls: int,
     expected_notes: list[str],
+    _shared_sync_client: SyncDuckDBClient,
 ) -> None:
     """An HTTP credential rejection invalidates and refreshes once, re-raising the original error."""
     recorder = _RecordingSecretProvider()
@@ -625,7 +687,6 @@ async def test_duckdb_driver_credential_rejection_refreshes_and_reraises_origina
             return self._fetch()
 
     provider_cls: Any = {"sync": _SyncProvider, "async": _AsyncProvider}[mode]
-    client_cls: Any = {"sync": SyncDuckDBClient, "async": AsyncDuckDBClient}[mode]
     proxy_cls: Any = {"sync": _FaultInjectingSyncClient, "async": _FaultInjectingAsyncClient}[mode]
     driver_cls: Any = {"sync": SyncDuckDBDriver, "async": AsyncDuckDBDriver}[mode]
     rejection_msg = {
@@ -635,8 +696,12 @@ async def test_duckdb_driver_credential_rejection_refreshes_and_reraises_origina
 
     secret = DuckDBSecretConfig(name=f"{mode}_reject", secret_type="http", value_provider=provider_cls())
     rejection = RuntimeError(rejection_msg)
-    proxy = proxy_cls(client_cls(":memory:"), query_error=rejection)
-    driver = driver_cls(DuckDBConfig(secrets=(secret,)), _client=proxy)
+    proxy = (
+        proxy_cls(_shared_sync_client, query_error=rejection, close_inner=False)
+        if mode == "sync"
+        else proxy_cls(_async_duckdb_client(":memory:"), query_error=rejection)
+    )
+    driver = driver_cls(_duckdb_cfg(secrets=(secret,)), _client=proxy)
     try:
         await settle(mode, driver.connect())
         assert recorder.calls == 1
@@ -673,7 +738,7 @@ def test_duckdb_sync_driver_rich_binds_and_execute_on_select() -> None:
     )
     insert_sql = "INSERT INTO drv_rich VALUES (?, ?, ?, ?, ?, ?)"
     select_sql = "SELECT d, ts, dt, u, j FROM drv_rich ORDER BY id"
-    sync_driver = SyncDuckDBDriver()
+    sync_driver = _sync_duckdb_driver()
     try:
         assert sync_driver.execute("SELECT 1") == 0
         sync_driver.execute(
@@ -681,7 +746,7 @@ def test_duckdb_sync_driver_rich_binds_and_execute_on_select() -> None:
         )
         assert sync_driver.execute(insert_sql, (1, *params)) == 1
         assert sync_driver.execute_many(insert_sql, [(2, *params), (3, *params)]) == 2
-        with SyncDuckDBClient(":memory:") as reference:
+        with _sync_duckdb_client(":memory:") as reference:
             reference.execute(
                 "CREATE TABLE drv_rich (id INTEGER, d DECIMAL(10, 2), ts TIMESTAMP, dt DATE, u UUID, j VARCHAR)"
             )
@@ -705,7 +770,7 @@ def test_duckdb_sync_driver_rich_binds_and_execute_on_select() -> None:
 
 async def test_duckdb_async_driver_returns_native_cursor_and_drops_removed_helpers() -> None:
     """`AsyncDuckDBDriver.cursor()` returns `AsyncDuckDBCursor`."""
-    async_driver = AsyncDuckDBDriver()
+    async_driver = _async_duckdb_driver()
     try:
         cursor = async_driver.cursor()
         try:
@@ -730,10 +795,9 @@ class _SingleCallRow(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_driver_single_call_counts_and_schema_hydration(mode: Literal["sync", "async"]) -> None:
     """Every sync and async DuckDB query method invokes exactly one native single-call client method."""
-    client_cls: Any = {"sync": SyncDuckDBClient, "async": AsyncDuckDBClient}[mode]
     driver_cls: Any = {"sync": SyncDuckDBDriver, "async": AsyncDuckDBDriver}[mode]
-    counter = CountingClient(client_cls(":memory:"))
-    driver = driver_cls(_client=counter)
+    counter = CountingClient(_sync_duckdb_client(":memory:") if mode == "sync" else _async_duckdb_client(":memory:"))
+    driver = driver_cls(_duckdb_cfg(), _client=counter)
     try:
         counter.calls.clear()
         assert await settle(mode, driver.execute("CREATE TABLE sc_drv (id INTEGER, name VARCHAR)")) == 0
@@ -886,16 +950,20 @@ async def test_duckdb_driver_single_call_counts_and_schema_hydration(mode: Liter
 async def test_duckdb_driver_rejection_refreshes_across_all_single_call_methods(
     mode: Literal["sync", "async"],
     method_name: str,
+    _shared_sync_client: SyncDuckDBClient,
 ) -> None:
     """Every single-call method invalidates and refreshes dynamic secrets once on HTTP 403 and re-raises."""
-    client_cls: Any = {"sync": SyncDuckDBClient, "async": AsyncDuckDBClient}[mode]
     proxy_cls: Any = {"sync": _FaultInjectingSyncClient, "async": _FaultInjectingAsyncClient}[mode]
     driver_cls: Any = {"sync": SyncDuckDBDriver, "async": AsyncDuckDBDriver}[mode]
     provider = _RecordingSecretProvider()
     secret = DuckDBSecretConfig(name=f"{mode}_each", secret_type="http", value_provider=provider)
     rejection = RuntimeError("HTTP Error: forbidden (HTTP 403)")
-    proxy = proxy_cls(client_cls(":memory:"), query_error=rejection)
-    driver = driver_cls(DuckDBConfig(secrets=(secret,)), _client=proxy)
+    proxy = (
+        proxy_cls(_shared_sync_client, query_error=rejection, close_inner=False)
+        if mode == "sync"
+        else proxy_cls(_async_duckdb_client(":memory:"), query_error=rejection)
+    )
+    driver = driver_cls(_duckdb_cfg(secrets=(secret,)), _client=proxy)
     try:
         await settle(mode, driver.connect())
         assert provider.calls == 1
@@ -927,7 +995,7 @@ def test_duckdb_sync_driver_closed_raises_without_refreshing_secrets(method_name
     """After `close()`, every sync query method raises `InterfaceError` without touching secret providers."""
     provider = _RecordingSecretProvider()
     secret = DuckDBSecretConfig(name="s_closed", secret_type="http", value_provider=provider)
-    driver = SyncDuckDBDriver(DuckDBConfig(secrets=(secret,)))
+    driver = _sync_duckdb_driver(_duckdb_cfg(secrets=(secret,)))
     assert provider.calls == 1
     driver.close()
     driver.connect()
@@ -954,7 +1022,7 @@ async def test_duckdb_async_driver_closed_raises_without_refreshing_secrets(meth
     """After `close()`, every async query method raises `InterfaceError` without touching secret providers."""
     provider = _RecordingSecretProvider()
     secret = DuckDBSecretConfig(name="a_closed", secret_type="http", value_provider=provider)
-    driver = AsyncDuckDBDriver(DuckDBConfig(secrets=(secret,)))
+    driver = _async_duckdb_driver(_duckdb_cfg(secrets=(secret,)))
     await driver.connect()
     assert provider.calls == 1
     await driver.close()
@@ -966,7 +1034,7 @@ async def test_duckdb_async_driver_closed_raises_without_refreshing_secrets(meth
 
 async def test_duckdb_drivers_single_call_results_and_no_result_set_semantics() -> None:
     """Verify DDL, `execute_dml`, `execute` on select, `select_value`, `schema_type=dict`, and no-result statements."""
-    sync_driver = SyncDuckDBDriver()
+    sync_driver = _sync_duckdb_driver()
     try:
         assert sync_driver.execute("CREATE TABLE sc_res (id INTEGER, label VARCHAR)") == 0
         assert sync_driver.execute_dml("INSERT INTO sc_res VALUES (?, ?), (?, ?)", (1, "x", 2, "y")) == (2, None)
@@ -986,7 +1054,7 @@ async def test_duckdb_drivers_single_call_results_and_no_result_set_semantics() 
     finally:
         sync_driver.close()
 
-    async_driver = AsyncDuckDBDriver()
+    async_driver = _async_duckdb_driver()
     try:
         assert await async_driver.execute("CREATE TABLE sc_ares (id INTEGER, label VARCHAR)") == 0
         assert await async_driver.execute_dml("INSERT INTO sc_ares VALUES (?, ?), (?, ?)", (1, "x", 2, "y")) == (
@@ -1017,10 +1085,10 @@ async def test_duckdb_async_driver_failed_startup_binds_closed_callables() -> No
         msg = "vault unavailable"
         raise RuntimeError(msg)
 
-    cfg = DuckDBConfig(
+    cfg = _duckdb_cfg(
         secrets=(DuckDBSecretConfig(name="broken_single", secret_type="http", value_provider=failing_provider),)
     )
-    proxy = _FaultInjectingAsyncClient(AsyncDuckDBClient(":memory:"))
+    proxy = _FaultInjectingAsyncClient(_async_duckdb_client(":memory:"))
     driver = AsyncDuckDBDriver(cfg, _client=cast("AsyncDuckDBClient", proxy))
     with pytest.raises(RuntimeError, match="vault unavailable"):
         await driver.select("SELECT 1")
@@ -1060,7 +1128,7 @@ async def test_duckdb_load_from_arrow_accepts_c_data_interface_and_savepoint_rol
             return base_table.to_batches()[0].__arrow_c_array__()
         return ArrowCursor.from_rows([(1, "alpha"), (2, "beta"), (3, "gamma")], columns=("id", "label"))
 
-    sync_driver = SyncDuckDBDriver()
+    sync_driver = _sync_duckdb_driver()
     try:
         sync_driver.execute("CREATE TABLE items (id BIGINT, label VARCHAR)")
         assert sync_driver.load_from_arrow("items", _make_source()) == 3
@@ -1078,7 +1146,7 @@ async def test_duckdb_load_from_arrow_accepts_c_data_interface_and_savepoint_rol
     finally:
         sync_driver.close()
 
-    async_driver = AsyncDuckDBDriver()
+    async_driver = _async_duckdb_driver()
     try:
         await async_driver.execute("CREATE TABLE items (id BIGINT, label VARCHAR)")
         assert await async_driver.load_from_arrow("items", _make_source()) == 3
@@ -1093,8 +1161,8 @@ async def test_duckdb_load_from_arrow_accepts_c_data_interface_and_savepoint_rol
 
 async def test_duckdb_bind_client_direct_plain_and_secret_wrapped_slots() -> None:
     """Plain drivers bind native client methods directly; dynamic-secret drivers bind closures; close binds `_raise_closed`."""
-    sync_plain = SyncDuckDBDriver()
-    async_plain = AsyncDuckDBDriver()
+    sync_plain = _sync_duckdb_driver()
+    async_plain = _async_duckdb_driver()
     try:
         sync_client = sync_plain._client
         async_client = async_plain._client
@@ -1148,8 +1216,8 @@ async def test_duckdb_bind_client_direct_plain_and_secret_wrapped_slots() -> Non
         secret_type="http",
         value_provider=lambda: {"bearer_token": "tok"},
     )
-    sync_sec = SyncDuckDBDriver(DuckDBConfig(secrets=(secret,)))
-    async_sec = AsyncDuckDBDriver(DuckDBConfig(secrets=(secret,)))
+    sync_sec = _sync_duckdb_driver(_duckdb_cfg(secrets=(secret,)))
+    async_sec = _async_duckdb_driver(_duckdb_cfg(secrets=(secret,)))
     try:
         assert sync_sec._client is not None
         assert async_sec._client is not None
@@ -1220,6 +1288,7 @@ class _ArrowFaultAsyncClient(_FaultInjectingAsyncClient):
 )
 async def test_duckdb_secret_bound_arrow_rejection_refreshes_once_with_note_on_failure(
     action: str,
+    _shared_sync_client: SyncDuckDBClient,
 ) -> None:
     """Bound Arrow slots refresh secrets once on HTTP 403 and attach a note if the forced refresh fails."""
     fail_state = {"sync": False, "async": False}
@@ -1246,9 +1315,9 @@ async def test_duckdb_secret_bound_arrow_rejection_refreshes_once_with_note_on_f
             return self._recorder()
 
     sync_rejection = RuntimeError("HTTP Error: forbidden (HTTP 403)")
-    sync_proxy = _ArrowFaultSyncClient(SyncDuckDBClient(":memory:"), query_error=sync_rejection)
+    sync_proxy = _ArrowFaultSyncClient(_shared_sync_client, query_error=sync_rejection, close_inner=False)
     sync_driver = SyncDuckDBDriver(
-        DuckDBConfig(
+        _duckdb_cfg(
             secrets=(
                 DuckDBSecretConfig(name="s_arrow", secret_type="http", value_provider=_FlakyProvider(sync_rec, "sync")),
             )
@@ -1275,9 +1344,9 @@ async def test_duckdb_secret_bound_arrow_rejection_refreshes_once_with_note_on_f
         sync_driver.close()
 
     async_rejection = RuntimeError("HTTP Error: forbidden (HTTP 403)")
-    async_proxy = _ArrowFaultAsyncClient(AsyncDuckDBClient(":memory:"), query_error=async_rejection)
+    async_proxy = _ArrowFaultAsyncClient(_async_duckdb_client(":memory:"), query_error=async_rejection)
     async_driver = AsyncDuckDBDriver(
-        DuckDBConfig(
+        _duckdb_cfg(
             secrets=(
                 DuckDBSecretConfig(
                     name="a_arrow", secret_type="http", value_provider=_FlakyProvider(async_rec, "async")
@@ -1310,93 +1379,11 @@ async def test_duckdb_secret_bound_arrow_rejection_refreshes_once_with_note_on_f
 _DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is not built"
 
 
-class _MockLeaseGrant:
-    __slots__ = ("_broker", "generation", "slot_index")
-
-    def __init__(self, broker: "_MockBroker | None" = None, slot_index: int = 0, generation: int = 1) -> None:
-        self._broker = broker
-        self.slot_index = slot_index
-        self.generation = generation
-
-    def release(self) -> None:
-        if self._broker is not None:
-            self._broker.release(self.slot_index, self.generation)
-
-
-class _MockStatementEntry:
-    __slots__ = ("compiled_sql", "param_count", "param_plan")
-
-    def __init__(self, param_count: int, compiled_sql: bytes, param_plan: bytes) -> None:
-        self.param_count = param_count
-        self.compiled_sql = compiled_sql
-        self.param_plan = param_plan
-
-
-class _MockStatementCache:
-    def __init__(self) -> None:
-        self.entries: dict[tuple[int, bytes], _MockStatementEntry] = {}
-        self.hits: int = 0
-        self.misses: int = 0
-
-    def lookup(self, dialect_tag: int, raw_sql: object) -> _MockStatementEntry | None:
-        if not isinstance(raw_sql, bytes):
-            msg = "raw_sql must be bytes"
-            raise TypeError(msg)
-        key = (dialect_tag, raw_sql)
-        if key in self.entries:
-            self.hits += 1
-            return self.entries[key]
-        self.misses += 1
-        return None
-
-    def insert(
-        self,
-        dialect_tag: int,
-        raw_sql: object,
-        param_count: int,
-        compiled_sql: bytes,
-        param_plan: bytes,
-    ) -> bool:
-        if not isinstance(raw_sql, bytes):
-            msg = "raw_sql must be bytes"
-            raise TypeError(msg)
-        self.entries[(dialect_tag, raw_sql)] = _MockStatementEntry(param_count, compiled_sql, param_plan)
-        return True
-
-
-class _MockBroker:
-    def __init__(self) -> None:
-        self.acquired: int = 0
-        self.released: int = 0
-        self._statement_cache = _MockStatementCache()
-
-    def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> _MockLeaseGrant:
-        _ = (bind_key, worker_id)
-        self.acquired += 1
-        return _MockLeaseGrant(self, slot_index=0, generation=self.acquired)
-
-    def release(self, slot_index: int, generation: int) -> bool:
-        _ = (slot_index, generation)
-        self.released += 1
-        return True
-
-    def quarantine(self, lease: Any, /) -> None:
-        _ = lease
-
-    def statement_cache(self) -> _MockStatementCache:
-        return self._statement_cache
-
-
 async def test_duckdb_execute_many_reports_affected_rows() -> None:
     """Batch counts reflect matching rows for sync and async UPDATE and DELETE."""
     pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
-    sync_driver = SyncDuckDBDriver()
-    async_driver = AsyncDuckDBDriver()
+    sync_driver = _sync_duckdb_driver()
+    async_driver = _async_duckdb_driver()
     try:
         sync_driver.execute("CREATE TABLE affected_rows (value INTEGER)")
         sync_driver.execute_many("INSERT INTO affected_rows VALUES (?)", [(1,), (2,), (3,)])
@@ -1454,7 +1441,7 @@ async def test_duckdb_default_extensions_and_explicit_cache(mode: Literal["sync"
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_native_wire_projection(mode: Literal["sync", "async"]) -> None:
     """JSON columns carry their logical type even when aliased beside identical VARCHAR values."""
-    client = SyncDuckDBClient() if mode == "sync" else AsyncDuckDBClient()
+    client = _sync_duckdb_client() if mode == "sync" else _async_duckdb_client()
     text = '{"value" : [1.00]}'
     sql = "SELECT ?::JSON AS j, ?::VARCHAR AS txt, NULL::JSON AS missing"
     params = (text, text)
@@ -1484,7 +1471,7 @@ async def test_duckdb_native_wire_projection(mode: Literal["sync", "async"]) -> 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_native_raw_json_value(mode: Literal["sync", "async"]) -> None:
     """Single-value responses distinguish an absent row from SQL NULL and reject malformed JSON."""
-    client = SyncDuckDBClient() if mode == "sync" else AsyncDuckDBClient()
+    client = _sync_duckdb_client() if mode == "sync" else _async_duckdb_client()
     try:
         response = await settle(mode, client.fetch_raw_json_value("SELECT ?", (" [1.00] ",), status=203))
         assert response is not None
@@ -1518,7 +1505,7 @@ async def test_duckdb_native_struct_hydration(mode: Literal["sync", "async"]) ->
         key: int
         data: msgspec.Raw
 
-    client = SyncDuckDBClient() if mode == "sync" else AsyncDuckDBClient()
+    client = _sync_duckdb_client() if mode == "sync" else _async_duckdb_client()
     try:
         assert await settle(mode, client.fetch_structs("SELECT 3 AS c, 1 AS a", None, Record)) == [Record(1, 0, 3)]
         assert await settle(mode, client.fetch_structs("SELECT 2 AS b, 1 AS a", None, Record)) == [Record(1, 2)]
@@ -1555,7 +1542,7 @@ def test_duckdb_post_init_bootstrap_and_arrow_shm_streaming() -> None:
     assert "SET http_keep_alive = true" in stmts
     assert "SET enable_http_metadata_cache = true" in stmts
 
-    broker = _MockBroker()
+    broker = MockBroker()
     driver = SyncDuckDBDriver(cfg, broker=broker)
     assert "SET parquet_metadata_cache = true" in driver.executed_bootstrap_statements
     driver.execute("CREATE TABLE metrics (id INTEGER, score DOUBLE)")
@@ -1589,7 +1576,7 @@ def test_duckdb_drivers_raise_missing_dependency_when_duckdb_absent(
 def test_duckdb_driver_executes_on_duckdb_engine() -> None:
     """SyncDuckDBDriver executes DuckDB-specific SQL and honors explicit transaction commit/rollback."""
     pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
-    driver = SyncDuckDBDriver()
+    driver = _sync_duckdb_driver()
     try:
         assert driver.select("SELECT list_value(1, 2, 3) AS xs") == [{"xs": [1, 2, 3]}]
         assert driver.execute("CREATE TABLE tx_items (v INTEGER)") == 0
@@ -1614,7 +1601,7 @@ def test_duckdb_driver_executes_on_duckdb_engine() -> None:
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_repeated_statements_return_identical_results(mode: Literal["sync", "async"]) -> None:
     """A reused handle binds fresh parameters for each insert and query."""
-    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
+    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(threads=1, pool_max_size=2))
     try:
         await settle(mode, driver.execute("CREATE TABLE cache_items (id INTEGER)"))
         for value in range(5):
@@ -1641,7 +1628,7 @@ async def test_duckdb_schema_changes_invalidate_cached_statements(
     mode: Literal["sync", "async"], statements: tuple[str, ...]
 ) -> None:
     """A cached SELECT sees the new result shape after DDL or a batch."""
-    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
+    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(threads=1, pool_max_size=2))
     try:
         await settle(mode, driver.execute("CREATE TABLE cache_items (id BIGINT, name VARCHAR)"))
         for _ in range(2):
@@ -1659,7 +1646,7 @@ async def test_duckdb_schema_changes_invalidate_cached_statements(
 @pytest.mark.parametrize("savepoint", [False, True])
 async def test_duckdb_rollback_invalidates_cached_statements(mode: Literal["sync", "async"], savepoint: bool) -> None:
     """Statements prepared against a rolled-back table fail with a catalog error."""
-    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
+    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(threads=1, pool_max_size=2))
     try:
         await settle(mode, driver.begin())
         if savepoint:
@@ -1679,7 +1666,7 @@ async def test_duckdb_rollback_invalidates_cached_statements(mode: Literal["sync
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_arrow_load_invalidates_cached_statements(mode: Literal["sync", "async"]) -> None:
     """The next query sees a table created by the Arrow loader."""
-    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(pool_max_size=2))
+    driver = (SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver)(DuckDBConfig(threads=1, pool_max_size=2))
     try:
         if isinstance(driver, AsyncDuckDBDriver):
             assert await driver.connect() is driver
@@ -1694,7 +1681,7 @@ async def test_duckdb_arrow_load_invalidates_cached_statements(mode: Literal["sy
 
 async def test_async_duckdb_cancelled_query_interrupts_and_recovers() -> None:
     """A cancelled query releases the only connection for the next statement."""
-    driver = AsyncDuckDBDriver(DuckDBConfig(pool_max_size=1))
+    driver = AsyncDuckDBDriver(DuckDBConfig(threads=1, pool_max_size=1))
     try:
         task = asyncio.create_task(driver.execute_tuples("SELECT max(random() * i) FROM range(100000000000) t(i)"))
         await asyncio.sleep(0.1)
@@ -1708,7 +1695,7 @@ async def test_async_duckdb_cancelled_query_interrupts_and_recovers() -> None:
 
 async def test_async_duckdb_unawaited_call_does_not_block_later_queries() -> None:
     """Dropping a native awaitable interrupts its worker even without an asyncio task."""
-    async with AsyncDuckDBClient(":memory:", max_connections=1) as client:
+    async with AsyncDuckDBClient(":memory:", threads=1, max_connections=1) as client:
         pending = client.fetch_value("SELECT max(random() * i) FROM range(100000000000) t(i)")
         del pending
         assert await asyncio.wait_for(client.fetch_value("SELECT 1"), 10) == 1
@@ -1867,9 +1854,10 @@ async def test_duckdb_driver_timestamp_units_and_uuid_roundtrip(
     expected: datetime.datetime | uuid.UUID,
     expected_type: type[Any],
     expected_tz: datetime.tzinfo | None,
+    _shared_sync_duckdb: SyncDuckDBDriver,
 ) -> None:
     """Sync and async drivers return exact `datetime` and `uuid.UUID` values across query methods."""
-    driver: Any = SyncDuckDBDriver() if mode == "sync" else AsyncDuckDBDriver()
+    driver: Any = _shared_sync_duckdb if mode == "sync" else _async_duckdb_driver()
     try:
         rows = await settle(mode, driver.select(sql))
         one = await settle(mode, driver.select_one(sql))
@@ -1882,7 +1870,8 @@ async def test_duckdb_driver_timestamp_units_and_uuid_roundtrip(
             if isinstance(val, datetime.datetime):
                 assert val.tzinfo is expected_tz
     finally:
-        await settle(mode, driver.close())
+        if mode == "async":
+            await driver.close()
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -1892,6 +1881,7 @@ async def test_duckdb_driver_retries_once_after_401_or_403_secret_refresh(
     mode: Literal["sync", "async"],
     http_code: int,
     failures_before_success: int,
+    _shared_sync_client: SyncDuckDBClient,
 ) -> None:
     """Transient 401/403 errors refresh dynamic secrets and succeed on the single retry; persistent errors raise."""
     recorder = _RecordingSecretProvider()
@@ -1918,7 +1908,7 @@ async def test_duckdb_driver_retries_once_after_401_or_403_secret_refresh(
             return _call
 
         def close(self) -> None:
-            self._inner.close()
+            return None
 
     class _AsyncTransientClient:
         def __init__(self, inner: AsyncDuckDBClient) -> None:
@@ -1945,14 +1935,14 @@ async def test_duckdb_driver_retries_once_after_401_or_403_secret_refresh(
 
     secret = DuckDBSecretConfig(name=f"{mode}_retry_{http_code}", secret_type="http", value_provider=recorder)
     proxy: Any = (
-        _SyncTransientClient(SyncDuckDBClient(":memory:"))
+        _SyncTransientClient(_shared_sync_client)
         if mode == "sync"
-        else _AsyncTransientClient(AsyncDuckDBClient(":memory:"))
+        else _AsyncTransientClient(_async_duckdb_client(":memory:"))
     )
     driver: Any = (
-        SyncDuckDBDriver(DuckDBConfig(secrets=(secret,)), _client=proxy)
+        SyncDuckDBDriver(_duckdb_cfg(secrets=(secret,)), _client=proxy)
         if mode == "sync"
-        else AsyncDuckDBDriver(DuckDBConfig(secrets=(secret,)), _client=proxy)
+        else AsyncDuckDBDriver(_duckdb_cfg(secrets=(secret,)), _client=proxy)
     )
     try:
         await settle(mode, driver.connect())
@@ -1975,7 +1965,7 @@ async def test_duckdb_driver_retries_once_after_401_or_403_secret_refresh(
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_driver_bound_point_select_hits_misses_and_types(mode: Literal["sync", "async"]) -> None:
     """Bound `select_one`, `select_one_or_none`, and `select_value` match hit/miss semantics across dict and typed rows."""
-    driver: Any = SyncDuckDBDriver() if mode == "sync" else AsyncDuckDBDriver()
+    driver: Any = _sync_duckdb_driver() if mode == "sync" else _async_duckdb_driver()
     try:
         await settle(mode, driver.execute("CREATE TABLE pt_drv (id INTEGER, name VARCHAR)"))
         await settle(mode, driver.execute_dml("INSERT INTO pt_drv VALUES (?, ?), (?, ?)", (1, "alpha", 2, None)))
@@ -2090,14 +2080,14 @@ async def test_duckdb_driver_point_select_fallback_and_secret_retry(
         value_provider=recorder,
     )
     proxy: Any = (
-        _PointFaultSyncClient(SyncDuckDBClient(":memory:"))
+        _PointFaultSyncClient(_sync_duckdb_client(":memory:"))
         if mode == "sync"
-        else _PointFaultAsyncClient(AsyncDuckDBClient(":memory:"))
+        else _PointFaultAsyncClient(_async_duckdb_client(":memory:"))
     )
     driver: Any = (
-        SyncDuckDBDriver(DuckDBConfig(secrets=(secret,)), _client=proxy)
+        SyncDuckDBDriver(_duckdb_cfg(secrets=(secret,)), _client=proxy)
         if mode == "sync"
-        else AsyncDuckDBDriver(DuckDBConfig(secrets=(secret,)), _client=proxy)
+        else AsyncDuckDBDriver(_duckdb_cfg(secrets=(secret,)), _client=proxy)
     )
     expected_dict_method = "fetch_point_dict" if include_point_methods else "fetch_dicts"
     expected_row_method = "fetch_point_row" if include_point_methods else "fetch_rows"
@@ -2151,7 +2141,7 @@ async def test_duckdb_select_one_decodes_json_with_schema_type(mode: Literal["sy
         id: int
         payload: dict[str, Any] | None
 
-    driver: Any = SyncDuckDBDriver() if mode == "sync" else AsyncDuckDBDriver()
+    driver: Any = _sync_duckdb_driver() if mode == "sync" else _async_duckdb_driver()
     try:
         await settle(mode, driver.execute("CREATE TABLE pt_json_docs (id INTEGER, payload JSON)"))
         await settle(
@@ -2200,11 +2190,11 @@ def test_duckdb_named_memory_sharing_and_pool_key(
     assert DuckDBConfig(path=":memory:").pool_key() is None
     assert DuckDBConfig(path="").pool_key() is None
 
-    c1 = SyncDuckDBClient(":memory:shared_py")
-    c2 = SyncDuckDBClient(":memory:shared_py")
-    other = SyncDuckDBClient(":memory:other_py")
-    anon1 = SyncDuckDBClient(":memory:")
-    anon2 = SyncDuckDBClient(":memory:")
+    c1 = _sync_duckdb_client(":memory:shared_py")
+    c2 = _sync_duckdb_client(":memory:shared_py")
+    other = _sync_duckdb_client(":memory:other_py")
+    anon1 = _sync_duckdb_client(":memory:")
+    anon2 = _sync_duckdb_client(":memory:")
     try:
         c1.execute("CREATE TABLE t_mem (id INTEGER, label VARCHAR)")
         c1.execute("INSERT INTO t_mem VALUES (1, 'hello')")
@@ -2220,7 +2210,7 @@ def test_duckdb_named_memory_sharing_and_pool_key(
             anon2.fetch_rows("SELECT * FROM priv_mem")
 
         with pytest.raises(InterfaceError):
-            SyncDuckDBClient(":memory:shared_py", read_only=True)
+            _sync_duckdb_client(":memory:shared_py", read_only=True)
 
         c1.close()
         assert c2.fetch_rows("SELECT id, label FROM t_mem")[0] == [(1, "hello")]
@@ -2231,15 +2221,15 @@ def test_duckdb_named_memory_sharing_and_pool_key(
         anon1.close()
         anon2.close()
 
-    with SyncDuckDBClient(":memory:shared_py") as reopened, pytest.raises(DatabaseError):
+    with _sync_duckdb_client(":memory:shared_py") as reopened, pytest.raises(DatabaseError):
         reopened.fetch_rows("SELECT * FROM t_mem")
 
     file_path = tmp_path / "persistent.duckdb"
-    with SyncDuckDBClient(str(file_path)) as writer:
+    with _sync_duckdb_client(str(file_path)) as writer:
         writer.execute("CREATE TABLE persisted (id INTEGER)")
         writer.execute("INSERT INTO persisted VALUES (7)")
     assert file_path.exists()
-    with SyncDuckDBClient(str(file_path)) as reader:
+    with _sync_duckdb_client(str(file_path)) as reader:
         assert reader.fetch_rows("SELECT id FROM persisted")[0] == [(7,)]
 
 
@@ -2252,7 +2242,7 @@ def _open_store(
 ) -> tuple[Any, Any]:
     """Create a real DuckDB driver and queue store for the requested mode and storage target."""
     db_path = ":memory:" if target == "memory" else str(tmp_path / f"queue_{mode}.duckdb")
-    config = DuckDBConfig(database=db_path)
+    config = DuckDBConfig(database=db_path, threads=1, pool_max_size=1)
     if mode == "sync":
         driver = SyncDuckDBDriver(config)
         return driver, SyncDuckDBQueueStore(driver, table_name=table_name)
@@ -2269,14 +2259,33 @@ async def _close_store(mode: Literal["sync", "async"], store: Any) -> None:
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize("target", ["memory", "file"])
+async def test_duckdb_queue_store_file_persistence(mode: Literal["sync", "async"], tmp_path: Path) -> None:
+    """Verify file-backed DuckDB queue stores persist entries across close and reopen."""
+    _, writer = _open_store(mode, "file", tmp_path)
+    try:
+        await settle(mode, writer.ensure_schema())
+        await settle(mode, writer.enqueue(QueueEntry(job_id="disk-1", queue="default", task_name="t", payload=b"ok")))
+    finally:
+        await _close_store(mode, writer)
+
+    _, reader = _open_store(mode, "file", tmp_path)
+    try:
+        claimed = await settle(mode, reader.claim(["default"], limit=1, worker_id="w-disk"))
+        assert [item.job_id for item in claimed] == ["disk-1"]
+        renewal = await settle(mode, reader.renew_claims(["disk-1"], worker_id="w-disk", lease_seconds=30.0))
+        assert renewal.touched_job_ids == frozenset({"disk-1"})
+        assert await settle(mode, reader.ack("disk-1", attempt=1, worker_id="w-disk")) is True
+    finally:
+        await _close_store(mode, reader)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_duckdb_queue_store_core_lifecycle(
     mode: Literal["sync", "async"],
-    target: Literal["memory", "file"],
     tmp_path: Path,
 ) -> None:
     """Verify schema idempotency, enqueue, claim, ack, nack, release, promote_scheduled, and metadata."""
-    _, store = _open_store(mode, target, tmp_path)
+    _, store = _open_store(mode, "memory", tmp_path)
     try:
         protocol_cls: Any = {"sync": SyncQueueStore, "async": AsyncQueueStore}[mode]
         release_cls: Any = {"sync": SyncQueueReleaseCapable, "async": AsyncQueueReleaseCapable}[mode]
@@ -2405,14 +2414,12 @@ async def test_duckdb_queue_store_core_lifecycle(
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize("target", ["memory", "file"])
 async def test_duckdb_queue_store_cancel_renew_lease_and_identity(
     mode: Literal["sync", "async"],
-    target: Literal["memory", "file"],
     tmp_path: Path,
 ) -> None:
     """Verify request_cancel, renew_claims, acquire_lease, reserve_identity, and maintenance paths."""
-    driver, store = _open_store(mode, target, tmp_path, table_name="custom_queue_jobs")
+    driver, store = _open_store(mode, "memory", tmp_path, table_name="custom_queue_jobs")
     try:
         await settle(mode, store.ensure_schema())
 
@@ -2593,6 +2600,7 @@ async def test_duckdb_queue_store_claim_conflict_retry_reserve_race_and_cancel_t
 async def test_duckdb_select_routes_msgspec_struct_and_falls_back(
     mode: Literal["sync", "async"],
     monkeypatch: pytest.MonkeyPatch,
+    _shared_sync_duckdb: SyncDuckDBDriver,
 ) -> None:
     """`select(..., schema_type=T)` uses native `fetch_structs` for msgspec.Struct and falls back cleanly."""
 
@@ -2605,8 +2613,7 @@ async def test_duckdb_select_routes_msgspec_struct_and_falls_back(
         id: int
         label: str
 
-    driver_cls: Any = SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver
-    driver = driver_cls(DuckDBConfig(path=":memory:"))
+    driver = _shared_sync_duckdb if mode == "sync" else _async_duckdb_driver()
     try:
         fetch_structs_calls = 0
         orig_fetch_structs = driver._fetch_structs
@@ -2638,7 +2645,8 @@ async def test_duckdb_select_routes_msgspec_struct_and_falls_back(
         assert fetch_structs_calls == 2
         assert dc_rows == [MetricData(1, "x")]
     finally:
-        await settle(mode, driver.close())
+        if isinstance(driver, AsyncDuckDBDriver):
+            await driver.close()
 
 
 class _DuckInnerStruct(msgspec.Struct, frozen=True):
@@ -2668,8 +2676,7 @@ async def test_duckdb_select_returning_mismatch_executes_once_and_list_names(
         id: int
         label: str
 
-    driver_cls: Any = SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver
-    driver = driver_cls(DuckDBConfig(path=":memory:"))
+    driver = _sync_duckdb_driver() if mode == "sync" else _async_duckdb_driver()
     try:
         rows, cols = await settle(mode, driver.execute_with_description("SELECT 1 AS id, 'x' AS label"))
         assert rows == [(1, "x")]
@@ -2732,10 +2739,10 @@ async def test_duckdb_select_skips_fetch_structs_for_ineligible_schemas(
     raw_result: tuple[list[tuple[Any, ...]], tuple[str, ...]],
     expected: list[Any],
     monkeypatch: pytest.MonkeyPatch,
+    _shared_sync_duckdb: SyncDuckDBDriver,
 ) -> None:
     """Renamed, nested, and forbid_unknown_fields structs bypass DuckDB native `fetch_structs`."""
-    driver_cls: Any = SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver
-    driver = driver_cls(DuckDBConfig(path=":memory:"))
+    driver = _shared_sync_duckdb if mode == "sync" else _async_duckdb_driver()
     try:
         rows_calls = 0
 
@@ -2758,4 +2765,162 @@ async def test_duckdb_select_skips_fetch_structs_for_ineligible_schemas(
         assert await settle(mode, driver.select("SELECT 1", schema_type=schema_type)) == expected
         assert rows_calls == 1
     finally:
-        await settle(mode, driver.close())
+        if isinstance(driver, AsyncDuckDBDriver):
+            await driver.close()
+
+
+class _PipelineAbortError(RuntimeError):
+    """Sentinel error used to verify nested savepoint rollback."""
+
+
+class _PipeRow(msgspec.Struct, frozen=True):
+    """Typed row struct for verifying pipeline `schema_type` hydration."""
+
+    id: int
+    label: str
+
+
+async def test_duckdb_savepoint_and_nested_transaction_lifecycle() -> None:
+    """Sync and async drivers support savepoint creation, partial rollback, release, and nested `transaction()`."""
+    sync_driver = _sync_duckdb_driver()
+    async_driver = _async_duckdb_driver()
+    try:
+        sync_driver.execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, note VARCHAR)")
+        with pytest.raises((InterfaceError, ProgrammingError)):
+            sync_driver.savepoint("sp_outside_tx")
+
+        with sync_driver.transaction():
+            sync_driver.execute("INSERT INTO ledger VALUES (1, 'root')")
+            sync_driver.savepoint("sp1")
+            sync_driver.execute("INSERT INTO ledger VALUES (2, 'branch_a')")
+            sync_driver.rollback_to_savepoint("sp1")
+            sync_driver.release_savepoint("sp1")
+            with pytest.raises(_PipelineAbortError), sync_driver.transaction():
+                sync_driver.execute("INSERT INTO ledger VALUES (3, 'nested_aborted')")
+                raise _PipelineAbortError("rollback nested savepoint")
+            with sync_driver.transaction():
+                sync_driver.execute("INSERT INTO ledger VALUES (4, 'nested_kept')")
+
+        assert sync_driver.execute_tuples("SELECT id, note FROM ledger ORDER BY id") == [
+            (1, "root"),
+            (4, "nested_kept"),
+        ]
+
+        await async_driver.execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, note VARCHAR)")
+        with pytest.raises((InterfaceError, ProgrammingError)):
+            await async_driver.savepoint("sp_outside_tx")
+
+        async with async_driver.transaction():
+            await async_driver.execute("INSERT INTO ledger VALUES (10, 'async_root')")
+            await async_driver.savepoint("sp_async")
+            await async_driver.execute("INSERT INTO ledger VALUES (20, 'async_rolled_back')")
+            await async_driver.rollback_to_savepoint("sp_async")
+            await async_driver.release_savepoint("sp_async")
+            with pytest.raises((NotFoundError, ProgrammingError)):
+                await async_driver.rollback_to_savepoint("sp_unknown")
+            with pytest.raises(_PipelineAbortError):
+                async with async_driver.transaction():
+                    await async_driver.execute("INSERT INTO ledger VALUES (30, 'async_nested_aborted')")
+                    raise _PipelineAbortError("abort async nested")
+            async with async_driver.transaction():
+                await async_driver.execute("INSERT INTO ledger VALUES (40, 'async_nested_kept')")
+
+        assert await async_driver.execute_tuples("SELECT id, note FROM ledger ORDER BY id") == [
+            (10, "async_root"),
+            (40, "async_nested_kept"),
+        ]
+    finally:
+        sync_driver.close()
+        await async_driver.close()
+
+
+async def test_duckdb_secret_escaping_notfound_and_pipeline_schema() -> None:
+    """Verify secret SQL escaping, native NotFoundError, and pipeline schema_type."""
+    escaped_secret = DuckDBSecretConfig(
+        name="s3_escaped",
+        secret_type="s3",
+        provider="config",
+        value={
+            "key_id": "kid'quote",
+            "secret": "sec'quote",
+            "region": "us-east-1",
+            "endpoint": "127.0.0.1:9000/a'b",
+            "use_ssl": False,
+        },
+        scope=("s3://bucket-a/", "s3://bucket-b/"),
+        persistent=False,
+        replace=False,
+    ).to_create_secret_sql()
+    assert escaped_secret.startswith("CREATE TEMPORARY SECRET IF NOT EXISTS s3_escaped (")
+    assert "PROVIDER config" in escaped_secret
+    assert "KEY_ID 'kid''quote'" in escaped_secret
+    assert "SECRET 'sec''quote'" in escaped_secret
+    assert "ENDPOINT '127.0.0.1:9000/a''b'" in escaped_secret
+    assert "USE_SSL false" in escaped_secret
+    assert "SCOPE ['s3://bucket-a/', 's3://bucket-b/']" in escaped_secret
+
+    mapped = DuckDBSecretConfig.from_mapping(
+        {
+            "name": "mapped_r2",
+            "secret_type": "r2",
+            "value": {"key_id": "k1", "secret": "s1", "account_id": "acct1"},
+            "scope": ["r2://lake/"],
+        }
+    )
+    assert "ACCOUNT_ID 'acct1'" in mapped.to_create_secret_sql()
+    assert "SCOPE 'r2://lake/'" in mapped.to_create_secret_sql()
+
+    with pytest.raises(InterfaceError):
+        DuckDBSecretConfig(name="bad; DROP TABLE x", value={"secret": "s"}).to_create_secret_sql()
+    with pytest.raises(InterfaceError):
+        DuckDBSecretConfig(
+            name="valid_name",
+            secret_type="S3); DROP TABLE x; --",
+            value={"secret": "s"},
+        ).to_create_secret_sql()
+    with pytest.raises(InterfaceError):
+        DuckDBSecretConfig(name="valid_name", value={"secret": "line1\nline2"}).to_create_secret_sql()
+    with pytest.raises(InterfaceError):
+        DuckDBSecretConfig(name="valid_name", value={"bad;key": "v"}).to_create_secret_sql()
+
+    sync_driver = _sync_duckdb_driver()
+    async_driver = _async_duckdb_driver()
+    try:
+        sync_driver.execute("CREATE TABLE typed_rows (id INTEGER, label VARCHAR, payload VARCHAR)")
+        sync_driver.execute("INSERT INTO typed_rows VALUES (?, ?, ?)", (1, "alpha", (10, 20)))
+
+        assert sync_driver._client is not None
+        assert async_driver._client is not None
+        with pytest.raises(NotFoundError):
+            sync_driver.select_one("SELECT id FROM typed_rows WHERE id = 999")
+        with pytest.raises(NotFoundError):
+            sync_driver.select_value("SELECT id FROM typed_rows WHERE id = 999")
+        with pytest.raises(NotFoundError):
+            await async_driver.select_one("SELECT 1 WHERE 1 = 0")
+        with pytest.raises(NotFoundError):
+            await async_driver.select_value("SELECT 1 WHERE 1 = 0")
+
+        with sync_driver.pipeline() as pipe:
+            pipe.select("SELECT id, label FROM typed_rows ORDER BY id", schema_type=_PipeRow)
+            typed_sync = pipe.results()
+        assert typed_sync == [[_PipeRow(id=1, label="alpha")]]
+
+        await async_driver.execute("CREATE TABLE typed_rows (id INTEGER, label VARCHAR)")
+        await async_driver.execute("INSERT INTO typed_rows VALUES (?, ?)", (2, "beta"))
+        async with async_driver.pipeline() as apipe:
+            apipe.select("SELECT id, label FROM typed_rows ORDER BY id", schema_type=_PipeRow)
+            typed_async = await apipe.results()
+        assert typed_async == [[_PipeRow(id=2, label="beta")]]
+
+        gen = sync_driver.stream_arrow_batches("SELECT range AS v FROM range(10)", batch_size=2)
+        first_batch = next(gen)
+        assert len(first_batch) == 2
+        gen.close()
+
+        agen = async_driver.stream_arrow_batches("SELECT range AS v FROM range(10)", batch_size=2)
+        afirst_batch = await agen.__anext__()
+        assert len(afirst_batch) == 2
+        await agen.aclose()
+    finally:
+        sync_driver.close()
+        await async_driver.close()

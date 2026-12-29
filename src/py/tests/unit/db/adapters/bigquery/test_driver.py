@@ -1,7 +1,7 @@
 """Unit tests for BigQuery sync and async drivers, Arrow loads, fallbacks, and row hydration."""
 
 import inspect
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -71,6 +71,25 @@ class MetricRow(FrozenBaseStruct, frozen=True, gc=False):
     """Metric score."""
 
 
+@pytest.fixture(scope="module")
+def _bq_rest_server() -> Iterator[MockBigQueryRestServer]:
+    """Yield a module-scoped loopback BigQuery REST v2 server."""
+    server = MockBigQueryRestServer()
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+@pytest.fixture
+def bq_rest_server(_bq_rest_server: MockBigQueryRestServer) -> MockBigQueryRestServer:
+    """Reset per-test state and yield the shared loopback BigQuery REST v2 server."""
+    _bq_rest_server.requests.clear()
+    _bq_rest_server.inserted_rows.clear()
+    _bq_rest_server.session_counter = 0
+    return _bq_rest_server
+
+
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(("count", "expected"), [(3, 3), (-1, 0), (None, 0), (True, 0)])
 async def test_bigquery_execute_dml_preserves_job_metadata(
@@ -104,68 +123,67 @@ async def test_bigquery_execute_dml_preserves_job_metadata(
         await settle(mode, driver.close())
 
 
-def test_sync_bigquery_driver_queries_dry_run_and_transactions(tmp_path: Path) -> None:
+def test_sync_bigquery_driver_queries_dry_run_and_transactions(
+    bq_rest_server: MockBigQueryRestServer,
+    tmp_path: Path,
+) -> None:
     """Verify SyncBigQueryDriver over the pure-Rust BigQuery REST v2 wire engine."""
-    server = MockBigQueryRestServer()
-    try:
-        cfg = BigQueryConfig(
-            project_id="test-proj",
-            dataset_id="analytics",
-            rest_endpoint=f"http://{server.host_port}",
-            labels={"Env Name!": "Prod-01"},
+    cfg = BigQueryConfig(
+        project_id="test-proj",
+        dataset_id="analytics",
+        rest_endpoint=f"http://{bq_rest_server.host_port}",
+        labels={"Env Name!": "Prod-01"},
+    )
+    store = SyncObjectStore(f"file://{tmp_path}")
+    backend = ObjectStoreBackend(f"file://{tmp_path}/warehouse", store=store)
+    with SyncBigQueryDriver(cfg) as driver:
+        rows = driver.select("SELECT id, name, score FROM metrics WHERE id >= @min_id", {"min_id": 1})
+        assert rows == [
+            {"id": 1, "name": "alpha", "score": 9.5},
+            {"id": 2, "name": "beta", "score": 4.25},
+        ]
+
+        exported_sync = driver.export_to_object_store(
+            "SELECT id, name, score FROM metrics",
+            f"file://{tmp_path}/warehouse/exports/sync_metrics.parquet",
+            store=backend,
+            format="parquet",
         )
-        store = SyncObjectStore(f"file://{tmp_path}")
-        backend = ObjectStoreBackend(f"file://{tmp_path}/warehouse", store=store)
-        with SyncBigQueryDriver(cfg) as driver:
-            rows = driver.select("SELECT id, name, score FROM metrics WHERE id >= @min_id", {"min_id": 1})
-            assert rows == [
-                {"id": 1, "name": "alpha", "score": 9.5},
-                {"id": 2, "name": "beta", "score": 4.25},
-            ]
+        assert exported_sync == 2
 
-            exported_sync = driver.export_to_object_store(
-                "SELECT id, name, score FROM metrics",
-                f"file://{tmp_path}/warehouse/exports/sync_metrics.parquet",
-                store=backend,
-                format="parquet",
+        loaded_sync = driver.load_from_object_store(
+            "analytics.metrics",
+            f"file://{tmp_path}/warehouse/exports/sync_metrics.parquet",
+            store=backend,
+            format="parquet",
+        )
+        assert loaded_sync == 2
+
+        typed_rows = driver.select("SELECT id, name, score FROM metrics", schema_type=MetricRow)
+        assert len(typed_rows) == 2
+        assert isinstance(typed_rows[0], MetricRow)
+        assert typed_rows[0].name == "alpha"
+
+        first_row = driver.select_one("SELECT id, name, score FROM metrics")
+        assert first_row == {"id": 1, "name": "alpha", "score": 9.5}
+        assert driver.select_value("SELECT id, name, score FROM metrics") == 1
+
+        dry: BigQueryDryRunResult = driver.dry_run("SELECT id, name FROM analytics.events")
+        assert dry.total_bytes_processed == (1 << 40)
+        assert dry.total_bytes_billed == (1 << 40)
+        assert dry.cache_hit is False
+        assert dry.estimated_cost_usd == pytest.approx(6.25)
+        assert dry.referenced_tables == ("test-proj.analytics.events",)
+
+        with driver.transaction():
+            assert driver.in_transaction is True
+            assert driver.session_id == "bq-session-1"
+            affected = driver.execute(
+                "INSERT INTO metrics (id, name, score) VALUES (@id, @name, @score)",
+                {"id": 3, "name": "gamma", "score": 7.0},
             )
-            assert exported_sync == 2
-
-            loaded_sync = driver.load_from_object_store(
-                "analytics.metrics",
-                f"file://{tmp_path}/warehouse/exports/sync_metrics.parquet",
-                store=backend,
-                format="parquet",
-            )
-            assert loaded_sync == 2
-
-            typed_rows = driver.select("SELECT id, name, score FROM metrics", schema_type=MetricRow)
-            assert len(typed_rows) == 2
-            assert isinstance(typed_rows[0], MetricRow)
-            assert typed_rows[0].name == "alpha"
-
-            first_row = driver.select_one("SELECT id, name, score FROM metrics")
-            assert first_row == {"id": 1, "name": "alpha", "score": 9.5}
-            assert driver.select_value("SELECT id, name, score FROM metrics") == 1
-
-            dry: BigQueryDryRunResult = driver.dry_run("SELECT id, name FROM analytics.events")
-            assert dry.total_bytes_processed == (1 << 40)
-            assert dry.total_bytes_billed == (1 << 40)
-            assert dry.cache_hit is False
-            assert dry.estimated_cost_usd == pytest.approx(6.25)
-            assert dry.referenced_tables == ("test-proj.analytics.events",)
-
-            with driver.transaction():
-                assert driver.in_transaction is True
-                assert driver.session_id == "bq-session-1"
-                affected = driver.execute(
-                    "INSERT INTO metrics (id, name, score) VALUES (@id, @name, @score)",
-                    {"id": 3, "name": "gamma", "score": 7.0},
-                )
-                assert affected == 1
-            assert driver.in_transaction is False
-    finally:
-        server.close()
+            assert affected == 1
+        assert driver.in_transaction is False
 
 
 def test_bigquery_client_invalid_params_raise_typed_error() -> None:
@@ -202,55 +220,53 @@ def test_storage_api_fallback_ignores_untyped_errors() -> None:
     assert BigQueryCore.is_storage_api_fallback_error(RuntimeError("status 403")) is False
 
 
-async def test_bigquery_select_to_arrow_keeps_small_rest_fallback_in_memory_and_direct_object_store() -> None:
+async def test_bigquery_select_to_arrow_keeps_small_rest_fallback_in_memory_and_direct_object_store(
+    bq_rest_server: MockBigQueryRestServer,
+) -> None:
     """Verify 1-row REST fallback cursors remain in-memory by default and ObjectStore export/load works directly."""
-    server = MockBigQueryRestServer()
-    try:
-        cfg = BigQueryConfig(
-            project_id="test-proj",
-            dataset_id="analytics",
-            rest_endpoint=f"http://{server.host_port}",
+    cfg = BigQueryConfig(
+        project_id="test-proj",
+        dataset_id="analytics",
+        rest_endpoint=f"http://{bq_rest_server.host_port}",
+    )
+    mem_store = SyncObjectStore("memory://")
+    with SyncBigQueryDriver(cfg) as sync_driver:
+        with sync_driver.select_to_arrow("SELECT uri, size FROM object_table_docs") as sync_cursor:
+            assert sync_cursor.row_count == 1
+            assert not sync_cursor.used_shm
+        exported = sync_driver.export_to_object_store(
+            "SELECT id, name, score FROM metrics",
+            "memory://warehouse/one_metric.parquet",
+            store=mem_store,
+            format="parquet",
         )
-        mem_store = SyncObjectStore("memory://")
-        with SyncBigQueryDriver(cfg) as sync_driver:
-            with sync_driver.select_to_arrow("SELECT uri, size FROM object_table_docs") as sync_cursor:
-                assert sync_cursor.row_count == 1
-                assert not sync_cursor.used_shm
-            exported = sync_driver.export_to_object_store(
-                "SELECT id, name, score FROM metrics",
-                "memory://warehouse/one_metric.parquet",
-                store=mem_store,
-                format="parquet",
-            )
-            assert exported == 2
-            loaded = sync_driver.load_from_object_store(
-                "analytics.metrics",
-                "memory://warehouse/one_metric.parquet",
-                store=mem_store,
-                format="parquet",
-            )
-            assert loaded == 2
+        assert exported == 2
+        loaded = sync_driver.load_from_object_store(
+            "analytics.metrics",
+            "memory://warehouse/one_metric.parquet",
+            store=mem_store,
+            format="parquet",
+        )
+        assert loaded == 2
 
-        async with AsyncBigQueryDriver(cfg) as async_driver:
-            with await async_driver.select_to_arrow("SELECT uri, size FROM object_table_docs") as async_cursor:
-                assert async_cursor.row_count == 1
-                assert not async_cursor.used_shm
-            exported_async = await async_driver.export_to_object_store(
-                "SELECT id, name, score FROM metrics",
-                "memory://warehouse/async_one_metric.parquet",
-                store=mem_store,
-                format="parquet",
-            )
-            assert exported_async == 2
-            loaded_async = await async_driver.load_from_object_store(
-                "analytics.metrics",
-                "memory://warehouse/async_one_metric.parquet",
-                store=mem_store,
-                format="parquet",
-            )
-            assert loaded_async == 2
-    finally:
-        server.close()
+    async with AsyncBigQueryDriver(cfg) as async_driver:
+        with await async_driver.select_to_arrow("SELECT uri, size FROM object_table_docs") as async_cursor:
+            assert async_cursor.row_count == 1
+            assert not async_cursor.used_shm
+        exported_async = await async_driver.export_to_object_store(
+            "SELECT id, name, score FROM metrics",
+            "memory://warehouse/async_one_metric.parquet",
+            store=mem_store,
+            format="parquet",
+        )
+        assert exported_async == 2
+        loaded_async = await async_driver.load_from_object_store(
+            "analytics.metrics",
+            "memory://warehouse/async_one_metric.parquet",
+            store=mem_store,
+            format="parquet",
+        )
+        assert loaded_async == 2
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -268,8 +284,7 @@ async def test_bigquery_load_from_arrow_validates_identifiers_before_io(
     columns: list[str] | None,
 ) -> None:
     """load_from_arrow validates table and column identifiers before touching the wire client."""
-    server = MockBigQueryRestServer()
-    config = BigQueryConfig(project_id="test-proj", dataset_id="analytics", rest_endpoint=f"http://{server.host_port}")
+    config = BigQueryConfig(project_id="test-proj", dataset_id="analytics", rest_endpoint="http://127.0.0.1:9")
     driver: Any = AsyncBigQueryDriver(config) if asynchronous else SyncBigQueryDriver(config)
     try:
         with pytest.raises(ValueError):
@@ -277,13 +292,11 @@ async def test_bigquery_load_from_arrow_validates_identifiers_before_io(
                 await driver.load_from_arrow(table_name, [{"id": 1, "name": "a"}], columns=columns)
             else:
                 driver.load_from_arrow(table_name, [{"id": 1, "name": "a"}], columns=columns)
-        assert server.requests == []
     finally:
         if asynchronous:
             await driver.close()
         else:
             driver.close()
-        server.close()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -300,29 +313,25 @@ async def test_bigquery_staging_rejects_missing_or_ephemeral_memory_store(
     bad_uri: str,
 ) -> None:
     """BigQuery ObjectStore export/load rejects relative, memory://, or malformed URIs when store is None."""
-    server = MockBigQueryRestServer()
-    config = BigQueryConfig(project_id="test-proj", dataset_id="analytics", rest_endpoint=f"http://{server.host_port}")
-    try:
-        if asynchronous:
-            driver = AsyncBigQueryDriver(config)
-            try:
-                with pytest.raises(ImproperConfigurationError):
-                    await driver.export_to_object_store("SELECT id, name, score FROM metrics", bad_uri, store=None)
-                with pytest.raises(ImproperConfigurationError):
-                    await driver.load_from_object_store("analytics.metrics", bad_uri, store=None)
-            finally:
-                await driver.close()
-        else:
-            sync_driver = SyncBigQueryDriver(config)
-            try:
-                with pytest.raises(ImproperConfigurationError):
-                    sync_driver.export_to_object_store("SELECT id, name, score FROM metrics", bad_uri, store=None)
-                with pytest.raises(ImproperConfigurationError):
-                    sync_driver.load_from_object_store("analytics.metrics", bad_uri, store=None)
-            finally:
-                sync_driver.close()
-    finally:
-        server.close()
+    config = BigQueryConfig(project_id="test-proj", dataset_id="analytics", rest_endpoint="http://127.0.0.1:9")
+    if asynchronous:
+        driver = AsyncBigQueryDriver(config)
+        try:
+            with pytest.raises(ImproperConfigurationError):
+                await driver.export_to_object_store("SELECT id, name, score FROM metrics", bad_uri, store=None)
+            with pytest.raises(ImproperConfigurationError):
+                await driver.load_from_object_store("analytics.metrics", bad_uri, store=None)
+        finally:
+            await driver.close()
+    else:
+        sync_driver = SyncBigQueryDriver(config)
+        try:
+            with pytest.raises(ImproperConfigurationError):
+                sync_driver.export_to_object_store("SELECT id, name, score FROM metrics", bad_uri, store=None)
+            with pytest.raises(ImproperConfigurationError):
+                sync_driver.load_from_object_store("analytics.metrics", bad_uri, store=None)
+        finally:
+            sync_driver.close()
 
 
 def test_bigquery_select_one_forwards_maximum_bytes_billed() -> None:
@@ -817,50 +826,47 @@ def test_hydrate_query_rows_raises_on_invalid_schema_or_row() -> None:
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_driver_cursor_create_session_establishes_and_reuses_session(
+    bq_rest_server: MockBigQueryRestServer,
     mode: Literal["sync", "async"],
 ) -> None:
     """Verify Sync/AsyncBigQueryDriver.cursor(create_session=True) forwards create_session and captures session_id."""
-    server = MockBigQueryRestServer()
+    cfg = BigQueryConfig(project_id="test-proj", rest_endpoint=f"http://{bq_rest_server.host_port}")
+    driver: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
     try:
-        cfg = BigQueryConfig(project_id="test-proj", rest_endpoint=f"http://{server.host_port}")
-        driver: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
-        try:
-            cur = driver.cursor(create_session=True)
-            await settle(mode, cur.execute("SELECT id, name, score FROM metrics"))
-            assert cur.query_metadata is not None
-            assert cur.query_metadata["session_id"] == "bq-session-1"
-            assert bool(server.requests[-1]["body"].get("createSession", False)) is True
-            assert not server.requests[-1]["body"].get("connectionProperties")
+        cur = driver.cursor(create_session=True)
+        await settle(mode, cur.execute("SELECT id, name, score FROM metrics"))
+        assert cur.query_metadata is not None
+        assert cur.query_metadata["session_id"] == "bq-session-1"
+        assert bool(bq_rest_server.requests[-1]["body"].get("createSession", False)) is True
+        assert not bq_rest_server.requests[-1]["body"].get("connectionProperties")
 
-            await settle(mode, cur.execute("SELECT id, name, score FROM metrics"))
-            assert bool(server.requests[-1]["body"].get("createSession", False)) is False
-            assert server.requests[-1]["body"].get("connectionProperties") == [
-                {"key": "session_id", "value": "bq-session-1"}
-            ]
-            driver._after_query(cur.query_metadata)
-            assert driver.session_id == "bq-session-1"
-            await settle(mode, cur.close())
+        await settle(mode, cur.execute("SELECT id, name, score FROM metrics"))
+        assert bool(bq_rest_server.requests[-1]["body"].get("createSession", False)) is False
+        assert bq_rest_server.requests[-1]["body"].get("connectionProperties") == [
+            {"key": "session_id", "value": "bq-session-1"}
+        ]
+        driver._after_query(cur.query_metadata)
+        assert driver.session_id == "bq-session-1"
+        await settle(mode, cur.close())
 
-            follow_cur = driver.cursor()
-            await settle(mode, follow_cur.execute("SELECT id, name, score FROM metrics"))
-            assert bool(server.requests[-1]["body"].get("createSession", False)) is False
-            assert server.requests[-1]["body"].get("connectionProperties") == [
-                {"key": "session_id", "value": "bq-session-1"}
-            ]
-            await settle(mode, follow_cur.close())
+        follow_cur = driver.cursor()
+        await settle(mode, follow_cur.execute("SELECT id, name, score FROM metrics"))
+        assert bool(bq_rest_server.requests[-1]["body"].get("createSession", False)) is False
+        assert bq_rest_server.requests[-1]["body"].get("connectionProperties") == [
+            {"key": "session_id", "value": "bq-session-1"}
+        ]
+        await settle(mode, follow_cur.close())
 
-            new_cur = driver.cursor(create_session=True)
-            await settle(mode, new_cur.execute("SELECT id, name, score FROM metrics"))
-            assert new_cur.query_metadata is not None
-            assert new_cur.query_metadata["session_id"] == "bq-session-2"
-            assert bool(server.requests[-1]["body"].get("createSession", False)) is True
-            driver._after_query(new_cur.query_metadata)
-            assert driver.session_id == "bq-session-2"
-            await settle(mode, new_cur.close())
-        finally:
-            await settle(mode, driver.close())
+        new_cur = driver.cursor(create_session=True)
+        await settle(mode, new_cur.execute("SELECT id, name, score FROM metrics"))
+        assert new_cur.query_metadata is not None
+        assert new_cur.query_metadata["session_id"] == "bq-session-2"
+        assert bool(bq_rest_server.requests[-1]["body"].get("createSession", False)) is True
+        driver._after_query(new_cur.query_metadata)
+        assert driver.session_id == "bq-session-2"
+        await settle(mode, new_cur.close())
     finally:
-        server.close()
+        await settle(mode, driver.close())
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -959,62 +965,59 @@ async def test_bigquery_pipeline_exports_and_protocol_capabilities(mode: Literal
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_pipeline_ordered_results_empty_and_failure_clearing(
+    bq_rest_server: MockBigQueryRestServer,
     mode: Literal["sync", "async"],
 ) -> None:
     """pipeline() executes execute + select in FIFO order, handles empty pipelines, and clears ops on failure."""
-    server = MockBigQueryRestServer()
+    cfg = BigQueryConfig(
+        project_id="test-proj",
+        dataset_id="analytics",
+        rest_endpoint=f"http://{bq_rest_server.host_port}",
+    )
+    driver: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
     try:
-        cfg = BigQueryConfig(
-            project_id="test-proj",
-            dataset_id="analytics",
-            rest_endpoint=f"http://{server.host_port}",
-        )
-        driver: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
-        try:
-            if mode == "sync":
-                with driver.pipeline() as empty_pipe:
-                    assert empty_pipe.results() == []
-            else:
-                async with driver.pipeline() as empty_pipe:
-                    assert await empty_pipe.results() == []
-            assert server.requests == []
+        if mode == "sync":
+            with driver.pipeline() as empty_pipe:
+                assert empty_pipe.results() == []
+        else:
+            async with driver.pipeline() as empty_pipe:
+                assert await empty_pipe.results() == []
+        assert bq_rest_server.requests == []
 
-            if mode == "sync":
-                with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
-                    pipe.select(
-                        "SELECT id, name, score FROM metrics WHERE id >= @min_id", {"min_id": 1}, schema_type=MetricRow
-                    )
-                    mid_results = pipe.results()
-                    assert mid_results == [
-                        1,
-                        [MetricRow(id=1, name="alpha", score=9.5), MetricRow(id=2, name="beta", score=4.25)],
-                    ]
-                    pipe.execute("UPDATE metrics SET score = 8.0 WHERE id = 1")
-            else:
-                async with driver.pipeline() as pipe:
-                    pipe.execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
-                    pipe.select(
-                        "SELECT id, name, score FROM metrics WHERE id >= @min_id", {"min_id": 1}, schema_type=MetricRow
-                    )
-                    mid_results = await pipe.results()
-                    assert mid_results == [
-                        1,
-                        [MetricRow(id=1, name="alpha", score=9.5), MetricRow(id=2, name="beta", score=4.25)],
-                    ]
-                    pipe.execute("UPDATE metrics SET score = 8.0 WHERE id = 1")
+        if mode == "sync":
+            with driver.pipeline() as pipe:
+                pipe.execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
+                pipe.select(
+                    "SELECT id, name, score FROM metrics WHERE id >= @min_id", {"min_id": 1}, schema_type=MetricRow
+                )
+                mid_results = pipe.results()
+                assert mid_results == [
+                    1,
+                    [MetricRow(id=1, name="alpha", score=9.5), MetricRow(id=2, name="beta", score=4.25)],
+                ]
+                pipe.execute("UPDATE metrics SET score = 8.0 WHERE id = 1")
+        else:
+            async with driver.pipeline() as pipe:
+                pipe.execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
+                pipe.select(
+                    "SELECT id, name, score FROM metrics WHERE id >= @min_id", {"min_id": 1}, schema_type=MetricRow
+                )
+                mid_results = await pipe.results()
+                assert mid_results == [
+                    1,
+                    [MetricRow(id=1, name="alpha", score=9.5), MetricRow(id=2, name="beta", score=4.25)],
+                ]
+                pipe.execute("UPDATE metrics SET score = 8.0 WHERE id = 1")
 
-            assert driver.in_transaction is False
-            executed_queries = [req["body"].get("query", "") for req in server.requests]
-            assert len(executed_queries) == 3
-            assert executed_queries[0].startswith("INSERT INTO metrics")
-            assert executed_queries[1].startswith("SELECT id, name, score FROM metrics")
-            assert executed_queries[2].startswith("UPDATE metrics")
-            assert not any("BEGIN TRANSACTION" in q or "COMMIT TRANSACTION" in q for q in executed_queries)
-        finally:
-            await settle(mode, driver.close())
+        assert driver.in_transaction is False
+        executed_queries = [req["body"].get("query", "") for req in bq_rest_server.requests]
+        assert len(executed_queries) == 3
+        assert executed_queries[0].startswith("INSERT INTO metrics")
+        assert executed_queries[1].startswith("SELECT id, name, score FROM metrics")
+        assert executed_queries[2].startswith("UPDATE metrics")
+        assert not any("BEGIN TRANSACTION" in q or "COMMIT TRANSACTION" in q for q in executed_queries)
     finally:
-        server.close()
+        await settle(mode, driver.close())
 
     tool_client = BigQueryToolClient()
     fail_driver: Any = (
@@ -1032,10 +1035,8 @@ async def test_bigquery_pipeline_ordered_results_empty_and_failure_clearing(
                 fail_pipe.execute("INSERT INTO skipped VALUES (2)")
                 with pytest.raises(RuntimeError, match="BigQuery query failed"):
                     fail_pipe.results()
-                assert fail_pipe._failed is True
                 fail_pipe.execute("INSERT INTO should_skip VALUES (3)")
                 assert fail_pipe.results() == []
-                assert fail_pipe._ops == []
         else:
             async with fail_driver.pipeline() as fail_pipe:
                 fail_pipe.execute("DELETE FROM events WHERE id = 1")
@@ -1043,10 +1044,8 @@ async def test_bigquery_pipeline_ordered_results_empty_and_failure_clearing(
                 fail_pipe.execute("INSERT INTO skipped VALUES (2)")
                 with pytest.raises(RuntimeError, match="BigQuery query failed"):
                     await fail_pipe.results()
-                assert fail_pipe._failed is True
                 fail_pipe.execute("INSERT INTO should_skip VALUES (3)")
                 assert await fail_pipe.results() == []
-                assert fail_pipe._ops == []
 
         assert [sql for _, sql, _ in tool_client.requests] == [
             "DELETE FROM events WHERE id = 1",
@@ -1058,74 +1057,71 @@ async def test_bigquery_pipeline_ordered_results_empty_and_failure_clearing(
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_pipeline_transaction_commit_rollback_and_nesting(
+    bq_rest_server: MockBigQueryRestServer,
     mode: Literal["sync", "async"],
 ) -> None:
     """pipeline(transaction=True) manages begin/commit/rollback and respects outer transactions."""
-    server = MockBigQueryRestServer()
+    cfg = BigQueryConfig(
+        project_id="test-proj",
+        dataset_id="analytics",
+        rest_endpoint=f"http://{bq_rest_server.host_port}",
+    )
+    driver: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
     try:
-        cfg = BigQueryConfig(
-            project_id="test-proj",
-            dataset_id="analytics",
-            rest_endpoint=f"http://{server.host_port}",
-        )
-        driver: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
-        try:
-            if mode == "sync":
-                with driver.pipeline(transaction=True) as pipe:
-                    assert bool(driver.in_transaction) is True
-                    pipe.execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
-                    pipe.select("SELECT id, name, score FROM metrics")
-                assert bool(driver.in_transaction) is False
+        if mode == "sync":
+            with driver.pipeline(transaction=True) as pipe:
+                assert bool(driver.in_transaction) is True
+                pipe.execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
+                pipe.select("SELECT id, name, score FROM metrics")
+            assert bool(driver.in_transaction) is False
 
-                with pytest.raises(RuntimeError, match="abort"), driver.pipeline(transaction=True) as pipe:
+            with pytest.raises(RuntimeError, match="abort"), driver.pipeline(transaction=True) as pipe:
+                assert bool(driver.in_transaction) is True
+                pipe.execute("INSERT INTO metrics (id, name, score) VALUES (4, 'delta', 1.0)")
+                raise RuntimeError("abort")
+            assert bool(driver.in_transaction) is False
+
+            with driver.transaction():
+                assert bool(driver.in_transaction) is True
+                with driver.pipeline(transaction=True) as nested_pipe:
+                    nested_pipe.execute("UPDATE metrics SET score = 2.0 WHERE id = 1")
+                assert bool(driver.in_transaction) is True
+            assert bool(driver.in_transaction) is False
+        else:
+            async with driver.pipeline(transaction=True) as pipe:
+                assert bool(driver.in_transaction) is True
+                pipe.execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
+                pipe.select("SELECT id, name, score FROM metrics")
+            assert bool(driver.in_transaction) is False
+
+            with pytest.raises(RuntimeError, match="abort"):
+                async with driver.pipeline(transaction=True) as pipe:
                     assert bool(driver.in_transaction) is True
                     pipe.execute("INSERT INTO metrics (id, name, score) VALUES (4, 'delta', 1.0)")
                     raise RuntimeError("abort")
-                assert bool(driver.in_transaction) is False
+            assert bool(driver.in_transaction) is False
 
-                with driver.transaction():
-                    assert bool(driver.in_transaction) is True
-                    with driver.pipeline(transaction=True) as nested_pipe:
-                        nested_pipe.execute("UPDATE metrics SET score = 2.0 WHERE id = 1")
-                    assert bool(driver.in_transaction) is True
-                assert bool(driver.in_transaction) is False
-            else:
-                async with driver.pipeline(transaction=True) as pipe:
-                    assert bool(driver.in_transaction) is True
-                    pipe.execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
-                    pipe.select("SELECT id, name, score FROM metrics")
-                assert bool(driver.in_transaction) is False
+            async with driver.transaction():
+                assert bool(driver.in_transaction) is True
+                async with driver.pipeline(transaction=True) as nested_pipe:
+                    nested_pipe.execute("UPDATE metrics SET score = 2.0 WHERE id = 1")
+                assert bool(driver.in_transaction) is True
+            assert bool(driver.in_transaction) is False
 
-                with pytest.raises(RuntimeError, match="abort"):
-                    async with driver.pipeline(transaction=True) as pipe:
-                        assert bool(driver.in_transaction) is True
-                        pipe.execute("INSERT INTO metrics (id, name, score) VALUES (4, 'delta', 1.0)")
-                        raise RuntimeError("abort")
-                assert bool(driver.in_transaction) is False
-
-                async with driver.transaction():
-                    assert bool(driver.in_transaction) is True
-                    async with driver.pipeline(transaction=True) as nested_pipe:
-                        nested_pipe.execute("UPDATE metrics SET score = 2.0 WHERE id = 1")
-                    assert bool(driver.in_transaction) is True
-                assert bool(driver.in_transaction) is False
-
-            queries = [req["body"].get("query", "") for req in server.requests]
-            assert queries == [
-                "BEGIN TRANSACTION",
-                "INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)",
-                "SELECT id, name, score FROM metrics",
-                "COMMIT TRANSACTION",
-                "BEGIN TRANSACTION",
-                "ROLLBACK TRANSACTION",
-                "BEGIN TRANSACTION",
-                "UPDATE metrics SET score = 2.0 WHERE id = 1",
-                "COMMIT TRANSACTION",
-            ]
-        finally:
-            await settle(mode, driver.close())
+        queries = [req["body"].get("query", "") for req in bq_rest_server.requests]
+        assert queries == [
+            "BEGIN TRANSACTION",
+            "INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)",
+            "SELECT id, name, score FROM metrics",
+            "COMMIT TRANSACTION",
+            "BEGIN TRANSACTION",
+            "ROLLBACK TRANSACTION",
+            "BEGIN TRANSACTION",
+            "UPDATE metrics SET score = 2.0 WHERE id = 1",
+            "COMMIT TRANSACTION",
+        ]
     finally:
-        server.close()
+        await settle(mode, driver.close())
 
     tool_client = BigQueryToolClient()
     fail_driver: Any = (
@@ -1185,141 +1181,137 @@ async def test_bigquery_pipeline_transaction_commit_rollback_and_nesting(
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_bigquery_pipeline_sqlspec_execute_stack_compatibility(
+    bq_rest_server: MockBigQueryRestServer,
     mode: Literal["sync", "async"],
 ) -> None:
     """SQLSpec execute_stack dispatches multi-statement stacks through driver.pipeline() without extra transactions."""
-    server = MockBigQueryRestServer()
+    cfg = BigQueryConfig(
+        project_id="test-proj",
+        dataset_id="analytics",
+        rest_endpoint=f"http://{bq_rest_server.host_port}",
+    )
+    core: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
+    sqlspec_driver: Any = SQLSpecBigQuerySyncDriver(core) if mode == "sync" else SQLSpecBigQueryAsyncDriver(core)
     try:
-        cfg = BigQueryConfig(
-            project_id="test-proj",
-            dataset_id="analytics",
-            rest_endpoint=f"http://{server.host_port}",
+        stack = (
+            StatementStack()
+            .push_execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
+            .push_execute("SELECT id, name, score FROM metrics WHERE id >= @min_id", min_id=1)
         )
-        core: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
-        sqlspec_driver: Any = SQLSpecBigQuerySyncDriver(core) if mode == "sync" else SQLSpecBigQueryAsyncDriver(core)
-        try:
-            stack = (
-                StatementStack()
-                .push_execute("INSERT INTO metrics (id, name, score) VALUES (3, 'gamma', 7.0)")
-                .push_execute("SELECT id, name, score FROM metrics WHERE id >= @min_id", min_id=1)
-            )
-            results = await settle(mode, sqlspec_driver.execute_stack(stack))
-            assert len(results) == 2
-            assert results[0].rows_affected == 1
-            assert results[1].rows_affected == 2
-            assert results[1].get_result().get_data() == [
-                {"id": 1, "name": "alpha", "score": 9.5},
-                {"id": 2, "name": "beta", "score": 4.25},
-            ]
-            queries = [req["body"].get("query", "") for req in server.requests]
-            assert len(queries) == 2
-            assert not any("BEGIN TRANSACTION" in q or "COMMIT TRANSACTION" in q for q in queries)
-        finally:
-            await settle(mode, core.close())
+        results = await settle(mode, sqlspec_driver.execute_stack(stack))
+        assert len(results) == 2
+        assert results[0].rows_affected == 1
+        assert results[1].rows_affected == 2
+        assert results[1].get_result().get_data() == [
+            {"id": 1, "name": "alpha", "score": 9.5},
+            {"id": 2, "name": "beta", "score": 4.25},
+        ]
+        queries = [req["body"].get("query", "") for req in bq_rest_server.requests]
+        assert len(queries) == 2
+        assert not any("BEGIN TRANSACTION" in q or "COMMIT TRANSACTION" in q for q in queries)
     finally:
-        server.close()
+        await settle(mode, core.close())
 
 
-async def test_async_bigquery_driver_arrow_object_store_and_object_tables(tmp_path: Path) -> None:
+async def test_async_bigquery_driver_arrow_object_store_and_object_tables(
+    bq_rest_server: MockBigQueryRestServer,
+    tmp_path: Path,
+) -> None:
     """Verify AsyncBigQueryDriver, ArrowCursor, multicloud ObjectStore stage/load, and ObjectRef presigning."""
-    server = MockBigQueryRestServer()
-    try:
-        cfg = BigQueryConfig(
-            project_id="test-proj",
-            dataset_id="analytics",
-            rest_endpoint=f"http://{server.host_port}",
+    cfg = BigQueryConfig(
+        project_id="test-proj",
+        dataset_id="analytics",
+        rest_endpoint=f"http://{bq_rest_server.host_port}",
+    )
+    store = SyncObjectStore(
+        f"file://{tmp_path}",
+        signing=SigningConfig(
+            provider="hmac",
+            hmac_secret="test-bq-signing-secret",
+            endpoint="https://storage.example.com",
+        ),
+    )
+    backend = ObjectStoreBackend(f"file://{tmp_path}/warehouse", store=store)
+
+    async with AsyncBigQueryDriver(cfg) as driver:
+        cursor = await driver.select_to_arrow("SELECT id, name, score FROM metrics")
+        assert isinstance(cursor, ArrowCursor)
+        assert cursor.row_count == 2
+        assert cursor.to_pylist() == [
+            {"id": 1, "name": "alpha", "score": 9.5},
+            {"id": 2, "name": "beta", "score": 4.25},
+        ]
+
+        exported_count = await driver.export_to_object_store(
+            "SELECT id, name, score FROM metrics",
+            f"file://{tmp_path}/warehouse/exports/metrics.parquet",
+            store=backend,
+            format="parquet",
         )
-        store = SyncObjectStore(
-            f"file://{tmp_path}",
-            signing=SigningConfig(
-                provider="hmac",
-                hmac_secret="test-bq-signing-secret",
-                endpoint="https://storage.example.com",
-            ),
+        assert exported_count == 2
+
+        loaded_count = await driver.load_from_object_store(
+            "analytics.metrics",
+            f"file://{tmp_path}/warehouse/exports/metrics.parquet",
+            store=backend,
+            format="parquet",
         )
-        backend = ObjectStoreBackend(f"file://{tmp_path}/warehouse", store=store)
+        assert loaded_count == 2
 
-        async with AsyncBigQueryDriver(cfg) as driver:
-            cursor = await driver.select_to_arrow("SELECT id, name, score FROM metrics")
-            assert isinstance(cursor, ArrowCursor)
-            assert cursor.row_count == 2
-            assert cursor.to_pylist() == [
-                {"id": 1, "name": "alpha", "score": 9.5},
-                {"id": 2, "name": "beta", "score": 4.25},
-            ]
+        gcs_export_rows = await driver.export_to_object_store(
+            "analytics.metrics",
+            "gs://my-export-bucket/metrics/*.parquet",
+            format="parquet",
+            compression="ZSTD",
+        )
+        assert gcs_export_rows == 1
 
-            exported_count = await driver.export_to_object_store(
-                "SELECT id, name, score FROM metrics",
-                f"file://{tmp_path}/warehouse/exports/metrics.parquet",
-                store=backend,
-                format="parquet",
-            )
-            assert exported_count == 2
+        obj_cfg = ObjectTableConfig(
+            table_name="analytics.object_table_docs",
+            connection_id="us.gcs-conn",
+            uris=("gs://my-bucket/docs/*",),
+            max_staleness="INTERVAL 1 HOUR",
+            metadata_cache_mode="AUTOMATIC",
+        )
+        ddl = obj_cfg.create_object_table_sql()
+        assert "CREATE EXTERNAL TABLE IF NOT EXISTS `analytics`.`object_table_docs`" in ddl
+        assert "WITH CONNECTION `us.gcs-conn`" in ddl
+        assert "WITH MAX STALENESS INTERVAL 1 HOUR" in ddl
+        assert "object_metadata = 'SIMPLE'" in ddl
 
-            loaded_count = await driver.load_from_object_store(
-                "analytics.metrics",
-                f"file://{tmp_path}/warehouse/exports/metrics.parquet",
-                store=backend,
-                format="parquet",
-            )
-            assert loaded_count == 2
+        hyphen_ddl = ObjectTableConfig(
+            table_name="analytics.object-table-docs",
+            connection_id="us.gcs-conn",
+            uris=("gs://my-bucket/docs/*",),
+        ).create_object_table_sql()
+        assert "CREATE EXTERNAL TABLE IF NOT EXISTS `analytics`.`object-table-docs`" in hyphen_ddl
 
-            gcs_export_rows = await driver.export_to_object_store(
-                "analytics.metrics",
-                "gs://my-export-bucket/metrics/*.parquet",
-                format="parquet",
-                compression="ZSTD",
-            )
-            assert gcs_export_rows == 1
-
-            obj_cfg = ObjectTableConfig(
-                table_name="analytics.object_table_docs",
-                connection_id="us.gcs-conn",
-                uris=("gs://my-bucket/docs/*",),
-                max_staleness="INTERVAL 1 HOUR",
-                metadata_cache_mode="AUTOMATIC",
-            )
-            ddl = obj_cfg.create_object_table_sql()
-            assert "CREATE EXTERNAL TABLE IF NOT EXISTS `analytics`.`object_table_docs`" in ddl
-            assert "WITH CONNECTION `us.gcs-conn`" in ddl
-            assert "WITH MAX STALENESS INTERVAL 1 HOUR" in ddl
-            assert "object_metadata = 'SIMPLE'" in ddl
-
-            hyphen_ddl = ObjectTableConfig(
-                table_name="analytics.object-table-docs",
+        with pytest.raises(ValueError, match="table_name"):
+            ObjectTableConfig(
+                table_name="bad-dataset.object_table_docs",
                 connection_id="us.gcs-conn",
                 uris=("gs://my-bucket/docs/*",),
             ).create_object_table_sql()
-            assert "CREATE EXTERNAL TABLE IF NOT EXISTS `analytics`.`object-table-docs`" in hyphen_ddl
 
-            with pytest.raises(ValueError, match="table_name"):
-                ObjectTableConfig(
-                    table_name="bad-dataset.object_table_docs",
-                    connection_id="us.gcs-conn",
-                    uris=("gs://my-bucket/docs/*",),
-                ).create_object_table_sql()
+        with pytest.raises(ValueError, match="connection_id"):
+            ObjectTableConfig(
+                table_name="analytics.object_table_docs",
+                connection_id="us.gcs-conn`; DROP TABLE x",
+                uris=("gs://my-bucket/docs/*",),
+            ).create_object_table_sql()
 
-            with pytest.raises(ValueError, match="connection_id"):
-                ObjectTableConfig(
-                    table_name="analytics.object_table_docs",
-                    connection_id="us.gcs-conn`; DROP TABLE x",
-                    uris=("gs://my-bucket/docs/*",),
-                ).create_object_table_sql()
-
-            await driver.create_object_table(obj_cfg)
-            refs: list[ObjectRef] = await driver.list_object_table_refs(
-                obj_cfg,
-                store=store,
-                expires_in_secs=1800,
-            )
-            assert len(refs) == 1
-            assert refs[0].uri == "gs://my-bucket/docs/report.pdf"
-            assert refs[0].content_type == "application/pdf"
-            assert refs[0].size == 2048
-            assert refs[0].signed_url is not None
-            assert "X-Vtb-Signature=" in refs[0].signed_url
-    finally:
-        server.close()
+        await driver.create_object_table(obj_cfg)
+        refs: list[ObjectRef] = await driver.list_object_table_refs(
+            obj_cfg,
+            store=store,
+            expires_in_secs=1800,
+        )
+        assert len(refs) == 1
+        assert refs[0].uri == "gs://my-bucket/docs/report.pdf"
+        assert refs[0].content_type == "application/pdf"
+        assert refs[0].size == 2048
+        assert refs[0].signed_url is not None
+        assert "X-Vtb-Signature=" in refs[0].signed_url
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

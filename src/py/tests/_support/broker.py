@@ -39,6 +39,10 @@ __all__ = (
     "InMemoryAsyncNotificationSource",
     "InMemoryAsyncRESPQueueStoreDriver",
     "InMemoryRESPQueueStoreDriver",
+    "MockBroker",
+    "MockLeaseGrant",
+    "MockStatementCache",
+    "MockStatementEntry",
     "NoQuarantineBroker",
     "RecordingBroker",
     "RecordingLease",
@@ -1525,3 +1529,100 @@ class StatefulAsyncQueueStore(AsyncQueueStore, AsyncQueuePayloadCapable):
 
     async def aclose(self) -> None:
         """No-op async close for the in-memory store."""
+
+
+class MockLeaseGrant:
+    """Minimal lease grant handle released through an owning ``MockBroker``."""
+
+    __slots__ = ("_broker", "generation", "slot_index")
+
+    def __init__(self, broker: "MockBroker | None" = None, slot_index: int = 0, generation: int = 1) -> None:
+        self._broker = broker
+        self.slot_index = slot_index
+        self.generation = generation
+
+    def release(self) -> None:
+        """Notify the owning broker that this lease generation has been released."""
+        if self._broker is not None:
+            self._broker.release(self.slot_index, self.generation)
+
+
+class MockStatementEntry:
+    """Cached prepared-statement entry stored by ``MockStatementCache``."""
+
+    __slots__ = ("compiled_sql", "param_count", "param_plan")
+
+    def __init__(self, param_count: int, compiled_sql: bytes, param_plan: bytes) -> None:
+        self.param_count = param_count
+        self.compiled_sql = compiled_sql
+        self.param_plan = param_plan
+
+
+class MockStatementCache:
+    """In-memory statement cache recording hits and misses for broker unit tests."""
+
+    def __init__(self) -> None:
+        self.entries: dict[tuple[int, bytes], MockStatementEntry] = {}
+        self.hits: int = 0
+        self.misses: int = 0
+
+    def lookup(self, dialect_tag: int, raw_sql: object) -> MockStatementEntry | None:
+        """Look up a cached statement entry by dialect tag and raw SQL bytes."""
+        if not isinstance(raw_sql, bytes):
+            msg = "raw_sql must be bytes"
+            raise TypeError(msg)
+        key = (dialect_tag, raw_sql)
+        if key in self.entries:
+            self.hits += 1
+            return self.entries[key]
+        self.misses += 1
+        return None
+
+    def insert(
+        self,
+        dialect_tag: int,
+        raw_sql: object,
+        param_count: int,
+        compiled_sql: bytes,
+        param_plan: bytes,
+    ) -> bool:
+        """Store a compiled statement entry keyed by dialect tag and raw SQL bytes."""
+        if not isinstance(raw_sql, bytes):
+            msg = "raw_sql must be bytes"
+            raise TypeError(msg)
+        self.entries[(dialect_tag, raw_sql)] = MockStatementEntry(param_count, compiled_sql, param_plan)
+        return True
+
+
+class MockBroker:
+    """Minimal broker double counting lease acquisitions/releases and exposing a statement cache."""
+
+    def __init__(self) -> None:
+        self.acquired: int = 0
+        self.released: int = 0
+        self._statement_cache = MockStatementCache()
+
+    def acquire(
+        self,
+        *,
+        bind_key: str | None = "default",
+        worker_id: int | None = None,
+    ) -> MockLeaseGrant:
+        """Acquire a synthetic lease grant and increment the acquisition count."""
+        _ = (bind_key, worker_id)
+        self.acquired += 1
+        return MockLeaseGrant(self, slot_index=0, generation=self.acquired)
+
+    def release(self, slot_index: int, generation: int) -> bool:
+        """Record release of a lease generation."""
+        _ = (slot_index, generation)
+        self.released += 1
+        return True
+
+    def quarantine(self, lease: Any, /) -> None:
+        """Accept a quarantined lease without side effects."""
+        _ = lease
+
+    def statement_cache(self) -> MockStatementCache:
+        """Return the broker's in-memory statement cache double."""
+        return self._statement_cache

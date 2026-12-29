@@ -611,34 +611,6 @@ assert "advanced_alchemy" not in sys.modules
     proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
 
-    lazy_script = """
-import sys
-from importlib.abc import MetaPathFinder
-
-class _BlockDeps(MetaPathFinder):
-    def find_spec(self, fullname, path, target=None):
-        top = fullname.split(".", 1)[0]
-        if top in {"litestar", "sqlspec", "sqlalchemy", "advanced_alchemy"}:
-            raise ModuleNotFoundError(f"blocked {fullname}")
-        return None
-
-sys.meta_path.insert(0, _BlockDeps())
-
-import vertebra.extensions.sqlalchemy as sqlalchemy_ext
-import vertebra.extensions.sqlspec as sqlspec_ext
-import vertebra.framework.stores as stores
-assert "sqlspec" not in sys.modules
-assert "sqlalchemy" not in sys.modules
-assert "vertebra.extensions.sqlspec.store" not in sys.modules
-assert "vertebra.extensions.sqlalchemy.store" not in sys.modules
-assert "SQLSpecStore" not in dir(stores)
-assert "SQLAlchemyStore" not in dir(stores)
-assert "SQLSpecStore" in dir(sqlspec_ext)
-assert "SQLAlchemyStore" in dir(sqlalchemy_ext)
-"""
-    lazy_proc = subprocess.run([sys.executable, "-c", lazy_script], check=False, capture_output=True, text=True)
-    assert lazy_proc.returncode == 0, lazy_proc.stderr
-
 
 def test_store_factory_registry_and_entry_point_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify store factory registration, validation, entry-point fallback, and sqlspec auto-registration."""

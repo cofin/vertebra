@@ -1036,6 +1036,7 @@ def test_schema_and_pydantic_caches_concurrent_eviction_stay_bounded() -> None:
     dynamic_models = [
         pydantic.create_model(f"_DynamicCacheModel_{idx}", value=(int, ...)) for idx in range(total_types)
     ]
+    dynamic_dcs = [dataclasses.make_dataclass(f"_DynamicCacheDc_{idx}", [("value", int)]) for idx in range(total_types)]
     barrier = threading.Barrier(thread_count)
 
     def _worker(worker_idx: int) -> None:
@@ -1046,8 +1047,7 @@ def test_schema_and_pydantic_caches_concurrent_eviction_stay_bounded() -> None:
             assert can_vectorcall_hydrate_schema(model_cls) is False
             hydrated: list[Any] = to_schema([{"value": str(idx)}], schema_type=model_cls)
             assert hydrated[0].value == idx
-            dyn_dc = dataclasses.make_dataclass(f"_DynamicCacheDc_{idx}", [("value", int)])
-            assert can_vectorcall_hydrate_schema(dyn_dc) is True
+            assert can_vectorcall_hydrate_schema(dynamic_dcs[idx]) is True
 
     with ThreadPoolExecutor(max_workers=thread_count) as pool:
         futures = [pool.submit(_worker, i) for i in range(thread_count)]
@@ -1057,3 +1057,14 @@ def test_schema_and_pydantic_caches_concurrent_eviction_stay_bounded() -> None:
     assert len(schema_mod._HYDRATOR_CACHE) <= 1024
     assert len(schema_mod._VECTORCALL_ELIGIBLE_CACHE) <= 1024
     assert len(pydantic_mod._TYPE_ADAPTER_CACHE) <= 1024
+
+
+def test_can_vectorcall_hydrate_schema_handles_repeated_type_args() -> None:
+    """Verify repeated type arguments inside one generic field stay vectorcall-eligible without re-visiting."""
+
+    @dataclasses.dataclass
+    class _RepeatedArgsRow:
+        pair: tuple[int, int]
+        mapping: dict[str, str]
+
+    assert can_vectorcall_hydrate_schema(_RepeatedArgsRow) is True

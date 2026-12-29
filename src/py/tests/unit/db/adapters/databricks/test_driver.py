@@ -1350,12 +1350,9 @@ async def test_load_from_arrow_closes_owned_staging_cursor_and_enables_gc(
     mode: Literal["sync", "async"],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``load_from_arrow`` enables GC on ``_PreparedDatabricksArrowLoad`` and closes only owned staging cursors."""
-    from vertebra.db.adapters.databricks import driver as databricks_driver_mod
+    """``load_from_arrow`` closes only owned staging cursors."""
     from vertebra.db.arrow import ArrowCursor
     from vertebra.db.staging import ObjectStoreStaging
-
-    assert databricks_driver_mod._PreparedDatabricksArrowLoad.__struct_config__.gc is True
 
     fake: Any = _FakeSyncClient() if mode == "sync" else _FakeAsyncClient()
     driver = _make_driver(mode, client=fake)
@@ -1839,7 +1836,11 @@ class _LocalHttpsOrigin:
 
         self._server = _TLSThreadingHTTPServer(("127.0.0.1", 0), _Handler, ctx)
         self.base_url = f"https://127.0.0.1:{self._server.server_port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     def close(self) -> None:

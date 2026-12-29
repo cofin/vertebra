@@ -255,6 +255,9 @@ async def test_dns_validation_is_cached_for_the_ttl(monkeypatch: pytest.MonkeyPa
         clock=lambda: now[0],
     )
     dispatcher.add_config("task", PushNotificationConfig(url="https://hooks.example.test/a2a"), "owner")
+    dispatcher.set_config("task-2", PushNotificationConfig(url="https://hooks.example.test/a2a"), "owner")
+    dispatcher.set_config("task-3", PushNotificationConfig(url="https://hooks.example.test/a2a"), "owner")
+    assert lookups == ["hooks.example.test"]
     for index in range(50):
         dispatcher.enqueue("task", _artifact_event("task", index), owner_id="owner")
     async with asyncio.timeout(5):

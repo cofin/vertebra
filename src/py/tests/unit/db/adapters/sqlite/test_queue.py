@@ -86,6 +86,15 @@ def _make_envelope(
     )
 
 
+def _open_sqlite_store(
+    mode: Literal["sync", "async"],
+    path: str = ":memory:",
+) -> tuple[Any, Any]:
+    """Create a SQLite driver and matching sync or async queue store."""
+    driver = _DRIVER_CLASSES[mode](SQLiteConfig(path=path))
+    return driver, _STORE_CLASSES[mode](driver)
+
+
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("use_file", [False, True], ids=["memory", "wal_file"])
 async def test_sqlite_queue_store_schema_pragmas_and_protocols(
@@ -94,9 +103,7 @@ async def test_sqlite_queue_store_schema_pragmas_and_protocols(
     tmp_path: "Path",
 ) -> None:
     """Verify protocol conformance, WAL and busy_timeout pragmas, idempotent schema creation, and table validation."""
-    cfg = SQLiteConfig(path=str(tmp_path / f"queue_{mode}.db")) if use_file else SQLiteConfig(path=":memory:")
-    driver = _DRIVER_CLASSES[mode](cfg)
-    store = _STORE_CLASSES[mode](driver)
+    driver, store = _open_sqlite_store(mode, str(tmp_path / f"queue_{mode}.db") if use_file else ":memory:")
     try:
         assert isinstance(store, _STORE_PROTOCOLS[mode])
         assert isinstance(store, _RELEASE_PROTOCOLS[mode])
@@ -136,8 +143,7 @@ async def test_sqlite_queue_store_priority_scheduling_expiration_and_ack_result(
     mode: Literal["sync", "async"],
 ) -> None:
     """Verify priority ordering, delayed scheduling promotion, expiration skipping, and fenced ack with result."""
-    driver = _DRIVER_CLASSES[mode](SQLiteConfig(path=":memory:"))
-    store = _STORE_CLASSES[mode](driver)
+    _, store = _open_sqlite_store(mode)
     try:
         await settle(mode, store.ensure_schema())
         now_ms = int(time.time() * 1000)
@@ -280,8 +286,7 @@ async def test_sqlite_queue_store_nack_retry_dlq_heartbeat_and_reap_stale(
     mode: Literal["sync", "async"],
 ) -> None:
     """Verify nack retries vs dead-letter, DLQ replay, heartbeat renewal, cooperative cancel, and stale reaping."""
-    driver = _DRIVER_CLASSES[mode](SQLiteConfig(path=":memory:"))
-    store = _STORE_CLASSES[mode](driver)
+    _, store = _open_sqlite_store(mode)
     try:
         await settle(mode, store.ensure_schema())
         await settle(
@@ -362,8 +367,7 @@ async def test_sqlite_queue_store_leases_idempotency_introspection_purge_and_eve
     mode: Literal["sync", "async"],
 ) -> None:
     """Verify cron leases, idempotency/forever keys, list_tasks pagination, stats, cancel, retry, purge, and events."""
-    driver = _DRIVER_CLASSES[mode](SQLiteConfig(path=":memory:"))
-    store = _STORE_CLASSES[mode](driver)
+    _, store = _open_sqlite_store(mode)
     try:
         await settle(mode, store.ensure_schema())
 
@@ -650,8 +654,7 @@ async def test_sqlite_queue_backend_memory_sync_and_ownership_close(tmp_path: "P
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_queue_store_auxiliary_methods_and_validation(mode: Literal["sync", "async"]) -> None:
     """Verify assign_worker, touch/null heartbeats, interrupt_task, expire_overdue, unique keys, and bounds checks."""
-    driver = _DRIVER_CLASSES[mode](SQLiteConfig(path=":memory:"))
-    store = _STORE_CLASSES[mode](driver)
+    _, store = _open_sqlite_store(mode)
     try:
         await settle(mode, store.ensure_schema())
         now_ms = int(time.time() * 1000)
@@ -714,8 +717,7 @@ async def test_sqlite_queue_store_auxiliary_methods_and_validation(mode: Literal
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_sqlite_queue_store_metadata_persistence_and_migration(mode: Literal["sync", "async"]) -> None:
     """Verify SQLite queue stores persist nested JSON metadata, store NULL for empty metadata, and migrate legacy schemas."""
-    driver = _DRIVER_CLASSES[mode](SQLiteConfig(path=":memory:"))
-    store = _STORE_CLASSES[mode](driver)
+    driver, store = _open_sqlite_store(mode)
     try:
         await settle(
             mode,
@@ -922,15 +924,8 @@ async def test_sqlite_replace_payload_ready_only_expire_and_reserve_identity_exh
     tmp_path: "Path",
 ) -> None:
     """Verify SQLite replace_payload CAS, ready-only expire_overdue, and RuntimeError on exhausted reserve_identity."""
-    cfg = SQLiteConfig(database=str(tmp_path / f"cas_{mode}.db"))
-    if mode == "sync":
-        driver: Any = SyncSQLiteDriver(cfg)
-        store: Any = SyncSQLiteQueueStore(driver)
-        assert isinstance(store, SyncQueuePayloadCapable)
-    else:
-        driver = AsyncSQLiteDriver(cfg)
-        store = AsyncSQLiteQueueStore(driver)
-        assert isinstance(store, AsyncQueuePayloadCapable)
+    driver, store = _open_sqlite_store(mode, str(tmp_path / f"cas_{mode}.db"))
+    assert isinstance(cast("object", store), SyncQueuePayloadCapable if mode == "sync" else AsyncQueuePayloadCapable)
 
     try:
         await settle(mode, store.ensure_schema())

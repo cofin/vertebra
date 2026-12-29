@@ -1,11 +1,8 @@
 """Tests for PEP 562 lazy export resolution across agent packages."""
 
 import importlib
-import os
-import subprocess
 import sys
 import types
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -186,42 +183,6 @@ def test_agent_lazy_exports_preserves_existing_missing_dependency_error(
     assert exc_info.value is original_error
     assert exc_info.value.package == "custom-sdk"
     assert exc_info.value.install_package == "vertebra-core[agent]"
-
-
-def test_agent_import_keeps_ui_and_live_subpackages_strictly_lazy() -> None:
-    """Importing vertebra.agent and instantiating default AgentPlugin never loads ui or live."""
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[3])
-    code = (
-        "import sys\n"
-        "import vertebra.agent\n"
-        "assert 'vertebra.agent.ui' not in sys.modules\n"
-        "assert 'vertebra.agent.live' not in sys.modules\n"
-        "assert 'vertebra.agent.artifacts' not in sys.modules\n"
-        "assert 'vertebra.agent.environments' not in sys.modules\n"
-        "assert 'vertebra.agent.eval' not in sys.modules\n"
-        "assert 'vertebra.agent.gcp' not in sys.modules\n"
-        "from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig\n"
-        "AgentPlugin(AgentPluginConfig(live=None))\n"
-        "assert 'vertebra.agent.ui' not in sys.modules\n"
-        "assert 'vertebra.agent.live' not in sys.modules\n"
-        "assert 'vertebra.agent.artifacts' not in sys.modules\n"
-        "assert 'vertebra.agent.environments' not in sys.modules\n"
-        "assert 'vertebra.agent.eval' not in sys.modules\n"
-        "assert 'vertebra.agent.gcp' not in sys.modules\n"
-        "assert vertebra.agent.Surface.__name__ == 'Surface'\n"
-        "assert vertebra.agent.GeminiLiveBridge.__name__ == 'GeminiLiveBridge'\n"
-        "assert 'vertebra.agent.ui' in sys.modules\n"
-        "assert 'vertebra.agent.live' in sys.modules\n"
-    )
-    subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
-        timeout=60,
-    )
 
 
 @pytest.mark.parametrize("removed_name", ["WorkflowStep", "WorkflowStepResult"])

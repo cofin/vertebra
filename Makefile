@@ -330,10 +330,12 @@ live-cloud-test:                                    ## Run opt-in live cloud and
 TEST_ENGINES := sqlite duckdb mysql mssql oracle postgres redis valkey databricks mongodb db2 sybase bigquery spanner datafusion
 CONFORMANCE_ENGINES := sqlite duckdb mysql mssql sybase
 SQLSPEC_ADAPTER_CONTRACTS := src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_stores_contract.py
-SA_DIALECT_MATRIX := src/py/tests/unit/extensions/sqlalchemy/test_dialect_compilation_matrix.py
-SQL_CORE_SHARED_TESTS := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/db/test_optional_driver_wheels.py
-SQL_SHARED_TESTS := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py
-GCP_SHARED_TESTS := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_gcp_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py
+SA_DIALECT_MATRIX := src/py/tests/unit/extensions/sqlalchemy/test_dialects.py src/py/tests/unit/extensions/sqlalchemy/test_dialect_compilation_matrix.py
+DB_SHARED_CONTRACTS := src/py/tests/unit/db/driver/test_sql_queue_base.py src/py/tests/unit/db/driver/test_cursor_contract.py src/py/tests/unit/db/driver/test_pipeline.py src/py/tests/unit/db/test_cdc.py
+DJANGO_ORM_TESTS := src/py/tests/unit/extensions/django/test_orm.py
+SQL_CORE_SHARED_TESTS := $(SQLSPEC_ADAPTER_CONTRACTS) $(SA_DIALECT_MATRIX) src/py/tests/unit/db/driver/test_pipeline.py src/py/tests/unit/db/test_optional_driver_wheels.py
+SQL_SHARED_TESTS := $(SQLSPEC_ADAPTER_CONTRACTS) $(SA_DIALECT_MATRIX) $(DB_SHARED_CONTRACTS) src/py/tests/unit/db/test_optional_driver_wheels.py
+GCP_SHARED_TESTS := $(SQL_SHARED_TESTS) src/py/tests/unit/extensions/sqlalchemy/test_alembic.py $(DJANGO_ORM_TESTS)
 RESP_SHARED_TESTS := src/py/tests/unit/db/test_optional_driver_wheels.py $(wildcard src/py/tests/unit/framework/test_queue_*.py src/py/tests/unit/framework/test_channels.py) src/py/tests/integration/db/test_driver_conformance.py
 
 ENGINE_RS_ARGS_mysql := -p vertebra-mysql -p vertebra-db --features gcp,vertebra-mysql/test-server
@@ -344,24 +346,22 @@ ENGINE_RS_PY_ENV_postgres := 1
 
 ENGINE_STUB_datafusion := none
 
-ENGINE_PY_EXTRA_duckdb := src/py/tests/unit/extensions/django/test_duckdb_backend.py src/py/tests/integration/db/test_duckdb_native.py
+ENGINE_PY_EXTRA_duckdb := src/py/tests/integration/db/test_duckdb_native.py
 ENGINE_PY_EXTRA_mysql := src/py/tests/integration/db/test_mysql_native.py
-ENGINE_PY_EXTRA_mssql := src/py/tests/unit/extensions/django/test_mssql_backend.py src/py/tests/integration/db/test_mssql_native.py
+ENGINE_PY_EXTRA_mssql := src/py/tests/integration/db/test_mssql_native.py
 ENGINE_PY_EXTRA_oracle := src/py/tests/integration/db/test_oracle_native.py
-ENGINE_PY_EXTRA_databricks := src/py/tests/unit/extensions/sqlalchemy/test_databricks_dialect.py
-ENGINE_PY_EXTRA_db2 := src/py/tests/unit/extensions/sqlalchemy/test_db2_dialect.py
-ENGINE_PY_EXTRA_sybase := src/py/tests/unit/extensions/sqlalchemy/test_sybase_dialect.py src/py/tests/integration/db/test_sybase_native.py
-ENGINE_PY_EXTRA_bigquery := src/py/tests/unit/extensions/django/test_bigquery_backend.py
-ENGINE_PY_EXTRA_spanner := src/py/tests/unit/extensions/django/test_spanner_backend.py
+ENGINE_PY_EXTRA_sybase := src/py/tests/integration/db/test_sybase_native.py
 
 ENGINE_PY_PATHS_redis := src/py/tests/unit/db/adapters/redis_valkey
 ENGINE_PY_PATHS_valkey := src/py/tests/unit/db/adapters/redis_valkey
 
+ENGINE_PY_SHARED_duckdb := $(SQL_SHARED_TESTS) $(DJANGO_ORM_TESTS) src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_SHARED_mssql := $(SQL_SHARED_TESTS) $(DJANGO_ORM_TESTS) src/py/tests/integration/db/test_driver_conformance.py
 ENGINE_PY_SHARED_redis := $(RESP_SHARED_TESTS)
 ENGINE_PY_SHARED_valkey := $(RESP_SHARED_TESTS)
 ENGINE_PY_SHARED_databricks := $(SQL_CORE_SHARED_TESTS)
 ENGINE_PY_SHARED_db2 := $(SQL_CORE_SHARED_TESTS)
-ENGINE_PY_SHARED_mongodb := src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_SHARED_mongodb := src/py/tests/unit/db/test_cdc.py src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
 ENGINE_PY_SHARED_bigquery := $(GCP_SHARED_TESTS)
 ENGINE_PY_SHARED_spanner := $(GCP_SHARED_TESTS)
 ENGINE_PY_SHARED_datafusion := $(SQLSPEC_ADAPTER_CONTRACTS)
@@ -369,10 +369,11 @@ ENGINE_PY_SHARED_datafusion := $(SQLSPEC_ADAPTER_CONTRACTS)
 ENGINE_PY_FILTER_redis := redis and not docker
 ENGINE_PY_FILTER_valkey := valkey and not docker
 ENGINE_PY_FILTER_mongodb := mongodb or document
+ENGINE_PY_FILTER_spanner := spanner or spangres
 
 _engine_rs_args = $(filter-out none,$(if $(ENGINE_RS_ARGS_$1),$(ENGINE_RS_ARGS_$1),-p vertebra-$1 --locked))
 _engine_stub = $(filter-out none,$(if $(ENGINE_STUB_$1),$(ENGINE_STUB_$1),vertebra.db.adapters.$1._native))
-_engine_py_paths = $(if $(ENGINE_PY_PATHS_$1),$(ENGINE_PY_PATHS_$1),src/py/tests/unit/db/adapters/$1 $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_$1*.py) $(ENGINE_PY_EXTRA_$1))
+_engine_py_paths = $(if $(ENGINE_PY_PATHS_$1),$(ENGINE_PY_PATHS_$1),src/py/tests/unit/db/adapters/$1 $(ENGINE_PY_EXTRA_$1))
 _engine_py_shared = $(if $(ENGINE_PY_SHARED_$1),$(ENGINE_PY_SHARED_$1),$(SQL_SHARED_TESTS)$(if $(filter $1,$(CONFORMANCE_ENGINES)), src/py/tests/integration/db/test_driver_conformance.py))
 _engine_py_filter = $(if $(ENGINE_PY_FILTER_$1),$(ENGINE_PY_FILTER_$1),$1)
 

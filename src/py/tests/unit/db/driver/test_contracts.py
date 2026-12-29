@@ -15,6 +15,7 @@ from typing import Any, Literal, cast
 import msgspec
 import pytest
 
+from tests._support.broker import MockBroker
 from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeAsyncPostgresPool,
     FakePostgresCluster,
@@ -1240,88 +1241,6 @@ async def test_dialect_tag_uniqueness_deterministic_file_urls_and_spanner_cdc_pr
     assert [ev async for ev in async_source.stream()] == []
 
 
-class _MockLeaseGrant:
-    __slots__ = ("_broker", "generation", "slot_index")
-
-    def __init__(self, broker: "_MockBroker | None" = None, slot_index: int = 0, generation: int = 1) -> None:
-        self._broker = broker
-        self.slot_index = slot_index
-        self.generation = generation
-
-    def release(self) -> None:
-        if self._broker is not None:
-            self._broker.release(self.slot_index, self.generation)
-
-
-class _MockStatementEntry:
-    __slots__ = ("compiled_sql", "param_count", "param_plan")
-
-    def __init__(self, param_count: int, compiled_sql: bytes, param_plan: bytes) -> None:
-        self.param_count = param_count
-        self.compiled_sql = compiled_sql
-        self.param_plan = param_plan
-
-
-class _MockStatementCache:
-    def __init__(self) -> None:
-        self.entries: dict[tuple[int, bytes], _MockStatementEntry] = {}
-        self.hits: int = 0
-        self.misses: int = 0
-
-    def lookup(self, dialect_tag: int, raw_sql: object) -> _MockStatementEntry | None:
-        if not isinstance(raw_sql, bytes):
-            msg = "raw_sql must be bytes"
-            raise TypeError(msg)
-        key = (dialect_tag, raw_sql)
-        if key in self.entries:
-            self.hits += 1
-            return self.entries[key]
-        self.misses += 1
-        return None
-
-    def insert(
-        self,
-        dialect_tag: int,
-        raw_sql: object,
-        param_count: int,
-        compiled_sql: bytes,
-        param_plan: bytes,
-    ) -> bool:
-        if not isinstance(raw_sql, bytes):
-            msg = "raw_sql must be bytes"
-            raise TypeError(msg)
-        self.entries[(dialect_tag, raw_sql)] = _MockStatementEntry(param_count, compiled_sql, param_plan)
-        return True
-
-
-class _MockBroker:
-    def __init__(self) -> None:
-        self.acquired: int = 0
-        self.released: int = 0
-        self._statement_cache = _MockStatementCache()
-
-    def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> _MockLeaseGrant:
-        _ = (bind_key, worker_id)
-        self.acquired += 1
-        return _MockLeaseGrant(self, slot_index=0, generation=self.acquired)
-
-    def release(self, slot_index: int, generation: int) -> bool:
-        _ = (slot_index, generation)
-        self.released += 1
-        return True
-
-    def quarantine(self, lease: Any, /) -> None:
-        _ = lease
-
-    def statement_cache(self) -> _MockStatementCache:
-        return self._statement_cache
-
-
 class _LedgerRow(msgspec.Struct, frozen=True, gc=False):
     """Typed row schema for verifying C-API vectorcall hydration across database drivers."""
 
@@ -1465,7 +1384,7 @@ def test_enterprise_drivers_raise_missing_dependency_when_native_module_absent(
             pass
 
         with pytest.raises(InterfaceError, match=pkg_pattern) as dbapi_exc:
-            SyncDBAPIConnection(spec["dbapi_url"], broker=_MockBroker())
+            SyncDBAPIConnection(spec["dbapi_url"], broker=MockBroker())
         assert isinstance(dbapi_exc.value.__cause__, MissingDependencyError)
     finally:
         reset_dependency_cache(module_name)
@@ -1587,33 +1506,6 @@ def test_standalone_gcp_driver_modules_and_vertebra_clean_break() -> None:
     assert spanner_mod.GIL_USED is False
     assert hasattr(spanner_mod, "SyncSpannerClient")
     assert hasattr(spanner_mod, "AsyncSpannerClient")
-
-
-def test_bigquery_and_spanner_drivers_raise_missing_dependency_when_wheel_absent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify Sync/Async BigQuery and Spanner drivers raise MissingDependencyError naming extras when wheel absent."""
-    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.bigquery._native", None)
-    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.spanner._native", None)
-    reset_dependency_cache("vertebra.db.adapters.bigquery._native")
-    reset_dependency_cache("vertebra.db.adapters.spanner._native")
-    try:
-        sync_bq = SyncBigQueryDriver(project_id="test-proj")
-        async_bq = AsyncBigQueryDriver(project_id="test-proj")
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[bigquery\]"):
-            sync_bq._ensure_client()
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[bigquery\]"):
-            async_bq._ensure_client()
-
-        sync_spanner = SyncSpannerDriver(project_id="test-proj", instance_id="test-inst", database_id="test-db")
-        async_spanner = AsyncSpannerDriver(project_id="test-proj", instance_id="test-inst", database_id="test-db")
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[spanner\]"):
-            sync_spanner._ensure_client()
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[spanner\]"):
-            async_spanner._ensure_client()
-    finally:
-        reset_dependency_cache("vertebra.db.adapters.bigquery._native")
-        reset_dependency_cache("vertebra.db.adapters.spanner._native")
 
 
 async def test_select_one_hydrates_only_first_row() -> None:

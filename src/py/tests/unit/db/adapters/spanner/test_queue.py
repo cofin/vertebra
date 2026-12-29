@@ -791,7 +791,7 @@ class _InMemorySpannerQueueWire:
                     del jobs[(shard_id, task_id)]
                     return self._result_from_dicts([], row_count=1)
                 return self._result_from_dicts([], row_count=0)
-            if "ATTEMPT =" in upper or "ATTEMPT =" in upper:
+            if "ATTEMPT =" in upper:
                 attempt = int(_p("attempt", 3))
                 if (
                     target_job is not None
@@ -1410,11 +1410,19 @@ class _InMemorySpannerQueueWire:
         raise AssertionError(msg)
 
 
-@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
-async def test_spanner_queue_stores_interactive_rw_claim_abort_retry_fencing_and_leases(
+def _open_spanner_pair(
     dialect: Literal["googlesql", "spangres"],
-) -> None:
-    """SyncSpannerQueueStore and AsyncSpannerQueueStore claim atomically via run_in_transaction, retry Aborted, fence attempts, and prevent lease theft across GoogleSQL and Spangres."""
+    *,
+    shard_count: int = 8,
+    cleanup_on_ack: bool = True,
+) -> tuple[
+    _InMemorySpannerQueueWire,
+    SyncSpannerDriver,
+    AsyncSpannerDriver,
+    SyncSpannerQueueStore,
+    AsyncSpannerQueueStore,
+]:
+    """Create a wire-backed sync and async Spanner driver and queue store pair."""
     wire = _InMemorySpannerQueueWire(dialect)
     cfg = SpannerConfig(
         project_id="p",
@@ -1425,8 +1433,31 @@ async def test_spanner_queue_stores_interactive_rw_claim_abort_retry_fencing_and
     )
     sync_drv = SyncSpannerDriver(cfg, client=wire.sync_client())
     async_drv = AsyncSpannerDriver(cfg, client=wire.async_client())
-    sync_store = SyncSpannerQueueStore(sync_drv, shard_count=8)
-    async_store = AsyncSpannerQueueStore(async_drv, shard_count=8)
+    sync_store = SyncSpannerQueueStore(sync_drv, shard_count=shard_count, cleanup_on_ack=cleanup_on_ack)
+    async_store = AsyncSpannerQueueStore(async_drv, shard_count=shard_count, cleanup_on_ack=cleanup_on_ack)
+    return wire, sync_drv, async_drv, sync_store, async_store
+
+
+def _open_spanner_store(
+    mode: Literal["sync", "async"],
+    dialect: Literal["googlesql", "spangres"],
+    *,
+    shard_count: int = 8,
+    cleanup_on_ack: bool = True,
+) -> tuple[_InMemorySpannerQueueWire, Any]:
+    """Create a wire-backed sync or async Spanner queue store for the given dialect."""
+    wire, _, _, sync_store, async_store = _open_spanner_pair(
+        dialect, shard_count=shard_count, cleanup_on_ack=cleanup_on_ack
+    )
+    return wire, sync_store if mode == "sync" else async_store
+
+
+@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
+async def test_spanner_queue_stores_interactive_rw_claim_abort_retry_fencing_and_leases(
+    dialect: Literal["googlesql", "spangres"],
+) -> None:
+    """SyncSpannerQueueStore and AsyncSpannerQueueStore claim atomically via run_in_transaction, retry Aborted, fence attempts, and prevent lease theft across GoogleSQL and Spangres."""
+    wire, _, _, sync_store, async_store = _open_spanner_pair(dialect)
 
     assert isinstance(sync_store, SyncQueueStore)
     assert isinstance(async_store, AsyncQueueStore)
@@ -1510,16 +1541,7 @@ async def test_spanner_queue_backend_integrations_and_stateless_receipt_handles(
     dialect: Literal["googlesql", "spangres"],
 ) -> None:
     """SpannerQueueBackend powers QueueService, litestar-queues StoreQueueBackend, and Django TaskBackend with zero receipt-index leaks."""
-    wire = _InMemorySpannerQueueWire(dialect)
-    cfg = SpannerConfig(
-        project_id="p",
-        instance_id="i",
-        database_id="d",
-        dialect=dialect,
-        endpoint="http://localhost:9010",
-    )
-    sync_drv = SyncSpannerDriver(cfg, client=wire.sync_client())
-    async_drv = AsyncSpannerDriver(cfg, client=wire.async_client())
+    _, sync_drv, async_drv, _, _ = _open_spanner_pair(dialect)
 
     settings = QueueBackendSettings(
         kind="spangres" if dialect == "spangres" else "spanner",
@@ -1587,16 +1609,7 @@ async def test_spanner_queue_store_table_validation_and_store_dlq_replay(
     dialect: Literal["googlesql", "spangres"],
 ) -> None:
     """Verify Spanner queue stores reject unsafe table_name and replay_dlq cleans up dead_letter rows."""
-    wire = _InMemorySpannerQueueWire(dialect)
-    cfg = SpannerConfig(
-        project_id="p",
-        instance_id="i",
-        database_id="d",
-        dialect=dialect,
-        endpoint="http://localhost:9010",
-    )
-    sync_drv = SyncSpannerDriver(cfg, client=wire.sync_client())
-    async_drv = AsyncSpannerDriver(cfg, client=wire.async_client())
+    _, sync_drv, async_drv, _, _ = _open_spanner_pair(dialect)
 
     with pytest.raises(ValueError, match="table_name"):
         SyncSpannerQueueStore(sync_drv, table_name="bad; DROP TABLE vertebra_queue_jobs")
@@ -1688,18 +1701,7 @@ async def test_spanner_queue_store_extended_capabilities_across_dialects(
     dialect: Literal["googlesql", "spangres"],
 ) -> None:
     """SyncSpannerQueueStore and AsyncSpannerQueueStore implement all extended AsyncQueueStore capabilities across dialects."""
-    wire = _InMemorySpannerQueueWire(dialect)
-    cfg = SpannerConfig(
-        project_id="p",
-        instance_id="i",
-        database_id="d",
-        dialect=dialect,
-        endpoint="http://localhost:9010",
-    )
-    sync_drv = SyncSpannerDriver(cfg, client=wire.sync_client())
-    async_drv = AsyncSpannerDriver(cfg, client=wire.async_client())
-    sync_store = SyncSpannerQueueStore(sync_drv, shard_count=8, cleanup_on_ack=False)
-    async_store = AsyncSpannerQueueStore(async_drv, shard_count=8, cleanup_on_ack=False)
+    wire, _, _, sync_store, async_store = _open_spanner_pair(dialect, cleanup_on_ack=False)
 
     await async_store.ensure_schema()
 
@@ -1888,18 +1890,7 @@ async def test_spanner_queue_stores_request_cancel_and_renew_claims(
     dialect: Literal["googlesql", "spangres"],
 ) -> None:
     """SyncSpannerQueueStore and AsyncSpannerQueueStore implement cooperative cancel requests and renew_claims across dialects."""
-    wire = _InMemorySpannerQueueWire(dialect)
-    cfg = SpannerConfig(
-        project_id="p",
-        instance_id="i",
-        database_id="d",
-        dialect=dialect,
-        endpoint="http://localhost:9010",
-    )
-    sync_drv = SyncSpannerDriver(cfg, client=wire.sync_client())
-    async_drv = AsyncSpannerDriver(cfg, client=wire.async_client())
-    sync_store = SyncSpannerQueueStore(sync_drv, shard_count=8, cleanup_on_ack=False)
-    async_store = AsyncSpannerQueueStore(async_drv, shard_count=8, cleanup_on_ack=False)
+    wire, _, _, sync_store, async_store = _open_spanner_pair(dialect, cleanup_on_ack=False)
 
     assert isinstance(sync_store, SyncQueueCancelRequestCapable)
     assert isinstance(async_store, AsyncQueueCancelRequestCapable)
@@ -2011,20 +2002,7 @@ async def test_spanner_queue_store_enqueue_preserves_metadata(
     dialect: Literal["googlesql", "spangres"],
 ) -> None:
     """Verify Sync/AsyncSpannerQueueStore serialize metadata on enqueue/enqueue_many and decode on read/claim."""
-    wire = _InMemorySpannerQueueWire(dialect)
-    cfg = SpannerConfig(
-        project_id="p",
-        instance_id="i",
-        database_id="d",
-        dialect=dialect,
-        endpoint="http://localhost:9010",
-    )
-    if mode == "sync":
-        sync_drv = SyncSpannerDriver(cfg, client=wire.sync_client())
-        store: Any = SyncSpannerQueueStore(sync_drv, shard_count=8, cleanup_on_ack=False)
-    else:
-        async_drv = AsyncSpannerDriver(cfg, client=wire.async_client())
-        store = AsyncSpannerQueueStore(async_drv, shard_count=8, cleanup_on_ack=False)
+    _, store = _open_spanner_store(mode, dialect, cleanup_on_ack=False)
 
     try:
         await settle(mode, store.ensure_schema())
@@ -2102,18 +2080,7 @@ async def test_spanner_queue_stores_cancel_claimed_and_cancel_task_across_dialec
     dialect: Literal["googlesql", "spangres"],
 ) -> None:
     """Verify Spanner sync and async stores fence cancel_claimed and cancel_task across GoogleSQL and Spangres."""
-    wire = _InMemorySpannerQueueWire(dialect)
-    cfg = SpannerConfig(
-        project_id="p",
-        instance_id="i",
-        database_id="d",
-        dialect=dialect,
-        endpoint="http://localhost:9010",
-    )
-    if mode == "sync":
-        store: Any = SyncSpannerQueueStore(SyncSpannerDriver(cfg, client=wire.sync_client()), shard_count=8)
-    else:
-        store = AsyncSpannerQueueStore(AsyncSpannerDriver(cfg, client=wire.async_client()), shard_count=8)
+    wire, store = _open_spanner_store(mode, dialect)
 
     try:
         await settle(mode, store.ensure_schema())
@@ -2162,18 +2129,7 @@ async def test_spanner_queue_stores_sorted_heartbeats_update_heartbeat_at_ms(
     dialect: Literal["googlesql", "spangres"],
 ) -> None:
     """Verify Spanner heartbeat and renew_claims sort job IDs and persist heartbeat_at_ms across dialects."""
-    wire = _InMemorySpannerQueueWire(dialect)
-    cfg = SpannerConfig(
-        project_id="p",
-        instance_id="i",
-        database_id="d",
-        dialect=dialect,
-        endpoint="http://localhost:9010",
-    )
-    if mode == "sync":
-        store: Any = SyncSpannerQueueStore(SyncSpannerDriver(cfg, client=wire.sync_client()), shard_count=8)
-    else:
-        store = AsyncSpannerQueueStore(AsyncSpannerDriver(cfg, client=wire.async_client()), shard_count=8)
+    wire, store = _open_spanner_store(mode, dialect)
 
     try:
         await settle(mode, store.ensure_schema())
@@ -2225,24 +2181,8 @@ async def test_spanner_replace_payload_statistics_expire_and_max_retries(
     dialect: Literal["googlesql", "spangres"],
 ) -> None:
     """Verify Spanner replace_payload, get_statistics, ready-only expire_overdue, and max_retries enforcement."""
-    wire = _InMemorySpannerQueueWire(dialect)
-    cfg = SpannerConfig(
-        project_id="p",
-        instance_id="i",
-        database_id="d",
-        dialect=dialect,
-        endpoint="http://localhost:9010",
-    )
-    if mode == "sync":
-        store: Any = SyncSpannerQueueStore(
-            SyncSpannerDriver(cfg, client=wire.sync_client()), shard_count=8, cleanup_on_ack=False
-        )
-        assert isinstance(store, SyncQueuePayloadCapable)
-    else:
-        store = AsyncSpannerQueueStore(
-            AsyncSpannerDriver(cfg, client=wire.async_client()), shard_count=8, cleanup_on_ack=False
-        )
-        assert isinstance(store, AsyncQueuePayloadCapable)
+    wire, store = _open_spanner_store(mode, dialect, cleanup_on_ack=False)
+    assert isinstance(cast("object", store), SyncQueuePayloadCapable if mode == "sync" else AsyncQueuePayloadCapable)
 
     try:
         await settle(mode, store.ensure_schema())

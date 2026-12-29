@@ -45,7 +45,7 @@ sources:
     resource: repo:src/py/tests/unit/framework/security/test_policy_authorization_and_di_guards.py::test_guard_binds_keyword_only_headers_and_dependencies
     title: Sync and async guards with nested header declarations
   - id: guard-sharing
-    resource: repo:src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py
+    resource: repo:src/py/tests/unit/server/test_dispatch.py
     title: Request scoping and early rejection
   - id: guard-inputs
     resource: repo:src/py/vertebra/server/dispatch/guards.py::_compile_callable_guard_plan
@@ -324,6 +324,6 @@ Python `_MIME_TYPES` and Rust `mime_for_path` carry this table. Unlisted extensi
 [^src-routing-rs-fold]: `src/rs/vertebra-core/src/router.rs` — Shared router and request path normalization.
 [^src-request-app]: `src/rs/vertebra-py/src/request.rs` — Native Request with the app getter.
 [^guard-inputs]: `src/py/vertebra/server/dispatch/guards.py::_compile_callable_guard_plan` — Typed guard parameter bindings.
-[^guard-sharing]: `src/py/tests/unit/server/test_dispatch_exceptions_and_guards.py` — Request scoping and early rejection.
+[^guard-sharing]: `src/py/tests/unit/server/test_dispatch.py` — Request scoping and early rejection.
 [^guard-schema]: `src/py/tests/unit/framework/security/test_policy_authorization_and_di_guards.py::test_guard_binds_keyword_only_headers_and_dependencies` — Sync and async guards with nested header declarations.
 [^mount-method]: `src/py/tests/unit/server/test_vertebra_mount.py::test_child_mount_wins_over_parent_method_mismatch_and_not_found` — Per-method dispatch at mounted paths.

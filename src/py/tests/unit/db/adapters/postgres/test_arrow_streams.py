@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal
 
@@ -463,7 +464,7 @@ def test_sync_arrow_stream_portal_suspended_barrier_text_fidelity_and_pool_pinni
             channel_binding="disable",
             min_size=0,
             max_size=1,
-            acquire_timeout=1.0,
+            acquire_timeout=0.2,
         )
         cur1: Any = None
         cur2: Any = None
@@ -977,7 +978,7 @@ def test_async_arrow_stream_heartbeat_overlapping_anext_and_exhausted_aclose() -
             channel_binding="disable",
             min_size=0,
             max_size=1,
-            acquire_timeout=1.0,
+            acquire_timeout=0.2,
         )
         cur1: Any = None
         cur2: Any = None
@@ -1825,33 +1826,35 @@ import pyarrow as pa
 import vertebra._vertebra as native_vertebra
 from vertebra.db.arrow import ArrowCursor
 
-consumer, source = sys.argv[1], sys.argv[2]
+consumer = sys.argv[1]
+sources = sys.argv[2:]
 spec = json.load(sys.stdin)
 valid = bytes.fromhex(spec["payload"])
 failures = []
-for offset, value in spec["mutations"]:
-    payload = bytearray(valid)
-    payload[offset] = value
-    cursor = None
-    try:
-        if source == "bytes":
-            cursor = native_vertebra.ArrowCursor.from_ipc_bytes(bytes(payload))
-        else:
-            cursor = native_vertebra.ArrowCursor.write_ipc_to_shm(
-                ArrowCursor._next_shm_segment_name(), bytes(payload), 0
-            )
-        if consumer == "pyarrow_stream":
-            pa.RecordBatchReader.from_stream(cursor).read_all()
-        else:
-            cursor.to_polars()
-    except Exception as exc:
-        if consumer == "pyarrow_stream" and not isinstance(exc, (ValueError, NotImplementedError)):
-            failures.append([offset, value, type(exc).__name__, str(exc)[:200]])
-    except BaseException as exc:
-        failures.append([offset, value, type(exc).__name__, str(exc)[:200]])
-    finally:
-        if cursor is not None:
-            cursor.release()
+for source in sources:
+    for offset, value in spec["mutations"]:
+        payload = bytearray(valid)
+        payload[offset] = value
+        cursor = None
+        try:
+            if source == "bytes":
+                cursor = native_vertebra.ArrowCursor.from_ipc_bytes(bytes(payload))
+            else:
+                cursor = native_vertebra.ArrowCursor.write_ipc_to_shm(
+                    ArrowCursor._next_shm_segment_name(), bytes(payload), 0
+                )
+            if consumer == "pyarrow_stream":
+                pa.RecordBatchReader.from_stream(cursor).read_all()
+            else:
+                cursor.to_polars()
+        except Exception as exc:
+            if consumer == "pyarrow_stream" and not isinstance(exc, (ValueError, NotImplementedError)):
+                failures.append([source, offset, value, type(exc).__name__, str(exc)[:200]])
+        except BaseException as exc:
+            failures.append([source, offset, value, type(exc).__name__, str(exc)[:200]])
+        finally:
+            if cursor is not None:
+                cursor.release()
 json.dump(failures, sys.stdout)
 """
 
@@ -1967,41 +1970,47 @@ def test_arrow_fuzz_seed_stream_is_valid_and_mutations_are_fixed() -> None:
     assert all(_ARROW_FUZZ_VALID_IPC[offset] != value for offset, value in _ARROW_FUZZ_MUTATIONS)
 
 
+def _assert_mutated_ipc_never_panics(
+    source: str,
+    entry_point: str,
+    mutations: Sequence[tuple[int, int]],
+) -> None:
+    """Run every single-byte IPC mutation against one decode entry point without panicking."""
+    for offset, value in mutations:
+        cursor: native_vertebra.ArrowCursor | None = None
+        try:
+            cursor = _mutated_arrow_fuzz_cursor(source, offset, value)
+            attr = getattr(cursor, entry_point)
+            if callable(attr):
+                attr()
+        except _ARROW_FUZZ_ALLOWED_ERRORS:
+            pass
+        finally:
+            if cursor is not None:
+                cursor.release()
+
+
 @pytest.mark.parametrize("source", ["bytes", "shm"])
 @pytest.mark.parametrize(
     "entry_point",
     ["columns", "__arrow_c_schema__", "__arrow_c_stream__", "to_pylist"],
 )
-@pytest.mark.parametrize(("offset", "value"), _ARROW_FUZZ_MUTATIONS)
 def test_arrow_cursor_mutated_ipc_never_panics_in_process(
     source: str,
     entry_point: str,
-    offset: int,
-    value: int,
 ) -> None:
     """Verify single-byte IPC mutations make each in-process decode entry point succeed or raise a mapped error."""
-    cursor: native_vertebra.ArrowCursor | None = None
-    try:
-        cursor = _mutated_arrow_fuzz_cursor(source, offset, value)
-        attr = getattr(cursor, entry_point)
-        if callable(attr):
-            attr()
-    except _ARROW_FUZZ_ALLOWED_ERRORS:
-        pass
-    finally:
-        if cursor is not None:
-            cursor.release()
+    _assert_mutated_ipc_never_panics(source, entry_point, _ARROW_FUZZ_MUTATIONS)
 
 
-@pytest.mark.parametrize("source", ["bytes", "shm"])
 @pytest.mark.parametrize("consumer", ["pyarrow_stream", "polars"])
-def test_arrow_cursor_mutated_ipc_c_stream_consumers_never_abort(source: str, consumer: str) -> None:
-    """Verify C-stream consumers survive every seeded IPC mutation in a subprocess with exit code zero."""
+def test_arrow_cursor_mutated_ipc_c_stream_consumers_never_abort(consumer: str) -> None:
+    """Verify C-stream consumers survive every seeded IPC mutation across bytes and SHM in a subprocess."""
     if consumer == "polars" and import_optional("polars") is None:
         pytest.skip("polars is not installed")
     spec = {"payload": _ARROW_FUZZ_VALID_IPC.hex(), "mutations": _ARROW_FUZZ_MUTATIONS}
     proc = subprocess.run(
-        [sys.executable, "-c", _ARROW_FUZZ_SUBPROCESS_SCRIPT, consumer, source],
+        [sys.executable, "-c", _ARROW_FUZZ_SUBPROCESS_SCRIPT, consumer, "bytes", "shm"],
         input=json.dumps(spec),
         capture_output=True,
         text=True,

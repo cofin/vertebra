@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 import pytest
 
+from tests.async_helpers import wait_all_tasks_blocked
 from tests.unit.db.adapters.postgres._doubles.notification_harness import (
     _as_coro,
     _DrainerController,
@@ -449,7 +450,9 @@ def test_native_listener_delivery_subscribe_unsubscribe_duplicate_next_and_conte
 ) -> None:
     """Verify push delivery, ReadyForQuery subscribe/unsubscribe gating, quoted names, and single-waiter next()."""
     use_gate = client_kind == "sync" and pooler_mode == "direct"
-    startup_gate = (threading.Event(), threading.Event()) if use_gate else None
+    entered_listener_startup = threading.Event()
+    release_listener_startup = threading.Event()
+    startup_gate = (entered_listener_startup, release_listener_startup) if use_gate else None
     hold_audit_ready = threading.Event()
     entered_audit_listen = threading.Event()
     pool_released = threading.Event()
@@ -464,21 +467,19 @@ def test_native_listener_delivery_subscribe_unsubscribe_duplicate_next_and_conte
         return False
 
     def _startup_hook(idx: int, _conn: socket.socket) -> bytes | None:
-        if use_gate and idx == 1 and startup_gate is not None:
-            startup_gate[1].set()
+        if use_gate and idx == 2:
+            entered_listener_startup.set()
+            release_listener_startup.wait(timeout=3.0)
         return None
 
     with _running_pg_server(
-        startup_gate=startup_gate,
+        startup_gate=None,
         startup_hook=_startup_hook,
         query_hook=_on_query,
     ) as srv:
         if client_kind == "sync":
             pool = SyncPostgresPool(**_pg_client_kwargs(srv.port), pooler_mode=pooler_mode, min_size=1, max_size=1)
             sync_client = pool.acquire()
-            if startup_gate is not None:
-                startup_gate[0].clear()
-                startup_gate[1].clear()
             _ = pool_released
             try:
                 asyncio.run(
@@ -750,7 +751,7 @@ def test_native_listener_reconnect_token_refresh_mid_subscribe_and_cancel_cleanu
         return False
 
     with (
-        _running_oauth_server(expires_in=3, refresh_window_s=1.7) as oauth,
+        _running_oauth_server(expires_in=1, refresh_window_s=0.6) as oauth,
         _running_pg_server(require_cleartext_password=True, query_hook=_query_hook) as srv,
     ):
 
@@ -768,7 +769,7 @@ def test_native_listener_reconnect_token_refresh_mid_subscribe_and_cancel_cleanu
                     "client_secret": "vtb-test-secret",
                     "refresh_token": "vtb-refresh-token",
                     "token_uri": f"http://127.0.0.1:{oauth.port}/token",
-                    "refresh_skew_ms": "1500",
+                    "refresh_skew_ms": "550",
                     "proxy_policy": "direct",
                 },
             )
@@ -2005,14 +2006,12 @@ def test_sync_notification_source_subscribe_establishes_eager_listen_and_reuses_
 
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     redial_future = pool.submit(next, source.listen())
-                    deadline = time.monotonic() + 3.0
-                    while srv.accept_count < baseline_accepts + 2 and time.monotonic() < deadline:
-                        time.sleep(0.01)
+                    with srv._cond:
+                        assert srv._cond.wait_for(lambda: srv.accept_count >= baseline_accepts + 2, timeout=3.0)
                     assert concrete_port.open_calls == 2
                     assert srv.accept_count == baseline_accepts + 2
                     redial_sess = srv.session(-1)
-                    while len(redial_sess.queries) < 1 and time.monotonic() < deadline:
-                        time.sleep(0.01)
+                    assert asyncio.run(redial_sess.wait_for_query_count_async(1, timeout=3.0))
                     assert redial_sess.queries == ['LISTEN "orders"']
                     redial_sess.push_notification(5152, "orders", b"sync-after-redial")
                     assert redial_future.result(timeout=3.0) == _expected_evt("orders", b"sync-after-redial", 5152)
@@ -2095,12 +2094,12 @@ def test_async_notification_source_subscribe_waits_for_listen_readiness(phase: s
                         try:
                             assert await _wait_threading_event(entered_startup, timeout=3.0)
                             sub_task = asyncio.create_task(source.subscribe(["orders"]))
-                            await asyncio.sleep(0.05)
+                            await wait_all_tasks_blocked()
                             assert not sub_task.done()
 
                             release_startup.set()
                             assert await _wait_threading_event(entered_listen, timeout=3.0)
-                            await asyncio.sleep(0.02)
+                            await wait_all_tasks_blocked()
                             assert not sub_task.done()
 
                             release_listen.set()
@@ -2132,12 +2131,12 @@ def test_async_notification_source_subscribe_waits_for_listen_readiness(phase: s
                         try:
                             assert await _wait_threading_event(entered_startup, timeout=3.0)
                             sub_task = asyncio.create_task(source.subscribe(["redial_ch"]))
-                            await asyncio.sleep(0.05)
+                            await wait_all_tasks_blocked()
                             assert not sub_task.done()
 
                             release_startup.set()
                             assert await _wait_threading_event(entered_listen, timeout=3.0)
-                            await asyncio.sleep(0.02)
+                            await wait_all_tasks_blocked()
                             assert not sub_task.done()
 
                             release_listen.set()
@@ -2160,7 +2159,7 @@ def test_async_notification_source_subscribe_waits_for_listen_readiness(phase: s
                         waiter = asyncio.create_task(_as_coro(anext(stream)))
                         assert await _wait_threading_event(entered_startup, timeout=3.0)
                         sub_task = asyncio.create_task(source.subscribe(["fail_ch"]))
-                        await asyncio.sleep(0.05)
+                        await wait_all_tasks_blocked()
                         assert not sub_task.done()
                         release_startup.set()
                         with pytest.raises((InterfaceError, DatabaseError)):
@@ -2362,7 +2361,7 @@ async def test_notification_source_skips_redundant_subscribe_after_startup_recon
 
         async def next(self, timeout: float | None = None) -> Any:
             _ = timeout
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0)
             return None
 
         async def aclose(self) -> None:

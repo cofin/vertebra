@@ -1,9 +1,11 @@
 """Parameterized SQL, DDL, type, and identifier compilation matrix tests for SQLAlchemy +vtb dialects."""
 
+import json
 import subprocess
 import sys
 import textwrap
 from collections.abc import Sequence
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -11,9 +13,20 @@ from alembic.ddl import impl as alembic_ddl_impl
 from alembic.ddl.impl import DefaultImpl
 from sqlalchemy import (
     ARRAY,
+    BINARY,
+    BLOB,
+    CHAR,
+    CLOB,
+    DECIMAL,
+    DOUBLE_PRECISION,
     JSON,
+    NCHAR,
+    NUMERIC,
+    NVARCHAR,
     REAL,
     TIMESTAMP,
+    VARBINARY,
+    VARCHAR,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -24,6 +37,7 @@ from sqlalchemy import (
     Enum,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Identity,
     Index,
     Integer,
@@ -37,6 +51,7 @@ from sqlalchemy import (
     Text,
     Time,
     Unicode,
+    UnicodeText,
     UniqueConstraint,
     Uuid,
     bindparam,
@@ -55,14 +70,27 @@ from sqlalchemy import cast as sa_cast
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.dialects.mssql.base import MSExecutionContext as _BaseMSExecutionContext
 from sqlalchemy.dialects.oracle.base import OracleExecutionContext as _BaseOracleExecutionContext
-from sqlalchemy.engine import make_url
-from sqlalchemy.schema import CreateIndex, CreateSequence, CreateTable, DropSequence, DropTable
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import (
+    CreateIndex,
+    CreateSequence,
+    CreateTable,
+    DropIndex,
+    DropSequence,
+    DropTable,
+    DropTableComment,
+    SetTableComment,
+)
+from sqlalchemy.sql.elements import quoted_name
 from sqlalchemy.types import UserDefinedType
 
+from tests._support.sql import StubConnection, StubCursor, StubDBAPI, StubQmarkDBAPI
 from tests.unit.db.adapters.postgres._doubles.ports import (
     FakePostgresCluster,
     FakeSyncPostgresPool,
 )
+from vertebra.db.adapters.databricks.core import DatabricksCore
 from vertebra.db.adapters.postgres import (
     PostgreSQLConfig,
     SyncPostgreSQLDriver,
@@ -108,6 +136,35 @@ from vertebra.extensions.sqlalchemy.dialects.bigquery import (
     BigQueryTypeCompiler,
     _clean_bq_scope_part,
 )
+from vertebra.extensions.sqlalchemy.dialects.databricks import (
+    MAP,
+    STRUCT,
+    TIMESTAMP_NTZ,
+    VARIANT,
+    AsyncDatabricksDialect,
+    DatabricksCompiler,
+    DatabricksDDLCompiler,
+    DatabricksExecutionContext,
+    DatabricksIdentifierPreparer,
+    DatabricksTypeCompiler,
+    SyncDatabricksDialect,
+    _resolve_databricks_type,
+    _split_struct_field,
+    _split_top_level_databricks,
+)
+from vertebra.extensions.sqlalchemy.dialects.databricks import (
+    TINYINT as DATABRICKS_TINYINT,
+)
+from vertebra.extensions.sqlalchemy.dialects.db2 import (
+    DECFLOAT,
+    XML,
+    DB2DDLCompiler,
+    DB2IdentifierPreparer,
+    SyncDB2Dialect,
+)
+from vertebra.extensions.sqlalchemy.dialects.db2 import (
+    TIMESTAMP as DB2_TIMESTAMP,
+)
 from vertebra.extensions.sqlalchemy.dialects.duckdb import (
     DuckDBDDLCompiler,
 )
@@ -119,6 +176,23 @@ from vertebra.extensions.sqlalchemy.dialects.spanner import (
     SpannerIdentifierPreparer,
     SpannerSQLCompiler,
     SpannerTypeCompiler,
+)
+from vertebra.extensions.sqlalchemy.dialects.sybase import (
+    BIGDATETIME,
+    BIT,
+    IMAGE,
+    MONEY,
+    SMALLDATETIME,
+    SMALLMONEY,
+    UNICHAR,
+    UNITEXT,
+    UNIVARCHAR,
+    SybaseDDLCompiler,
+    SybaseIdentifierPreparer,
+    SyncSybaseDialect,
+)
+from vertebra.extensions.sqlalchemy.dialects.sybase import (
+    TINYINT as SYBASE_TINYINT,
 )
 
 _DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is not built"
@@ -233,17 +307,21 @@ def test_sqlalchemy_vtb_dialects_types_and_alembic_batching() -> None:
 def test_bigquery_and_spanner_load_and_compile_without_third_party_dialects() -> None:
     """Verify BigQuery and Spanner dialect modules cold-import and compile in a subprocess with third-party packages blocked."""
     script = textwrap.dedent(
-        """
+        r"""
         import sys
 
         sys.modules["sqlalchemy_bigquery"] = None
         sys.modules["sqlalchemy_bigquery.base"] = None
         sys.modules["google.cloud.sqlalchemy_spanner"] = None
 
-        from sqlalchemy import Column, Integer, MetaData, String, Table, insert, select
+        from alembic.ddl.impl import DefaultImpl
+        from sqlalchemy import ARRAY, JSON, TIMESTAMP, Column, Date, Integer, MetaData, String, Table, insert, select
         from sqlalchemy.engine.default import DefaultDialect
         from sqlalchemy.schema import CreateTable
 
+        from vertebra.extensions.alchemy import create_async_alchemy_config, normalize_alchemy_url
+        from vertebra.extensions.sqlalchemy import CreateVectorIndexOp, StructuredJSON, Vector
+        import vertebra.extensions.sqlalchemy.alembic.impl as alembic_impl_mod
         import vertebra.extensions.sqlalchemy.dialects.bigquery as bq_mod
         import vertebra.extensions.sqlalchemy.dialects.spanner as sp_mod
 
@@ -256,6 +334,82 @@ def test_bigquery_and_spanner_load_and_compile_without_third_party_dialects() ->
         assert issubclass(bq_mod.AsyncBigQueryDialect, DefaultDialect)
         assert issubclass(sp_mod.SyncSpannerDialect, DefaultDialect)
         assert issubclass(sp_mod.AsyncSpannerDialect, DefaultDialect)
+
+        assert bq_sync.supports_alter is True
+        assert bq_sync.supports_comments is True
+        assert bq_sync.inline_comments is True
+        assert bq_sync.supports_pk_autoincrement is False
+        assert bq_sync.supports_default_values is False
+        assert bq_sync.supports_empty_insert is False
+        assert bq_sync.supports_multivalues_insert is True
+        assert bq_sync.supports_sequences is False
+        assert bq_sync.supports_identity_columns is False
+        assert bq_sync.supports_native_boolean is True
+        assert bq_sync.supports_native_decimal is True
+        assert bq_sync.supports_native_jsonb is False
+        assert bq_sync.postfetch_lastrowid is False
+        assert bq_sync.insert_returning is False
+        assert bq_sync.update_returning is False
+        assert bq_sync.delete_returning is False
+        assert bq_sync.supports_statement_cache is True
+        assert bq_async.supports_statement_cache is True
+        assert bq_sync.paramstyle == "named"
+        assert bq_sync.default_paramstyle == "named"
+        assert bq_sync.positional is False
+
+        for type_name in (
+            "INT64",
+            "FLOAT64",
+            "BOOL",
+            "STRING",
+            "BYTES",
+            "NUMERIC",
+            "BIGNUMERIC",
+            "DATE",
+            "DATETIME",
+            "TIME",
+            "TIMESTAMP",
+            "JSON",
+            "GEOGRAPHY",
+        ):
+            assert type_name in bq_sync.ischema_names
+
+        assert String in bq_sync.colspecs
+        assert Date in bq_sync.colspecs
+        assert TIMESTAMP in bq_sync.colspecs
+        assert ARRAY in bq_sync.colspecs
+        assert JSON.JSONPathType in bq_sync.colspecs
+
+        assert DefaultImpl.get_by_dialect(bq_sync) is alembic_impl_mod.BigQueryAlembicImpl
+        assert alembic_impl_mod.BigQueryAlembicImpl.transactional_ddl is False
+
+        vec32 = Vector(dimensions=768, precision="float32", column_name="embedding")
+        assert vec32.get_col_spec(dialect_name="bigquery") == "ARRAY<FLOAT64>"
+        assert StructuredJSON().get_col_spec(dialect_name="bigquery") == "JSON"
+        bq_idx_sql = CreateVectorIndexOp(
+            index_name="idx_events_embedding",
+            table_name="analytics.events",
+            column_name="embedding",
+            metric="cosine",
+        ).to_sql(dialect_name="bigquery")
+        assert (
+            bq_idx_sql
+            == "CREATE VECTOR INDEX idx_events_embedding ON analytics.events(embedding) OPTIONS(index_type = 'IVF', distance_type = 'COSINE')"
+        )
+        assert normalize_alchemy_url("bigquery://proj/dataset", is_async=True) == "bigquery+vtb_async://proj/dataset"
+        assert normalize_alchemy_url("bigquery://proj/dataset", is_async=False) == "bigquery+vtb://proj/dataset"
+        assert (
+            create_async_alchemy_config("bigquery://proj/dataset").connection_string
+            == "bigquery+vtb_async://proj/dataset"
+        )
+
+        lit_tbl = Table("lit", MetaData(), Column("name", String(32)), Column("ts", TIMESTAMP))
+        compiled_lit = str(
+            select(lit_tbl)
+            .where(lit_tbl.c.name == "a'b")
+            .compile(dialect=bq_sync, compile_kwargs={"literal_binds": True})
+        )
+        assert "'a\\'b'" in compiled_lit
 
         assert sp_sync.supports_alter is True
         assert sp_sync.supports_sane_rowcount is False
@@ -1365,3 +1519,1023 @@ def test_bigquery_schemata_region_qualifier_and_scope_validation() -> None:
 
     with pytest.raises(sa_exc.ArgumentError, match="Invalid BigQuery metadata identifier"):
         _clean_bq_scope_part("proj; DROP TABLE")
+
+
+def _make_databricks_dialect(arraysize: int = 1000) -> SyncDatabricksDialect:
+    return SyncDatabricksDialect(arraysize=arraysize, dbapi=cast("Any", StubDBAPI))
+
+
+def _make_db2_dialect() -> SyncDB2Dialect:
+    return SyncDB2Dialect(dbapi=cast("Any", StubQmarkDBAPI))
+
+
+def _make_sybase_dialect() -> SyncSybaseDialect:
+    return SyncSybaseDialect(dbapi=cast("Any", StubQmarkDBAPI))
+
+
+@pytest.mark.parametrize(
+    ("dialect_cls", "expected_driver", "expected_is_async"),
+    [
+        pytest.param(SyncDatabricksDialect, "vtb", False, id="databricks-sync"),
+        pytest.param(AsyncDatabricksDialect, "vtb_async", True, id="databricks-async"),
+    ],
+)
+def test_databricks_dialect_attributes_and_ischema_names(
+    dialect_cls: type[Any],
+    expected_driver: str,
+    expected_is_async: bool,
+) -> None:
+    """Verify SyncDatabricksDialect and AsyncDatabricksDialect contract flags, compilers, and ischema_names."""
+    assert dialect_cls.name == "databricks"
+    assert dialect_cls.driver == expected_driver
+    assert dialect_cls.is_async is expected_is_async
+    assert dialect_cls.paramstyle == "named"
+    assert dialect_cls.default_paramstyle == "named"
+    assert dialect_cls.positional is False
+    assert dialect_cls.supports_statement_cache is True
+    assert dialect_cls.supports_alter is True
+    assert dialect_cls.supports_comments is True
+    assert dialect_cls.supports_sequences is False
+    assert dialect_cls.supports_identity_columns is True
+    assert dialect_cls.supports_native_boolean is True
+    assert dialect_cls.supports_native_decimal is True
+    assert dialect_cls.supports_multivalues_insert is True
+    assert dialect_cls.postfetch_lastrowid is False
+    assert dialect_cls.insert_returning is False
+    assert dialect_cls.update_returning is False
+    assert dialect_cls.delete_returning is False
+    assert dialect_cls._use_null_pool_when_unbrokered is True
+    assert dialect_cls.preparer is DatabricksIdentifierPreparer
+    assert dialect_cls.statement_compiler is DatabricksCompiler
+    assert dialect_cls.ddl_compiler is DatabricksDDLCompiler
+    assert dialect_cls.type_compiler_cls is DatabricksTypeCompiler
+    assert dialect_cls.execution_ctx_cls is DatabricksExecutionContext
+    expected_ischema_keys = {
+        "BOOLEAN",
+        "TINYINT",
+        "BYTE",
+        "SMALLINT",
+        "SHORT",
+        "INT",
+        "INTEGER",
+        "BIGINT",
+        "LONG",
+        "FLOAT",
+        "REAL",
+        "DOUBLE",
+        "DECIMAL",
+        "STRING",
+        "BINARY",
+        "DATE",
+        "TIMESTAMP",
+        "TIMESTAMP_NTZ",
+        "VARIANT",
+        "VOID",
+    }
+    assert expected_ischema_keys <= set(dialect_cls.ischema_names)
+
+
+@pytest.mark.parametrize(
+    ("raw_ident", "expected_sql"),
+    [
+        ("events", "`events`"),
+        ("select", "`select`"),
+        ("cluster", "`cluster`"),
+        ("my`table", "`my``table`"),
+        ("a`b`c", "`a``b``c`"),
+        (quoted_name("raw_unquoted", quote=False), "raw_unquoted"),
+    ],
+)
+def test_databricks_identifier_preparer_quoting_and_backtick_doubling(
+    raw_ident: str,
+    expected_sql: str,
+) -> None:
+    """Verify DatabricksIdentifierPreparer quotes with backticks and doubles embedded backticks."""
+    preparer = DatabricksIdentifierPreparer(_make_databricks_dialect())
+    assert preparer.quote(raw_ident) == expected_sql
+
+
+@pytest.mark.parametrize(
+    ("schema_name", "expected_sql"),
+    [
+        ("analytics", "`analytics`"),
+        ("main.analytics", "`main`.`analytics`"),
+        ("prod_cat.user`schema", "`prod_cat`.`user``schema`"),
+        (quoted_name("main.analytics", quote=True), "`main.analytics`"),
+        (quoted_name("main.analytics", quote=False), "main.analytics"),
+    ],
+)
+def test_databricks_identifier_preparer_format_schema(
+    schema_name: str,
+    expected_sql: str,
+) -> None:
+    """Verify format_schema quotes 1-part and 2-part Unity Catalog schema segments independently."""
+    preparer = DatabricksIdentifierPreparer(_make_databricks_dialect())
+    assert preparer.format_schema(schema_name) == expected_sql
+
+
+@pytest.mark.parametrize(
+    ("table_name", "schema_name", "expected_sql"),
+    [
+        ("events", None, "`events`"),
+        ("events", "analytics", "`analytics`.`events`"),
+        ("events", "main.analytics", "`main`.`analytics`.`events`"),
+        ("main.analytics.events", None, "`main`.`analytics`.`events`"),
+        ("analytics.events", "main", "`main`.`analytics`.`events`"),
+    ],
+)
+def test_databricks_identifier_preparer_format_table(
+    table_name: str,
+    schema_name: str | None,
+    expected_sql: str,
+) -> None:
+    """Verify 2-level schema.table and 3-level Unity Catalog catalog.schema.table formatting."""
+    preparer = DatabricksIdentifierPreparer(_make_databricks_dialect())
+    tbl = Table(table_name, MetaData(), Column("id", BigInteger), schema=schema_name)
+    assert preparer.format_table(tbl) == expected_sql
+
+
+@pytest.mark.parametrize(
+    ("bad_table", "bad_schema"),
+    [
+        ("bad\x00tbl", None),
+        ("events", "main..analytics"),
+        ("events", "a.b.c"),
+        ("a.b.c.d", None),
+        (".events", None),
+    ],
+)
+def test_databricks_identifier_preparer_rejects_invalid_identifiers(
+    bad_table: str,
+    bad_schema: str | None,
+) -> None:
+    """Verify control characters and malformed dotted Unity Catalog names raise CompileError."""
+    preparer = DatabricksIdentifierPreparer(_make_databricks_dialect())
+    tbl = Table(bad_table, MetaData(), Column("id", BigInteger), schema=bad_schema)
+    with pytest.raises(sa_exc.CompileError):
+        preparer.format_table(tbl)
+
+
+@pytest.mark.parametrize(
+    ("sa_type", "expected_sql"),
+    [
+        (Boolean(), "BOOLEAN"),
+        (DATABRICKS_TINYINT(), "TINYINT"),
+        (SmallInteger(), "SMALLINT"),
+        (Integer(), "INT"),
+        (BigInteger(), "BIGINT"),
+        (Float(), "FLOAT"),
+        (REAL(), "FLOAT"),
+        (Float(precision=53), "DOUBLE"),
+        (Double(), "DOUBLE"),
+        (DOUBLE_PRECISION(), "DOUBLE"),
+        (NUMERIC(), "DECIMAL"),
+        (NUMERIC(10), "DECIMAL(10)"),
+        (DECIMAL(18, 4), "DECIMAL(18, 4)"),
+        (String(), "STRING"),
+        (Text(), "STRING"),
+        (Unicode(), "STRING"),
+        (UnicodeText(), "STRING"),
+        (Uuid(), "STRING"),
+        (VARCHAR(), "STRING"),
+        (String(64), "VARCHAR(64)"),
+        (CHAR(8), "CHAR(8)"),
+        (BINARY(16), "BINARY"),
+        (VARBINARY(32), "BINARY"),
+        (LargeBinary(), "BINARY"),
+        (Date(), "DATE"),
+        (Time(), "STRING"),
+        (DateTime(), "TIMESTAMP"),
+        (TIMESTAMP(), "TIMESTAMP"),
+        (TIMESTAMP_NTZ(), "TIMESTAMP_NTZ"),
+        (VARIANT(), "VARIANT"),
+        (JSON(), "STRING"),
+        (ARRAY(String()), "ARRAY<STRING>"),
+        (ARRAY(Integer(), dimensions=2), "ARRAY<ARRAY<INT>>"),
+        (ARRAY(MAP(String(), BigInteger())), "ARRAY<MAP<STRING, BIGINT>>"),
+        (MAP(String(), BigInteger()), "MAP<STRING, BIGINT>"),
+    ],
+)
+def test_databricks_type_compiler_mappings(sa_type: Any, expected_sql: str) -> None:
+    """Verify DatabricksTypeCompiler maps SQLAlchemy and Databricks types to Databricks SQL."""
+    assert DatabricksTypeCompiler(_make_databricks_dialect()).process(sa_type) == expected_sql
+
+
+def test_databricks_compiler_named_binds_and_core_encoding_parity() -> None:
+    """Verify :name binds match DatabricksCore.encode_parameters_json expectations."""
+    dialect = _make_databricks_dialect()
+    tbl = Table(
+        "events",
+        MetaData(),
+        Column("id", BigInteger, primary_key=True),
+        Column("name", String()),
+        schema="main.analytics",
+    )
+    compiled = (
+        select(tbl.c.id)
+        .where(
+            tbl.c.name == bindparam("event_name", value="signup"),
+            tbl.c.id > bindparam("user-id", value=10),
+        )
+        .compile(dialect=dialect)
+    )
+    sql = str(compiled)
+    assert ":event_name" in sql
+    assert ":user_id" in sql
+    assert "?" not in sql
+    assert compiled.params == {"event_name": "signup", "user_id": 10}
+    encoded_raw = DatabricksCore.encode_parameters_json(compiled.params)
+    assert encoded_raw is not None
+    assert json.loads(encoded_raw) == [
+        {"name": "event_name", "type": "STRING", "value": "signup"},
+        {"name": "user_id", "type": "BIGINT", "value": "10"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("limit_val", "offset_val", "expected_fragment"),
+    [
+        (25, None, "LIMIT 25"),
+        (25, 10, "LIMIT 25 OFFSET 10"),
+        (None, 10, "LIMIT ALL OFFSET 10"),
+    ],
+)
+def test_databricks_compiler_limit_and_offset(
+    limit_val: int | None,
+    offset_val: int | None,
+    expected_fragment: str,
+) -> None:
+    """Verify LIMIT and OFFSET compilation including LIMIT ALL when OFFSET appears alone."""
+    dialect = _make_databricks_dialect()
+    tbl = Table("events", MetaData(), Column("id", BigInteger))
+    stmt = select(tbl.c.id)
+    if limit_val is not None:
+        stmt = stmt.limit(limit_val)
+    if offset_val is not None:
+        stmt = stmt.offset(offset_val)
+    sql = str(stmt.compile(dialect=dialect, compile_kwargs={"literal_binds": True}))
+    assert expected_fragment in sql
+    assert "LIMIT -1" not in sql
+
+
+def test_databricks_compiler_rlike_now_mod_json_and_insert_without_returning() -> None:
+    """Verify RLIKE, CURRENT_TIMESTAMP(), %, get_json_object, and INSERT without RETURNING."""
+    dialect = _make_databricks_dialect()
+    tbl = Table(
+        "events",
+        MetaData(),
+        Column("id", BigInteger, Identity(), primary_key=True),
+        Column("name", String()),
+        Column("bucket", Integer()),
+        Column("payload", JSON()),
+        schema="main.analytics",
+    )
+    select_sql = str(
+        select(
+            func.now(),
+            tbl.c.bucket % 4,
+            tbl.c.payload["actor"],
+            tbl.c.payload[0],
+            tbl.c.payload[("meta", 0, "count")].as_integer(),
+        )
+        .where(
+            tbl.c.name.regexp_match("^evt_"),
+            ~tbl.c.name.regexp_match("test$"),
+        )
+        .compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+    )
+    assert "CURRENT_TIMESTAMP()" in select_sql
+    assert "`main`.`analytics`.`events`.`bucket` % 4" in select_sql
+    assert "get_json_object(`main`.`analytics`.`events`.`payload`, '$.actor')" in select_sql
+    assert "get_json_object(`main`.`analytics`.`events`.`payload`, '$[0]')" in select_sql
+    assert "CAST(get_json_object(`main`.`analytics`.`events`.`payload`, '$.meta[0].count') AS INT)" in select_sql
+    assert "`main`.`analytics`.`events`.`name` RLIKE '^evt_'" in select_sql
+    assert "`main`.`analytics`.`events`.`name` NOT RLIKE 'test$'" in select_sql
+
+    insert_sql = str(insert(tbl).values(name="click", bucket=2).compile(dialect=dialect))
+    assert insert_sql.startswith("INSERT INTO `main`.`analytics`.`events`")
+    assert "VALUES (:name, :bucket)" in insert_sql
+    assert "RETURNING" not in insert_sql
+
+    cache_cursor = StubCursor(rows=[('"alice"',), ('"us-east"',)], select_column="VAL")
+    cache_engine = Engine(
+        StaticPool(cast("Any", lambda: StubConnection(cache_cursor))),
+        _make_databricks_dialect(),
+        make_url("databricks://"),
+    )
+    with cache_engine.connect() as conn:
+        first_row = conn.execute(select(tbl.c.payload["actor"])).fetchone()
+        second_row = conn.execute(select(tbl.c.payload["region"])).fetchone()
+    assert first_row == ("alice",)
+    assert second_row == ("us-east",)
+    assert len(cache_cursor.executed) == 2
+    assert cache_cursor.executed[0][0] == cache_cursor.executed[1][0]
+    assert list(cache_cursor.executed[0][1].values()) == ["$.actor"]
+    assert list(cache_cursor.executed[1][1].values()) == ["$.region"]
+
+
+def test_databricks_ddl_compiler_delta_identity_constraints_clustering_and_properties() -> None:
+    """Verify Delta DDL, IDENTITY, NOT ENFORCED PK/FK, CLUSTER BY, comments, and TBLPROPERTIES."""
+    dialect = _make_databricks_dialect()
+    metadata = MetaData()
+    Table("tenants", metadata, Column("id", BigInteger, primary_key=True), schema="main.analytics")
+    events = Table(
+        "events",
+        metadata,
+        Column("id", BigInteger, Identity(), primary_key=True, comment="Surrogate event's ID"),
+        Column("tenant_id", BigInteger, ForeignKey("main.analytics.tenants.id"), nullable=False),
+        Column("seq", BigInteger, Identity(always=True, start=10, increment=2), nullable=False),
+        Column("kind", String(), nullable=False, server_default="page_view"),
+        UniqueConstraint("tenant_id", "seq", name="uq_tenant_seq"),
+        schema="main.analytics",
+        comment="Analytics event stream",
+        databricks_cluster_by=("tenant_id", "kind"),
+        databricks_tblproperties={"delta.appendOnly": True, "delta.autoOptimize.optimizeWrite": "true"},
+    )
+    ddl = str(CreateTable(events).compile(dialect=dialect))
+    assert "CREATE TABLE `main`.`analytics`.`events`" in ddl
+    assert "`id` BIGINT NOT NULL GENERATED BY DEFAULT AS IDENTITY COMMENT 'Surrogate event\\'s ID'" in ddl
+    assert "`seq` BIGINT NOT NULL GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 2)" in ddl
+    assert "`kind` STRING NOT NULL DEFAULT 'page_view'" in ddl
+    assert "PRIMARY KEY (`id`) NOT ENFORCED" in ddl
+    assert "FOREIGN KEY (`tenant_id`) REFERENCES `main`.`analytics`.`tenants` (`id`) NOT ENFORCED" in ddl
+    assert "UNIQUE" not in ddl
+    assert "USING DELTA" in ddl
+    assert "CLUSTER BY (`tenant_id`, `kind`)" in ddl
+    assert "COMMENT 'Analytics event stream'" in ddl
+    assert "TBLPROPERTIES ('delta.appendOnly' = 'true', 'delta.autoOptimize.optimizeWrite' = 'true')" in ddl
+
+    custom_table = Table(
+        "raw_logs",
+        MetaData(),
+        Column("id", BigInteger, primary_key=True, autoincrement=True),
+        databricks_using="parquet",
+        databricks_partitioned_by=["id"],
+        databricks_cluster_by="AUTO",
+        databricks_location="abfss://logs@acct.dfs.core.windows.net/raw",
+    )
+    custom_ddl = str(CreateTable(custom_table).compile(dialect=dialect))
+    assert "GENERATED BY DEFAULT AS IDENTITY" in custom_ddl
+    assert "USING PARQUET" in custom_ddl
+    assert "PARTITIONED BY (`id`)" in custom_ddl
+    assert "CLUSTER BY AUTO" in custom_ddl
+    assert "LOCATION 'abfss://logs@acct.dfs.core.windows.net/raw'" in custom_ddl
+
+    assert str(SetTableComment(events).compile(dialect=dialect)) == (
+        "COMMENT ON TABLE `main`.`analytics`.`events` IS 'Analytics event stream'"
+    )
+    assert str(DropTableComment(events).compile(dialect=dialect)) == (
+        "COMMENT ON TABLE `main`.`analytics`.`events` IS NULL"
+    )
+
+
+def test_databricks_ddl_compiler_rejects_invalid_cluster_column() -> None:
+    """Verify CLUSTER BY raises NoSuchColumnError for unknown columns."""
+    tbl = Table("events", MetaData(), Column("id", BigInteger), databricks_cluster_by=["missing_col"])
+    with pytest.raises(sa_exc.NoSuchColumnError):
+        str(CreateTable(tbl).compile(dialect=_make_databricks_dialect()))
+
+
+@pytest.mark.parametrize("bad_using", ["", "   ", "DELTA; DROP TABLE t", "DELTA' OR 1=1", "DELTA PARQUET"])
+def test_databricks_ddl_compiler_rejects_invalid_using_format(bad_using: str) -> None:
+    """Verify databricks_using rejects characters outside ^[A-Za-z0-9_.]+$ with CompileError."""
+    tbl = Table("events", MetaData(), Column("id", BigInteger), databricks_using=bad_using)
+    with pytest.raises(sa_exc.CompileError, match="Invalid Databricks USING format"):
+        str(CreateTable(tbl).compile(dialect=_make_databricks_dialect()))
+
+
+@pytest.mark.parametrize(
+    ("raw_struct", "expected_fields"),
+    [
+        ("STRUCT<`a,b`: STRING, `c<d>`: INT>", [("a,b", String), ("c<d>", Integer)]),
+        ("STRUCT<`my field` INT, `x(y)` BIGINT>", [("my field", Integer), ("x(y)", BigInteger)]),
+        (
+            "STRUCT<`a``b,c`: STRING, `nested field` STRUCT<`k:1` INT>>",
+            [("a`b,c", String), ("nested field", STRUCT)],
+        ),
+    ],
+)
+def test_databricks_struct_backtick_identifiers(
+    raw_struct: str,
+    expected_fields: list[tuple[str, type[Any]]],
+) -> None:
+    """Verify STRUCT parsing keeps commas, brackets, spaces, and doubled backticks inside quoted field names."""
+    resolved = _resolve_databricks_type(SyncDatabricksDialect.ischema_names, raw_struct)
+    assert isinstance(resolved, STRUCT)
+    assert [name for name, _ in resolved.fields] == [name for name, _ in expected_fields]
+    assert all(
+        isinstance(actual, expected)
+        for (_, actual), (_, expected) in zip(resolved.fields, expected_fields, strict=True)
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_field", "expected"),
+    [
+        ("`my field` INT", ("my field", "INT")),
+        ("`a,b`: STRING", ("a,b", "STRING")),
+        ("`a``b`: INT", ("a`b", "INT")),
+        ("`a<b,c>` MAP<STRING, INT>", ("a<b,c>", "MAP<STRING, INT>")),
+        ("nested STRUCT<a: INT>", ("nested", "STRUCT<a: INT>")),
+        ("`unclosed INT", None),
+        ("`` INT", None),
+    ],
+)
+def test_databricks_split_struct_field_and_top_level_backticks(
+    raw_field: str,
+    expected: tuple[str, str] | None,
+) -> None:
+    """Verify _split_struct_field and _split_top_level_databricks respect backtick-quoted identifiers."""
+    assert _split_struct_field(raw_field) == expected
+    assert _split_top_level_databricks("`a,b`: STRING, `c<d>,e` INT, `f``g)h`: BIGINT") == [
+        "`a,b`: STRING",
+        "`c<d>,e` INT",
+        "`f``g)h`: BIGINT",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("identifier", "expected"),
+    [
+        ("users", "users"),
+        ("ALIAS", '"ALIAS"'),
+        ("alias", '"alias"'),
+        ("audit", '"audit"'),
+        ("auxiliary", '"auxiliary"'),
+        ("ccsid", '"ccsid"'),
+        ("cluster", '"cluster"'),
+        ("collection", '"collection"'),
+        ("cycle", '"cycle"'),
+        ("database", '"database"'),
+        ("days", '"days"'),
+        ("disallow", '"disallow"'),
+        ("editproc", '"editproc"'),
+        ("erase", '"erase"'),
+        ("fieldproc", '"fieldproc"'),
+        ("generated", '"generated"'),
+        ("hours", '"hours"'),
+        ("locksize", '"locksize"'),
+        ("microseconds", '"microseconds"'),
+        ("minutes", '"minutes"'),
+        ("months", '"months"'),
+        ("nocache", '"nocache"'),
+        ("nocycle", '"nocycle"'),
+        ("nomaxvalue", '"nomaxvalue"'),
+        ("nominvalue", '"nominvalue"'),
+        ("noorder", '"noorder"'),
+        ("optimize", '"optimize"'),
+        ("package", '"package"'),
+        ("part", '"part"'),
+        ("pctfree", '"pctfree"'),
+        ("priqty", '"priqty"'),
+        ("program", '"program"'),
+        ("psid", '"psid"'),
+        ("seconds", '"seconds"'),
+        ("secqty", '"secqty"'),
+        ("security", '"security"'),
+        ("stogroup", '"stogroup"'),
+        ("subpages", '"subpages"'),
+        ("synonym", '"synonym"'),
+        ("tablespace", '"tablespace"'),
+        ("validproc", '"validproc"'),
+        ("years", '"years"'),
+        ('col"name', '"col""name"'),
+    ],
+)
+def test_db2_identifier_preparer_quotes_reserved_and_special_identifiers(identifier: str, expected: str) -> None:
+    """Verify Db2 LUW reserved words and quote escaping use standard double quotes."""
+    assert DB2IdentifierPreparer(_make_db2_dialect()).quote(identifier) == expected
+
+
+@pytest.mark.parametrize(
+    ("sa_type", "expected_sql"),
+    [
+        (SmallInteger(), "SMALLINT"),
+        (Integer(), "INTEGER"),
+        (BigInteger(), "BIGINT"),
+        (DECIMAL(10, 2), "DECIMAL(10, 2)"),
+        (NUMERIC(12, 4), "DECIMAL(12, 4)"),
+        (NUMERIC(), "DECIMAL"),
+        (REAL(), "REAL"),
+        (Float(precision=16), "REAL"),
+        (Float(), "DOUBLE"),
+        (Double(), "DOUBLE"),
+        (DOUBLE_PRECISION(), "DOUBLE"),
+        (Boolean(), "BOOLEAN"),
+        (CHAR(8), "CHAR(8)"),
+        (String(120), "VARCHAR(120)"),
+        (String(), "CLOB"),
+        (Text(), "CLOB"),
+        (CLOB(), "CLOB"),
+        (NCHAR(4), "GRAPHIC(4)"),
+        (NVARCHAR(64), "VARGRAPHIC(64)"),
+        (Unicode(32), "VARGRAPHIC(32)"),
+        (Unicode(), "DBCLOB"),
+        (UnicodeText(), "DBCLOB"),
+        (BINARY(16), "CHAR(16) FOR BIT DATA"),
+        (VARBINARY(32), "VARCHAR(32) FOR BIT DATA"),
+        (LargeBinary(), "BLOB"),
+        (BLOB(2048), "BLOB(2048)"),
+        (Date(), "DATE"),
+        (Time(), "TIME"),
+        (DateTime(), "TIMESTAMP"),
+        (DB2_TIMESTAMP(), "TIMESTAMP"),
+        (DB2_TIMESTAMP(precision=9), "TIMESTAMP(9)"),
+        (DECFLOAT(), "DECFLOAT"),
+        (DECFLOAT(16), "DECFLOAT(16)"),
+        (DECFLOAT(34), "DECFLOAT(34)"),
+        (XML(), "XML"),
+        (JSON(), "CLOB"),
+        (Uuid(), "CHAR(32)"),
+    ],
+)
+def test_db2_type_compiler_mappings(sa_type: Any, expected_sql: str) -> None:
+    """Verify Db2 LUW SQL type compilation across scalar, LOB, temporal, DECFLOAT, XML, and JSON types."""
+    assert _make_db2_dialect().type_compiler_instance.process(sa_type) == expected_sql
+
+
+def test_db2_default_from_and_scalar_functions() -> None:
+    """Verify parameterless SELECT without FROM targets SYSIBM.SYSDUMMY1 and compiles NOW/MOD/SEQUENCE."""
+    dialect = _make_db2_dialect()
+    select_one = select(text("1")).compile(dialect=dialect)
+    assert str(select_one) == "SELECT 1 FROM SYSIBM.SYSDUMMY1"
+    assert select_one.params == {}
+    assert str(select(func.now()).compile(dialect=dialect)) == "SELECT CURRENT TIMESTAMP AS now_1 FROM SYSIBM.SYSDUMMY1"
+    assert (
+        str(select(SASequence("order_seq").next_value()).compile(dialect=dialect))
+        == "SELECT NEXT VALUE FOR order_seq AS next_value_1 FROM SYSIBM.SYSDUMMY1"
+    )
+    select_lit = select(literal(1)).compile(dialect=dialect)
+    assert str(select_lit) == "SELECT ? AS anon_1 FROM SYSIBM.SYSDUMMY1"
+    assert select_lit.positiontup == ["param_1"]
+    assert select_lit.params == {"param_1": 1}
+
+
+@pytest.mark.parametrize(
+    ("limit_val", "offset_val", "expected_tail", "expected_values"),
+    [
+        (0, None, "FETCH FIRST ? ROWS ONLY", [0]),
+        (5, None, "FETCH FIRST ? ROWS ONLY", [5]),
+        (None, 10, "OFFSET ? ROWS", [10]),
+        (5, 10, "OFFSET ? ROWS\n FETCH NEXT ? ROWS ONLY", [10, 5]),
+    ],
+)
+def test_db2_limit_and_offset_compilation(
+    limit_val: int | None,
+    offset_val: int | None,
+    expected_tail: str,
+    expected_values: list[int],
+) -> None:
+    """Verify limit_clause emits OFFSET/FETCH FIRST/FETCH NEXT without negative offsets."""
+    dialect = _make_db2_dialect()
+    items = Table("items", MetaData(), Column("id", Integer, primary_key=True), Column("name", String(50)))
+    stmt = select(items)
+    if limit_val is not None:
+        stmt = stmt.limit(limit_val)
+    if offset_val is not None:
+        stmt = stmt.offset(offset_val)
+    compiled = stmt.compile(dialect=dialect)
+    sql = str(compiled)
+    assert "-1" not in sql
+    assert expected_tail in sql
+    assert compiled.positiontup is not None
+    assert [compiled.params[name] for name in compiled.positiontup] == expected_values
+    if limit_val == 0 and offset_val is None:
+        assert "FETCH FIRST 0 ROWS ONLY" in str(stmt.compile(dialect=dialect, compile_kwargs={"literal_binds": True}))
+
+
+def test_db2_qmark_positional_ordering_and_mod_binary() -> None:
+    """Verify positional ? placeholder ordering matches compiled.params in filter/mod/limit queries."""
+    dialect = _make_db2_dialect()
+    items = Table("items", MetaData(), Column("id", Integer, primary_key=True), Column("name", String(50)))
+    compiled = (
+        select(items.c.id, (items.c.id % 3).label("bucket"))
+        .where(items.c.name == "alpha", items.c.id > 4)
+        .order_by(items.c.id)
+        .offset(2)
+        .limit(10)
+        .compile(dialect=dialect)
+    )
+    sql = str(compiled)
+    assert "MOD(items.id, ?)" in sql
+    assert sql.count("?") == 5
+    assert compiled.positiontup is not None
+    assert len(compiled.positiontup) == 5
+    assert [compiled.params[name] for name in compiled.positiontup] == [3, "alpha", 4, 2, 10]
+
+
+def test_db2_final_table_returning_and_non_returning_dml() -> None:
+    """Verify INSERT/UPDATE wrap RETURNING in FINAL TABLE, DELETE uses OLD TABLE, and outer columns are unqualified."""
+    dialect = _make_db2_dialect()
+    items = Table("items", MetaData(), Column("id", Integer, primary_key=True), Column("name", String(50)))
+    qualified_items = Table(
+        "items",
+        MetaData(),
+        Column("id", Integer, primary_key=True),
+        Column("name", String(50)),
+        schema="app",
+    )
+    plain_insert = insert(items).values(name="plain").compile(dialect=dialect)
+    assert str(plain_insert) == "INSERT INTO items (name) VALUES (?)"
+    assert plain_insert.positiontup == ["name"]
+    assert plain_insert.params == {"name": "plain"}
+
+    ret_insert = insert(items).values(name="alpha").returning(items.c.id, items.c.name).compile(dialect=dialect)
+    assert str(ret_insert) == "SELECT id, name FROM FINAL TABLE (INSERT INTO items (name) VALUES (?))"
+    assert ret_insert.positiontup == ["name"]
+    assert ret_insert.params == {"name": "alpha"}
+
+    ret_qualified_insert = (
+        insert(qualified_items)
+        .values(name="alpha")
+        .returning(qualified_items.c.id, qualified_items.c.name)
+        .compile(dialect=dialect)
+    )
+    assert str(ret_qualified_insert) == "SELECT id, name FROM FINAL TABLE (INSERT INTO app.items (name) VALUES (?))"
+
+    ret_update = update(items).where(items.c.id == 7).values(name="beta").returning(items.c.id).compile(dialect=dialect)
+    assert str(ret_update) == "SELECT id FROM FINAL TABLE (UPDATE items SET name=? WHERE items.id = ?)"
+    assert ret_update.positiontup == ["name", "id_1"]
+    assert [ret_update.params[key] for key in ret_update.positiontup] == ["beta", 7]
+
+    ret_delete = delete(items).where(items.c.id == 9).returning(items.c.id).compile(dialect=dialect)
+    assert str(ret_delete) == "SELECT id FROM OLD TABLE (DELETE FROM items WHERE items.id = ?)"
+    assert ret_delete.positiontup == ["id_1"]
+    assert ret_delete.params == {"id_1": 9}
+
+    ret_cursor = StubCursor(
+        rows=[(7, "alpha")],
+        description=[
+            ("id", None, None, None, None, None, None),
+            ("name", None, None, None, None, None, None),
+        ],
+    )
+    ret_engine = Engine(
+        StaticPool(cast("Any", lambda: StubConnection(ret_cursor))),
+        _make_db2_dialect(),
+        make_url("db2://user@host/db"),
+    )
+    with ret_engine.connect() as conn:
+        row = conn.execute(insert(items).values(name="alpha").returning(items.c.id, items.c.name)).one()
+        assert row._mapping[items.c.id] == 7
+        assert row._mapping[items.c.name] == "alpha"
+
+
+def test_db2_ddl_compiler_table_identity_constraints_and_unbounded_keys() -> None:
+    """Verify CREATE TABLE compiles identity, constraints, VARCHAR/CLOB/BLOB/DECFLOAT/XML, and key fallbacks."""
+    dialect = _make_db2_dialect()
+    metadata = MetaData()
+    parents = Table(
+        "parents",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("code", String(), unique=True),
+        Column("ucode", Unicode(), index=True),
+        Column("amount", DECFLOAT(34)),
+        Column("payload", LargeBinary()),
+        Column("body", String()),
+        Column("doc", XML()),
+        CheckConstraint("id > 0", name="ck_parents_pos"),
+    )
+    children = Table(
+        "children",
+        metadata,
+        Column("id", Integer, Identity(always=True, start=10, increment=2), primary_key=True),
+        Column("parent_id", Integer, nullable=False),
+        Column("label", String(64), nullable=False),
+        PrimaryKeyConstraint("id", name="pk_children"),
+        ForeignKeyConstraint(["parent_id"], ["parents.id"], name="fk_children_parent"),
+        UniqueConstraint("label", name="uq_children_label"),
+    )
+    parents_ddl = str(CreateTable(parents).compile(dialect=dialect))
+    assert "id INTEGER NOT NULL GENERATED BY DEFAULT AS IDENTITY" in parents_ddl
+    assert "code VARCHAR(32672)" in parents_ddl
+    assert "ucode VARGRAPHIC(16336)" in parents_ddl
+    assert "amount DECFLOAT(34)" in parents_ddl
+    assert "payload BLOB" in parents_ddl
+    assert "body CLOB" in parents_ddl
+    assert "doc XML" in parents_ddl
+    assert "CONSTRAINT ck_parents_pos CHECK (id > 0)" in parents_ddl
+
+    children_ddl = str(CreateTable(children).compile(dialect=dialect))
+    assert "id INTEGER NOT NULL GENERATED ALWAYS AS IDENTITY (INCREMENT BY 2 START WITH 10)" in children_ddl
+    assert "CONSTRAINT pk_children PRIMARY KEY (id)" in children_ddl
+    assert "CONSTRAINT fk_children_parent FOREIGN KEY(parent_id) REFERENCES parents (id)" in children_ddl
+    assert "CONSTRAINT uq_children_label UNIQUE (label)" in children_ddl
+
+    fk_table = Table("ref_keys", metadata, Column("code_ref", String(), ForeignKey("parents.code")))
+    assert "code_ref VARCHAR(32672)" in str(CreateTable(fk_table).compile(dialect=dialect))
+
+
+def test_db2_ddl_compiler_sequences_and_alter_column_type() -> None:
+    """Verify CREATE/DROP SEQUENCE and ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE compilation."""
+    dialect = _make_db2_dialect()
+    seq = SASequence("invoice_seq", data_type=BigInteger(), start=100, increment=5)
+    assert str(CreateSequence(seq).compile(dialect=dialect)) == (
+        "CREATE SEQUENCE invoice_seq AS BIGINT INCREMENT BY 5 START WITH 100"
+    )
+    assert str(DropSequence(seq).compile(dialect=dialect)) == "DROP SEQUENCE invoice_seq"
+    ddl_compiler = DB2DDLCompiler(dialect, cast("Any", None))
+    assert (
+        ddl_compiler.visit_alter_column(
+            SimpleNamespace(table_name="orders", schema="sales", column_name="notes", type_=String(255))
+        )
+        == "ALTER TABLE sales.orders ALTER COLUMN notes SET DATA TYPE VARCHAR(255)"
+    )
+    assert (
+        ddl_compiler.visit_column_type(
+            SimpleNamespace(table_name="orders", schema=None, column_name="alias", type_=DECFLOAT(16))
+        )
+        == 'ALTER TABLE orders ALTER COLUMN "alias" SET DATA TYPE DECFLOAT(16)'
+    )
+
+
+def test_db2_final_and_old_table_returning_parameter_order() -> None:
+    """Verify RETURNING bind parameters precede DML bind parameters in positiontup for FINAL/OLD TABLE."""
+    dialect = SyncDB2Dialect()
+    tbl = Table(
+        "orders",
+        MetaData(),
+        Column("id", Integer, primary_key=True),
+        Column("code", String(32)),
+        Column("qty", Integer),
+    )
+    compiled_insert = (
+        insert(tbl)
+        .values(id=1, code="alpha", qty=5)
+        .returning(tbl.c.id, literal("inserted-tag").label("tag"))
+        .compile(dialect=dialect)
+    )
+    assert compiled_insert.string.startswith("SELECT ")
+    assert "FROM FINAL TABLE (INSERT INTO" in compiled_insert.string
+    assert compiled_insert.positiontup is not None
+    assert len(compiled_insert.positiontup) == 4
+    assert compiled_insert.positiontup[0] == "param_1"
+
+    compiled_update = (
+        update(tbl)
+        .where(tbl.c.id == 2)
+        .values(qty=9)
+        .returning(tbl.c.id, literal("updated-tag").label("tag"))
+        .compile(dialect=dialect)
+    )
+    assert "FROM FINAL TABLE (UPDATE" in compiled_update.string
+    assert compiled_update.positiontup is not None
+    assert len(compiled_update.positiontup) == 3
+    assert compiled_update.positiontup[0] == "param_1"
+
+    compiled_delete = (
+        delete(tbl)
+        .where(tbl.c.id == 3)
+        .returning(tbl.c.id, literal("deleted-tag").label("tag"))
+        .compile(dialect=dialect)
+    )
+    assert "FROM OLD TABLE (DELETE" in compiled_delete.string
+    assert compiled_delete.positiontup is not None
+    assert len(compiled_delete.positiontup) == 2
+    assert compiled_delete.positiontup[0] == "param_1"
+
+
+@pytest.mark.parametrize(
+    ("identifier", "expected"),
+    [
+        ("orders", "orders"),
+        ("COMPUTE", '"COMPUTE"'),
+        ("compute", '"compute"'),
+        ("HOLDLOCK", '"HOLDLOCK"'),
+        ("IDENTITY", '"IDENTITY"'),
+        ("NOHOLDLOCK", '"NOHOLDLOCK"'),
+        ("OFFSETS", '"OFFSETS"'),
+        ("PRINT", '"PRINT"'),
+        ("RAISERROR", '"RAISERROR"'),
+        ("READTEXT", '"READTEXT"'),
+        ("ROWCOUNT", '"ROWCOUNT"'),
+        ("TEXTSIZE", '"TEXTSIZE"'),
+        ("TRUNCATE", '"TRUNCATE"'),
+        ("WRITETEXT", '"WRITETEXT"'),
+        ('col"name', '"col""name"'),
+    ],
+)
+def test_sybase_identifier_preparer_quotes_reserved_and_special_identifiers(identifier: str, expected: str) -> None:
+    """Verify SAP ASE reserved words, max_identifier_length, and double-quote escaping."""
+    preparer = SybaseIdentifierPreparer(_make_sybase_dialect())
+    assert preparer.max_identifier_length == 255
+    assert preparer.quote(identifier) == expected
+
+
+def test_sybase_identifier_preparer_supports_brackets_and_schema_qualification() -> None:
+    """Verify bracket quoting mode and database.owner schema qualification."""
+    dialect = _make_sybase_dialect()
+    bracket_preparer = SybaseIdentifierPreparer(dialect, initial_quote="[", final_quote="]")
+    assert bracket_preparer.quote("COMPUTE") == "[COMPUTE]"
+    assert bracket_preparer.quote("col]name") == "[col]]name]"
+    assert bracket_preparer.quote_schema("sales.dbo") == "sales.dbo"
+    assert bracket_preparer.quote_schema("sales.compute") == "sales.[compute]"
+    assert bracket_preparer.quote_schema("my sales.dbo") == "[my sales].dbo"
+
+    quote_preparer = SybaseIdentifierPreparer(dialect)
+    assert quote_preparer.quote_schema("sales.compute") == 'sales."compute"'
+    with pytest.raises(sa_exc.CompileError, match="Invalid SAP ASE schema identifier"):
+        quote_preparer.quote_schema("a.b.c")
+
+
+@pytest.mark.parametrize(
+    ("sa_type", "expected_sql"),
+    [
+        (SYBASE_TINYINT(), "TINYINT"),
+        (SmallInteger(), "SMALLINT"),
+        (Integer(), "INT"),
+        (BigInteger(), "BIGINT"),
+        (NUMERIC(), "NUMERIC"),
+        (NUMERIC(10, 2), "NUMERIC(10, 2)"),
+        (DECIMAL(12, 4), "DECIMAL(12, 4)"),
+        (REAL(), "REAL"),
+        (Float(), "FLOAT"),
+        (Float(precision=32), "FLOAT(32)"),
+        (Double(), "DOUBLE PRECISION"),
+        (DOUBLE_PRECISION(), "DOUBLE PRECISION"),
+        (BIT(), "BIT"),
+        (Boolean(), "BIT"),
+        (CHAR(8), "CHAR(8)"),
+        (NCHAR(4), "NCHAR(4)"),
+        (UNICHAR(6), "UNICHAR(6)"),
+        (String(120), "VARCHAR(120)"),
+        (String(), "TEXT"),
+        (Text(), "TEXT"),
+        (NVARCHAR(64), "NVARCHAR(64)"),
+        (UNIVARCHAR(32), "UNIVARCHAR(32)"),
+        (Unicode(48), "NVARCHAR(48)"),
+        (Unicode(), "UNITEXT"),
+        (UnicodeText(), "UNITEXT"),
+        (UNITEXT(), "UNITEXT"),
+        (BINARY(16), "BINARY(16)"),
+        (VARBINARY(32), "VARBINARY(32)"),
+        (LargeBinary(), "IMAGE"),
+        (IMAGE(), "IMAGE"),
+        (Date(), "DATE"),
+        (Time(), "TIME"),
+        (DateTime(), "DATETIME"),
+        (BIGDATETIME(), "BIGDATETIME"),
+        (SMALLDATETIME(), "SMALLDATETIME"),
+        (MONEY(), "MONEY"),
+        (SMALLMONEY(), "SMALLMONEY"),
+        (JSON(), "TEXT"),
+        (Uuid(), "VARCHAR(36)"),
+    ],
+)
+def test_sybase_type_compiler_mappings(sa_type: Any, expected_sql: str) -> None:
+    """Verify SAP ASE SQL type compilation across numeric, boolean, text, binary, temporal, and JSON types."""
+    assert _make_sybase_dialect().type_compiler_instance.process(sa_type) == expected_sql
+
+
+def test_sybase_compiler_top_offset_error_qmark_and_functions() -> None:
+    """Verify SELECT TOP, OFFSET CompileError, + concatenation, GETDATE(), length functions, CAST, and ? binds."""
+    dialect = _make_sybase_dialect()
+    items = Table(
+        "items",
+        MetaData(),
+        Column("id", Integer, primary_key=True),
+        Column("name", String(50)),
+        Column("payload", LargeBinary(64)),
+    )
+    top_stmt = (
+        select(
+            items.c.id,
+            (items.c.name + "-tag").label("tagged"),
+            items.c.name.concat("-").concat("sfx").label("tri_concat"),
+            func.now().label("ts"),
+            func.char_length(items.c.name).label("clen"),
+            func.length(items.c.name).label("llen"),
+            func.octet_length(items.c.payload).label("blen"),
+            sa_cast(items.c.id, String(16)).label("id_str"),
+        )
+        .distinct()
+        .where(items.c.name == "alpha", items.c.id > 3)
+        .limit(5)
+    )
+    compiled = top_stmt.compile(dialect=dialect)
+    sql = str(compiled)
+    assert sql.startswith("SELECT DISTINCT TOP __[POSTCOMPILE_")
+    assert "items.name + ?" in sql
+    assert "items.name + ? + ? AS tri_concat" in sql
+    assert "||" not in sql
+    assert "GETDATE() AS ts" in sql
+    assert "CHAR_LENGTH(items.name) AS clen" in sql
+    assert "CHAR_LENGTH(items.name) AS llen" in sql
+    assert "DATALENGTH(items.payload) AS blen" in sql
+    assert "CAST(items.id AS VARCHAR(16)) AS id_str" in sql
+    assert sql.count("?") == 5
+    assert compiled.positiontup is not None
+    assert [compiled.params[name] for name in compiled.positiontup] == [5, "-tag", "-", "sfx", "alpha", 3]
+
+    literal_top_sql = str(top_stmt.compile(dialect=dialect, compile_kwargs={"literal_binds": True}))
+    assert literal_top_sql.startswith("SELECT DISTINCT TOP 5 ")
+
+    cache_cursor = StubCursor(rows=[(1,), (2,)], select_column="IDENTITY")
+    cache_engine = Engine(
+        StaticPool(cast("Any", lambda: StubConnection(cache_cursor))),
+        _make_sybase_dialect(),
+        make_url("sybase://sa@127.0.0.1:5000/master"),
+    )
+    with cache_engine.connect() as conn:
+        conn.execute(select(items.c.id).limit(5)).fetchall()
+        conn.execute(select(items.c.id).limit(20)).fetchall()
+    assert cache_cursor.executed[0][0].startswith("SELECT TOP 5 ")
+    assert cache_cursor.executed[1][0].startswith("SELECT TOP 20 ")
+
+    with pytest.raises(sa_exc.CompileError, match="OFFSET"):
+        select(items.c.id).offset(0).limit(2).compile(dialect=dialect)
+    with pytest.raises(sa_exc.CompileError, match="OFFSET"):
+        select(items.c.id).offset(5).compile(dialect=dialect)
+    with pytest.raises(sa_exc.CompileError, match="OFFSET"):
+        select(items.c.id).limit(10).offset(5).compile(dialect=dialect)
+    with pytest.raises(sa_exc.CompileError, match="OFFSET"):
+        select(items.c.id).offset(bindparam("off", 1)).compile(dialect=dialect)
+    with pytest.raises(sa_exc.CompileError, match="non-negative"):
+        select(items.c.id).limit(-1).compile(dialect=dialect)
+
+
+def test_sybase_compiler_dml_qmark_binds() -> None:
+    """Verify INSERT/UPDATE/DELETE emit positional ? placeholders matching compiled.positiontup."""
+    dialect = _make_sybase_dialect()
+    items = Table("items", MetaData(), Column("id", Integer, primary_key=True), Column("name", String(50)))
+    ins = insert(items).values(name="alpha").compile(dialect=dialect)
+    assert str(ins) == "INSERT INTO items (name) VALUES (?)"
+    assert ins.positiontup == ["name"]
+    assert ins.params == {"name": "alpha"}
+
+    upd = update(items).where(items.c.id == 7).values(name="beta").compile(dialect=dialect)
+    assert str(upd) == "UPDATE items SET name=? WHERE items.id = ?"
+    assert upd.positiontup == ["name", "id_1"]
+    assert [upd.params[k] for k in upd.positiontup] == ["beta", 7]
+
+    dlt = delete(items).where(items.c.id == 9).compile(dialect=dialect)
+    assert str(dlt) == "DELETE FROM items WHERE items.id = ?"
+    assert dlt.positiontup == ["id_1"]
+    assert dlt.params == {"id_1": 9}
+
+
+def test_sybase_ddl_compiler_identity_bit_drop_index_and_alter() -> None:
+    """Verify IDENTITY columns, nullable Boolean/BIT safeguards, qualified DROP INDEX, and ALTER TABLE MODIFY/ADD."""
+    dialect = _make_sybase_dialect()
+    metadata = MetaData()
+    orders = Table(
+        "orders",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("seq_id", BigInteger, Identity()),
+        Column("is_active", Boolean, nullable=False),
+        Column("is_opt", Boolean),
+        Column("bit_col", BIT(), nullable=True),
+        Column("total", MONEY()),
+        Column("created_at", BIGDATETIME()),
+        Column("notes", UnicodeText()),
+        Column("raw_blob", LargeBinary()),
+        Column("meta_json", JSON()),
+    )
+    idx = Index("ix_orders_active", orders.c.is_active)
+    ddl_sql = str(CreateTable(orders).compile(dialect=dialect))
+    assert "id INT IDENTITY," in ddl_sql
+    assert "seq_id BIGINT IDENTITY," in ddl_sql
+    assert "IDENTITY NOT NULL" not in ddl_sql
+    assert "is_active BIT NOT NULL" in ddl_sql
+    assert "is_opt TINYINT NULL" in ddl_sql
+    assert "bit_col BIT DEFAULT 0 NOT NULL" in ddl_sql
+    assert "BIT NULL" not in ddl_sql
+    assert "total MONEY NULL" in ddl_sql
+    assert "created_at BIGDATETIME NULL" in ddl_sql
+    assert "notes UNITEXT NULL" in ddl_sql
+    assert "raw_blob IMAGE NULL" in ddl_sql
+    assert "meta_json TEXT NULL" in ddl_sql
+
+    assert str(CreateIndex(idx).compile(dialect=dialect)) == "CREATE INDEX ix_orders_active ON orders (is_active)"
+    assert str(DropIndex(idx).compile(dialect=dialect)) == "\nDROP INDEX orders.ix_orders_active"
+
+    schema_tbl = Table("audit_log", metadata, Column("id", Integer), schema="dbo")
+    assert str(DropIndex(Index("ix_audit_id", schema_tbl.c.id)).compile(dialect=dialect)) == (
+        "\nDROP INDEX dbo.audit_log.ix_audit_id"
+    )
+    unnamed_idx = Index("tmp_idx", orders.c.total)
+    unnamed_idx.name = None
+    with pytest.raises(sa_exc.CompileError, match="name"):
+        DropIndex(unnamed_idx).compile(dialect=dialect)
+
+    ddl_compiler = SybaseDDLCompiler(dialect, cast("Any", None))
+    assert (
+        ddl_compiler.visit_alter_column(
+            SimpleNamespace(table_name="orders", schema="dbo", column_name="notes", type_=String(255), nullable=False)
+        )
+        == "ALTER TABLE dbo.orders MODIFY notes VARCHAR(255) NOT NULL"
+    )
+    assert (
+        ddl_compiler.visit_column_type(
+            SimpleNamespace(table_name="orders", schema=None, column_name="compute", type_=MONEY())
+        )
+        == 'ALTER TABLE orders MODIFY "compute" MONEY'
+    )
+    assert (
+        ddl_compiler.visit_add_column(
+            SimpleNamespace(table_name="orders", schema=None, column=Column("region", String(32), nullable=False))
+        )
+        == "ALTER TABLE orders ADD region VARCHAR(32) NOT NULL"
+    )

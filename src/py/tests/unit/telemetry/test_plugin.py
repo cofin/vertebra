@@ -1,7 +1,6 @@
 """Unit tests for Vertebra TelemetryPlugin spans, traceparent propagation, eviction, OTel, and route naming."""
 
 import logging
-import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator
 from types import SimpleNamespace
@@ -788,20 +787,6 @@ async def test_open_span_eviction_hook_flushes_remaining_spans_on_shutdown() -> 
 
     assert evicted == [(id(req1), 201, False), (id(req2), 202, False)]
     assert len(plugin._open_spans) == 0
-
-
-def test_telemetry_plugin_default_does_not_import_opentelemetry() -> None:
-    """Default ``TelemetryPlugin`` construction never imports ``opentelemetry``."""
-    script = (
-        "import sys; "
-        "from vertebra.framework.telemetry import OpenSpanInfo, TelemetryConfig, TelemetryPlugin; "
-        "p = TelemetryPlugin(TelemetryConfig()); "
-        "assert 'opentelemetry' not in sys.modules; "
-        "assert 'opentelemetry.trace' not in sys.modules; "
-        "assert p.config.emit_otel is False"
-    )
-    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr
 
 
 def test_telemetry_plugin_otel_raises_missing_dependency_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:

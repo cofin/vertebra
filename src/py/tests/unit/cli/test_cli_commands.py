@@ -9,15 +9,16 @@ import runpy
 import subprocess
 import sys
 import types
-from collections.abc import AsyncIterator, Generator, Iterator
+from collections.abc import AsyncIterator, Callable, Generator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import click
 import pytest
 from click.testing import CliRunner
 
+import vertebra.cli.litestar as litestar_cli_mod
 from vertebra import Vertebra
 from vertebra._vertebra import Response
 from vertebra.build.packaging.standalone import StandaloneBuilder
@@ -28,6 +29,7 @@ from vertebra.cli.banner.renderer import render_banner
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.init import init as init_command
 from vertebra.cli.launch import ServerLaunchEnv
+from vertebra.cli.litestar import build_litestar_run_command
 from vertebra.cli.plugin_registry import (
     CLIPlugin,
     CLIPluginProtocol,
@@ -193,26 +195,18 @@ def _register_stub_demo_app(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "demo", mod)
 
 
-def test_vtb_run_preserves_env_workers_topology_and_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vtb_run_preserves_env_workers_topology_and_threads(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_supervisor: Callable[..., dict[str, Any]],
+) -> None:
     """Verify omitting --workers, --topology, and --threads preserves VERTEBRA_* env vars."""
-    captured: dict[str, Any] = {}
     _register_stub_demo_app(monkeypatch)
-
-    def fake_build_cmd() -> list[str]:
-        return ["/bin/true"]
-
-    def fake_supervisor(*, server_cmd: list[str], env: dict[str, str], **_kwargs: Any) -> int:
-        captured["cmd"] = server_cmd
-        captured["env"] = dict(env)
-        return 0
-
-    monkeypatch.setattr(cli_run_mod, "build_server_command", fake_build_cmd)
-    monkeypatch.setattr(cli_run_mod, "run_supervisor", fake_supervisor)
+    captured = fake_supervisor(cli_run_mod, server_cmd=["/bin/true"])
     monkeypatch.setenv("VERTEBRA_WORKERS", "4")
     monkeypatch.setenv("VERTEBRA_TOPOLOGY", "shm")
     monkeypatch.setenv("VERTEBRA_THREADS", "2")
 
-    runner = CliRunner()
     result = runner.invoke(cli, ["run", "demo:app", "--no-banner"])
     assert result.exit_code == 0, result.output
     assert captured["env"]["VERTEBRA_WORKERS"] == "4"
@@ -226,24 +220,16 @@ def test_vtb_run_preserves_env_workers_topology_and_threads(monkeypatch: pytest.
     assert captured["env"]["VERTEBRA_WORKERS"] == "4"
 
 
-def test_vtb_run_jit_flag_sets_python_jit_on_gil_and_skips_freethreaded(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vtb_run_jit_flag_sets_python_jit_on_gil_and_skips_freethreaded(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_supervisor: Callable[..., dict[str, Any]],
+) -> None:
     """Verify --jit configures PYTHON_JIT=1 on GIL builds and skips free-threaded builds."""
-    captured: dict[str, Any] = {}
     _register_stub_demo_app(monkeypatch)
-
-    def fake_build_cmd() -> list[str]:
-        return ["/bin/true"]
-
-    def fake_supervisor(*, server_cmd: list[str], env: dict[str, str], **_kwargs: Any) -> int:
-        captured["cmd"] = server_cmd
-        captured["env"] = dict(env)
-        return 0
-
-    monkeypatch.setattr(cli_run_mod, "build_server_command", fake_build_cmd)
-    monkeypatch.setattr(cli_run_mod, "run_supervisor", fake_supervisor)
+    captured = fake_supervisor(cli_run_mod, server_cmd=["/bin/true"])
     monkeypatch.setattr(cli_run_mod, "is_free_threaded_runtime", lambda: False)
 
-    runner = CliRunner()
     jit_on = runner.invoke(cli, ["run", "demo:app", "--jit", "--no-banner"])
     assert jit_on.exit_code == 0, jit_on.output
     assert captured["env"]["PYTHON_JIT"] == "1"
@@ -414,6 +400,8 @@ def test_worker_init_finalizes_dev_welcome_route_on_app_instance(
 def test_vertebra_extension_group_plugin_cli_and_auto_integration(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    runner: CliRunner,
+    fake_supervisor: Callable[..., dict[str, Any]],
 ) -> None:
     """Verify `vtb --app ...` loads CLIPlugin commands with injected app/env, supports optional APP on `vtb run`, and auto-attaches VertebraPlugin."""
     app_module = tmp_path / "custom_cli_app.py"
@@ -433,7 +421,6 @@ def test_vertebra_extension_group_plugin_cli_and_auto_integration(
         encoding="utf-8",
     )
 
-    runner = CliRunner()
     plugin_res = runner.invoke(
         cli,
         ["--app-dir", str(tmp_path), "--app", "custom_cli_app:app", "seed-data"],
@@ -441,18 +428,7 @@ def test_vertebra_extension_group_plugin_cli_and_auto_integration(
     assert plugin_res.exit_code == 0, plugin_res.output
     assert "seeded:Vertebra:custom_cli_app:app" in plugin_res.output
 
-    captured: dict[str, Any] = {}
-
-    def fake_build_cmd() -> list[str]:
-        return ["/bin/true"]
-
-    def fake_supervisor(*, server_cmd: list[str], env: dict[str, str], **_kwargs: Any) -> int:
-        captured["cmd"] = server_cmd
-        captured["env"] = dict(env)
-        return 0
-
-    monkeypatch.setattr(cli_run_mod, "build_server_command", fake_build_cmd)
-    monkeypatch.setattr(cli_run_mod, "run_supervisor", fake_supervisor)
+    captured = fake_supervisor(cli_run_mod, server_cmd=["/bin/true"])
 
     run_res = runner.invoke(
         cli,
@@ -934,40 +910,19 @@ def test_vtb_run_worker_only_rejects_conflicting_flags(
 
 
 def test_vtb_run_worker_only_invokes_execute_worker_cli_without_server_spawn(
+    runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
+    fake_execute_worker_cli: Callable[..., dict[str, Any]],
 ) -> None:
     """Vtb run --worker-only dispatches to execute_worker_cli with run_until_stopped=True and health_probe."""
-    recorded: dict[str, Any] = {}
-
-    def fake_execute_worker_cli(
-        app_path: str,
-        *,
-        queues: str,
-        concurrency: str,
-        drain_timeout_s: float,
-        oneshot_job: str | None = None,
-        payload: Any = None,
-        run_until_stopped: bool = False,
-        health_probe: tuple[str, int] | None = None,
-    ) -> int:
-        recorded["app_path"] = app_path
-        recorded["queues"] = queues
-        recorded["concurrency"] = concurrency
-        recorded["drain_timeout_s"] = drain_timeout_s
-        recorded["oneshot_job"] = oneshot_job
-        recorded["payload"] = payload
-        recorded["run_until_stopped"] = run_until_stopped
-        recorded["health_probe"] = health_probe
-        return 0
+    recorded = fake_execute_worker_cli()
 
     def fail_supervisor(**_kwargs: Any) -> int:
         msg = "run_supervisor must not be called in --worker-only mode"
         raise AssertionError(msg)
 
-    monkeypatch.setattr("vertebra.cli.workers.execute_worker_cli", fake_execute_worker_cli)
     monkeypatch.setattr(cli_run_mod, "run_supervisor", fail_supervisor)
 
-    runner = CliRunner()
     res = runner.invoke(
         cli,
         [
@@ -1023,21 +978,16 @@ def test_vtb_run_worker_only_invokes_execute_worker_cli_without_server_spawn(
     ],
 )
 def test_vtb_run_worker_only_health_probe_and_concurrency_options(
-    monkeypatch: pytest.MonkeyPatch,
+    runner: CliRunner,
+    fake_execute_worker_cli: Callable[..., dict[str, Any]],
     worker_flags: list[str],
     expected_concurrency: str,
     expected_probe: tuple[str, int],
 ) -> None:
     """Vtb run --worker-only takes its probe address from --health-host/--health-port and its lane default from --concurrency."""
-    recorded: dict[str, Any] = {}
+    recorded = fake_execute_worker_cli()
 
-    def fake_execute_worker_cli(app_path: str, **options: Any) -> int:
-        recorded.update(options)
-        return 0
-
-    monkeypatch.setattr("vertebra.cli.workers.execute_worker_cli", fake_execute_worker_cli)
-
-    res = CliRunner().invoke(
+    res = runner.invoke(
         cli,
         ["run", "sample_app:app", "--worker-only", "--queues", "default,emails", "--no-banner", *worker_flags],
     )
@@ -1656,23 +1606,17 @@ def test_resolve_shutdown_timeout_ms_invalid(drain_ms: int, shutdown_ms: int | N
 
 
 def test_vtb_run_and_litestar_run_shutdown_timeout_resolution_and_errors(
+    runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
+    fake_supervisor: Callable[..., dict[str, Any]],
 ) -> None:
     """Verify vtb run and Litestar run derive shutdown_timeout_ms >= drain_timeout_ms and fail loudly on invalid pairs."""
-    captured: list[tuple[int, int | None]] = []
     _register_stub_demo_app(monkeypatch)
-    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
-
-    def fake_supervisor(*, drain_timeout_ms: int, shutdown_timeout_ms: int | None, **_kwargs: Any) -> int:
-        captured.append((drain_timeout_ms, shutdown_timeout_ms))
-        return 0
-
-    monkeypatch.setattr(cli_run_mod, "run_supervisor", fake_supervisor)
-    runner = CliRunner()
+    captured = fake_supervisor(cli_run_mod, litestar_cli_mod)
 
     ok_res = runner.invoke(cli, ["run", "demo:app", "--drain-timeout", "60000", "--no-banner"])
     assert ok_res.exit_code == 0, ok_res.output
-    assert captured[-1] == (60_000, 65_000)
+    assert (captured["drain_timeout_ms"], captured["shutdown_timeout_ms"]) == (60_000, 65_000)
 
     bad_res = runner.invoke(
         cli,
@@ -1682,14 +1626,12 @@ def test_vtb_run_and_litestar_run_shutdown_timeout_resolution_and_errors(
     assert "shutdown_timeout_ms" in bad_res.output
 
     monkeypatch.setenv("LITESTAR_APP", "demo:app")
-    monkeypatch.setattr("vertebra.cli.litestar.build_server_command", lambda: ["vertebra-server"])
-    monkeypatch.setattr("vertebra.cli.litestar.run_supervisor", fake_supervisor)
     plugin_group = click.Group("litestar")
     VertebraPlugin().on_cli_init(plugin_group)
 
     ls_ok = runner.invoke(plugin_group, ["run", "--drain-timeout", "45000", "--no-banner"])
     assert ls_ok.exit_code == 0, ls_ok.output
-    assert captured[-1] == (45_000, 50_000)
+    assert (captured["drain_timeout_ms"], captured["shutdown_timeout_ms"]) == (45_000, 50_000)
 
     ls_bad = runner.invoke(
         plugin_group,
@@ -1765,6 +1707,8 @@ def test_entry_point_registries_for_litestar_cli_and_agent_host_adapters(
 def test_resolve_app_and_run_literal_factory_args_and_no_parent_exec(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    runner: CliRunner,
+    fake_supervisor: Callable[..., dict[str, Any]],
 ) -> None:
     """Verify resolve_app handles literal factory args, rejects **kwargs, and vtb run avoids eager parent call."""
     mod_name = "vtb_literal_factory_probe_mod"
@@ -1804,7 +1748,6 @@ def test_resolve_app_and_run_literal_factory_args_and_no_parent_exec(
             encoding="utf-8",
         )
         monkeypatch.delitem(sys.modules, flask_mod_name, raising=False)
-        runner = CliRunner()
         bad_kw_res = runner.invoke(
             cli,
             ["run", "--app", f"{flask_mod_name}:create_flask(**extra)", "--no-banner"],
@@ -1813,14 +1756,7 @@ def test_resolve_app_and_run_literal_factory_args_and_no_parent_exec(
         assert "kwargs" in bad_kw_res.output
         assert flask_mod_name not in sys.modules
 
-        captured: dict[str, Any] = {}
-        monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["/bin/true"])
-
-        def _fake_run_supervisor(*, server_cmd: list[str], env: dict[str, str], **_kwargs: Any) -> int:
-            captured.update({"cmd": server_cmd, "env": dict(env)})
-            return 0
-
-        monkeypatch.setattr(cli_run_mod, "run_supervisor", _fake_run_supervisor)
+        captured = fake_supervisor(cli_run_mod, server_cmd=["/bin/true"])
         run_res = runner.invoke(
             cli,
             ["run", "--app", f"{flask_mod_name}:create_flask('staging', retries=2)", "--no-banner"],
@@ -1857,3 +1793,142 @@ def test_vtb_build_help_lists_vacpack_02_options() -> None:
     ):
         assert option in build_help.output
     assert ".tar.zst" in build_help.output
+
+
+class _ReadOnlyLitestarApp:
+    """Minimal app stub exposing read-only ``debug`` and ``pdb_on_exception`` properties."""
+
+    @property
+    def debug(self) -> bool:
+        """Always report debug mode disabled and forbid assignment."""
+        return False
+
+    @property
+    def pdb_on_exception(self) -> bool:
+        """Always report PDB mode disabled and forbid assignment."""
+        return False
+
+
+class _DummyLitestarPlugin:
+    """Minimal plugin stub exposing ``_finalized_app``."""
+
+    def __init__(self, app: Any) -> None:
+        self._finalized_app = app
+
+
+class _DummyLitestarEnv:
+    """Minimal Litestar CLI environment stub."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        app_path: str = "demo:app",
+        debug: bool = False,
+        pdb: bool = False,
+    ) -> None:
+        self.app = app
+        self.app_path = app_path
+        self.debug = debug
+        self.pdb = pdb
+
+
+@contextmanager
+def _noop_lifespan(*_args: Any, **_kwargs: Any) -> Generator[None]:
+    """No-op lifespan context manager for CLI unit tests."""
+    yield
+
+
+@pytest.mark.parametrize(
+    ("cli_flags", "env_debug", "env_pdb", "expected_during_factory", "expected_in_supervisor"),
+    [
+        (["--debug"], False, False, ("1", None), ("1", None)),
+        (["--pdb"], False, False, (None, "1"), (None, "1")),
+        (["--debug", "--pdb"], False, False, ("1", "1"), ("1", "1")),
+        ([], True, False, (None, None), ("1", None)),
+        ([], False, True, (None, None), (None, "1")),
+        ([], True, True, (None, None), ("1", "1")),
+    ],
+    ids=["flag-debug", "flag-pdb", "flag-both", "env-debug", "env-pdb", "env-both"],
+)
+def test_litestar_run_sets_debug_and_pdb_env_without_mutating_app_and_restores_env(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_supervisor: Callable[..., dict[str, Any]],
+    cli_flags: list[str],
+    env_debug: bool,
+    env_pdb: bool,
+    expected_during_factory: tuple[str | None, str | None],
+    expected_in_supervisor: tuple[str | None, str | None],
+) -> None:
+    """Flags set env before ``raw_env()`` runs, app properties stay untouched, and env restores on exit."""
+    for key in ("LITESTAR_DEBUG", "LITESTAR_PDB", "LITESTAR_PORT", "LITESTAR_HOST", "LITESTAR_APP", "VERTEBRA_APP"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LITESTAR_PORT", "9999")
+    monkeypatch.setenv("LITESTAR_HOST", "0.0.0.0")
+    monkeypatch.setenv("LITESTAR_APP", "initial:app")
+    monkeypatch.setenv("VERTEBRA_APP", "initial_vtb:app")
+
+    app = _ReadOnlyLitestarApp()
+    observed_during_factory: list[tuple[str | None, str | None]] = []
+    observed_during_supervisor: list[tuple[str | None, str | None]] = []
+
+    def _raw_env_factory() -> _DummyLitestarEnv:
+        observed_during_factory.append((os.environ.get("LITESTAR_DEBUG"), os.environ.get("LITESTAR_PDB")))
+        return _DummyLitestarEnv(app, app_path="factory:app", debug=env_debug, pdb=env_pdb)
+
+    def _on_supervisor(_kwargs: dict[str, Any]) -> None:
+        observed_during_supervisor.append((os.environ.get("LITESTAR_DEBUG"), os.environ.get("LITESTAR_PDB")))
+        assert os.environ.get("LITESTAR_PORT") == "8123"
+        assert os.environ.get("LITESTAR_HOST") == "127.0.0.2"
+        assert os.environ.get("LITESTAR_APP") == "factory:app"
+        assert os.environ.get("VERTEBRA_APP") == "factory:app"
+
+    fake_supervisor(litestar_cli_mod, on_call=_on_supervisor)
+    cmd = build_litestar_run_command(cast("Any", _DummyLitestarPlugin(app)), _noop_lifespan)
+    group = click.Group("litestar")
+    group.add_command(cmd)
+
+    result = runner.invoke(
+        group,
+        ["run", "--no-banner", "--port", "8123", "--host", "127.0.0.2", *cli_flags],
+        obj=_raw_env_factory,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert observed_during_factory == [expected_during_factory]
+    assert observed_during_supervisor == [expected_in_supervisor]
+    assert app.debug is False
+    assert app.pdb_on_exception is False
+    assert os.environ.get("LITESTAR_DEBUG") is None
+    assert os.environ.get("LITESTAR_PDB") is None
+    assert os.environ.get("LITESTAR_PORT") == "9999"
+    assert os.environ.get("LITESTAR_HOST") == "0.0.0.0"
+    assert os.environ.get("LITESTAR_APP") == "initial:app"
+    assert os.environ.get("VERTEBRA_APP") == "initial_vtb:app"
+
+
+def test_litestar_run_restores_env_when_raw_env_factory_raises(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Environment mutations made before ``raw_env()`` are reverted if the factory raises."""
+    monkeypatch.delenv("LITESTAR_DEBUG", raising=False)
+    monkeypatch.delenv("LITESTAR_PDB", raising=False)
+
+    def _boom() -> _DummyLitestarEnv:
+        assert os.environ.get("LITESTAR_DEBUG") == "1"
+        assert os.environ.get("LITESTAR_PDB") == "1"
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    cmd = build_litestar_run_command(cast("Any", _DummyLitestarPlugin(_ReadOnlyLitestarApp())), _noop_lifespan)
+    group = click.Group("litestar")
+    group.add_command(cmd)
+
+    result = runner.invoke(group, ["run", "--no-banner", "--debug", "--pdb"], obj=_boom)
+
+    assert result.exit_code != 0
+    assert isinstance(result.exception, RuntimeError)
+    assert os.environ.get("LITESTAR_DEBUG") is None
+    assert os.environ.get("LITESTAR_PDB") is None

@@ -1,11 +1,9 @@
 """Unit tests for AWS RDS, Aurora DSQL, and cross-cloud TLS dialers."""
 
-import contextlib
 import inspect
 import shlex
 import socket
 import ssl
-import subprocess
 import sys
 import tempfile
 import threading
@@ -17,6 +15,8 @@ import pytest
 
 import vertebra.db.cloud as dialer_pkg
 import vertebra.db.cloud.aws as aws_mod
+from tests._support.http import await_tls_peer_close
+from tests._support.storage import cached_self_signed_tls_pem
 from vertebra._vertebra import (
     AWSAuroraDSQLDialer,
     AWSRDSDialer,
@@ -402,30 +402,8 @@ def test_native_aws_aurora_dsql_sigv4_vectors_match_python_identically(
 
 
 def _generate_san_tls_credentials(dns_name: str) -> tuple[str, str]:
-    """Generate a self-signed X.509 certificate and private key with a DNS SubjectAltName."""
-    with tempfile.TemporaryDirectory(prefix="vtb-san-tls-") as tmpdir:
-        key_path = Path(tmpdir) / "key.pem"
-        cert_path = Path(tmpdir) / "cert.pem"
-        cmd = [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            str(key_path),
-            "-out",
-            str(cert_path),
-            "-days",
-            "1",
-            "-subj",
-            f"/CN={dns_name}",
-            "-addext",
-            f"subjectAltName=DNS:{dns_name}",
-        ]
-        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
-        return cert_path.read_text(encoding="utf-8"), key_path.read_text(encoding="utf-8")
+    """Return a cached self-signed X.509 certificate and private key with a DNS SubjectAltName."""
+    return cached_self_signed_tls_pem(dns_name, subject_alt_names=(f"DNS:{dns_name}",))
 
 
 def _build_tls13_server_context(cert_pem: str, key_pem: str) -> ssl.SSLContext:
@@ -441,29 +419,13 @@ def _build_tls13_server_context(cert_pem: str, key_pem: str) -> ssl.SSLContext:
     return server_ctx
 
 
-def _await_tls_peer_close(tls_conn: ssl.SSLSocket) -> None:
-    """Read until the client closes its side of a TLS connection.
-
-    Closing the server socket while the client is still sending its `close_notify` makes macOS
-    answer with a TCP reset, which surfaces as `ConnectionResetError` from the client's
-    `StreamWriter.wait_closed()`. Draining to EOF keeps the shutdown orderly on every platform.
-
-    Args:
-        tls_conn: Server-side TLS socket that has finished writing its response.
-    """
-    tls_conn.settimeout(2.0)
-    with contextlib.suppress(OSError):
-        while tls_conn.recv(1024):
-            pass
-
-
 def _serve_single_tls_greeting(server_sock: socket.socket, server_ctx: ssl.SSLContext, greeting: bytes) -> None:
     """Accept one TCP connection, complete or absorb a TLS 1.3 handshake, and write a greeting."""
     raw_conn, _ = server_sock.accept()
     try:
         with server_ctx.wrap_socket(raw_conn, server_side=True) as tls_conn:
             tls_conn.sendall(greeting)
-            _await_tls_peer_close(tls_conn)
+            await_tls_peer_close(tls_conn)
     except OSError:
         raw_conn.close()
 

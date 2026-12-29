@@ -4,10 +4,11 @@ import hashlib
 import socket
 import ssl
 import struct
-import subprocess
 import tempfile
 import threading
 from pathlib import Path
+
+from tests._support.storage import generate_self_signed_tls_pem
 
 __all__ = (
     "MYSQL_CLIENT_SSL_CAPABILITY",
@@ -123,31 +124,11 @@ def mysql_err_packet(errno: int, sqlstate: str, message: str) -> bytes:
 
 def generate_mysql_tls_credentials(subject_alt_name: str) -> tuple[str, str]:
     """Generate a self-signed leaf certificate and private key carrying one SubjectAltName entry."""
-    with tempfile.TemporaryDirectory(prefix="vtb-mysql-tls-") as tmpdir:
-        key_path = Path(tmpdir) / "key.pem"
-        cert_path = Path(tmpdir) / "cert.pem"
-        cmd = [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            str(key_path),
-            "-out",
-            str(cert_path),
-            "-days",
-            "1",
-            "-subj",
-            "/CN=vtb-mysql-loopback",
-            "-addext",
-            f"subjectAltName={subject_alt_name}",
-            "-addext",
-            "basicConstraints=critical,CA:FALSE",
-        ]
-        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
-        return cert_path.read_text(encoding="utf-8"), key_path.read_text(encoding="utf-8")
+    return generate_self_signed_tls_pem(
+        "vtb-mysql-loopback",
+        subject_alt_names=(subject_alt_name,),
+        is_ca=False,
+    )
 
 
 class MySQLTlsLoopbackServer:

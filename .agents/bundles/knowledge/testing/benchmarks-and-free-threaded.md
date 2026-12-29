@@ -317,7 +317,7 @@ for name in (
     importlib.import_module(f"vertebra._{name}")
 assert sys._is_gil_enabled() is False
 PYTHON
-  "$PYO3_PYTHON" -X gil=0 -m pytest -q -rs src/py/tests/unit/test_freethreaded_gil.py src/py/tests/unit/server/test_hotpath_dispatch_and_freethreaded.py
+  "$PYO3_PYTHON" -X gil=0 -m pytest -q -rs src/py/tests/unit/test_freethreaded_gil.py src/py/tests/unit/server/test_dispatch.py src/py/tests/unit/server/test_worker.py
 )
 ```
 
@@ -340,7 +340,7 @@ PyO3 links different CPython ABI symbols when `Py_GIL_DISABLED` is set, so free-
 - The CI `test-python` matrix includes `3.14t` and `3.15t` and runs `make py-test` on both; `test-db-conformance` also exercises `duckdb`, `sqlite`, `redis`, `valkey`, and `mysql` (`8.4`) on `3.14t`.
 - All 17 PyO3 extension modules (`_vertebra`, `_bundler`, `_storage`, `_mysql`, `_bigquery`, `_databricks`, `_db2`, `_mongodb`, `_mssql`, `_spanner`, `_duckdb`, `_oracle`, `_postgres`, `_sqlite`, `_sybase`, `_redis`, `_valkey`) declare `#[pymodule(gil_used = false)]`.
 - [`test_freethreaded_gil.py`](../../../../src/py/tests/unit/test_freethreaded_gil.py)[^src-tests-unit-test-freethreaded-gil-py] asserts `GIL_USED` is `False` across all 17 modules, enforces `Py_TPFLAGS_IMMUTABLETYPE` across native classes (including 15 `_postgres` classes), runs 8-thread concurrent construction proofs for Oracle and PostgreSQL, and verifies isolated child `sys._is_gil_enabled() is False` after `import vertebra.db.adapters.postgres._native`.
-- `unit/server/test_hotpath_dispatch_and_freethreaded.py` and `unit/server/test_runtime_tuning.py` cover the free-threaded dispatch, loop backend selection, and `EventLoopPool` paths; `GilAuditReport` (`server/gil_audit.py`) reports native extensions that re-enable the GIL.
+- `unit/server/test_dispatch.py`, `unit/server/test_worker.py`, and `unit/server/test_runtime_tuning.py` cover the free-threaded dispatch, loop backend selection, and `EventLoopPool` paths; `GilAuditReport` (`server/gil_audit.py`) reports native extensions that re-enable the GIL.
 - `make lint` and `make lint-all` also enforce `bun run typecheck` (`tsc --noEmit` and `tsc -p tsconfig.test.json`), `pyright --threads` (`src/py/vertebra` and `tools`), `tools/scripts/check_extras.py`, `tools/scripts/check_package_metadata.py`, and fail-loud 17-extension `mypy.stubtest` verification ahead of the test matrices.
 
 ## 9. External Submission Packages (`tools/benchmarks/external/`)

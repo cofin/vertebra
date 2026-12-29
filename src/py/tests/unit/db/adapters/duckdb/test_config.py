@@ -116,7 +116,7 @@ def test_duckdb_secret_redaction_and_fail_loud_extension_bootstrap() -> None:
     with pytest.raises(InterfaceError):
         DuckDBSecretConfig(name="bad\0name", value={"secret": "s"}).to_create_secret_sql()
 
-    client = SyncDuckDBClient(":memory:")
+    client = SyncDuckDBClient(":memory:", max_connections=1)
     try:
         client.execute(
             "CREATE OR REPLACE SECRET vtb_secret_redaction (TYPE http, BEARER_TOKEN 'super-secret-bearer-value-99')"
@@ -127,7 +127,14 @@ def test_duckdb_secret_redaction_and_fail_loud_extension_bootstrap() -> None:
         client.close()
 
     with pytest.raises(DatabaseError):
-        SyncDuckDBDriver(DuckDBConfig(extensions=("nonexistent_vtb_duckdb_extension_xyz",)))
+        SyncDuckDBDriver(
+            DuckDBConfig(
+                extensions=("nonexistent_vtb_duckdb_extension_xyz",),
+                threads=1,
+                pool_max_size=1,
+                config={"custom_extension_repository": "file:///nonexistent"},
+            )
+        )
 
 
 @pytest.mark.parametrize(
@@ -161,7 +168,7 @@ def test_duckdb_database_error_attributes(
     expected_sqlstate: str,
 ) -> None:
     """Raised DuckDB exceptions populate `.sqlstate`, `.vendor_code`, and `.is_transient`."""
-    driver = SyncDuckDBDriver()
+    driver = SyncDuckDBDriver(DuckDBConfig(threads=1, pool_max_size=1))
     try:
         if setup_sql is not None:
             for stmt in setup_sql.split(";"):
@@ -220,7 +227,7 @@ def test_duckdb_sync_secret_provider_and_bootstrap_property_guards() -> None:
     with pytest.raises(ImproperConfigurationError, match="requires a synchronous `value_provider`"):
         SyncDuckDBDriver(cfg)
 
-    sync_drv = SyncDuckDBDriver(DuckDBConfig(database=":memory:"))
+    sync_drv = SyncDuckDBDriver(DuckDBConfig(database=":memory:", threads=1, pool_max_size=1))
     try:
         assert isinstance(sync_drv.executed_bootstrap_statements, tuple)
         mutable_view: Any = sync_drv
@@ -280,7 +287,7 @@ def test_duckdb_database_error_export_and_temporary_secret_read_only(tmp_path: P
     assert persistent_sql.startswith("CREATE OR REPLACE PERSISTENT SECRET p_sec (")
 
     db_file = tmp_path / "ro_secrets.duckdb"
-    writer = SyncDuckDBDriver(DuckDBConfig(path=str(db_file)))
+    writer = SyncDuckDBDriver(DuckDBConfig(path=str(db_file), threads=1, pool_max_size=1))
     try:
         writer.execute("CREATE TABLE ro_items (id INTEGER)")
         writer.execute("INSERT INTO ro_items VALUES (7)")
@@ -288,7 +295,9 @@ def test_duckdb_database_error_export_and_temporary_secret_read_only(tmp_path: P
         writer.close()
 
     secret = DuckDBSecretConfig(name="ro_http", secret_type="http", value={"bearer_token": "ro-tok"})
-    reader = SyncDuckDBDriver(DuckDBConfig(path=str(db_file), read_only=True, secrets=(secret,)))
+    reader = SyncDuckDBDriver(
+        DuckDBConfig(path=str(db_file), read_only=True, secrets=(secret,), threads=1, pool_max_size=1)
+    )
     try:
         assert reader.select_value("SELECT id FROM ro_items") == 7
         reader.execute("CREATE OR REPLACE TEMPORARY SECRET ro_http_2 (TYPE http, BEARER_TOKEN 't2')")
@@ -301,7 +310,7 @@ def test_duckdb_database_error_export_and_temporary_secret_read_only(tmp_path: P
 
 async def test_duckdb_driver_base_bootstrap_closed_and_loose_config_coercion() -> None:
     """Both drivers share identical bootstrap tuples, closed errors, and loose config coercion."""
-    loose_cfg = DuckDBConfig(pool_max_size=cast("Any", 2.9))
+    loose_cfg = DuckDBConfig(pool_max_size=cast("Any", 2.9), threads=1)
     sync_driver = SyncDuckDBDriver(loose_cfg)
     async_driver = AsyncDuckDBDriver(loose_cfg)
     try:
@@ -364,6 +373,8 @@ async def test_async_duckdb_dynamic_secret_propagates_improper_configuration_err
         raise RuntimeError(msg)
 
     bad_cfg = DuckDBConfig(
+        threads=1,
+        pool_max_size=1,
         secrets=(
             DuckDBSecretConfig(
                 name="opt_misconfigured",
@@ -371,7 +382,7 @@ async def test_async_duckdb_dynamic_secret_propagates_improper_configuration_err
                 required=False,
                 value_provider=_misconfigured_provider,
             ),
-        )
+        ),
     )
     with pytest.raises(ImproperConfigurationError, match="invalid secret provider config"):
         SyncDuckDBDriver(bad_cfg)
@@ -382,6 +393,8 @@ async def test_async_duckdb_dynamic_secret_propagates_improper_configuration_err
     assert async_driver.closed is True
 
     optional_transient_cfg = DuckDBConfig(
+        threads=1,
+        pool_max_size=1,
         secrets=(
             DuckDBSecretConfig(
                 name="opt_transient",
@@ -389,7 +402,7 @@ async def test_async_duckdb_dynamic_secret_propagates_improper_configuration_err
                 required=False,
                 value_provider=_transient_provider,
             ),
-        )
+        ),
     )
     tolerant_driver = AsyncDuckDBDriver(optional_transient_cfg)
     try:
@@ -487,7 +500,7 @@ def test_duckdb_secret_config_rejects_control_characters(token: str) -> None:
 def test_duckdb_secret_config_executes_against_duckdb() -> None:
     """Rendered cloud-agnostic secrets execute cleanly against vertebra.db.adapters.duckdb._native."""
     assert native_duckdb is not None
-    client = native_duckdb.SyncDuckDBClient()
+    client = native_duckdb.SyncDuckDBClient(":memory:", max_connections=1)
     try:
         ddl = DuckDBSecretConfig(
             name="http_lake",
@@ -530,14 +543,14 @@ def test_native_duckdb_client_statement_cache_size_default(
     client_cls: type[SyncDuckDBClient] | type[AsyncDuckDBClient],
 ) -> None:
     """Each pooled connection caches up to 256 prepared statements by default."""
-    client = client_cls(":memory:")
+    client = client_cls(":memory:", max_connections=1)
     assert client.statement_cache_size == 256
 
 
 @pytest.mark.parametrize("size", [0, 1, 64])
 def test_native_duckdb_client_statement_cache_size_explicit(size: int) -> None:
     """A zero-sized cache still supports repeated parameterized statements."""
-    with SyncDuckDBClient(":memory:", statement_cache_size=size) as client:
+    with SyncDuckDBClient(":memory:", max_connections=1, statement_cache_size=size) as client:
         assert client.statement_cache_size == size
         for _ in range(3):
             assert client.fetch_value("SELECT ?::INTEGER", (7,)) == 7
@@ -546,7 +559,7 @@ def test_native_duckdb_client_statement_cache_size_explicit(size: int) -> None:
 @pytest.mark.parametrize(("configured", "expected"), [(64, 64), (0, 0), (-5, 0)])
 def test_duckdb_driver_forwards_statement_cache_size(configured: int, expected: int) -> None:
     """The driver clamps negative configuration values before calling the native constructor."""
-    driver = SyncDuckDBDriver(DuckDBConfig(statement_cache_size=configured))
+    driver = SyncDuckDBDriver(DuckDBConfig(statement_cache_size=configured, threads=1, pool_max_size=1))
     try:
         assert driver._native_client_kwargs(())["statement_cache_size"] == expected
     finally:
@@ -579,6 +592,7 @@ async def test_duckdb_driver_forwards_pool_min_max_and_recycle_to_native_client(
     driver = driver_cls(
         DuckDBConfig(
             database=":memory:",
+            threads=1,
             pool_min_size=2,
             pool_max_size=5,
             pool_recycle_seconds=45,

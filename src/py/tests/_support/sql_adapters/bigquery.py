@@ -106,7 +106,11 @@ class MockBigQueryRestServer:
 
         self._server = HTTPServer(("127.0.0.1", 0), Handler)
         self.host_port = f"127.0.0.1:{self._server.server_port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     def close(self) -> None:

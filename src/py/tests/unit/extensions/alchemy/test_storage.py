@@ -24,6 +24,7 @@ from vertebra.extensions.alchemy.storage import ObjectStoreBackend as AlchemyObj
 from vertebra.extensions.alchemy.storage import register_storage_backend
 from vertebra.storage import (
     AsyncGcpTokenCache,
+    AsyncObjectStore,
     GCSConfig,
     LocalConfig,
     MemoryConfig,
@@ -687,3 +688,23 @@ async def test_alchemy_storage_save_object_async_runs_future_reader_on_event_loo
         assert saved.size == len(b"alpha-beta")
         assert await backend.get_content_async(saved.path) == b"alpha-beta"
     assert read_tids == [main_tid, main_tid, main_tid]
+
+
+async def test_storage_and_alchemy_native_async_roundtrip(tmp_path: Path) -> None:
+    """AsyncObjectStore and the Advanced Alchemy ObjectStoreBackend round-trip file payloads through native async I/O."""
+    store = AsyncObjectStore("memory://")
+    sample_file = tmp_path / "sample.bin"
+    sample_file.write_bytes(b"zero-copy-payload-12345")
+
+    put_res = await store.put_file("uploads/sample.bin", sample_file)
+    assert put_res.size == 23
+
+    view = await store.get_view("uploads/sample.bin")
+    assert isinstance(view, memoryview)
+    assert bytes(view) == b"zero-copy-payload-12345"
+
+    backend = AlchemyObjectStoreBackend(key="stage1_hotpath", store=store, prefix="attachments")
+    attachment = FileObject(backend=backend, filename="doc.bin")
+    saved = await backend.save_object_async(attachment, sample_file)
+    assert saved.size == 23
+    assert await backend.get_content_async("doc.bin") == b"zero-copy-payload-12345"

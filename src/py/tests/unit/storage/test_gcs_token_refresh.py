@@ -5,7 +5,6 @@ import base64
 import ctypes
 import json
 import os
-import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
@@ -14,7 +13,7 @@ from urllib.parse import parse_qs
 import pytest
 
 import vertebra._vertebra as native_core_mod
-from tests._support.storage import MockTokenServer
+from tests._support.storage import MockTokenServer, generate_rsa_key_pair_pem
 from tests._support.storage import token_server as token_server
 from vertebra._vertebra import (
     AsyncGcpTokenCache as CoreAsyncGcpTokenCache,
@@ -311,11 +310,7 @@ async def test_vertebra_core_gcp_token_cache_service_account_and_audience_jwt(
     token_server: MockTokenServer,
 ) -> None:
     """Verify vertebra._vertebra.SyncGcpTokenCache and AsyncGcpTokenCache exchange Service Account RS256 assertions."""
-    pem_key = subprocess.check_output(
-        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    pem_key, _ = generate_rsa_key_pair_pem()
     sa_json = json.dumps(
         {
             "type": "service_account",
@@ -513,11 +508,7 @@ async def test_sync_and_async_object_store_share_token_cache_across_data_plane_a
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify SyncObjectStore and AsyncObjectStore share token_cache across put, get, and IAM sign without probing ambient ADC."""
-    pem_key = subprocess.check_output(
-        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    pem_key, _ = generate_rsa_key_pair_pem()
     ambient_sa_path = tmp_path / "ambient_sa.json"
     ambient_sa_path.write_text(
         json.dumps(

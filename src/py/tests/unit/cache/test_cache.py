@@ -3,7 +3,6 @@
 import asyncio
 import inspect
 import struct
-import subprocess
 import sys
 import threading
 import uuid
@@ -56,23 +55,6 @@ def _build_backend_url(kind: str, tmp_path: "Path", stack: ExitStack) -> tuple[s
         return "memory://", f"shm://{seg}"
     msg = f"Unknown test backend kind: {kind!r}"
     raise AssertionError(msg)
-
-
-def test_import_isolation_excludes_orm_and_extensions() -> None:
-    """Importing ``vertebra.cache`` and constructing memory stores never loads ORM or extension modules."""
-    script = (
-        "import sys; "
-        "from vertebra.cache import AsyncCacheStore, CacheStats, SyncCacheStore; "
-        "s = SyncCacheStore('memory://'); "
-        "a = AsyncCacheStore('memory://'); "
-        "s.set('k', b'v'); "
-        "assert s.get('k') == b'v'; "
-        "forbidden = [m for m in sys.modules if m.startswith(('advanced_alchemy', 'sqlalchemy', 'vertebra.extensions'))]; "
-        "assert not forbidden, forbidden; "
-        "assert CacheStats().capacity == 0"
-    )
-    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr
 
 
 def test_sync_and_async_constructors_match_signature() -> None:

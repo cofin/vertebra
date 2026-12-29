@@ -791,7 +791,7 @@ async def cancel_stream() -> tuple[int, dict[str, str], AsyncIterator[bytes]]:
     async def _gen() -> AsyncIterator[bytes]:
         try:
             yield b"first-chunk\\n"
-            await asyncio.sleep(30.0)
+            await asyncio.Event().wait()
         finally:
             _STATE["cancel_closed_at"] = time.monotonic()
 

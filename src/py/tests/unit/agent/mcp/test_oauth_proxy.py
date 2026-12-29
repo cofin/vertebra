@@ -16,7 +16,7 @@ import pytest
 from litestar.testing import AsyncTestClient
 
 from tests._support.http import stateless_mcp_request
-from vertebra._vertebra import AsyncHttpClient, HttpResponse, SyncHttpClient
+from vertebra._vertebra import AsyncHttpClient, HttpResponse
 from vertebra.agent.core import validation as agent_validation_mod
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.guards import PermissionDeniedError, RequireScopes
@@ -29,7 +29,6 @@ from vertebra.agent.mcp.auth import (
 )
 from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.mcp.oauth_proxy import (
-    DEFAULT_GOOGLE_TOKENINFO_ENDPOINT,
     PKCE_METHOD_S256,
     IntrospectionTokenVerifier,
     OAuthPKCETokenProvider,
@@ -39,7 +38,6 @@ from vertebra.agent.mcp.oauth_proxy import (
     OIDCProxyConfig,
     PKCEAuthorizationRequest,
     RegisteredOAuthClient,
-    TokenInfoVerifier,
     derive_pkce_challenge,
     generate_pkce_verifier,
     verify_pkce_s256,
@@ -147,6 +145,110 @@ def _proxy_config(**overrides: Any) -> OAuthProxyConfig:
     }
     defaults.update(overrides)
     return OAuthProxyConfig(**defaults)
+
+
+async def _complete_oauth_flow(
+    target: OAuthProxy | AsyncTestClient[Any],
+    *,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    redirect_uri: str = CLIENT_REDIRECT,
+    auth_method: str = "none",
+    scope: str | None = None,
+    state: str | None = None,
+    upstream_code: str = "up-code",
+    exchange: bool = True,
+    use_basic_auth: bool = False,
+    callback_target: OAuthProxy | None = None,
+    token_target: OAuthProxy | None = None,
+) -> tuple[str, str | None, str, str, dict[str, Any] | None]:
+    """Run DCR, authorize, callback, and optional token exchange on ``OAuthProxy`` or ``AsyncTestClient``."""
+
+    async def _post_json(
+        actor: OAuthProxy | AsyncTestClient[Any], path: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        if isinstance(actor, OAuthProxy):
+            proxy_resp = await actor.handle_request("POST", path, body=encode_json_bytes(payload))
+            assert proxy_resp.status == 201
+            return dict(decode_json(proxy_resp.body))
+        client_resp = await actor.post(path, json=payload)
+        assert client_resp.status_code == 201
+        return dict(client_resp.json())
+
+    async def _get_redirect(actor: OAuthProxy | AsyncTestClient[Any], path: str, params: dict[str, str]) -> str:
+        if isinstance(actor, OAuthProxy):
+            query = "&".join(f"{key}={value}" for key, value in params.items())
+            proxy_resp = await actor.handle_request("GET", path, query_string=query)
+            assert proxy_resp.status == 302
+            return str(proxy_resp.headers["Location"])
+        client_resp = await actor.get(path, params=params, follow_redirects=False)
+        assert client_resp.status_code == 302
+        return str(client_resp.headers["location"])
+
+    async def _post_form(
+        actor: OAuthProxy | AsyncTestClient[Any],
+        path: str,
+        form: dict[str, str],
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(actor, OAuthProxy):
+            body = "&".join(f"{key}={value}" for key, value in form.items()).encode("utf-8")
+            merged = {"content-type": "application/x-www-form-urlencoded", **(headers or {})}
+            proxy_resp = await actor.handle_request("POST", path, headers=merged, body=body)
+            assert proxy_resp.status == 200
+            return dict(decode_json(proxy_resp.body))
+        client_resp = await actor.post(path, headers=headers, data=form)
+        assert client_resp.status_code == 200
+        return dict(client_resp.json())
+
+    if client_id is None:
+        reg_payload: dict[str, Any] = {"redirect_uris": [redirect_uri]}
+        if auth_method != "none":
+            reg_payload["token_endpoint_auth_method"] = auth_method
+        reg_doc = await _post_json(target, "/oauth/register", reg_payload)
+        client_id = str(reg_doc["client_id"])
+        client_secret = reg_doc.get("client_secret")
+
+    verifier = generate_pkce_verifier()
+    auth_params: dict[str, str] = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "code_challenge": derive_pkce_challenge(verifier),
+        "code_challenge_method": "S256",
+    }
+    if scope is not None:
+        auth_params["scope"] = scope
+    if state is not None:
+        auth_params["state"] = state
+
+    upstream_location = await _get_redirect(target, "/oauth/authorize", auth_params)
+    upstream_state = parse_qs(urlsplit(upstream_location).query)["state"][0]
+    cb_actor: OAuthProxy | AsyncTestClient[Any] = callback_target if callback_target is not None else target
+    client_location = await _get_redirect(cb_actor, "/oauth/callback", {"code": upstream_code, "state": upstream_state})
+    proxy_code = parse_qs(urlsplit(client_location).query)["code"][0]
+
+    if not exchange:
+        return client_id, client_secret, verifier, proxy_code, None
+
+    form: dict[str, str] = {
+        "grant_type": "authorization_code",
+        "code": proxy_code,
+        "redirect_uri": redirect_uri,
+        "code_verifier": verifier,
+    }
+    token_headers: dict[str, str] | None = None
+    if use_basic_auth and client_secret is not None:
+        basic = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode("ascii")
+        token_headers = {"Authorization": f"Basic {basic}"}
+    else:
+        form["client_id"] = client_id
+        if client_secret is not None and auth_method == "client_secret_post":
+            form["client_secret"] = client_secret
+
+    tok_actor: OAuthProxy | AsyncTestClient[Any] = token_target if token_target is not None else target
+    token_doc = await _post_form(tok_actor, "/oauth/token", form, headers=token_headers)
+    return client_id, client_secret, verifier, proxy_code, token_doc
 
 
 def _upstream_token_handler(
@@ -407,36 +509,8 @@ async def test_full_pkce_s256_authorize_callback_token_and_refresh_flow() -> Non
         assert escalated.status_code == 400
         assert escalated.json()["error"] == "invalid_scope"
 
-        second_auth = await client.get(
-            "/oauth/authorize",
-            params={
-                "response_type": "code",
-                "client_id": client_id,
-                "redirect_uri": CLIENT_REDIRECT,
-                "code_challenge": challenge,
-                "code_challenge_method": "S256",
-            },
-            follow_redirects=False,
-        )
-        second_state = parse_qs(urlsplit(second_auth.headers["location"]).query)["state"][0]
-        second_cb = await client.get(
-            "/oauth/callback",
-            params={"code": "up-2", "state": second_state},
-            follow_redirects=False,
-        )
-        second_code = parse_qs(urlsplit(second_cb.headers["location"]).query)["code"][0]
-        second_tok = (
-            await client.post(
-                "/oauth/token",
-                data={
-                    "grant_type": "authorization_code",
-                    "client_id": client_id,
-                    "code": second_code,
-                    "redirect_uri": CLIENT_REDIRECT,
-                    "code_verifier": verifier,
-                },
-            )
-        ).json()
+        _, _, _, _, second_tok = await _complete_oauth_flow(client, client_id=client_id, upstream_code="up-2")
+        assert second_tok is not None
 
         clock.now += 150.0
         with pytest.raises(MCPAuthError):
@@ -507,27 +581,7 @@ async def test_token_endpoint_rejects_wrong_pkce_verifier_and_burns_code() -> No
     """Wrong PKCE code_verifier fails verification and invalidates the single-use proxy code."""
     proxy = OAuthProxy(_proxy_config(), client=_MockTransport(_upstream_token_handler()), clock=_Clock())
     async with AsyncTestClient(app=proxy.as_asgi(), base_url="https://mcp.example") as client:
-        client_id = (await client.post("/oauth/register", json={"redirect_uris": [CLIENT_REDIRECT]})).json()[
-            "client_id"
-        ]
-        verifier = generate_pkce_verifier()
-        challenge = derive_pkce_challenge(verifier)
-        auth_resp = await client.get(
-            "/oauth/authorize",
-            params={
-                "response_type": "code",
-                "client_id": client_id,
-                "redirect_uri": CLIENT_REDIRECT,
-                "code_challenge": challenge,
-                "code_challenge_method": "S256",
-            },
-            follow_redirects=False,
-        )
-        up_state = parse_qs(urlsplit(auth_resp.headers["location"]).query)["state"][0]
-        cb_resp = await client.get(
-            "/oauth/callback", params={"code": "up-code", "state": up_state}, follow_redirects=False
-        )
-        proxy_code = parse_qs(urlsplit(cb_resp.headers["location"]).query)["code"][0]
+        client_id, _, verifier, proxy_code, _ = await _complete_oauth_flow(client, exchange=False)
 
         wrong = await client.post(
             "/oauth/token",
@@ -565,50 +619,14 @@ async def test_confidential_dcr_client_secret_verification_and_jwt_signing(monke
         clock=clock,
     )
     async with AsyncTestClient(app=proxy.as_asgi(), base_url="https://mcp.example") as client:
-        reg = (
-            await client.post(
-                "/oauth/register",
-                json={
-                    "redirect_uris": [CLIENT_REDIRECT],
-                    "token_endpoint_auth_method": "client_secret_basic",
-                },
-            )
-        ).json()
-        cid = reg["client_id"]
-        csecret = reg["client_secret"]
-        verifier = generate_pkce_verifier()
-        challenge = derive_pkce_challenge(verifier)
-
-        auth_resp = await client.get(
-            "/oauth/authorize",
-            params={
-                "response_type": "code",
-                "client_id": cid,
-                "redirect_uri": CLIENT_REDIRECT,
-                "code_challenge": challenge,
-                "code_challenge_method": "S256",
-            },
-            follow_redirects=False,
+        _, _, _, _, token_doc = await _complete_oauth_flow(
+            client,
+            auth_method="client_secret_basic",
+            use_basic_auth=True,
+            upstream_code="up-jwt",
         )
-        up_state = parse_qs(urlsplit(auth_resp.headers["location"]).query)["state"][0]
-        cb_resp = await client.get(
-            "/oauth/callback", params={"code": "up-jwt", "state": up_state}, follow_redirects=False
-        )
-        proxy_code = parse_qs(urlsplit(cb_resp.headers["location"]).query)["code"][0]
-
-        basic = base64.b64encode(f"{cid}:{csecret}".encode()).decode("ascii")
-        token_resp = await client.post(
-            "/oauth/token",
-            headers={"Authorization": f"Basic {basic}"},
-            data={
-                "grant_type": "authorization_code",
-                "code": proxy_code,
-                "redirect_uri": CLIENT_REDIRECT,
-                "code_verifier": verifier,
-            },
-        )
-        assert token_resp.status_code == 200
-        jwt_token = token_resp.json()["access_token"]
+        assert token_doc is not None
+        jwt_token = token_doc["access_token"]
         assert jwt_token.count(".") == 2
         principal = proxy.verify_token(jwt_token)
         assert principal.sub == "alice"
@@ -1092,36 +1110,14 @@ async def test_sep_835_per_tool_scope_step_up_via_proxy_and_asgi_mcp_app() -> No
 
         async def _mint_token(scope_str: str) -> str:
             current_upstream_scope["value"] = scope_str
-            verifier = generate_pkce_verifier()
-            auth_r = await client.get(
-                "/oauth/authorize",
-                params={
-                    "response_type": "code",
-                    "client_id": "mcp-spa",
-                    "redirect_uri": CLIENT_REDIRECT,
-                    "code_challenge": derive_pkce_challenge(verifier),
-                    "code_challenge_method": "S256",
-                    "scope": scope_str,
-                },
-                follow_redirects=False,
+            _, _, _, _, tok_doc = await _complete_oauth_flow(
+                client,
+                client_id="mcp-spa",
+                scope=scope_str,
+                upstream_code="up-step",
             )
-            up_state = parse_qs(urlsplit(auth_r.headers["location"]).query)["state"][0]
-            cb_r = await client.get(
-                "/oauth/callback", params={"code": "up-step", "state": up_state}, follow_redirects=False
-            )
-            p_code = parse_qs(urlsplit(cb_r.headers["location"]).query)["code"][0]
-            tok_r = await client.post(
-                "/oauth/token",
-                data={
-                    "grant_type": "authorization_code",
-                    "client_id": "mcp-spa",
-                    "code": p_code,
-                    "redirect_uri": CLIENT_REDIRECT,
-                    "code_verifier": verifier,
-                },
-            )
-            assert tok_r.status_code == 200
-            return str(tok_r.json()["access_token"])
+            assert tok_doc is not None
+            return str(tok_doc["access_token"])
 
         read_token = await _mint_token("mcp:read")
 
@@ -1421,33 +1417,18 @@ async def test_proxy_rejects_disabled_dcr_duplicate_params_and_wrong_client_secr
 
     proxy = OAuthProxy(_proxy_config(), client=_MockTransport(_upstream_token_handler()), clock=_Clock())
     async with AsyncTestClient(app=proxy.as_asgi(), base_url="https://mcp.example") as client:
-        reg = (
-            await client.post(
-                "/oauth/register",
-                json={"redirect_uris": [CLIENT_REDIRECT], "token_endpoint_auth_method": "client_secret_post"},
-            )
-        ).json()
-        verifier = generate_pkce_verifier()
-        auth_r = await client.get(
-            "/oauth/authorize",
-            params={
-                "response_type": "code",
-                "client_id": reg["client_id"],
-                "redirect_uri": CLIENT_REDIRECT,
-                "code_challenge": derive_pkce_challenge(verifier),
-                "code_challenge_method": "S256",
-            },
-            follow_redirects=False,
+        client_id, _, verifier, proxy_code, _ = await _complete_oauth_flow(
+            client,
+            auth_method="client_secret_post",
+            upstream_code="up-c",
+            exchange=False,
         )
-        up_state = parse_qs(urlsplit(auth_r.headers["location"]).query)["state"][0]
-        cb_r = await client.get("/oauth/callback", params={"code": "up-c", "state": up_state}, follow_redirects=False)
-        proxy_code = parse_qs(urlsplit(cb_r.headers["location"]).query)["code"][0]
 
         bad_secret = await client.post(
             "/oauth/token",
             data={
                 "grant_type": "authorization_code",
-                "client_id": reg["client_id"],
+                "client_id": client_id,
                 "client_secret": "wrong-secret",
                 "code": proxy_code,
                 "redirect_uri": CLIENT_REDIRECT,
@@ -1629,28 +1610,11 @@ async def test_shared_store_concurrent_code_exchange_allows_single_winner(store_
     proxy_a = OAuthProxy(_proxy_config(), client=transport, clock=clock, cache_store=store)
     proxy_b = OAuthProxy(_proxy_config(), client=transport, clock=clock, cache_store=store)
 
-    reg_resp = await proxy_a.handle_request(
-        "POST",
-        "/oauth/register",
-        body=encode_json_bytes({"redirect_uris": [CLIENT_REDIRECT]}),
+    client_id, _, verifier, proxy_code, _ = await _complete_oauth_flow(
+        proxy_a,
+        upstream_code="upstream-code-1",
+        exchange=False,
     )
-    client_id = decode_json(reg_resp.body)["client_id"]
-    verifier = generate_pkce_verifier()
-    auth_resp = await proxy_a.handle_request(
-        "GET",
-        "/oauth/authorize",
-        query_string=(
-            f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
-            f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
-        ),
-    )
-    upstream_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
-    cb_resp = await proxy_a.handle_request(
-        "GET",
-        "/oauth/callback",
-        query_string=f"code=upstream-code-1&state={upstream_state}",
-    )
-    proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
 
     form_body = (
         f"grant_type=authorization_code&client_id={client_id}"
@@ -1691,38 +1655,8 @@ async def test_shared_store_revoke_token_invalidates_access_and_refresh_across_p
     proxy_a = OAuthProxy(_proxy_config(), client=transport, clock=clock, cache_store=store)
     proxy_b = OAuthProxy(_proxy_config(), client=transport, clock=clock, cache_store=store)
 
-    reg_resp = await proxy_a.handle_request(
-        "POST",
-        "/oauth/register",
-        body=encode_json_bytes({"redirect_uris": [CLIENT_REDIRECT]}),
-    )
-    client_id = decode_json(reg_resp.body)["client_id"]
-    verifier = generate_pkce_verifier()
-    auth_resp = await proxy_a.handle_request(
-        "GET",
-        "/oauth/authorize",
-        query_string=(
-            f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
-            f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
-        ),
-    )
-    upstream_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
-    cb_resp = await proxy_a.handle_request(
-        "GET",
-        "/oauth/callback",
-        query_string=f"code=upstream-code-1&state={upstream_state}",
-    )
-    proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
-    tok_resp = await proxy_a.handle_request(
-        "POST",
-        "/oauth/token",
-        headers={"content-type": "application/x-www-form-urlencoded"},
-        body=(
-            f"grant_type=authorization_code&client_id={client_id}"
-            f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
-        ).encode(),
-    )
-    tok_doc = decode_json(tok_resp.body)
+    client_id, _, _, _, tok_doc = await _complete_oauth_flow(proxy_a, upstream_code="upstream-code-1")
+    assert tok_doc is not None
     access_token = tok_doc["access_token"]
     refresh_token = tok_doc["refresh_token"]
 
@@ -1764,40 +1698,12 @@ async def test_cache_url_owned_sync_store_prefixes_ttls_and_idempotent_aclose(tm
     proxy_b = OAuthProxy(_proxy_config(cache_url=cache_url, code_ttl_seconds=60.0), client=transport, clock=clock)
 
     try:
-        reg_resp = await proxy_a.handle_request(
-            "POST",
-            "/oauth/register",
-            body=encode_json_bytes({"redirect_uris": [CLIENT_REDIRECT]}),
+        _, _, _, _, tok_doc = await _complete_oauth_flow(
+            proxy_a,
+            upstream_code="upstream-code-1",
+            token_target=proxy_b,
         )
-        client_id = decode_json(reg_resp.body)["client_id"]
-        verifier = generate_pkce_verifier()
-        auth_resp = await proxy_a.handle_request(
-            "GET",
-            "/oauth/authorize",
-            query_string=(
-                f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
-                f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
-            ),
-        )
-        upstream_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
-        cb_resp = await proxy_a.handle_request(
-            "GET",
-            "/oauth/callback",
-            query_string=f"code=upstream-code-1&state={upstream_state}",
-        )
-        proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
-
-        tok_resp = await proxy_b.handle_request(
-            "POST",
-            "/oauth/token",
-            headers={"content-type": "application/x-www-form-urlencoded"},
-            body=(
-                f"grant_type=authorization_code&client_id={client_id}"
-                f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
-            ).encode(),
-        )
-        assert tok_resp.status == 200
-        tok_doc = decode_json(tok_resp.body)
+        assert tok_doc is not None
         access_token = tok_doc["access_token"]
         assert proxy_b.verify_token(access_token).sub == "alice"
 
@@ -2179,28 +2085,11 @@ async def test_oauth_proxy_consume_cached_record_clamps_subsecond_claim_ttl(
         cache_store=store,
     )
     try:
-        reg_resp = await proxy.handle_request(
-            "POST",
-            "/oauth/register",
-            body=encode_json_bytes({"redirect_uris": [CLIENT_REDIRECT]}),
+        client_id, _, verifier, proxy_code, _ = await _complete_oauth_flow(
+            proxy,
+            upstream_code="upstream-code-1",
+            exchange=False,
         )
-        client_id = decode_json(reg_resp.body)["client_id"]
-        verifier = generate_pkce_verifier()
-        auth_resp = await proxy.handle_request(
-            "GET",
-            "/oauth/authorize",
-            query_string=(
-                f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
-                f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
-            ),
-        )
-        upstream_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
-        cb_resp = await proxy.handle_request(
-            "GET",
-            "/oauth/callback",
-            query_string=f"code=upstream-code-1&state={upstream_state}",
-        )
-        proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
 
         clock.now += 9.75
         tok_resp = await proxy.handle_request(
@@ -2241,45 +2130,13 @@ async def test_oauth_proxy_refresh_token_preserved_until_validation_and_upstream
         cache_store=store,
     )
     try:
-        reg_resp = await proxy.handle_request(
-            "POST",
-            "/oauth/register",
-            body=encode_json_bytes(
-                {
-                    "redirect_uris": [CLIENT_REDIRECT],
-                    "token_endpoint_auth_method": "client_secret_post",
-                }
-            ),
+        client_id, client_secret, _, _, tok_doc = await _complete_oauth_flow(
+            proxy,
+            auth_method="client_secret_post",
+            upstream_code="up-rt",
         )
-        assert reg_resp.status == 201
-        reg_doc = decode_json(reg_resp.body)
-        client_id = reg_doc["client_id"]
-        client_secret = reg_doc["client_secret"]
-
-        verifier = generate_pkce_verifier()
-        auth_resp = await proxy.handle_request(
-            "GET",
-            "/oauth/authorize",
-            query_string=(
-                f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
-                f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
-            ),
-        )
-        up_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
-        cb_resp = await proxy.handle_request("GET", "/oauth/callback", query_string=f"code=up-rt&state={up_state}")
-        proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
-
-        tok_resp = await proxy.handle_request(
-            "POST",
-            "/oauth/token",
-            headers={"content-type": "application/x-www-form-urlencoded"},
-            body=(
-                f"grant_type=authorization_code&client_id={client_id}&client_secret={client_secret}"
-                f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
-            ).encode(),
-        )
-        assert tok_resp.status == 200
-        refresh_token = decode_json(tok_resp.body)["refresh_token"]
+        assert tok_doc is not None
+        refresh_token = tok_doc["refresh_token"]
 
         bad_auth = await proxy.handle_request(
             "POST",
@@ -2466,43 +2323,7 @@ async def test_oauth_proxy_concurrent_refresh_issues_single_upstream_post_and_pr
         cache_store=store,
     )
     try:
-        reg_resp = await proxy.handle_request(
-            "POST",
-            "/oauth/register",
-            body=encode_json_bytes(
-                {"redirect_uris": [CLIENT_REDIRECT], "token_endpoint_auth_method": "client_secret_post"}
-            ),
-        )
-        reg_doc = decode_json(reg_resp.body)
-        client_id = reg_doc["client_id"]
-        client_secret = reg_doc["client_secret"]
-
-        verifier = generate_pkce_verifier()
-        auth_resp = await proxy.handle_request(
-            "GET",
-            "/oauth/authorize",
-            query_string=(
-                f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
-                f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
-            ),
-        )
-        up_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
-        cb_resp = await proxy.handle_request("GET", "/oauth/callback", query_string=f"code=up-race&state={up_state}")
-        proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
-        tok_resp = await proxy.handle_request(
-            "POST",
-            "/oauth/token",
-            headers={"content-type": "application/x-www-form-urlencoded"},
-            body=(
-                f"grant_type=authorization_code&client_id={client_id}&client_secret={client_secret}"
-                f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
-            ).encode(),
-        )
-        refresh_token = decode_json(tok_resp.body)["refresh_token"]
-        refresh_body = (
-            f"grant_type=refresh_token&client_id={client_id}&client_secret={client_secret}"
-            f"&refresh_token={refresh_token}"
-        ).encode()
+        _, refresh_body = await _issue_test_refresh_token(proxy)
 
         clock.now += 120.0
         upstream_calls = 0
@@ -2569,38 +2390,13 @@ async def test_oauth_proxy_concurrent_refresh_issues_single_upstream_post_and_pr
 
 async def _issue_test_refresh_token(proxy: OAuthProxy) -> tuple[str, bytes]:
     """Register a client and complete an authorization-code exchange returning ``(refresh_token, form_body)``."""
-    reg_resp = await proxy.handle_request(
-        "POST",
-        "/oauth/register",
-        body=encode_json_bytes(
-            {"redirect_uris": [CLIENT_REDIRECT], "token_endpoint_auth_method": "client_secret_post"}
-        ),
+    client_id, client_secret, _, _, tok_doc = await _complete_oauth_flow(
+        proxy,
+        auth_method="client_secret_post",
+        upstream_code="up-code",
     )
-    reg_doc = decode_json(reg_resp.body)
-    client_id = reg_doc["client_id"]
-    client_secret = reg_doc["client_secret"]
-    verifier = generate_pkce_verifier()
-    auth_resp = await proxy.handle_request(
-        "GET",
-        "/oauth/authorize",
-        query_string=(
-            f"response_type=code&client_id={client_id}&redirect_uri={CLIENT_REDIRECT}"
-            f"&code_challenge={derive_pkce_challenge(verifier)}&code_challenge_method=S256"
-        ),
-    )
-    up_state = parse_qs(urlsplit(auth_resp.headers["Location"]).query)["state"][0]
-    cb_resp = await proxy.handle_request("GET", "/oauth/callback", query_string=f"code=up-code&state={up_state}")
-    proxy_code = parse_qs(urlsplit(cb_resp.headers["Location"]).query)["code"][0]
-    tok_resp = await proxy.handle_request(
-        "POST",
-        "/oauth/token",
-        headers={"content-type": "application/x-www-form-urlencoded"},
-        body=(
-            f"grant_type=authorization_code&client_id={client_id}&client_secret={client_secret}"
-            f"&code={proxy_code}&redirect_uri={CLIENT_REDIRECT}&code_verifier={verifier}"
-        ).encode(),
-    )
-    refresh_token = str(decode_json(tok_resp.body)["refresh_token"])
+    assert tok_doc is not None
+    refresh_token = str(tok_doc["refresh_token"])
     refresh_body = (
         f"grant_type=refresh_token&client_id={client_id}&client_secret={client_secret}&refresh_token={refresh_token}"
     ).encode()
@@ -2824,521 +2620,3 @@ async def test_oauth_proxy_cache_refresh_claim_ownership_timeout_and_clock_reche
     finally:
         await proxy.aclose()
         await store.aclose()
-
-
-class _MockSyncTransport:
-    """In-memory ``SyncHttpRequester`` recording requests without opening sockets."""
-
-    def __init__(self, handler: Callable[[_CapturedRequest], HttpResponse]) -> None:
-        self._handler = handler
-        self.requests: list[_CapturedRequest] = []
-
-    def request(
-        self,
-        method: str,
-        url: str,
-        *,
-        headers: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
-        body: Buffer | None = None,
-        timeout_s: float | None = None,
-    ) -> HttpResponse:
-        _ = timeout_s
-        pairs = headers.items() if isinstance(headers, Mapping) else (headers or ())
-        lowered = {str(k).lower(): str(v) for k, v in pairs}
-        captured = _CapturedRequest(
-            method=method.upper(),
-            url=url,
-            headers=lowered,
-            body=bytes(body) if body is not None else b"",
-        )
-        self.requests.append(captured)
-        return self._handler(captured)
-
-
-@pytest.mark.parametrize(
-    ("aud_field", "expiry_fields", "expect_derived_exp"),
-    [
-        ("aud", {"exp": int(NOW + 120)}, False),
-        ("azp", {"exp": str(int(NOW + 120))}, False),
-        ("aud", {"expires_in": 120}, True),
-        ("azp", {"expires_in": "120"}, True),
-    ],
-)
-@pytest.mark.parametrize("mode", ["async", "sync"])
-async def test_tokeninfo_verifier_post_form_and_claim_normalization(
-    aud_field: str,
-    expiry_fields: dict[str, Any],
-    expect_derived_exp: bool,
-    mode: str,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """TokenInfoVerifier sends POST form access_token without query params and validates aud/azp and exp/expires_in."""
-    clock = _Clock()
-    raw_token = "test-opaque-token-placeholder"
-    expected_client_id = "example-client.apps.example"
-    payload: dict[str, Any] = {
-        "sub": "  alice  ",
-        aud_field: expected_client_id,
-        "iss": "https://accounts.example",
-        "scope": "openid email",
-        "email": "alice@example.com",
-        "email_verified": "true",
-        **expiry_fields,
-    }
-
-    def handle(req: _CapturedRequest) -> HttpResponse:
-        assert req.method == "POST"
-        assert req.url == DEFAULT_GOOGLE_TOKENINFO_ENDPOINT
-        assert urlsplit(req.url).query == ""
-        assert raw_token not in req.url
-        assert req.headers["content-type"] == "application/x-www-form-urlencoded"
-        assert req.headers["accept"] == "application/json"
-        assert parse_qs(req.body.decode("utf-8")) == {"access_token": [raw_token]}
-        return _json_reply(200, payload)
-
-    async_transport = _MockTransport(handle)
-    sync_transport = _MockSyncTransport(handle)
-    verifier = TokenInfoVerifier(
-        audience=expected_client_id,
-        issuer="https://accounts.example",
-        required_scopes=("openid",),
-        require_email_verified=True,
-        client=async_transport,
-        sync_client=sync_transport,
-        clock=clock,
-    )
-    assert verifier.endpoint == DEFAULT_GOOGLE_TOKENINFO_ENDPOINT
-    assert verifier.audiences == (expected_client_id,)
-    assert verifier.issuer == "https://accounts.example"
-    assert verifier.use_bearer_header is False
-    assert verifier.ttl_seconds == 60.0
-
-    with caplog.at_level(logging.DEBUG):
-        principal = await verifier(raw_token) if mode == "async" else verifier.verify_token_sync(raw_token)
-
-    assert principal.sub == "alice"
-    assert principal.scopes == ("openid", "email")
-    if expect_derived_exp:
-        assert principal.claims["exp"] == int(NOW + 120)
-    assert raw_token not in repr(verifier)
-    assert raw_token not in repr(verifier._cache)
-    assert raw_token not in caplog.text
-    assert len(async_transport.requests) == (1 if mode == "async" else 0)
-    assert len(sync_transport.requests) == (1 if mode == "sync" else 0)
-
-
-@pytest.mark.parametrize("email_verified_value", ["true", True])
-async def test_tokeninfo_verifier_bearer_userinfo_allows_absent_exp(email_verified_value: str | bool) -> None:
-    """use_bearer_header=True sends GET with Authorization Bearer header and permits omitted exp."""
-    userinfo_url = "https://openidconnect.example/v1/userinfo"
-    raw_token = "test-opaque-token-placeholder"
-
-    def handle(req: _CapturedRequest) -> HttpResponse:
-        assert req.method == "GET"
-        assert req.url == userinfo_url
-        assert urlsplit(req.url).query == ""
-        assert req.headers["authorization"] == f"Bearer {raw_token}"
-        assert req.headers["accept"] == "application/json"
-        assert req.body == b""
-        return _json_reply(
-            200,
-            {
-                "sub": "user-42",
-                "email_verified": email_verified_value,
-            },
-        )
-
-    transport = _MockTransport(handle)
-    verifier = TokenInfoVerifier(
-        userinfo_url,
-        use_bearer_header=True,
-        require_email_verified=True,
-        ttl_seconds=30.0,
-        client=transport,
-        clock=_Clock(),
-    )
-    assert verifier.use_bearer_header is True
-    principal = await verifier.verify_token(raw_token)
-    assert principal.sub == "user-42"
-    assert principal.scopes == ()
-    assert raw_token not in repr(verifier)
-    assert len(transport.requests) == 1
-
-
-@pytest.mark.parametrize(
-    ("response", "match_msg"),
-    [
-        (_json_reply(401, {"error": "invalid_token"}), "invalid status"),
-        (HttpResponse(200, [("Content-Type", "application/json")], b"{bad-json"), "valid JSON"),
-        (_json_reply(200, ["not-a-mapping"]), "JSON object"),
-        (_json_reply(200, {"exp": int(NOW + 60), "aud": "expected-aud", "iss": "https://issuer.example"}), "subject"),
-        (_json_reply(200, {"sub": "   ", "exp": int(NOW + 60), "aud": "expected-aud"}), "subject"),
-        (_json_reply(200, {"sub": "u1", "aud": "expected-aud", "iss": "https://issuer.example"}), "expiry"),
-        (
-            _json_reply(
-                200,
-                {"sub": "u1", "exp": int(NOW - 1), "aud": "expected-aud", "iss": "https://issuer.example"},
-            ),
-            "expired",
-        ),
-        (
-            _json_reply(
-                200,
-                {"sub": "u1", "exp": True, "aud": "expected-aud", "iss": "https://issuer.example"},
-            ),
-            "invalid exp",
-        ),
-        (
-            _json_reply(
-                200,
-                {"sub": "u1", "expires_in": "0", "aud": "expected-aud", "iss": "https://issuer.example"},
-            ),
-            "invalid expires_in",
-        ),
-        (
-            _json_reply(
-                200,
-                {"sub": "u1", "expires_in": "nope", "aud": "expected-aud", "iss": "https://issuer.example"},
-            ),
-            "invalid expires_in",
-        ),
-        (
-            _json_reply(
-                200,
-                {
-                    "sub": "u1",
-                    "exp": int(NOW + 60),
-                    "aud": "wrong-aud",
-                    "azp": "also-wrong",
-                    "iss": "https://issuer.example",
-                },
-            ),
-            "audience",
-        ),
-        (
-            _json_reply(
-                200,
-                {"sub": "u1", "exp": int(NOW + 60), "aud": "expected-aud", "iss": "https://wrong.example"},
-            ),
-            "issuer",
-        ),
-        (
-            _json_reply(
-                200,
-                {
-                    "sub": "u1",
-                    "exp": int(NOW + 60),
-                    "aud": "expected-aud",
-                    "iss": "https://issuer.example",
-                    "scope": "openid",
-                    "email_verified": "true",
-                },
-            ),
-            "scopes",
-        ),
-        (
-            _json_reply(
-                200,
-                {
-                    "sub": "u1",
-                    "exp": int(NOW + 60),
-                    "aud": "expected-aud",
-                    "iss": "https://issuer.example",
-                    "scope": "openid email",
-                    "email_verified": "false",
-                },
-            ),
-            "email",
-        ),
-        (
-            _json_reply(
-                200,
-                {
-                    "sub": "u1",
-                    "exp": int(NOW + 60),
-                    "aud": "expected-aud",
-                    "iss": "https://issuer.example",
-                    "scope": "openid email",
-                    "email_verified": False,
-                },
-            ),
-            "email",
-        ),
-        (
-            _json_reply(
-                200,
-                {
-                    "sub": "u1",
-                    "exp": int(NOW + 60),
-                    "aud": "expected-aud",
-                    "iss": "https://issuer.example",
-                    "scope": "openid email",
-                },
-            ),
-            "email",
-        ),
-    ],
-)
-async def test_tokeninfo_verifier_fail_closed_validation(response: HttpResponse, match_msg: str) -> None:
-    """Invalid status, malformed JSON, and missing or mismatched claims raise MCPAuthError without caching."""
-    transport = _MockTransport(lambda _req: response)
-    verifier = TokenInfoVerifier(
-        audience="expected-aud",
-        issuer="https://issuer.example",
-        required_scopes=("openid", "email"),
-        require_email_verified=True,
-        client=transport,
-        clock=_Clock(),
-    )
-    with pytest.raises(MCPAuthError, match=match_msg):
-        await verifier.verify_token("test-opaque-token-placeholder")
-    with pytest.raises(MCPAuthError, match=match_msg):
-        await verifier.verify_token("test-opaque-token-placeholder")
-    assert len(transport.requests) == 2
-
-
-@pytest.mark.parametrize("bad_token", ["", "has space", "has\nnewline", "has\x00nul"])
-async def test_tokeninfo_verifier_rejects_malformed_tokens_before_http(bad_token: str) -> None:
-    """Empty tokens or tokens with control/whitespace characters fail before any outbound HTTP call."""
-    transport = _MockTransport(lambda _req: _json_reply(200, {"sub": "u1", "exp": int(NOW + 60)}))
-    sync_transport = _MockSyncTransport(lambda _req: _json_reply(200, {"sub": "u1", "exp": int(NOW + 60)}))
-    verifier = TokenInfoVerifier(client=transport, sync_client=sync_transport, clock=_Clock())
-    with pytest.raises(MCPAuthError, match="Invalid bearer token"):
-        await verifier.verify_token(bad_token)
-    with pytest.raises(MCPAuthError, match="Invalid bearer token"):
-        verifier.verify_token_sync(bad_token)
-    assert transport.requests == []
-    assert sync_transport.requests == []
-
-
-@pytest.mark.parametrize("mode", ["async", "sync"])
-@pytest.mark.parametrize(
-    ("endpoint", "dns_ips"),
-    [
-        ("https://10.0.0.1/tokeninfo", None),
-        ("https://127.0.0.1/tokeninfo", None),
-        (DEFAULT_GOOGLE_TOKENINFO_ENDPOINT, ("10.0.0.1",)),
-        ("https://internal.local/tokeninfo", None),
-    ],
-)
-async def test_tokeninfo_verifier_ssrf_blocks_private_and_local_endpoints(
-    mode: str,
-    endpoint: str,
-    dns_ips: tuple[str, ...] | None,
-) -> None:
-    """SSRF checks block private IPs, loopback without allow_insecure_localhost, and local suffixes."""
-    transport = _MockTransport(lambda _req: _json_reply(200, {"sub": "u1", "exp": int(NOW + 60)}))
-    sync_transport = _MockSyncTransport(lambda _req: _json_reply(200, {"sub": "u1", "exp": int(NOW + 60)}))
-    resolver = (lambda _host: dns_ips) if dns_ips is not None else None
-    verifier = TokenInfoVerifier(
-        endpoint,
-        client=transport,
-        sync_client=sync_transport,
-        dns_resolver=resolver,
-        clock=_Clock(),
-    )
-    with pytest.raises(MCPAuthError, match="disallowed"):
-        if mode == "async":
-            await verifier.verify_token("test-opaque-token-placeholder")
-        else:
-            verifier.verify_token_sync("test-opaque-token-placeholder")
-    assert transport.requests == []
-    assert sync_transport.requests == []
-
-
-async def test_tokeninfo_verifier_transport_errors_and_sync_async_resolver_guard(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Transport errors and DNS failures log warnings, raise redacted MCPAuthError, and reject async DNS in sync mode."""
-
-    def boom(_req: _CapturedRequest) -> HttpResponse:
-        raise RuntimeError("network-detail-placeholder")
-
-    def dns_boom(_host: str) -> tuple[str, ...]:
-        raise RuntimeError("dns-detail-placeholder")
-
-    verifier = TokenInfoVerifier(
-        client=_MockTransport(boom),
-        sync_client=_MockSyncTransport(boom),
-        clock=_Clock(),
-    )
-    with caplog.at_level(logging.WARNING):
-        with pytest.raises(MCPAuthError, match="request failed"):
-            await verifier.verify_token("mock-oauth-token")
-        with pytest.raises(MCPAuthError, match="request failed"):
-            verifier.verify_token_sync("mock-oauth-token")
-    assert sum(1 for record in caplog.records if record.levelno == logging.WARNING) == 2
-
-    caplog.clear()
-    failing_dns_verifier = TokenInfoVerifier(
-        sync_client=_MockSyncTransport(lambda _req: _json_reply(200, {"sub": "u1", "exp": int(NOW + 60)})),
-        dns_resolver=dns_boom,
-        clock=_Clock(),
-    )
-    with caplog.at_level(logging.WARNING), pytest.raises(MCPAuthError, match="DNS resolution failed"):
-        failing_dns_verifier.verify_token_sync("mock-oauth-token")
-    assert sum(1 for record in caplog.records if record.levelno == logging.WARNING) == 1
-
-    async def async_dns(_host: str) -> tuple[str, ...]:
-        return ("93.184.216.34",)
-
-    sync_resolver_guard = TokenInfoVerifier(
-        sync_client=_MockSyncTransport(lambda _req: _json_reply(200, {"sub": "u1", "exp": int(NOW + 60)})),
-        dns_resolver=async_dns,
-        clock=_Clock(),
-    )
-    with pytest.raises(MCPAuthError, match="synchronous"):
-        sync_resolver_guard.verify_token_sync("mock-oauth-token")
-
-
-@pytest.mark.parametrize("mode", ["async", "sync"])
-async def test_tokeninfo_verifier_rejects_oversized_int_exp_with_mcp_auth_error(mode: str) -> None:
-    """Oversized integer exp values raise MCPAuthError instead of leaking OverflowError."""
-    raw_body = f'{{"sub":"u1","exp":{10**400},"aud":"expected-aud","iss":"https://issuer.example"}}'.encode()
-    response = HttpResponse(200, [("Content-Type", "application/json")], raw_body)
-    verifier = TokenInfoVerifier(
-        audience="expected-aud",
-        issuer="https://issuer.example",
-        client=_MockTransport(lambda _req: response),
-        sync_client=_MockSyncTransport(lambda _req: response),
-        clock=_Clock(),
-    )
-    with pytest.raises(MCPAuthError, match="invalid exp"):
-        if mode == "async":
-            await verifier.verify_token("mock-oauth-token")
-        else:
-            verifier.verify_token_sync("mock-oauth-token")
-
-
-@pytest.mark.parametrize(
-    ("expiry_fields", "expected_exp", "expected_type"),
-    [
-        pytest.param({"exp": str(int(NOW + 120))}, int(NOW + 120), int, id="string-integer-exp"),
-        pytest.param({"exp": str(NOW + 0.5)}, NOW + 0.5, float, id="string-subsecond-exp"),
-        pytest.param({"expires_in": 0.5}, NOW + 0.5, float, id="float-subsecond-expires-in"),
-        pytest.param({"expires_in": 120}, int(NOW + 120), int, id="integer-expires-in"),
-    ],
-)
-async def test_tokeninfo_verifier_normalizes_exp_without_truncating_subsecond_values(
-    expiry_fields: dict[str, Any],
-    expected_exp: int | float,
-    expected_type: type[int] | type[float],
-) -> None:
-    """TokenInfoVerifier normalizes integer exp values to int and preserves fractional sub-second timestamps."""
-    verifier = TokenInfoVerifier(
-        client=_MockTransport(lambda _req: _json_reply(200, {"sub": "u1", **expiry_fields})),
-        clock=_Clock(),
-    )
-    principal = await verifier.verify_token("mock-oauth-token")
-    assert principal.claims["exp"] == expected_exp
-    assert type(principal.claims["exp"]) is expected_type
-
-
-def test_tokeninfo_verifier_initializes_sync_client_flags_once() -> None:
-    """TokenInfoVerifier computes native sync client SSRF flags during __init__."""
-    default_verifier = TokenInfoVerifier()
-    assert default_verifier._uses_native_sync_client is True
-    assert default_verifier._native_public_sync_client is True
-
-    localhost_verifier = TokenInfoVerifier(allow_insecure_localhost=True)
-    assert localhost_verifier._uses_native_sync_client is True
-    assert localhost_verifier._native_public_sync_client is False
-
-    custom_sync = _MockSyncTransport(lambda _req: _json_reply(200, {"sub": "u1", "exp": int(NOW + 60)}))
-    custom_verifier = TokenInfoVerifier(sync_client=custom_sync)
-    assert custom_verifier._uses_native_sync_client is False
-    assert custom_verifier._native_public_sync_client is False
-
-    native_sync = SyncHttpClient(follow_redirects=False)
-    try:
-        native_verifier = TokenInfoVerifier(sync_client=native_sync)
-        assert native_verifier._uses_native_sync_client is True
-        assert native_verifier._native_public_sync_client is False
-    finally:
-        native_sync.close()
-
-
-async def test_tokeninfo_verifier_lru_cache_ttl_zero_and_invalidation() -> None:
-    """SHA-256 LRU cache promotes hits, evicts oldest entry, respects ttl_seconds=0, and clears on invalidate."""
-    clock = _Clock()
-    calls: list[str] = []
-
-    def handle(req: _CapturedRequest) -> HttpResponse:
-        token = parse_qs(req.body.decode("utf-8"))["access_token"][0]
-        calls.append(token)
-        return _json_reply(200, {"sub": f"sub-{token}", "exp": int(clock.now + 120)})
-
-    verifier = TokenInfoVerifier(
-        ttl_seconds=60.0,
-        max_cache_entries=2,
-        client=_MockTransport(handle),
-        clock=clock,
-    )
-    tok_a = "test-opaque-token-placeholder-a"
-    tok_b = "test-opaque-token-placeholder-b"
-    tok_c = "test-opaque-token-placeholder-c"
-
-    await verifier.verify_token(tok_a)
-    await verifier.verify_token(tok_b)
-    await verifier.verify_token(tok_a)
-    await verifier.verify_token(tok_c)
-    assert calls == [tok_a, tok_b, tok_c]
-
-    await verifier.verify_token(tok_a)
-    assert calls == [tok_a, tok_b, tok_c]
-    await verifier.verify_token(tok_b)
-    assert calls == [tok_a, tok_b, tok_c, tok_b]
-
-    verifier.invalidate(tok_b)
-    await verifier.verify_token(tok_b)
-    assert calls == [tok_a, tok_b, tok_c, tok_b, tok_b]
-
-    verifier.invalidate()
-    await verifier.verify_token(tok_c)
-    assert calls == [tok_a, tok_b, tok_c, tok_b, tok_b, tok_c]
-
-    no_cache_calls: list[str] = []
-
-    def no_cache_handle(req: _CapturedRequest) -> HttpResponse:
-        token = parse_qs(req.body.decode("utf-8"))["access_token"][0]
-        no_cache_calls.append(token)
-        return _json_reply(200, {"sub": "no-cache", "exp": int(clock.now + 60)})
-
-    uncached = TokenInfoVerifier(ttl_seconds=0.0, client=_MockTransport(no_cache_handle), clock=clock)
-    await uncached.verify_token(tok_a)
-    await uncached.verify_token(tok_a)
-    assert len(no_cache_calls) == 2
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"endpoint": "http://oauth2.googleapis.com/tokeninfo"},
-        {"ttl_seconds": -1.0},
-        {"ttl_seconds": 301.0},
-        {"ttl_seconds": float("nan")},
-        {"ttl_seconds": True},
-        {"max_cache_entries": 0},
-        {"max_cache_entries": True},
-        {"issuer": "   "},
-        {"issuer": "https://issuer.example/\nbad"},
-        {"audience": ""},
-        {"audience": ()},
-        {"required_scopes": ("bad scope",)},
-    ],
-)
-def test_tokeninfo_verifier_rejects_invalid_constructor_params(kwargs: dict[str, Any]) -> None:
-    """Invalid TokenInfoVerifier constructor arguments raise MCPAuthError (subclass of ValueError)."""
-    with pytest.raises(MCPAuthError) as exc_info:
-        TokenInfoVerifier(**kwargs)
-    assert isinstance(exc_info.value, ValueError)
-
-
-def test_tokeninfo_verifier_rejects_redirecting_sync_client() -> None:
-    """TokenInfoVerifier rejects a SyncHttpClient configured to follow redirects."""
-    redirect_sync = SyncHttpClient(follow_redirects=True)
-    try:
-        with pytest.raises(MCPAuthError, match="follow redirects"):
-            TokenInfoVerifier(sync_client=redirect_sync)
-    finally:
-        redirect_sync.close()

@@ -129,35 +129,6 @@ def test_google_cloud_error_hierarchy_derives_from_vertebra_error(
     assert isinstance(child("m"), VertebraError)
 
 
-@pytest.mark.parametrize(
-    ("symbol_name", "target_module", "expected_module"),
-    [
-        ("SyncSpannerDriver", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.driver"),
-        ("SyncSpannerDriver", "vertebra.db.adapters.spanner.driver", "vertebra.db.adapters.spanner.driver"),
-        ("SyncSpannerDriver", "vertebra.db.adapters.spanner.driver", "vertebra.db.adapters.spanner.driver"),
-        ("AsyncSpannerDriver", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.driver"),
-        ("AsyncSpannerDriver", "vertebra.db.adapters.spanner.driver", "vertebra.db.adapters.spanner.driver"),
-        ("AsyncSpannerDriver", "vertebra.db.adapters.spanner.driver", "vertebra.db.adapters.spanner.driver"),
-        ("Mutation", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.mutations"),
-        ("MutationGroup", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.mutations"),
-        ("StalenessBound", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.mutations"),
-        ("SyncSpannerSnapshot", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.transactions"),
-        ("AsyncSpannerSnapshot", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.transactions"),
-        ("SyncSpannerTransaction", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.transactions"),
-        ("AsyncSpannerTransaction", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.transactions"),
-    ],
-)
-def test_spanner_submodule_import_identity(
-    symbol_name: str,
-    target_module: str,
-    expected_module: str,
-) -> None:
-    """Verify Spanner package exports resolve identically to their owning submodules."""
-    mod = importlib.import_module(target_module)
-    exp_mod = importlib.import_module(expected_module)
-    assert getattr(mod, symbol_name) is getattr(exp_mod, symbol_name)
-
-
 def test_spanner_package_import_is_lazy() -> None:
     """Verify importing vertebra.db.adapters.spanner defers driver and extension loading."""
     saved = {

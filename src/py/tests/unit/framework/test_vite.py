@@ -1,14 +1,12 @@
-"""Tests for the Vite subprocess manager and neutral framework Vite/storage/channel/queue modules."""
+"""Tests for the Vite subprocess manager and neutral framework Vite module."""
 
 import asyncio
 import gc
 import importlib
-import importlib.util
 import socket
 import sys
 import weakref
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -35,17 +33,6 @@ from vertebra.framework.frontend.vite import (
     vite_fragment,
     vite_hmr_client,
 )
-from vertebra.framework.queues import (
-    MemoryQueueBackend,
-    QueueConfig,
-    QueueService,
-    attach_queue_service,
-    get_queue_service,
-    queue_lifespan,
-)
-from vertebra.framework.realtime.channels import ChannelBus, ChannelMessage
-from vertebra.framework.storage import AsyncStorageRegistry, MemoryConfig, SyncStorageRegistry
-from vertebra.server.lanes import LaneConfig
 
 
 def test_vite_dev_server_proxy_url() -> None:
@@ -210,107 +197,6 @@ def test_vite_bridge_dev_hmr_manifest_escaping_and_registry(tmp_path: Path) -> N
             assert Path(aliases[key]).exists()
     finally:
         clear_vite_bridges()
-
-
-@pytest.mark.parametrize("registry_cls", [SyncStorageRegistry, AsyncStorageRegistry])
-def test_storage_registry_lookup_and_missing_alias_diagnostics(
-    registry_cls: type[SyncStorageRegistry] | type[AsyncStorageRegistry],
-) -> None:
-    registry = registry_cls({"uploads": MemoryConfig(), "avatars": "memory://"})
-    assert registry.names() == ("uploads", "avatars")
-    assert "uploads" in registry
-    assert len(registry) == 2
-    assert registry["uploads"] is registry.get("uploads")
-    assert registry.get("avatars") is registry["avatars"]
-
-    with pytest.raises(KeyError, match="avatars") as exc_info:
-        registry.get("missing-bucket")
-    assert "uploads" in str(exc_info.value)
-    assert "missing-bucket" in str(exc_info.value)
-
-
-async def test_channel_bus_multi_subscriber_broadcast_and_unsubscribe_cleanup() -> None:
-    bus = ChannelBus()
-    await bus.on_startup()
-    await bus.subscribe(["events"])
-
-    sub1_q = bus._register_stream_queue()
-    sub2_q = bus._register_stream_queue()
-    sub1_ref = weakref.ref(sub1_q)
-    sub2_ref = weakref.ref(sub2_q)
-
-    await bus.publish(b"hello", ["events"])
-    assert await sub1_q.get() == ("events", b"hello")
-    assert await sub2_q.get() == ("events", b"hello")
-
-    bus.close_subscriber(sub1_q)
-    del sub1_q
-    await bus.publish(b"second", ["events"])
-    assert await sub2_q.get() == ("events", b"second")
-
-    await bus.unsubscribe(["events"])
-    assert "events" not in bus._subscribers
-
-    bus.close_subscriber(sub2_q)
-    del sub2_q
-    await bus.unsubscribe(["events"])
-    assert not bus._queues
-    assert not bus._subscribers
-    assert sub1_ref() is None
-    assert sub2_ref() is None
-
-    received: list[ChannelMessage] = []
-
-    async def _consume_one() -> None:
-        async with bus.subscription(["live"]) as stream:
-            async for msg in stream:
-                received.append(msg)
-                break
-
-    task = asyncio.create_task(_consume_one())
-    await asyncio.sleep(0.02)
-    await bus.publish("payload-1", ["live"])
-    await task
-    assert received == [ChannelMessage(channel="live", data=b"payload-1")]
-    assert not bus._queues
-    assert not bus._subscribers
-    await bus.aclose()
-
-
-class _TrackedMemoryBackend(MemoryQueueBackend):
-    """MemoryQueueBackend recording close invocations for lifespan verification."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.close_calls = 0
-
-    async def close(self) -> None:
-        self.close_calls += 1
-        await super().close()
-
-
-@pytest.mark.parametrize("raise_on_body", [False, True])
-async def test_asgi_queue_helpers_and_lifespan_cleanup(raise_on_body: bool) -> None:
-    app = SimpleNamespace(state=SimpleNamespace())
-    backend = _TrackedMemoryBackend()
-    service = QueueService(config=QueueConfig(), backend=backend)
-    attached = attach_queue_service(app, service)
-    assert attached is service
-    assert get_queue_service(app) is service
-
-    lanes = [LaneConfig(queue_name="default", concurrency=1, lane_kind="io")]
-    if raise_on_body:
-        with pytest.raises(RuntimeError, match="boom"):
-            async with queue_lifespan(app, lanes=lanes, run_worker=True) as active:
-                assert active is service
-                await asyncio.sleep(0.02)
-                raise RuntimeError("boom")
-    else:
-        async with queue_lifespan(app, lanes=lanes, run_worker=True) as active:
-            assert active is service
-            await asyncio.sleep(0.02)
-
-    assert backend.close_calls == 1
 
 
 def test_vite_plugin_registers_bridge_di_and_active_lookup(tmp_path: Path) -> None:

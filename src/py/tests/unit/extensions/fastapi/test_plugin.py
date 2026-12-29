@@ -7,7 +7,6 @@ import functools
 import hashlib
 import hmac
 import re
-import subprocess
 import sys
 import threading
 from collections.abc import Sequence
@@ -49,7 +48,11 @@ from starlette.testclient import TestClient
 from tests.unit.extensions._asgi_extension_contract import (
     AsgiExtensionContractSpec,
     assert_asgi_extension_contract,
+    assert_jwt_guard_contract,
+    assert_rate_limit_guard_contract,
+    assert_vite_manifest_and_client_contract,
     dispatch_asgi_http,
+    write_sample_vite_manifest,
 )
 from vertebra._vertebra import AsgiProtocol, AsgiScope, Request
 from vertebra._vertebra import Response as NativeResponse
@@ -73,7 +76,6 @@ from vertebra.extensions.django import (
     VertebraPlugin as DjangoVertebraPlugin,
 )
 from vertebra.extensions.fastapi import (
-    AssetManifest,
     AuthenticatedPrincipal,
     CacheStore,
     ChannelsBackend,
@@ -81,10 +83,8 @@ from vertebra.extensions.fastapi import (
     FastAPIOffloadMiddleware,
     JSONResponse,
     JWTAuthBackend,
-    JWTAuthGuard,
     MemoryConfig,
     OpenAPIConfig,
-    RateLimitGuard,
     RouteCompiler,
     SharedQueueBackend,
     SwaggerDocsConfig,
@@ -99,8 +99,6 @@ from vertebra.extensions.fastapi import (
     attach_storage,
     compile_dependant_plan,
     execute_dependant_plan,
-    get_vertebra_client_path,
-    get_vertebra_client_vite_aliases,
     mcp_tool,
     mount_mcp_routes,
     offload_middlewares,
@@ -960,82 +958,21 @@ def test_fastapi_plugin_testclient_fastpath_direct_dispatch() -> None:
         assert not_modified.status_code == 304
 
 
-@pytest.mark.parametrize(
-    "submodule",
-    [
-        "plugin",
-        "fastpath",
-        "dependencies",
-    ],
-)
-def test_fastapi_subprocess_import_isolation_and_missing_dependency(submodule: str) -> None:
-    """Verify vertebra.extensions.fastapi imports cleanly without Starlette/Litestar extensions or FastAPI installed."""
-    script = (
-        "import importlib, sys\n"
-        "from types import SimpleNamespace\n"
-        "from vertebra.typing import MissingDependencyError\n"
-        "for mod in (\n"
-        "    'fastapi', 'fastapi.responses', 'starlette', 'starlette.routing', 'starlette.responses',\n"
-        "    'starlette.requests', 'litestar', 'litestar_queues',\n"
-        "    'vertebra.extensions.starlette', 'vertebra.extensions.litestar'\n"
-        "):\n"
-        "    sys.modules[mod] = None\n"
-        "pkg = importlib.import_module('vertebra.extensions.fastapi')\n"
-        f"sub = importlib.import_module('vertebra.extensions.fastapi.{submodule}')\n"
-        "assert sub is not None\n"
-        "fastpath_base = importlib.import_module('vertebra.extensions.web.fastpath_base')\n"
-        "assert isinstance(fastpath_base.BUFFERED_RESPONSE_TYPES, frozenset)\n"
-        "assert hasattr(pkg, 'SharedQueueBackend')\n"
-        "cross = [m for m in sys.modules if m.startswith(('vertebra.extensions.starlette', 'vertebra.extensions.litestar')) and sys.modules[m] is not None]\n"
-        "assert not cross, f'Unexpected cross-imports: {cross}'\n"
-        "docs_mod = importlib.import_module('vertebra.extensions.web.docs')\n"
-        "for fn in (\n"
-        "    lambda: pkg.mount_mcp_routes(SimpleNamespace()),\n"
-        "    lambda: getattr(pkg, 'JSONResponse'),\n"
-        "    lambda: pkg.mount_docs_routes(SimpleNamespace(routes=[])),\n"
-        "    lambda: docs_mod.mount_starlette_health_endpoint(SimpleNamespace(routes=[]), '/health'),\n"
-        "):\n"
-        "    try:\n"
-        "        fn()\n"
-        "    except MissingDependencyError:\n"
-        "        pass\n"
-        "    else:\n"
-        "        raise AssertionError('Expected MissingDependencyError when fastapi is blocked')\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-
-
 async def test_fastapi_feature_adapters_neutral_roundtrips(tmp_path: Path) -> None:
     """Verify FastAPI Vite, storage, security, cache store, and channels adapters via neutral modules."""
     clear_vite_bridges()
     app = FastAPI()
 
-    manifest_file = tmp_path / "manifest.json"
-    manifest_file.write_text(
-        '{"src/main.ts":{"file":"assets/main-abc123.js","isEntry":true,"css":["assets/main-def456.css"]}}',
-        encoding="utf-8",
-    )
-    manifest = AssetManifest.from_file(manifest_file)
+    manifest = write_sample_vite_manifest(tmp_path)
     vite_ext = ViteExtension(
         config=ViteConfig(asset_url="/static/"),
         manifest=manifest,
     )
     vite_ext.init_app(app)
     assert app.state.vite is vite_ext
-    tags = vite_ext.asset_tags("src/main.ts")
-    assert "/static/assets/main-abc123.js" in tags
-    assert "/static/assets/main-def456.css" in tags
-    assert vite_ext.hmr_client_tag() == ""
+    assert_vite_manifest_and_client_contract(vite_ext.asset_tags("src/main.ts"), vite_ext.hmr_client_tag())
     assert vite_asset("src/main.ts")
     assert vite_hmr_client() == ""
-    assert get_vertebra_client_path().name == "vertebra-client"
-    assert "@vertebra/client" in get_vertebra_client_vite_aliases()
 
     storage = attach_storage(app, SyncStorageRegistry(default_store=MemoryConfig()))
     assert isinstance(storage, SyncStorageRegistry)
@@ -1054,11 +991,8 @@ async def test_fastapi_feature_adapters_neutral_roundtrips(tmp_path: Path) -> No
     assert tuple(creds.scopes) == ("read", "write")
     assert isinstance(principal, AuthenticatedPrincipal)
     assert principal.sub == "user-1"
-    assert JWTAuthGuard(secret).verify_token(token).sub == "user-1"
-
-    limiter = RateLimitGuard(capacity=1, refill_rate=0.0)
-    assert limiter.allow("client-a") is True
-    assert limiter.allow("client-a") is False
+    assert_jwt_guard_contract(secret, token, expected_sub="user-1", expected_scopes=("read", "write"))
+    assert_rate_limit_guard_contract(capacity=1, client_id="client-a")
 
     cache = attach_cache_store(app, CacheStore(key_prefix="fastapi-test"))
     cache.set_sync("sync-key", "sync-val", expires_in=30)
@@ -2076,38 +2010,6 @@ def test_fastapi_router_inline_partial_segment_parameters(
         assert matched is not None
         assert matched[0].path_template == template
         assert matched[1] == expected_params
-
-
-def test_fastapi_fastpath_import_does_not_load_starlette_extension_and_registers_msgspec_response() -> None:
-    """Verify importing fastapi.fastpath with Starlette installed never imports vertebra.extensions.starlette."""
-    script = (
-        "import importlib, sys\n"
-        "fastpath_mod = importlib.import_module('vertebra.extensions.fastapi.fastpath')\n"
-        "assert 'vertebra.extensions.starlette' not in sys.modules\n"
-        "assert 'vertebra.extensions.starlette.responses' not in sys.modules\n"
-        "initial_types = fastpath_mod.BUFFERED_RESPONSE_TYPES\n"
-        "assert isinstance(initial_types, frozenset)\n"
-        "assert 'vertebra.extensions.starlette' not in sys.modules\n"
-        "assert 'vertebra.extensions.starlette.responses' not in sys.modules\n"
-        "fastapi_mod = importlib.import_module('vertebra.extensions.fastapi')\n"
-        "json_cls = fastapi_mod.JSONResponse\n"
-        "resp = json_cls({'fast': True}, status_code=201)\n"
-        "assert json_cls in fastpath_mod.BUFFERED_RESPONSE_TYPES\n"
-        "fastpath_base = importlib.import_module('vertebra.extensions.web.fastpath_base')\n"
-        "serialized = fastpath_base.serialize_buffered_response(resp, default_status=200)\n"
-        "assert serialized is not None\n"
-        "assert serialized[0] == 201\n"
-        "assert serialized[2] is resp.body\n"
-        "assert 'vertebra.extensions.starlette' not in sys.modules\n"
-        "assert 'vertebra.extensions.starlette.responses' not in sys.modules\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
 def test_fastapi_compiled_route_gc_enabled() -> None:

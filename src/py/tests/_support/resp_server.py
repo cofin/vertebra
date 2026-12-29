@@ -154,7 +154,7 @@ class Resp3FakeServer:
         self._server.owner = self
         self._thread = threading.Thread(
             target=self._server.serve_forever,
-            kwargs={"poll_interval": 0.05},
+            kwargs={"poll_interval": 0.01},
             daemon=True,
         )
         self._thread.start()

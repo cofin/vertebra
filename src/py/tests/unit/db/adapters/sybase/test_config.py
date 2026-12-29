@@ -1,11 +1,14 @@
-"""Unit tests for SYBASE_DIALECT_TAG and SybaseConfig."""
+"""Unit tests for SYBASE_DIALECT_TAG, SybaseConfig, and SybaseCore."""
 
-from typing import Any
+import sys
+import types
+from typing import Any, Literal
 
 import pytest
 
 from vertebra.db.adapters.sybase.config import SybaseConfig
-from vertebra.typing import ImproperConfigurationError
+from vertebra.db.adapters.sybase.core import SybaseCore, rewrite_sybase_placeholders
+from vertebra.typing import ImproperConfigurationError, reset_dependency_cache
 
 _VALID_PEM = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
 _VALID_KEY_PEM = b"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n"
@@ -293,3 +296,157 @@ def test_sybase_config_rejects_closing_bracket_across_entry_points(bad_database:
     base = SybaseConfig.from_url("sybase://sa:pw@db.local/master")
     with pytest.raises(ImproperConfigurationError):
         base.for_database(bad_database)
+
+
+class _RecordingSybaseClient:
+    """Fake native Sybase client recording constructor DSN and keyword arguments."""
+
+    def __init__(self, dsn: str, **kwargs: Any) -> None:
+        self.dsn = dsn
+        self.kwargs = kwargs
+
+
+def _install_fake_sybase_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    """Register a synthetic ``vertebra.db.adapters.sybase._native`` module with recording clients and placeholder rewriter."""
+    fake_mod = types.ModuleType("vertebra.db.adapters.sybase._native")
+    fake_mod.__dict__["SyncSybaseClient"] = _RecordingSybaseClient
+    fake_mod.__dict__["AsyncSybaseClient"] = _RecordingSybaseClient
+    fake_mod.__dict__["rewrite_sybase_placeholders"] = lambda sql: (sql.replace(":a", "?"), sql.count(":a"))
+    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.sybase._native", fake_mod)
+    reset_dependency_cache("vertebra.db.adapters.sybase._native")
+    return fake_mod
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("compatible", "compatible"),
+        ("STRICT", "strict"),
+        ("  strict  ", "strict"),
+    ],
+)
+def test_normalize_tls_profile_accepts_valid_values(raw: str, expected: str) -> None:
+    """SybaseCore.normalize_tls_profile delegates to shared TLS profile normalization."""
+    assert SybaseCore.normalize_tls_profile(raw) == expected
+
+
+@pytest.mark.parametrize("bad_profile", ["bogus", "", 123, None])
+def test_normalize_tls_profile_rejects_invalid_values(bad_profile: object) -> None:
+    """SybaseCore.normalize_tls_profile rejects unsupported values with ImproperConfigurationError."""
+    with pytest.raises(ImproperConfigurationError):
+        SybaseCore.normalize_tls_profile(bad_profile)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("auto", "auto"),
+        ("REQUIRED", "required"),
+        (" disabled ", "disabled"),
+    ],
+)
+def test_normalize_password_encryption_accepts_valid_values(raw: str, expected: str) -> None:
+    """SybaseCore.normalize_password_encryption accepts auto, required, and disabled."""
+    assert SybaseCore.normalize_password_encryption(raw) == expected
+
+
+@pytest.mark.parametrize("bad_mode", ["bogus", "", 42, None])
+def test_normalize_password_encryption_rejects_invalid_values(bad_mode: object) -> None:
+    """SybaseCore.normalize_password_encryption raises ImproperConfigurationError on unsupported values."""
+    with pytest.raises(ImproperConfigurationError):
+        SybaseCore.normalize_password_encryption(bad_mode)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_create_rust_client_passes_all_single_session_fields(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Client factories forward every single-session SybaseConfig field and omit pool_size/max_overflow."""
+    _install_fake_sybase_module(monkeypatch)
+    try:
+        cfg = SybaseConfig(
+            dsn="sybases://admin:pw@ase.local:5002/finance",
+            host="ase.local",
+            port=5002,
+            database="finance",
+            user="admin",
+            password="pw",
+            application_name="ledger-api",
+            charset="iso_1",
+            packet_size=8192,
+            tls_mode="verify-full",
+            tls_profile="strict",
+            password_encryption="required",
+            ca_pem=_VALID_PEM,
+            client_cert_pem=_VALID_PEM,
+            client_key_pem=_VALID_KEY_PEM,
+            server_name="ase.example.com",
+            connect_timeout_ms=4500,
+            query_timeout_ms=12000,
+            statement_cache_capacity=64,
+            enable_lowercase_column_names=True,
+            allow_plaintext_login=True,
+        )
+        client: Any = (
+            SybaseCore.create_sync_rust_client(cfg) if mode == "sync" else SybaseCore.create_async_rust_client(cfg)
+        )
+        assert isinstance(client, _RecordingSybaseClient)
+        assert client.dsn == cfg.dsn
+        assert client.kwargs == {
+            "host": "ase.local",
+            "port": 5002,
+            "database": "finance",
+            "user": "admin",
+            "password": "pw",
+            "application_name": "ledger-api",
+            "charset": "iso_1",
+            "packet_size": 8192,
+            "tls_mode": "verify-full",
+            "tls_profile": "strict",
+            "password_encryption": "required",
+            "ca_pem": _VALID_PEM,
+            "client_cert_pem": _VALID_PEM,
+            "client_key_pem": _VALID_KEY_PEM,
+            "server_name": "ase.example.com",
+            "connect_timeout_ms": 4500,
+            "query_timeout_ms": 12000,
+            "statement_cache_capacity": 64,
+            "enable_lowercase_column_names": True,
+            "allow_plaintext_login": True,
+        }
+        assert "pool_size" not in client.kwargs
+        assert "max_overflow" not in client.kwargs
+    finally:
+        reset_dependency_cache("vertebra.db.adapters.sybase._native")
+
+
+def test_rewrite_sybase_placeholders_delegates_to_native_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """rewrite_sybase_placeholders delegates to vertebra.db.adapters.sybase._native.rewrite_sybase_placeholders."""
+    _install_fake_sybase_module(monkeypatch)
+    try:
+        assert rewrite_sybase_placeholders("SELECT :a") == ("SELECT ?", 1)
+    finally:
+        reset_dependency_cache("vertebra.db.adapters.sybase._native")
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("allow_plaintext", [False, True])
+def test_create_rust_client_forwards_allow_plaintext_login(
+    mode: Literal["sync", "async"],
+    allow_plaintext: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Client factories forward allow_plaintext_login defaults and overrides to the native client."""
+    _install_fake_sybase_module(monkeypatch)
+    try:
+        cfg = SybaseConfig(allow_plaintext_login=allow_plaintext)
+        client: Any = (
+            SybaseCore.create_sync_rust_client(cfg) if mode == "sync" else SybaseCore.create_async_rust_client(cfg)
+        )
+        assert isinstance(client, _RecordingSybaseClient)
+        assert client.kwargs["allow_plaintext_login"] is allow_plaintext
+    finally:
+        reset_dependency_cache("vertebra.db.adapters.sybase._native")

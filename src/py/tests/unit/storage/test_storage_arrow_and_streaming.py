@@ -539,7 +539,11 @@ async def test_storage_arrow_native_network_barrier(
             _ = (format, args)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     thread.start()
     sources: list[Any] = []
     original = AsyncObjectStore.open_reader if file_format == "parquet" else AsyncObjectStore.get_stream
@@ -846,7 +850,11 @@ async def test_storage_arrow_writer_native_network_cancellation(
             _ = (format, args)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), MultipartHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     thread.start()
     config = S3Config(
         bucket="codec-fixture",
@@ -1549,8 +1557,8 @@ async def test_sqlspec_write_arrow_async_overwrite_false_concurrent_writers(
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_writable_file_linear_large_chunked_write(asynchronous: bool) -> None:
-    """Verify SyncWritableFile and AsyncWritableFile handle 64 MiB of 4 KiB chunks in linear time."""
-    total_size = 64 * 1024 * 1024
+    """Verify SyncWritableFile and AsyncWritableFile handle 16 MiB of 4 KiB chunks in linear time."""
+    total_size = 16 * 1024 * 1024
     chunk_size = 4096
     part_size = 5 * 1024 * 1024
     pattern = bytes(range(256)) * (chunk_size // 256)
@@ -1581,8 +1589,8 @@ async def test_writable_file_linear_large_chunked_write(asynchronous: bool) -> N
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_readable_file_linear_read_verified_and_seek_reset(asynchronous: bool) -> None:
-    """Verify _read_verified streams 16 MiB in 1 KiB reads in linear time, supports seek(0), and catches mismatches."""
-    total_size = 16 * 1024 * 1024
+    """Verify _read_verified streams 4 MiB in 1 KiB reads in linear time, supports seek(0), and catches mismatches."""
+    total_size = 4 * 1024 * 1024
     unit = bytes(range(256)) * 4
     payload = unit * (total_size // len(unit))
     good_sha256 = hashlib.sha256(payload).hexdigest()

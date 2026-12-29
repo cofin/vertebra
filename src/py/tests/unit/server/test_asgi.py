@@ -6,8 +6,9 @@ import logging
 import threading
 import traceback
 import weakref
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -22,15 +23,21 @@ from vertebra._vertebra import (
     STREAM_FLAG_TRAILERS,
     AsgiProtocol,
     AsgiScope,
+    AsgiStreamChannel,
     EmptyAwaitable,
     Headers,
+    ReadyAwaitable,
     Request,
     Response,
+    RsgiMountProtocol,
     ValueAwaitable,
+    WsgiFileWrapper,
+    WsgiMountCapture,
     _RequestTask,
     _set_stream_sink,
     drive_asgi_batch,
     drive_native_batch,
+    encode_sse_message,
     init_transport,
 )
 from vertebra.framework.exceptions import NotFoundException
@@ -54,6 +61,7 @@ from vertebra.server.protocols.asgi.queues import (
     AsgiSend,
 )
 from vertebra.server.protocols.asgi.runner import AsgiLifespan, AsgiRunner
+from vertebra.server.protocols.wsgi.adapter import WsgiError
 from vertebra.server.responses import _await_async_item
 from vertebra.server.responses import coercion as _responses_mod
 from vertebra.server.routing.compiled import (
@@ -1668,3 +1676,322 @@ def test_send_processes_messages_synchronously() -> None:
     with pytest.raises(AsgiProtocolError, match="Duplicate"):
         send(start)
     assert send({"type": "http.response.body", "body": b"ok"}) is result
+
+
+async def test_ready_messages_need_no_future() -> None:
+    channel = AsgiStreamChannel()
+    assert channel.maxsize == 256
+    event = {"type": "http.request"}
+    for push, pop in ((channel.push_inbound, channel.receive), (channel.send, channel.pop_outbound)):
+        sent = push(event)
+        assert isinstance(sent, EmptyAwaitable)
+        await sent
+        result = pop()
+        assert isinstance(result, ReadyAwaitable)
+        assert await result is event
+
+
+async def test_hysteresis_and_cancelled_writer() -> None:
+    channel = AsgiStreamChannel(3, high_watermark=2, low_watermark=1)
+    for index in range(3):
+        await channel.send({"index": index})
+    assert (channel.outbound_size, channel.is_send_paused) == (3, True)
+    resumed = asyncio.ensure_future(channel.wait_until_send_resumed())
+    cancelled = asyncio.ensure_future(channel.send({"index": -1}))
+    writer = asyncio.ensure_future(channel.send({"index": 3}))
+    assert cancelled.cancel()
+    assert not writer.done()
+    for index in range(2):
+        assert await channel.pop_outbound() == {"index": index}
+    assert writer.done()
+    assert channel.outbound_size == 2
+    assert not resumed.done()
+    assert await channel.pop_outbound() == {"index": 2}
+    await resumed
+    assert not channel.is_send_paused
+    assert await channel.pop_outbound() == {"index": 3}
+
+
+async def test_disconnect_and_inbound_backpressure() -> None:
+    channel = AsgiStreamChannel(0)
+    assert channel.maxsize == 1
+    channel.push_inbound_nowait({"index": 0})
+    with pytest.raises(asyncio.QueueFull):
+        channel.push_inbound_nowait({"index": 1})
+    writer = asyncio.ensure_future(channel.push_inbound({"index": 2}))
+    channel.close_inbound()
+    with pytest.raises(ConnectionResetError):
+        await writer
+    assert channel.closed
+    assert await channel.receive() == {"index": 0}
+    assert await channel.receive() == {"type": "http.disconnect"}
+
+
+async def test_disconnect_wakes_all_live_readers() -> None:
+    channel = AsgiStreamChannel()
+    cancelled, first, second = (asyncio.ensure_future(channel.receive()) for _ in range(3))
+    assert cancelled.cancel()
+    channel.close_inbound()
+    assert await first == await second == {"type": "http.disconnect"}
+
+
+def test_sse_encoding() -> None:
+    assert encode_sse_message({}) == b""
+    assert (
+        encode_sse_message(
+            {"comment": "c\nd", "id": "i\0d\r", "event": "e\nv", "retry": 0, "data": "a\r\nb\rc\u2028d\n"}
+        )
+        == b": c\r\n: d\r\nid: id\r\nevent: ev\r\nretry: 0\r\ndata: a\r\ndata: b\r\ndata: c\xe2\x80\xa8d\r\ndata: \r\n\r\n"
+    )
+    assert encode_sse_message({"event": "ping", "id": "1"}) == b"id: 1\r\nevent: ping\r\n\r\n"
+    assert encode_sse_message({"data": None, "event": "ping", "id": "1"}) == b"id: 1\r\nevent: ping\r\n\r\n"
+
+
+@pytest.mark.parametrize("inbound", [True, False])
+async def test_cancel_after_reader_wakeup_preserves_event(inbound: bool) -> None:
+    """The next reader gets the item when cancellation wins the scheduling race."""
+    channel = AsgiStreamChannel(maxsize=1)
+    pop = channel.receive if inbound else channel.pop_outbound
+    push = channel.push_inbound if inbound else channel.send
+    first = asyncio.ensure_future(pop())
+    second = asyncio.ensure_future(pop())
+    await asyncio.sleep(0)
+    message = {"type": "http.request", "body": b"payload"}
+    await push(message)
+    assert first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert await asyncio.wait_for(second, 2) is message
+    assert channel.inbound_size == channel.outbound_size == 0
+
+
+async def test_dropped_reader_releases_waiter_without_a_producer() -> None:
+    """An idle channel must release abandoned waiter futures even when no further data arrives."""
+    channel = AsgiStreamChannel()
+    reader = channel.receive().__await__()
+    signal = next(reader)
+    ref = weakref.ref(signal)
+    signal.cancel()
+    del signal, reader
+    gc.collect()
+    assert ref() is None
+    await channel.push_inbound({"body": b"later"})
+    assert await channel.receive() == {"body": b"later"}
+
+
+async def test_channel_releases_cycles_through_pending_payloads() -> None:
+    """A queued event can hold Python objects that refer back to the channel."""
+
+    class Token:
+        pass
+
+    channel = AsgiStreamChannel()
+    token = Token()
+    ref = weakref.ref(token)
+    await channel.send({"token": token, "channel": channel})
+    del token, channel
+    gc.collect()
+    assert ref() is None
+
+
+async def test_wsgi_unary() -> None:
+    capture = WsgiMountCapture()
+
+    def app(environ: Any, start_response: Any) -> list[bytes]:
+        start_response("201 Created", [("X-Custom", "abc")])
+        return [b"a", b"b"]
+
+    await asyncio.to_thread(capture.run, app, {})
+    assert await capture.next_event() == ("unary", b"ab")
+    assert capture.status == 201
+    assert capture.headers == [(b"x-custom", b"abc")]
+
+
+async def test_wsgi_file(tmp_path: Path) -> None:
+    capture = WsgiMountCapture()
+    path = tmp_path / "payload"
+    path.write_bytes(b"123")
+    with path.open("rb") as handle:
+
+        def app(environ: Any, start_response: Any) -> Any:
+            start_response("200 OK", [])
+            return WsgiFileWrapper(handle)
+
+        await asyncio.to_thread(capture.run, app, {})
+        assert await capture.next_event() == ("file", str(path))
+        assert handle.closed
+
+
+async def test_wsgi_cancel_releases_full_queue() -> None:
+    capture = WsgiMountCapture(capacity=1)
+    full = threading.Event()
+    closed = threading.Event()
+
+    def app(environ: Any, start_response: Any) -> Iterator[bytes]:
+        write = start_response("200 OK", [])
+        try:
+            write(b"first")
+            yield b"second"
+            full.set()
+            yield b"blocked"
+            pytest.fail("Producer advanced past cancellation")
+        finally:
+            closed.set()
+
+    task = asyncio.create_task(asyncio.to_thread(capture.run, app, {}))
+    try:
+        assert await asyncio.wait_for(capture.next_event(), 5) == ("chunk", b"first")
+        assert await asyncio.to_thread(full.wait, 5)
+        assert not task.done()
+    finally:
+        capture.cancel()
+        await asyncio.wait_for(task, 5)
+    assert closed.is_set()
+
+
+async def test_wsgi_base_exception() -> None:
+    capture = WsgiMountCapture()
+
+    def app(environ: Any, start_response: Any) -> list[bytes]:
+        raise SystemExit
+
+    await asyncio.to_thread(capture.run, app, {})
+    kind, error = await capture.next_event()
+    assert kind == "error"
+    assert isinstance(error, WsgiError)
+    assert isinstance(error.__cause__, SystemExit)
+
+
+async def test_rsgi_unary_and_file_range(tmp_path: Path) -> None:
+    path = tmp_path / "file"
+    path.write_bytes(b"abc")
+    proto = RsgiMountProtocol(b"input")
+    assert await proto() == b"input"
+    assert [chunk async for chunk in proto] == [b"input"]
+    proto.response_empty(204, [])
+    proto.response_str(200, [], "string")
+    proto.response_bytes(200, [], b"bytes")
+    proto.response_file(200, [], str(path))
+    with pytest.raises(ValueError, match="less than"):
+        proto.response_file_range(206, [], str(path), 1, 1)
+    proto.response_file_range(206, [], str(path), 1, 3)
+    proto.signal_exit()
+    kind, response = await proto.next_event()
+    assert kind == "unary"
+    assert response.status == 206
+    assert response.body == b"bc"
+
+
+async def test_rsgi_stream_order_and_disconnect() -> None:
+    proto = RsgiMountProtocol(b"", capacity=1)
+    disconnected = asyncio.ensure_future(proto.client_disconnect())
+    transport = proto.response_stream(202, [("x-test", "yes")])
+    kind, response = await proto.next_event()
+    assert kind == "stream"
+    assert response.status == 202
+    await transport.send_bytes(b"first")
+    second = asyncio.ensure_future(transport.send_str("second"))
+    assert not second.done()
+    assert await proto.next_event() == ("chunk", b"first")
+    await second
+    error = RuntimeError("failure")
+    proto.signal_exit(error)
+    assert await proto.next_event() == ("chunk", b"second")
+    assert await proto.next_event() == ("error", error)
+    assert not disconnected.done()
+    await transport.aclose()
+    await disconnected
+    with pytest.raises(ConnectionResetError):
+        await transport.send_str("late")
+
+
+async def test_wsgi_empty_yield_can_precede_start_response() -> None:
+    """PEP 3333 permits delaying headers until the first nonempty body bytes."""
+    capture = WsgiMountCapture()
+
+    def app(environ: Any, start_response: Any) -> Iterator[bytes]:
+        yield b""
+        start_response("200 OK", [])
+        yield b"body"
+
+    await asyncio.to_thread(capture.run, app, {})
+    assert await capture.next_event() == ("chunk", b"body")
+    assert capture.status == 200
+    assert await capture.next_event() == ("end", None)
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_rsgi_cancelled_head_waiter_does_not_consume_response(streaming: bool) -> None:
+    """A cancelled first read leaves the original head ahead of all stream data."""
+    protocol = RsgiMountProtocol(b"", capacity=1)
+    pending = asyncio.ensure_future(protocol.next_event())
+    await asyncio.sleep(0)
+    if streaming:
+        transport = protocol.response_stream(200, [])
+        await transport.send_bytes(b"chunk")
+    else:
+        protocol.response_bytes(200, [], b"body")
+    protocol.signal_exit()
+    assert pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    kind, head = await asyncio.wait_for(protocol.next_event(), 2)
+    assert head.status == 200
+    if streaming:
+        assert kind == "stream"
+        assert await protocol.next_event() == ("chunk", b"chunk")
+        assert await protocol.next_event() == ("end", None)
+    else:
+        assert kind == "unary"
+        assert head.body == b"body"
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_rsgi_exit_error_releases_traceback(streaming: bool) -> None:
+    """The queue exposes its terminal exception to cyclic garbage collection."""
+
+    class Token:
+        pass
+
+    def raise_error() -> None:
+        raise RuntimeError("failed")
+
+    async def fail() -> weakref.ReferenceType[Token]:
+        marker = Token()
+        protocol = RsgiMountProtocol(b"")
+        if streaming:
+            transport = protocol.response_stream(200, [])
+            assert transport is not None
+            await protocol.next_event()
+        try:
+            raise_error()
+        except RuntimeError as exc:
+            protocol.signal_exit(exc)
+        kind, error = await protocol.next_event()
+        assert kind == "error"
+        assert isinstance(error, RuntimeError)
+        protocol.close()
+        return weakref.ref(marker)
+
+    token = await fail()
+    gc.collect()
+    assert token() is None
+
+
+async def test_wsgi_cancelled_waiter_allows_retry_before_producer_starts() -> None:
+    """Cancelling a pending read frees the single consumer slot without dropping the next event."""
+    capture = WsgiMountCapture()
+    reader = asyncio.ensure_future(capture.next_event())
+    with pytest.raises(RuntimeError, match="already has a reader"):
+        capture.next_event()
+    assert reader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reader
+    retry = capture.next_event()
+
+    def app(environ: Any, start_response: Any) -> list[bytes]:
+        start_response("200 OK", [])
+        return [b"ok"]
+
+    await asyncio.to_thread(capture.run, app, {})
+    assert await asyncio.wait_for(retry, 2) == ("unary", b"ok")

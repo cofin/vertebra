@@ -6,7 +6,6 @@ import hashlib
 import hmac as py_hmac
 import json
 import os
-import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +18,7 @@ import pytest
 
 import vertebra._vertebra as core_mod
 import vertebra.storage._native as native_storage_mod
-from tests._support.storage import MockIamHandler
+from tests._support.storage import MockIamHandler, generate_rsa_key_pair_pem
 from vertebra.storage import (
     AsyncObjectStore,
     AzureConfig,
@@ -97,11 +96,7 @@ async def test_gcs_from_gcs_ambient_service_account_adc_presigns_zero_rtt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify SyncObjectStore.from_gcs and AsyncObjectStore.from_gcs auto-extract ambient service_account ADC keys."""
-    pem_key = subprocess.check_output(
-        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    pem_key, _ = generate_rsa_key_pair_pem()
     sa_file = tmp_path / "ambient_sa.json"
     sa_file.write_text(
         json.dumps(
@@ -180,7 +175,11 @@ class _KeylessSignBlobServer:
                 self.wfile.write(body)
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self.base_url = f"http://127.0.0.1:{self._server.server_port}"
 
     def __enter__(self) -> "_KeylessSignBlobServer":
@@ -406,11 +405,7 @@ async def test_native_gcs_custom_endpoint_presign_and_capsule_validation(tmp_pat
     with pytest.raises(ValueError, match="capsule"):
         native_storage_mod.AsyncObjectStore("memory://test", None, "not-a-capsule")
 
-    pem_key = subprocess.check_output(
-        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    pem_key, _ = generate_rsa_key_pair_pem()
     sa_email = "emu-signer@test-gcp-proj.iam.gserviceaccount.com"
     ep = "http://127.0.0.1:4443/storage/v1"
     signed_sync = native_storage_mod.sign_gcs_v4_iam_url(
@@ -457,7 +452,11 @@ async def test_native_gcs_custom_endpoint_presign_and_capsule_validation(tmp_pat
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), quota_handler)
     iam_base = f"http://127.0.0.1:{server.server_port}"
-    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     srv_thread.start()
     try:
         adc_file = tmp_path / "qp_adc.json"
@@ -500,11 +499,7 @@ async def test_native_gcs_custom_endpoint_presign_and_capsule_validation(tmp_pat
 async def test_multicloud_store_sign_sync_and_async(tmp_path: Path) -> None:
     """Verify store.sign across GCS (RSA + IAM signBlob), S3, R2, Azure SAS, and OCI PAR for sync and async stores."""
     ts = 1_794_009_600
-    pem_key = subprocess.check_output(
-        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    pem_key, _ = generate_rsa_key_pair_pem()
     sa_json = json.dumps(
         {
             "type": "service_account",
@@ -562,7 +557,11 @@ async def test_multicloud_store_sign_sync_and_async(tmp_path: Path) -> None:
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), MockIamHandler)
     iam_base = f"http://127.0.0.1:{server.server_port}"
-    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     srv_thread.start()
 
     try:
@@ -641,11 +640,7 @@ async def test_gcs_config_custom_endpoint_store_sign_preserves_no_proxy_env(
     """Verify SyncObjectStore and AsyncObjectStore honor GCSConfig.endpoint in store.sign without mutating NO_PROXY."""
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.delenv("no_proxy", raising=False)
-    pem_key = subprocess.check_output(
-        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    pem_key, _ = generate_rsa_key_pair_pem()
     sa_json = json.dumps(
         {
             "type": "service_account",
@@ -848,17 +843,7 @@ async def test_verify_presigned_url_multicloud_matrix(provider_kind: str, asynch
         )
         store_url = "memory://"
     elif provider_kind == "gcs-rsa":
-        pem_key = subprocess.check_output(
-            ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        pub_pem = subprocess.check_output(
-            ["openssl", "rsa", "-pubout"],
-            input=pem_key,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
+        pem_key, pub_pem = generate_rsa_key_pair_pem()
         signing = SigningConfig(
             provider="gcs",
             bucket="gcs-rsa-bucket",
@@ -996,11 +981,7 @@ def test_storage_exports_unprefixed_functions_without_py_aliases(fn_name: str) -
 async def test_gcs_presigned_put_signs_and_verifies_cmek_header(kms_key_name: str) -> None:
     """Verify SyncObjectStore and AsyncObjectStore with GCSConfig.kms_key_name sign and verify CMEK PUT URLs."""
     ts = 1_794_009_600
-    pem_key = subprocess.check_output(
-        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    pem_key, _ = generate_rsa_key_pair_pem()
     sa_email = "cmek-signer@test-gcp-proj.iam.gserviceaccount.com"
     sa_json = json.dumps(
         {

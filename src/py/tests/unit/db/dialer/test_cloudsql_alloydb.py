@@ -1,12 +1,10 @@
 """Unit tests for Cloud SQL and AlloyDB zero-sidecar mTLS dialers."""
 
 import asyncio
-import contextlib
 import inspect
 import socket
 import ssl
 import struct
-import subprocess
 import tempfile
 import threading
 import time
@@ -16,7 +14,9 @@ from typing import Any, cast
 
 import pytest
 
+from tests._support.http import await_tls_peer_close
 from tests._support.sql import FakeReader, FakeWriter
+from tests._support.storage import cached_self_signed_tls_pem
 from vertebra.db import (
     AlloyDBClusterURI,
     AsyncAlloyDBDialer,
@@ -37,45 +37,9 @@ from vertebra.utils.concurrency import TaskGroup, checkpoint
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 
-def _await_tls_peer_close(tls_conn: ssl.SSLSocket) -> None:
-    """Read until the client closes its side of a TLS connection.
-
-    Closing the server socket while the client is still sending its `close_notify` makes macOS
-    answer with a TCP reset, which surfaces as `ConnectionResetError` from the client's
-    `StreamWriter.wait_closed()`. Draining to EOF keeps the shutdown orderly on every platform.
-
-    Args:
-        tls_conn: Server-side TLS socket that has finished writing its response.
-    """
-    tls_conn.settimeout(2.0)
-    with contextlib.suppress(OSError):
-        while tls_conn.recv(1024):
-            pass
-
-
 def _generate_test_tls_credentials() -> tuple[str, str]:
-    """Generate self-signed test X.509 certificate and private key using OpenSSL."""
-    with tempfile.TemporaryDirectory(prefix="vtb-test-tls-") as tmpdir:
-        key_path = Path(tmpdir) / "key.pem"
-        cert_path = Path(tmpdir) / "cert.pem"
-        cmd = [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            str(key_path),
-            "-out",
-            str(cert_path),
-            "-days",
-            "1",
-            "-subj",
-            "/CN=my-proj:my-pg",
-        ]
-        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
-        return cert_path.read_text(encoding="utf-8"), key_path.read_text(encoding="utf-8")
+    """Return a cached self-signed test X.509 certificate and private key PEM pair."""
+    return cached_self_signed_tls_pem("my-proj:my-pg")
 
 
 def test_cloudsql_config_and_uri_parsing() -> None:
@@ -543,7 +507,7 @@ async def test_cloud_dialers_async_connect_uses_cached_cert_bundle() -> None:
                 tls_conn.sendall(SyncAlloyDBDialer.encode_metadata_exchange_response(1, ""))
             else:
                 tls_conn.sendall(b"ASYNC_MTLS")
-            _await_tls_peer_close(tls_conn)
+            await_tls_peer_close(tls_conn)
         finally:
             tls_conn.close()
 
@@ -1013,7 +977,11 @@ def test_post_urllib_rejects_redirects_and_oversized_responses() -> None:
 
     server = HTTPServer(("127.0.0.1", 0), _Handler)
     port = server.server_port
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     thread.start()
     try:
         with pytest.raises(_CredentialResponseRejectedError, match="redirect"):

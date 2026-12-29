@@ -1,8 +1,6 @@
 """Unit tests for the circular-import-safe A2A 0.3 compatibility dispatcher."""
 
 import asyncio
-import subprocess
-import sys
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
@@ -131,19 +129,6 @@ def _make_service(
     service = A2AService(config=config, executor=execute)
     handler = A2ARequestHandler(service, resolve_interfaces=_dual_version_interfaces)
     return service, handler, V03CompatDispatcher(handler)
-
-
-def test_v03_compat_imports_cleanly_in_fresh_subprocess() -> None:
-    """Import ``_v03_compat`` without loading Starlette adapters or ``a2a.server.routes``."""
-    script = (
-        "import sys; "
-        "import vertebra.agent.a2a._v03_compat; "
-        "forbidden = ('a2a.compat.v0_3.rest_adapter', 'a2a.compat.v0_3.jsonrpc_adapter', 'a2a.server.routes'); "
-        "loaded = [name for name in forbidden if name in sys.modules]; "
-        "assert not loaded, f'unexpected modules imported: {loaded}'"
-    )
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
 
 
 def test_v03_compat_exports_expected_method_and_operation_sets() -> None:

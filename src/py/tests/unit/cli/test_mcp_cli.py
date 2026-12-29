@@ -752,7 +752,11 @@ def _bridge_peer(*, events: int = 5, unauthorized: int = 0) -> Generator[SimpleN
             self.wfile.write(payload)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     thread.start()
     state.url = f"http://127.0.0.1:{server.server_address[1]}/mcp"
     try:

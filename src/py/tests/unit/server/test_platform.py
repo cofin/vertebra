@@ -77,7 +77,13 @@ def test_worker_sigterm_enters_lame_duck_and_validates_shm_policy() -> None:
     assert validated_calls == []
     assert stop_event.is_set() is False
 
-    worker._process_pending_sigterm()
+    with zpages._lock:
+        worker.handle_sigterm()
+        assert lame_duck.is_lame_duck is True
+        assert validated_calls == []
+        assert stop_event.is_set() is False
+
+    assert worker._should_stop(0) is True
     assert validated_calls == [True]
     assert stop_event.is_set() is True
     code_after, body_after = zpages.handle_zpage("/healthz")
@@ -85,6 +91,28 @@ def test_worker_sigterm_enters_lame_duck_and_validates_shm_policy() -> None:
     assert msgspec.json.decode(body_after)["status"] == "lame_duck"
     _, varz_body = zpages.handle_zpage("/varz")
     assert msgspec.json.decode(varz_body)["worker_state"] == "draining"
+
+
+def test_shm_allocation_policy_and_scm_rights() -> None:
+    """Verify SHMAllocationPolicy allocates anonymous SHM fds and transfers them via SCM_RIGHTS."""
+    policy = SHMAllocationPolicy(prefer_memfd=True)
+    fd, backend = policy.allocate_anonymous_shm_fd("ring-test", 4096)
+    try:
+        assert fd >= 0
+        assert backend in {"memfd", "tmpfile"}
+        sock_a, sock_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            SHMAllocationPolicy.send_fd(sock_a, fd)
+            received_fd = SHMAllocationPolicy.recv_fd(sock_b)
+            try:
+                assert os.fstat(received_fd).st_size == 4096
+            finally:
+                os.close(received_fd)
+        finally:
+            sock_a.close()
+            sock_b.close()
+    finally:
+        os.close(fd)
 
 
 async def _http_get_json(host: str, port: int, path: str) -> tuple[int, dict[str, Any]]:
@@ -790,7 +818,7 @@ def _live_embedded_zpages_server(
                     last_error = f"unexpected /healthz status {status}"
             except OSError as exc:
                 last_error = repr(exc)
-            time.sleep(0.05)
+            time.sleep(0.01)
         else:
             raise AssertionError(f"vertebra-server did not become healthy on 127.0.0.1:{port}: {last_error}")
 
@@ -854,7 +882,7 @@ def test_live_embedded_server_zpages_loopback_taskz_statusz_varz_head_and_post(t
             shards = varz_payload.get("loop_telemetry", {}).get("worker-0", {}).get("shards", {})
             if "0" in shards:
                 break
-            time.sleep(0.02)
+            time.sleep(0.01)
         assert "0" in varz_payload.get("loop_telemetry", {}).get("worker-0", {}).get("shards", {})
 
         head_code, head_headers, head_body = _http_request_sync(host, port, "HEAD", "/taskz")
@@ -984,7 +1012,9 @@ def test_wait_or_force_stop_escalates_from_sigint_to_sigkill(on_sigint: str, lif
     assert proc.stdout is not None
     assert proc.stdout.readline() == b"ready\n"
 
-    assert _wait_or_force_stop(proc, 0.5, force_timeout_s=0.5) == expected
+    timeout_s = 1.0 if expected == 0 else 0.15
+    force_timeout_s = 1.0 if expected == 130 else 0.15
+    assert _wait_or_force_stop(proc, timeout_s, force_timeout_s=force_timeout_s) == expected
     proc.stdout.close()
 
 

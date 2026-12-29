@@ -2,11 +2,13 @@
 
 import ipaddress
 import json
+import logging
 import subprocess
 import sys
 import time
 from types import SimpleNamespace
 from typing import Any, cast
+from urllib.parse import parse_qs, urlsplit
 
 import jwt
 import pytest
@@ -14,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
 from tests.unit._wire import StubRequester, SyncStubRequester
-from vertebra._vertebra import HttpResponse
+from vertebra._vertebra import HttpResponse, SyncHttpClient
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -44,9 +46,26 @@ from vertebra.agent.core.identity import (
     parse_spiffe_uri,
     resolve_caller_identity,
 )
+from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.oauth_proxy.verifiers import DEFAULT_GOOGLE_TOKENINFO_ENDPOINT, TokenInfoVerifier
 from vertebra.framework.security import JWKSConfig, JWKSVerifier, RequestPathAudience
 from vertebra.utils.serializers import encode_json_bytes
+
+_TOKENINFO_NOW = 2_200_000_000.0
+
+
+class _TokenInfoClock:
+    """Mutable deterministic Unix clock for TokenInfoVerifier tests."""
+
+    def __init__(self, start: float = _TOKENINFO_NOW) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _json_reply(status: int, payload: Any) -> HttpResponse:
+    return HttpResponse(status, [("Content-Type", "application/json")], encode_json_bytes(payload))
 
 
 @pytest.mark.parametrize(
@@ -822,3 +841,494 @@ async def test_composite_identity_source_ordering_skip_and_short_circuit(
         else:
             assert calls[0] == "first"
             assert calls[1] == "second"
+
+
+@pytest.mark.parametrize(
+    ("aud_field", "expiry_fields", "expect_derived_exp"),
+    [
+        ("aud", {"exp": int(_TOKENINFO_NOW + 120)}, False),
+        ("azp", {"exp": str(int(_TOKENINFO_NOW + 120))}, False),
+        ("aud", {"expires_in": 120}, True),
+        ("azp", {"expires_in": "120"}, True),
+    ],
+)
+@pytest.mark.parametrize("mode", ["async", "sync"])
+async def test_tokeninfo_verifier_post_form_and_claim_normalization(
+    aud_field: str,
+    expiry_fields: dict[str, Any],
+    expect_derived_exp: bool,
+    mode: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """TokenInfoVerifier sends POST form access_token without query params and validates aud/azp and exp/expires_in."""
+    clock = _TokenInfoClock()
+    raw_token = "test-opaque-token-placeholder"
+    expected_client_id = "example-client.apps.example"
+    payload: dict[str, Any] = {
+        "sub": "  alice  ",
+        aud_field: expected_client_id,
+        "iss": "https://accounts.example",
+        "scope": "openid email",
+        "email": "alice@example.com",
+        "email_verified": "true",
+        **expiry_fields,
+    }
+
+    def handle(method: str, url: str, headers: list[tuple[str, str]], body: bytes) -> HttpResponse:
+        lowered = {k.lower(): v for k, v in headers}
+        assert method.upper() == "POST"
+        assert url == DEFAULT_GOOGLE_TOKENINFO_ENDPOINT
+        assert urlsplit(url).query == ""
+        assert raw_token not in url
+        assert lowered["content-type"] == "application/x-www-form-urlencoded"
+        assert lowered["accept"] == "application/json"
+        assert parse_qs(body.decode("utf-8")) == {"access_token": [raw_token]}
+        return _json_reply(200, payload)
+
+    async_transport = StubRequester(handle)
+    sync_transport = SyncStubRequester(handle)
+    verifier = TokenInfoVerifier(
+        audience=expected_client_id,
+        issuer="https://accounts.example",
+        required_scopes=("openid",),
+        require_email_verified=True,
+        client=async_transport,
+        sync_client=sync_transport,
+        clock=clock,
+    )
+    assert verifier.endpoint == DEFAULT_GOOGLE_TOKENINFO_ENDPOINT
+    assert verifier.audiences == (expected_client_id,)
+    assert verifier.issuer == "https://accounts.example"
+    assert verifier.use_bearer_header is False
+    assert verifier.ttl_seconds == 60.0
+
+    with caplog.at_level(logging.DEBUG):
+        principal = await verifier(raw_token) if mode == "async" else verifier.verify_token_sync(raw_token)
+
+    assert principal.sub == "alice"
+    assert principal.scopes == ("openid", "email")
+    if expect_derived_exp:
+        assert principal.claims["exp"] == int(_TOKENINFO_NOW + 120)
+    assert raw_token not in repr(verifier)
+    assert raw_token not in repr(verifier._cache)
+    assert raw_token not in caplog.text
+    assert len(async_transport.calls) == (1 if mode == "async" else 0)
+    assert len(sync_transport.calls) == (1 if mode == "sync" else 0)
+
+
+@pytest.mark.parametrize("email_verified_value", ["true", True])
+async def test_tokeninfo_verifier_bearer_userinfo_allows_absent_exp(email_verified_value: str | bool) -> None:
+    """use_bearer_header=True sends GET with Authorization Bearer header and permits omitted exp."""
+    userinfo_url = "https://openidconnect.example/v1/userinfo"
+    raw_token = "test-opaque-token-placeholder"
+
+    def handle(method: str, url: str, headers: list[tuple[str, str]], body: bytes) -> HttpResponse:
+        lowered = {k.lower(): v for k, v in headers}
+        assert method.upper() == "GET"
+        assert url == userinfo_url
+        assert urlsplit(url).query == ""
+        assert lowered["authorization"] == f"Bearer {raw_token}"
+        assert lowered["accept"] == "application/json"
+        assert body == b""
+        return _json_reply(200, {"sub": "user-42", "email_verified": email_verified_value})
+
+    transport = StubRequester(handle)
+    verifier = TokenInfoVerifier(
+        userinfo_url,
+        use_bearer_header=True,
+        require_email_verified=True,
+        ttl_seconds=30.0,
+        client=transport,
+        clock=_TokenInfoClock(),
+    )
+    assert verifier.use_bearer_header is True
+    principal = await verifier.verify_token(raw_token)
+    assert principal.sub == "user-42"
+    assert principal.scopes == ()
+    assert raw_token not in repr(verifier)
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("response", "match_msg"),
+    [
+        (_json_reply(401, {"error": "invalid_token"}), "invalid status"),
+        (HttpResponse(200, [("Content-Type", "application/json")], b"{bad-json"), "valid JSON"),
+        (_json_reply(200, ["not-a-mapping"]), "JSON object"),
+        (
+            _json_reply(200, {"exp": int(_TOKENINFO_NOW + 60), "aud": "expected-aud", "iss": "https://issuer.example"}),
+            "subject",
+        ),
+        (_json_reply(200, {"sub": "   ", "exp": int(_TOKENINFO_NOW + 60), "aud": "expected-aud"}), "subject"),
+        (_json_reply(200, {"sub": "u1", "aud": "expected-aud", "iss": "https://issuer.example"}), "expiry"),
+        (
+            _json_reply(
+                200,
+                {
+                    "sub": "u1",
+                    "exp": int(_TOKENINFO_NOW - 1),
+                    "aud": "expected-aud",
+                    "iss": "https://issuer.example",
+                },
+            ),
+            "expired",
+        ),
+        (
+            _json_reply(200, {"sub": "u1", "exp": True, "aud": "expected-aud", "iss": "https://issuer.example"}),
+            "invalid exp",
+        ),
+        (
+            _json_reply(200, {"sub": "u1", "expires_in": "0", "aud": "expected-aud", "iss": "https://issuer.example"}),
+            "invalid expires_in",
+        ),
+        (
+            _json_reply(
+                200, {"sub": "u1", "expires_in": "nope", "aud": "expected-aud", "iss": "https://issuer.example"}
+            ),
+            "invalid expires_in",
+        ),
+        (
+            _json_reply(
+                200,
+                {
+                    "sub": "u1",
+                    "exp": int(_TOKENINFO_NOW + 60),
+                    "aud": "wrong-aud",
+                    "azp": "also-wrong",
+                    "iss": "https://issuer.example",
+                },
+            ),
+            "audience",
+        ),
+        (
+            _json_reply(
+                200,
+                {
+                    "sub": "u1",
+                    "exp": int(_TOKENINFO_NOW + 60),
+                    "aud": "expected-aud",
+                    "iss": "https://wrong.example",
+                },
+            ),
+            "issuer",
+        ),
+        (
+            _json_reply(
+                200,
+                {
+                    "sub": "u1",
+                    "exp": int(_TOKENINFO_NOW + 60),
+                    "aud": "expected-aud",
+                    "iss": "https://issuer.example",
+                    "scope": "openid",
+                    "email_verified": "true",
+                },
+            ),
+            "scopes",
+        ),
+        (
+            _json_reply(
+                200,
+                {
+                    "sub": "u1",
+                    "exp": int(_TOKENINFO_NOW + 60),
+                    "aud": "expected-aud",
+                    "iss": "https://issuer.example",
+                    "scope": "openid email",
+                    "email_verified": "false",
+                },
+            ),
+            "email",
+        ),
+        (
+            _json_reply(
+                200,
+                {
+                    "sub": "u1",
+                    "exp": int(_TOKENINFO_NOW + 60),
+                    "aud": "expected-aud",
+                    "iss": "https://issuer.example",
+                    "scope": "openid email",
+                    "email_verified": False,
+                },
+            ),
+            "email",
+        ),
+        (
+            _json_reply(
+                200,
+                {
+                    "sub": "u1",
+                    "exp": int(_TOKENINFO_NOW + 60),
+                    "aud": "expected-aud",
+                    "iss": "https://issuer.example",
+                    "scope": "openid email",
+                },
+            ),
+            "email",
+        ),
+    ],
+)
+async def test_tokeninfo_verifier_fail_closed_validation(response: HttpResponse, match_msg: str) -> None:
+    """Invalid status, malformed JSON, and missing or mismatched claims raise MCPAuthError without caching."""
+    transport = StubRequester(lambda *_: response)
+    verifier = TokenInfoVerifier(
+        audience="expected-aud",
+        issuer="https://issuer.example",
+        required_scopes=("openid", "email"),
+        require_email_verified=True,
+        client=transport,
+        clock=_TokenInfoClock(),
+    )
+    with pytest.raises(MCPAuthError, match=match_msg):
+        await verifier.verify_token("test-opaque-token-placeholder")
+    with pytest.raises(MCPAuthError, match=match_msg):
+        await verifier.verify_token("test-opaque-token-placeholder")
+    assert len(transport.calls) == 2
+
+
+@pytest.mark.parametrize("bad_token", ["", "has space", "has\nnewline", "has\x00nul"])
+async def test_tokeninfo_verifier_rejects_malformed_tokens_before_http(bad_token: str) -> None:
+    """Empty tokens or tokens with control/whitespace characters fail before any outbound HTTP call."""
+    transport = StubRequester(lambda *_: _json_reply(200, {"sub": "u1", "exp": int(_TOKENINFO_NOW + 60)}))
+    sync_transport = SyncStubRequester(lambda *_: _json_reply(200, {"sub": "u1", "exp": int(_TOKENINFO_NOW + 60)}))
+    verifier = TokenInfoVerifier(client=transport, sync_client=sync_transport, clock=_TokenInfoClock())
+    with pytest.raises(MCPAuthError, match="Invalid bearer token"):
+        await verifier.verify_token(bad_token)
+    with pytest.raises(MCPAuthError, match="Invalid bearer token"):
+        verifier.verify_token_sync(bad_token)
+    assert transport.calls == []
+    assert sync_transport.calls == []
+
+
+@pytest.mark.parametrize("mode", ["async", "sync"])
+@pytest.mark.parametrize(
+    ("endpoint", "dns_ips"),
+    [
+        ("https://10.0.0.1/tokeninfo", None),
+        ("https://127.0.0.1/tokeninfo", None),
+        (DEFAULT_GOOGLE_TOKENINFO_ENDPOINT, ("10.0.0.1",)),
+        ("https://internal.local/tokeninfo", None),
+    ],
+)
+async def test_tokeninfo_verifier_ssrf_blocks_private_and_local_endpoints(
+    mode: str,
+    endpoint: str,
+    dns_ips: tuple[str, ...] | None,
+) -> None:
+    """SSRF checks block private IPs, loopback without allow_insecure_localhost, and local suffixes."""
+    transport = StubRequester(lambda *_: _json_reply(200, {"sub": "u1", "exp": int(_TOKENINFO_NOW + 60)}))
+    sync_transport = SyncStubRequester(lambda *_: _json_reply(200, {"sub": "u1", "exp": int(_TOKENINFO_NOW + 60)}))
+    resolver = (lambda _host: dns_ips) if dns_ips is not None else None
+    verifier = TokenInfoVerifier(
+        endpoint,
+        client=transport,
+        sync_client=sync_transport,
+        dns_resolver=resolver,
+        clock=_TokenInfoClock(),
+    )
+    with pytest.raises(MCPAuthError, match="disallowed"):
+        if mode == "async":
+            await verifier.verify_token("test-opaque-token-placeholder")
+        else:
+            verifier.verify_token_sync("test-opaque-token-placeholder")
+    assert transport.calls == []
+    assert sync_transport.calls == []
+
+
+async def test_tokeninfo_verifier_transport_errors_and_sync_async_resolver_guard(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Transport errors and DNS failures log warnings, raise redacted MCPAuthError, and reject async DNS in sync mode."""
+
+    def boom(*_: Any) -> HttpResponse:
+        raise RuntimeError("network-detail-placeholder")
+
+    def dns_boom(_host: str) -> tuple[str, ...]:
+        raise RuntimeError("dns-detail-placeholder")
+
+    verifier = TokenInfoVerifier(
+        client=StubRequester(boom),
+        sync_client=SyncStubRequester(boom),
+        clock=_TokenInfoClock(),
+    )
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(MCPAuthError, match="request failed"):
+            await verifier.verify_token("mock-oauth-token")
+        with pytest.raises(MCPAuthError, match="request failed"):
+            verifier.verify_token_sync("mock-oauth-token")
+    assert sum(1 for record in caplog.records if record.levelno == logging.WARNING) == 2
+
+    caplog.clear()
+    failing_dns_verifier = TokenInfoVerifier(
+        sync_client=SyncStubRequester(lambda *_: _json_reply(200, {"sub": "u1", "exp": int(_TOKENINFO_NOW + 60)})),
+        dns_resolver=dns_boom,
+        clock=_TokenInfoClock(),
+    )
+    with caplog.at_level(logging.WARNING), pytest.raises(MCPAuthError, match="DNS resolution failed"):
+        failing_dns_verifier.verify_token_sync("mock-oauth-token")
+    assert sum(1 for record in caplog.records if record.levelno == logging.WARNING) == 1
+
+    async def async_dns(_host: str) -> tuple[str, ...]:
+        return ("93.184.216.34",)
+
+    sync_resolver_guard = TokenInfoVerifier(
+        sync_client=SyncStubRequester(lambda *_: _json_reply(200, {"sub": "u1", "exp": int(_TOKENINFO_NOW + 60)})),
+        dns_resolver=async_dns,
+        clock=_TokenInfoClock(),
+    )
+    with pytest.raises(MCPAuthError, match="synchronous"):
+        sync_resolver_guard.verify_token_sync("mock-oauth-token")
+
+
+@pytest.mark.parametrize("mode", ["async", "sync"])
+async def test_tokeninfo_verifier_rejects_oversized_int_exp_with_mcp_auth_error(mode: str) -> None:
+    """Oversized integer exp values raise MCPAuthError instead of leaking OverflowError."""
+    raw_body = f'{{"sub":"u1","exp":{10**400},"aud":"expected-aud","iss":"https://issuer.example"}}'.encode()
+    response = HttpResponse(200, [("Content-Type", "application/json")], raw_body)
+    verifier = TokenInfoVerifier(
+        audience="expected-aud",
+        issuer="https://issuer.example",
+        client=StubRequester(lambda *_: response),
+        sync_client=SyncStubRequester(lambda *_: response),
+        clock=_TokenInfoClock(),
+    )
+    with pytest.raises(MCPAuthError, match="invalid exp"):
+        if mode == "async":
+            await verifier.verify_token("mock-oauth-token")
+        else:
+            verifier.verify_token_sync("mock-oauth-token")
+
+
+@pytest.mark.parametrize(
+    ("expiry_fields", "expected_exp", "expected_type"),
+    [
+        pytest.param({"exp": str(int(_TOKENINFO_NOW + 120))}, int(_TOKENINFO_NOW + 120), int, id="string-integer-exp"),
+        pytest.param({"exp": str(_TOKENINFO_NOW + 0.5)}, _TOKENINFO_NOW + 0.5, float, id="string-subsecond-exp"),
+        pytest.param({"expires_in": 0.5}, _TOKENINFO_NOW + 0.5, float, id="float-subsecond-expires-in"),
+        pytest.param({"expires_in": 120}, int(_TOKENINFO_NOW + 120), int, id="integer-expires-in"),
+    ],
+)
+async def test_tokeninfo_verifier_normalizes_exp_without_truncating_subsecond_values(
+    expiry_fields: dict[str, Any],
+    expected_exp: int | float,
+    expected_type: type[int] | type[float],
+) -> None:
+    """TokenInfoVerifier normalizes integer exp values to int and preserves fractional sub-second timestamps."""
+    verifier = TokenInfoVerifier(
+        client=StubRequester(lambda *_: _json_reply(200, {"sub": "u1", **expiry_fields})),
+        clock=_TokenInfoClock(),
+    )
+    principal = await verifier.verify_token("mock-oauth-token")
+    assert principal.claims["exp"] == expected_exp
+    assert type(principal.claims["exp"]) is expected_type
+
+
+def test_tokeninfo_verifier_initializes_sync_client_flags_once() -> None:
+    """TokenInfoVerifier computes native sync client SSRF flags during __init__."""
+    default_verifier = TokenInfoVerifier()
+    assert default_verifier._uses_native_sync_client is True
+    assert default_verifier._native_public_sync_client is True
+
+    localhost_verifier = TokenInfoVerifier(allow_insecure_localhost=True)
+    assert localhost_verifier._uses_native_sync_client is True
+    assert localhost_verifier._native_public_sync_client is False
+
+    custom_sync = SyncStubRequester(lambda *_: _json_reply(200, {"sub": "u1", "exp": int(_TOKENINFO_NOW + 60)}))
+    custom_verifier = TokenInfoVerifier(sync_client=custom_sync)
+    assert custom_verifier._uses_native_sync_client is False
+    assert custom_verifier._native_public_sync_client is False
+
+    native_sync = SyncHttpClient(follow_redirects=False)
+    try:
+        native_verifier = TokenInfoVerifier(sync_client=native_sync)
+        assert native_verifier._uses_native_sync_client is True
+        assert native_verifier._native_public_sync_client is False
+    finally:
+        native_sync.close()
+
+
+async def test_tokeninfo_verifier_lru_cache_ttl_zero_and_invalidation() -> None:
+    """SHA-256 LRU cache promotes hits, evicts oldest entry, respects ttl_seconds=0, and clears on invalidate."""
+    clock = _TokenInfoClock()
+    calls: list[str] = []
+
+    def handle(_method: str, _url: str, _headers: list[tuple[str, str]], body: bytes) -> HttpResponse:
+        token = parse_qs(body.decode("utf-8"))["access_token"][0]
+        calls.append(token)
+        return _json_reply(200, {"sub": f"sub-{token}", "exp": int(clock.now + 120)})
+
+    verifier = TokenInfoVerifier(
+        ttl_seconds=60.0,
+        max_cache_entries=2,
+        client=StubRequester(handle),
+        clock=clock,
+    )
+    tok_a = "test-opaque-token-placeholder-a"
+    tok_b = "test-opaque-token-placeholder-b"
+    tok_c = "test-opaque-token-placeholder-c"
+
+    await verifier.verify_token(tok_a)
+    await verifier.verify_token(tok_b)
+    await verifier.verify_token(tok_a)
+    await verifier.verify_token(tok_c)
+    assert calls == [tok_a, tok_b, tok_c]
+
+    await verifier.verify_token(tok_a)
+    assert calls == [tok_a, tok_b, tok_c]
+    await verifier.verify_token(tok_b)
+    assert calls == [tok_a, tok_b, tok_c, tok_b]
+
+    verifier.invalidate(tok_b)
+    await verifier.verify_token(tok_b)
+    assert calls == [tok_a, tok_b, tok_c, tok_b, tok_b]
+
+    verifier.invalidate()
+    await verifier.verify_token(tok_c)
+    assert calls == [tok_a, tok_b, tok_c, tok_b, tok_b, tok_c]
+
+    no_cache_calls: list[str] = []
+
+    def no_cache_handle(_method: str, _url: str, _headers: list[tuple[str, str]], body: bytes) -> HttpResponse:
+        token = parse_qs(body.decode("utf-8"))["access_token"][0]
+        no_cache_calls.append(token)
+        return _json_reply(200, {"sub": "no-cache", "exp": int(clock.now + 60)})
+
+    uncached = TokenInfoVerifier(ttl_seconds=0.0, client=StubRequester(no_cache_handle), clock=clock)
+    await uncached.verify_token(tok_a)
+    await uncached.verify_token(tok_a)
+    assert len(no_cache_calls) == 2
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"endpoint": "http://oauth2.googleapis.com/tokeninfo"},
+        {"ttl_seconds": -1.0},
+        {"ttl_seconds": 301.0},
+        {"ttl_seconds": float("nan")},
+        {"ttl_seconds": True},
+        {"max_cache_entries": 0},
+        {"max_cache_entries": True},
+        {"issuer": "   "},
+        {"issuer": "https://issuer.example/\nbad"},
+        {"audience": ""},
+        {"audience": ()},
+        {"required_scopes": ("bad scope",)},
+    ],
+)
+def test_tokeninfo_verifier_rejects_invalid_constructor_params(kwargs: dict[str, Any]) -> None:
+    """Invalid TokenInfoVerifier constructor arguments raise MCPAuthError (subclass of ValueError)."""
+    with pytest.raises(MCPAuthError) as exc_info:
+        TokenInfoVerifier(**kwargs)
+    assert isinstance(exc_info.value, ValueError)
+
+
+def test_tokeninfo_verifier_rejects_redirecting_sync_client() -> None:
+    """TokenInfoVerifier rejects a SyncHttpClient configured to follow redirects."""
+    redirect_sync = SyncHttpClient(follow_redirects=True)
+    try:
+        with pytest.raises(MCPAuthError, match="follow redirects"):
+            TokenInfoVerifier(sync_client=redirect_sync)
+    finally:
+        redirect_sync.close()

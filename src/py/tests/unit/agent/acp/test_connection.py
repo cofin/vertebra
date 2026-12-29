@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from tests.async_helpers import sleep_forever, wait_all_tasks_blocked
 from vertebra.agent.acp.connection import (
     ACPConnection,
     ACPProtocolError,
@@ -88,8 +89,7 @@ async def test_acp_connection_bidirectional_rpc_and_cancellation() -> None:
             return {"nested": nested}
         if method == "slow":
             slow_started.set()
-            await asyncio.sleep(30)
-            return {"never": True}
+            await sleep_forever()
         raise ACPProtocolError(-32601, f"Unknown method {method}")
 
     server = ACPConnection(server_t, on_request=server_request)
@@ -102,6 +102,7 @@ async def test_acp_connection_bidirectional_rpc_and_cancellation() -> None:
         assert roundtrip == {"nested": {"ok": True, "echo": "hello"}}
 
         cancelled_error: ACPProtocolError | None = None
+        slow_done = asyncio.Event()
 
         async def run_slow() -> None:
             nonlocal cancelled_error
@@ -109,13 +110,14 @@ async def test_acp_connection_bidirectional_rpc_and_cancellation() -> None:
                 await client.send_request("slow", {})
             except ACPProtocolError as exc:
                 cancelled_error = exc
+            finally:
+                slow_done.set()
 
         tg.start_soon(run_slow)
         await slow_started.wait()
         assert server.cancel_inbound_request(2) is True
-        while cancelled_error is None:
-            await asyncio.sleep(0.01)
-
+        await slow_done.wait()
+        assert cancelled_error is not None
         assert cancelled_error.code == ACP_REQUEST_CANCELLED
         await client.aclose()
         await server.aclose()
@@ -127,7 +129,7 @@ async def test_acp_connection_fails_pending_outbound_on_eof() -> None:
     client = ACPConnection(client_t)
 
     async def close_peer() -> None:
-        await asyncio.sleep(0.02)
+        await wait_all_tasks_blocked()
         await server_t.aclose()
 
     async with TaskGroup() as tg:
@@ -163,7 +165,7 @@ async def test_acp_connection_cancels_outbound_immediately_and_fires_on_disconne
             tg.start_soon(lambda: server.run(on_disconnect=disconnect_fired.set))
             await client_t.send(encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "needs_permission"}))
             await handler_started.wait()
-            await asyncio.sleep(0.01)
+            await wait_all_tasks_blocked()
             await client_t.aclose()
             await disconnect_fired.wait()
 
@@ -187,12 +189,16 @@ async def test_acp_connection_cancel_outbound_for_scope_isolates_sessions() -> N
 
     conn = ACPConnection(client_t)
     results: dict[str, Any] = {}
+    both_done = asyncio.Event()
 
     async def call_scoped(scope: str) -> None:
         try:
             results[scope] = await conn.send_request("client/op", {"sessionId": scope}, scope_key=scope)
         except ACPProtocolError as exc:
             results[scope] = exc
+        finally:
+            if len(results) == 2:
+                both_done.set()
 
     async with TaskGroup() as tg:
         tg.start_soon(conn.run)
@@ -203,8 +209,7 @@ async def test_acp_connection_cancel_outbound_for_scope_isolates_sessions() -> N
 
         assert conn.cancel_outbound_for_scope("sess-a", reason="cancelled-a") == 1
         await server_t.send(encode_json_bytes({"jsonrpc": "2.0", "id": received_reqs["sess-b"], "result": {"ok": "b"}}))
-        while len(results) < 2:
-            await asyncio.sleep(0.01)
+        await both_done.wait()
 
         await conn.aclose()
         await server_t.aclose()

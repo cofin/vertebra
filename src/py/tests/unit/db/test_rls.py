@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import pytest
 
 from tests._support import settle
+from tests._support.broker import MockBroker
 from tests.unit.db.adapters.postgres._doubles.ports import (
     FakeAsyncPostgresPool,
     FakeDirectClientFactory,
@@ -110,88 +111,6 @@ def test_postgres_sync_rls_predicate_propagates_session_setter_failure() -> None
         assert parameters == ("app.tenant_id", "tenant-1", True)
     finally:
         driver.close()
-
-
-class _MockLeaseGrant:
-    __slots__ = ("_broker", "generation", "slot_index")
-
-    def __init__(self, broker: "_MockBroker | None" = None, slot_index: int = 0, generation: int = 1) -> None:
-        self._broker = broker
-        self.slot_index = slot_index
-        self.generation = generation
-
-    def release(self) -> None:
-        if self._broker is not None:
-            self._broker.release(self.slot_index, self.generation)
-
-
-class _MockStatementEntry:
-    __slots__ = ("compiled_sql", "param_count", "param_plan")
-
-    def __init__(self, param_count: int, compiled_sql: bytes, param_plan: bytes) -> None:
-        self.param_count = param_count
-        self.compiled_sql = compiled_sql
-        self.param_plan = param_plan
-
-
-class _MockStatementCache:
-    def __init__(self) -> None:
-        self.entries: dict[tuple[int, bytes], _MockStatementEntry] = {}
-        self.hits: int = 0
-        self.misses: int = 0
-
-    def lookup(self, dialect_tag: int, raw_sql: object) -> _MockStatementEntry | None:
-        if not isinstance(raw_sql, bytes):
-            msg = "raw_sql must be bytes"
-            raise TypeError(msg)
-        key = (dialect_tag, raw_sql)
-        if key in self.entries:
-            self.hits += 1
-            return self.entries[key]
-        self.misses += 1
-        return None
-
-    def insert(
-        self,
-        dialect_tag: int,
-        raw_sql: object,
-        param_count: int,
-        compiled_sql: bytes,
-        param_plan: bytes,
-    ) -> bool:
-        if not isinstance(raw_sql, bytes):
-            msg = "raw_sql must be bytes"
-            raise TypeError(msg)
-        self.entries[(dialect_tag, raw_sql)] = _MockStatementEntry(param_count, compiled_sql, param_plan)
-        return True
-
-
-class _MockBroker:
-    def __init__(self) -> None:
-        self.acquired: int = 0
-        self.released: int = 0
-        self._statement_cache = _MockStatementCache()
-
-    def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> _MockLeaseGrant:
-        _ = (bind_key, worker_id)
-        self.acquired += 1
-        return _MockLeaseGrant(self, slot_index=0, generation=self.acquired)
-
-    def release(self, slot_index: int, generation: int) -> bool:
-        _ = (slot_index, generation)
-        self.released += 1
-        return True
-
-    def quarantine(self, lease: Any, /) -> None:
-        _ = lease
-
-    def statement_cache(self) -> _MockStatementCache:
-        return self._statement_cache
 
 
 class _OracleSessionPort:
@@ -300,7 +219,7 @@ async def test_postgresql_tenant_session_prepares_numeric_binds(
         PostgreSQLConfig(dsn="postgresql://localhost:5432/app"),
         pool=pool_cls(cluster),
     )
-    config = config_cls(native.config, broker=_MockBroker(), share_pool=False)
+    config = config_cls(native.config, broker=MockBroker(), share_pool=False)
     adapter = adapter_cls(native, statement_config=config.statement_config if config_defaults else None)
     try:
         result = await settle(

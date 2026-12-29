@@ -404,11 +404,11 @@ _GRPC_ROUTES_APP_MODULE = textwrap.dedent(
             _ACTIVE[0] += 1
         try:
             if message.value == "hold-before-first":
-                await asyncio.sleep(60)
+                await asyncio.Event().wait()
             for index in range(3):
                 yield StringValue(value=f"{message.value}-{index}").SerializeToString()
             if message.value == "hold":
-                await asyncio.sleep(60)
+                await asyncio.Event().wait()
         finally:
             with _ACTIVE_LOCK:
                 _ACTIVE[0] -= 1

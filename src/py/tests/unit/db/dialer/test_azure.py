@@ -266,7 +266,11 @@ async def test_azure_entra_dialer_short_ttl_caching_and_retry_behavior(
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _EntraHandler)
     port = server.server_address[1]
-    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     srv_thread.start()
     try:
         provider = AzureEntraTokenProvider(
@@ -330,7 +334,11 @@ def test_azure_entra_dialer_client_errors_fail_fast(status_code: int) -> None:
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _FailHandler)
     port = server.server_address[1]
-    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     srv_thread.start()
     try:
         dialer = SyncAzureEntraDialer(
