@@ -989,7 +989,7 @@ pub fn drive_wsgi_batch(
 mod tests {
     use super::*;
     use crate::asgi::ERROR_500_BODY;
-    use crate::synthetic::SyntheticRequest;
+    use crate::request::SyntheticRequest;
     use crate::transport::lock_test_bridge;
     use crate::wsgi::pool::{WsgiExecutionMode, WsgiExecutor, WsgiPoolConfig};
     use std::ffi::CString;

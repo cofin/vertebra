@@ -1701,6 +1701,57 @@ def make_valid_items():
     }
 
     #[test]
+    fn drive_native_batch_accepts_generator_without_len() {
+        let guard = crate::transport::lock_test_bridge();
+        let bridge = guard.bridge;
+        let captured: Arc<std::sync::Mutex<Vec<vertebra_core::bridge::BridgeResponse>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_buf = Arc::clone(&captured);
+        bridge.set_response_sink(Arc::new(move |resp| {
+            sink_buf.lock().unwrap().push(resp);
+        }));
+
+        Python::attach(|py| {
+            crate::ensure_embedded_vertebra_module(py);
+            let helper = PyModule::from_code(
+                py,
+                c_str!(
+                    r#"
+async def ret_val(x):
+    return x
+
+def make_generator():
+    return ((700 + i, ret_val(f"v{i}")) for i in range(3))
+"#
+                ),
+                c_str!("test_drive_native_gen.py"),
+                c_str!("test_drive_native_gen"),
+            )
+            .expect("compile generator helper");
+
+            let items = helper.getattr("make_generator").unwrap().call0().unwrap();
+            let completed = super::super::batch::drive_native_batch(py, &items, None, false)
+                .expect("generator batch");
+            assert_eq!(completed, 3);
+
+            let sent = captured.lock().unwrap();
+            assert_eq!(sent.len(), 3);
+            assert_eq!(
+                (sent[0].request_id, sent[0].status, sent[0].body.as_ref()),
+                (700, 200, b"v0".as_slice())
+            );
+            assert_eq!(
+                (sent[1].request_id, sent[1].status, sent[1].body.as_ref()),
+                (701, 200, b"v1".as_slice())
+            );
+            assert_eq!(
+                (sent[2].request_id, sent[2].status, sent[2].body.as_ref()),
+                (702, 200, b"v2".as_slice())
+            );
+        });
+    }
+
+    #[test]
     fn protocol_finalizer_into_stream_done_preserves_request_context_and_logs() {
         Python::attach(|py| {
             crate::ensure_embedded_vertebra_module(py);

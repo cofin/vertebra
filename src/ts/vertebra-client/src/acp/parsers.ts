@@ -1,5 +1,9 @@
-import { extractJsonRpcErrorObject, rpcObject } from "../agent/json";
+import { extractJsonRpcErrorObject } from "../agent/json";
+import { forwardAbort } from "../internal/abort";
+import { isPlainObject } from "../internal/http";
+import { normalizeOrigin, resolveCurrentLocationOrigin } from "../internal/url";
 import {
+  ACP_REQUEST_CANCELLED,
   type ACPAgentCapabilities,
   type ACPAuthMethod,
   type ACPAvailableCommand,
@@ -25,6 +29,7 @@ import {
   type ACPToolCallLocation,
   type ACPUsage,
   JSONRPC_INTERNAL_ERROR,
+  type PendingRequest,
   type RequestId,
 } from "./types";
 
@@ -159,32 +164,171 @@ function parseTargetSocketUrl(rawUrl: string): URL {
   return parsed;
 }
 
-function normalizeHttpOrigin(origin: string): string {
-  const parsed = new URL(origin);
-  if (parsed.protocol === "ws:") {
-    return `http://${parsed.host}`;
-  }
-  if (parsed.protocol === "wss:") {
-    return `https://${parsed.host}`;
-  }
-  if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.host) {
-    return `${parsed.protocol}//${parsed.host}`;
-  }
-  throw new TypeError(`Invalid origin: ${origin}`);
+export function toAcpError(error: unknown, code: number = JSONRPC_INTERNAL_ERROR): ACPClientError {
+  return error instanceof ACPClientError
+    ? error
+    : new ACPClientError(error instanceof Error ? error.message : String(error), { code });
 }
 
-function resolveCurrentLocationOrigin(): string | null {
-  const loc = globalThis.location;
+export function startAbortScope(
+  timeoutMs: number,
+  options?: {
+    readonly signal?: AbortSignal;
+    readonly onTimeout?: () => void;
+    readonly onAbort?: () => void;
+  },
+): { readonly signal: AbortSignal; readonly abort: () => void; readonly cleanup: () => void } {
+  const controller = new AbortController();
+  let timedOut = false;
+  let cleaned = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onLocalAbort = (): void => {
+    if (!cleaned && !timedOut) {
+      options?.onAbort?.();
+    }
+  };
+  if (options?.onAbort) {
+    controller.signal.addEventListener("abort", onLocalAbort, { once: true });
+  }
+  const detachExternal = options?.signal ? forwardAbort(options.signal, controller) : undefined;
+  if (!cleaned && !controller.signal.aborted) {
+    timer = setTimeout(() => {
+      if (cleaned) return;
+      timedOut = true;
+      controller.abort();
+      options?.onTimeout?.();
+    }, timeoutMs);
+  }
+  return {
+    signal: controller.signal,
+    abort: () => controller.abort(),
+    cleanup: () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      detachExternal?.();
+      if (options?.onAbort) {
+        controller.signal.removeEventListener("abort", onLocalAbort);
+      }
+    },
+  };
+}
+
+export function registerPendingRequest(
+  method: string,
+  timeoutMs: number,
+  setPending: (entry: PendingRequest) => void,
+  takePending: () => PendingRequest | undefined,
+  dispatch: (signal: AbortSignal) => void,
+  options: { readonly signal?: AbortSignal; readonly onAbortNotify?: () => void } = {},
+): Promise<unknown> {
+  return new Promise<unknown>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      options.onAbortNotify?.();
+      reject(new ACPClientError(`ACP request "${method}" aborted`, { code: ACP_REQUEST_CANCELLED }));
+      return;
+    }
+    const scope = startAbortScope(timeoutMs, {
+      signal: options.signal,
+      onTimeout: () => {
+        takePending();
+        reject(new ACPClientError(`ACP request "${method}" timed out`, { code: ACP_REQUEST_CANCELLED }));
+      },
+      onAbort: () => {
+        takePending();
+        options.onAbortNotify?.();
+        reject(new ACPClientError(`ACP request "${method}" aborted`, { code: ACP_REQUEST_CANCELLED }));
+      },
+    });
+
+    setPending({
+      resolve,
+      reject,
+      cleanupAbort: scope.cleanup,
+      abort: scope.abort,
+    });
+
+    try {
+      dispatch(scope.signal);
+    } catch (error) {
+      takePending();
+      reject(toAcpError(error, ACP_REQUEST_CANCELLED));
+    }
+  });
+}
+
+export function settlePendingFrame(pending: PendingRequest | undefined, frame: Record<string, unknown>): void {
+  if (!pending) return;
+  if ("error" in frame && frame.error !== null && frame.error !== undefined) {
+    pending.reject(extractRpcError(frame.error));
+  } else {
+    pending.resolve(frame.result);
+  }
+}
+
+const PROTOCOL_REWRITES: Record<"http" | "ws", ReadonlyArray<readonly [string, string]>> = {
+  http: [
+    ["ws://", "http://"],
+    ["wss://", "https://"],
+  ],
+  ws: [
+    ["http://", "ws://"],
+    ["https://", "wss://"],
+  ],
+};
+
+const WS_PROTOCOL_MAP: Record<string, string> = { "http:": "ws:", "https:": "wss:" };
+
+export function rewriteUrlProtocol(rawUrl: string, target: "http" | "ws", relativeSlashOnly = false): string {
+  const trimmed = relativeSlashOnly ? rawUrl.trim() : rawUrl;
+  const fallback = relativeSlashOnly ? rawUrl : trimmed;
+  const lower = trimmed.toLowerCase();
+  for (const [from, to] of PROTOCOL_REWRITES[target]) {
+    if (lower.startsWith(from)) {
+      return `${to}${trimmed.slice(from.length)}`;
+    }
+  }
+  const base = globalThis.location?.href;
+  if (!base || (relativeSlashOnly && !trimmed.startsWith("/"))) {
+    return fallback;
+  }
+  try {
+    const resolved = new URL(trimmed, base);
+    if (target === "ws") {
+      resolved.protocol = WS_PROTOCOL_MAP[resolved.protocol] ?? resolved.protocol;
+    }
+    return resolved.toString();
+  } catch {
+    return fallback;
+  }
+}
+
+function normalizeHttpOrigin(origin: string): string {
+  const normalized = normalizeOrigin(origin, { allowPath: true, allowWebSocket: true, allowCredentials: true });
+  if (normalized === null) {
+    throw new TypeError(`Invalid origin: ${origin}`);
+  }
+  return normalized;
+}
+
+function resolveAcpLocationOrigin(): string | null {
+  const loc = typeof globalThis.location === "object" ? globalThis.location : null;
   if (!loc) {
     return null;
   }
-  if (typeof loc.origin === "string" && loc.origin !== "" && loc.origin !== "null") {
-    return normalizeHttpOrigin(loc.origin);
+  const hasOrigin = typeof loc.origin === "string" && loc.origin !== "" && loc.origin !== "null";
+  const hasHref = typeof loc.href === "string" && loc.href !== "";
+  if (!hasOrigin && !hasHref) {
+    throw new TypeError("ACP connectToken requires a valid same-origin location or explicit allowedOrigins");
   }
-  if (typeof loc.href === "string" && loc.href !== "") {
-    return normalizeHttpOrigin(loc.href);
+  const resolved = resolveCurrentLocationOrigin({ allowPath: true, allowWebSocket: true, allowCredentials: true });
+  if (resolved === null) {
+    throw new TypeError(`Invalid origin: ${hasOrigin ? loc.origin : loc.href}`);
   }
-  throw new TypeError("ACP connectToken requires a valid same-origin location or explicit allowedOrigins");
+  return resolved;
 }
 
 export function validateConnectTokenTarget(
@@ -209,7 +353,7 @@ export function validateConnectTokenTarget(
       throw new TypeError(`ACP connectToken origin "${targetOrigin}" is not allowed`);
     }
   } else {
-    const sameOrigin = resolveCurrentLocationOrigin();
+    const sameOrigin = resolveAcpLocationOrigin();
     if (sameOrigin !== null && targetOrigin !== sameOrigin) {
       throw new TypeError(`ACP connectToken origin "${targetOrigin}" does not match same-origin "${sameOrigin}"`);
     }
@@ -234,7 +378,7 @@ export function decodeSocketPayload(data: unknown): string | null {
 }
 
 export function parseImplementationInfo(raw: unknown): ACPImplementationInfo | undefined {
-  if (!rpcObject(raw) || typeof raw.name !== "string") {
+  if (!isPlainObject(raw) || typeof raw.name !== "string") {
     return undefined;
   }
   return {
@@ -245,33 +389,33 @@ export function parseImplementationInfo(raw: unknown): ACPImplementationInfo | u
 }
 
 export function parseAgentCapabilities(raw: unknown): ACPAgentCapabilities {
-  if (!rpcObject(raw)) {
+  if (!isPlainObject(raw)) {
     return {};
   }
   const caps: ACPAgentCapabilities = {};
   if (typeof raw.loadSession === "boolean") {
     caps.loadSession = raw.loadSession;
   }
-  if (rpcObject(raw.promptCapabilities)) {
+  if (isPlainObject(raw.promptCapabilities)) {
     caps.promptCapabilities = {
       image: optionalBool(raw.promptCapabilities.image),
       audio: optionalBool(raw.promptCapabilities.audio),
       embeddedContext: optionalBool(raw.promptCapabilities.embeddedContext),
     };
   }
-  if (rpcObject(raw.mcpCapabilities)) {
+  if (isPlainObject(raw.mcpCapabilities)) {
     caps.mcpCapabilities = {
       http: optionalBool(raw.mcpCapabilities.http),
       sse: optionalBool(raw.mcpCapabilities.sse),
       stdio: optionalBool(raw.mcpCapabilities.stdio),
     };
   }
-  if (rpcObject(raw.sessionCapabilities)) {
+  if (isPlainObject(raw.sessionCapabilities)) {
     caps.sessionCapabilities = {
-      list: rpcObject(raw.sessionCapabilities.list) ? raw.sessionCapabilities.list : null,
-      fork: rpcObject(raw.sessionCapabilities.fork) ? raw.sessionCapabilities.fork : null,
-      resume: rpcObject(raw.sessionCapabilities.resume) ? raw.sessionCapabilities.resume : null,
-      close: rpcObject(raw.sessionCapabilities.close) ? raw.sessionCapabilities.close : null,
+      list: isPlainObject(raw.sessionCapabilities.list) ? raw.sessionCapabilities.list : null,
+      fork: isPlainObject(raw.sessionCapabilities.fork) ? raw.sessionCapabilities.fork : null,
+      resume: isPlainObject(raw.sessionCapabilities.resume) ? raw.sessionCapabilities.resume : null,
+      close: isPlainObject(raw.sessionCapabilities.close) ? raw.sessionCapabilities.close : null,
     };
   }
   return caps;
@@ -283,7 +427,7 @@ export function parseAuthMethods(raw: unknown): ACPAuthMethod[] | undefined {
   }
   const methods: ACPAuthMethod[] = [];
   for (const item of raw) {
-    if (rpcObject(item) && typeof item.id === "string" && typeof item.name === "string") {
+    if (isPlainObject(item) && typeof item.id === "string" && typeof item.name === "string") {
       methods.push({
         id: item.id,
         name: item.name,
@@ -301,7 +445,7 @@ export function parseConfigOptions(raw: unknown): ACPConfigOption[] | undefined 
   const options: ACPConfigOption[] = [];
   for (const item of raw) {
     if (
-      !rpcObject(item) ||
+      !isPlainObject(item) ||
       typeof item.id !== "string" ||
       typeof item.name !== "string" ||
       item.type !== "select" ||
@@ -312,7 +456,7 @@ export function parseConfigOptions(raw: unknown): ACPConfigOption[] | undefined 
     const values: ACPConfigOptionValue[] = [];
     if (Array.isArray(item.options)) {
       for (const opt of item.options) {
-        if (rpcObject(opt) && typeof opt.value === "string" && typeof opt.name === "string") {
+        if (isPlainObject(opt) && typeof opt.value === "string" && typeof opt.name === "string") {
           values.push({
             value: opt.value,
             name: opt.name,
@@ -335,12 +479,12 @@ export function parseConfigOptions(raw: unknown): ACPConfigOption[] | undefined 
 }
 
 export function parseSessionModes(raw: unknown): ACPSessionModesState | undefined {
-  if (!rpcObject(raw) || typeof raw.currentModeId !== "string" || !Array.isArray(raw.availableModes)) {
+  if (!isPlainObject(raw) || typeof raw.currentModeId !== "string" || !Array.isArray(raw.availableModes)) {
     return undefined;
   }
   const availableModes: ACPSessionMode[] = [];
   for (const item of raw.availableModes) {
-    if (rpcObject(item) && typeof item.id === "string" && typeof item.name === "string") {
+    if (isPlainObject(item) && typeof item.id === "string" && typeof item.name === "string") {
       availableModes.push({
         id: item.id,
         name: item.name,
@@ -352,7 +496,7 @@ export function parseSessionModes(raw: unknown): ACPSessionModesState | undefine
 }
 
 function parseContentBlock(raw: unknown): ACPContentBlock | null {
-  if (!rpcObject(raw) || !isContentBlockType(raw.type)) {
+  if (!isPlainObject(raw) || !isContentBlockType(raw.type)) {
     return null;
   }
   return {
@@ -364,7 +508,7 @@ function parseContentBlock(raw: unknown): ACPContentBlock | null {
     name: optionalNullableString(raw.name),
     title: optionalNullableString(raw.title),
     description: optionalNullableString(raw.description),
-    resource: rpcObject(raw.resource) ? raw.resource : undefined,
+    resource: isPlainObject(raw.resource) ? raw.resource : undefined,
   };
 }
 
@@ -374,7 +518,7 @@ function parseToolCallContents(raw: unknown): ACPToolCallContent[] | null {
   }
   const items: ACPToolCallContent[] = [];
   for (const entry of raw) {
-    if (!rpcObject(entry) || !isToolCallContentType(entry.type)) {
+    if (!isPlainObject(entry) || !isToolCallContentType(entry.type)) {
       continue;
     }
     items.push({
@@ -395,7 +539,7 @@ function parsePlanEntries(raw: unknown): ACPPlanEntry[] | undefined {
   }
   const entries: ACPPlanEntry[] = [];
   for (const item of raw) {
-    if (!rpcObject(item) || typeof item.content !== "string") {
+    if (!isPlainObject(item) || typeof item.content !== "string") {
       continue;
     }
     entries.push({
@@ -413,7 +557,7 @@ function parseLocations(raw: unknown): ACPToolCallLocation[] | undefined {
   }
   const locations: ACPToolCallLocation[] = [];
   for (const item of raw) {
-    if (!rpcObject(item) || typeof item.path !== "string") {
+    if (!isPlainObject(item) || typeof item.path !== "string") {
       continue;
     }
     const line = optionalInt(item.line);
@@ -428,7 +572,7 @@ function parseAvailableCommands(raw: unknown): ACPAvailableCommand[] | undefined
   }
   const commands: ACPAvailableCommand[] = [];
   for (const item of raw) {
-    if (!rpcObject(item) || typeof item.name !== "string" || typeof item.description !== "string") {
+    if (!isPlainObject(item) || typeof item.name !== "string" || typeof item.description !== "string") {
       continue;
     }
     commands.push({
@@ -441,7 +585,7 @@ function parseAvailableCommands(raw: unknown): ACPAvailableCommand[] | undefined
 }
 
 export function parseSessionUpdate(raw: unknown): ACPSessionUpdate | null {
-  if (!rpcObject(raw) || !isSessionUpdateKind(raw.sessionUpdate)) {
+  if (!isPlainObject(raw) || !isSessionUpdateKind(raw.sessionUpdate)) {
     return null;
   }
   const update: ACPSessionUpdate = { sessionUpdate: raw.sessionUpdate };
@@ -452,7 +596,7 @@ export function parseSessionUpdate(raw: unknown): ACPSessionUpdate | null {
   if (raw.title !== undefined) update.title = optionalNullableString(raw.title);
   if (raw.kind !== undefined) update.kind = optionalNullableString(raw.kind);
   if (isToolCallStatus(raw.status) || raw.status === null) update.status = raw.status;
-  if (rpcObject(raw.rawInput) || raw.rawInput === null) update.rawInput = raw.rawInput;
+  if (isPlainObject(raw.rawInput) || raw.rawInput === null) update.rawInput = raw.rawInput;
   if ("rawOutput" in raw) update.rawOutput = raw.rawOutput;
   if (raw.locations !== undefined) update.locations = parseLocations(raw.locations) ?? null;
   if (raw.entries !== undefined) update.entries = parsePlanEntries(raw.entries) ?? null;
@@ -466,7 +610,7 @@ export function parseSessionUpdate(raw: unknown): ACPSessionUpdate | null {
 }
 
 export function parseUsage(raw: unknown): ACPUsage | undefined {
-  if (!rpcObject(raw)) {
+  if (!isPlainObject(raw)) {
     return undefined;
   }
   return {
@@ -483,13 +627,13 @@ export function parsePermissionRequest(params: Record<string, unknown>): ACPPerm
   if (typeof params.sessionId !== "string" || !params.sessionId) {
     return null;
   }
-  if (!rpcObject(params.toolCall) || !Array.isArray(params.options)) {
+  if (!isPlainObject(params.toolCall) || !Array.isArray(params.options)) {
     return null;
   }
   const options: ACPPermissionOption[] = [];
   for (const item of params.options) {
     if (
-      !rpcObject(item) ||
+      !isPlainObject(item) ||
       typeof item.optionId !== "string" ||
       typeof item.name !== "string" ||
       !isPermissionOptionKind(item.kind)
@@ -510,7 +654,7 @@ export function parsePermissionRequest(params: Record<string, unknown>): ACPPerm
 }
 
 export function normalizePermissionOutcome(raw: unknown): ACPPermissionOutcome {
-  if (!rpcObject(raw)) {
+  if (!isPlainObject(raw)) {
     return { outcome: "cancelled" };
   }
   if (raw.outcome === "selected" && typeof raw.optionId === "string" && raw.optionId.length > 0) {
@@ -552,7 +696,7 @@ export function extractRpcError(rawError: unknown): ACPClientError {
   if (parsed) {
     return new ACPClientError(parsed.message || "ACP error", { code: parsed.code, data: parsed.data });
   }
-  if (!rpcObject(rawError)) {
+  if (!isPlainObject(rawError)) {
     return new ACPClientError(String(rawError), { code: JSONRPC_INTERNAL_ERROR });
   }
   return new ACPClientError(optionalString(rawError.message) || "ACP error", {

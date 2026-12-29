@@ -15,8 +15,8 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_broker::next_shm_name;
 use vertebra_db::wire_encode::{
-    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
-    validate_json, write_json_cell,
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_wire_result,
+    extract_raw_json_value, validate_json, write_json_cell,
 };
 
 use super::worker::{normalize_transaction_priority, validate_sessionless_txid};
@@ -243,34 +243,26 @@ fn extract_oracle_raw_json_value(
     columns_len: usize,
     rows: &[Vec<OracleCellValue>],
 ) -> Result<Option<Vec<u8>>, String> {
-    if rows.is_empty() {
-        return Ok(None);
-    }
-    if columns_len != 1 || rows.len() > 1 {
-        return Err("Expected one column and at most one row for a JSON value".to_owned());
-    }
-    let Some(cell) = rows[0].first() else {
-        return Err("Expected one JSON column".to_owned());
-    };
-    let data = match cell {
-        OracleCellValue::Str(s) => {
-            validate_json(s.as_bytes())?;
-            s.as_bytes().to_vec()
-        }
-        OracleCellValue::Oson(oson_bytes) => {
-            if oson_bytes.len() < 8 || oson_bytes[3] != 0x01 {
-                return Err("Invalid or unsupported Oracle OSON header version".to_owned());
+    extract_raw_json_value(
+        columns_len,
+        rows,
+        |row| row.first(),
+        |cell| match cell {
+            OracleCellValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        },
+        |cell, out| match cell {
+            OracleCellValue::Oson(oson_bytes) => {
+                if oson_bytes.len() < 8 || oson_bytes[3] != 0x01 {
+                    return Err("Invalid or unsupported Oracle OSON header version".to_owned());
+                }
+                let json_slice = decode_oson_payload(oson_bytes)?;
+                out.extend_from_slice(validate_json(json_slice)?);
+                Ok(())
             }
-            let json_slice = decode_oson_payload(oson_bytes)?;
-            validate_json(json_slice)?.to_vec()
-        }
-        other => {
-            let mut out = Vec::new();
-            emit_oracle_cell(other, |c| write_json_cell(&mut out, c))?;
-            out
-        }
-    };
-    Ok(Some(data))
+            other => emit_oracle_cell(other, |c| write_json_cell(out, c)),
+        },
+    )
 }
 
 pub(crate) fn encode_oracle_wire_reply(
@@ -300,48 +292,20 @@ pub(crate) fn encode_oracle_wire_reply(
                 columns,
                 rows: &outcome.rows,
             };
-            let (format, payload) = match query {
-                WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
-                WireQuery::JsonValue => (
-                    WireOutputFormat::JsonBytes,
-                    extract_oracle_raw_json_value(outcome.columns.len(), &outcome.rows),
-                ),
-            };
-            WireResult {
-                payload,
-                format,
-                row_count,
-            }
+            encode_wire_result(&encoder, row_count, query, || {
+                extract_oracle_raw_json_value(outcome.columns.len(), &outcome.rows)
+            })
         }
-        WorkerReply::RowCount(n) => {
+        other => {
+            let row_count = match other {
+                WorkerReply::RowCount(n) => n as u64,
+                _ => 0,
+            };
             let empty = OracleRowsWireEncoder {
                 columns: Vec::new(),
                 rows: &[],
             };
-            let (format, payload) = match query {
-                WireQuery::Rows(format) => (format, encode_rows(&empty, format).map(Some)),
-                WireQuery::JsonValue => (WireOutputFormat::JsonBytes, Ok(None)),
-            };
-            WireResult {
-                payload,
-                format,
-                row_count: n as u64,
-            }
-        }
-        _ => {
-            let empty = OracleRowsWireEncoder {
-                columns: Vec::new(),
-                rows: &[],
-            };
-            let (format, payload) = match query {
-                WireQuery::Rows(format) => (format, encode_rows(&empty, format).map(Some)),
-                WireQuery::JsonValue => (WireOutputFormat::JsonBytes, Ok(None)),
-            };
-            WireResult {
-                payload,
-                format,
-                row_count: 0,
-            }
+            encode_wire_result(&empty, row_count, query, || Ok(None))
         }
     }
 }

@@ -8,17 +8,13 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from tools.benchmarks.apps._data_backend import (
-    AsyncDbResponse,
+    BenchHttpResponse,
     DataBackend,
     assert_free_threaded_runtime,
-    encode_json_hello,
+    dispatch_http_async,
     get_default_backend,
-    parse_async_db_params,
-    parse_query_count,
-    render_fortunes_html,
 )
 from vertebra.framework.app import Vertebra
-from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = (
     "ASGIReceive",
@@ -34,35 +30,27 @@ ASGIScope = dict[str, Any]
 ASGIReceive = Callable[[], Awaitable[dict[str, Any]]]
 ASGISend = Callable[[dict[str, Any]], Awaitable[None]]
 
-_JSON_CONTENT_TYPE = b"application/json"
-_TEXT_CONTENT_TYPE = b"text/plain"
-_HTML_CONTENT_TYPE = b"text/html; charset=utf-8"
-_BINARY_CONTENT_TYPE = b"application/octet-stream"
-_OBJECT_PREFIX = "/object/"
-
 
 async def _send_response(
     send: ASGISend,
-    status: int,
-    content_type: bytes,
-    body: bytes,
+    response: BenchHttpResponse,
     server_header: bytes | None = None,
 ) -> None:
     """Send a complete ASGI HTTP response."""
     headers: list[list[bytes]] = [
-        [b"content-type", content_type],
-        [b"content-length", str(len(body)).encode("ascii")],
+        [b"content-type", response.media_type.encode("latin-1")],
+        [b"content-length", str(len(response.body)).encode("ascii")],
     ]
     if server_header:
         headers.append([b"server", server_header])
     await send(
         {
             "type": "http.response.start",
-            "status": status,
+            "status": response.status,
             "headers": headers,
         }
     )
-    await send({"type": "http.response.body", "body": body})
+    await send({"type": "http.response.body", "body": response.body})
 
 
 async def _receive_body(receive: ASGIReceive) -> bytes:
@@ -119,85 +107,14 @@ def create_asgi_data_app(
         if scope_type != "http":
             return
 
-        path = str(scope.get("path", "/"))
-        method = str(scope.get("method", "GET")).upper()
-        raw_qs = scope.get("query_string", b"")
-
-        if path == "/json":
-            await _send_response(send, 200, _JSON_CONTENT_TYPE, encode_json_hello(), server_header)
-            return
-
-        if path == "/plaintext":
-            await _send_response(send, 200, _TEXT_CONTENT_TYPE, b"Hello, World!", server_header)
-            return
-
-        if path == "/db":
-            row = await resolved_backend.get_world()
-            await _send_response(send, 200, _JSON_CONTENT_TYPE, encode_json_bytes(row), server_header)
-            return
-
-        if path == "/queries":
-            count = parse_query_count(raw_qs, "queries")
-            rows = await resolved_backend.get_worlds(count)
-            await _send_response(send, 200, _JSON_CONTENT_TYPE, encode_json_bytes(rows), server_header)
-            return
-
-        if path == "/updates":
-            count = parse_query_count(raw_qs, "queries")
-            rows = await resolved_backend.update_worlds(count)
-            await _send_response(send, 200, _JSON_CONTENT_TYPE, encode_json_bytes(rows), server_header)
-            return
-
-        if path == "/cached-queries":
-            count = parse_query_count(raw_qs, "count")
-            rows = await resolved_backend.get_cached_worlds(count)
-            await _send_response(send, 200, _JSON_CONTENT_TYPE, encode_json_bytes(rows), server_header)
-            return
-
-        if path == "/fortunes":
-            fortunes = await resolved_backend.get_fortunes()
-            await _send_response(send, 200, _HTML_CONTENT_TYPE, render_fortunes_html(fortunes), server_header)
-            return
-
-        if path == "/async-db":
-            min_price, max_price, limit = parse_async_db_params(raw_qs)
-            items = await resolved_backend.query_items(min_price, max_price, limit)
-            await _send_response(
-                send,
-                200,
-                _JSON_CONTENT_TYPE,
-                encode_json_bytes(AsyncDbResponse(items=items, count=len(items))),
-                server_header,
-            )
-            return
-
-        if path == "/health":
-            await _send_response(send, 200, _TEXT_CONTENT_TYPE, b"ok", server_header)
-            return
-
-        if path.startswith(_OBJECT_PREFIX):
-            key = path.removeprefix(_OBJECT_PREFIX)
-            if not key:
-                await _send_response(send, 404, _TEXT_CONTENT_TYPE, b"Not Found", server_header)
-                return
-            if method == "GET":
-                payload = await resolved_backend.get_object(key)
-                if payload is None:
-                    await _send_response(send, 404, _TEXT_CONTENT_TYPE, b"Not Found", server_header)
-                    return
-                await _send_response(send, 200, _BINARY_CONTENT_TYPE, payload, server_header)
-                return
-            if method == "PUT":
-                body = await _receive_body(receive)
-                size = await resolved_backend.put_object(key, body)
-                await _send_response(
-                    send, 200, _JSON_CONTENT_TYPE, encode_json_bytes({"key": key, "size": size}), server_header
-                )
-                return
-            await _send_response(send, 405, _TEXT_CONTENT_TYPE, b"Method Not Allowed", server_header)
-            return
-
-        await _send_response(send, 404, _TEXT_CONTENT_TYPE, b"Not Found", server_header)
+        response = await dispatch_http_async(
+            resolved_backend,
+            str(scope.get("path", "/")),
+            str(scope.get("method", "GET")),
+            scope.get("query_string", b""),
+            lambda: _receive_body(receive),
+        )
+        await _send_response(send, response, server_header)
 
     return _asgi_data_app
 

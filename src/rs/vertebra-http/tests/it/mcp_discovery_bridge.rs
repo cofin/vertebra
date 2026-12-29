@@ -21,7 +21,7 @@ use vertebra_http::discovery::{
     DiscoveryDocument, DiscoveryOutcome, DiscoveryResponse, WellKnownDiscoveryCache,
     is_excluded_from_spa_fallback, is_excluded_from_spa_fallback_custom,
 };
-use vertebra_http::mcp_bridge::extract_mcp_observability_headers;
+use vertebra_http::response::extract_mcp_observability_headers;
 
 fn document(path: &str, body: &'static [u8], headers: &[(&str, &str)]) -> DiscoveryDocument {
     DiscoveryDocument {

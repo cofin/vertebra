@@ -15,7 +15,6 @@ import type { ACPUpdateHandler } from "../acp/types";
 import { HttpClient } from "../client/client";
 import type { ClientCallOptions, ClientConfig } from "../client/types";
 import { forwardAbort } from "../internal/abort";
-import { toError } from "../internal/async_runner";
 import { pickCallOptions } from "../internal/call_options";
 import {
   type CacheEntry,
@@ -25,6 +24,7 @@ import {
   type QueryCacheOptions,
   type QueryFilter,
 } from "../internal/query_cache";
+import { createMutationController, type MutationController } from "../internal/query_controller";
 import { dehydrate, hydrate } from "../internal/query_transfer";
 import { bindACP, bindLiveState, bindSse, bindSubscription, type RealtimeDisposer } from "../internal/realtime_binding";
 import type { LiveStateClient } from "../live/index";
@@ -292,7 +292,6 @@ export function useMutation<TInput = unknown, TOutput = unknown>(
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const mountedRef = useRef(true);
-  const mutationSeqRef = useRef(0);
   const optionsRef = useRef(options);
 
   useEffect(() => {
@@ -306,51 +305,67 @@ export function useMutation<TInput = unknown, TOutput = unknown>(
     optionsRef.current = options;
   });
 
-  const reset = useCallback(() => {
-    mutationSeqRef.current += 1;
-    if (mountedRef.current) {
-      setData(null);
-      setError(null);
-      setLoading(false);
-    }
-  }, []);
-
-  const mutate = useCallback(
-    async (input?: TInput): Promise<TOutput> => {
-      const seq = ++mutationSeqRef.current;
-      const opts = optionsRef.current;
-      const callOptions = pickCallOptions(opts);
-
-      if (mountedRef.current) {
-        setLoading(true);
-        setError(null);
-      }
-      try {
-        const result = await client.call<TInput, TOutput>(method, path, input, callOptions);
-        if (opts?.invalidatePattern !== false) {
-          cache.invalidate(opts?.invalidatePattern);
-        }
-        if (mountedRef.current && seq === mutationSeqRef.current) {
+  const controller = useMemo(() => {
+    const isActive = (): boolean => mountedRef.current && activeControllerRef.current === created;
+    const created: MutationController<TInput, TOutput> = createMutationController<TInput, TOutput>({
+      client,
+      method,
+      path,
+      options: {},
+      getOptions: () => {
+        const opts = optionsRef.current;
+        return {
+          ...pickCallOptions(opts),
+          onCommitSuccess: () => {
+            if (opts?.invalidatePattern !== false) {
+              cache.invalidate(opts?.invalidatePattern);
+            }
+          },
+          onSuccess: (result) => {
+            opts?.onSuccess?.(result);
+          },
+          onError: (err) => {
+            opts?.onError?.(err);
+          },
+        };
+      },
+      sink: {
+        onLoading: () => {
+          if (!isActive()) return;
+          setLoading(true);
+          setError(null);
+        },
+        onSuccess: (result) => {
+          if (!isActive()) return;
           setData(result);
           setLoading(false);
           setError(null);
-        }
-        opts?.onSuccess?.(result);
-        return result;
-      } catch (err: unknown) {
-        const normalized = toError(err);
-        if (mountedRef.current && seq === mutationSeqRef.current) {
+        },
+        onError: (err) => {
+          if (!isActive()) return;
           setLoading(false);
-          setError(normalized);
-        }
-        opts?.onError?.(normalized);
-        throw err;
-      }
-    },
-    [client, cache, method, path],
-  );
+          setError(err);
+        },
+        onReset: () => {
+          if (!isActive()) return;
+          setData(null);
+          setError(null);
+          setLoading(false);
+        },
+      },
+    });
+    return created;
+  }, [client, cache, method, path]);
+  const activeControllerRef = useRef(controller);
 
-  return useMemo(() => ({ mutate, data, loading, error, reset }), [mutate, data, loading, error, reset]);
+  useEffect(() => {
+    activeControllerRef.current = controller;
+  }, [controller]);
+
+  return useMemo(
+    () => ({ mutate: controller.mutate, data, loading, error, reset: controller.reset }),
+    [controller, data, loading, error],
+  );
 }
 
 /**
@@ -374,17 +389,18 @@ function useLatestHandler<T>(handler: T) {
   return handlerRef;
 }
 
-export function useSubscription<T = unknown>(
-  client: WebSocketClient,
-  topic: string,
-  handler: (data: T, frame: PubSubWireFrame<T>) => void,
-  signal?: AbortSignal,
+function useRealtimeBinding<THandler>(
+  client: unknown,
+  key: string | undefined,
+  handler: THandler,
+  signal: AbortSignal | undefined,
+  bind: (getHandler: () => THandler) => RealtimeDisposer,
 ): RealtimeDisposer {
   const handlerRef = useLatestHandler(handler);
   const disposeRef = useRef<RealtimeDisposer | null>(null);
 
   useEffect(() => {
-    const dispose = bindSubscription<T>(client, topic, () => handlerRef.current, signal);
+    const dispose = bind(() => handlerRef.current);
     disposeRef.current = dispose;
     return () => {
       dispose();
@@ -392,11 +408,22 @@ export function useSubscription<T = unknown>(
         disposeRef.current = null;
       }
     };
-  }, [client, topic, signal]);
+  }, [client, key, signal]);
 
   return useCallback(() => {
     disposeRef.current?.();
   }, []);
+}
+
+export function useSubscription<T = unknown>(
+  client: WebSocketClient,
+  topic: string,
+  handler: (data: T, frame: PubSubWireFrame<T>) => void,
+  signal?: AbortSignal,
+): RealtimeDisposer {
+  return useRealtimeBinding(client, topic, handler, signal, (getHandler) =>
+    bindSubscription<T>(client, topic, getHandler, signal),
+  );
 }
 
 export function useSse<T = unknown>(
@@ -405,23 +432,9 @@ export function useSse<T = unknown>(
   handler: SseEventHandler<T>,
   signal?: AbortSignal,
 ): RealtimeDisposer {
-  const handlerRef = useLatestHandler(handler);
-  const disposeRef = useRef<RealtimeDisposer | null>(null);
-
-  useEffect(() => {
-    const dispose = bindSse<T>(client, event, () => handlerRef.current, signal);
-    disposeRef.current = dispose;
-    return () => {
-      dispose();
-      if (disposeRef.current === dispose) {
-        disposeRef.current = null;
-      }
-    };
-  }, [client, event, signal]);
-
-  return useCallback(() => {
-    disposeRef.current?.();
-  }, []);
+  return useRealtimeBinding(client, event, handler, signal, (getHandler) =>
+    bindSse<T>(client, event, getHandler, signal),
+  );
 }
 
 export function useLiveState<S extends Record<string, unknown>>(
@@ -429,43 +442,13 @@ export function useLiveState<S extends Record<string, unknown>>(
   handler: (state: Readonly<S>) => void,
   signal?: AbortSignal,
 ): RealtimeDisposer {
-  const handlerRef = useLatestHandler(handler);
-  const disposeRef = useRef<RealtimeDisposer | null>(null);
-
-  useEffect(() => {
-    const dispose = bindLiveState<S>(client, () => handlerRef.current, signal);
-    disposeRef.current = dispose;
-    return () => {
-      dispose();
-      if (disposeRef.current === dispose) {
-        disposeRef.current = null;
-      }
-    };
-  }, [client, signal]);
-
-  return useCallback(() => {
-    disposeRef.current?.();
-  }, []);
+  return useRealtimeBinding(client, undefined, handler, signal, (getHandler) =>
+    bindLiveState<S>(client, getHandler, signal),
+  );
 }
 
 export function useACP(client: ACPClient, handler: ACPUpdateHandler, signal?: AbortSignal): RealtimeDisposer {
-  const handlerRef = useLatestHandler(handler);
-  const disposeRef = useRef<RealtimeDisposer | null>(null);
-
-  useEffect(() => {
-    const dispose = bindACP(client, () => handlerRef.current, signal);
-    disposeRef.current = dispose;
-    return () => {
-      dispose();
-      if (disposeRef.current === dispose) {
-        disposeRef.current = null;
-      }
-    };
-  }, [client, signal]);
-
-  return useCallback(() => {
-    disposeRef.current?.();
-  }, []);
+  return useRealtimeBinding(client, undefined, handler, signal, (getHandler) => bindACP(client, getHandler, signal));
 }
 
 export {

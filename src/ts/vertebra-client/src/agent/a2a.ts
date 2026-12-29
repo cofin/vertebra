@@ -1,7 +1,8 @@
-import { assertNotAborted, isRequestCompatibleSignal, raceWithAbort } from "../internal/abort";
+import { assertNotAborted } from "../internal/abort";
+import { cancelUnusedBody, dispatchWithSignal, isPlainObject } from "../internal/http";
 import { readSseEvents } from "../internal/sse_events";
 import { TraceContext } from "../telemetry";
-import { extractJsonRpcErrorObject, rpcIdentifier, rpcObject } from "./json";
+import { extractJsonRpcErrorObject, rpcIdentifier } from "./json";
 
 export class A2AClientError extends Error {
   readonly status?: number;
@@ -61,9 +62,9 @@ function a2aHttpEndpoint(value: string, base: string | undefined): string {
 }
 
 function a2aOfficialPart(part: unknown): Record<string, unknown> {
-  if (!rpcObject(part)) throw new TypeError("A2A message parts must be objects");
+  if (!isPlainObject(part)) throw new TypeError("A2A message parts must be objects");
   const { kind, file, ...fields } = part;
-  if (kind === "file" && rpcObject(file)) {
+  if (kind === "file" && isPlainObject(file)) {
     return {
       raw: file.data ?? file.bytes,
       url: file.uri,
@@ -91,7 +92,7 @@ function a2aOfficialMessage(input: A2AMessageInput): Record<string, unknown> {
 }
 
 function a2aRpcResult(envelope: unknown, id: string, v03: boolean, status?: number): unknown {
-  if (!rpcObject(envelope) || (!v03 && envelope.jsonrpc !== "2.0")) {
+  if (!isPlainObject(envelope) || (!v03 && envelope.jsonrpc !== "2.0")) {
     throw new A2AClientError("Invalid A2A JSON-RPC response", { status });
   }
   if ("error" in envelope) {
@@ -114,10 +115,10 @@ function a2aRpcResult(envelope: unknown, id: string, v03: boolean, status?: numb
 }
 
 function a2aVariant(value: unknown, fields: readonly string[], status?: number): Record<string, unknown> {
-  if (!rpcObject(value)) throw new A2AClientError("Invalid A2A response result", { status });
+  if (!isPlainObject(value)) throw new A2AClientError("Invalid A2A response result", { status });
   const variants = fields.filter((field) => field in value);
   const variant = variants.length === 1 && variants[0] !== undefined ? value[variants[0]] : undefined;
-  if (!rpcObject(variant)) throw new A2AClientError("Invalid A2A response result", { status });
+  if (!isPlainObject(variant)) throw new A2AClientError("Invalid A2A response result", { status });
   return variant;
 }
 
@@ -130,7 +131,7 @@ function selectCardBinding(
   const match = (protocolBinding: A2ABinding) =>
     interfaces.find(
       (iface: unknown): iface is Record<string, unknown> =>
-        rpcObject(iface) &&
+        isPlainObject(iface) &&
         iface.protocolBinding === protocolBinding &&
         typeof iface.protocolVersion === "string" &&
         version.test(iface.protocolVersion) &&
@@ -194,16 +195,15 @@ export class A2AClient {
     return headers;
   }
 
-  private async dispatch(url: string, init: Omit<RequestInit, "redirect" | "signal">): Promise<Response> {
-    assertNotAborted(this.signal);
-    const attachSignal = this.signal !== undefined && isRequestCompatibleSignal(this.signal);
-    const req = new Request(url, {
-      ...init,
-      redirect: "manual",
-      ...(attachSignal ? { signal: this.signal } : {}),
-    });
-    const pending = this.transport(req);
-    return !attachSignal && this.signal !== undefined ? raceWithAbort(pending, this.signal) : pending;
+  private dispatch(url: string, init: Omit<RequestInit, "redirect" | "signal">): Promise<Response> {
+    return dispatchWithSignal(
+      url,
+      { ...init, redirect: "manual" },
+      {
+        signal: this.signal,
+        fetchImpl: (input, reqInit) => this.transport(new Request(input, reqInit)),
+      },
+    );
   }
 
   private resolveAnchoredEndpoint(candidate: string, baseUrl: string, anchorOrigin: string): string {
@@ -229,7 +229,7 @@ export class A2AClient {
     }
 
     if (!resp.ok) {
-      await resp.body?.cancel().catch(() => undefined);
+      cancelUnusedBody(resp);
       throw new A2AClientError(`Failed to fetch AgentCard: ${resp.status}`, { status: resp.status });
     }
 
@@ -243,7 +243,7 @@ export class A2AClient {
     let nextEndpoint: string | undefined;
     let nextBinding: A2ABinding = "JSONRPC";
     let nextTenant: string | undefined;
-    if (!this.endpoint && rpcObject(card)) {
+    if (!this.endpoint && isPlainObject(card)) {
       if (this.v03 && typeof card.url === "string") {
         nextEndpoint = this.resolveAnchoredEndpoint(card.url, cardUrl, anchorOrigin);
       } else if (Array.isArray(card.supportedInterfaces)) {
@@ -322,12 +322,12 @@ export class A2AClient {
       let data: unknown;
       if (isJson) {
         const parsed = await response.json().catch(() => undefined);
-        if (rpcObject(parsed)) {
+        if (isPlainObject(parsed)) {
           if (typeof parsed.code === "number") code = parsed.code;
           if ("data" in parsed) data = parsed.data;
         }
       } else {
-        await response.body?.cancel().catch(() => undefined);
+        cancelUnusedBody(response);
       }
       throw new A2AClientError(`A2A HTTP error ${response.status}`, { status: response.status, code, data });
     }
@@ -340,7 +340,7 @@ export class A2AClient {
 
   private async responseResult(response: Response, id: string): Promise<unknown> {
     if (!response.ok && !response.headers.get("content-type")?.toLowerCase().includes("application/json")) {
-      await response.body?.cancel().catch(() => undefined);
+      cancelUnusedBody(response);
       throw new A2AClientError(`A2A HTTP error ${response.status}`, { status: response.status });
     }
     let body: unknown;
@@ -387,8 +387,8 @@ export class A2AClient {
             throw new A2AClientError("Invalid A2A stream payload", { status: response.status });
           }
           if (eventName === "error") {
-            const code = rpcObject(payload) && typeof payload.code === "number" ? payload.code : undefined;
-            const data = rpcObject(payload) && "data" in payload ? payload.data : undefined;
+            const code = isPlainObject(payload) && typeof payload.code === "number" ? payload.code : undefined;
+            const data = isPlainObject(payload) && "data" in payload ? payload.data : undefined;
             throw new A2AClientError("A2A stream reported an error", { status: response.status, code, data });
           }
           if (!this.v03) a2aVariant(payload, ["task", "message", "statusUpdate", "artifactUpdate"], response.status);

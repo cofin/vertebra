@@ -2,7 +2,6 @@
 //! (`BigQueryRead` -> `VTBARROW` `ShmRegion` & `BigQueryWrite.AppendRows`) client engine.
 
 use std::collections::HashMap;
-use std::io::BufReader;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -21,7 +20,7 @@ use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 use vertebra_core::id::uuid4_str;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
-use vertebra_db::gcp::{install_rustls_provider, official_credentials};
+use vertebra_db::gcp::{StrictTlsConfigError, install_rustls_provider, official_credentials};
 
 use crate::arrow_ipc::{build_arrow_record_batch, write_read_rows_batches_to_shm};
 use crate::codec::{
@@ -164,37 +163,14 @@ impl BigQueryClientConfig {
 }
 
 fn build_strict_tls_config(ca_pem: Option<&[u8]>) -> Result<rustls::ClientConfig, BigQueryError> {
-    install_rustls_provider();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    if let Some(pem) = ca_pem {
-        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut BufReader::new(pem))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| {
-                    BigQueryError::InvalidArgument(format!(
-                        "invalid BigQuery ca_pem certificate: {e}"
-                    ))
-                })?;
-        if certs.is_empty() {
-            return Err(BigQueryError::InvalidArgument(
-                "invalid BigQuery ca_pem certificate: no PEM certificate blocks found".into(),
-            ));
+    vertebra_db::gcp::build_strict_tls_config(ca_pem).map_err(|err| match err {
+        StrictTlsConfigError::InvalidCaPem(e) => {
+            BigQueryError::InvalidArgument(format!("invalid BigQuery ca_pem certificate: {e}"))
         }
-        let (added, _) = roots.add_parsable_certificates(certs);
-        if added == 0 {
-            return Err(BigQueryError::InvalidArgument(
-                "invalid BigQuery ca_pem certificate: no valid X.509 certificates found".into(),
-            ));
+        StrictTlsConfigError::Profile(e) => {
+            BigQueryError::Http(format!("invalid BigQuery TLS profile config: {e}"))
         }
-    }
-    let provider = Arc::new(TlsProfile::Strict.crypto_provider());
-    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(TlsProfile::Strict.protocol_versions())
-        .map_err(|e| BigQueryError::Http(format!("invalid BigQuery TLS profile config: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(tls_config)
+    })
 }
 
 fn build_rest_http_client(

@@ -197,7 +197,7 @@ def test_dekker_request_sleep_helpers_roundtrip() -> None:
 
 
 def test_async_bridge_exports_preserved() -> None:
-    """Verify async_bridge.rs exports ReadyAwaitable, TaskAwaitable, and TaskPanicError on vertebra._vertebra."""
+    """Verify vertebra._vertebra exports ReadyAwaitable, TaskAwaitable, and TaskPanicError."""
     assert issubclass(TaskPanicError, RuntimeError)
     assert hasattr(TaskAwaitable, "__await__")
     assert hasattr(ReadyAwaitable, "__await__")

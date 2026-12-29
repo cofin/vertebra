@@ -413,13 +413,7 @@ fn register_shm_stream(
     shm: &vertebra_http::dispatcher::ShmDispatcher,
 ) -> (u64, tokio::sync::oneshot::Receiver<PendingResponse>) {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let id = shm
-        .correlation_shard(0)
-        .lock()
-        .unwrap()
-        .insert(0, tx, 0)
-        .unwrap()
-        .raw();
+    let id = shm.register_pending(0, tx).unwrap();
     (id, rx)
 }
 

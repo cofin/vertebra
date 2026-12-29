@@ -1,5 +1,6 @@
 import type { Plugin, ViteDevServer } from "vite";
 import { combineSignals } from "../internal/abort";
+import { cancelUnusedBody } from "../internal/http";
 
 export {
   DEFAULT_PRELOAD_ERROR_COOLDOWN_MS,
@@ -63,12 +64,6 @@ export interface ManifestPayload {
 
 const EMPTY_MANIFEST_MODULE =
   "export const routes = Object.freeze({});\nexport const websocketRoutes = Object.freeze({});\n";
-
-function cancelUnusedBody(response: Response): void {
-  if (response.body && !response.body.locked) {
-    void response.body.cancel().catch(() => undefined);
-  }
-}
 
 function normalizeManifestRoutes(
   rawRoutes: ManifestPayload["routes"],

@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 import weakref
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from typing import Any, Final, Protocol, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -19,7 +19,7 @@ from tools.benchmarks.apps._data_backend import (
     FortuneRow,
     WorldRow,
 )
-from vertebra._vertebra import LeaseBroker
+from vertebra._vertebra import LeaseBroker, NotFoundError
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.broker import (
     AsyncBrokerTransport,
@@ -30,10 +30,22 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
 
 __all__ = (
+    "PG_SELECT_ITEMS_DOLLAR_SQL",
+    "PG_SELECT_ITEMS_PERCENT_SQL",
+    "PG_SELECT_WORLD_DOLLAR_SQL",
+    "PG_SELECT_WORLD_PERCENT_SQL",
+    "PG_SELECT_WORLD_STRUCT_SQL",
+    "PG_UPDATE_WORLD_DOLLAR_SQL",
+    "PG_UPDATE_WORLD_PERCENT_SQL",
     "POSTGRES_BENCH_INSTALL_HINT",
+    "SELECT_FORTUNES_SQL",
+    "SQLITE_SELECT_ITEMS_SQL",
+    "SQLITE_SELECT_WORLD_SQL",
+    "SQLITE_SELECT_WORLD_STRUCT_SQL",
+    "SQLITE_UPDATE_WORLD_SQL",
     "FlatItemRow",
+    "LoopResourceCache",
     "WorldDriver",
-    "_LoopInitLocks",
     "aclose_loop_resources",
     "build_world_driver",
     "flat_item_to_async_db_item",
@@ -44,7 +56,9 @@ __all__ = (
     "parse_item_tags",
     "record_to_fortune_row",
     "record_to_item_row",
+    "record_to_world_row",
     "require_postgres_dsn",
+    "require_world_row",
     "resolve_async_broker_transport",
     "resolve_benchmark_broker",
     "resolve_broker_transports",
@@ -56,6 +70,25 @@ __all__ = (
 )
 
 POSTGRES_BENCH_INSTALL_HINT: Final[str] = "uv sync --group postgres-bench"
+_ITEMS_COLUMNS: Final[str] = "id, name, category, price, quantity, active, tags, rating_score, rating_count"
+SELECT_FORTUNES_SQL: Final[str] = "SELECT id, message FROM fortune"
+SQLITE_SELECT_WORLD_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = ?"
+SQLITE_SELECT_WORLD_STRUCT_SQL: Final[str] = 'SELECT id, randomnumber AS "randomNumber" FROM world WHERE id = ?'
+SQLITE_UPDATE_WORLD_SQL: Final[str] = "UPDATE world SET randomnumber = ? WHERE id = ?"
+SQLITE_SELECT_ITEMS_SQL: Final[str] = (
+    f"SELECT {_ITEMS_COLUMNS} FROM items WHERE price BETWEEN ? AND ? ORDER BY id LIMIT ?"
+)
+PG_SELECT_WORLD_DOLLAR_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = $1"
+PG_SELECT_WORLD_STRUCT_SQL: Final[str] = 'SELECT id, randomnumber AS "randomNumber" FROM world WHERE id = $1'
+PG_UPDATE_WORLD_DOLLAR_SQL: Final[str] = "UPDATE world SET randomnumber = $1 WHERE id = $2"
+PG_SELECT_ITEMS_DOLLAR_SQL: Final[str] = (
+    f"SELECT {_ITEMS_COLUMNS} FROM items WHERE price BETWEEN $1 AND $2 ORDER BY id LIMIT $3"
+)
+PG_SELECT_WORLD_PERCENT_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = %s"
+PG_UPDATE_WORLD_PERCENT_SQL: Final[str] = "UPDATE world SET randomnumber = %s WHERE id = %s"
+PG_SELECT_ITEMS_PERCENT_SQL: Final[str] = (
+    f"SELECT {_ITEMS_COLUMNS} FROM items WHERE price BETWEEN %s AND %s ORDER BY id LIMIT %s"
+)
 logger = logging.getLogger(__name__)
 
 
@@ -164,14 +197,15 @@ def normalize_sqlite_target(raw_dsn: str) -> str:
     return dsn
 
 
-class _LoopInitLocks:
-    """Thread-safe registry owning per-event-loop initialization locks."""
+class LoopResourceCache[ResourceT]:
+    """Thread-safe cache owning per-event-loop resources and initialization locks."""
 
-    __slots__ = ("_locks", "guard")
+    __slots__ = ("_locks", "entries", "guard")
 
     def __init__(self) -> None:
         self.guard = threading.Lock()
         self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+        self.entries: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, ResourceT] = weakref.WeakKeyDictionary()
 
     def for_loop(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
         """Return the ``asyncio.Lock`` bound to ``loop``, creating one on first access."""
@@ -181,6 +215,51 @@ class _LoopInitLocks:
                 lock = asyncio.Lock()
                 self._locks[loop] = lock
             return lock
+
+    def get_or_create_sync(self, loop: asyncio.AbstractEventLoop, factory: Callable[[], ResourceT]) -> ResourceT:
+        """Return the resource bound to ``loop``, creating it under ``guard`` on first access."""
+        with self.guard:
+            existing = self.entries.get(loop)
+            if existing is None:
+                existing = factory()
+                self.entries[loop] = existing
+            return existing
+
+    async def get_or_create_async(self, factory: Callable[[], Awaitable[ResourceT]]) -> ResourceT:
+        """Return the resource bound to the running loop, initializing it once per loop."""
+        loop = asyncio.get_running_loop()
+        with self.guard:
+            existing = self.entries.get(loop)
+        if existing is not None:
+            return existing
+        async with self.for_loop(loop):
+            with self.guard:
+                existing = self.entries.get(loop)
+            if existing is not None:
+                return existing
+            resource = await factory()
+            with self.guard:
+                self.entries[loop] = resource
+            return resource
+
+    def drain(self) -> list[ResourceT]:
+        """Snapshot and clear all cached loop-bound resources."""
+        with self.guard:
+            values = list(self.entries.values())
+            self.entries.clear()
+            return values
+
+    def drain_items(self) -> list[tuple[asyncio.AbstractEventLoop, ResourceT]]:
+        """Snapshot and clear all ``(loop, resource)`` entries."""
+        with self.guard:
+            items = list(self.entries.items())
+            self.entries.clear()
+            return items
+
+    def clear(self) -> None:
+        """Remove all cached loop-bound resources without closing them."""
+        with self.guard:
+            self.entries.clear()
 
 
 async def aclose_loop_resources[ResourceT](
@@ -348,6 +427,21 @@ def tuple_to_item_row(record: Sequence[Any]) -> AsyncDbItem:
             count=int(record[8]),
         ),
     )
+
+
+def require_world_row(rows: list[WorldRow]) -> WorldRow:
+    """Return the first ``WorldRow`` or raise ``NotFoundError`` when empty."""
+    if not rows:
+        msg = "Query returned no rows"
+        raise NotFoundError(msg)
+    return rows[0]
+
+
+def record_to_world_row(record: Any, fallback_id: int) -> WorldRow:
+    """Convert either a mapping or positional ``world`` row into ``WorldRow``."""
+    if isinstance(record, Mapping):
+        return mapping_to_world_row(record)
+    return tuple_to_world_row(record, fallback_id)
 
 
 def record_to_fortune_row(record: Any) -> FortuneRow:

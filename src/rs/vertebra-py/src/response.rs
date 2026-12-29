@@ -1,9 +1,29 @@
 //! Response builder for the Vertebra batch runner.
 
 use std::ffi::{c_int, c_void};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+
+/// Read `[start, end)` bytes from `path` synchronously, clamping `end` to EOF.
+pub fn read_file_range_sync(
+    path: &str,
+    start: Option<u64>,
+    end: Option<u64>,
+) -> std::io::Result<Bytes> {
+    let mut file = std::fs::File::open(path)?;
+    let total_len = file.metadata()?.len();
+    let s = start.unwrap_or(0);
+    let e = end.unwrap_or(total_len).min(total_len);
+    if s > 0 {
+        file.seek(SeekFrom::Start(s))?;
+    }
+    let len = e.saturating_sub(s) as usize;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(Bytes::from(buf))
+}
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyBufferError, PyIOError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::ffi;
@@ -326,7 +346,7 @@ impl Response {
             _ => None,
         };
         let body_bytes = py
-            .detach(|| crate::file_io::read_file_range_sync(&path_owned, offset, end))
+            .detach(|| read_file_range_sync(&path_owned, offset, end))
             .map_err(|e| PyIOError::new_err(format!("failed to read file {path}: {e}")))?;
 
         if !header_vec
@@ -1168,5 +1188,20 @@ f_samples = [arr_f, memoryview(arr_f), Wrapper(arr_f)]
                 assert_eq!(dst, [1.5, -2.5]);
             }
         });
+    }
+
+    #[test]
+    fn file_reads_respect_exclusive_end_and_clamp_to_eof() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let data = include_bytes!("../Cargo.toml");
+        assert_eq!(read_file_range_sync(path, None, None).unwrap(), &data[..]);
+        assert_eq!(
+            read_file_range_sync(path, Some(3), Some(7)).unwrap(),
+            &data[3..7]
+        );
+        assert_eq!(
+            read_file_range_sync(path, Some(12), Some(u64::MAX)).unwrap(),
+            &data[12..]
+        );
     }
 }

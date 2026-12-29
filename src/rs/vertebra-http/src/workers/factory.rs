@@ -28,97 +28,39 @@ pub enum WorkerHealth {
     Respawning,
 }
 
-/// Tracks a single worker's lifecycle for crash detection and respawn.
-pub struct WorkerLifecycle {
+/// Shared process handle, health state, and crash-window backoff tracking for supervised workers.
+pub struct WorkerProcessState {
     pub child: Option<Child>,
-    #[cfg(target_os = "linux")]
-    pub pidfd: Option<std::os::fd::OwnedFd>,
-    pub ring_pair: Arc<RingPair>,
     pub state: WorkerHealth,
     pub crash_count: u32,
     pub first_crash: Option<std::time::Instant>,
     pub last_crash: Option<std::time::Instant>,
     pub last_spawn: Option<std::time::Instant>,
-    pub worker_id: usize,
     pub last_pid: u32,
     pub last_exit_code: Option<i32>,
-    pub app_path: String,
-    pub python_bin: String,
-    #[cfg(unix)]
-    pub broker_shm_fd: std::os::fd::RawFd,
-    #[cfg(windows)]
-    pub broker_shm_handle: usize,
-    pub broker_shm_size: usize,
-    pub broker_pool_size: u32,
-    pub broker_max_overflow: u32,
-    pub broker_stmt_capacity: u32,
-    pub lease_table: Option<Arc<ShmLeaseTable>>,
-    /// `VERTEBRA_REALTIME_GRANTS` value handed to the worker when realtime mounts exist.
-    pub realtime_grants_env: Option<String>,
 }
 
-impl WorkerLifecycle {
-    /// Create a new lifecycle tracker for a just-spawned worker.
-    pub fn new(
-        child: Child,
-        ring_pair: Arc<RingPair>,
-        worker_id: usize,
-        app_path: String,
-        python_bin: String,
-    ) -> Self {
-        #[cfg(target_os = "linux")]
-        let pidfd = {
-            use vertebra_core::platform::linux::pidfd_open;
-            pidfd_open(child.id() as i32).ok()
-        };
+impl WorkerProcessState {
+    fn new(child: Child) -> Self {
         let last_pid = child.id();
-
         Self {
             child: Some(child),
-            #[cfg(target_os = "linux")]
-            pidfd,
-            ring_pair,
             state: WorkerHealth::Running,
             crash_count: 0,
             first_crash: None,
             last_crash: None,
             last_spawn: Some(std::time::Instant::now()),
-            worker_id,
             last_pid,
             last_exit_code: None,
-            app_path,
-            python_bin,
-            #[cfg(unix)]
-            broker_shm_fd: -1,
-            #[cfg(windows)]
-            broker_shm_handle: 0,
-            broker_shm_size: 0,
-            broker_pool_size: 20,
-            broker_max_overflow: 10,
-            broker_stmt_capacity: 512,
-            lease_table: None,
-            realtime_grants_env: None,
         }
     }
 
-    /// Attach a shared-memory lease table to this worker lifecycle.
-    pub fn with_lease_table(mut self, lease_table: Arc<ShmLeaseTable>) -> Self {
-        self.lease_table = Some(lease_table);
-        self
-    }
-
-    /// Set the shared-memory lease table for this worker lifecycle.
-    pub fn set_lease_table(&mut self, lease_table: Arc<ShmLeaseTable>) {
-        self.lease_table = Some(lease_table);
-    }
-
-    /// Reclaim any active connection leases held by this worker's last PID.
-    pub fn reclaim_worker_leases(&self) -> u32 {
-        if let Some(ref table) = self.lease_table {
-            table.reclaim_worker(self.last_pid)
-        } else {
-            0
-        }
+    fn record_spawn(&mut self, child: Child) {
+        self.last_pid = child.id();
+        self.last_exit_code = None;
+        self.child = Some(child);
+        self.state = WorkerHealth::Running;
+        self.last_spawn = Some(std::time::Instant::now());
     }
 
     /// Check if the worker process has exited (non-blocking).
@@ -139,29 +81,6 @@ impl WorkerLifecycle {
             }
         } else {
             false
-        }
-    }
-
-    /// Return the OS exit code observed for the last exited child process, if any.
-    pub fn last_exit_code(&self) -> Option<i32> {
-        self.last_exit_code
-    }
-
-    /// Check if the worker is alive, and if it exited, reclaim its broker leases.
-    pub fn check_alive_and_reclaim(&mut self, broker_table: &ShmLeaseTable) -> (bool, u32) {
-        if self.check_alive() {
-            (true, 0)
-        } else {
-            let reclaimed = broker_table.reclaim_worker(self.last_pid);
-            if reclaimed > 0 {
-                tracing::warn!(
-                    worker_id = self.worker_id,
-                    pid = self.last_pid,
-                    reclaimed,
-                    "reclaimed broker leases from exited worker"
-                );
-            }
-            (false, reclaimed)
         }
     }
 
@@ -203,25 +122,170 @@ impl WorkerLifecycle {
         if self.crash_count <= 10 {
             return false;
         }
-        if let Some(first_crash) = self.first_crash {
-            let window = std::time::Duration::from_secs(300);
-            if first_crash.elapsed() < window {
-                return true;
-            }
+        self.first_crash
+            .is_some_and(|first_crash| first_crash.elapsed() < std::time::Duration::from_secs(300))
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn format_broker_handle(
+    #[cfg(unix)] fd: std::os::fd::RawFd,
+    #[cfg(windows)] handle: usize,
+) -> Option<String> {
+    #[cfg(unix)]
+    {
+        (fd >= 0).then(|| fd.to_string())
+    }
+    #[cfg(windows)]
+    {
+        (handle != 0).then(|| handle.to_string())
+    }
+}
+
+/// Tracks a single worker's lifecycle for crash detection and respawn.
+pub struct WorkerLifecycle {
+    process: WorkerProcessState,
+    #[cfg(target_os = "linux")]
+    pub pidfd: Option<std::os::fd::OwnedFd>,
+    pub ring_pair: Arc<RingPair>,
+    pub worker_id: usize,
+    pub app_path: String,
+    pub python_bin: String,
+    #[cfg(unix)]
+    pub broker_shm_fd: std::os::fd::RawFd,
+    #[cfg(windows)]
+    pub broker_shm_handle: usize,
+    pub broker_shm_size: usize,
+    pub broker_pool_size: u32,
+    pub broker_max_overflow: u32,
+    pub broker_stmt_capacity: u32,
+    pub lease_table: Option<Arc<ShmLeaseTable>>,
+    /// `VERTEBRA_REALTIME_GRANTS` value handed to the worker when realtime mounts exist.
+    pub realtime_grants_env: Option<String>,
+}
+
+impl std::ops::Deref for WorkerLifecycle {
+    type Target = WorkerProcessState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.process
+    }
+}
+
+impl std::ops::DerefMut for WorkerLifecycle {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.process
+    }
+}
+
+impl WorkerLifecycle {
+    /// Create a new lifecycle tracker for a just-spawned worker.
+    pub fn new(
+        child: Child,
+        ring_pair: Arc<RingPair>,
+        worker_id: usize,
+        app_path: String,
+        python_bin: String,
+    ) -> Self {
+        #[cfg(target_os = "linux")]
+        let pidfd = {
+            use vertebra_core::platform::linux::pidfd_open;
+            pidfd_open(child.id() as i32).ok()
+        };
+
+        Self {
+            process: WorkerProcessState::new(child),
+            #[cfg(target_os = "linux")]
+            pidfd,
+            ring_pair,
+            worker_id,
+            app_path,
+            python_bin,
+            #[cfg(unix)]
+            broker_shm_fd: -1,
+            #[cfg(windows)]
+            broker_shm_handle: 0,
+            broker_shm_size: 0,
+            broker_pool_size: 20,
+            broker_max_overflow: 10,
+            broker_stmt_capacity: 512,
+            lease_table: None,
+            realtime_grants_env: None,
         }
-        false
+    }
+
+    /// Attach a shared-memory lease table to this worker lifecycle.
+    pub fn with_lease_table(mut self, lease_table: Arc<ShmLeaseTable>) -> Self {
+        self.lease_table = Some(lease_table);
+        self
+    }
+
+    /// Set the shared-memory lease table for this worker lifecycle.
+    pub fn set_lease_table(&mut self, lease_table: Arc<ShmLeaseTable>) {
+        self.lease_table = Some(lease_table);
+    }
+
+    /// Reclaim any active connection leases held by this worker's last PID.
+    pub fn reclaim_worker_leases(&self) -> u32 {
+        if let Some(ref table) = self.lease_table {
+            table.reclaim_worker(self.last_pid)
+        } else {
+            0
+        }
+    }
+
+    /// Check if the worker process has exited (non-blocking).
+    pub fn check_alive(&mut self) -> bool {
+        self.process.check_alive()
+    }
+
+    /// Return the OS exit code observed for the last exited child process, if any.
+    pub fn last_exit_code(&self) -> Option<i32> {
+        self.last_exit_code
+    }
+
+    /// Check if the worker is alive, and if it exited, reclaim its broker leases.
+    pub fn check_alive_and_reclaim(&mut self, broker_table: &ShmLeaseTable) -> (bool, u32) {
+        if self.check_alive() {
+            (true, 0)
+        } else {
+            let reclaimed = broker_table.reclaim_worker(self.last_pid);
+            if reclaimed > 0 {
+                tracing::warn!(
+                    worker_id = self.worker_id,
+                    pid = self.last_pid,
+                    reclaimed,
+                    "reclaimed broker leases from exited worker"
+                );
+            }
+            (false, reclaimed)
+        }
+    }
+
+    /// Record a crash and update backoff state.
+    pub fn record_crash(&mut self) {
+        self.process.record_crash();
+    }
+
+    /// Compute the respawn delay based on crash count (exponential backoff).
+    ///
+    /// 1s, 2s, 4s, 8s, 16s, 32s max. Resets if worker ran > 60s.
+    pub fn respawn_delay(&self) -> std::time::Duration {
+        self.process.respawn_delay()
+    }
+
+    /// Check if the circuit breaker has tripped (> 10 crashes in 5 minutes).
+    pub fn circuit_breaker_tripped(&self) -> bool {
+        self.process.circuit_breaker_tripped()
     }
 
     #[cfg(any(unix, windows))]
     fn broker_handle_string(&self) -> Option<String> {
         #[cfg(unix)]
-        {
-            (self.broker_shm_fd >= 0).then(|| self.broker_shm_fd.to_string())
-        }
+        let handle = self.broker_shm_fd;
         #[cfg(windows)]
-        {
-            (self.broker_shm_handle != 0).then(|| self.broker_shm_handle.to_string())
-        }
+        let handle = self.broker_shm_handle;
+        format_broker_handle(handle)
     }
 
     /// Respawn the worker process.
@@ -253,11 +317,7 @@ impl WorkerLifecycle {
             self.pidfd = pidfd_open(child.id() as i32).ok();
         }
 
-        self.last_pid = child.id();
-        self.last_exit_code = None;
-        self.child = Some(child);
-        self.state = WorkerHealth::Running;
-        self.last_spawn = Some(std::time::Instant::now());
+        self.process.record_spawn(child);
 
         Ok(())
     }
@@ -458,13 +518,10 @@ impl RingFactory {
     #[cfg(any(unix, windows))]
     fn broker_handle_string(&self) -> Option<String> {
         #[cfg(unix)]
-        {
-            (self.broker_shm_fd >= 0).then(|| self.broker_shm_fd.to_string())
-        }
+        let handle = self.broker_shm_fd;
         #[cfg(windows)]
-        {
-            (self.broker_shm_handle != 0).then(|| self.broker_shm_handle.to_string())
-        }
+        let handle = self.broker_shm_handle;
+        format_broker_handle(handle)
     }
 
     /// Spawn a single Python worker process.
@@ -671,65 +728,22 @@ pub fn compute_embedded_worker_budgets(
 #[cfg(unix)]
 struct EmbeddedWorkerEntry {
     worker_id: usize,
-    child: Option<Child>,
-    last_pid: u32,
-    state: WorkerHealth,
-    crash_count: u32,
-    first_crash: Option<std::time::Instant>,
-    last_crash: Option<std::time::Instant>,
-    last_spawn: Option<std::time::Instant>,
+    process: WorkerProcessState,
 }
 
 #[cfg(unix)]
-impl EmbeddedWorkerEntry {
-    fn check_alive(&mut self) -> bool {
-        if let Some(ref mut child) = self.child {
-            match child.try_wait() {
-                Ok(Some(_)) | Err(_) => {
-                    self.state = WorkerHealth::Dead;
-                    false
-                }
-                Ok(None) => true,
-            }
-        } else {
-            false
-        }
-    }
+impl std::ops::Deref for EmbeddedWorkerEntry {
+    type Target = WorkerProcessState;
 
-    fn record_crash(&mut self) {
-        let now = std::time::Instant::now();
-        let window = std::time::Duration::from_secs(300);
-        let ran_healthy = self.last_spawn.is_some_and(|spawn_time| {
-            now.duration_since(spawn_time) > std::time::Duration::from_secs(60)
-        });
-        let window_expired = self
-            .first_crash
-            .is_some_and(|first| now.duration_since(first) >= window);
-        if ran_healthy || window_expired {
-            self.crash_count = 0;
-            self.first_crash = None;
-        }
-        if self.first_crash.is_none() {
-            self.first_crash = Some(now);
-        }
-        self.crash_count += 1;
-        self.last_crash = Some(now);
-        self.state = WorkerHealth::Dead;
+    fn deref(&self) -> &Self::Target {
+        &self.process
     }
+}
 
-    fn respawn_delay(&self) -> std::time::Duration {
-        let exponent = self.crash_count.saturating_sub(1).min(5);
-        std::time::Duration::from_secs(1u64 << exponent)
-    }
-
-    fn circuit_breaker_tripped(&self) -> bool {
-        if self.crash_count <= 10 {
-            return false;
-        }
-        if let Some(first_crash) = self.first_crash {
-            return first_crash.elapsed() < std::time::Duration::from_secs(300);
-        }
-        false
+#[cfg(unix)]
+impl std::ops::DerefMut for EmbeddedWorkerEntry {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.process
     }
 }
 
@@ -850,16 +864,9 @@ impl EmbeddedSupervisor {
         for worker_id in 0..self.worker_count {
             match self.spawn_one(worker_id) {
                 Ok(child) => {
-                    let pid = child.id();
                     self.entries.push(EmbeddedWorkerEntry {
                         worker_id,
-                        child: Some(child),
-                        last_pid: pid,
-                        state: WorkerHealth::Running,
-                        crash_count: 0,
-                        first_crash: None,
-                        last_crash: None,
-                        last_spawn: Some(std::time::Instant::now()),
+                        process: WorkerProcessState::new(child),
                     });
                 }
                 Err(e) => {
@@ -912,12 +919,7 @@ impl EmbeddedSupervisor {
             let worker_id = self.entries[idx].worker_id;
             match self.spawn_one(worker_id) {
                 Ok(child) => {
-                    let pid = child.id();
-                    let entry = &mut self.entries[idx];
-                    entry.last_pid = pid;
-                    entry.child = Some(child);
-                    entry.state = WorkerHealth::Running;
-                    entry.last_spawn = Some(std::time::Instant::now());
+                    self.entries[idx].process.record_spawn(child);
                 }
                 Err(e) => {
                     error!(worker_id, error = %e, "failed to respawn embedded worker");

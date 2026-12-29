@@ -1,5 +1,11 @@
 import { combineSignals, raceWithAbort } from "../internal/abort";
-import { appendQueryParameter, validateConnectTokenTarget } from "./parsers";
+import {
+  appendQueryParameter,
+  rewriteUrlProtocol,
+  startAbortScope,
+  toAcpError,
+  validateConnectTokenTarget,
+} from "./parsers";
 import {
   ACP_REQUEST_CANCELLED,
   ACPClientError,
@@ -138,12 +144,7 @@ export class ACPWebSocketTransport {
     try {
       socket = this.createSocket(targetUrl);
     } catch (error) {
-      if (error instanceof ACPClientError) {
-        throw error;
-      }
-      throw new ACPClientError(error instanceof Error ? error.message : String(error), {
-        code: ACP_REQUEST_CANCELLED,
-      });
+      throw toAcpError(error, ACP_REQUEST_CANCELLED);
     }
     try {
       socket.binaryType = "arraybuffer";
@@ -154,42 +155,32 @@ export class ACPWebSocketTransport {
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
-      let onAbort: (() => void) | undefined;
-      const timer = setTimeout(() => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        if (this.activeConnectCancel === cancelConnect) {
-          this.activeConnectCancel = null;
-        }
-        if (onAbort) {
-          signal?.removeEventListener("abort", onAbort);
-        }
-        this.host.onConnectTimeout();
+
+      const teardownSocket = (closeReason: string, allowClosedSkip = false): void => {
         if (this.ws === socket) {
           this.ws = null;
         }
         this.detachSocketHandlers(socket);
-        try {
-          socket.close(1000, "Connection timeout");
-        } catch {
-          // Ignore close errors after connect timeout.
+        if (allowClosedSkip && socket.readyState === WS_CLOSED) {
+          return;
         }
-        reject(new ACPClientError("ACP WebSocket connection timed out", { code: ACP_REQUEST_CANCELLED }));
-      }, this.host.connectTimeoutMs);
+        try {
+          socket.close(1000, closeReason);
+        } catch {
+          // Ignore close errors during connection teardown.
+        }
+      };
+
+      let scope: ReturnType<typeof startAbortScope> | undefined;
 
       const finish = (err?: ACPClientError) => {
         if (settled) {
           return;
         }
         settled = true;
-        clearTimeout(timer);
+        scope?.cleanup();
         if (this.activeConnectCancel === cancelConnect) {
           this.activeConnectCancel = null;
-        }
-        if (onAbort) {
-          signal?.removeEventListener("abort", onAbort);
         }
         if (err) {
           reject(err);
@@ -202,44 +193,30 @@ export class ACPWebSocketTransport {
         if (settled) {
           return;
         }
-        if (this.ws === socket) {
-          this.ws = null;
-        }
-        this.detachSocketHandlers(socket);
-        if (socket.readyState !== WS_CLOSED) {
-          try {
-            socket.close(1000, "Client closed");
-          } catch {
-            // Ignore close errors during cancellation.
-          }
-        }
+        teardownSocket("Client closed", true);
         finish(err);
       };
-      this.activeConnectCancel = cancelConnect;
 
-      if (signal) {
-        onAbort = () => {
-          if (settled) {
-            return;
-          }
+      scope = startAbortScope(this.host.connectTimeoutMs, {
+        signal,
+        onTimeout: () => {
+          if (settled) return;
+          this.host.onConnectTimeout();
+          teardownSocket("Connection timeout");
+          finish(new ACPClientError("ACP WebSocket connection timed out", { code: ACP_REQUEST_CANCELLED }));
+        },
+        onAbort: () => {
+          if (settled) return;
           this.host.onConnectAbort();
-          if (this.ws === socket) {
-            this.ws = null;
-          }
-          this.detachSocketHandlers(socket);
-          try {
-            socket.close(1000, "Connection aborted");
-          } catch {
-            // Ignore close errors after connect abort.
-          }
+          teardownSocket("Connection aborted");
           finish(new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED }));
-        };
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener("abort", onAbort, { once: true });
+        },
+      });
+      if (settled) {
+        scope.cleanup();
+        return;
       }
+      this.activeConnectCancel = cancelConnect;
 
       if (this.host.isClosed()) {
         cancelConnect(new ACPClientError("ACP client is closed", { code: ACP_REQUEST_CANCELLED }));
@@ -328,28 +305,6 @@ export class ACPWebSocketTransport {
   }
 
   private resolveSocketUrl(rawUrl: string): string {
-    const trimmed = rawUrl.trim();
-    const lower = trimmed.toLowerCase();
-    if (lower.startsWith("http://")) {
-      return `ws://${trimmed.slice(7)}`;
-    }
-    if (lower.startsWith("https://")) {
-      return `wss://${trimmed.slice(8)}`;
-    }
-    const base = globalThis.location?.href;
-    if (base && trimmed.startsWith("/")) {
-      try {
-        const resolved = new URL(trimmed, base);
-        if (resolved.protocol === "http:") {
-          resolved.protocol = "ws:";
-        } else if (resolved.protocol === "https:") {
-          resolved.protocol = "wss:";
-        }
-        return resolved.toString();
-      } catch {
-        return rawUrl;
-      }
-    }
-    return rawUrl;
+    return rewriteUrlProtocol(rawUrl, "ws", true);
   }
 }

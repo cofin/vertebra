@@ -5,8 +5,9 @@ import {
   isRequestCompatibleSignal,
   raceWithAbort,
 } from "../internal/abort";
+import { dispatchWithSignal, isPlainObject } from "../internal/http";
 import { TraceContext } from "../telemetry";
-import { type JsonObject, rpcIdentifier, rpcObject } from "./json";
+import { type JsonObject, rpcIdentifier } from "./json";
 import {
   encodeMcpHeaderValue,
   MCP_ACCEPT,
@@ -178,17 +179,14 @@ export class MCPClient {
   }
 
   private dispatchPost(headers: Headers, body: string, signal: AbortSignal | undefined): Promise<Response> {
-    const attachSignal = signal !== undefined && isRequestCompatibleSignal(signal);
-    const request = new Request(this.endpoint, {
-      method: "POST",
-      redirect: "manual",
-      credentials: this.credentials,
-      headers,
-      ...(attachSignal ? { signal } : {}),
-      body,
-    });
-    const responsePromise = this.transport(request, signal);
-    return !attachSignal && signal !== undefined ? raceWithAbort(responsePromise, signal) : responsePromise;
+    return dispatchWithSignal(
+      this.endpoint,
+      { method: "POST", redirect: "manual", credentials: this.credentials, headers, body },
+      {
+        signal,
+        fetchImpl: (input, reqInit) => this.transport(new Request(input, reqInit), signal),
+      },
+    );
   }
 
   private preparePostParams(
@@ -201,7 +199,7 @@ export class MCPClient {
     name: unknown,
   ): JsonObject {
     if (sessionMode) return original;
-    if (original._meta !== undefined && !rpcObject(original._meta)) {
+    if (original._meta !== undefined && !isPlainObject(original._meta)) {
       throw new TypeError("MCP metadata must be an object");
     }
     const params: JsonObject = {
@@ -264,7 +262,7 @@ export class MCPClient {
 
   private resolveFallbackVersion(error: unknown): string {
     if (this.configuredMode !== "auto" || !(error instanceof MCPClientError)) throw error;
-    const supported = rpcObject(error.data) && Array.isArray(error.data.supported) ? error.data.supported : [];
+    const supported = isPlainObject(error.data) && Array.isArray(error.data.supported) ? error.data.supported : [];
     const version = MCP_SESSION_VERSIONS.find((candidate) => supported.includes(candidate));
     if (error.code === -32022 && version) return version;
     const fallbackStatus = error.status === 400 || error.status === 404 || error.status === 405 || error.status === 501;
@@ -348,10 +346,10 @@ export class MCPClient {
   async sendJsonRpc<T = unknown>(method: string, params: JsonObject = {}, options: MCPCallOptions = {}): Promise<T> {
     assertNotAborted(options.signal);
     const existingMeta = params._meta;
-    if (existingMeta !== undefined && !rpcObject(existingMeta)) {
+    if (existingMeta !== undefined && !isPlainObject(existingMeta)) {
       throw new TypeError("MCP metadata must be an object");
     }
-    if (options.meta !== undefined && !rpcObject(options.meta)) {
+    if (options.meta !== undefined && !isPlainObject(options.meta)) {
       throw new TypeError("MCP metadata must be an object");
     }
     const requestParams: JsonObject =
@@ -423,8 +421,8 @@ export class MCPClient {
     }
     if (
       kind === "task" &&
-      rpcObject(this.capabilities.extensions) &&
-      rpcObject(this.capabilities.extensions[MCP_TASKS])
+      isPlainObject(this.capabilities.extensions) &&
+      isPlainObject(this.capabilities.extensions[MCP_TASKS])
     ) {
       mcpTask(result);
       return result;
@@ -453,13 +451,13 @@ export class MCPClient {
   }
 
   private async resolveInputs(raw: unknown, result: JsonObject, signal?: AbortSignal): Promise<JsonObject> {
-    if (!rpcObject(raw)) throw new MCPClientError("Invalid MCP inputRequests");
+    if (!isPlainObject(raw)) throw new MCPClientError("Invalid MCP inputRequests");
     const requests = Object.entries(raw).map(([id, request]) => {
       if (
-        !rpcObject(request) ||
+        !isPlainObject(request) ||
         typeof request.method !== "string" ||
         !Object.hasOwn(MCP_INPUT_CAPABILITIES, request.method) ||
-        ("params" in request && !rpcObject(request.params)) ||
+        ("params" in request && !isPlainObject(request.params)) ||
         "id" in request ||
         "jsonrpc" in request
       ) {
@@ -468,7 +466,7 @@ export class MCPClient {
       const method = request.method as MCPInputMethod;
       const handler = this.handlers[method];
       if (!handler) throw new MCPInputPending(result);
-      const params = rpcObject(request.params) ? request.params : {};
+      const params = isPlainObject(request.params) ? request.params : {};
       this.checkInput(method, params);
       return { id, method, params, handler };
     });
@@ -478,7 +476,7 @@ export class MCPClient {
       const value = await handler(params, signal);
       assertNotAborted(signal);
       if (
-        !rpcObject(value) ||
+        !isPlainObject(value) ||
         (method === "roots/list" && !Array.isArray(value.roots)) ||
         (method === "elicitation/create" &&
           !["accept", "decline", "cancel"].some((action) => action === value.action)) ||
@@ -494,7 +492,7 @@ export class MCPClient {
 
   private checkInput(method: MCPInputMethod, params: JsonObject): void {
     const capability = this.capabilities[MCP_INPUT_CAPABILITIES[method]];
-    if (!rpcObject(capability)) throw new MCPClientError("MCP input capability was not declared");
+    if (!isPlainObject(capability)) throw new MCPClientError("MCP input capability was not declared");
     if (
       method === "sampling/createMessage" &&
       (!Array.isArray(params.messages) ||
@@ -514,7 +512,7 @@ export class MCPClient {
           : mode === "url" && "url" in capability;
       const valid =
         mode === "form"
-          ? rpcObject(params.requestedSchema) && params.requestedSchema.type === "object"
+          ? isPlainObject(params.requestedSchema) && params.requestedSchema.type === "object"
           : typeof params.url === "string" &&
             URL.canParse(params.url) &&
             ["http:", "https:"].includes(new URL(params.url).protocol);
@@ -527,7 +525,7 @@ export class MCPClient {
   private rememberTools(result: JsonObject): void {
     if (!Array.isArray(result.tools)) throw new MCPClientError("MCP tools/list did not return a tool array");
     result.tools = result.tools.filter((tool) => {
-      if (!rpcObject(tool) || typeof tool.name !== "string" || !rpcObject(tool.inputSchema)) return false;
+      if (!isPlainObject(tool) || typeof tool.name !== "string" || !isPlainObject(tool.inputSchema)) return false;
       this.toolSchemas.delete(tool.name);
       try {
         this.toolHeaders.set(tool.name, this.sessionMode ? [] : mcpParameterHeaders(tool.inputSchema));
@@ -563,11 +561,11 @@ export class MCPClient {
       ((result.resultType ?? "complete") !== "complete" ||
         !Array.isArray(result.supportedVersions) ||
         !result.supportedVersions.includes(version) ||
-        !rpcObject(result.capabilities))
+        !isPlainObject(result.capabilities))
     ) {
       throw new MCPClientError("Invalid MCP server/discover result");
     }
-    this.serverCapabilities = rpcObject(result.capabilities) ? result.capabilities : undefined;
+    this.serverCapabilities = isPlainObject(result.capabilities) ? result.capabilities : undefined;
   }
 
   async discover(capabilities?: JsonObject, options: MCPCallOptions = {}): Promise<unknown> {
@@ -658,7 +656,7 @@ export class MCPClient {
     if (this.sessionMode) return;
     if (!this.serverCapabilities) await this.discover(undefined, { signal });
     const extensions = this.serverCapabilities?.extensions;
-    if (!rpcObject(extensions) || !rpcObject(extensions[MCP_SKILLS])) {
+    if (!isPlainObject(extensions) || !isPlainObject(extensions[MCP_SKILLS])) {
       throw new MCPClientError("The MCP peer did not advertise the Skills extension");
     }
   }
@@ -702,7 +700,7 @@ export class MCPClient {
         const task = await this.getTask(taskId, { signal });
         await options.onTask?.(task);
         if (task.status === "completed" || task.status === "failed" || task.status === "cancelled") return task;
-        if (task.status === "input_required" && rpcObject(task.inputRequests)) {
+        if (task.status === "input_required" && isPlainObject(task.inputRequests)) {
           const pending = Object.fromEntries(Object.entries(task.inputRequests).filter(([key]) => !submitted.has(key)));
           if (Object.keys(pending).length) {
             await this.updateTask(taskId, await this.resolveInputs(pending, task, signal), { signal });

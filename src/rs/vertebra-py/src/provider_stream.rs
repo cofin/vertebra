@@ -15,9 +15,9 @@ use vertebra_core::outbound::provider::{
 };
 use vertebra_core::outbound::{FrameError, OutboundError};
 
-use crate::async_bridge::{ready_err, ready_ok, spawn_rust_db_task};
 use crate::errors::http_exception_types;
 use crate::http_client::outbound_error_to_py;
+use crate::{ready_err, ready_ok, spawn_rust_db_task};
 
 /// Map a [`ProviderError`] to its Python exception.
 pub fn provider_error_to_py(py: Python<'_>, err: ProviderError) -> PyErr {

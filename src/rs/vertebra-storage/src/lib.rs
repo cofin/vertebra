@@ -2,7 +2,6 @@
 
 pub mod gcp_auth;
 pub mod oci;
-pub mod r2;
 pub mod signing;
 pub mod store;
 
@@ -33,14 +32,13 @@ use crate::oci::{
     OciCavageCredentials, OciParConfig, build_oci_par_url, extract_oci_par_object_key,
     sign_oci_cavage_request,
 };
-use crate::r2::chunk_uniform_parts;
 use crate::signing::{
     AwsSigV4HeaderConfig, AzureSasConfig, GcsSignConfig, GcsV4CanonicalRequest, GcsVerifyConfig,
     HmacSigner, S3SignConfig, resolve_gcs_endpoint_origin,
 };
 use crate::store::{
     MultipartUploadSession, ObjectStoreEngine, PutConditionalOptions, StorageError,
-    StoredObjectMeta, block_on_storage, runtime_handle, validate_expected_hex,
+    StoredObjectMeta, block_on_storage, chunk_uniform_parts, runtime_handle, validate_expected_hex,
 };
 
 fn make_typing_err(class_name: &'static str, message: String) -> PyErr {

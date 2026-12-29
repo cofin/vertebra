@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 use pyo3::exceptions::{PyConnectionResetError, PyStopIteration};
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
-use pyo3::types::{PyBytes, PyDict, PyInt};
+use pyo3::types::{PyBytes, PyDict};
 use vertebra_core::py_async::ready_ok;
 
 use super::get_empty_awaitable;
@@ -403,28 +403,150 @@ impl AsgiStreamChannel {
     }
 }
 
-fn write_lines(out: &mut String, prefix: &str, value: &str) {
-    // Match str.splitlines(), including lone CR and Unicode line separators.
-    let mut rest = value;
-    loop {
-        out.push_str(prefix);
-        let Some(index) = rest.find([
-            '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
-        ]) else {
-            out.push_str(rest);
-            out.push_str("\r\n");
-            break;
-        };
-        out.push_str(&rest[..index]);
-        out.push_str("\r\n");
-        rest = &rest[index..];
-        rest = rest
-            .strip_prefix("\r\n")
-            .unwrap_or_else(|| &rest[rest.chars().next().unwrap().len_utf8()..]);
-        if rest.is_empty() {
-            break;
+/// Split an SSE field value on CRLF, LF, or standalone CR, preserving trailing empty lines.
+fn for_each_sse_line(text: &str, mut emit: impl FnMut(&str)) {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                emit(&text[start..i]);
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+            }
+            b'\n' => {
+                emit(&text[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
+    emit(&text[start..]);
+}
+
+fn write_sse_field_clean(
+    out: &mut Vec<u8>,
+    prefix: &[u8],
+    value: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let text_obj = value.str()?;
+    let bytes = text_obj.to_str()?.as_bytes();
+    let mut wrote_prefix = false;
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'\r' | b'\n' | b'\0') {
+            if idx > start {
+                if !wrote_prefix {
+                    out.extend_from_slice(prefix);
+                    wrote_prefix = true;
+                }
+                out.extend_from_slice(&bytes[start..idx]);
+            }
+            start = idx + 1;
+        }
+    }
+    if start < bytes.len() {
+        if !wrote_prefix {
+            out.extend_from_slice(prefix);
+            wrote_prefix = true;
+        }
+        out.extend_from_slice(&bytes[start..]);
+    }
+    if wrote_prefix {
+        out.extend_from_slice(b"\r\n");
+    }
+    Ok(())
+}
+
+fn write_u64_decimal(out: &mut Vec<u8>, mut value: u64) {
+    if value == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
+/// Encode an SSE event dict directly into `out` using CR/LF-only SSE line splitting.
+pub(crate) fn encode_sse_message_into(
+    message: &Bound<'_, PyDict>,
+    out: &mut Vec<u8>,
+) -> PyResult<()> {
+    let py = message.py();
+    let data_opt = message.get_item(pyo3::intern!(py, "data"))?;
+    let event_opt = message
+        .get_item(pyo3::intern!(py, "event"))?
+        .filter(|v| !v.is_none());
+    let id_opt = message
+        .get_item(pyo3::intern!(py, "id"))?
+        .filter(|v| !v.is_none());
+    let retry_opt = message
+        .get_item(pyo3::intern!(py, "retry"))?
+        .filter(|v| !v.is_none());
+    let comment_opt = message
+        .get_item(pyo3::intern!(py, "comment"))?
+        .filter(|v| !v.is_none());
+
+    let data_py_str = data_opt
+        .filter(|v| !v.is_none())
+        .map(|v| v.str())
+        .transpose()?;
+    let data_str = data_py_str.as_ref().map(|s| s.to_str()).transpose()?;
+
+    if data_str.unwrap_or("").is_empty()
+        && event_opt.is_none()
+        && id_opt.is_none()
+        && retry_opt.is_none()
+        && comment_opt.is_none()
+    {
+        return Ok(());
+    }
+
+    if let Some(ref c) = comment_opt {
+        let c_str = c.str()?;
+        for_each_sse_line(c_str.to_str()?, |line| {
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        });
+    }
+    if let Some(ref id_v) = id_opt {
+        write_sse_field_clean(out, b"id: ", id_v)?;
+    }
+    if let Some(ref ev_v) = event_opt {
+        write_sse_field_clean(out, b"event: ", ev_v)?;
+    }
+    if let Some(ref r_v) = retry_opt
+        && let Ok(retry_num) = r_v.extract::<i64>()
+        && retry_num >= 0
+    {
+        out.extend_from_slice(b"retry: ");
+        write_u64_decimal(out, retry_num as u64);
+        out.extend_from_slice(b"\r\n");
+    }
+    if let Some(d) = data_str {
+        for_each_sse_line(d, |line| {
+            out.extend_from_slice(b"data: ");
+            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        });
+    }
+    out.extend_from_slice(b"\r\n");
+    Ok(())
 }
 
 #[pyfunction]
@@ -432,54 +554,7 @@ pub fn encode_sse_message<'py>(
     py: Python<'py>,
     message: &Bound<'py, PyDict>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let data = message
-        .get_item(pyo3::intern!(py, "data"))?
-        .map(|v| v.str())
-        .transpose()?;
-    let text = data.as_ref().map(|s| s.to_str()).transpose()?.unwrap_or("");
-    let comment = message
-        .get_item(pyo3::intern!(py, "comment"))?
-        .filter(|v| !v.is_none());
-    let id = message
-        .get_item(pyo3::intern!(py, "id"))?
-        .filter(|v| !v.is_none());
-    let event = message
-        .get_item(pyo3::intern!(py, "event"))?
-        .filter(|v| !v.is_none());
-    let retry = message
-        .get_item(pyo3::intern!(py, "retry"))?
-        .filter(|v| !v.is_none());
-    if text.is_empty() && comment.is_none() && id.is_none() && event.is_none() && retry.is_none() {
-        return Ok(PyBytes::new(py, b""));
-    }
-    let mut out = String::with_capacity(text.len() + 64);
-    if let Some(comment) = comment {
-        write_lines(&mut out, ": ", comment.str()?.to_str()?);
-    }
-    for (prefix, field) in [("id: ", id), ("event: ", event)] {
-        if let Some(value) = field {
-            let value = value.str()?;
-            let clean = value
-                .to_str()?
-                .chars()
-                .filter(|c| !matches!(c, '\r' | '\n' | '\0'));
-            let mut clean = clean.peekable();
-            if clean.peek().is_some() {
-                out.push_str(prefix);
-                out.extend(clean);
-                out.push_str("\r\n");
-            }
-        }
-    }
-    if let Some(retry) = retry
-        && retry.is_instance_of::<PyInt>()
-        && retry.ge(0)?
-    {
-        out.push_str("retry: ");
-        out.push_str(retry.str()?.to_str()?);
-        out.push_str("\r\n");
-    }
-    write_lines(&mut out, "data: ", text);
-    out.push_str("\r\n");
-    Ok(PyBytes::new(py, out.as_bytes()))
+    let mut out = Vec::new();
+    encode_sse_message_into(message, &mut out)?;
+    Ok(PyBytes::new(py, &out))
 }

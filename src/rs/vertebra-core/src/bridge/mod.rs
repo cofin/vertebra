@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
-use crate::layout::CacheLine;
+use crate::buffer::CacheLine;
 use crate::notify::Notifier;
 use crate::realtime::{GrantPut, GrantRecord};
 use crate::transport::{
@@ -870,6 +870,7 @@ impl BatchBridge {
     }
 
     /// Clear any registered pub/sub publish callback.
+    #[cfg(test)]
     pub fn clear_pubsub_sink(&self) {
         if let Ok(mut registered) = self.pubsub_sink.write() {
             *registered = None;
@@ -1136,14 +1137,6 @@ impl BatchBridge {
             Ok(()) => Ok(()),
             Err(resps) => self.resp_tx.send(resps),
         }
-    }
-
-    /// Submit responses from an async context.
-    pub async fn submit_responses_async(
-        &self,
-        responses: Vec<BridgeResponse>,
-    ) -> Result<(), tokio::sync::mpsc::error::SendError<Vec<BridgeResponse>>> {
-        self.submit_responses(responses)
     }
 
     /// Receive responses asynchronously when no direct [`ResponseSink`] is registered.

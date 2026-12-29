@@ -17,6 +17,8 @@ from typing import Literal
 
 import msgspec
 
+from tools.scripts._wheel_verify import discover_extension_manifests, extension_module_name
+
 __all__ = (
     "CODEGEN_FLAGS",
     "EXTENSION_MANIFESTS",
@@ -62,35 +64,7 @@ CODEGEN_FLAGS: dict[str, str] = {
 }
 
 
-def discover_extension_manifests(rs_workspace: Path = _RS_WORKSPACE) -> tuple[Path, ...]:
-    """Return PyO3 extension manifests: root-configured `vertebra-py` plus every crate shipping its own wheel.
-
-    Optional extension crates are identified by a crate-local maturin `pyproject.toml`
-    (`src/rs/vertebra-<name>/pyproject.toml`), so new driver wheels join the PGO pipeline
-    without editing this module.
-    """
-    optional = sorted(
-        pyproject.parent / "Cargo.toml"
-        for pyproject in rs_workspace.glob("vertebra-*/pyproject.toml")
-        if pyproject.parent.name != "vertebra-http" and (pyproject.parent / "Cargo.toml").is_file()
-    )
-    return (rs_workspace / "vertebra-py" / "Cargo.toml", *optional)
-
-
-def extension_module_name(manifest_path: Path) -> str:
-    """Return the importable Python module for a PyO3 crate (`vertebra-duckdb` -> `vertebra.db.adapters.duckdb._native`)."""
-    crate_dir = manifest_path.parent.name
-    if crate_dir == "vertebra-py":
-        return "vertebra._vertebra"
-    slug = crate_dir.removeprefix("vertebra-")
-    if slug == "bundler":
-        return "vertebra.build._native"
-    if slug == "storage":
-        return "vertebra.storage._native"
-    return f"vertebra.db.adapters.{slug}._native"
-
-
-EXTENSION_MANIFESTS: tuple[Path, ...] = discover_extension_manifests()
+EXTENSION_MANIFESTS: tuple[Path, ...] = discover_extension_manifests(_RS_WORKSPACE)
 
 
 class RustPGOConfig(msgspec.Struct, frozen=True, gc=False, cache_hash=True):

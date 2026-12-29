@@ -24,7 +24,6 @@ use crate::asgi::AsgiScope;
 use crate::headers::{Headers, compact_pairs_dict, path_params_dict, wire_str};
 use crate::rsgi::http::RsgiHttpProtocol;
 use crate::rsgi::scope::RsgiScope;
-use crate::synthetic::SyntheticRequest;
 use crate::wsgi::environ::WsgiEnviron;
 
 #[inline]
@@ -217,93 +216,141 @@ impl Request {
     }
 }
 
-fn build_synthetic_snapshot_with_peer(
-    method: &str,
-    path: &str,
-    headers_raw: &[u8],
-    body: &[u8],
-    correlation_id: u64,
-    handler_id: u64,
-    http_version: &str,
-    request_flags: u8,
-    path_params_raw: &[u8],
-    peer_addr: Option<std::net::SocketAddr>,
-) -> Arc<BatchSnapshot> {
-    let Some(addr) = peer_addr else {
-        return SyntheticRequest::build_with_path_params(
+/// Shared synthetic batch builder for standalone request proxies and protocol scopes.
+pub struct SyntheticRequest;
+
+impl SyntheticRequest {
+    #[inline]
+    pub fn method_tag(method: &str) -> u8 {
+        method_tag_from_str(method)
+    }
+
+    #[inline]
+    pub fn http_version_tag(http_version: &str) -> u8 {
+        match http_version {
+            "1.0" => 0,
+            "1.1" => 1,
+            "2" | "2.0" => 2,
+            "3" | "3.0" => 3,
+            _ => 1,
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "builder mirrors TransportNode fields directly across standalone request tests and scopes"
+    )]
+    pub fn build(
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        headers_raw: &[u8],
+        body: &[u8],
+        correlation_id: u64,
+        handler_id: u64,
+        http_version: &str,
+    ) -> Arc<BatchSnapshot> {
+        Self::build_with_path_params(
             method,
             path,
-            None,
+            query,
             headers_raw,
             body,
             correlation_id,
             handler_id,
             http_version,
-            request_flags,
-            path_params_raw,
+            0,
+            b"",
+            None,
+        )
+    }
+
+    /// Build a one-node batch carrying optional router path parameters
+    /// ([`vertebra_core::transport::encode_path_params`] format) and optional peer address.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "builder mirrors TransportNode fields directly without allocating an options wrapper"
+    )]
+    pub fn build_with_path_params(
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        headers_raw: &[u8],
+        body: &[u8],
+        correlation_id: u64,
+        handler_id: u64,
+        http_version: &str,
+        request_flags: u8,
+        path_params_raw: &[u8],
+        peer_addr: Option<std::net::SocketAddr>,
+    ) -> Arc<BatchSnapshot> {
+        let (clean_path, clean_query) = match query {
+            Some(q) => (path, q),
+            None => path.split_once('?').unwrap_or((path, "")),
+        };
+        let path_bytes = clean_path.as_bytes();
+        let query_bytes = clean_query.as_bytes();
+        let (peer_buf, peer_len) = encode_peer_addr(peer_addr);
+        let method_tag = Self::method_tag(method);
+        let custom_method_bytes: &[u8] = if method_tag == METHOD_TAG_CUSTOM {
+            let raw = method.as_bytes();
+            &raw[..raw.len().min(MAX_CUSTOM_METHOD_LEN)]
+        } else {
+            b""
+        };
+        let mut slab = Vec::with_capacity(
+            path_bytes.len()
+                + query_bytes.len()
+                + headers_raw.len()
+                + body.len()
+                + path_params_raw.len()
+                + peer_len as usize
+                + custom_method_bytes.len(),
         );
-    };
-    let (clean_path, clean_query) = path.split_once('?').unwrap_or((path, ""));
-    let path_bytes = clean_path.as_bytes();
-    let query_bytes = clean_query.as_bytes();
-    let (peer_buf, peer_len) = encode_peer_addr(Some(addr));
-    let method_tag = method_tag_from_str(method);
-    let custom_method_bytes: &[u8] = if method_tag == METHOD_TAG_CUSTOM {
-        let raw = method.as_bytes();
-        &raw[..raw.len().min(MAX_CUSTOM_METHOD_LEN)]
-    } else {
-        b""
-    };
-    let mut slab = Vec::with_capacity(
-        path_bytes.len()
-            + query_bytes.len()
-            + headers_raw.len()
-            + body.len()
-            + path_params_raw.len()
-            + peer_len as usize
-            + custom_method_bytes.len(),
-    );
 
-    let path_offset = 0u32;
-    let path_len = path_bytes.len() as u32;
-    slab.extend_from_slice(path_bytes);
+        let path_offset = 0u32;
+        let path_len = path_bytes.len() as u32;
+        slab.extend_from_slice(path_bytes);
 
-    let query_offset = slab.len() as u32;
-    let query_len = query_bytes.len() as u32;
-    slab.extend_from_slice(query_bytes);
+        let query_offset = slab.len() as u32;
+        let query_len = query_bytes.len() as u32;
+        slab.extend_from_slice(query_bytes);
 
-    let headers_offset = slab.len() as u32;
-    let headers_len = headers_raw.len() as u32;
-    slab.extend_from_slice(headers_raw);
+        let headers_offset = slab.len() as u32;
+        let headers_len = headers_raw.len() as u32;
+        slab.extend_from_slice(headers_raw);
 
-    let body_offset = slab.len() as u32;
-    let body_len = body.len() as u32;
-    slab.extend_from_slice(body);
-    slab.extend_from_slice(path_params_raw);
-    slab.extend_from_slice(&peer_buf[..peer_len as usize]);
-    slab.extend_from_slice(custom_method_bytes);
+        let body_offset = slab.len() as u32;
+        let body_len = body.len() as u32;
+        slab.extend_from_slice(body);
+        slab.extend_from_slice(path_params_raw);
+        if peer_len > 0 {
+            slab.extend_from_slice(&peer_buf[..peer_len as usize]);
+        }
+        slab.extend_from_slice(custom_method_bytes);
 
-    let node = TransportNode {
-        method_tag,
-        http_version_tag: SyntheticRequest::http_version_tag(http_version),
-        request_flags,
-        peer_addr_len: peer_len,
-        path_params_len: path_params_raw.len() as u32,
-        handler_id,
-        correlation_id,
-        path_offset,
-        path_len,
-        query_offset,
-        query_len,
-        headers_offset,
-        headers_len,
-        body_offset,
-        body_len,
-        custom_method_len: custom_method_bytes.len() as u8,
-        _reserved: [0; 7],
-    };
+        let node = TransportNode {
+            method_tag,
+            http_version_tag: Self::http_version_tag(http_version),
+            request_flags,
+            peer_addr_len: peer_len,
+            path_params_len: path_params_raw.len() as u32,
+            handler_id,
+            correlation_id,
+            path_offset,
+            path_len,
+            query_offset,
+            query_len,
+            headers_offset,
+            headers_len,
+            body_offset,
+            body_len,
+            custom_method_len: custom_method_bytes.len() as u8,
+            _reserved: [0; 7],
+        };
 
-    Arc::new(BatchSnapshot::new(slab, vec![node]))
+        Arc::new(BatchSnapshot::new(slab, vec![node]))
+    }
 }
 
 #[pymethods]
@@ -388,9 +435,10 @@ impl Request {
             None => None,
         };
 
-        let snapshot = build_synthetic_snapshot_with_peer(
+        let snapshot = SyntheticRequest::build_with_path_params(
             method,
             path,
+            None,
             &raw_headers,
             &body_bytes,
             request_id,
@@ -1137,12 +1185,13 @@ assert req_clean.raw_path == b"/users/42"
     }
 
     #[test]
-    fn build_synthetic_snapshot_with_peer_encodes_custom_method_and_standard_tags() {
+    fn synthetic_request_encodes_custom_method_and_standard_tags() {
         let addr: std::net::SocketAddr = "203.0.113.5:54321".parse().unwrap();
         let params = encode_path_params([("id", "42")]);
-        let custom = build_synthetic_snapshot_with_peer(
+        let custom = SyntheticRequest::build_with_path_params(
             "PROPFIND",
             "/dav/doc",
+            None,
             b"",
             b"body",
             1,
@@ -1159,9 +1208,10 @@ assert req_clean.raw_path == b"/users/42"
         assert_eq!(custom.method(0), "PROPFIND");
         assert_eq!(custom.peer_addr(0), Some(addr));
 
-        let trace = build_synthetic_snapshot_with_peer(
+        let trace = SyntheticRequest::build_with_path_params(
             "TRACE",
             "/diag",
+            None,
             b"",
             b"",
             2,
@@ -1175,9 +1225,10 @@ assert req_clean.raw_path == b"/users/42"
         assert_eq!(trace.node(0).custom_method_len, 0);
         assert_eq!(trace.method(0), "TRACE");
 
-        let connect = build_synthetic_snapshot_with_peer(
+        let connect = SyntheticRequest::build_with_path_params(
             "CONNECT",
             "/tunnel",
+            None,
             b"",
             b"",
             3,
@@ -1190,6 +1241,16 @@ assert req_clean.raw_path == b"/users/42"
         assert_eq!(connect.node(0).method_tag, 8);
         assert_eq!(connect.node(0).custom_method_len, 0);
         assert_eq!(connect.method(0), "CONNECT");
+
+        let long_method = "X".repeat(MAX_CUSTOM_METHOD_LEN + 1);
+        let clamped = SyntheticRequest::build(&long_method, "/dav", None, b"", b"", 4, 1, "1.1");
+        let clamped_node = clamped.node(0);
+        assert_eq!(clamped_node.method_tag, METHOD_TAG_CUSTOM);
+        assert_eq!(
+            clamped_node.custom_method_len as usize,
+            MAX_CUSTOM_METHOD_LEN
+        );
+        assert_eq!(clamped.method(0).len(), MAX_CUSTOM_METHOD_LEN);
     }
 
     #[test]

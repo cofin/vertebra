@@ -4,7 +4,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use thiserror::Error;
 use vertebra_db::py_errors::{
-    SqlStateCategory, classify_sqlstate, instantiate_db_exc, resolve_db_exceptions,
+    DbErrorClass, SqlStateCategory, classify_sqlstate, instantiate_db_exc, resolve_db_exceptions,
 };
 
 /// Canonical Vertebra database exception category for a MySQL or MariaDB failure.
@@ -22,19 +22,25 @@ pub enum MySQLErrorKind {
 }
 
 impl MySQLErrorKind {
+    /// Map this MySQL error category to its canonical [`DbErrorClass`].
+    #[must_use]
+    pub const fn as_db_error_class(self) -> DbErrorClass {
+        match self {
+            Self::ImproperConfiguration => DbErrorClass::ImproperConfiguration,
+            Self::ConnectionFailure => DbErrorClass::ConnectionFailure,
+            Self::IntegrityError => DbErrorClass::Integrity,
+            Self::SerializationFailure => DbErrorClass::SerializationFailure,
+            Self::QueryCancelled => DbErrorClass::QueryCancelled,
+            Self::DataError => DbErrorClass::Data,
+            Self::ProgrammingError => DbErrorClass::Programming,
+            Self::OperationalError => DbErrorClass::Operational,
+            Self::NotFound => DbErrorClass::NotFound,
+        }
+    }
+
     /// Returns the exception class name in `vertebra.db.exceptions`.
     pub const fn python_exception_name(self) -> &'static str {
-        match self {
-            Self::ImproperConfiguration => "ImproperConfigurationError",
-            Self::ConnectionFailure => "ConnectionFailure",
-            Self::IntegrityError => "IntegrityError",
-            Self::SerializationFailure => "SerializationFailure",
-            Self::QueryCancelled => "QueryCancelledError",
-            Self::DataError => "DataError",
-            Self::ProgrammingError => "ProgrammingError",
-            Self::OperationalError => "OperationalError",
-            Self::NotFound => "NotFoundError",
-        }
+        self.as_db_error_class().class_name()
     }
 }
 
@@ -190,17 +196,7 @@ impl MySQLError {
         let Ok(types) = resolve_db_exceptions(py) else {
             return PyRuntimeError::new_err(self.message.clone());
         };
-        let ty = match self.kind {
-            MySQLErrorKind::ImproperConfiguration => &types.improper_configuration,
-            MySQLErrorKind::ConnectionFailure => &types.connection_failure,
-            MySQLErrorKind::IntegrityError => &types.integrity,
-            MySQLErrorKind::SerializationFailure => &types.serialization_failure,
-            MySQLErrorKind::QueryCancelled => &types.query_cancelled,
-            MySQLErrorKind::DataError => &types.data,
-            MySQLErrorKind::ProgrammingError => &types.programming,
-            MySQLErrorKind::OperationalError => &types.operational,
-            MySQLErrorKind::NotFound => &types.not_found,
-        };
+        let ty = self.kind.as_db_error_class().exception_type(types);
         let is_transient = matches!(
             self.kind,
             MySQLErrorKind::ConnectionFailure | MySQLErrorKind::SerializationFailure

@@ -155,11 +155,9 @@ paths = [
   "src/rs/vertebra-http/src/health.rs",
   "src/rs/vertebra-http/src/lib.rs",
   "src/rs/vertebra-http/src/main.rs",
-  "src/rs/vertebra-http/src/multipart.rs",
   "src/rs/vertebra-http/src/payload.rs",
   "src/rs/vertebra-http/src/profile.rs",
   "src/rs/vertebra-http/src/response/**",
-  "src/rs/vertebra-http/src/routing.rs",
   "src/rs/vertebra-http/src/server.rs"
 ]
 
@@ -172,7 +170,6 @@ paths = [
   "src/rs/vertebra-http/src/h2c.rs",
   "src/rs/vertebra-http/src/hmr.rs",
   "src/rs/vertebra-http/src/http3.rs",
-  "src/rs/vertebra-http/src/mcp_bridge.rs",
   "src/rs/vertebra-http/src/pubsub.rs",
   "src/rs/vertebra-http/src/sse.rs",
   "src/rs/vertebra-http/src/tls.rs",

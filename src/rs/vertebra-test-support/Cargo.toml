@@ -23,7 +23,7 @@ sha2 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, optional = true }
-vertebra-db = { path = "../vertebra-db", default-features = false, features = ["broker", "test-support"], optional = true }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["broker"], optional = true }
 
 [features]
 default = []

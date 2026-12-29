@@ -32,11 +32,108 @@ pub const DEFAULT_DATAGRAM_CHANNEL_CAPACITY: usize = 256;
 const QUIC_VARINT_MAX: u64 = (1u64 << 62) - 1;
 
 type WtBidiStream = h3_quinn::BidiStream<Bytes>;
-type WtSendHalf = BufRecvStream<<WtBidiStream as H3BidiStream<Bytes>>::SendStream, Bytes>;
-type WtRecvHalf = BufRecvStream<<WtBidiStream as H3BidiStream<Bytes>>::RecvStream, Bytes>;
+type WtBidiSendStream = BufRecvStream<<WtBidiStream as H3BidiStream<Bytes>>::SendStream, Bytes>;
+type WtBidiRecvStream = BufRecvStream<<WtBidiStream as H3BidiStream<Bytes>>::RecvStream, Bytes>;
 pub(crate) type WtUniRecvStream = BufRecvStream<h3_quinn::RecvStream, Bytes>;
 pub(crate) type WtUniSendStream = BufRecvStream<h3_quinn::SendStream<Bytes>, Bytes>;
 pub(crate) type CloseCommand = (u32, String, oneshot::Sender<()>);
+
+enum WtSendInner {
+    Bidi(WtBidiSendStream),
+    Uni(WtUniSendStream),
+}
+
+enum WtRecvInner {
+    Bidi(WtBidiRecvStream),
+    Uni(WtUniRecvStream),
+}
+
+pub(crate) struct WtSendHalf(AsyncMutex<WtSendInner>);
+
+impl WtSendHalf {
+    fn bidi(inner: WtBidiSendStream) -> Self {
+        Self(AsyncMutex::new(WtSendInner::Bidi(inner)))
+    }
+
+    fn uni(inner: WtUniSendStream) -> Self {
+        Self(AsyncMutex::new(WtSendInner::Uni(inner)))
+    }
+
+    pub(crate) async fn send(&self, data: &[u8]) -> Result<(), WebTransportError> {
+        let mut guard = self.0.lock().await;
+        match &mut *guard {
+            WtSendInner::Bidi(s) => s.write_all(data).await,
+            WtSendInner::Uni(s) => s.write_all(data).await,
+        }
+        .map_err(|e| WebTransportError::Stream(e.to_string()))
+    }
+
+    pub(crate) async fn finish(&self) -> Result<(), WebTransportError> {
+        let mut guard = self.0.lock().await;
+        match &mut *guard {
+            WtSendInner::Bidi(s) => s.shutdown().await,
+            WtSendInner::Uni(s) => s.shutdown().await,
+        }
+        .map_err(|e| WebTransportError::Stream(e.to_string()))
+    }
+
+    pub(crate) async fn reset(&self, error_code: u64) {
+        let mut guard = self.0.lock().await;
+        match &mut *guard {
+            WtSendInner::Bidi(s) => H3SendStream::reset(s, error_code),
+            WtSendInner::Uni(s) => H3SendStream::reset(s, error_code),
+        }
+    }
+
+    fn try_reset(&self, error_code: u64) {
+        if let Ok(mut guard) = self.0.try_lock() {
+            match &mut *guard {
+                WtSendInner::Bidi(s) => H3SendStream::reset(s, error_code),
+                WtSendInner::Uni(s) => H3SendStream::reset(s, error_code),
+            }
+        }
+    }
+}
+
+pub(crate) struct WtRecvHalf(AsyncMutex<WtRecvInner>);
+
+impl WtRecvHalf {
+    fn bidi(inner: WtBidiRecvStream) -> Self {
+        Self(AsyncMutex::new(WtRecvInner::Bidi(inner)))
+    }
+
+    fn uni(inner: WtUniRecvStream) -> Self {
+        Self(AsyncMutex::new(WtRecvInner::Uni(inner)))
+    }
+
+    pub(crate) async fn recv(&self, max_bytes: usize) -> Result<Bytes, WebTransportError> {
+        if max_bytes == 0 {
+            return Ok(Bytes::new());
+        }
+        let mut guard = self.0.lock().await;
+        match &mut *guard {
+            WtRecvInner::Bidi(r) => recv_bounded(r, max_bytes).await,
+            WtRecvInner::Uni(r) => recv_bounded(r, max_bytes).await,
+        }
+    }
+
+    pub(crate) async fn stop_sending(&self, error_code: u64) {
+        let mut guard = self.0.lock().await;
+        match &mut *guard {
+            WtRecvInner::Bidi(r) => H3RecvStream::stop_sending(r, error_code),
+            WtRecvInner::Uni(r) => H3RecvStream::stop_sending(r, error_code),
+        }
+    }
+
+    fn try_stop_sending(&self, error_code: u64) {
+        if let Ok(mut guard) = self.0.try_lock() {
+            match &mut *guard {
+                WtRecvInner::Bidi(r) => H3RecvStream::stop_sending(r, error_code),
+                WtRecvInner::Uni(r) => H3RecvStream::stop_sending(r, error_code),
+            }
+        }
+    }
+}
 
 /// Errors returned by WebTransport session and stream operations.
 #[derive(Debug, thiserror::Error)]
@@ -149,8 +246,8 @@ async fn recv_bounded<R: tokio::io::AsyncRead + Unpin>(
 /// Bidirectional WebTransport stream backed by split buffered QUIC stream halves.
 pub struct WebTransportStream {
     stream_id: u64,
-    send: AsyncMutex<WtSendHalf>,
-    recv: AsyncMutex<WtRecvHalf>,
+    send: Arc<WtSendHalf>,
+    recv: Arc<WtRecvHalf>,
 }
 
 impl WebTransportStream {
@@ -159,9 +256,17 @@ impl WebTransportStream {
         let (send, recv) = H3BidiStream::split(stream);
         Self {
             stream_id,
-            send: AsyncMutex::new(send),
-            recv: AsyncMutex::new(recv),
+            send: Arc::new(WtSendHalf::bidi(send)),
+            recv: Arc::new(WtRecvHalf::bidi(recv)),
         }
+    }
+
+    pub(crate) fn send_half(&self) -> Arc<WtSendHalf> {
+        Arc::clone(&self.send)
+    }
+
+    pub(crate) fn recv_half(&self) -> Arc<WtRecvHalf> {
+        Arc::clone(&self.recv)
     }
 
     /// Return the underlying QUIC stream ID.
@@ -171,48 +276,34 @@ impl WebTransportStream {
 
     /// Read up to `max_bytes` from the receive half of this stream. Returns empty `Bytes` on EOF.
     pub async fn recv(&self, max_bytes: usize) -> Result<Bytes, WebTransportError> {
-        if max_bytes == 0 {
-            return Ok(Bytes::new());
-        }
-        let mut guard = self.recv.lock().await;
-        recv_bounded(&mut *guard, max_bytes).await
+        self.recv.recv(max_bytes).await
     }
 
     /// Write all bytes in `data` onto the send half of this stream.
     pub async fn send(&self, data: &[u8]) -> Result<(), WebTransportError> {
-        let mut guard = self.send.lock().await;
-        guard
-            .write_all(data)
-            .await
-            .map_err(|e| WebTransportError::Stream(e.to_string()))
+        self.send.send(data).await
     }
 
     /// Finish the send half of this stream (sending QUIC FIN).
     pub async fn finish(&self) -> Result<(), WebTransportError> {
-        let mut guard = self.send.lock().await;
-        guard
-            .shutdown()
-            .await
-            .map_err(|e| WebTransportError::Stream(e.to_string()))
+        self.send.finish().await
     }
 
     /// Abruptly reset the send half with `error_code`.
     pub async fn reset(&self, error_code: u64) {
-        let mut guard = self.send.lock().await;
-        H3SendStream::reset(&mut *guard, error_code);
+        self.send.reset(error_code).await;
     }
 
     /// Send `STOP_SENDING` on the receive half with `error_code`.
     pub async fn stop_sending(&self, error_code: u64) {
-        let mut guard = self.recv.lock().await;
-        H3RecvStream::stop_sending(&mut *guard, error_code);
+        self.recv.stop_sending(error_code).await;
     }
 }
 
 /// Incoming client-initiated unidirectional WebTransport stream.
 pub struct WebTransportRecvStream {
     stream_id: u64,
-    recv: AsyncMutex<WtUniRecvStream>,
+    recv: Arc<WtRecvHalf>,
 }
 
 impl WebTransportRecvStream {
@@ -220,8 +311,12 @@ impl WebTransportRecvStream {
         let stream_id = H3RecvStream::recv_id(&stream).into_inner();
         Self {
             stream_id,
-            recv: AsyncMutex::new(stream),
+            recv: Arc::new(WtRecvHalf::uni(stream)),
         }
+    }
+
+    pub(crate) fn recv_half(&self) -> Arc<WtRecvHalf> {
+        Arc::clone(&self.recv)
     }
 
     /// Return the underlying QUIC stream ID.
@@ -231,24 +326,19 @@ impl WebTransportRecvStream {
 
     /// Read up to `max_bytes` from this receive stream. Returns empty `Bytes` on EOF.
     pub async fn recv(&self, max_bytes: usize) -> Result<Bytes, WebTransportError> {
-        if max_bytes == 0 {
-            return Ok(Bytes::new());
-        }
-        let mut guard = self.recv.lock().await;
-        recv_bounded(&mut *guard, max_bytes).await
+        self.recv.recv(max_bytes).await
     }
 
     /// Send `STOP_SENDING` on this receive stream with `error_code`.
     pub async fn stop_sending(&self, error_code: u64) {
-        let mut guard = self.recv.lock().await;
-        H3RecvStream::stop_sending(&mut *guard, error_code);
+        self.recv.stop_sending(error_code).await;
     }
 }
 
 /// Outgoing server-initiated unidirectional WebTransport stream.
 pub struct WebTransportSendStream {
     stream_id: u64,
-    send: AsyncMutex<WtUniSendStream>,
+    send: Arc<WtSendHalf>,
 }
 
 impl WebTransportSendStream {
@@ -256,8 +346,12 @@ impl WebTransportSendStream {
         let stream_id = H3SendStream::send_id(&stream).into_inner();
         Self {
             stream_id,
-            send: AsyncMutex::new(stream),
+            send: Arc::new(WtSendHalf::uni(stream)),
         }
+    }
+
+    pub(crate) fn send_half(&self) -> Arc<WtSendHalf> {
+        Arc::clone(&self.send)
     }
 
     /// Return the underlying QUIC stream ID.
@@ -267,26 +361,17 @@ impl WebTransportSendStream {
 
     /// Write all bytes in `data` onto this send stream.
     pub async fn send(&self, data: &[u8]) -> Result<(), WebTransportError> {
-        let mut guard = self.send.lock().await;
-        guard
-            .write_all(data)
-            .await
-            .map_err(|e| WebTransportError::Stream(e.to_string()))
+        self.send.send(data).await
     }
 
     /// Finish this send stream (sending QUIC FIN).
     pub async fn finish(&self) -> Result<(), WebTransportError> {
-        let mut guard = self.send.lock().await;
-        guard
-            .shutdown()
-            .await
-            .map_err(|e| WebTransportError::Stream(e.to_string()))
+        self.send.finish().await
     }
 
     /// Abruptly reset this send stream with `error_code`.
     pub async fn reset(&self, error_code: u64) {
-        let mut guard = self.send.lock().await;
-        H3SendStream::reset(&mut *guard, error_code);
+        self.send.reset(error_code).await;
     }
 }
 
@@ -384,15 +469,9 @@ impl WebTransportRegistry {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(rejected))
             | Err(mpsc::error::TrySendError::Closed(rejected)) => {
-                if let Ok(mut send) = rejected.send.try_lock() {
-                    H3SendStream::reset(&mut *send, h3::error::Code::H3_REQUEST_REJECTED.value());
-                }
-                if let Ok(mut recv) = rejected.recv.try_lock() {
-                    H3RecvStream::stop_sending(
-                        &mut *recv,
-                        h3::error::Code::H3_REQUEST_REJECTED.value(),
-                    );
-                }
+                let code = h3::error::Code::H3_REQUEST_REJECTED.value();
+                rejected.send.try_reset(code);
+                rejected.recv.try_stop_sending(code);
                 false
             }
         }
@@ -412,12 +491,9 @@ impl WebTransportRegistry {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(rejected))
             | Err(mpsc::error::TrySendError::Closed(rejected)) => {
-                if let Ok(mut recv) = rejected.recv.try_lock() {
-                    H3RecvStream::stop_sending(
-                        &mut *recv,
-                        h3::error::Code::H3_REQUEST_REJECTED.value(),
-                    );
-                }
+                rejected
+                    .recv
+                    .try_stop_sending(h3::error::Code::H3_REQUEST_REJECTED.value());
                 false
             }
         }

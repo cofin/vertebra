@@ -9,8 +9,8 @@ use pyo3::types::PyString;
 use vertebra_core::transport::{BatchSnapshot, encode_headers_compact, iter_raw_headers};
 
 use crate::headers::Headers;
+use crate::request::SyntheticRequest;
 use crate::request::{intern_http_method, intern_http_version};
-use crate::synthetic::SyntheticRequest;
 
 #[derive(Clone)]
 pub(crate) enum ProtoKind {
@@ -348,7 +348,7 @@ impl RsgiScope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synthetic::SyntheticRequest;
+    use crate::request::SyntheticRequest;
 
     #[test]
     fn rsgi_scope_preserves_custom_method() {

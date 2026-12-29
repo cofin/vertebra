@@ -817,7 +817,7 @@ pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
 mod tests {
     use super::*;
     use vertebra_core::dbrpc::DbRpcOp;
-    use vertebra_db::dbrpc_test_codec::{decode_response, encode_request_frame};
+    use vertebra_test_support::broker::{decode_response, encode_request_frame};
 
     #[test]
     fn broker_pool_leaves_optional_extensions_unloaded() {

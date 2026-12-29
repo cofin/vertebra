@@ -15,7 +15,7 @@ use vertebra_core::transport::{BatchSnapshot, encode_headers_compact};
 
 use crate::headers::{decode_asgi_headers, path_params_dict, percent_decode_utf8, strip_root_path};
 use crate::request::Request;
-use crate::synthetic::SyntheticRequest;
+use crate::request::SyntheticRequest;
 
 /// 24 inline ASGI scope slots:
 /// - `0..14`: standard ASGI 3.0 HTTP connection scope keys
@@ -1012,6 +1012,7 @@ mod tests {
                 "1.1",
                 0,
                 &params_raw,
+                None,
             );
             let mut param_scope = AsgiScope::new(param_snap, 0, String::new());
             let custom_method = param_scope

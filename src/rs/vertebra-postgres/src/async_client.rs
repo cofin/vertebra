@@ -1,13 +1,12 @@
 //! Asynchronous physical PostgreSQL session client (`vertebra.db.adapters.postgres._native.AsyncPostgresClient`).
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::PyStopAsyncIteration;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyTuple};
+use pyo3::types::{PyBytes, PyTuple};
 use tokio::sync::Notify;
 use vertebra_db::LeaseGuard;
 use vertebra_db::py_async::{
@@ -34,16 +33,13 @@ use crate::session::pipeline_scope::{
 use crate::session::statements::PoolerMode;
 use crate::session::{ClientBeginConnect, CloseAction, CopyTaskCleanupGuard, SessionHandle};
 use crate::sync_client::{
-    ExtractedArrowPayload, OwnedBusyGuard, attach_client_lease, build_validated_config,
-    copy_out_row_to_python, ensure_copy_in_open, extract_arrow_batch_size, extract_arrow_payload,
-    extract_batch_size, extract_cloud_auth_options, extract_copy_rows_and_oids,
-    extract_iam_auth_options, extract_ipc_buffer_bytes, extract_listener_channels,
+    ExtractedArrowPayload, OwnedBusyGuard, copy_out_row_to_python, ensure_copy_in_open,
+    extract_arrow_batch_size, extract_arrow_payload, extract_batch_size,
+    extract_copy_rows_and_oids, extract_ipc_buffer_bytes, extract_listener_channels,
     extract_max_result_bytes, extract_max_rows, extract_opt_copy_columns,
-    extract_or_fail_pipeline_batch, extract_queue_capacity, extract_scope_id, extract_session_gucs,
-    extract_strict_bool, extract_strict_f64, extract_strict_i64, extract_strict_opt_i64,
-    extract_strict_u64, extract_threshold_rows, prepare_budgeted_op, prepare_extended_query,
-    query_results_to_py_tuple, release_client_lease, resolve_arrow_load_input,
-    session_parameters_dict, validate_no_nul_sql,
+    extract_or_fail_pipeline_batch, extract_scope_id, extract_strict_bool, extract_strict_u64,
+    extract_threshold_rows, impl_pg_client_pymethods, prepare_budgeted_op, prepare_extended_query,
+    query_results_to_py_tuple, resolve_arrow_load_input, validate_no_nul_sql,
 };
 
 const _: () = assert!(DEFAULT_NOTIFICATION_QUEUE_CAPACITY == 1024);
@@ -1710,1016 +1706,660 @@ impl SyncPostgresListener {
     }
 }
 
-#[pymethods]
-impl AsyncPostgresClient {
-    #[new]
-    #[pyo3(signature = (
-        *,
-        user,
-        database,
-        host = "localhost",
-        port = 5432,
-        password = None,
-        unix_socket = None,
-        sslmode = "verify-full",
-        tls_profile = "compatible",
-        ca_pem = None,
-        client_cert_pem = None,
-        client_key_pem = None,
-        server_name = None,
-        channel_binding = "prefer",
-        connect_timeout = 10.0,
-        application_name = "vertebra",
-        session_gucs = None,
-        keepalives = true,
-        keepalives_idle = None,
-        keepalives_interval = None,
-        keepalives_count = None,
-        cloud_sql_instance = None,
-        cloud_sql_ip_type = "PRIVATE",
-        alloydb_instance_uri = None,
-        alloydb_ip_type = "PRIVATE",
-        enable_iam_auth = false,
-        cloud_auth_options = None,
-        iam_auth_options = None
-    ))]
-    pub fn new(
-        py: Python<'_>,
-        user: String,
-        database: String,
-        host: &str,
-        #[pyo3(from_py_with = extract_strict_i64)] port: i64,
-        password: Option<String>,
-        unix_socket: Option<String>,
-        sslmode: &str,
-        tls_profile: &str,
-        ca_pem: Option<Vec<u8>>,
-        client_cert_pem: Option<Vec<u8>>,
-        client_key_pem: Option<Vec<u8>>,
-        server_name: Option<String>,
-        channel_binding: &str,
-        #[pyo3(from_py_with = extract_strict_f64)] connect_timeout: f64,
-        application_name: &str,
-        #[pyo3(from_py_with = extract_session_gucs)] session_gucs: Option<HashMap<String, String>>,
-        keepalives: bool,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_idle: Option<i64>,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_interval: Option<i64>,
-        #[pyo3(from_py_with = extract_strict_opt_i64)] keepalives_count: Option<i64>,
-        cloud_sql_instance: Option<String>,
-        cloud_sql_ip_type: &str,
-        alloydb_instance_uri: Option<String>,
-        alloydb_ip_type: &str,
-        enable_iam_auth: bool,
-        #[pyo3(from_py_with = extract_cloud_auth_options)] cloud_auth_options: Option<
-            HashMap<String, String>,
-        >,
-        #[pyo3(from_py_with = extract_iam_auth_options)] iam_auth_options: Option<
-            HashMap<String, String>,
-        >,
-    ) -> PyResult<Self> {
-        let cfg = build_validated_config(
-            py,
-            user,
-            database,
-            host.to_string(),
-            port,
-            password,
-            unix_socket,
-            sslmode.to_string(),
-            tls_profile.to_string(),
-            ca_pem,
-            client_cert_pem,
-            client_key_pem,
-            server_name,
-            channel_binding.to_string(),
-            connect_timeout,
-            application_name.to_string(),
-            session_gucs,
-            keepalives,
-            keepalives_idle,
-            keepalives_interval,
-            keepalives_count,
-            cloud_sql_instance,
-            cloud_sql_ip_type.to_string(),
-            alloydb_instance_uri,
-            alloydb_ip_type.to_string(),
-            enable_iam_auth,
-            cloud_auth_options,
-            iam_auth_options,
-        )?;
-        Ok(Self {
-            session: Arc::new(SessionHandle::from_config(cfg)),
-            lease: Mutex::new(None),
-        })
-    }
-
-    /// Create an asynchronous PEP 249 cursor bound to this client's session without network I/O.
-    #[pyo3(signature = (*, lazy_begin = false))]
-    pub fn cursor(&self, lazy_begin: bool) -> crate::cursor::AsyncPostgresCursor {
-        crate::cursor::AsyncPostgresCursor::new(Arc::clone(&self.session), lazy_begin)
-    }
-
-    /// Run one statement asynchronously and return its rows and column names.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, list_names = false),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, json_decode_mode='decode', timeout=None, list_names=False)"
-    )]
-    pub fn fetch_rows<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        json_decode_mode: Option<&str>,
-        timeout: Option<&Bound<'py, PyAny>>,
-        list_names: bool,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let builder = crate::cursor::rows_builder_with_options(json_decode_mode, list_names)?;
-        crate::cursor::spawn_single_call(
-            py,
-            crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
-            "",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            builder,
-        )
-    }
-
-    /// Encode all rows as a JSON response.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
-    )]
-    pub fn fetch_json_bytes<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        status: i64,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::cursor::spawn_single_call(
-            py,
-            crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
-            "",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::WireFetch::Json.with_status(status)?,
-        )
-    }
-
-    /// Encode all rows as a MessagePack response.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
-    )]
-    pub fn fetch_msgpack_bytes<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        status: i64,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::cursor::spawn_single_call(
-            py,
-            crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
-            "",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::WireFetch::MsgPack.with_status(status)?,
-        )
-    }
-
-    /// Return a single JSON value as a response, or None for no rows.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, status = 200, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, status=200, timeout=None)"
-    )]
-    pub fn fetch_raw_json_value<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        status: i64,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::cursor::spawn_single_call(
-            py,
-            crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
-            "",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::WireFetch::RawJson.with_status(status)?,
-        )
-    }
-
-    /// Hydrate the result into instances of the requested msgspec struct.
-    #[pyo3(
-        signature = (sql, params, schema_type, *, parameter_oids = None, json_decode_mode = Some("decode"), timeout = None, return_raw_on_mismatch = false),
-        text_signature = "($self, sql, params, schema_type, *, parameter_oids=None, json_decode_mode='decode', timeout=None, return_raw_on_mismatch=False)"
-    )]
-    pub fn fetch_structs<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        schema_type: &Bound<'_, PyAny>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        json_decode_mode: Option<&str>,
-        timeout: Option<&Bound<'py, PyAny>>,
-        return_raw_on_mismatch: bool,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::cursor::spawn_single_call(
-            py,
-            crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
-            "",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::struct_builder(schema_type, json_decode_mode, return_raw_on_mismatch)?,
-        )
-    }
-
-    /// Run one statement asynchronously and return one dictionary per row.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
-    )]
-    pub fn fetch_dicts<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::cursor::spawn_single_call(
-            py,
-            crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
-            "",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::row_dicts,
-        )
-    }
-
-    /// Run one statement asynchronously and return the first column of the first row.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
-    )]
-    pub fn fetch_value<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::cursor::spawn_single_call(
-            py,
-            crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
-            "",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::first_value,
-        )
-    }
-
-    /// Run one statement asynchronously and return its row count and no last row id.
-    #[pyo3(
-        signature = (sql, params = None, *, parameter_oids = None, timeout = None),
-        text_signature = "($self, sql, params=(), *, parameter_oids=None, timeout=None)"
-    )]
-    pub fn execute_dml<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        params: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::cursor::spawn_single_call(
-            py,
-            crate::cursor::CursorSource::Session(Arc::clone(&self.session)),
-            "",
-            sql,
-            params,
-            parameter_oids,
-            timeout,
-            crate::cursor::dml_outcome,
-        )
-    }
-
-    /// Attach a broker lease release callable to this client, releasing any previously held guard.
-    pub fn attach_lease(&self, py: Python<'_>, release: Py<PyAny>) {
-        attach_client_lease(py, &self.lease, release);
-    }
-
-    /// Release any attached broker lease guard immediately. Idempotent.
-    pub fn release_lease(&self, py: Python<'_>) {
-        release_client_lease(py, &self.lease);
-    }
-
-    /// Establish a physical PostgreSQL session asynchronously and publish `Ready` exclusively inside `map_ok`.
-    pub fn connect(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        match self
-            .session
-            .begin_client_connect()
-            .map_err(|e| postgres_error_to_py(py, e))?
-        {
-            ClientBeginConnect::AlreadyReady => spawn_rust_db_task_with_attr(
-                py,
-                async { Ok::<(), PostgresError>(()) },
-                |py, ()| Ok(py.None()),
-                postgres_error_to_py,
-                POSTGRES_COMPLETION_DRAINER_ATTR,
-            ),
-            ClientBeginConnect::Attempt(attempt) => spawn_rust_db_task_with_attr(
-                py,
-                async move { attempt.run().await },
-                |py, pending| {
-                    pending.commit().map_err(|e| postgres_error_to_py(py, e))?;
-                    Ok(py.None())
-                },
-                postgres_error_to_py,
-                POSTGRES_COMPLETION_DRAINER_ATTR,
-            ),
-        }
-    }
-
-    /// Synchronously mark the session `Closed` and schedule asynchronous `Terminate` (`'X'`) or pool return shutdown.
-    pub fn close(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
-        let result = (|| {
-            let action = self
+impl_pg_client_pymethods!(
+    AsyncPostgresClient,
+    repr = "AsyncPostgresClient",
+    cursor = crate::cursor::AsyncPostgresCursor,
+    single_call = crate::cursor::spawn_single_call,
+    single_ret = Bound<'py, TaskAwaitable>,
+    {
+        /// Establish a physical PostgreSQL session asynchronously and publish `Ready` exclusively inside `map_ok`.
+        pub fn connect(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            match self
                 .session
-                .begin_close_action()
-                .map_err(|e| postgres_error_to_py(py, e))?;
+                .begin_client_connect()
+                .map_err(|e| postgres_error_to_py(py, e))?
+            {
+                ClientBeginConnect::AlreadyReady => spawn_rust_db_task_with_attr(
+                    py,
+                    async { Ok::<(), PostgresError>(()) },
+                    |py, ()| Ok(py.None()),
+                    postgres_error_to_py,
+                    POSTGRES_COMPLETION_DRAINER_ATTR,
+                ),
+                ClientBeginConnect::Attempt(attempt) => spawn_rust_db_task_with_attr(
+                    py,
+                    async move { attempt.run().await },
+                    |py, pending| {
+                        pending.commit().map_err(|e| postgres_error_to_py(py, e))?;
+                        Ok(py.None())
+                    },
+                    postgres_error_to_py,
+                    POSTGRES_COMPLETION_DRAINER_ATTR,
+                ),
+            }
+        }
+
+        /// Synchronously mark the session `Closed` and schedule asynchronous `Terminate` (`'X'`) or pool return shutdown.
+        pub fn close(&self, py: Python<'_>) -> PyResult<TaskAwaitable> {
+            let result = (|| {
+                let action = self
+                    .session
+                    .begin_close_action()
+                    .map_err(|e| postgres_error_to_py(py, e))?;
+                let session = Arc::clone(&self.session);
+                spawn_rust_db_task_with_attr(
+                    py,
+                    async move {
+                        match action {
+                            CloseAction::Immediate(Some(backing)) => {
+                                backing.close().await?;
+                            }
+                            CloseAction::Immediate(None) => {}
+                            CloseAction::WaitInFlight(notified) => {
+                                session.wait_close_inflight(notified).await;
+                            }
+                        }
+                        Ok::<(), PostgresError>(())
+                    },
+                    |py, ()| Ok(py.None()),
+                    postgres_error_to_py,
+                    POSTGRES_COMPLETION_DRAINER_ATTR,
+                )
+            })();
+            self.release_lease(py);
+            result
+        }
+
+        /// Trigger an out-of-band generation-fenced protocol `CancelRequest` asynchronously without waiting on the session execution lock.
+        pub fn cancel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
             let session = Arc::clone(&self.session);
-            spawn_rust_db_task_with_attr(
+            let awaitable = spawn_rust_db_task_with_attr(
                 py,
                 async move {
-                    match action {
-                        CloseAction::Immediate(Some(backing)) => {
-                            backing.close().await?;
-                        }
-                        CloseAction::Immediate(None) => {}
-                        CloseAction::WaitInFlight(notified) => {
-                            session.wait_close_inflight(notified).await;
-                        }
-                    }
+                    let _ = session.cancel().await;
                     Ok::<(), PostgresError>(())
                 },
                 |py, ()| Ok(py.None()),
                 postgres_error_to_py,
                 POSTGRES_COMPLETION_DRAINER_ATTR,
+            )?;
+            Bound::new(py, awaitable)
+        }
+
+        /// Execute a single-statement PostgreSQL Protocol 3.0 extended query asynchronously, resolving to `PostgresQueryResult`.
+        #[pyo3(signature = (sql, parameters = None, *, parameter_oids = None, timeout = None))]
+        pub fn query<'py>(
+            &self,
+            py: Python<'py>,
+            sql: &str,
+            parameters: Option<&Bound<'py, PyAny>>,
+            parameter_oids: Option<&Bound<'py, PyAny>>,
+            timeout: Option<&Bound<'py, PyAny>>,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let prepared = prepare_extended_query(
+                py,
+                &self.session,
+                sql,
+                parameters,
+                parameter_oids,
+                timeout,
+                false,
+            )?;
+            let session = Arc::clone(&self.session);
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                prepared.op_gen,
+                async move {
+                    session
+                        .query_as_with_generation_and_budget(
+                            prepared.op_gen,
+                            None,
+                            &prepared.sql,
+                            &prepared.params,
+                            prepared.oids.as_deref(),
+                            prepared.budget,
+                        )
+                        .await
+                },
+                |py, res| query_result_to_python(py, &res),
+                postgres_error_to_py,
             )
-        })();
-        self.release_lease(py);
-        result
-    }
+        }
 
-    /// Trigger an out-of-band generation-fenced protocol `CancelRequest` asynchronously without waiting on the session execution lock.
-    pub fn cancel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let session = Arc::clone(&self.session);
-        let awaitable = spawn_rust_db_task_with_attr(
-            py,
-            async move {
-                let _ = session.cancel().await;
-                Ok::<(), PostgresError>(())
-            },
-            |py, ()| Ok(py.None()),
-            postgres_error_to_py,
-            POSTGRES_COMPLETION_DRAINER_ATTR,
-        )?;
-        Bound::new(py, awaitable)
-    }
+        /// Execute a multi-statement PostgreSQL Protocol 3.0 simple query (`'Q'`) asynchronously, resolving to `tuple[PostgresQueryResult, ...]`.
+        #[pyo3(signature = (sql, *, timeout = None))]
+        pub fn query_multi<'py>(
+            &self,
+            py: Python<'py>,
+            sql: &str,
+            timeout: Option<&Bound<'py, PyAny>>,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let (op_gen, budget) = prepare_budgeted_op(py, &self.session, timeout)?;
+            let session = Arc::clone(&self.session);
+            let sql_owned = sql.to_owned();
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    session
+                        .simple_query_with_generation_and_budget(op_gen, &sql_owned, budget)
+                        .await
+                },
+                |py, results| query_results_to_py_tuple(py, &results),
+                postgres_error_to_py,
+            )
+        }
 
-    /// Execute a single-statement PostgreSQL Protocol 3.0 extended query asynchronously, resolving to `PostgresQueryResult`.
-    #[pyo3(signature = (sql, parameters = None, *, parameter_oids = None, timeout = None))]
-    pub fn query<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        parameters: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let prepared = prepare_extended_query(
-            py,
-            &self.session,
+        /// Open a session-pinned PostgreSQL portal inside an explicit transaction or nested savepoint scope asynchronously.
+        #[pyo3(signature = (sql, parameters = None, *, parameter_oids = None, batch_size = 65536))]
+        pub fn open_portal<'py>(
+            &self,
+            py: Python<'py>,
+            sql: &str,
+            parameters: Option<&Bound<'py, PyAny>>,
+            parameter_oids: Option<&Bound<'py, PyAny>>,
+            #[pyo3(from_py_with = extract_batch_size)] batch_size: i32,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let prepared = prepare_extended_query(
+                py,
+                &self.session,
+                sql,
+                parameters,
+                parameter_oids,
+                None,
+                false,
+            )?;
+            let session = Arc::clone(&self.session);
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                prepared.op_gen,
+                async move {
+                    session
+                        .open_portal_with_generation(
+                            prepared.op_gen,
+                            &prepared.sql,
+                            &prepared.params,
+                            prepared.oids.as_deref(),
+                            batch_size,
+                        )
+                        .await
+                },
+                |py, portal| Ok(Py::new(py, AsyncPostgresPortal::from_portal(portal))?.into_any()),
+                postgres_error_to_py,
+            )
+        }
+
+        /// Execute a single-statement query directly into a frozen `PostgresArrowResult` asynchronously without building Python rows.
+        #[pyo3(signature = (
             sql,
-            parameters,
-            parameter_oids,
-            timeout,
-            false,
-        )?;
-        let session = Arc::clone(&self.session);
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            prepared.op_gen,
-            async move {
-                session
-                    .query_as_with_generation_and_budget(
+            parameters = None,
+            *,
+            parameter_oids = None,
+            timeout = None,
+            threshold_rows = 256,
+            max_result_bytes = 268435456
+        ))]
+        pub fn select_to_arrow<'py>(
+            &self,
+            py: Python<'py>,
+            sql: &str,
+            parameters: Option<&Bound<'py, PyAny>>,
+            parameter_oids: Option<&Bound<'py, PyAny>>,
+            timeout: Option<&Bound<'py, PyAny>>,
+            #[pyo3(from_py_with = extract_threshold_rows)] threshold_rows: usize,
+            #[pyo3(from_py_with = extract_max_result_bytes)] max_result_bytes: usize,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let prepared = prepare_extended_query(
+                py,
+                &self.session,
+                sql,
+                parameters,
+                parameter_oids,
+                timeout,
+                true,
+            )?;
+            let session = Arc::clone(&self.session);
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                prepared.op_gen,
+                async move {
+                    execute_select_to_arrow(
+                        &session,
                         prepared.op_gen,
-                        None,
                         &prepared.sql,
                         &prepared.params,
                         prepared.oids.as_deref(),
+                        None,
                         prepared.budget,
+                        threshold_rows,
+                        max_result_bytes,
                     )
                     .await
-            },
-            |py, res| query_result_to_python(py, &res),
-            postgres_error_to_py,
-        )
-    }
+                },
+                arrow_output_into_py_result,
+                postgres_error_to_py,
+            )
+        }
 
-    /// Execute a multi-statement PostgreSQL Protocol 3.0 simple query (`'Q'`) asynchronously, resolving to `tuple[PostgresQueryResult, ...]`.
-    #[pyo3(signature = (sql, *, timeout = None))]
-    pub fn query_multi<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        timeout: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let (op_gen, budget) = prepare_budgeted_op(py, &self.session, timeout)?;
-        let session = Arc::clone(&self.session);
-        let sql_owned = sql.to_owned();
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                session
-                    .simple_query_with_generation_and_budget(op_gen, &sql_owned, budget)
-                    .await
-            },
-            |py, results| query_results_to_py_tuple(py, &results),
-            postgres_error_to_py,
-        )
-    }
-
-    /// Open a session-pinned PostgreSQL portal inside an explicit transaction or nested savepoint scope asynchronously.
-    #[pyo3(signature = (sql, parameters = None, *, parameter_oids = None, batch_size = 65536))]
-    pub fn open_portal<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        parameters: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        #[pyo3(from_py_with = extract_batch_size)] batch_size: i32,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let prepared = prepare_extended_query(
-            py,
-            &self.session,
+        /// Synchronously validate options and construct a cancellation-safe `AsyncPostgresArrowStream` that lazily opens a portal on first `__anext__`.
+        #[pyo3(signature = (
             sql,
-            parameters,
-            parameter_oids,
-            None,
-            false,
-        )?;
-        let session = Arc::clone(&self.session);
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            prepared.op_gen,
-            async move {
-                session
-                    .open_portal_with_generation(
-                        prepared.op_gen,
-                        &prepared.sql,
-                        &prepared.params,
-                        prepared.oids.as_deref(),
-                        batch_size,
-                    )
-                    .await
-            },
-            |py, portal| Ok(Py::new(py, AsyncPostgresPortal::from_portal(portal))?.into_any()),
-            postgres_error_to_py,
-        )
-    }
+            parameters = None,
+            *,
+            parameter_oids = None,
+            batch_size = 65536,
+            columns = None
+        ))]
+        pub fn stream_arrow_batches(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+            parameter_oids: Option<&Bound<'_, PyAny>>,
+            #[pyo3(from_py_with = extract_arrow_batch_size)] batch_size: i32,
+            columns: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<AsyncPostgresArrowStream> {
+            let cols_owned = extract_opt_copy_columns(columns)?;
+            validate_no_nul_sql(py, sql)?;
+            let none_bound = py.None().into_bound(py);
+            let params_ref = parameters.unwrap_or(&none_bound);
+            let (params, oids) = extract_parameters(py, params_ref, parameter_oids)
+                .map_err(|e| postgres_error_to_py(py, e))?;
+            self.session
+                .ensure_ordinary_reservable()
+                .map_err(|e| postgres_error_to_py(py, e))?;
+            Ok(AsyncPostgresArrowStream::new_unopened(
+                Arc::clone(&self.session),
+                UnopenedArrowPortalArgs {
+                    sql: sql.to_owned(),
+                    parameters: params,
+                    parameter_oids: oids,
+                    batch_size,
+                    columns: cols_owned,
+                },
+            ))
+        }
 
-    /// Execute a single-statement query directly into a frozen `PostgresArrowResult` asynchronously without building Python rows.
-    #[pyo3(signature = (
-        sql,
-        parameters = None,
-        *,
-        parameter_oids = None,
-        timeout = None,
-        threshold_rows = 256,
-        max_result_bytes = 268435456
-    ))]
-    pub fn select_to_arrow<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-        parameters: Option<&Bound<'py, PyAny>>,
-        parameter_oids: Option<&Bound<'py, PyAny>>,
-        timeout: Option<&Bound<'py, PyAny>>,
-        #[pyo3(from_py_with = extract_threshold_rows)] threshold_rows: usize,
-        #[pyo3(from_py_with = extract_max_result_bytes)] max_result_bytes: usize,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let prepared = prepare_extended_query(
-            py,
-            &self.session,
-            sql,
-            parameters,
-            parameter_oids,
-            timeout,
-            true,
-        )?;
-        let session = Arc::clone(&self.session);
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            prepared.op_gen,
-            async move {
-                execute_select_to_arrow(
-                    &session,
-                    prepared.op_gen,
-                    &prepared.sql,
-                    &prepared.params,
-                    prepared.oids.as_deref(),
-                    None,
-                    prepared.budget,
-                    threshold_rows,
-                    max_result_bytes,
-                )
-                .await
-            },
-            arrow_output_into_py_result,
-            postgres_error_to_py,
-        )
-    }
+        /// Asynchronously open an exclusive binary `COPY ... TO STDOUT (FORMAT binary)` streaming iterator.
+        pub fn copy_to<'py>(&self, py: Python<'py>, sql: &str) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let session = Arc::clone(&self.session);
+            let wrapper_session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            let sql_owned = sql.to_owned();
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    session
+                        .copy_to_with_generation_as(op_gen, &sql_owned, None)
+                        .await
+                },
+                move |py, stream| {
+                    Ok(Py::new(
+                        py,
+                        AsyncPostgresCopyOut::from_stream(stream, wrapper_session, op_gen),
+                    )?
+                    .into_any())
+                },
+                postgres_error_to_py,
+            )
+        }
 
-    /// Synchronously validate options and construct a cancellation-safe `AsyncPostgresArrowStream` that lazily opens a portal on first `__anext__`.
-    #[pyo3(signature = (
-        sql,
-        parameters = None,
-        *,
-        parameter_oids = None,
-        batch_size = 65536,
-        columns = None
-    ))]
-    pub fn stream_arrow_batches(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-        parameter_oids: Option<&Bound<'_, PyAny>>,
-        #[pyo3(from_py_with = extract_arrow_batch_size)] batch_size: i32,
-        columns: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<AsyncPostgresArrowStream> {
-        let cols_owned = extract_opt_copy_columns(columns)?;
-        validate_no_nul_sql(py, sql)?;
-        let none_bound = py.None().into_bound(py);
-        let params_ref = parameters.unwrap_or(&none_bound);
-        let (params, oids) = extract_parameters(py, params_ref, parameter_oids)
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        self.session
-            .ensure_ordinary_reservable()
-            .map_err(|e| postgres_error_to_py(py, e))?;
-        Ok(AsyncPostgresArrowStream::new_unopened(
-            Arc::clone(&self.session),
-            UnopenedArrowPortalArgs {
-                sql: sql.to_owned(),
-                parameters: params,
-                parameter_oids: oids,
-                batch_size,
-                columns: cols_owned,
-            },
-        ))
-    }
+        /// Asynchronously open an exclusive binary `COPY ... FROM STDIN (FORMAT binary)` write stream.
+        pub fn copy_from<'py>(
+            &self,
+            py: Python<'py>,
+            sql: &str,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let session = Arc::clone(&self.session);
+            let wrapper_session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            let sql_owned = sql.to_owned();
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    session
+                        .copy_from_with_generation_as(op_gen, &sql_owned, None)
+                        .await
+                },
+                move |py, stream| {
+                    Ok(Py::new(
+                        py,
+                        AsyncPostgresCopyIn::from_stream(stream, wrapper_session, op_gen),
+                    )?
+                    .into_any())
+                },
+                postgres_error_to_py,
+            )
+        }
 
-    /// Asynchronously open an exclusive binary `COPY ... TO STDOUT (FORMAT binary)` streaming iterator.
-    pub fn copy_to<'py>(&self, py: Python<'py>, sql: &str) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let session = Arc::clone(&self.session);
-        let wrapper_session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let sql_owned = sql.to_owned();
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                session
-                    .copy_to_with_generation_as(op_gen, &sql_owned, None)
-                    .await
-            },
-            move |py, stream| {
-                Ok(Py::new(
-                    py,
-                    AsyncPostgresCopyOut::from_stream(stream, wrapper_session, op_gen),
-                )?
-                .into_any())
-            },
-            postgres_error_to_py,
-        )
-    }
-
-    /// Asynchronously open an exclusive binary `COPY ... FROM STDIN (FORMAT binary)` write stream.
-    pub fn copy_from<'py>(
-        &self,
-        py: Python<'py>,
-        sql: &str,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let session = Arc::clone(&self.session);
-        let wrapper_session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let sql_owned = sql.to_owned();
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                session
-                    .copy_from_with_generation_as(op_gen, &sql_owned, None)
-                    .await
-            },
-            move |py, stream| {
-                Ok(Py::new(
-                    py,
-                    AsyncPostgresCopyIn::from_stream(stream, wrapper_session, op_gen),
-                )?
-                .into_any())
-            },
-            postgres_error_to_py,
-        )
-    }
-
-    /// Validate schema against `pg_catalog`, open an async binary `COPY ... FROM STDIN` stream, and flush `first_batch_ipc` (IPC buffer or Arrow C Data Interface array/stream).
-    #[pyo3(signature = (table_name, first_batch_ipc, *, columns = None, schema_name = None))]
-    pub fn copy_from_arrow<'py>(
-        &self,
-        py: Python<'py>,
-        table_name: &str,
-        first_batch_ipc: &Bound<'py, PyAny>,
-        columns: Option<&Bound<'py, PyAny>>,
-        schema_name: Option<&str>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let cols_owned = extract_opt_copy_columns(columns)?;
-        let payload = extract_arrow_payload(py, first_batch_ipc, "first_batch_ipc")?;
-        let session = Arc::clone(&self.session);
-        let wrapper_session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let table_owned = table_name.to_owned();
-        let schema_owned = schema_name.map(str::to_owned);
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                match payload {
-                    ExtractedArrowPayload::Ffi(input) => {
-                        session
-                            .copy_from_arrow_input_with_generation_as(
-                                op_gen,
-                                &table_owned,
-                                schema_owned.as_deref(),
-                                input,
-                                cols_owned.as_deref(),
-                                None,
-                            )
-                            .await
+        /// Validate schema against `pg_catalog`, open an async binary `COPY ... FROM STDIN` stream, and flush `first_batch_ipc` (IPC buffer or Arrow C Data Interface array/stream).
+        #[pyo3(signature = (table_name, first_batch_ipc, *, columns = None, schema_name = None))]
+        pub fn copy_from_arrow<'py>(
+            &self,
+            py: Python<'py>,
+            table_name: &str,
+            first_batch_ipc: &Bound<'py, PyAny>,
+            columns: Option<&Bound<'py, PyAny>>,
+            schema_name: Option<&str>,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let cols_owned = extract_opt_copy_columns(columns)?;
+            let payload = extract_arrow_payload(py, first_batch_ipc, "first_batch_ipc")?;
+            let session = Arc::clone(&self.session);
+            let wrapper_session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            let table_owned = table_name.to_owned();
+            let schema_owned = schema_name.map(str::to_owned);
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    match payload {
+                        ExtractedArrowPayload::Ffi(input) => {
+                            session
+                                .copy_from_arrow_input_with_generation_as(
+                                    op_gen,
+                                    &table_owned,
+                                    schema_owned.as_deref(),
+                                    input,
+                                    cols_owned.as_deref(),
+                                    None,
+                                )
+                                .await
+                        }
+                        ExtractedArrowPayload::Ipc(ipc_owned) => {
+                            session
+                                .copy_from_arrow_with_generation_as(
+                                    op_gen,
+                                    &table_owned,
+                                    schema_owned.as_deref(),
+                                    &ipc_owned,
+                                    cols_owned.as_deref(),
+                                    None,
+                                )
+                                .await
+                        }
                     }
-                    ExtractedArrowPayload::Ipc(ipc_owned) => {
-                        session
-                            .copy_from_arrow_with_generation_as(
-                                op_gen,
-                                &table_owned,
-                                schema_owned.as_deref(),
-                                &ipc_owned,
-                                cols_owned.as_deref(),
-                                None,
-                            )
-                            .await
-                    }
-                }
-            },
-            move |py, stream| {
-                Ok(Py::new(
-                    py,
-                    AsyncPostgresCopyIn::from_stream(stream, wrapper_session, op_gen),
-                )?
-                .into_any())
-            },
-            postgres_error_to_py,
-        )
-    }
+                },
+                move |py, stream| {
+                    Ok(Py::new(
+                        py,
+                        AsyncPostgresCopyIn::from_stream(stream, wrapper_session, op_gen),
+                    )?
+                    .into_any())
+                },
+                postgres_error_to_py,
+            )
+        }
 
-    /// Asynchronously stream an Arrow C Data Interface source (`__arrow_c_stream__`, `__arrow_c_array__`, `PyCapsule`) or IPC buffer directly into PostgreSQL binary `COPY` and resolve the inserted row count.
-    #[pyo3(signature = (table_name, source, *, columns = None, schema_name = None))]
-    pub fn load_from_arrow<'py>(
-        &self,
-        py: Python<'py>,
-        table_name: &str,
-        source: &Bound<'py, PyAny>,
-        columns: Option<&Bound<'py, PyAny>>,
-        schema_name: Option<&str>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let cols_owned = extract_opt_copy_columns(columns)?;
-        let payload = extract_arrow_payload(py, source, "source")?;
-        let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        let table_owned = table_name.to_owned();
-        let schema_owned = schema_name.map(str::to_owned);
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                let input = resolve_arrow_load_input(payload, &session, op_gen)?;
-                session
-                    .load_from_arrow_stream_with_generation_as(
-                        op_gen,
-                        &table_owned,
-                        schema_owned.as_deref(),
-                        input,
-                        cols_owned.as_deref(),
-                        None,
-                    )
-                    .await
-            },
-            |py, rows| Ok(rows.into_pyobject(py)?.into_any().unbind()),
-            postgres_error_to_py,
-        )
-    }
+        /// Asynchronously stream an Arrow C Data Interface source (`__arrow_c_stream__`, `__arrow_c_array__`, `PyCapsule`) or IPC buffer directly into PostgreSQL binary `COPY` and resolve the inserted row count.
+        #[pyo3(signature = (table_name, source, *, columns = None, schema_name = None))]
+        pub fn load_from_arrow<'py>(
+            &self,
+            py: Python<'py>,
+            table_name: &str,
+            source: &Bound<'py, PyAny>,
+            columns: Option<&Bound<'py, PyAny>>,
+            schema_name: Option<&str>,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let cols_owned = extract_opt_copy_columns(columns)?;
+            let payload = extract_arrow_payload(py, source, "source")?;
+            let session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            let table_owned = table_name.to_owned();
+            let schema_owned = schema_name.map(str::to_owned);
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    let input = resolve_arrow_load_input(payload, &session, op_gen)?;
+                    session
+                        .load_from_arrow_stream_with_generation_as(
+                            op_gen,
+                            &table_owned,
+                            schema_owned.as_deref(),
+                            input,
+                            cols_owned.as_deref(),
+                            None,
+                        )
+                        .await
+                },
+                |py, rows| Ok(rows.into_pyobject(py)?.into_any().unbind()),
+                postgres_error_to_py,
+            )
+        }
 
-    /// Open a retained pipeline transaction (`BEGIN` at `'I'`) or savepoint (`SAVEPOINT` at `'T'`) asynchronously and resolve to its integer scope identifier.
-    pub fn pipeline_begin<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move { session.pipeline_begin_with_generation(op_gen).await },
-            |py, token| Ok(token.0.into_pyobject(py)?.into_any().unbind()),
-            postgres_error_to_py,
-        )
-    }
+        /// Open a retained pipeline transaction (`BEGIN` at `'I'`) or savepoint (`SAVEPOINT` at `'T'`) asynchronously and resolve to its integer scope identifier.
+        pub fn pipeline_begin<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move { session.pipeline_begin_with_generation(op_gen).await },
+                |py, token| Ok(token.0.into_pyobject(py)?.into_any().unbind()),
+                postgres_error_to_py,
+            )
+        }
 
-    /// Submit `operations` inside `scope_id` asynchronously as one single-`Sync` extended pipeline batch while retaining the open transaction/savepoint scope.
-    pub fn pipeline_results<'py>(
-        &self,
-        py: Python<'py>,
-        #[pyo3(from_py_with = extract_scope_id)] scope_id: PipelineScopeToken,
-        operations: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let batch = extract_or_fail_pipeline_batch(py, &self.session, scope_id, operations)?;
-        let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                session
-                    .pipeline_results_with_generation(op_gen, scope_id, batch)
-                    .await
-            },
-            |py, outcomes| outcomes_to_python(py, &outcomes),
-            pipeline_error_to_py,
-        )
-    }
+        /// Submit `operations` inside `scope_id` asynchronously as one single-`Sync` extended pipeline batch while retaining the open transaction/savepoint scope.
+        pub fn pipeline_results<'py>(
+            &self,
+            py: Python<'py>,
+            #[pyo3(from_py_with = extract_scope_id)] scope_id: PipelineScopeToken,
+            operations: &Bound<'py, PyAny>,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let batch = extract_or_fail_pipeline_batch(py, &self.session, scope_id, operations)?;
+            let session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    session
+                        .pipeline_results_with_generation(op_gen, scope_id, batch)
+                        .await
+                },
+                |py, outcomes| outcomes_to_python(py, &outcomes),
+                pipeline_error_to_py,
+            )
+        }
 
-    /// Commit/release (`success=True` with no prior failure) or roll back (`success=False` or persistent failure) the retained pipeline scope `scope_id` asynchronously.
-    pub fn pipeline_finish<'py>(
-        &self,
-        py: Python<'py>,
-        #[pyo3(from_py_with = extract_scope_id)] scope_id: PipelineScopeToken,
-        #[pyo3(from_py_with = extract_strict_bool)] success: bool,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                session
-                    .pipeline_finish_with_generation(op_gen, scope_id, success)
-                    .await
-            },
-            |py, ()| Ok(py.None()),
-            pipeline_error_to_py,
-        )
-    }
+        /// Commit/release (`success=True` with no prior failure) or roll back (`success=False` or persistent failure) the retained pipeline scope `scope_id` asynchronously.
+        pub fn pipeline_finish<'py>(
+            &self,
+            py: Python<'py>,
+            #[pyo3(from_py_with = extract_scope_id)] scope_id: PipelineScopeToken,
+            #[pyo3(from_py_with = extract_strict_bool)] success: bool,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    session
+                        .pipeline_finish_with_generation(op_gen, scope_id, success)
+                        .await
+                },
+                |py, ()| Ok(py.None()),
+                pipeline_error_to_py,
+            )
+        }
 
-    /// Start an explicit transaction (`BEGIN`) asynchronously.
-    pub fn begin<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                session.begin_as_with_generation(op_gen, None).await?;
-                Ok::<(), PostgresError>(())
-            },
-            |py, ()| Ok(py.None()),
-            postgres_error_to_py,
-        )
-    }
+        /// Start an explicit transaction (`BEGIN`) asynchronously.
+        pub fn begin<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    session.begin_as_with_generation(op_gen, None).await?;
+                    Ok::<(), PostgresError>(())
+                },
+                |py, ()| Ok(py.None()),
+                postgres_error_to_py,
+            )
+        }
 
-    /// Commit the current transaction (`COMMIT`) asynchronously.
-    pub fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                session.commit_as_with_generation(op_gen, None).await?;
-                Ok::<(), PostgresError>(())
-            },
-            |py, ()| Ok(py.None()),
-            postgres_error_to_py,
-        )
-    }
+        /// Commit the current transaction (`COMMIT`) asynchronously.
+        pub fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    session.commit_as_with_generation(op_gen, None).await?;
+                    Ok::<(), PostgresError>(())
+                },
+                |py, ()| Ok(py.None()),
+                postgres_error_to_py,
+            )
+        }
 
-    /// Roll back the current transaction (`ROLLBACK`) asynchronously.
-    pub fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                session.rollback_as_with_generation(op_gen, None).await?;
-                Ok::<(), PostgresError>(())
-            },
-            |py, ()| Ok(py.None()),
-            postgres_error_to_py,
-        )
-    }
+        /// Roll back the current transaction (`ROLLBACK`) asynchronously.
+        pub fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    session.rollback_as_with_generation(op_gen, None).await?;
+                    Ok::<(), PostgresError>(())
+                },
+                |py, ()| Ok(py.None()),
+                postgres_error_to_py,
+            )
+        }
 
-    /// Create a numeric savepoint (`SAVEPOINT vtb_sp_<token>`) asynchronously.
-    pub fn savepoint<'py>(
-        &self,
-        py: Python<'py>,
-        #[pyo3(from_py_with = extract_strict_u64)] token: u64,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                session
-                    .savepoint_as_with_generation(op_gen, None, token)
-                    .await?;
-                Ok::<(), PostgresError>(())
-            },
-            |py, ()| Ok(py.None()),
-            postgres_error_to_py,
-        )
-    }
+        /// Create a numeric savepoint (`SAVEPOINT vtb_sp_<token>`) asynchronously.
+        pub fn savepoint<'py>(
+            &self,
+            py: Python<'py>,
+            #[pyo3(from_py_with = extract_strict_u64)] token: u64,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    session
+                        .savepoint_as_with_generation(op_gen, None, token)
+                        .await?;
+                    Ok::<(), PostgresError>(())
+                },
+                |py, ()| Ok(py.None()),
+                postgres_error_to_py,
+            )
+        }
 
-    /// Release an active numeric savepoint (`RELEASE SAVEPOINT vtb_sp_<token>`) asynchronously.
-    pub fn release_savepoint<'py>(
-        &self,
-        py: Python<'py>,
-        #[pyo3(from_py_with = extract_strict_u64)] token: u64,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                session
-                    .release_savepoint_as_with_generation(op_gen, None, token)
-                    .await?;
-                Ok::<(), PostgresError>(())
-            },
-            |py, ()| Ok(py.None()),
-            postgres_error_to_py,
-        )
-    }
+        /// Release an active numeric savepoint (`RELEASE SAVEPOINT vtb_sp_<token>`) asynchronously.
+        pub fn release_savepoint<'py>(
+            &self,
+            py: Python<'py>,
+            #[pyo3(from_py_with = extract_strict_u64)] token: u64,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    session
+                        .release_savepoint_as_with_generation(op_gen, None, token)
+                        .await?;
+                    Ok::<(), PostgresError>(())
+                },
+                |py, ()| Ok(py.None()),
+                postgres_error_to_py,
+            )
+        }
 
-    /// Roll back to an active numeric savepoint (`ROLLBACK TO SAVEPOINT vtb_sp_<token>`) asynchronously.
-    pub fn rollback_to_savepoint<'py>(
-        &self,
-        py: Python<'py>,
-        #[pyo3(from_py_with = extract_strict_u64)] token: u64,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let session = Arc::clone(&self.session);
-        let op_gen = session.reserve_operation_generation();
-        spawn_cancellable_op(
-            py,
-            &self.session,
-            op_gen,
-            async move {
-                session
-                    .rollback_to_savepoint_as_with_generation(op_gen, None, token)
-                    .await?;
-                Ok::<(), PostgresError>(())
-            },
-            |py, ()| Ok(py.None()),
-            postgres_error_to_py,
-        )
-    }
+        /// Roll back to an active numeric savepoint (`ROLLBACK TO SAVEPOINT vtb_sp_<token>`) asynchronously.
+        pub fn rollback_to_savepoint<'py>(
+            &self,
+            py: Python<'py>,
+            #[pyo3(from_py_with = extract_strict_u64)] token: u64,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            let session = Arc::clone(&self.session);
+            let op_gen = session.reserve_operation_generation();
+            spawn_cancellable_op(
+                py,
+                &self.session,
+                op_gen,
+                async move {
+                    session
+                        .rollback_to_savepoint_as_with_generation(op_gen, None, token)
+                        .await?;
+                    Ok::<(), PostgresError>(())
+                },
+                |py, ()| Ok(py.None()),
+                postgres_error_to_py,
+            )
+        }
 
-    /// Open a dedicated non-pooled `Direct`/`Session` PostgreSQL `LISTEN`/`NOTIFY` session asynchronously
-    /// via `_vertebra_postgres_completion_drainer`.
-    #[pyo3(signature = (channels, *, queue_capacity = 1024, reconnect = false))]
-    pub fn open_listener<'py>(
-        &self,
-        py: Python<'py>,
-        channels: &Bound<'py, PyAny>,
-        #[pyo3(from_py_with = extract_queue_capacity)] queue_capacity: usize,
-        #[pyo3(from_py_with = extract_strict_bool)] reconnect: bool,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        spawn_open_listener(py, &self.session, channels, queue_capacity, reconnect)
-    }
+        /// Verify slot and publication catalog metadata alongside `IDENTIFY_SYSTEM` without entering `CopyBoth`.
+        pub fn replication_identity<'py>(
+            &self,
+            py: Python<'py>,
+            slot: String,
+            publication: String,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            crate::replication::spawn_replication_identity(py, &self.session, slot, publication)
+        }
 
-    /// Verify slot and publication catalog metadata alongside `IDENTIFY_SYSTEM` without entering `CopyBoth`.
-    pub fn replication_identity<'py>(
-        &self,
-        py: Python<'py>,
-        slot: String,
-        publication: String,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::replication::spawn_replication_identity(py, &self.session, slot, publication)
+        /// Open a dedicated non-pooled `Direct`/`Session` logical `pgoutput` replication supervisor asynchronously
+        /// via `_vertebra_postgres_completion_drainer`.
+        #[pyo3(signature = (slot, publication, *, start_lsn = None, queue_capacity = 1024, reconnect = true, proto_version = 1, streaming = false))]
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "PyO3 method signature matches Python open_replication keyword arguments"
+        )]
+        pub fn open_replication<'py>(
+            &self,
+            py: Python<'py>,
+            slot: String,
+            publication: String,
+            #[pyo3(from_py_with = crate::replication::extract_opt_lsn)] start_lsn: Option<u64>,
+            #[pyo3(from_py_with = crate::replication::extract_replication_queue_capacity)]
+            queue_capacity: usize,
+            #[pyo3(from_py_with = extract_strict_bool)] reconnect: bool,
+            #[pyo3(from_py_with = crate::replication::extract_proto_version)] proto_version: u8,
+            #[pyo3(from_py_with = extract_strict_bool)] streaming: bool,
+        ) -> PyResult<Bound<'py, TaskAwaitable>> {
+            crate::replication::spawn_open_replication(
+                py,
+                &self.session,
+                slot,
+                publication,
+                start_lsn,
+                queue_capacity,
+                reconnect,
+                proto_version,
+                streaming,
+            )
+        }
     }
-
-    /// Open a dedicated non-pooled `Direct`/`Session` logical `pgoutput` replication supervisor asynchronously
-    /// via `_vertebra_postgres_completion_drainer`.
-    #[pyo3(signature = (slot, publication, *, start_lsn = None, queue_capacity = 1024, reconnect = true, proto_version = 1, streaming = false))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "PyO3 method signature matches Python open_replication keyword arguments"
-    )]
-    pub fn open_replication<'py>(
-        &self,
-        py: Python<'py>,
-        slot: String,
-        publication: String,
-        #[pyo3(from_py_with = crate::replication::extract_opt_lsn)] start_lsn: Option<u64>,
-        #[pyo3(from_py_with = crate::replication::extract_replication_queue_capacity)]
-        queue_capacity: usize,
-        #[pyo3(from_py_with = extract_strict_bool)] reconnect: bool,
-        #[pyo3(from_py_with = crate::replication::extract_proto_version)] proto_version: u8,
-        #[pyo3(from_py_with = extract_strict_bool)] streaming: bool,
-    ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        crate::replication::spawn_open_replication(
-            py,
-            &self.session,
-            slot,
-            publication,
-            start_lsn,
-            queue_capacity,
-            reconnect,
-            proto_version,
-            streaming,
-        )
-    }
-
-    /// Return `True` unless an authenticated session has reached `ReadyForQuery(Idle)` and has not been closed.
-    #[getter]
-    pub fn closed(&self) -> bool {
-        self.session.is_client_closed()
-    }
-
-    /// Return a newly allocated dictionary copy of the session's `ParameterStatus` values.
-    #[getter]
-    pub fn parameters<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        session_parameters_dict(py, &self.session)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "AsyncPostgresClient(host={:?}, port={}, database={:?}, user={:?}, closed={})",
-            self.session.config().host,
-            self.session.config().port,
-            self.session.config().database,
-            self.session.config().user,
-            self.session.is_client_closed(),
-        )
-    }
-}
+);

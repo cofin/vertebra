@@ -785,7 +785,7 @@ mod tests {
     use super::*;
     use vertebra_core::dbrpc::DbRpcOp;
     use vertebra_db::arrow_shm::read_shm_arrow_frame;
-    use vertebra_db::dbrpc_test_codec::{decode_response, encode_request_frame};
+    use vertebra_test_support::broker::{decode_response, encode_request_frame};
 
     #[test]
     fn late_memory_cancel_preserves_the_next_request_on_the_same_lease() {

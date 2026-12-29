@@ -4,7 +4,7 @@ description: Use when implementing or debugging HTTP/1.1, HTTP/2, HTTP/3, or gRP
 ---
 
 <!-- truth: start -->
-- **Crate**: `src/rs/vertebra-http` (`main.rs`, `server.rs`, `response/`, `routing.rs`, `batcher.rs`, `dispatcher/{mod,bridge,shm,shm_reader,streams}.rs`, `http3.rs`, `grpc.rs`, `sse.rs`, `pubsub.rs`, `ws_mount.rs`, `cors.rs`, `compression.rs`, `assets/`, `payload.rs`, `multipart.rs`).
+- **Crate**: `src/rs/vertebra-http` (`main.rs`, `server.rs`, `response/`, `batcher.rs`, `dispatcher/{mod,bridge,shm,shm_reader,streams}.rs`, `http3.rs`, `grpc.rs`, `sse.rs`, `pubsub.rs`, `ws_mount.rs`, `cors.rs`, `compression.rs`, `assets/`, `payload.rs`; re-exports `router` and `multipart` from `vertebra-core`).
 - **Stream Delivery**: `ResponseStreamRegistry` (`dispatcher/streams.rs`) unifies progressive `PendingResponse::streaming` backpressure across `BridgeCorrelation` (`deliver_blocking`) and `shm_reader::drain_worker` (`deliver`).
 - **Payload Bounds**: Enforce `payload_limits`, `multipart_limits`, and `max_grpc_message_size` via `collect_bounded_body` before buffering into memory or SHM (`HTTP-01`).
 - **Backpressure**: `BackpressureController` sheds excess load with `503 Service Unavailable` and `Retry-After`; priority routes bypass admission shedding (`HTTP-02`).
@@ -38,7 +38,7 @@ Implementation guide for the Rust Hyper/Tokio/Quinn ingress engine, `response::h
    - Native HS256 JWT validation (`JWTGuard`) lives in `src/rs/vertebra-py/src/telemetry.rs` rather than `vertebra-http`; enforce constant-time token comparisons (`profile.rs`) and header redaction (`access_log.rs`) in ingress.
 
 3. **Radix Router & Offload Paths (`HTTP-08`, `HTTP-10`)**:
-   - Keep `RouteTable` (`routing.rs`) path normalization (`normalize_typed_path` in `vertebra-core/src/router.rs`) and FNV-1a handler hashes identical between Rust and Python (`vertebra.framework.routing.router`).
+   - Keep `RouteTable` (`vertebra-core/src/router.rs`) path normalization (`normalize_typed_path`) and FNV-1a handler hashes identical between Rust and Python (`vertebra.framework.routing.router`).
    - Keep mounted sub-apps (`MOUNT_HANDLER_BASE | mount_idx`) out of matchit: `Router` resolves them by longest prefix for every HTTP method, after a parent miss or a parent catch-all no deeper than the prefix, and builds only through `Router::from_table`.
    - Canonicalize static asset offload paths (`assets/`) and verify the resolved path remains inside the configured root directory.
 

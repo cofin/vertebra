@@ -1,4 +1,4 @@
-import { rpcObject } from "../json";
+import { isPlainObject } from "../../internal/http";
 import {
   A2UI_PROTOCOL_VERSION,
   type A2UIActionInput,
@@ -10,7 +10,7 @@ import {
 
 /** Return `true` when `value` is an A2UI v1.0 `{"@path": "..."}` dynamic data binding. */
 export function isA2UIPathBinding(value: unknown): value is A2UIPathBinding {
-  if (!rpcObject(value)) {
+  if (!isPlainObject(value)) {
     return false;
   }
   const keys = Object.keys(value);
@@ -55,7 +55,7 @@ export function resolveA2UIPointer(pointer: string, dataModel: unknown): unknown
       current = current[index];
       continue;
     }
-    if (!rpcObject(current) || !Object.hasOwn(current, segment)) {
+    if (!isPlainObject(current) || !Object.hasOwn(current, segment)) {
       return undefined;
     }
     current = current[segment];
@@ -77,7 +77,7 @@ export function resolveA2UIBinding(value: unknown, dataModel: unknown, fallback?
   if (Array.isArray(value)) {
     return value.map((item) => resolveA2UIBinding(item, dataModel, fallback));
   }
-  if (rpcObject(value)) {
+  if (isPlainObject(value)) {
     const out: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value)) {
       if (FORBIDDEN_PATH_KEYS.has(key)) {
@@ -138,7 +138,7 @@ export function deepCloneSafe(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map((item) => deepCloneSafe(item));
   }
-  if (rpcObject(value)) {
+  if (isPlainObject(value)) {
     return cloneObjectSafe(value);
   }
   return value;
@@ -154,7 +154,7 @@ export function deepMergeObjects(
       continue;
     }
     const existing = Object.hasOwn(base, key) ? base[key] : undefined;
-    if (rpcObject(existing) && rpcObject(value)) {
+    if (isPlainObject(existing) && isPlainObject(value)) {
       merged[key] = deepMergeObjects(existing, value);
     } else {
       merged[key] = deepCloneSafe(value);
@@ -164,7 +164,7 @@ export function deepMergeObjects(
 }
 
 function mergeOrCloneValue(existing: unknown, incoming: unknown, mode: "replace" | "merge"): unknown {
-  if (mode === "merge" && rpcObject(existing) && rpcObject(incoming)) {
+  if (mode === "merge" && isPlainObject(existing) && isPlainObject(incoming)) {
     return deepMergeObjects(existing, incoming);
   }
   return deepCloneSafe(incoming);
@@ -198,7 +198,7 @@ function resolvePointerStep(current: unknown, key: string, mode: Update, isLast:
     if (index === undefined) return { kind: "invalid" };
     return { kind: "step", step: { array: current, index }, next: current[index] };
   }
-  if (rpcObject(current)) {
+  if (isPlainObject(current)) {
     const present = Object.hasOwn(current, key);
     if (!present && mode === "delete") return { kind: "noop" };
     return { kind: "step", step: { object: current, key }, next: present ? current[key] : undefined };

@@ -21,7 +21,7 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 
 ## HTTP: HTTP ingress
 
-- **HTTP-01**: Request body and multipart limits are enforced before buffering; streaming bodies are bounded per chunk and in total. Verify: `payload.rs`, `multipart.rs`, and `streaming_body_tests.rs`.
+- **HTTP-01**: Request body and multipart limits are enforced before buffering; streaming bodies are bounded per chunk and in total. Verify: `payload.rs`, `vertebra-core/src/multipart.rs`, and `streaming_body_tests.rs`.
 - **HTTP-02**: Every bounded queue/ring on ingress has explicit full behavior (shed with `503` + `Retry-After`, or await a permit); no `unbounded_channel` on the request path. Verify: `backpressure.rs`, `batcher.rs`, and `dispatcher/`.
 - **HTTP-03**: Correlation slots (`InFlightRequests`) are freed on client disconnect, timeout, worker death, and shutdown. Verify: `correlation.rs` exit paths; test that drops client connection mid-request.
 - **HTTP-04**: h2/h2c/h3 honor protocol flow control and settings; h2c prior-knowledge detection matches the exact connection preface; `Upgrade: h2c` only when enabled. Verify: `h2c.rs`, `http3.rs`, and `h2c_and_mtls_tests.rs`.
@@ -30,7 +30,7 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 - **HTTP-07**: Secrets: token comparisons are constant-time (`profile.rs`); access logs never emit authorization headers, cookies, or query secrets. Verify: `access_log.rs`.
 - **HTTP-08**: CORS regex origins are anchored; preflight validates method and requested headers; responses set `Vary: Origin`. Verify: `cors.rs`.
 - **HTTP-09**: Compression skips already-compressed types, tiny bodies, `q=0` encodings, and SSE unless flushed per event. Verify: `compression.rs`.
-- **HTTP-10**: Route normalization and FNV-1a handler ids stay identical between `vertebra-http/src/routing.rs` and `vertebra/framework/routing/router.py`; matchit 0.9 `{name}`/`{*rest}` syntax via `normalize_typed_path`. Verify: paired tests on both sides.
+- **HTTP-10**: Route normalization and FNV-1a handler ids stay identical between `vertebra-core/src/router.rs` and `vertebra/framework/routing/router.py`; matchit 0.9 `{name}`/`{*rest}` syntax via `normalize_typed_path`. Verify: paired tests on both sides.
 - **HTTP-11**: SSE/WebSocket/pubsub: per-subscriber buffers bounded, slow consumers evicted or dropped by policy, heartbeats configured, graceful shutdown drains. Verify: `sse.rs`, `ws_mount.rs`, and `pubsub.rs`.
 - **HTTP-12**: Feature-gated modules compile alone and together (`tls`, `compression`, `http3`). Verify: `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-http --no-default-features --features <f>`.
 

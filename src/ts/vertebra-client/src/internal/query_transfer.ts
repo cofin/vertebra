@@ -1,3 +1,4 @@
+import { isPlainObject } from "./http";
 import { QueryCache } from "./query_cache";
 
 const PUBLIC_PATH_RE = /^\/[A-Za-z0-9/_.-]*$/;
@@ -44,8 +45,8 @@ function isForbiddenKey(key: string): boolean {
   return FORBIDDEN_CREDENTIAL_KEYS.has(normalized);
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null) return false;
+function isStrictPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isPlainObject(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
@@ -88,7 +89,7 @@ function isSafeTransferValue(value: unknown, seen = new WeakSet<object>()): bool
     if (Array.isArray(value)) {
       return isSafeArray(value, seen);
     }
-    return isPlainObject(value) && isSafePlainObject(value, seen);
+    return isStrictPlainObject(value) && isSafePlainObject(value, seen);
   } finally {
     seen.delete(value);
   }
@@ -160,7 +161,7 @@ export function hydrate(cache: QueryCache, payload: string, publicPaths: readonl
     throw new TypeError("Query transfer payload is not valid JSON");
   }
 
-  if (!isPlainObject(parsed) || !hasExactKeys(parsed, ["version", "entries"])) {
+  if (!isStrictPlainObject(parsed) || !hasExactKeys(parsed, ["version", "entries"])) {
     throw new TypeError("Query transfer payload has invalid envelope shape");
   }
 
@@ -176,7 +177,7 @@ export function hydrate(cache: QueryCache, payload: string, publicPaths: readonl
   const validated: TransferEntry[] = [];
 
   for (const item of parsed.entries) {
-    if (!isPlainObject(item) || !hasExactKeys(item, ["path", "data"])) {
+    if (!isStrictPlainObject(item) || !hasExactKeys(item, ["path", "data"])) {
       throw new TypeError("Query transfer entry has invalid shape");
     }
     const { path, data } = item;

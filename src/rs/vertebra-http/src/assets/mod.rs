@@ -197,6 +197,7 @@ impl AssetManager {
     }
 
     /// Serve a static file without request headers (convenience wrapper around `serve_static_request`).
+    #[cfg(test)]
     pub async fn serve_static(&self, path: &str) -> Option<Response<Full<Bytes>>> {
         let empty = HeaderMap::new();
         self.serve_static_request(path, &empty).await

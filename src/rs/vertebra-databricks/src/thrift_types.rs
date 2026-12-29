@@ -695,15 +695,6 @@ pub fn encode_fetch_results_req_with_orientation(
     })
 }
 
-/// Encode a `FetchResults` RPC call with `FETCH_NEXT` (`orientation = 0`).
-pub fn encode_fetch_results_req(
-    seq_id: i32,
-    op: &TOperationHandle,
-    max_rows: i64,
-) -> Result<Vec<u8>, DatabricksError> {
-    encode_fetch_results_req_with_orientation(seq_id, op, FetchOrientation::Next, max_rows)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

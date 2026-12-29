@@ -693,10 +693,10 @@ impl LeaseBroker {
         py: Python<'_>,
         expected_seq: u32,
         timeout_ms: u64,
-    ) -> PyResult<crate::async_bridge::TaskAwaitable> {
+    ) -> PyResult<crate::TaskAwaitable> {
         let table = Arc::clone(&self.table);
         let timeout = Duration::from_millis(timeout_ms);
-        crate::async_bridge::spawn_rust_db_task(
+        crate::spawn_rust_db_task(
             py,
             async move {
                 tokio::task::spawn_blocking(move || table.wait_for_wake(expected_seq, timeout))

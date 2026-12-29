@@ -18,7 +18,6 @@ pub mod gcp_identity;
 pub mod grpc;
 pub mod id;
 pub mod ipc;
-pub mod layout;
 pub mod logger;
 #[cfg(feature = "multipart")]
 pub mod multipart;
@@ -58,8 +57,8 @@ pub use broker::{
     StatementPlanEntry, StatementSlot, stable_hash64,
 };
 pub use broker_attach::{AttachError, AttachServerHandle, BrokerAttachClient, BrokerAttachServer};
+pub use buffer::CacheLine;
 pub use channel::{MpmcSlotView, SlotView};
-pub use layout::CacheLine;
 pub use notify::{AsyncCompletionQueue, Notifier, SyncCompletionQueue};
 pub use tls::{TlsProfile, TlsProfileParseError};
 pub use transport::ring_pair::{RingPair, TieredRingSet};

@@ -60,8 +60,8 @@ sources:
     resource: repo:src/rs/vertebra-core/src/transport/mod.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/mod.rs)"
   - id: src-vertebra-http-src-routing-rs
-    resource: repo:src/rs/vertebra-http/src/routing.rs
-    title: "Native router and RouteMatch::encoded_params (src/rs/vertebra-http/src/routing.rs)"
+    resource: repo:src/rs/vertebra-core/src/router.rs
+    title: "Native router and RouteMatch::encoded_params (src/rs/vertebra-core/src/router.rs)"
   - id: src-vertebra-core-src-transport-ring-pair-rs
     resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs
     title: "Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs)"
@@ -146,7 +146,7 @@ Provenance sources: [^src-vertebra-core-src-protocol-codec-rs].
 
 [^src-vertebra-core-src-transport-mod-rs]: `src/rs/vertebra-core/src/transport/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/transport/mod.rs).
 [^src-vertebra-core-src-transport-ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs` — Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs).
-[^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-http/src/routing.rs` — `RouteMatch::encoded_params` and the method-tag-indexed matchit router.
+[^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-core/src/router.rs` — `RouteMatch::encoded_params` and the method-tag-indexed matchit router (re-exported as `vertebra_http::routing`).
 [^src-vertebra-core-src-tiered-ring-rs]: `src/rs/vertebra-core/src/tiered_ring.rs` — Rust implementation module (src/rs/vertebra-core/src/tiered_ring.rs).
 [^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs).
 [^src-vertebra-core-src-protocol-codec-rs]: `src/rs/vertebra-core/src/protocol/codec.rs` — Rust implementation module (src/rs/vertebra-core/src/protocol/codec.rs).

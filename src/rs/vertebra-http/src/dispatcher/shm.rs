@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use vertebra_core::layout::CacheLine;
+use vertebra_core::buffer::CacheLine;
 use vertebra_core::transport::ring_pair::RingPair;
 use vertebra_core::transport::{
     MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, ShmBatchWriter, TransportNode,
@@ -23,11 +23,12 @@ use super::types::{
     service_unavailable_response, worker_ring_has_capacity,
 };
 use crate::body::PendingResponse;
-use crate::dispatcher::correlation::{CorrelationId, InFlightRequests};
+#[cfg(test)]
+use crate::dispatcher::correlation::CorrelationId;
+use crate::dispatcher::correlation::{
+    CORRELATION_SHARD_MASK, CORRELATION_SHARDS, CorrelationTable, InFlightRequests,
+};
 use vertebra_core::bridge::{ResponseStreamFrame, StreamDelivery};
-
-const SHM_CORRELATION_SHARDS: usize = 8;
-const SHM_CORRELATION_MASK: usize = SHM_CORRELATION_SHARDS - 1;
 
 /// Closed-stream notices kept for retry while a worker's closed-stream ring is full.
 ///
@@ -156,9 +157,7 @@ pub struct ShmDispatcher {
     workers: Vec<WorkerState>,
     last_worker: CacheLine<AtomicUsize>,
     next_worker: CacheLine<AtomicUsize>,
-    next_batch: CacheLine<AtomicUsize>,
-    active_requests: CacheLine<AtomicUsize>,
-    correlation_shards: [CacheLine<Mutex<InFlightRequests>>; SHM_CORRELATION_SHARDS],
+    table: CorrelationTable,
     streams: ResponseStreamRegistry,
     closed_backlog: ClosedStreamBacklog,
     credit_backlog: StreamCreditBacklog,
@@ -209,18 +208,13 @@ impl ShmDispatcher {
             }
         }));
 
-        let shard_capacity = max_inflight / SHM_CORRELATION_SHARDS;
-        let correlation_shards = std::array::from_fn(|_| {
-            CacheLine::new(Mutex::new(InFlightRequests::new(shard_capacity)))
-        });
+        let shard_capacity = max_inflight / CORRELATION_SHARDS;
 
         Arc::new(Self {
             workers,
             last_worker: CacheLine::new(AtomicUsize::new(0)),
             next_worker: CacheLine::new(AtomicUsize::new(1)),
-            next_batch: CacheLine::new(AtomicUsize::new(0)),
-            active_requests: CacheLine::new(AtomicUsize::new(0)),
-            correlation_shards,
+            table: CorrelationTable::new(shard_capacity),
             streams,
             closed_backlog,
             credit_backlog,
@@ -326,28 +320,8 @@ impl ShmDispatcher {
         let correlation_id = if is_fnf {
             0
         } else {
-            let start_shard = worker_id & SHM_CORRELATION_MASK;
-            let mut reply_opt = Some(reply);
-            let mut allocated = None;
-            for attempt in 0..SHM_CORRELATION_SHARDS {
-                let shard_idx = (start_shard + attempt) & SHM_CORRELATION_MASK;
-                let mut shard_guard = self.correlation_shards[shard_idx]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if shard_guard.in_flight() < shard_guard.capacity() {
-                    let cid = shard_guard
-                        .insert(shard_idx as u8, reply_opt.take().unwrap(), worker_id as u32)
-                        .expect("correlation slot should be available after capacity check");
-                    allocated = Some(cid.raw());
-                    break;
-                }
-            }
-            let Some(cid_raw) = allocated else {
-                return Err(ShmTargetError::CorrelationFull);
-            };
-            self.active_requests.0.fetch_add(1, Ordering::AcqRel);
-            worker.in_flight.0.fetch_add(1, Ordering::AcqRel);
-            cid_raw
+            self.register_pending(worker_id, reply)
+                .ok_or(ShmTargetError::CorrelationFull)?
         };
 
         let node = TransportNode {
@@ -417,17 +391,7 @@ impl ShmDispatcher {
     /// had already been completed or cancelled.
     #[inline]
     pub fn cancel_correlation(&self, correlation_id: u64) -> bool {
-        let cid = CorrelationId::from_raw(correlation_id);
-        let shard_idx = cid.shard() & SHM_CORRELATION_MASK;
-        let removed = {
-            let mut slab = self.correlation_shards[shard_idx]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            slab.take_completed_with_worker(cid)
-        };
-        if let Some((reply, worker_id)) = removed {
-            drop(reply);
-            self.decrement_active(1);
+        if let Some(worker_id) = self.table.cancel_correlation(correlation_id) {
             self.decrement_worker_active(worker_id as usize, 1);
             true
         } else {
@@ -437,15 +401,7 @@ impl ShmDispatcher {
 
     #[inline]
     fn decrement_active(&self, count: usize) {
-        if count == 0 {
-            return;
-        }
-        let _ = self
-            .active_requests
-            .0
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(count))
-            });
+        self.table.sub_active(count);
     }
 
     #[inline]
@@ -454,12 +410,11 @@ impl ShmDispatcher {
             return;
         }
         if let Some(worker) = self.workers.get(worker_idx) {
-            let _ = worker
-                .in_flight
-                .0
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(count))
-                });
+            let prev = worker.in_flight.0.fetch_sub(count, Ordering::Release);
+            debug_assert!(
+                prev >= count,
+                "worker {worker_idx} in_flight underflow: prev={prev}, count={count}"
+            );
         }
     }
 
@@ -474,7 +429,7 @@ impl ShmDispatcher {
     /// Return the total number of in-flight requests across all SHM workers.
     #[inline]
     pub fn in_flight(&self) -> usize {
-        self.active_requests.0.load(Ordering::Relaxed)
+        self.table.in_flight(Ordering::Relaxed)
     }
 
     /// Register the receiver of publications that workers send on `PUBSUB_STREAM_ID`.
@@ -620,7 +575,7 @@ impl ShmDispatcher {
             return 0;
         }
 
-        let prev_active = self.active_requests.0.load(Ordering::Relaxed);
+        let prev_active = self.table.in_flight(Ordering::Relaxed);
         let worker_idx = self.select_worker(batcher_shard, prev_active);
 
         let Some(worker_idx) = worker_idx else {
@@ -651,14 +606,14 @@ impl ShmDispatcher {
         let mut allocated_non_fnf = 0usize;
 
         let mut shard_idx = if batcher_shard.is_some() {
-            worker_idx & SHM_CORRELATION_MASK
+            worker_idx & CORRELATION_SHARD_MASK
         } else {
-            self.next_batch.fetch_add(1, Ordering::Relaxed) & SHM_CORRELATION_MASK
+            self.table.next_batch.fetch_add(1, Ordering::Relaxed) & CORRELATION_SHARD_MASK
         };
 
         let now = std::time::Instant::now();
         {
-            let mut shard_guard = self.correlation_shards[shard_idx]
+            let mut shard_guard = self.table.shards[shard_idx]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             for req in requests.drain(..) {
@@ -709,11 +664,19 @@ impl ShmDispatcher {
                 } else {
                     let mut reply_opt = Some(reply);
                     if shard_guard.in_flight() >= shard_guard.capacity() {
+                        if allocated_non_fnf > 0 {
+                            self.table.add_active(allocated_non_fnf, Ordering::AcqRel);
+                            self.workers[worker_idx]
+                                .in_flight
+                                .0
+                                .fetch_add(allocated_non_fnf, Ordering::AcqRel);
+                            allocated_non_fnf = 0;
+                        }
                         drop(shard_guard);
                         let mut found = None;
-                        for attempt in 1..SHM_CORRELATION_SHARDS {
-                            let alt_idx = (shard_idx + attempt) & SHM_CORRELATION_MASK;
-                            let alt_guard = self.correlation_shards[alt_idx]
+                        for attempt in 1..CORRELATION_SHARDS {
+                            let alt_idx = (shard_idx + attempt) & CORRELATION_SHARD_MASK;
+                            let alt_guard = self.table.shards[alt_idx]
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner);
                             if alt_guard.in_flight() < alt_guard.capacity() {
@@ -725,7 +688,7 @@ impl ShmDispatcher {
                             shard_idx = new_idx;
                             shard_guard = new_guard;
                         } else {
-                            shard_guard = self.correlation_shards[shard_idx]
+                            shard_guard = self.table.shards[shard_idx]
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner);
                             if let Some(tx) = reply_opt.take() {
@@ -777,16 +740,13 @@ impl ShmDispatcher {
                     custom_method,
                 });
             }
-        }
-
-        if allocated_non_fnf > 0 {
-            self.active_requests
-                .0
-                .fetch_add(allocated_non_fnf, Ordering::AcqRel);
-            self.workers[worker_idx]
-                .in_flight
-                .0
-                .fetch_add(allocated_non_fnf, Ordering::AcqRel);
+            if allocated_non_fnf > 0 {
+                self.table.add_active(allocated_non_fnf, Ordering::AcqRel);
+                self.workers[worker_idx]
+                    .in_flight
+                    .0
+                    .fetch_add(allocated_non_fnf, Ordering::AcqRel);
+            }
         }
 
         if !scratch.rejected_replies.is_empty() {
@@ -925,14 +885,41 @@ impl ShmDispatcher {
         dispatched_count
     }
 
+    /// Allocate a correlation slot targeting `worker_id` while updating active counters under the shard lock.
+    #[doc(hidden)]
+    pub fn register_pending(
+        &self,
+        worker_id: usize,
+        reply: oneshot::Sender<PendingResponse>,
+    ) -> Option<u64> {
+        let worker = self.workers.get(worker_id)?;
+        let start_shard = worker_id & CORRELATION_SHARD_MASK;
+        let mut reply_opt = Some(reply);
+        for attempt in 0..CORRELATION_SHARDS {
+            let shard_idx = (start_shard + attempt) & CORRELATION_SHARD_MASK;
+            let mut shard_guard = self.table.shards[shard_idx]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if shard_guard.in_flight() < shard_guard.capacity() {
+                let cid = shard_guard
+                    .insert(shard_idx as u8, reply_opt.take().unwrap(), worker_id as u32)
+                    .expect("correlation slot should be available after capacity check");
+                self.table.add_active(1, Ordering::AcqRel);
+                worker.in_flight.0.fetch_add(1, Ordering::AcqRel);
+                return Some(cid.raw());
+            }
+        }
+        None
+    }
+
     /// Access a specific correlation shard.
     pub fn correlation_shard(&self, shard_idx: usize) -> &Mutex<InFlightRequests> {
-        &self.correlation_shards[shard_idx]
+        &self.table.shards[shard_idx]
     }
 
     /// Get the number of correlation shards.
     pub const fn shard_count(&self) -> usize {
-        SHM_CORRELATION_SHARDS
+        CORRELATION_SHARDS
     }
 
     /// Sweep for expired entries across all shards, sending `504` outside shard locks.
@@ -941,31 +928,21 @@ impl ShmDispatcher {
         self.sweep_closed_pending();
         self.retry_closed_streams();
         self.retry_stream_credits();
-        let mut total = 0;
-        for shard in &self.correlation_shards {
-            let expired = {
-                let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
-                slab.take_expired_with_worker(timeout)
-            };
-            if !expired.is_empty() {
-                total += expired.len();
-                self.decrement_active(expired.len());
-                for (reply, worker_id) in expired {
-                    self.decrement_worker_active(worker_id as usize, 1);
-                    let _ = reply.send(PendingResponse {
-                        status: 504,
-                        headers_mp: bytes::Bytes::new(),
-                        body: bytes::Bytes::from_static(b"Gateway Timeout"),
-                        stream_rx: None,
-                    });
-                }
+        self.table.sweep_expired(timeout, |expired| {
+            for (reply, worker_id) in expired {
+                self.decrement_worker_active(worker_id as usize, 1);
+                let _ = reply.send(PendingResponse {
+                    status: 504,
+                    headers_mp: bytes::Bytes::new(),
+                    body: bytes::Bytes::from_static(b"Gateway Timeout"),
+                    stream_rx: None,
+                });
             }
-        }
-        total
+        })
     }
 
     fn sweep_closed_pending(&self) {
-        for (shard_idx, shard) in self.correlation_shards.iter().enumerate() {
+        for (shard_idx, shard) in self.table.shards.iter().enumerate() {
             let closed = {
                 let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
                 slab.take_closed_with_worker(shard_idx as u8)
@@ -1023,7 +1000,7 @@ impl ShmDispatcher {
     /// Sweep for entries targeting a specific dead worker, sending `502` outside shard locks.
     pub fn sweep_worker(&self, worker_id: u32) -> usize {
         let mut total = 0;
-        for shard in &self.correlation_shards {
+        for shard in &self.table.shards {
             let targets = {
                 let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
                 slab.take_for_worker(worker_id)
@@ -1048,22 +1025,15 @@ impl ShmDispatcher {
     /// Complete a single correlation ID, releasing the shard lock before `oneshot::send`.
     #[inline]
     pub fn complete_one(&self, correlation_id: u64, response: PendingResponse) -> bool {
-        let cid = CorrelationId::from_raw(correlation_id);
-        let shard_idx = cid.shard() & SHM_CORRELATION_MASK;
-        let completed = {
-            let mut slab = self.correlation_shards[shard_idx]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let completed = slab.take_completed_with_worker(cid);
-            if response.stream_rx.is_some()
-                && let Some((_, worker_id)) = &completed
-            {
-                self.streams.set_worker(correlation_id, *worker_id);
-            }
-            completed
-        };
+        let has_stream = response.stream_rx.is_some();
+        let completed = self
+            .table
+            .take_completed_with_hook(correlation_id, |worker_id| {
+                if has_stream {
+                    self.streams.set_worker(correlation_id, worker_id);
+                }
+            });
         if let Some((tx, worker_id)) = completed {
-            self.decrement_active(1);
             self.decrement_worker_active(worker_id as usize, 1);
             let _ = tx.send(response);
             true
@@ -1080,7 +1050,6 @@ impl ShmDispatcher {
         if ready.is_empty() {
             return;
         }
-        self.decrement_active(ready.len());
         let mut batch_worker = u32::MAX;
         let mut batch_worker_count = 0usize;
         for (tx, response, worker_id) in ready.drain(..) {
@@ -1100,79 +1069,21 @@ impl ShmDispatcher {
         }
     }
 
-    #[inline]
-    fn drain_shard_completions(
-        &self,
-        shard_idx: usize,
-        items: impl IntoIterator<Item = (CorrelationId, PendingResponse)>,
-        ready: &mut Vec<(oneshot::Sender<PendingResponse>, PendingResponse, u32)>,
-    ) {
-        ready.clear();
-        {
-            let mut slab = self.correlation_shards[shard_idx]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (cid, response) in items {
-                if let Some((tx, worker_id)) = slab.take_completed_with_worker(cid) {
-                    ready.push((tx, response, worker_id));
-                } else {
-                    debug!(
-                        id = cid.raw(),
-                        shard = shard_idx,
-                        "no pending SHM request for correlation ID"
-                    );
-                }
-            }
-        }
-        self.flush_completed_ready(ready);
-    }
-
     /// Complete multiple requests with single-shard fast path or grouped per-shard locks,
     /// draining `responses` while preserving its allocation and sending outside locks.
     pub fn complete_many(&self, responses: &mut Vec<(u64, PendingResponse)>) {
-        if responses.is_empty() {
-            return;
-        }
-        if responses.len() == 1 {
-            if let Some((cid, resp)) = responses.pop()
-                && !self.complete_one(cid, resp)
-            {
-                debug!(id = cid, "no pending SHM request for correlation ID");
-            }
-            return;
-        }
-
-        let first_shard = CorrelationId::from_raw(responses[0].0).shard() & SHM_CORRELATION_MASK;
-        let all_same_shard = responses[1..].iter().all(|(id, _)| {
-            (CorrelationId::from_raw(*id).shard() & SHM_CORRELATION_MASK) == first_shard
-        });
-        if all_same_shard {
-            let mut ready = Vec::with_capacity(responses.len());
-            self.drain_shard_completions(
-                first_shard,
-                responses
-                    .drain(..)
-                    .map(|(id, resp)| (CorrelationId::from_raw(id), resp)),
-                &mut ready,
-            );
-            return;
-        }
-
-        let mut buckets: [Vec<(CorrelationId, PendingResponse)>; SHM_CORRELATION_SHARDS] =
-            std::array::from_fn(|_| Vec::new());
-
-        for (correlation_id, response) in responses.drain(..) {
-            let cid = CorrelationId::from_raw(correlation_id);
-            let shard_idx = cid.shard() & SHM_CORRELATION_MASK;
-            buckets[shard_idx].push((cid, response));
-        }
-
-        let mut ready = Vec::new();
-        for (shard_idx, bucket) in buckets.into_iter().enumerate() {
-            if !bucket.is_empty() {
-                self.drain_shard_completions(shard_idx, bucket, &mut ready);
-            }
-        }
+        self.table.complete_many_inner(
+            responses,
+            |r| r.0,
+            |r| r.1,
+            |tx, resp, worker_id| {
+                self.decrement_worker_active(worker_id as usize, 1);
+                let _ = tx.send(resp);
+            },
+            |ready| {
+                self.flush_completed_ready(ready);
+            },
+        );
     }
 
     /// Get all ring pairs (for the response reader).
@@ -1207,11 +1118,6 @@ impl ShmDispatcher {
     /// Immediately close `request_id` on client disconnect and notify its owning worker.
     pub fn close_stream_on_disconnect(&self, request_id: u64) -> bool {
         self.streams.close_stream_on_disconnect(request_id)
-    }
-
-    /// Grant `credits` additional stream frames for `request_id` to its owning worker.
-    pub fn return_stream_credit(&self, request_id: u64, credits: u64) {
-        self.streams.return_credit(request_id, credits);
     }
 
     /// Route SSE hub control frames from worker response rings to `hub`.

@@ -56,8 +56,8 @@ sources:
     resource: repo:src/rs/vertebra-http/src/response/mod.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/response/mod.rs)"
   - id: src-vertebra-http-src-routing-rs
-    resource: repo:src/rs/vertebra-http/src/routing.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/routing.rs)"
+    resource: repo:src/rs/vertebra-core/src/router.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/router.rs)"
   - id: src-vertebra-http-src-cors-rs
     resource: repo:src/rs/vertebra-http/src/cors.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/cors.rs)"
@@ -136,8 +136,8 @@ sources:
 
 | Symbol | Module | Responsibility |
 |---|---|---|
-| [`HandlerId`](../../../../../src/rs/vertebra-http/src/routing.rs)[^src-vertebra-http-src-routing-rs] (`u64`) / `MOUNT_HANDLER_BASE` / `ZPAGES_HANDLER_ID` / `handler_id` / `RouteTable` | `vertebra_http::routing` | FNV-1a handler IDs shared with Python, `MOUNT_HANDLER_BASE \| mount_idx` for every HTTP method, reserved `ZPAGES_HANDLER_ID`, and startup builder (`insert`, `insert_with_id`, `insert_mount_prefix`, `insert_mount_prefix_indexed`) over crate-private `RouteEntry` rows. |
-| [`Router`](../../../../../src/rs/vertebra-http/src/routing.rs) / `RouteMatch` / `RouterError` (`NotFound`, `MethodNotAllowed`) | `vertebra_http::routing` | `Router::from_table` (the only constructor) builds one `matchit 0.9` tree per method via `vertebra_core::router::normalize_typed_path` and a longest-first mount prefix list beside them; zero-alloc `lookup_method` and `allowed_methods`. |
+| [`HandlerId`](../../../../../src/rs/vertebra-core/src/router.rs)[^src-vertebra-http-src-routing-rs] (`u64`) / `MOUNT_HANDLER_BASE` / `ZPAGES_HANDLER_ID` / `handler_id` / `RouteTable` | `vertebra_http::routing` | FNV-1a handler IDs shared with Python, `MOUNT_HANDLER_BASE \| mount_idx` for every HTTP method, reserved `ZPAGES_HANDLER_ID`, and startup builder (`insert`, `insert_with_id`, `insert_mount_prefix`, `insert_mount_prefix_indexed`) over crate-private `RouteEntry` rows. |
+| [`Router`](../../../../../src/rs/vertebra-core/src/router.rs) / `RouteMatch` / `RouterError` (`NotFound`, `MethodNotAllowed`) | `vertebra_http::routing` | `Router::from_table` (the only constructor) builds one `matchit 0.9` tree per method via `vertebra_core::router::normalize_typed_path` and a longest-first mount prefix list beside them; zero-alloc `resolve_method` and `allowed_methods`. |
 
 ## Batching, dispatch, and correlation
 
@@ -173,7 +173,7 @@ Provenance sources: [^src-vertebra-http-src-dispatcher-bridge-rs].
 [^src-vertebra-http-src-config-rs]: `src/rs/vertebra-http/src/config/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/config/mod.rs).
 [^src-vertebra-http-src-server-rs]: `src/rs/vertebra-http/src/server.rs` — Rust implementation module (src/rs/vertebra-http/src/server.rs).
 [^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/response/mod.rs).
-[^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-http/src/routing.rs` — Rust implementation module (src/rs/vertebra-http/src/routing.rs).
+[^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-core/src/router.rs` — Re-exported as `vertebra_http::routing`.
 [^src-vertebra-http-src-cors-rs]: `src/rs/vertebra-http/src/cors.rs` — Rust implementation module (src/rs/vertebra-http/src/cors.rs).
 [^src-vertebra-http-src-compression-rs]: `src/rs/vertebra-http/src/compression.rs` — Rust implementation module (src/rs/vertebra-http/src/compression.rs).
 [^src-vertebra-http-src-tls-rs]: `src/rs/vertebra-http/src/tls.rs` — Rust implementation module (src/rs/vertebra-http/src/tls.rs).

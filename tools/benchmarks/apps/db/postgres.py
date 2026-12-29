@@ -4,8 +4,7 @@ import asyncio
 import contextlib
 import inspect
 import threading
-import weakref
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator
 from typing import Any, Final, NoReturn
 
 from tools.benchmarks.apps._data_backend import (
@@ -16,18 +15,26 @@ from tools.benchmarks.apps._data_backend import (
     clamp_query_count,
 )
 from tools.benchmarks.apps.db.core import (
+    PG_SELECT_ITEMS_DOLLAR_SQL,
+    PG_SELECT_ITEMS_PERCENT_SQL,
+    PG_SELECT_WORLD_DOLLAR_SQL,
+    PG_SELECT_WORLD_PERCENT_SQL,
+    PG_SELECT_WORLD_STRUCT_SQL,
+    PG_UPDATE_WORLD_DOLLAR_SQL,
+    PG_UPDATE_WORLD_PERCENT_SQL,
     POSTGRES_BENCH_INSTALL_HINT,
+    SELECT_FORTUNES_SQL,
     FlatItemRow,
-    _LoopInitLocks,
+    LoopResourceCache,
     aclose_loop_resources,
     flat_item_to_async_db_item,
-    mapping_to_world_row,
     record_to_fortune_row,
     record_to_item_row,
+    record_to_world_row,
     require_postgres_dsn,
+    require_world_row,
     resolve_broker_transports,
     strip_shm_broker_dsn,
-    tuple_to_world_row,
 )
 from tools.benchmarks.apps.db.seed import (
     _PG_ADVISORY_LOCK_SQL,
@@ -42,7 +49,7 @@ from tools.benchmarks.apps.db.seed import (
     fortune_seed_rows,
     item_seed_rows,
 )
-from vertebra._vertebra import NotFoundError, RawJsonResponse
+from vertebra._vertebra import RawJsonResponse
 from vertebra.db.adapters.postgres import (
     AsyncPostgreSQLDriver,
     PostgreSQLConfig,
@@ -59,20 +66,6 @@ __all__ = (
     "PsycopgWorldDriver",
 )
 
-_PG_SELECT_WORLD_DOLLAR_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = $1"
-_PG_SELECT_WORLD_STRUCT_SQL: Final[str] = 'SELECT id, randomnumber AS "randomNumber" FROM world WHERE id = $1'
-_PG_UPDATE_WORLD_DOLLAR_SQL: Final[str] = "UPDATE world SET randomnumber = $1 WHERE id = $2"
-_PG_SELECT_WORLD_PERCENT_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = %s"
-_PG_UPDATE_WORLD_PERCENT_SQL: Final[str] = "UPDATE world SET randomnumber = %s WHERE id = %s"
-_PG_SELECT_FORTUNES_SQL: Final[str] = "SELECT id, message FROM fortune"
-_PG_SELECT_ITEMS_DOLLAR_SQL: Final[str] = (
-    "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count "
-    "FROM items WHERE price BETWEEN $1 AND $2 ORDER BY id LIMIT $3"
-)
-_PG_SELECT_ITEMS_PERCENT_SQL: Final[str] = (
-    "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count "
-    "FROM items WHERE price BETWEEN %s AND %s ORDER BY id LIMIT %s"
-)
 _PG_INSERT_FORTUNE_PERCENT_SQL: Final[str] = (
     "INSERT INTO fortune (id, message) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING"
 )
@@ -95,13 +88,6 @@ def _require_pg_bench_module(module_name: str, purpose: str) -> Any:
         msg = f"{module_name} is required for {purpose} ({POSTGRES_BENCH_INSTALL_HINT})"
         raise RuntimeError(msg)
     return module
-
-
-def _record_to_world_row(record: Any, fallback_id: int) -> WorldRow:
-    """Convert either a mapping or positional ``world`` row into ``WorldRow``."""
-    if isinstance(record, Mapping):
-        return mapping_to_world_row(record)
-    return tuple_to_world_row(record, fallback_id)
 
 
 async def _seed_pg_asyncpg_pool(pool: Any) -> None:
@@ -148,8 +134,8 @@ async def _seed_pg_psycopg_async_pool(pool: Any) -> None:
 async def _asyncpg_fetch_world(pool: Any, row_id: int) -> WorldRow:
     """Fetch a single ``world`` row using an ``asyncpg`` pool."""
     async with pool.acquire() as conn:
-        rec = await conn.fetchrow(_PG_SELECT_WORLD_DOLLAR_SQL, row_id)
-    return _record_to_world_row(rec, row_id)
+        rec = await conn.fetchrow(PG_SELECT_WORLD_DOLLAR_SQL, row_id)
+    return record_to_world_row(rec, row_id)
 
 
 async def _asyncpg_fetch_worlds(pool: Any, row_ids: list[int]) -> list[WorldRow]:
@@ -157,8 +143,8 @@ async def _asyncpg_fetch_worlds(pool: Any, row_ids: list[int]) -> list[WorldRow]
     rows: list[WorldRow] = []
     async with pool.acquire() as conn:
         for row_id in row_ids:
-            rec = await conn.fetchrow(_PG_SELECT_WORLD_DOLLAR_SQL, row_id)
-            rows.append(_record_to_world_row(rec, row_id))
+            rec = await conn.fetchrow(PG_SELECT_WORLD_DOLLAR_SQL, row_id)
+            rows.append(record_to_world_row(rec, row_id))
     return rows
 
 
@@ -167,29 +153,29 @@ async def _asyncpg_update_worlds(pool: Any, updates: list[tuple[int, int]]) -> l
     sorted_updates = sorted(updates, key=lambda pair: pair[0])
     async with pool.acquire() as conn, conn.transaction():
         for row_id, new_value in sorted_updates:
-            _ = await conn.fetchrow(_PG_SELECT_WORLD_DOLLAR_SQL, row_id)
-            await conn.execute(_PG_UPDATE_WORLD_DOLLAR_SQL, new_value, row_id)
+            _ = await conn.fetchrow(PG_SELECT_WORLD_DOLLAR_SQL, row_id)
+            await conn.execute(PG_UPDATE_WORLD_DOLLAR_SQL, new_value, row_id)
     return [WorldRow(id=row_id, randomNumber=new_value) for row_id, new_value in updates]
 
 
 async def _asyncpg_fetch_fortunes(pool: Any) -> list[FortuneRow]:
     """Fetch all ``fortune`` rows using an ``asyncpg`` pool."""
     async with pool.acquire() as conn:
-        recs = await conn.fetch(_PG_SELECT_FORTUNES_SQL)
+        recs = await conn.fetch(SELECT_FORTUNES_SQL)
     return [record_to_fortune_row(rec) for rec in recs]
 
 
 async def _asyncpg_query_items(pool: Any, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
     """Query bounded ``items`` rows using an ``asyncpg`` pool."""
     async with pool.acquire() as conn:
-        recs = await conn.fetch(_PG_SELECT_ITEMS_DOLLAR_SQL, min_price, max_price, limit)
+        recs = await conn.fetch(PG_SELECT_ITEMS_DOLLAR_SQL, min_price, max_price, limit)
     return [record_to_item_row(rec) for rec in recs]
 
 
 def _psycopg_sync_fetch_worlds(conn: Any, row_ids: list[int]) -> list[WorldRow]:
     """Fetch multiple ``world`` rows on an open sync ``psycopg`` connection."""
     return [
-        _record_to_world_row(conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone(), row_id)
+        record_to_world_row(conn.execute(PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone(), row_id)
         for row_id in row_ids
     ]
 
@@ -198,8 +184,8 @@ def _psycopg_sync_update_worlds(conn: Any, updates: list[tuple[int, int]], *, co
     """Read and update multiple ``world`` rows on an open sync ``psycopg`` connection."""
     updated: list[WorldRow] = []
     for row_id, new_value in updates:
-        _ = conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone()
-        conn.execute(_PG_UPDATE_WORLD_PERCENT_SQL, (new_value, row_id))
+        _ = conn.execute(PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone()
+        conn.execute(PG_UPDATE_WORLD_PERCENT_SQL, (new_value, row_id))
         updated.append(WorldRow(id=row_id, randomNumber=new_value))
     if commit:
         conn.commit()
@@ -208,13 +194,13 @@ def _psycopg_sync_update_worlds(conn: Any, updates: list[tuple[int, int]], *, co
 
 def _psycopg_sync_fetch_fortunes(conn: Any) -> list[FortuneRow]:
     """Fetch all ``fortune`` rows on an open sync ``psycopg`` connection."""
-    recs = conn.execute(_PG_SELECT_FORTUNES_SQL).fetchall()
+    recs = conn.execute(SELECT_FORTUNES_SQL).fetchall()
     return [record_to_fortune_row(rec) for rec in recs]
 
 
 def _psycopg_sync_query_items(conn: Any, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
     """Query bounded ``items`` rows on an open sync ``psycopg`` connection."""
-    recs = conn.execute(_PG_SELECT_ITEMS_PERCENT_SQL, (min_price, max_price, limit)).fetchall()
+    recs = conn.execute(PG_SELECT_ITEMS_PERCENT_SQL, (min_price, max_price, limit)).fetchall()
     return [record_to_item_row(rec) for rec in recs]
 
 
@@ -252,10 +238,7 @@ class PostgresWorldDriver:
         self._sync_driver: SyncPostgreSQLDriver | None = None
         self._seeded = False
         self._seed_lock = threading.Lock()
-        self._async_drivers: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, AsyncPostgreSQLDriver] = (
-            weakref.WeakKeyDictionary()
-        )
-        self._loop_locks = _LoopInitLocks()
+        self._async_cache: LoopResourceCache[AsyncPostgreSQLDriver] = LoopResourceCache()
 
     def _ensure_sync_driver(self) -> SyncPostgreSQLDriver:
         with self._sync_lock:
@@ -269,21 +252,15 @@ class PostgresWorldDriver:
             return self._sync_driver
 
     async def _ensure_async_driver(self) -> AsyncPostgreSQLDriver:
-        loop = asyncio.get_running_loop()
-        existing = self._async_drivers.get(loop)
-        if existing is not None:
-            return existing
-        async with self._loop_locks.for_loop(loop):
-            existing = self._async_drivers.get(loop)
-            if existing is not None:
-                return existing
+        async def _create() -> AsyncPostgreSQLDriver:
             driver = AsyncPostgreSQLDriver(self.async_pg_config)
             await driver.connect()
             if not self._seeded:
                 await _seed_pg_native_async(driver)
                 self._seeded = True
-            self._async_drivers[loop] = driver
             return driver
+
+        return await self._async_cache.get_or_create_async(_create)
 
     @contextlib.asynccontextmanager
     async def _checkout_async_client(self, driver: AsyncPostgreSQLDriver) -> AsyncGenerator[Any]:
@@ -313,17 +290,14 @@ class PostgresWorldDriver:
 
     def fetch_world_sync(self, row_id: int) -> WorldRow:
         driver = self._ensure_sync_driver()
-        rows: list[WorldRow] = driver.select(_PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
-        if not rows:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
-        return rows[0]
+        rows: list[WorldRow] = driver.select(PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
+        return require_world_row(rows)
 
     def fetch_worlds_sync(self, row_ids: list[int]) -> list[WorldRow]:
         driver = self._ensure_sync_driver()
         results: list[WorldRow] = []
         for row_id in row_ids:
-            rows: list[WorldRow] = driver.select(_PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
+            rows: list[WorldRow] = driver.select(PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
             results.append(rows[0] if rows else WorldRow(id=row_id, randomNumber=1))
         return results
 
@@ -331,15 +305,15 @@ class PostgresWorldDriver:
         driver = self._ensure_sync_driver()
         updated: list[WorldRow] = []
         for row_id, new_value in updates:
-            rows: list[WorldRow] = driver.select(_PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
-            self._require_world_row(rows)
-            driver.execute(_PG_UPDATE_WORLD_DOLLAR_SQL, (new_value, row_id))
+            rows: list[WorldRow] = driver.select(PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
+            require_world_row(rows)
+            driver.execute(PG_UPDATE_WORLD_DOLLAR_SQL, (new_value, row_id))
             updated.append(WorldRow(id=row_id, randomNumber=new_value))
         return updated
 
     def fetch_fortunes_sync(self) -> list[FortuneRow]:
         driver = self._ensure_sync_driver()
-        rows: list[FortuneRow] = driver.select(_PG_SELECT_FORTUNES_SQL, schema_type=FortuneRow)
+        rows: list[FortuneRow] = driver.select(SELECT_FORTUNES_SQL, schema_type=FortuneRow)
         return rows
 
     def query_items_sync(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
@@ -348,17 +322,14 @@ class PostgresWorldDriver:
             return []
         driver = self._ensure_sync_driver()
         rows: list[FlatItemRow] = driver.select(
-            _PG_SELECT_ITEMS_DOLLAR_SQL, (min_price, max_price, resolved_limit), schema_type=FlatItemRow
+            PG_SELECT_ITEMS_DOLLAR_SQL, (min_price, max_price, resolved_limit), schema_type=FlatItemRow
         )
         return [flat_item_to_async_db_item(row) for row in rows]
 
     async def fetch_world_async(self, row_id: int) -> WorldRow:
         driver = await self._ensure_async_driver()
-        rows: list[WorldRow] = await driver.select(_PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
-        if not rows:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
-        return rows[0]
+        rows: list[WorldRow] = await driver.select(PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow)
+        return require_world_row(rows)
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
         driver = await self._ensure_async_driver()
@@ -366,7 +337,7 @@ class PostgresWorldDriver:
         async with self._checkout_async_client(driver) as client:
             for row_id in row_ids:
                 recs: list[WorldRow] = await client.fetch_structs(
-                    _PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow
+                    PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow
                 )
                 rows.append(recs[0] if recs else WorldRow(id=row_id, randomNumber=1))
         return rows
@@ -379,10 +350,10 @@ class PostgresWorldDriver:
             try:
                 for row_id, new_value in sorted_updates:
                     recs: list[WorldRow] = await client.fetch_structs(
-                        _PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow
+                        PG_SELECT_WORLD_STRUCT_SQL, (row_id,), schema_type=WorldRow
                     )
-                    self._require_world_row(recs)
-                    await client.execute_dml(_PG_UPDATE_WORLD_DOLLAR_SQL, (new_value, row_id))
+                    require_world_row(recs)
+                    await client.execute_dml(PG_UPDATE_WORLD_DOLLAR_SQL, (new_value, row_id))
                 await client.commit()
             except BaseException:
                 with contextlib.suppress(DatabaseError, RuntimeError):
@@ -392,7 +363,7 @@ class PostgresWorldDriver:
 
     async def fetch_fortunes_async(self) -> list[FortuneRow]:
         driver = await self._ensure_async_driver()
-        rows: list[FortuneRow] = await driver.select(_PG_SELECT_FORTUNES_SQL, schema_type=FortuneRow)
+        rows: list[FortuneRow] = await driver.select(SELECT_FORTUNES_SQL, schema_type=FortuneRow)
         return rows
 
     async def query_items_async(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
@@ -401,7 +372,7 @@ class PostgresWorldDriver:
             return []
         driver = await self._ensure_async_driver()
         rows: list[FlatItemRow] = await driver.select(
-            _PG_SELECT_ITEMS_DOLLAR_SQL, (min_price, max_price, resolved_limit), schema_type=FlatItemRow
+            PG_SELECT_ITEMS_DOLLAR_SQL, (min_price, max_price, resolved_limit), schema_type=FlatItemRow
         )
         return [flat_item_to_async_db_item(row) for row in rows]
 
@@ -411,14 +382,7 @@ class PostgresWorldDriver:
         if min_price > max_price:
             return RawJsonResponse(b"[]")
         driver = await self._ensure_async_driver()
-        return await driver.fetch_json_bytes(_PG_SELECT_ITEMS_DOLLAR_SQL, (min_price, max_price, resolved_limit))
-
-    @staticmethod
-    def _require_world_row(rows: list[WorldRow]) -> WorldRow:
-        if not rows:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
-        return rows[0]
+        return await driver.fetch_json_bytes(PG_SELECT_ITEMS_DOLLAR_SQL, (min_price, max_price, resolved_limit))
 
     def close(self) -> None:
         with self._sync_lock:
@@ -432,13 +396,12 @@ class PostgresWorldDriver:
             close_fn = getattr(broker, "close", None)
             if callable(close_fn):
                 close_fn()
-        with self._loop_locks.guard:
-            self._async_drivers.clear()
+        self._async_cache.clear()
 
     async def aclose(self) -> None:
-        with self._loop_locks.guard:
-            drivers = list(self._async_drivers.values())
-            self._async_drivers.clear()
+        with self._async_cache.guard:
+            drivers = list(self._async_cache.entries.values())
+            self._async_cache.entries.clear()
             async_broker = self.async_broker
             self.async_broker = None
         try:
@@ -463,20 +426,11 @@ class AsyncpgWorldDriver:
         self.dsn = strip_shm_broker_dsn(require_postgres_dsn(config.db_dsn))
         self.pool_size = max(1, pool_size)
         self._seeded = False
-        self._async_pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
-        self._loop_locks = _LoopInitLocks()
+        self._async_cache: LoopResourceCache[Any] = LoopResourceCache()
+        self._async_pools = self._async_cache.entries
 
     async def _ensure_async_pool(self) -> Any:
-        loop = asyncio.get_running_loop()
-        with self._loop_locks.guard:
-            existing = self._async_pools.get(loop)
-        if existing is not None:
-            return existing
-        async with self._loop_locks.for_loop(loop):
-            with self._loop_locks.guard:
-                existing = self._async_pools.get(loop)
-            if existing is not None:
-                return existing
+        async def _create() -> Any:
             asyncpg_mod = _require_pg_bench_module("asyncpg", "asyncpg PostgreSQL benchmarks")
             pool = await asyncpg_mod.create_pool(self.dsn, min_size=1, max_size=self.pool_size)
             try:
@@ -486,9 +440,9 @@ class AsyncpgWorldDriver:
             except BaseException:
                 await pool.close()
                 raise
-            with self._loop_locks.guard:
-                self._async_pools[loop] = pool
             return pool
+
+        return await self._async_cache.get_or_create_async(_create)
 
     def fetch_world_sync(self, row_id: int) -> WorldRow:
         _raise_asyncpg_sync_unsupported()
@@ -529,13 +483,10 @@ class AsyncpgWorldDriver:
         return await _asyncpg_query_items(pool, min_price, max_price, resolved_limit)
 
     def close(self) -> None:
-        with self._loop_locks.guard:
-            self._async_pools.clear()
+        self._async_cache.clear()
 
     async def aclose(self) -> None:
-        with self._loop_locks.guard:
-            pools = list(self._async_pools.items())
-            self._async_pools.clear()
+        pools = self._async_cache.drain_items()
         await aclose_loop_resources(
             pools,
             self._close_pool,
@@ -558,8 +509,7 @@ class PsycopgAsyncWorldDriver:
         self._sync_pool: Any = None
         self._seeded = False
         self._seed_lock = threading.Lock()
-        self._async_pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
-        self._loop_locks = _LoopInitLocks()
+        self._async_cache: LoopResourceCache[Any] = LoopResourceCache()
 
     def _ensure_sync_pool(self) -> Any:
         with self._sync_lock:
@@ -584,14 +534,7 @@ class PsycopgAsyncWorldDriver:
             return self._sync_pool
 
     async def _ensure_async_pool(self) -> Any:
-        loop = asyncio.get_running_loop()
-        existing = self._async_pools.get(loop)
-        if existing is not None:
-            return existing
-        async with self._loop_locks.for_loop(loop):
-            existing = self._async_pools.get(loop)
-            if existing is not None:
-                return existing
+        async def _create() -> Any:
             _ = _require_pg_bench_module("psycopg", "psycopg async PostgreSQL benchmarks")
             psycopg_pool_mod = _require_pg_bench_module("psycopg_pool", "psycopg async PostgreSQL benchmarks")
             if not hasattr(psycopg_pool_mod, "AsyncConnectionPool"):
@@ -611,14 +554,15 @@ class PsycopgAsyncWorldDriver:
             except BaseException:
                 await pool.close()
                 raise
-            self._async_pools[loop] = pool
             return pool
+
+        return await self._async_cache.get_or_create_async(_create)
 
     def fetch_world_sync(self, row_id: int) -> WorldRow:
         pool = self._ensure_sync_pool()
         with pool.connection() as conn:
-            rec = conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone()
-        return _record_to_world_row(rec, row_id)
+            rec = conn.execute(PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone()
+        return record_to_world_row(rec, row_id)
 
     def fetch_worlds_sync(self, row_ids: list[int]) -> list[WorldRow]:
         pool = self._ensure_sync_pool()
@@ -646,18 +590,18 @@ class PsycopgAsyncWorldDriver:
     async def fetch_world_async(self, row_id: int) -> WorldRow:
         pool = await self._ensure_async_pool()
         async with pool.connection() as conn:
-            cur = await conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,))
+            cur = await conn.execute(PG_SELECT_WORLD_PERCENT_SQL, (row_id,))
             rec = await cur.fetchone()
-        return _record_to_world_row(rec, row_id)
+        return record_to_world_row(rec, row_id)
 
     async def fetch_worlds_async(self, row_ids: list[int]) -> list[WorldRow]:
         pool = await self._ensure_async_pool()
         rows: list[WorldRow] = []
         async with pool.connection() as conn:
             for row_id in row_ids:
-                cur = await conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,))
+                cur = await conn.execute(PG_SELECT_WORLD_PERCENT_SQL, (row_id,))
                 rec = await cur.fetchone()
-                rows.append(_record_to_world_row(rec, row_id))
+                rows.append(record_to_world_row(rec, row_id))
         return rows
 
     async def update_worlds_async(self, updates: list[tuple[int, int]]) -> list[WorldRow]:
@@ -665,15 +609,15 @@ class PsycopgAsyncWorldDriver:
         sorted_updates = sorted(updates, key=lambda pair: pair[0])
         async with pool.connection() as conn, conn.transaction():
             for row_id, new_value in sorted_updates:
-                cur = await conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,))
+                cur = await conn.execute(PG_SELECT_WORLD_PERCENT_SQL, (row_id,))
                 _ = await cur.fetchone()
-                await conn.execute(_PG_UPDATE_WORLD_PERCENT_SQL, (new_value, row_id))
+                await conn.execute(PG_UPDATE_WORLD_PERCENT_SQL, (new_value, row_id))
         return [WorldRow(id=row_id, randomNumber=new_value) for row_id, new_value in updates]
 
     async def fetch_fortunes_async(self) -> list[FortuneRow]:
         pool = await self._ensure_async_pool()
         async with pool.connection() as conn:
-            cur = await conn.execute(_PG_SELECT_FORTUNES_SQL)
+            cur = await conn.execute(SELECT_FORTUNES_SQL)
             recs = await cur.fetchall()
         return [record_to_fortune_row(rec) for rec in recs]
 
@@ -683,7 +627,7 @@ class PsycopgAsyncWorldDriver:
             return []
         pool = await self._ensure_async_pool()
         async with pool.connection() as conn:
-            cur = await conn.execute(_PG_SELECT_ITEMS_PERCENT_SQL, (min_price, max_price, resolved_limit))
+            cur = await conn.execute(PG_SELECT_ITEMS_PERCENT_SQL, (min_price, max_price, resolved_limit))
             recs = await cur.fetchall()
         return [record_to_item_row(rec) for rec in recs]
 
@@ -693,13 +637,10 @@ class PsycopgAsyncWorldDriver:
             self._sync_pool = None
             if pool is not None:
                 pool.close()
-        with self._loop_locks.guard:
-            self._async_pools.clear()
+        self._async_cache.clear()
 
     async def aclose(self) -> None:
-        with self._loop_locks.guard:
-            pools = list(self._async_pools.values())
-            self._async_pools.clear()
+        pools = self._async_cache.drain()
         try:
             for pool in pools:
                 await pool.close()
@@ -718,8 +659,7 @@ class PsycopgWorldDriver:
         self._sync_conn: Any = None
         self._seeded = False
         self._seed_lock = threading.Lock()
-        self._async_pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
-        self._loop_locks = _LoopInitLocks()
+        self._async_cache: LoopResourceCache[Any] = LoopResourceCache()
 
     def _ensure_sync_resources(self) -> tuple[Any, Any]:
         with self._sync_lock:
@@ -751,14 +691,7 @@ class PsycopgWorldDriver:
             return self._sync_pool, self._sync_conn
 
     async def _ensure_async_pool(self) -> Any:
-        loop = asyncio.get_running_loop()
-        existing = self._async_pools.get(loop)
-        if existing is not None:
-            return existing
-        async with self._loop_locks.for_loop(loop):
-            existing = self._async_pools.get(loop)
-            if existing is not None:
-                return existing
+        async def _create() -> Any:
             asyncpg_mod = _require_pg_bench_module("asyncpg", "stdlib async PostgreSQL benchmarks")
             pool = await asyncpg_mod.create_pool(self.dsn, min_size=1, max_size=self.pool_size)
             try:
@@ -768,18 +701,19 @@ class PsycopgWorldDriver:
             except BaseException:
                 await pool.close()
                 raise
-            self._async_pools[loop] = pool
             return pool
+
+        return await self._async_cache.get_or_create_async(_create)
 
     def fetch_world_sync(self, row_id: int) -> WorldRow:
         pool, conn = self._ensure_sync_resources()
         if pool is not None:
             with pool.connection() as pooled_conn:
-                rec = pooled_conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone()
-            return _record_to_world_row(rec, row_id)
+                rec = pooled_conn.execute(PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone()
+            return record_to_world_row(rec, row_id)
         with self._sync_lock:
-            rec = conn.execute(_PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone()
-        return _record_to_world_row(rec, row_id)
+            rec = conn.execute(PG_SELECT_WORLD_PERCENT_SQL, (row_id,)).fetchone()
+        return record_to_world_row(rec, row_id)
 
     def fetch_worlds_sync(self, row_ids: list[int]) -> list[WorldRow]:
         pool, conn = self._ensure_sync_resources()
@@ -851,13 +785,10 @@ class PsycopgWorldDriver:
             finally:
                 if conn is not None:
                     conn.close()
-        with self._loop_locks.guard:
-            self._async_pools.clear()
+        self._async_cache.clear()
 
     async def aclose(self) -> None:
-        with self._loop_locks.guard:
-            pools = list(self._async_pools.values())
-            self._async_pools.clear()
+        pools = self._async_cache.drain()
         try:
             for pool in pools:
                 await pool.close()

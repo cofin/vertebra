@@ -180,7 +180,7 @@ fn make_dbrpc_frame(
     sql: Option<&str>,
     savepoint: Option<&str>,
 ) -> Vec<u8> {
-    vertebra_db::dbrpc_test_codec::encode_request_frame(op, request_id, 0, 1, sql, savepoint)
+    vertebra_test_support::broker::encode_request_frame(op, request_id, 0, 1, sql, savepoint)
 }
 
 async fn drda_read_chain(

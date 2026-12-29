@@ -10,7 +10,7 @@ use _databricks::thrift_decode::TRowSetData;
 use _databricks::thrift_proto::{BinaryReader, BinaryWriter, TMessageType, TType, checked_i32_len};
 use _databricks::thrift_types::{
     FetchOrientation, THandleIdentifier, TOperationHandle, TSessionHandle, TSparkParameter,
-    TStatus, encode_fetch_results_req, encode_fetch_results_req_with_orientation,
+    TStatus, encode_fetch_results_req_with_orientation,
 };
 use _databricks::token::TokenSource;
 use url::Url;
@@ -748,10 +748,4 @@ fn fetch_results_encodes_orientation_variants() {
         assert_eq!(decoded_orientation, Some(expected_code));
         assert_eq!(decoded_max_rows, Some(250));
     }
-
-    let default_bytes = encode_fetch_results_req(11, &op, 250).expect("default fetch");
-    let next_bytes =
-        encode_fetch_results_req_with_orientation(11, &op, FetchOrientation::Next, 250)
-            .expect("next fetch");
-    assert_eq!(default_bytes, next_bytes);
 }

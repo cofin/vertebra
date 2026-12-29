@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
-use crate::layout::CacheLine;
+use crate::buffer::CacheLine;
 use crate::platform::WaitWord;
 #[cfg(any(unix, windows))]
 use crate::shm::ShmError;
@@ -305,8 +305,11 @@ pub fn monotonic_now_ns() -> u64 {
 }
 
 #[repr(C)]
-#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
-#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
+#[cfg_attr(all(target_arch = "aarch64", target_os = "macos"), repr(align(128)))]
+#[cfg_attr(
+    not(all(target_arch = "aarch64", target_os = "macos")),
+    repr(align(64))
+)]
 pub struct ShmLeaseHeader {
     // Cache lines 0..1 (128B): Immutable configuration
     pub magic: u64,
@@ -350,11 +353,11 @@ pub struct ShmLeaseHeader {
     pub partition_count: CacheLine<AtomicU32>,
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const _: () = assert!(std::mem::size_of::<ShmLeaseHeader>() == 896);
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 const _: () = assert!(std::mem::size_of::<ShmLeaseHeader>() == 512);
-const _: () = assert!(std::mem::align_of::<ShmLeaseHeader>() == crate::layout::CACHELINE_BYTES);
+const _: () = assert!(std::mem::align_of::<ShmLeaseHeader>() == crate::buffer::CACHELINE_BYTES);
 
 #[repr(C, align(64))]
 pub struct LeaseSlot {

@@ -1,4 +1,5 @@
 import { type CsrfFetchOptions, DEFAULT_CSRF_HEADER_NAME, getCsrfToken, isSafeMethod, isTrustedOrigin } from "../csrf";
+import { normalizeOrigin } from "../internal/url";
 
 /** Configuration options for {@link initHtmx}. */
 export interface HtmxConfig {
@@ -94,23 +95,7 @@ function hasHeaderCaseInsensitive(headers: Record<string, string>, headerName: s
 }
 
 function resolveBaseUrlOrigin(baseURL: string | undefined): string | null {
-  if (typeof baseURL !== "string" || baseURL.trim() === "") {
-    return null;
-  }
-  try {
-    const parsed = new URL(baseURL);
-    if (
-      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      parsed.username === "" &&
-      parsed.password === "" &&
-      parsed.origin !== "null"
-    ) {
-      return parsed.origin;
-    }
-  } catch {
-    return null;
-  }
-  return null;
+  return typeof baseURL === "string" ? normalizeOrigin(baseURL, { allowPath: true }) : null;
 }
 
 function resolveDocumentBase(doc: Document): { readonly href: string; readonly origin: string } | null {

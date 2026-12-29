@@ -7,11 +7,10 @@
 //! `ProgrammingError`, `NotSupportedError`) with `.sqlstate`, `.vendor_code`, and `.is_transient`.
 
 use pyo3::prelude::*;
-use pyo3::types::PyType;
 use tiberius::error::{Error as TiberiusError, IoErrorKind, TokenError};
 use vertebra_core::broker::BrokerError;
 use vertebra_db::TransportError;
-use vertebra_db::py_errors::{DbPyExceptionTypes, instantiate_db_exc, resolve_db_exceptions};
+use vertebra_db::py_errors::{DbErrorClass, instantiate_db_exc, resolve_db_exceptions};
 
 /// Canonical Vertebra database exception category for an MSSQL failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +28,28 @@ pub enum MssqlErrorKind {
     Internal,
     Programming,
     NotSupported,
+}
+
+impl MssqlErrorKind {
+    /// Map this MSSQL error category to its canonical [`DbErrorClass`].
+    #[must_use]
+    pub const fn as_db_error_class(self) -> DbErrorClass {
+        match self {
+            Self::Database => DbErrorClass::Database,
+            Self::Interface => DbErrorClass::Interface,
+            Self::Data => DbErrorClass::Data,
+            Self::NotFound => DbErrorClass::NotFound,
+            Self::Operational => DbErrorClass::Operational,
+            Self::ConnectionFailure => DbErrorClass::ConnectionFailure,
+            Self::PoolExhausted => DbErrorClass::PoolExhausted,
+            Self::QueryCancelled => DbErrorClass::QueryCancelled,
+            Self::SerializationFailure => DbErrorClass::SerializationFailure,
+            Self::Integrity => DbErrorClass::Integrity,
+            Self::Internal => DbErrorClass::Internal,
+            Self::Programming => DbErrorClass::Programming,
+            Self::NotSupported => DbErrorClass::NotSupported,
+        }
+    }
 }
 
 /// Structured native SQL Server error carrying SQLSTATE, TDS error number (`vendor_code`),
@@ -299,24 +320,6 @@ impl From<TiberiusError> for MssqlError {
     }
 }
 
-fn select_exception_type(types: &DbPyExceptionTypes, kind: MssqlErrorKind) -> &Py<PyType> {
-    match kind {
-        MssqlErrorKind::Database => &types.database,
-        MssqlErrorKind::Interface => &types.interface,
-        MssqlErrorKind::Data => &types.data,
-        MssqlErrorKind::NotFound => &types.not_found,
-        MssqlErrorKind::Operational => &types.operational,
-        MssqlErrorKind::ConnectionFailure => &types.connection_failure,
-        MssqlErrorKind::PoolExhausted => &types.pool_exhausted,
-        MssqlErrorKind::QueryCancelled => &types.query_cancelled,
-        MssqlErrorKind::SerializationFailure => &types.serialization_failure,
-        MssqlErrorKind::Integrity => &types.integrity,
-        MssqlErrorKind::Internal => &types.internal,
-        MssqlErrorKind::Programming => &types.programming,
-        MssqlErrorKind::NotSupported => &types.not_supported,
-    }
-}
-
 /// Convert a native [`MssqlError`] into a Python exception from the `vertebra._vertebra` hierarchy
 /// with `.sqlstate`, `.vendor_code`, and `.is_transient` populated.
 pub fn mssql_error_to_py(py: Python<'_>, err: MssqlError) -> PyErr {
@@ -324,7 +327,7 @@ pub fn mssql_error_to_py(py: Python<'_>, err: MssqlError) -> PyErr {
         Ok(t) => t,
         Err(py_err) => return py_err,
     };
-    let ty = select_exception_type(types, err.kind);
+    let ty = err.kind.as_db_error_class().exception_type(types);
     let py_err = instantiate_db_exc(
         py,
         ty,

@@ -15,7 +15,7 @@ use crate::headers::{
     concrete_root_path, decode_latin1, is_parameterized_root, iter_raw_headers,
     percent_decode_bytes, strip_root_path, wire_latin1_str,
 };
-use crate::synthetic::SyntheticRequest;
+use crate::request::SyntheticRequest;
 
 static WSGI_VERSION_TUPLE: pyo3::sync::PyOnceLock<Py<PyTuple>> = pyo3::sync::PyOnceLock::new();
 static SYS_MODULE: pyo3::sync::PyOnceLock<Py<PyModule>> = pyo3::sync::PyOnceLock::new();

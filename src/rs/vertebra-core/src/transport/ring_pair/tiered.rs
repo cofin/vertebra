@@ -136,6 +136,7 @@ impl ResponseData {
     }
 
     /// Parse a serialized `VRE2` response slot in-place without copying header or body slices.
+    #[cfg(test)]
     #[inline]
     pub fn parse_slice(data: &[u8]) -> Result<ParsedResponseSlice<'_>, RingPairError> {
         let frame = Self::parse_frame(data)?;

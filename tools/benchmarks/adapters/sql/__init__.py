@@ -1,7 +1,7 @@
 """Standalone SQL, SQLAlchemy `+vtb`, and SQLSpec adapter benchmark comparators."""
 
 from tools.benchmarks.adapters.sql.advanced_alchemy import capture_advanced_alchemy_report
-from tools.benchmarks.adapters.sql.cli import main
+from tools.benchmarks.adapters.sql.cli import capture_postgres_adapter_report, main
 from tools.benchmarks.adapters.sql.common import (
     SUPPORTED_SQL_ENGINES,
     AdvancedAlchemyEngine,
@@ -21,7 +21,6 @@ from tools.benchmarks.adapters.sql.gcp import capture_bigquery_report, capture_s
 from tools.benchmarks.adapters.sql.mssql import capture_mssql_report
 from tools.benchmarks.adapters.sql.mysql import capture_mysql_report
 from tools.benchmarks.adapters.sql.oracle import capture_oracle_report
-from tools.benchmarks.adapters.sql.postgres import capture_postgres_adapter_report
 from tools.benchmarks.adapters.sql.sqlalchemy import capture_sqlalchemy_report
 from tools.benchmarks.adapters.sql.sqlite import capture_sqlite_report
 from tools.benchmarks.adapters.sql.sqlspec import capture_sqlspec_report

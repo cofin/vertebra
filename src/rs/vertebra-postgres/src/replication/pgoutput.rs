@@ -534,11 +534,6 @@ impl PgOutputDecoder {
         self.streaming_txs.len()
     }
 
-    /// Active streaming transaction metadata for `xid`, if currently open.
-    pub fn active_streaming_transaction(&self, xid: u32) -> Option<&ActiveStreamingTx> {
-        self.streaming_txs.get(&xid)
-    }
-
     /// Maximum distinct relation entries permitted in the session `RelationCache`.
     pub const fn max_relations(&self) -> usize {
         self.max_relations

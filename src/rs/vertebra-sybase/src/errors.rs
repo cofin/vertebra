@@ -3,11 +3,9 @@
 use std::io;
 
 use pyo3::prelude::*;
-use pyo3::types::PyType;
 use vertebra_core::broker::BrokerError;
 use vertebra_db::py_errors::{
-    DbPyExceptionTypes, SqlStateCategory, classify_sqlstate, instantiate_db_exc,
-    resolve_db_exceptions,
+    DbErrorClass, SqlStateCategory, classify_sqlstate, instantiate_db_exc, resolve_db_exceptions,
 };
 
 /// Canonical Vertebra database exception category for a Sybase failure.
@@ -26,6 +24,28 @@ pub enum SybaseErrorKind {
     Internal,
     Programming,
     NotSupported,
+}
+
+impl SybaseErrorKind {
+    /// Map this Sybase error category to its canonical [`DbErrorClass`].
+    #[must_use]
+    pub const fn as_db_error_class(self) -> DbErrorClass {
+        match self {
+            Self::Database => DbErrorClass::Database,
+            Self::Interface => DbErrorClass::Interface,
+            Self::Data => DbErrorClass::Data,
+            Self::NotFound => DbErrorClass::NotFound,
+            Self::Operational => DbErrorClass::Operational,
+            Self::ConnectionFailure => DbErrorClass::ConnectionFailure,
+            Self::PoolExhausted => DbErrorClass::PoolExhausted,
+            Self::QueryCancelled => DbErrorClass::QueryCancelled,
+            Self::SerializationFailure => DbErrorClass::SerializationFailure,
+            Self::Integrity => DbErrorClass::Integrity,
+            Self::Internal => DbErrorClass::Internal,
+            Self::Programming => DbErrorClass::Programming,
+            Self::NotSupported => DbErrorClass::NotSupported,
+        }
+    }
 }
 
 /// Structured native Sybase error carrying SQLSTATE, message number (`vendor_code`),
@@ -286,24 +306,6 @@ impl From<BrokerError> for SybaseError {
     }
 }
 
-fn select_exception_type(types: &DbPyExceptionTypes, kind: SybaseErrorKind) -> &Py<PyType> {
-    match kind {
-        SybaseErrorKind::Database => &types.database,
-        SybaseErrorKind::Interface => &types.interface,
-        SybaseErrorKind::Data => &types.data,
-        SybaseErrorKind::NotFound => &types.not_found,
-        SybaseErrorKind::Operational => &types.operational,
-        SybaseErrorKind::ConnectionFailure => &types.connection_failure,
-        SybaseErrorKind::PoolExhausted => &types.pool_exhausted,
-        SybaseErrorKind::QueryCancelled => &types.query_cancelled,
-        SybaseErrorKind::SerializationFailure => &types.serialization_failure,
-        SybaseErrorKind::Integrity => &types.integrity,
-        SybaseErrorKind::Internal => &types.internal,
-        SybaseErrorKind::Programming => &types.programming,
-        SybaseErrorKind::NotSupported => &types.not_supported,
-    }
-}
-
 /// Convert a native [`SybaseError`] into a Python exception from the `vertebra._vertebra`
 /// hierarchy carrying `.sqlstate`, `.vendor_code`, and `.is_transient`.
 pub fn sybase_error_to_py(py: Python<'_>, err: SybaseError) -> PyErr {
@@ -311,7 +313,7 @@ pub fn sybase_error_to_py(py: Python<'_>, err: SybaseError) -> PyErr {
         Ok(t) => t,
         Err(py_err) => return py_err,
     };
-    let ty = select_exception_type(types, err.kind);
+    let ty = err.kind.as_db_error_class().exception_type(types);
     let py_err = instantiate_db_exc(
         py,
         ty,

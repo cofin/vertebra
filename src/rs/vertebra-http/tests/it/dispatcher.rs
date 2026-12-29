@@ -424,12 +424,8 @@ async fn shm_reader_stops_and_joins_before_reclaim_and_drains_after_respawn() {
     assert!(len > 0);
     let (tx_pre, rx_pre) = oneshot::channel();
     let cid_pre = shm
-        .correlation_shard(0)
-        .lock()
-        .unwrap()
-        .insert(0, tx_pre, 0)
-        .expect("insert pre-exit correlation")
-        .raw();
+        .register_pending(0, tx_pre)
+        .expect("insert pre-exit correlation");
     pair_0
         .response_rings
         .send_response(cid_pre, 200, b"", b"pre-exit-ok")
@@ -463,12 +459,8 @@ async fn shm_reader_stops_and_joins_before_reclaim_and_drains_after_respawn() {
 
     let (tx_post, rx_post) = oneshot::channel();
     let cid_post = shm
-        .correlation_shard(0)
-        .lock()
-        .unwrap()
-        .insert(0, tx_post, 0)
-        .expect("insert post-respawn correlation")
-        .raw();
+        .register_pending(0, tx_post)
+        .expect("insert post-respawn correlation");
     pair_0
         .response_rings
         .send_response(cid_post, 201, b"", b"post-respawn-ok")

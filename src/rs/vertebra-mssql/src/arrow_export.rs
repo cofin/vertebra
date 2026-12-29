@@ -17,9 +17,6 @@ use vertebra_db::py_broker::next_shm_name;
 use crate::codecs::{MssqlCellValue, MssqlColumnMeta, MssqlQueryResult, format_numeric};
 use crate::errors::MssqlError;
 
-/// Default initial byte capacity (`64 KiB`) when opening an MSSQL `VTBARROW` stream writer.
-pub const DEFAULT_MSSQL_ARROW_SHM_CAPACITY: usize = 64 * 1024;
-
 /// Tuple `(shm_name, payload_len, row_count, Arc<ShmRegion>)` returned by `VTBARROW` materializers.
 pub type ShmArrowBatchPart = (String, usize, usize, Arc<ShmRegion>);
 

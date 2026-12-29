@@ -699,10 +699,10 @@ fn cancel_and_clear_request_sleep_drains_signal_and_reuses_notifier() {
     let bridge = BatchBridge::new(2);
     let entry_stride =
         (&bridge.entries[1] as *const _ as usize) - (&bridge.entries[0] as *const _ as usize);
-    assert!(entry_stride >= crate::layout::CACHELINE_BYTES);
+    assert!(entry_stride >= crate::buffer::CACHELINE_BYTES);
     let count_addr = &bridge.sleeping_count as *const _ as usize;
     let cursor_addr = &bridge.wake_cursor as *const _ as usize;
-    assert!(count_addr.abs_diff(cursor_addr) >= crate::layout::CACHELINE_BYTES);
+    assert!(count_addr.abs_diff(cursor_addr) >= crate::buffer::CACHELINE_BYTES);
 
     let guard = bridge.claim_consumer_slot().expect("initial claim");
     let first_fd = guard.notify_fd();

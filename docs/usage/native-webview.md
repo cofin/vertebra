@@ -66,7 +66,7 @@ Bodies above 256 KiB (`STREAM_THRESHOLD_BYTES`) stream from disk in frames of up
 
 ## Package a Tauri sidecar
 
-Install the `pack` extra (`uv add 'vertebra-server[pack]'` or `pip install 'vertebra-server[pack]'`) to build native Tauri sidecar executables backed by `vacpack` (`>=0.3.0`). Platform wheels bundle the host's prebuilt static Go launcher, so building a Tauri sidecar requires no Rust toolchain or Cargo dependency prefetch on the packaging host. For offline or cross-target sidecar builds, prefetch target Python runtimes and launchers with `OnefileBuilder.download(...)` and pass `--cache-dir <dir>` to `vtb build`.
+Install the `pack` extra (`uv add 'vertebra-server[pack]'` or `pip install 'vertebra-server[pack]'`) to build Tauri sidecar executables backed by `vacpack` (`>=0.3.0`). For shared `--onefile` flags, offline cache prefetching, compression, bytecode precompilation, signing modes, and `--entry-kind` behavior, see [Packaging & Deployment](packaging-and-deployment.md).
 
 For online builds on a connected host:
 
@@ -76,9 +76,7 @@ vtb build --onefile --tauri-sidecar \
   --entrypoint app:app
 ```
 
-For air-gapped or offline release builds, prepare the target runtime and wheel inputs first. Pin the CPython archive and `vertebra-server` with trusted SHA-256 checksums matching the target CPU, operating system, Python version, and free-threaded ABI. Use an install-only `python-build-standalone` archive and a server executable linked to shared `libpython`. [Python distribution archives](https://gregoryszorc.com/docs/python-build-standalone/main/distributions.html)
-
-Export the project's lock to exact, hashed requirements and download compatible wheels into a local directory:
+For air-gapped or offline release builds, prepare an install-only `python-build-standalone` archive and a `vertebra-server` executable linked to shared `libpython` with pinned SHA-256 checksums, plus hashed wheels matching your lockfile:
 
 ```sh
 mkdir -p inputs/wheels
@@ -86,11 +84,6 @@ uv export --locked --no-dev --no-emit-project \
   --format requirements.txt --output-file inputs/requirements.lock
 python -m pip download --only-binary=:all: --require-hashes \
   --requirement inputs/requirements.lock --dest inputs/wheels
-```
-
-Build the sidecar offline using the pinned hashes from your prepared release manifest. In this example, `inputs/python.sha256` and `inputs/server.sha256` each contain the trusted digest followed by the file name.
-
-```sh
 read -r runtime_hash _ < inputs/python.sha256
 read -r server_hash _ < inputs/server.sha256
 vtb build --onefile --tauri-sidecar --offline \
@@ -104,11 +97,7 @@ vtb build --onefile --tauri-sidecar --offline \
 
 For a project named `demo-desktop`, this creates `src-tauri/binaries/demo-desktop-aarch64-apple-darwin` (or `.exe` on Windows `x86_64` and `aarch64`). Project names come from `[project].name` when configured, and `--output` selects a directory in Tauri mode.
 
-The packaged sidecar embeds a `VACPCK01` trailer with a SHA-256 verified payload and starts the pinned interpreter from a content-addressed runtime cache keyed by the payload digest. On first launch the static launcher verifies the embedded archive checksum, confines extraction within the cache directory, and publishes the runtime atomically; subsequent launches reuse the cached runtime. On macOS, `--sign-mode auto` applies an ad-hoc signature automatically (pass `--sign-mode sign --sign-identity <id>` for Developer ID signing). The packaged runtime and wheels support launch with an empty `PATH` and outbound networking disabled.
-
-Pass `--compile-bytecode checked-hash` or `--compile-bytecode unchecked-hash` to ship precompiled bytecode for the standard library, installed wheels, and application sources so the sidecar imports without writing `.pyc` files at run time.
-
-`--entry-kind` fixes how the sidecar starts. The default, `auto`, imports the entrypoint once on the build host to classify it: a zero-argument callable, or an object with a zero-argument `run`, is a command; anything else is served by `vertebra-server`. A server-kind launch starts the server without importing the application first. Pass `--entry-kind server` or `--entry-kind command` to skip the build-time import, for example when importing the entrypoint has side effects on the build host or when cross-compiling.
+The packaged runtime and wheels support launch with an empty `PATH` and outbound networking disabled.
 
 ## Wire Tauri to the export
 

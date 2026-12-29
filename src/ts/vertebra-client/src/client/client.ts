@@ -1,5 +1,6 @@
 import { type CsrfFetchOptions, csrfFetch } from "../csrf";
 import { abortableDelay, forwardAbort, raceWithAbort } from "../internal/abort";
+import { cancelUnusedBody } from "../internal/http";
 import { encodeCatchAllPath, encodeSingleSegment, PLACEHOLDER_PATTERN } from "../internal/route_path";
 import type { WebSocketClient } from "../websocket";
 import { NetworkError, TimeoutError, throwParsedError } from "./errors";
@@ -121,9 +122,7 @@ class HttpClient {
         if (!response.ok) {
           if (shouldRetryStatus(req, attempt, response.status)) {
             const delay = parseRetryDelay(response, req.initialDelay, attempt);
-            void response.body?.cancel().catch(() => {
-              // Body stream may already be locked or closed before retry.
-            });
+            cancelUnusedBody(response);
             await abortableDelay(delay, options.signal);
             continue;
           }
@@ -424,9 +423,7 @@ class HttpClient {
     if (this.config.getAccessToken && !reqHeaders.has("authorization")) {
       return response;
     }
-    void response.body?.cancel().catch(() => {
-      // Body stream may already be locked or closed before auth retry.
-    });
+    cancelUnusedBody(response);
     signal.throwIfAborted();
     return fetchAttempt(reqHeaders);
   }

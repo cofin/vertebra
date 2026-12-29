@@ -328,130 +328,73 @@ live-cloud-test:                                    ## Run opt-in live cloud and
 	@uv run --no-sync pytest -m "live_cloud or live_gcp" -rs -v
 
 TEST_ENGINES := sqlite duckdb mysql mssql oracle postgres redis valkey databricks mongodb db2 sybase bigquery spanner datafusion
+CONFORMANCE_ENGINES := sqlite duckdb mysql mssql sybase
 SQLSPEC_ADAPTER_CONTRACTS := src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py src/py/tests/unit/extensions/sqlspec/adapters/test_adapter_stores_contract.py
 SA_DIALECT_MATRIX := src/py/tests/unit/extensions/sqlalchemy/test_dialect_compilation_matrix.py
-
-ENGINE_RS_ARGS_sqlite := -p vertebra-sqlite --locked
-ENGINE_STUB_sqlite := vertebra.db.adapters.sqlite._native
-ENGINE_PY_PATHS_sqlite := src/py/tests/unit/db/adapters/sqlite $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_sqlite*.py)
-ENGINE_PY_SHARED_sqlite := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
-ENGINE_PY_FILTER_sqlite := sqlite
-
-ENGINE_RS_ARGS_duckdb := -p vertebra-duckdb --locked
-ENGINE_STUB_duckdb := vertebra.db.adapters.duckdb._native
-ENGINE_PY_PATHS_duckdb := src/py/tests/unit/db/adapters/duckdb $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_duckdb*.py) src/py/tests/unit/extensions/django/test_duckdb_backend.py src/py/tests/integration/db/test_duckdb_native.py
-ENGINE_PY_SHARED_duckdb := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
-ENGINE_PY_FILTER_duckdb := duckdb
+SQL_CORE_SHARED_TESTS := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/db/test_optional_driver_wheels.py
+SQL_SHARED_TESTS := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py
+GCP_SHARED_TESTS := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_gcp_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py
+RESP_SHARED_TESTS := src/py/tests/unit/db/test_optional_driver_wheels.py $(wildcard src/py/tests/unit/framework/test_queue_*.py src/py/tests/unit/framework/test_channels.py) src/py/tests/integration/db/test_driver_conformance.py
 
 ENGINE_RS_ARGS_mysql := -p vertebra-mysql -p vertebra-db --features gcp,vertebra-mysql/test-server
-ENGINE_STUB_mysql := vertebra.db.adapters.mysql._native
-ENGINE_PY_PATHS_mysql := src/py/tests/unit/db/adapters/mysql $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_mysql*.py) src/py/tests/integration/db/test_mysql_native.py
-ENGINE_PY_SHARED_mysql := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
-ENGINE_PY_FILTER_mysql := mysql
-
-ENGINE_RS_ARGS_mssql := -p vertebra-mssql --locked
-ENGINE_STUB_mssql := vertebra.db.adapters.mssql._native
-ENGINE_PY_PATHS_mssql := src/py/tests/unit/db/adapters/mssql $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_mssql*.py) src/py/tests/unit/extensions/django/test_mssql_backend.py src/py/tests/integration/db/test_mssql_native.py
-ENGINE_PY_SHARED_mssql := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
-ENGINE_PY_FILTER_mssql := mssql
-
-ENGINE_RS_ARGS_oracle := -p vertebra-oracle --locked
-ENGINE_STUB_oracle := vertebra.db.adapters.oracle._native
-ENGINE_PY_PATHS_oracle := src/py/tests/unit/db/adapters/oracle $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_oracle*.py) src/py/tests/integration/db/test_oracle_native.py
-ENGINE_PY_SHARED_oracle := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py
-ENGINE_PY_FILTER_oracle := oracle
-
-ENGINE_RS_ARGS_postgres := -p vertebra-postgres --locked
-ENGINE_RS_PY_ENV_postgres := 1
-ENGINE_STUB_postgres := vertebra.db.adapters.postgres._native
-ENGINE_PY_PATHS_postgres := src/py/tests/unit/db/adapters/postgres $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_postgres*.py)
-ENGINE_PY_SHARED_postgres := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py
-ENGINE_PY_FILTER_postgres := postgres
-
 ENGINE_RS_ARGS_redis := -p vertebra-resp -p vertebra-redis --locked
-ENGINE_STUB_redis := vertebra.db.adapters.redis._native
-ENGINE_PY_PATHS_redis := src/py/tests/unit/db/adapters/redis_valkey
-ENGINE_PY_SHARED_redis := src/py/tests/unit/db/test_optional_driver_wheels.py $(wildcard src/py/tests/unit/framework/test_queue_*.py src/py/tests/unit/framework/test_channels.py) src/py/tests/integration/db/test_driver_conformance.py
-ENGINE_PY_FILTER_redis := redis and not docker
-
 ENGINE_RS_ARGS_valkey := -p vertebra-resp -p vertebra-valkey --locked
-ENGINE_STUB_valkey := vertebra.db.adapters.valkey._native
+ENGINE_RS_ARGS_datafusion := none
+ENGINE_RS_PY_ENV_postgres := 1
+
+ENGINE_STUB_datafusion := none
+
+ENGINE_PY_EXTRA_duckdb := src/py/tests/unit/extensions/django/test_duckdb_backend.py src/py/tests/integration/db/test_duckdb_native.py
+ENGINE_PY_EXTRA_mysql := src/py/tests/integration/db/test_mysql_native.py
+ENGINE_PY_EXTRA_mssql := src/py/tests/unit/extensions/django/test_mssql_backend.py src/py/tests/integration/db/test_mssql_native.py
+ENGINE_PY_EXTRA_oracle := src/py/tests/integration/db/test_oracle_native.py
+ENGINE_PY_EXTRA_databricks := src/py/tests/unit/extensions/sqlalchemy/test_databricks_dialect.py
+ENGINE_PY_EXTRA_db2 := src/py/tests/unit/extensions/sqlalchemy/test_db2_dialect.py
+ENGINE_PY_EXTRA_sybase := src/py/tests/unit/extensions/sqlalchemy/test_sybase_dialect.py src/py/tests/integration/db/test_sybase_native.py
+ENGINE_PY_EXTRA_bigquery := src/py/tests/unit/extensions/django/test_bigquery_backend.py
+ENGINE_PY_EXTRA_spanner := src/py/tests/unit/extensions/django/test_spanner_backend.py
+
+ENGINE_PY_PATHS_redis := src/py/tests/unit/db/adapters/redis_valkey
 ENGINE_PY_PATHS_valkey := src/py/tests/unit/db/adapters/redis_valkey
-ENGINE_PY_SHARED_valkey := src/py/tests/unit/db/test_optional_driver_wheels.py $(wildcard src/py/tests/unit/framework/test_queue_*.py src/py/tests/unit/framework/test_channels.py) src/py/tests/integration/db/test_driver_conformance.py
-ENGINE_PY_FILTER_valkey := valkey and not docker
 
-ENGINE_RS_ARGS_databricks := -p vertebra-databricks --locked
-ENGINE_STUB_databricks := vertebra.db.adapters.databricks._native
-ENGINE_PY_PATHS_databricks := src/py/tests/unit/db/adapters/databricks $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_databricks*.py) src/py/tests/unit/extensions/sqlalchemy/test_databricks_dialect.py
-ENGINE_PY_SHARED_databricks := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/db/test_optional_driver_wheels.py
-ENGINE_PY_FILTER_databricks := databricks
-
-ENGINE_RS_ARGS_mongodb := -p vertebra-mongodb --locked
-ENGINE_STUB_mongodb := vertebra.db.adapters.mongodb._native
-ENGINE_PY_PATHS_mongodb := src/py/tests/unit/db/adapters/mongodb
+ENGINE_PY_SHARED_redis := $(RESP_SHARED_TESTS)
+ENGINE_PY_SHARED_valkey := $(RESP_SHARED_TESTS)
+ENGINE_PY_SHARED_databricks := $(SQL_CORE_SHARED_TESTS)
+ENGINE_PY_SHARED_db2 := $(SQL_CORE_SHARED_TESTS)
 ENGINE_PY_SHARED_mongodb := src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
+ENGINE_PY_SHARED_bigquery := $(GCP_SHARED_TESTS)
+ENGINE_PY_SHARED_spanner := $(GCP_SHARED_TESTS)
+ENGINE_PY_SHARED_datafusion := $(SQLSPEC_ADAPTER_CONTRACTS)
+
+ENGINE_PY_FILTER_redis := redis and not docker
+ENGINE_PY_FILTER_valkey := valkey and not docker
 ENGINE_PY_FILTER_mongodb := mongodb or document
 
-ENGINE_RS_ARGS_db2 := -p vertebra-db2 --locked
-ENGINE_STUB_db2 := vertebra.db.adapters.db2._native
-ENGINE_PY_PATHS_db2 := src/py/tests/unit/db/adapters/db2 $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_db2*.py) src/py/tests/unit/extensions/sqlalchemy/test_db2_dialect.py
-ENGINE_PY_SHARED_db2 := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/db/test_optional_driver_wheels.py
-ENGINE_PY_FILTER_db2 := db2
-
-ENGINE_RS_ARGS_sybase := -p vertebra-sybase --locked
-ENGINE_STUB_sybase := vertebra.db.adapters.sybase._native
-ENGINE_PY_PATHS_sybase := src/py/tests/unit/db/adapters/sybase $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_sybase*.py) src/py/tests/unit/extensions/sqlalchemy/test_sybase_dialect.py src/py/tests/integration/db/test_sybase_native.py
-ENGINE_PY_SHARED_sybase := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/db/test_optional_driver_wheels.py src/py/tests/integration/db/test_driver_conformance.py
-ENGINE_PY_FILTER_sybase := sybase
-
-ENGINE_RS_ARGS_bigquery := -p vertebra-bigquery --locked
-ENGINE_STUB_bigquery := vertebra.db.adapters.bigquery._native
-ENGINE_PY_PATHS_bigquery := src/py/tests/unit/db/adapters/bigquery $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_bigquery*.py) src/py/tests/unit/extensions/django/test_bigquery_backend.py
-ENGINE_PY_SHARED_bigquery := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_gcp_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py
-ENGINE_PY_FILTER_bigquery := bigquery
-
-ENGINE_RS_ARGS_spanner := -p vertebra-spanner --locked
-ENGINE_STUB_spanner := vertebra.db.adapters.spanner._native
-ENGINE_PY_PATHS_spanner := src/py/tests/unit/db/adapters/spanner $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_spanner*.py) src/py/tests/unit/extensions/django/test_spanner_backend.py
-ENGINE_PY_SHARED_spanner := $(SQLSPEC_ADAPTER_CONTRACTS) src/py/tests/unit/extensions/sqlalchemy/test_gcp_dialects.py $(SA_DIALECT_MATRIX) src/py/tests/unit/db/test_optional_driver_wheels.py
-ENGINE_PY_FILTER_spanner := spanner
-
-ENGINE_PY_PATHS_datafusion := src/py/tests/unit/db/adapters/datafusion $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_datafusion*.py)
-ENGINE_PY_SHARED_datafusion := $(SQLSPEC_ADAPTER_CONTRACTS)
-ENGINE_PY_FILTER_datafusion := datafusion
+_engine_rs_args = $(filter-out none,$(if $(ENGINE_RS_ARGS_$1),$(ENGINE_RS_ARGS_$1),-p vertebra-$1 --locked))
+_engine_stub = $(filter-out none,$(if $(ENGINE_STUB_$1),$(ENGINE_STUB_$1),vertebra.db.adapters.$1._native))
+_engine_py_paths = $(if $(ENGINE_PY_PATHS_$1),$(ENGINE_PY_PATHS_$1),src/py/tests/unit/db/adapters/$1 $(wildcard src/py/tests/unit/extensions/sqlspec/adapters/test_$1*.py) $(ENGINE_PY_EXTRA_$1))
+_engine_py_shared = $(if $(ENGINE_PY_SHARED_$1),$(ENGINE_PY_SHARED_$1),$(SQL_SHARED_TESTS)$(if $(filter $1,$(CONFORMANCE_ENGINES)), src/py/tests/integration/db/test_driver_conformance.py))
+_engine_py_filter = $(if $(ENGINE_PY_FILTER_$1),$(ENGINE_PY_FILTER_$1),$1)
 
 .PHONY: $(addsuffix -test,$(TEST_ENGINES))
 $(addsuffix -test,$(TEST_ENGINES)): %-test: ## Run per-engine Rust, stubtest, and Python suites (ENGINE-test)
 	@set -euo pipefail
-	$(if $(strip $(ENGINE_RS_ARGS_$*)),if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi$(_NL)$(if $(filter 1,$(ENGINE_RS_PY_ENV_$*)),($(_NL)$(rust_test_env)$(_NL)cd src/rs && cargo test $(ENGINE_RS_ARGS_$*)$(_NL)),(cd src/rs && cargo test $(ENGINE_RS_ARGS_$*))))
-	$(if $(strip $(ENGINE_STUB_$*)),uv run --no-sync python -m mypy.stubtest $(ENGINE_STUB_$*))
-	$(if $(strip $(ENGINE_PY_PATHS_$*)),uv run --no-sync pytest -n auto --dist loadscope $(ENGINE_PY_PATHS_$*) -q --tb=short)
-	$(if $(strip $(ENGINE_PY_SHARED_$*)),uv run --no-sync pytest -n auto --dist loadscope $(ENGINE_PY_SHARED_$*) -k "$(ENGINE_PY_FILTER_$*)" -q --tb=short)
+	$(if $(strip $(call _engine_rs_args,$*)),if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi$(_NL)$(if $(filter 1,$(ENGINE_RS_PY_ENV_$*)),($(_NL)$(rust_test_env)$(_NL)cd src/rs && cargo test $(call _engine_rs_args,$*)$(_NL)),(cd src/rs && cargo test $(call _engine_rs_args,$*))))
+	$(if $(strip $(call _engine_stub,$*)),uv run --no-sync python -m mypy.stubtest $(call _engine_stub,$*))
+	$(if $(strip $(call _engine_py_paths,$*)),uv run --no-sync pytest -n auto --dist loadscope $(call _engine_py_paths,$*) -q --tb=short)
+	$(if $(strip $(call _engine_py_shared,$*)),uv run --no-sync pytest -n auto --dist loadscope $(call _engine_py_shared,$*) -k "$(call _engine_py_filter,$*)" -q --tb=short)
 	@echo "${OK} $* tests passed"
 
 .PHONY: core-wheel-check
 core-wheel-check:                                   ## Build lean vertebra-core wheel and verify slim core isolation
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@rm -rf /tmp/vtb-core-wheel /tmp/vtb-core-smoke-venv
-	@uv build . --wheel --no-build-isolation --out-dir /tmp/vtb-core-wheel
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_wheels.py --package core --wheel-dir /tmp/vtb-core-wheel
-	@uv venv --python 3.12 /tmp/vtb-core-smoke-venv
-	@uv pip install --python /tmp/vtb-core-smoke-venv/bin/python /tmp/vtb-core-wheel/vertebra_core-*.whl
-	@if /tmp/vtb-core-smoke-venv/bin/vtb --help >/dev/null 2>&1; then echo "${ERROR} Expected vtb to fail without vertebra-server"; exit 1; fi
-	@rm -rf /tmp/vtb-core-wheel /tmp/vtb-core-smoke-venv
+	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_wheels.py --package core --smoke
 	@echo "${OK} Core wheel isolation verified"
 
 .PHONY: server-wheel-check
 server-wheel-check:                                 ## Build vertebra-core + vertebra-server wheels and smoke test vtb run
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@rm -rf /tmp/vtb-server-wheel /tmp/vtb-server-smoke-venv /tmp/vtb-server-smoke-app
-	@uv build . --wheel --no-build-isolation --out-dir /tmp/vtb-server-wheel
-	@uv build src/rs/vertebra-http --wheel --no-build-isolation --out-dir /tmp/vtb-server-wheel
-	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_wheels.py --package server --wheel-dir /tmp/vtb-server-wheel
-	@uv venv --python 3.12 /tmp/vtb-server-smoke-venv
-	@uv pip install --python /tmp/vtb-server-smoke-venv/bin/python /tmp/vtb-server-wheel/vertebra_core-*.whl /tmp/vtb-server-wheel/vertebra_server-*.whl
-	@uv run --no-sync python tools/scripts/smoke_vtb_run.py --vtb /tmp/vtb-server-smoke-venv/bin/vtb --workdir /tmp/vtb-server-smoke-app
-	@rm -rf /tmp/vtb-server-wheel /tmp/vtb-server-smoke-venv /tmp/vtb-server-smoke-app
+	@PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/verify_wheels.py --package server --smoke
 	@echo "${OK} Server wheel and vtb run smoke verified"
 
 .PHONY: $(addsuffix -wheel-check,$(EXTENSIONS))
@@ -524,6 +467,14 @@ rs-coverage:                                        ## Run Rust workspace covera
 # =============================================================================
 # Lint & Format
 # =============================================================================
+define lint_py_check
+	@echo "${INFO} Running type checks, extras parity, and package metadata checks..."
+	@uv run --no-sync mypy
+	@uv run --no-sync pyright --threads
+	@uv run --no-sync python tools/scripts/check_extras.py
+	@uv run --no-sync python tools/scripts/check_package_metadata.py
+endef
+
 .PHONY: _lint-fix
 _lint-fix: ts-lint
 	@echo "${INFO} Type-checking TS package (tsc)..."
@@ -535,12 +486,7 @@ _lint-fix: ts-lint
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo fmt --all)
 	@(cd src/rs && (cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings || cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings))
-	@echo "${INFO} Running type checks (Mypy & Pyright)..."
-	@uv run --no-sync mypy
-	@uv run --no-sync pyright --threads
-	@echo "${INFO} Checking optional extras parity and package metadata..."
-	@uv run --no-sync python tools/scripts/check_extras.py
-	@uv run --no-sync python tools/scripts/check_package_metadata.py
+	$(lint_py_check)
 
 .PHONY: lint
 lint: _lint-fix stubtest review-check               ## Format and lint everything with auto-fixes (Python, Rust, TS, review setup)
@@ -556,10 +502,7 @@ lint-py:                                            ## Check Python lint, format
 	@echo "${INFO} Checking Python (Ruff, Mypy, Pyright, extras & metadata)..."
 	@uv run --no-sync ruff check $(PY_LINT_PATHS)
 	@uv run --no-sync ruff format --check $(PY_LINT_PATHS)
-	@uv run --no-sync mypy
-	@uv run --no-sync pyright --threads
-	@uv run --no-sync python tools/scripts/check_extras.py
-	@uv run --no-sync python tools/scripts/check_package_metadata.py
+	$(lint_py_check)
 
 .PHONY: lint-rs
 lint-rs:                                            ## Check Rust formatting and Clippy warnings without mutating files
@@ -818,16 +761,16 @@ bench-external-check:                               ## Run per-entry mypy for ex
 .PHONY: release
 release:                                             ## Bump a stable release (bump=patch|minor|major) or finalize the current pre-release (no bump)
 	@$(MAKE) --no-print-directory _release-preflight
-	@current="$$(uv run --no-sync bump-my-version show current_version)"
+	@current="$$(uv run --no-sync python tools/scripts/bump_version.py show)"
 	@case "$(bump)" in
 		patch|minor|major)
 			echo "${INFO} Bumping $$current ($(bump))..."
-			uv run --no-sync bump-my-version bump "$(bump)" ;;
+			uv run --no-sync python tools/scripts/bump_version.py "$(bump)" ;;
 		"")
 			case "$$current" in
 				*-*)
 					echo "${INFO} Finalizing pre-release $$current as $${current%%-*}..."
-					uv run --no-sync bump-my-version bump --new-version "$${current%%-*}" pre ;;
+					uv run --no-sync python tools/scripts/bump_version.py finalize ;;
 				*)
 					echo "${ERROR} $$current is already stable. Usage: make release bump=patch|minor|major"
 					exit 1 ;;
@@ -853,7 +796,7 @@ pre-release:                                         ## Start or advance a pre-r
 	fi
 	@$(MAKE) --no-print-directory _release-preflight
 	@echo "${INFO} Preparing pre-release $(version)..."
-	@uv run --no-sync bump-my-version bump --new-version "$(version)" pre
+	@uv run --no-sync python tools/scripts/bump_version.py --version "$(version)"
 	@$(MAKE) --no-print-directory _release-finish
 
 .PHONY: _release-preflight
@@ -870,7 +813,7 @@ _release-finish:
 	@uv lock --offline
 	@cargo update -w --manifest-path src/rs/Cargo.toml --offline
 	@$(MAKE) --no-print-directory docs
-	@version="$$(uv run --no-sync bump-my-version show current_version)"
+	@version="$$(uv run --no-sync python tools/scripts/bump_version.py show)"
 	@prerelease=""
 	@case "$$version" in *-*) prerelease=" --prerelease" ;; esac
 	@echo "${OK} Version bumped to $$version"

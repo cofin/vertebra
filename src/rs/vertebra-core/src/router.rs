@@ -738,7 +738,7 @@ impl RouteTable {
     }
 }
 
-/// Error returned by [`Router::lookup`] or [`Router::lookup_method`].
+/// Error returned by [`Router::lookup`].
 #[derive(Debug, thiserror::Error)]
 pub enum RouterError {
     #[error("no route matched: method={method} path={path}")]
@@ -970,26 +970,6 @@ impl Router {
     #[inline]
     pub fn resolve_str<'r>(&'r self, method: &str, path: &'r str) -> RouteResolution<'r> {
         self.resolve(standard_method_tag(method), method, path)
-    }
-
-    /// Look up a route using an `http::Method` directly.
-    #[inline]
-    pub fn lookup_method<'r>(
-        &'r self,
-        method: &http::Method,
-        path: &'r str,
-    ) -> Result<RouteMatch<'r>, RouterError> {
-        match self.resolve_method(method, path) {
-            RouteResolution::Matched(matched) => Ok(matched),
-            RouteResolution::NotFound => Err(RouterError::NotFound {
-                method: method.as_str().to_owned(),
-                path: path.to_owned(),
-            }),
-            RouteResolution::MethodNotAllowed(allowed) => Err(RouterError::MethodNotAllowed {
-                path: path.to_owned(),
-                allowed,
-            }),
-        }
     }
 
     /// Look up a route by method string and path.

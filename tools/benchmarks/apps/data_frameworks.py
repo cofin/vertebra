@@ -10,17 +10,17 @@ are absent.
 
 import sys
 import types
-from collections.abc import Callable
 from typing import Annotated, Any, Final
 
 from tools.benchmarks.apps._data_backend import (
+    OBJECT_ROUTE_PREFIX,
     DataBackend,
-    clamp_query_count,
-    encode_json_hello,
+    DataEndpointBundle,
+    dispatch_http_async,
+    dispatch_http_sync,
     get_default_backend,
 )
 from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = (
     "SUPPORTED_FRAMEWORK_BASELINES",
@@ -39,84 +39,18 @@ SUPPORTED_FRAMEWORK_BASELINES: Final[tuple[str, ...]] = (
     "flask",
 )
 
-_JSON_MEDIA_TYPE: Final[str] = "application/json"
-_TEXT_MEDIA_TYPE: Final[str] = "text/plain"
-_BINARY_MEDIA_TYPE: Final[str] = "application/octet-stream"
 _DJANGO_URLCONF_NAME: Final[str] = "_vertebra_bench_django_urls"
 _DJANGO_WSGI_URLCONF_NAME: Final[str] = "_vertebra_bench_django_wsgi_urls"
 _DJANGO_SETTINGS_KEY: Final[str] = "test-token-placeholder"
-
-type ResponseFactory = Callable[[bytes, int, str], Any]
-
-
-class _DataEndpointBundle:
-    """Shared async/sync endpoint handler constructors across benchmark web frameworks."""
-
-    __slots__ = ("_backend", "_make_response")
-
-    def __init__(self, backend: DataBackend, make_response: ResponseFactory) -> None:
-        self._backend = backend
-        self._make_response = make_response
-
-    def make_async_core(self) -> dict[str, Any]:
-        """Build independent async handler closures for signature-bound frameworks."""
-        backend = self._backend
-        resp = self._make_response
-
-        async def json_endpoint() -> Any:
-            return resp(encode_json_hello(), 200, _JSON_MEDIA_TYPE)
-
-        async def db_endpoint() -> Any:
-            return resp(encode_json_bytes(await backend.get_world()), 200, _JSON_MEDIA_TYPE)
-
-        async def queries_endpoint(queries: str | None = None) -> Any:
-            return resp(encode_json_bytes(await backend.get_worlds(clamp_query_count(queries))), 200, _JSON_MEDIA_TYPE)
-
-        async def updates_endpoint(queries: str | None = None) -> Any:
-            return resp(
-                encode_json_bytes(await backend.update_worlds(clamp_query_count(queries))), 200, _JSON_MEDIA_TYPE
-            )
-
-        async def cached_queries_endpoint(count: str | None = None) -> Any:
-            return resp(
-                encode_json_bytes(await backend.get_cached_worlds(clamp_query_count(count))), 200, _JSON_MEDIA_TYPE
-            )
-
-        async def get_object_endpoint(key: str) -> Any:
-            payload = await backend.get_object(key)
-            if payload is None:
-                return resp(b"Not Found", 404, _TEXT_MEDIA_TYPE)
-            return resp(payload, 200, _BINARY_MEDIA_TYPE)
-
-        async def health_endpoint() -> Any:
-            return resp(b"ok", 200, _TEXT_MEDIA_TYPE)
-
-        return {
-            "json": json_endpoint,
-            "db": db_endpoint,
-            "queries": queries_endpoint,
-            "updates": updates_endpoint,
-            "cached": cached_queries_endpoint,
-            "get_object": get_object_endpoint,
-            "health": health_endpoint,
-        }
-
-    async def put_payload_async(self, key: str, data: bytes) -> Any:
-        """Persist an object asynchronously and return a JSON response."""
-        size = await self._backend.put_object(key, data)
-        return self._make_response(encode_json_bytes({"key": key, "size": size}), 200, _JSON_MEDIA_TYPE)
-
-    def make_get_object_sync(self, key: str) -> Any:
-        """Fetch an object synchronously and format HTTP 200/404 response."""
-        payload = self._backend.get_object_sync(key)
-        if payload is None:
-            return self._make_response(b"Not Found", 404, _TEXT_MEDIA_TYPE)
-        return self._make_response(payload, 200, _BINARY_MEDIA_TYPE)
-
-    def put_payload_sync(self, key: str, data: bytes) -> Any:
-        """Persist an object synchronously and return a JSON response."""
-        size = self._backend.put_object_sync(key, data)
-        return self._make_response(encode_json_bytes({"key": key, "size": size}), 200, _JSON_MEDIA_TYPE)
+_DJANGO_ROUTE_PATHS: Final[tuple[str, ...]] = (
+    "json",
+    "db",
+    "queries",
+    "updates",
+    "cached-queries",
+    "object/<str:key>",
+    "health",
+)
 
 
 def create_litestar_app(backend: DataBackend | None = None) -> Any:
@@ -125,7 +59,7 @@ def create_litestar_app(backend: DataBackend | None = None) -> Any:
     litestar_params = import_optional("litestar.params")
     response_cls = litestar_mod.Response
     request_cls = litestar_mod.Request
-    bundle = _DataEndpointBundle(
+    bundle = DataEndpointBundle(
         _resolve_backend(backend),
         lambda content, status_code, media_type: response_cls(
             content=content, status_code=status_code, media_type=media_type
@@ -175,7 +109,7 @@ def create_fastapi_app(backend: DataBackend | None = None) -> Any:
     fastapi_mod = _require_framework("fastapi", "fastapi", "bench-comparators")
     app = fastapi_mod.FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     response_cls = fastapi_mod.Response
-    bundle = _DataEndpointBundle(
+    bundle = DataEndpointBundle(
         _resolve_backend(backend),
         lambda content, status_code, media_type: response_cls(
             content=content, status_code=status_code, media_type=media_type
@@ -187,7 +121,14 @@ def create_fastapi_app(backend: DataBackend | None = None) -> Any:
         return await bundle.put_payload_async(key, await request.body())
 
     put_object_endpoint.__annotations__ = {"key": str, "request": fastapi_mod.Request, "return": Any}
-    _register_decorator_routes(app, handlers, put_object_endpoint)
+    app.get("/json")(handlers["json"])
+    app.get("/db")(handlers["db"])
+    app.get("/queries")(handlers["queries"])
+    app.get("/updates")(handlers["updates"])
+    app.get("/cached-queries")(handlers["cached"])
+    app.get("/object/{key}")(handlers["get_object"])
+    app.put("/object/{key}")(put_object_endpoint)
+    app.get("/health")(handlers["health"])
     return app
 
 
@@ -204,199 +145,82 @@ def create_django_wsgi_app(backend: DataBackend | None = None) -> Any:
 def create_flask_app(backend: DataBackend | None = None) -> Any:
     """Create a Flask WSGI application backed by ``DataBackend`` sync methods."""
     flask_mod = _require_framework("flask", "flask", "bench-comparators")
-    resolved_backend = _resolve_backend(backend)
     app = flask_mod.Flask("vertebra_bench_flask")
     response_cls = flask_mod.Response
     flask_request = flask_mod.request
-    bundle = _DataEndpointBundle(
-        resolved_backend,
+    bundle = DataEndpointBundle(
+        _resolve_backend(backend),
         lambda content, status_code, media_type: response_cls(content, status=status_code, mimetype=media_type),
     )
+    handlers = bundle.make_sync_core()
 
+    app.add_url_rule("/json", "json_endpoint", handlers["json"])
+    app.add_url_rule("/db", "db_endpoint", handlers["db"])
+    app.add_url_rule("/queries", "queries_endpoint", lambda: handlers["queries"](flask_request.args.get("queries")))
+    app.add_url_rule("/updates", "updates_endpoint", lambda: handlers["updates"](flask_request.args.get("queries")))
     app.add_url_rule(
-        "/json",
-        "json_endpoint",
-        lambda: response_cls(encode_json_hello(), status=200, mimetype=_JSON_MEDIA_TYPE),
+        "/cached-queries", "cached_queries_endpoint", lambda: handlers["cached"](flask_request.args.get("count"))
     )
-    app.add_url_rule(
-        "/db",
-        "db_endpoint",
-        lambda: response_cls(
-            encode_json_bytes(resolved_backend.get_world_sync()), status=200, mimetype=_JSON_MEDIA_TYPE
-        ),
-    )
-    app.add_url_rule(
-        "/queries",
-        "queries_endpoint",
-        lambda: response_cls(
-            encode_json_bytes(resolved_backend.get_worlds_sync(clamp_query_count(flask_request.args.get("queries")))),
-            status=200,
-            mimetype=_JSON_MEDIA_TYPE,
-        ),
-    )
-    app.add_url_rule(
-        "/updates",
-        "updates_endpoint",
-        lambda: response_cls(
-            encode_json_bytes(
-                resolved_backend.update_worlds_sync(clamp_query_count(flask_request.args.get("queries")))
-            ),
-            status=200,
-            mimetype=_JSON_MEDIA_TYPE,
-        ),
-    )
-    app.add_url_rule(
-        "/cached-queries",
-        "cached_queries_endpoint",
-        lambda: response_cls(
-            encode_json_bytes(
-                resolved_backend.get_cached_worlds_sync(clamp_query_count(flask_request.args.get("count")))
-            ),
-            status=200,
-            mimetype=_JSON_MEDIA_TYPE,
-        ),
-    )
-    app.add_url_rule("/object/<key>", "get_object_endpoint", bundle.make_get_object_sync, methods=["GET"])
+    app.add_url_rule("/object/<key>", "get_object_endpoint", handlers["get_object"], methods=["GET"])
     app.add_url_rule(
         "/object/<key>",
         "put_object_endpoint",
         lambda key: bundle.put_payload_sync(key, flask_request.get_data()),
         methods=["PUT"],
     )
-    app.add_url_rule(
-        "/health",
-        "health_endpoint",
-        lambda: response_cls(b"ok", status=200, mimetype=_TEXT_MEDIA_TYPE),
-    )
+    app.add_url_rule("/health", "health_endpoint", handlers["health"])
     return app
 
 
-def _register_decorator_routes(app: Any, handlers: dict[str, Any], put_object_endpoint: Any) -> None:
-    app.get("/json")(handlers["json"])
-    app.get("/db")(handlers["db"])
-    app.get("/queries")(handlers["queries"])
-    app.get("/updates")(handlers["updates"])
-    app.get("/cached-queries")(handlers["cached"])
-    app.get("/object/{key}")(handlers["get_object"])
-    app.put("/object/{key}")(put_object_endpoint)
-    app.get("/health")(handlers["health"])
+def _make_django_view(backend: DataBackend, http_response: Any, *, is_async: bool) -> Any:
+    def _route_path(request: Any, key: str | None) -> str:
+        return f"{OBJECT_ROUTE_PREFIX}{key}" if key is not None else str(request.path_info)
+
+    if is_async:
+
+        async def _read_body_async(request: Any) -> bytes:
+            return bytes(request.body)
+
+        async def _async_view(request: Any, key: str | None = None) -> Any:
+            result = await dispatch_http_async(
+                backend,
+                _route_path(request, key),
+                str(request.method),
+                str(request.META.get("QUERY_STRING", "")),
+                lambda: _read_body_async(request),
+            )
+            return http_response(result.body, status=result.status, content_type=result.media_type)
+
+        return _async_view
+
+    def _sync_view(request: Any, key: str | None = None) -> Any:
+        result = dispatch_http_sync(
+            backend,
+            _route_path(request, key),
+            str(request.method),
+            str(request.META.get("QUERY_STRING", "")),
+            lambda: bytes(request.body),
+        )
+        return http_response(result.body, status=result.status, content_type=result.media_type)
+
+    return _sync_view
 
 
 def _create_django_interface_app(backend: DataBackend | None, *, is_async: bool) -> Any:
     django_mod = _require_framework("django", "django", "bench-comparators")
     django_http = _require_framework("django.http", "django", "bench-comparators")
     django_urls = _require_framework("django.urls", "django", "bench-comparators")
-    resolved_backend = _resolve_backend(backend)
-    http_response = django_http.HttpResponse
+    interface_mod = "django.core.asgi" if is_async else "django.core.wsgi"
+    django_iface = _require_framework(interface_mod, "django", "bench-comparators")
     urlconf_name = _DJANGO_URLCONF_NAME if is_async else _DJANGO_WSGI_URLCONF_NAME
 
-    if is_async:
-        django_iface = _require_framework("django.core.asgi", "django", "bench-comparators")
-
-        async def json_view(_request: Any) -> Any:
-            return http_response(encode_json_hello(), status=200, content_type=_JSON_MEDIA_TYPE)
-
-        async def db_view(_request: Any) -> Any:
-            return http_response(
-                encode_json_bytes(await resolved_backend.get_world()), status=200, content_type=_JSON_MEDIA_TYPE
-            )
-
-        async def queries_view(request: Any) -> Any:
-            rows = await resolved_backend.get_worlds(clamp_query_count(request.GET.get("queries")))
-            return http_response(encode_json_bytes(rows), status=200, content_type=_JSON_MEDIA_TYPE)
-
-        async def updates_view(request: Any) -> Any:
-            rows = await resolved_backend.update_worlds(clamp_query_count(request.GET.get("queries")))
-            return http_response(encode_json_bytes(rows), status=200, content_type=_JSON_MEDIA_TYPE)
-
-        async def cached_queries_view(request: Any) -> Any:
-            rows = await resolved_backend.get_cached_worlds(clamp_query_count(request.GET.get("count")))
-            return http_response(encode_json_bytes(rows), status=200, content_type=_JSON_MEDIA_TYPE)
-
-        async def object_view(request: Any, key: str) -> Any:
-            if request.method == "PUT":
-                size = await resolved_backend.put_object(key, bytes(request.body))
-                return http_response(
-                    encode_json_bytes({"key": key, "size": size}), status=200, content_type=_JSON_MEDIA_TYPE
-                )
-            if request.method == "GET":
-                payload = await resolved_backend.get_object(key)
-                if payload is None:
-                    return http_response(b"Not Found", status=404, content_type=_TEXT_MEDIA_TYPE)
-                return http_response(payload, status=200, content_type=_BINARY_MEDIA_TYPE)
-            return http_response(b"Method Not Allowed", status=405, content_type=_TEXT_MEDIA_TYPE)
-
-        async def health_view(_request: Any) -> Any:
-            return http_response(b"ok", status=200, content_type=_TEXT_MEDIA_TYPE)
-
-        urls = [
-            django_urls.path("json", json_view),
-            django_urls.path("db", db_view),
-            django_urls.path("queries", queries_view),
-            django_urls.path("updates", updates_view),
-            django_urls.path("cached-queries", cached_queries_view),
-            django_urls.path("object/<str:key>", object_view),
-            django_urls.path("health", health_view),
-        ]
-    else:
-        django_iface = _require_framework("django.core.wsgi", "django", "bench-comparators")
-
-        def s_object_view(request: Any, key: str) -> Any:
-            if request.method == "PUT":
-                size = resolved_backend.put_object_sync(key, bytes(request.body))
-                return http_response(
-                    encode_json_bytes({"key": key, "size": size}), status=200, content_type=_JSON_MEDIA_TYPE
-                )
-            if request.method == "GET":
-                payload = resolved_backend.get_object_sync(key)
-                if payload is None:
-                    return http_response(b"Not Found", status=404, content_type=_TEXT_MEDIA_TYPE)
-                return http_response(payload, status=200, content_type=_BINARY_MEDIA_TYPE)
-            return http_response(b"Method Not Allowed", status=405, content_type=_TEXT_MEDIA_TYPE)
-
-        urls = [
-            django_urls.path(
-                "json", lambda _r: http_response(encode_json_hello(), status=200, content_type=_JSON_MEDIA_TYPE)
-            ),
-            django_urls.path(
-                "db",
-                lambda _r: http_response(
-                    encode_json_bytes(resolved_backend.get_world_sync()), status=200, content_type=_JSON_MEDIA_TYPE
-                ),
-            ),
-            django_urls.path(
-                "queries",
-                lambda r: http_response(
-                    encode_json_bytes(resolved_backend.get_worlds_sync(clamp_query_count(r.GET.get("queries")))),
-                    status=200,
-                    content_type=_JSON_MEDIA_TYPE,
-                ),
-            ),
-            django_urls.path(
-                "updates",
-                lambda r: http_response(
-                    encode_json_bytes(resolved_backend.update_worlds_sync(clamp_query_count(r.GET.get("queries")))),
-                    status=200,
-                    content_type=_JSON_MEDIA_TYPE,
-                ),
-            ),
-            django_urls.path(
-                "cached-queries",
-                lambda r: http_response(
-                    encode_json_bytes(resolved_backend.get_cached_worlds_sync(clamp_query_count(r.GET.get("count")))),
-                    status=200,
-                    content_type=_JSON_MEDIA_TYPE,
-                ),
-            ),
-            django_urls.path("object/<str:key>", s_object_view),
-            django_urls.path("health", lambda _r: http_response(b"ok", status=200, content_type=_TEXT_MEDIA_TYPE)),
-        ]
+    view = _make_django_view(_resolve_backend(backend), django_http.HttpResponse, is_async=is_async)
 
     class _DjangoURLConfModule(types.ModuleType):
         urlpatterns: list[Any]
 
     urlconf_module = _DjangoURLConfModule(urlconf_name)
-    urlconf_module.urlpatterns = urls
+    urlconf_module.urlpatterns = [django_urls.path(route_path, view) for route_path in _DJANGO_ROUTE_PATHS]
     sys.modules[urlconf_name] = urlconf_module
 
     _ensure_django_settings(root_urlconf=urlconf_name)

@@ -66,6 +66,10 @@ All notable changes to Vertebra are documented on this page.
 | `vertebra.cli.banner.logos` | `vertebra.cli.banner.renderer` |
 | `vertebra.testing.{_ingress_admission,_ingress_ops}` | `vertebra.testing._ingress` |
 
+- Deduplicated Rust `Sync*` and `Async*` PyO3 client methods with `macro_rules!` across PostgreSQL, Db2, SQL Server, Sybase, Databricks, SQLite, BigQuery, and Spanner while keeping separate sync and async classes and unchanged `.pyi` stubs; lifted shared MessagePack writers, `encode_wire_result`, `extract_raw_json_value`, `DbErrorClass`, `SmallPyArgs`, and `build_strict_tls_config` into `vertebra-db`; moved `dbrpc_test_codec.rs` into `vertebra-test-support`; extracted `CorrelationTable`, `WorkerProcessState`, and shared WebTransport stream halves/queues; folded 11 small Rust modules into their callers (`layout.rs`, `outbound/sigv4.rs`, `async_bridge.rs`, `synthetic.rs`, `file_io.rs`, `webtransport_shm.rs`, `routing.rs`, `multipart.rs`, `mcp_bridge.rs`, `store/error.rs`, `r2.rs`); and dropped duplicate `py_async` tests and unused internal symbols.
+- Consolidated `@vertebra/client` ACP transport, origin, fetch/abort, and plain-object helpers into `src/internal/`, removed unused `src/internal/async_runner.ts` (`createSequencedRunner`, `runTrackedMutation`), and moved React `useMutation` and realtime hooks onto `createMutationController` and `useRealtimeBinding` with all package exports unchanged and smaller JS output.
+- Deduplicated benchmark routes, SQL constants, and adapter comparison CLIs under `tools/benchmarks/` (removing `tools/benchmarks/postgres.py` and `tools/benchmarks/adapters/sql/postgres.py`), shared workspace package discovery and smoke runners across `tools/scripts/` and `tools/pgo/`, replaced hand-written `[[tool.bumpversion.files]]` entries in `pyproject.toml` with `tools/scripts/bump_version.py`, simplified per-engine `Makefile` definitions, trimmed duplicated reference sections in `docs/`, and extracted shared GitHub Actions composite actions with `uv.lock`-scoped `.venv` caches and unified `test-rust` target directory reuse.
+
 ### Fixed
 
 - Stabilized `test_auto_mode_zero_io_fastpath_and_shared_server_config` under shared-runner jitter and added a Rust unit test asserting the `2_000` microsecond `VERTEBRA_WSGI_STALL_US` default ([#677](https://github.com/cofin/vertebra/issues/677)).
@@ -83,6 +87,8 @@ All notable changes to Vertebra are documented on this page.
 - Routed `WorkerRunner` stale reaping through `backend.reap_stale()` and returned the stored `TaskEnvelope` on duplicate `SharedQueueBackend.enqueue_sync` idempotency keys.
 - Bounded stdio JSON-RPC line lengths in `vertebra.agent.mcp.stdio`, kept reading ASGI disconnects in `vertebra.agent.mcp.routes`, and exported `vertebra.agent.mcp.experimental` symbols lazily.
 - Forwarded `vite_config` in `vertebra.extensions.starlette.VertebraPlugin` and measured worker restart crash windows from the first crash in `vertebra-http`.
+- Fixed `drive_native_batch` silently dropping Python generators and other unsized iterables when `__len__` raises `TypeError`.
+- Unified `_vertebra.encode_sse_message` with `asgi/protocol.rs` so SSE fields split only on CR/LF per the SSE specification and omit `data:` when `data` is `None` alongside `event` or `id`.
 
 ## 0.13.0
 

@@ -10,8 +10,8 @@ use vertebra_db::py_async::{WireResult, construct_py_arrow_cursor, raw_status};
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::py_cursor::names_to_py_list;
 use vertebra_db::wire_encode::{
-    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
-    validate_json, write_json_cell,
+    RowWireEncoder, WireCell, WireCellSink, WireQuery, encode_wire_result, extract_raw_json_value,
+    write_json_cell,
 };
 
 use crate::arrow_export::ShmArrowBatchPart;
@@ -25,7 +25,7 @@ use crate::cursor_common::{display_column_name, materialize_rows, prepare_sql_an
 use crate::cursor_sync::SyncSybaseCursor;
 use crate::errors::{SybaseError, sybase_error_to_py};
 use crate::py_params::prepare_many_sql_and_params;
-use crate::runtime::{LeaseGuard, run_sync_with_completion_queue};
+use crate::runtime::run_sync_with_completion_queue;
 
 fn extract_optional_pem(
     field_name: &str,
@@ -213,19 +213,6 @@ struct SybaseResultWireEncoder<'a> {
     rows: &'a [Vec<SybaseCellValue>],
 }
 
-impl SybaseResultWireEncoder<'_> {
-    fn encode_row_with<S: WireCellSink + ?Sized>(
-        &self,
-        row_idx: usize,
-        sink: &mut S,
-    ) -> Result<(), String> {
-        for (idx, cell) in self.rows[row_idx].iter().enumerate() {
-            emit_sybase_cell(cell, |wc| sink.write_cell(idx, wc))?;
-        }
-        Ok(())
-    }
-}
-
 impl RowWireEncoder for SybaseResultWireEncoder<'_> {
     fn column_names(&self) -> &[String] {
         &self.columns
@@ -236,11 +223,10 @@ impl RowWireEncoder for SybaseResultWireEncoder<'_> {
     }
 
     fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
-        self.encode_row_with(row_idx, sink)
-    }
-
-    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
-        self.encode_row_with(row_idx, sink)
+        for (idx, cell) in self.rows[row_idx].iter().enumerate() {
+            emit_sybase_cell(cell, |wc| sink.write_cell(idx, wc))?;
+        }
+        Ok(())
     }
 }
 
@@ -278,30 +264,6 @@ fn emit_sybase_cell(
     write(wc)
 }
 
-fn extract_sybase_raw_json_value(result: &SybaseQueryResult) -> Result<Option<Vec<u8>>, String> {
-    if result.rows.is_empty() {
-        return Ok(None);
-    }
-    if result.columns.len() != 1 || result.rows.len() > 1 {
-        return Err("Expected one column and at most one row for a JSON value".to_owned());
-    }
-    let Some(cell) = result.rows[0].first() else {
-        return Err("Expected one JSON column".to_owned());
-    };
-    let data = match cell {
-        SybaseCellValue::String(s) => {
-            validate_json(s.as_bytes())?;
-            s.as_bytes().to_vec()
-        }
-        other => {
-            let mut out = Vec::new();
-            emit_sybase_cell(other, |c| write_json_cell(&mut out, c))?;
-            out
-        }
-    };
-    Ok(Some(data))
-}
-
 pub(crate) fn encode_sybase_wire(result: &SybaseQueryResult, query: WireQuery) -> WireResult {
     let row_count = if result.columns.is_empty() {
         result.rows_affected.max(0) as u64
@@ -318,18 +280,18 @@ pub(crate) fn encode_sybase_wire(result: &SybaseQueryResult, query: WireQuery) -
         columns,
         rows: &result.rows,
     };
-    let (format, payload) = match query {
-        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
-        WireQuery::JsonValue => (
-            WireOutputFormat::JsonBytes,
-            extract_sybase_raw_json_value(result),
-        ),
-    };
-    WireResult {
-        payload,
-        format,
-        row_count,
-    }
+    encode_wire_result(&encoder, row_count, query, || {
+        extract_raw_json_value(
+            result.columns.len(),
+            &result.rows,
+            |row| row.first(),
+            |cell| match cell {
+                SybaseCellValue::String(s) => Some(s.as_str()),
+                _ => None,
+            },
+            |cell, out| emit_sybase_cell(cell, |c| write_json_cell(out, c)),
+        )
+    })
 }
 
 pub(crate) fn result_to_py_dicts(
@@ -451,457 +413,497 @@ impl SyncSybaseClient {
     }
 }
 
-#[pymethods]
-impl SyncSybaseClient {
-    #[new]
-    #[pyo3(signature = (
-        dsn = "sybase://127.0.0.1:5000/master",
-        *,
-        host = None,
-        port = None,
-        database = None,
-        user = None,
-        password = None,
-        application_name = None,
-        charset = None,
-        packet_size = None,
-        tls_mode = None,
-        tls_profile = None,
-        password_encryption = None,
-        ca_pem = None,
-        client_cert_pem = None,
-        client_key_pem = None,
-        server_name = None,
-        connect_timeout_ms = None,
-        query_timeout_ms = None,
-        statement_cache_capacity = 128,
-        enable_lowercase_column_names = None,
-        allow_plaintext_login = None
-    ))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Matches the canonical PyO3 constructor keyword surface for SyncSybaseClient"
-    )]
-    fn new(
-        py: Python<'_>,
-        dsn: &str,
-        host: Option<String>,
-        port: Option<i64>,
-        database: Option<String>,
-        user: Option<String>,
-        password: Option<String>,
-        application_name: Option<String>,
-        charset: Option<String>,
-        packet_size: Option<i64>,
-        tls_mode: Option<&str>,
-        tls_profile: Option<&str>,
-        password_encryption: Option<&str>,
-        ca_pem: Option<&Bound<'_, PyAny>>,
-        client_cert_pem: Option<&Bound<'_, PyAny>>,
-        client_key_pem: Option<&Bound<'_, PyAny>>,
-        server_name: Option<String>,
-        connect_timeout_ms: Option<i64>,
-        query_timeout_ms: Option<i64>,
-        statement_cache_capacity: usize,
-        enable_lowercase_column_names: Option<bool>,
-        allow_plaintext_login: Option<bool>,
-    ) -> PyResult<Self> {
-        let cfg = build_client_config(
-            py,
-            dsn,
-            host,
-            port,
-            database,
-            user,
-            password,
-            application_name,
-            charset,
-            packet_size,
-            tls_mode,
-            tls_profile,
-            password_encryption,
-            ca_pem,
-            client_cert_pem,
-            client_key_pem,
-            server_name,
-            connect_timeout_ms,
-            query_timeout_ms,
-            statement_cache_capacity,
-            enable_lowercase_column_names,
-            allow_plaintext_login,
-        )?;
-        let inner = SybaseClient::new(cfg).map_err(|e| sybase_error_to_py(py, e))?;
-        Ok(Self {
-            inner: Arc::new(inner),
-        })
-    }
-
-    #[getter]
-    fn dsn(&self) -> String {
-        self.inner.config().dsn.clone()
-    }
-
-    #[getter]
-    fn host(&self) -> String {
-        self.inner.config().host.clone()
-    }
-
-    #[getter]
-    fn port(&self) -> u16 {
-        self.inner.config().port
-    }
-
-    #[getter]
-    fn database(&self) -> String {
-        self.inner.config().database.clone()
-    }
-
-    #[getter]
-    fn user(&self) -> String {
-        self.inner.config().user.clone()
-    }
-
-    #[getter]
-    fn application_name(&self) -> String {
-        self.inner.config().application_name.clone()
-    }
-
-    #[getter]
-    fn charset(&self) -> String {
-        self.inner.config().charset.clone()
-    }
-
-    #[getter]
-    fn packet_size(&self) -> u16 {
-        self.inner.config().packet_size
-    }
-
-    #[getter]
-    fn tls_mode(&self) -> &'static str {
-        self.inner.config().tls_mode.as_str()
-    }
-
-    #[getter]
-    fn tls_profile(&self) -> &'static str {
-        tls_profile_as_str(self.inner.config().tls_profile)
-    }
-
-    #[getter]
-    fn password_encryption(&self) -> &'static str {
-        self.inner.config().password_encryption.as_str()
-    }
-
-    #[getter]
-    fn server_name(&self) -> Option<String> {
-        self.inner.config().server_name.clone()
-    }
-
-    #[getter]
-    fn connect_timeout_ms(&self) -> u64 {
-        self.inner.config().connect_timeout.as_millis() as u64
-    }
-
-    #[getter]
-    fn query_timeout_ms(&self) -> u64 {
-        self.inner.config().query_timeout.as_millis() as u64
-    }
-
-    #[getter]
-    fn statement_cache_capacity(&self) -> usize {
-        self.inner.config().statement_cache_capacity
-    }
-
-    #[getter]
-    fn enable_lowercase_column_names(&self) -> bool {
-        self.inner.config().enable_lowercase_column_names
-    }
-
-    #[getter]
-    fn allow_plaintext_login(&self) -> bool {
-        self.inner.config().allow_plaintext_login
-    }
-
-    #[getter]
-    fn in_transaction(&self) -> bool {
-        self.inner.in_transaction()
-    }
-
-    #[getter]
-    fn closed(&self) -> bool {
-        self.inner.is_closed()
-    }
-
-    fn __repr__(&self) -> String {
-        format_client_repr("SyncSybaseClient", self.inner.config())
-    }
-
-    fn connect(&self, py: Python<'_>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.connect().await })
-            .map_err(|e| sybase_error_to_py(py, e))
-    }
-
-    fn ping(&self, py: Python<'_>) -> PyResult<bool> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.ping().await })
-            .map_err(|e| sybase_error_to_py(py, e))
-    }
-
-    fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        let res = run_sync_with_completion_queue(py, async move { client.close().await });
-        self.inner.release_lease(py);
-        res.map_err(|e| sybase_error_to_py(py, e))
-    }
-
-    fn use_database(&self, py: Python<'_>, database: &str) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        let db = database.to_string();
-        run_sync_with_completion_queue(py, async move { client.use_database(&db).await })
-            .map_err(|e| sybase_error_to_py(py, e))
-    }
-
-    fn attach_lease(&self, py: Python<'_>, release: Py<PyAny>) {
-        self.inner.attach_lease(py, LeaseGuard::new(release));
-    }
-
-    fn release_lease(&self, py: Python<'_>) {
-        self.inner.release_lease(py);
-    }
-
-    #[pyo3(signature = (*, lazy_begin = false))]
-    fn cursor(&self, lazy_begin: bool) -> SyncSybaseCursor {
-        SyncSybaseCursor::new(Arc::clone(&self.inner), lazy_begin)
-    }
-
-    fn cancel(&self) {
-        self.inner.cancel();
-    }
-
-    #[pyo3(signature = (sql, parameters = None, *, list_names = false))]
-    fn fetch_rows(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-        list_names: bool,
-    ) -> PyResult<Py<PyAny>> {
-        let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
-        let client = Arc::clone(&self.inner);
-        let res = run_sync_with_completion_queue(py, async move {
-            client.execute_statement(&rewritten, &bound).await
-        })
-        .map_err(|e| sybase_error_to_py(py, e))?;
-        result_to_py_rows_and_cols(py, &res, list_names)
-    }
-
-    #[pyo3(signature = (sql, params = None, *, status = 200))]
-    fn fetch_json_bytes(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        status: i64,
-    ) -> PyResult<Py<PyAny>> {
-        self.fetch_wire(
-            py,
-            sql,
-            params,
-            status,
-            WireQuery::Rows(WireOutputFormat::JsonBytes),
-        )
-    }
-
-    #[pyo3(signature = (sql, params = None, *, status = 200))]
-    fn fetch_msgpack_bytes(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        status: i64,
-    ) -> PyResult<Py<PyAny>> {
-        self.fetch_wire(
-            py,
-            sql,
-            params,
-            status,
-            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
-        )
-    }
-
-    #[pyo3(signature = (sql, params = None, *, status = 200))]
-    fn fetch_raw_json_value(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        params: Option<&Bound<'_, PyAny>>,
-        status: i64,
-    ) -> PyResult<Py<PyAny>> {
-        self.fetch_wire(py, sql, params, status, WireQuery::JsonValue)
-    }
-
-    #[pyo3(signature = (sql, parameters = None))]
-    fn fetch_dicts(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyList>> {
-        let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
-        let client = Arc::clone(&self.inner);
-        let res = run_sync_with_completion_queue(py, async move {
-            client.execute_statement(&rewritten, &bound).await
-        })
-        .map_err(|e| sybase_error_to_py(py, e))?;
-        result_to_py_dicts(py, &res)
-    }
-
-    #[pyo3(signature = (sql, parameters = None))]
-    fn fetch_value(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
-        let client = Arc::clone(&self.inner);
-        let res = run_sync_with_completion_queue(py, async move {
-            client.execute_statement(&rewritten, &bound).await
-        })
-        .map_err(|e| sybase_error_to_py(py, e))?;
-        result_to_py_value(py, &res)
-    }
-
-    #[pyo3(signature = (sql, parameters = None))]
-    fn execute_dml(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<(i64, Option<i64>)> {
-        let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
-        let client = Arc::clone(&self.inner);
-        let res = run_sync_with_completion_queue(py, async move {
-            client.execute_statement(&rewritten, &bound).await
-        })
-        .map_err(|e| sybase_error_to_py(py, e))?;
-        Ok((res.rows_affected, None))
-    }
-
-    #[pyo3(signature = (sql, parameters = None))]
-    fn execute(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<i64> {
-        let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
-        let client = Arc::clone(&self.inner);
-        let res = run_sync_with_completion_queue(py, async move {
-            client.execute_statement(&rewritten, &bound).await
-        })
-        .map_err(|e| sybase_error_to_py(py, e))?;
-        Ok(res.rows_affected.max(0))
-    }
-
-    fn execute_many(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameter_sets: &Bound<'_, PyAny>,
-    ) -> PyResult<i64> {
-        let (rewritten, sets) = prepare_many_sql_and_params(sql, parameter_sets)
-            .map_err(|e| sybase_error_to_py(py, e))?;
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(
-            py,
-            async move { client.execute_many(&rewritten, &sets).await },
-        )
-        .map_err(|e| sybase_error_to_py(py, e))
-    }
-
-    #[pyo3(signature = (isolation_level = None))]
-    fn begin(&self, py: Python<'_>, isolation_level: Option<&str>) -> PyResult<()> {
-        let parsed = match isolation_level {
-            Some(raw) => {
-                Some(SybaseIsolationLevel::parse(raw).map_err(|e| sybase_error_to_py(py, e))?)
+macro_rules! impl_sybase_client_pymethods {
+    (
+        $ty:ty,
+        repr = $repr_name:literal,
+        cursor = $cursor_ty:ty,
+        wire_ret = $wire_ret:ty,
+        { $($extra:tt)* }
+    ) => {
+        #[pymethods]
+        impl $ty {
+            #[new]
+            #[pyo3(signature = (
+                dsn = "sybase://127.0.0.1:5000/master",
+                *,
+                host = None,
+                port = None,
+                database = None,
+                user = None,
+                password = None,
+                application_name = None,
+                charset = None,
+                packet_size = None,
+                tls_mode = None,
+                tls_profile = None,
+                password_encryption = None,
+                ca_pem = None,
+                client_cert_pem = None,
+                client_key_pem = None,
+                server_name = None,
+                connect_timeout_ms = None,
+                query_timeout_ms = None,
+                statement_cache_capacity = 128,
+                enable_lowercase_column_names = None,
+                allow_plaintext_login = None
+            ))]
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "Matches the canonical PyO3 constructor keyword surface for Sybase clients"
+            )]
+            fn new(
+                py: pyo3::Python<'_>,
+                dsn: &str,
+                host: Option<String>,
+                port: Option<i64>,
+                database: Option<String>,
+                user: Option<String>,
+                password: Option<String>,
+                application_name: Option<String>,
+                charset: Option<String>,
+                packet_size: Option<i64>,
+                tls_mode: Option<&str>,
+                tls_profile: Option<&str>,
+                password_encryption: Option<&str>,
+                ca_pem: Option<&pyo3::Bound<'_, pyo3::PyAny>>,
+                client_cert_pem: Option<&pyo3::Bound<'_, pyo3::PyAny>>,
+                client_key_pem: Option<&pyo3::Bound<'_, pyo3::PyAny>>,
+                server_name: Option<String>,
+                connect_timeout_ms: Option<i64>,
+                query_timeout_ms: Option<i64>,
+                statement_cache_capacity: usize,
+                enable_lowercase_column_names: Option<bool>,
+                allow_plaintext_login: Option<bool>,
+            ) -> pyo3::PyResult<Self> {
+                let cfg = crate::py_sync::build_client_config(
+                    py,
+                    dsn,
+                    host,
+                    port,
+                    database,
+                    user,
+                    password,
+                    application_name,
+                    charset,
+                    packet_size,
+                    tls_mode,
+                    tls_profile,
+                    password_encryption,
+                    ca_pem,
+                    client_cert_pem,
+                    client_key_pem,
+                    server_name,
+                    connect_timeout_ms,
+                    query_timeout_ms,
+                    statement_cache_capacity,
+                    enable_lowercase_column_names,
+                    allow_plaintext_login,
+                )?;
+                let inner = crate::client::SybaseClient::new(cfg)
+                    .map_err(|e| crate::errors::sybase_error_to_py(py, e))?;
+                Ok(Self {
+                    inner: std::sync::Arc::new(inner),
+                })
             }
-            None => None,
-        };
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.begin(parsed).await })
-            .map_err(|e| sybase_error_to_py(py, e))
-    }
 
-    fn commit(&self, py: Python<'_>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.commit().await })
-            .map_err(|e| sybase_error_to_py(py, e))
-    }
+            #[getter]
+            fn dsn(&self) -> String {
+                self.inner.config().dsn.clone()
+            }
 
-    fn rollback(&self, py: Python<'_>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move { client.rollback().await })
-            .map_err(|e| sybase_error_to_py(py, e))
-    }
+            #[getter]
+            fn host(&self) -> String {
+                self.inner.config().host.clone()
+            }
 
-    fn savepoint(&self, py: Python<'_>, name: &str) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        let sp = name.to_string();
-        run_sync_with_completion_queue(py, async move { client.savepoint(&sp).await })
-            .map_err(|e| sybase_error_to_py(py, e))
-    }
+            #[getter]
+            fn port(&self) -> u16 {
+                self.inner.config().port
+            }
 
-    fn rollback_to_savepoint(&self, py: Python<'_>, name: &str) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        let sp = name.to_string();
-        run_sync_with_completion_queue(py, async move { client.rollback_to_savepoint(&sp).await })
-            .map_err(|e| sybase_error_to_py(py, e))
-    }
+            #[getter]
+            fn database(&self) -> String {
+                self.inner.config().database.clone()
+            }
 
-    #[pyo3(signature = (sql, parameters = None))]
-    fn select_to_arrow(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
-        let client = Arc::clone(&self.inner);
-        let part = run_sync_with_completion_queue(py, async move {
-            client.select_to_arrow(&rewritten, &bound).await
-        })
-        .map_err(|e| sybase_error_to_py(py, e))?;
-        shm_part_to_py_arrow_cursor(py, part)
-    }
+            #[getter]
+            fn user(&self) -> String {
+                self.inner.config().user.clone()
+            }
 
-    #[pyo3(signature = (sql, parameters = None, batch_size = 1024))]
-    fn stream_arrow_batches(
-        &self,
-        py: Python<'_>,
-        sql: &str,
-        parameters: Option<&Bound<'_, PyAny>>,
-        batch_size: usize,
-    ) -> PyResult<Py<PyList>> {
-        let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
-        let client = Arc::clone(&self.inner);
-        let parts = run_sync_with_completion_queue(py, async move {
-            client
-                .stream_arrow_batch_parts(&rewritten, &bound, batch_size)
-                .await
-        })
-        .map_err(|e| sybase_error_to_py(py, e))?;
-        shm_parts_to_py_arrow_list(py, parts)
-    }
+            #[getter]
+            fn application_name(&self) -> String {
+                self.inner.config().application_name.clone()
+            }
 
-    fn lease_stats(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        lease_stats_to_py(py, &self.inner)
-    }
+            #[getter]
+            fn charset(&self) -> String {
+                self.inner.config().charset.clone()
+            }
 
-    fn statement_cache_stats(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
-        stmt_cache_stats_to_py(py, &self.inner)
-    }
+            #[getter]
+            fn packet_size(&self) -> u16 {
+                self.inner.config().packet_size
+            }
+
+            #[getter]
+            fn tls_mode(&self) -> &'static str {
+                self.inner.config().tls_mode.as_str()
+            }
+
+            #[getter]
+            fn tls_profile(&self) -> &'static str {
+                crate::py_sync::tls_profile_as_str(self.inner.config().tls_profile)
+            }
+
+            #[getter]
+            fn password_encryption(&self) -> &'static str {
+                self.inner.config().password_encryption.as_str()
+            }
+
+            #[getter]
+            fn server_name(&self) -> Option<String> {
+                self.inner.config().server_name.clone()
+            }
+
+            #[getter]
+            fn connect_timeout_ms(&self) -> u64 {
+                self.inner.config().connect_timeout.as_millis() as u64
+            }
+
+            #[getter]
+            fn query_timeout_ms(&self) -> u64 {
+                self.inner.config().query_timeout.as_millis() as u64
+            }
+
+            #[getter]
+            fn statement_cache_capacity(&self) -> usize {
+                self.inner.config().statement_cache_capacity
+            }
+
+            #[getter]
+            fn enable_lowercase_column_names(&self) -> bool {
+                self.inner.config().enable_lowercase_column_names
+            }
+
+            #[getter]
+            fn allow_plaintext_login(&self) -> bool {
+                self.inner.config().allow_plaintext_login
+            }
+
+            #[getter]
+            fn in_transaction(&self) -> bool {
+                self.inner.in_transaction()
+            }
+
+            #[getter]
+            fn closed(&self) -> bool {
+                self.inner.is_closed()
+            }
+
+            fn __repr__(&self) -> String {
+                crate::py_sync::format_client_repr($repr_name, self.inner.config())
+            }
+
+            fn attach_lease(&self, py: pyo3::Python<'_>, release: pyo3::Py<pyo3::PyAny>) {
+                self.inner
+                    .attach_lease(py, crate::runtime::LeaseGuard::new(release));
+            }
+
+            fn release_lease(&self, py: pyo3::Python<'_>) {
+                self.inner.release_lease(py);
+            }
+
+            #[pyo3(signature = (*, lazy_begin = false))]
+            fn cursor(&self, lazy_begin: bool) -> $cursor_ty {
+                <$cursor_ty>::new(std::sync::Arc::clone(&self.inner), lazy_begin)
+            }
+
+            fn cancel(&self) {
+                self.inner.cancel();
+            }
+
+            #[pyo3(signature = (sql, params = None, *, status = 200))]
+            fn fetch_json_bytes(
+                &self,
+                py: pyo3::Python<'_>,
+                sql: &str,
+                params: Option<&pyo3::Bound<'_, pyo3::PyAny>>,
+                status: i64,
+            ) -> pyo3::PyResult<$wire_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    vertebra_db::wire_encode::WireQuery::Rows(
+                        vertebra_db::wire_encode::WireOutputFormat::JsonBytes,
+                    ),
+                )
+            }
+
+            #[pyo3(signature = (sql, params = None, *, status = 200))]
+            fn fetch_msgpack_bytes(
+                &self,
+                py: pyo3::Python<'_>,
+                sql: &str,
+                params: Option<&pyo3::Bound<'_, pyo3::PyAny>>,
+                status: i64,
+            ) -> pyo3::PyResult<$wire_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    vertebra_db::wire_encode::WireQuery::Rows(
+                        vertebra_db::wire_encode::WireOutputFormat::MsgPackBytes,
+                    ),
+                )
+            }
+
+            #[pyo3(signature = (sql, params = None, *, status = 200))]
+            fn fetch_raw_json_value(
+                &self,
+                py: pyo3::Python<'_>,
+                sql: &str,
+                params: Option<&pyo3::Bound<'_, pyo3::PyAny>>,
+                status: i64,
+            ) -> pyo3::PyResult<$wire_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    params,
+                    status,
+                    vertebra_db::wire_encode::WireQuery::JsonValue,
+                )
+            }
+
+            fn lease_stats(
+                &self,
+                py: pyo3::Python<'_>,
+            ) -> pyo3::PyResult<pyo3::Py<pyo3::types::PyDict>> {
+                crate::py_sync::lease_stats_to_py(py, &self.inner)
+            }
+
+            fn statement_cache_stats(
+                &self,
+                py: pyo3::Python<'_>,
+            ) -> pyo3::PyResult<Option<pyo3::Py<pyo3::types::PyDict>>> {
+                crate::py_sync::stmt_cache_stats_to_py(py, &self.inner)
+            }
+
+            $($extra)*
+        }
+    };
 }
+
+pub(crate) use impl_sybase_client_pymethods;
+
+impl_sybase_client_pymethods!(
+    SyncSybaseClient,
+    repr = "SyncSybaseClient",
+    cursor = SyncSybaseCursor,
+    wire_ret = Py<PyAny>,
+    {
+        fn connect(&self, py: Python<'_>) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.connect().await })
+                .map_err(|e| sybase_error_to_py(py, e))
+        }
+
+        fn ping(&self, py: Python<'_>) -> PyResult<bool> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.ping().await })
+                .map_err(|e| sybase_error_to_py(py, e))
+        }
+
+        fn close(&self, py: Python<'_>) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            let res = run_sync_with_completion_queue(py, async move { client.close().await });
+            self.inner.release_lease(py);
+            res.map_err(|e| sybase_error_to_py(py, e))
+        }
+
+        fn use_database(&self, py: Python<'_>, database: &str) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            let db = database.to_string();
+            run_sync_with_completion_queue(py, async move { client.use_database(&db).await })
+                .map_err(|e| sybase_error_to_py(py, e))
+        }
+
+        #[pyo3(signature = (sql, parameters = None, *, list_names = false))]
+        fn fetch_rows(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+            list_names: bool,
+        ) -> PyResult<Py<PyAny>> {
+            let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
+            let client = Arc::clone(&self.inner);
+            let res = run_sync_with_completion_queue(py, async move {
+                client.execute_statement(&rewritten, &bound).await
+            })
+            .map_err(|e| sybase_error_to_py(py, e))?;
+            result_to_py_rows_and_cols(py, &res, list_names)
+        }
+
+        #[pyo3(signature = (sql, parameters = None))]
+        fn fetch_dicts(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Py<PyList>> {
+            let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
+            let client = Arc::clone(&self.inner);
+            let res = run_sync_with_completion_queue(py, async move {
+                client.execute_statement(&rewritten, &bound).await
+            })
+            .map_err(|e| sybase_error_to_py(py, e))?;
+            result_to_py_dicts(py, &res)
+        }
+
+        #[pyo3(signature = (sql, parameters = None))]
+        fn fetch_value(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Py<PyAny>> {
+            let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
+            let client = Arc::clone(&self.inner);
+            let res = run_sync_with_completion_queue(py, async move {
+                client.execute_statement(&rewritten, &bound).await
+            })
+            .map_err(|e| sybase_error_to_py(py, e))?;
+            result_to_py_value(py, &res)
+        }
+
+        #[pyo3(signature = (sql, parameters = None))]
+        fn execute_dml(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<(i64, Option<i64>)> {
+            let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
+            let client = Arc::clone(&self.inner);
+            let res = run_sync_with_completion_queue(py, async move {
+                client.execute_statement(&rewritten, &bound).await
+            })
+            .map_err(|e| sybase_error_to_py(py, e))?;
+            Ok((res.rows_affected, None))
+        }
+
+        #[pyo3(signature = (sql, parameters = None))]
+        fn execute(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<i64> {
+            let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
+            let client = Arc::clone(&self.inner);
+            let res = run_sync_with_completion_queue(py, async move {
+                client.execute_statement(&rewritten, &bound).await
+            })
+            .map_err(|e| sybase_error_to_py(py, e))?;
+            Ok(res.rows_affected.max(0))
+        }
+
+        fn execute_many(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameter_sets: &Bound<'_, PyAny>,
+        ) -> PyResult<i64> {
+            let (rewritten, sets) = prepare_many_sql_and_params(sql, parameter_sets)
+                .map_err(|e| sybase_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(
+                py,
+                async move { client.execute_many(&rewritten, &sets).await },
+            )
+            .map_err(|e| sybase_error_to_py(py, e))
+        }
+
+        #[pyo3(signature = (isolation_level = None))]
+        fn begin(&self, py: Python<'_>, isolation_level: Option<&str>) -> PyResult<()> {
+            let parsed = match isolation_level {
+                Some(raw) => {
+                    Some(SybaseIsolationLevel::parse(raw).map_err(|e| sybase_error_to_py(py, e))?)
+                }
+                None => None,
+            };
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.begin(parsed).await })
+                .map_err(|e| sybase_error_to_py(py, e))
+        }
+
+        fn commit(&self, py: Python<'_>) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.commit().await })
+                .map_err(|e| sybase_error_to_py(py, e))
+        }
+
+        fn rollback(&self, py: Python<'_>) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            run_sync_with_completion_queue(py, async move { client.rollback().await })
+                .map_err(|e| sybase_error_to_py(py, e))
+        }
+
+        fn savepoint(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            let sp = name.to_string();
+            run_sync_with_completion_queue(py, async move { client.savepoint(&sp).await })
+                .map_err(|e| sybase_error_to_py(py, e))
+        }
+
+        fn rollback_to_savepoint(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+            let client = Arc::clone(&self.inner);
+            let sp = name.to_string();
+            run_sync_with_completion_queue(py, async move { client.rollback_to_savepoint(&sp).await })
+                .map_err(|e| sybase_error_to_py(py, e))
+        }
+
+        #[pyo3(signature = (sql, parameters = None))]
+        fn select_to_arrow(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<Py<PyAny>> {
+            let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
+            let client = Arc::clone(&self.inner);
+            let part = run_sync_with_completion_queue(py, async move {
+                client.select_to_arrow(&rewritten, &bound).await
+            })
+            .map_err(|e| sybase_error_to_py(py, e))?;
+            shm_part_to_py_arrow_cursor(py, part)
+        }
+
+        #[pyo3(signature = (sql, parameters = None, batch_size = 1024))]
+        fn stream_arrow_batches(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            parameters: Option<&Bound<'_, PyAny>>,
+            batch_size: usize,
+        ) -> PyResult<Py<PyList>> {
+            let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
+            let client = Arc::clone(&self.inner);
+            let parts = run_sync_with_completion_queue(py, async move {
+                client
+                    .stream_arrow_batch_parts(&rewritten, &bound, batch_size)
+                    .await
+            })
+            .map_err(|e| sybase_error_to_py(py, e))?;
+            shm_parts_to_py_arrow_list(py, parts)
+        }
+    }
+);
 
 #[cfg(test)]
 mod tests {
@@ -1028,6 +1030,7 @@ mod tests {
 mod wire_encode_tests {
     use super::*;
     use crate::codecs::{SybaseColumnMeta, SybaseDecimal, SybaseTypeId};
+    use vertebra_db::wire_encode::WireOutputFormat;
 
     fn col(name: &str, data_type: SybaseTypeId) -> SybaseColumnMeta {
         SybaseColumnMeta {

@@ -14,8 +14,8 @@ use vertebra_core::gcp_auth::{
 };
 use vertebra_core::util::unix_now_ms;
 
-use crate::async_bridge::{TaskAwaitable, block_on_db, db_runtime_handle, spawn_rust_db_task};
 use crate::errors::{auth_error_to_py, exception_types};
+use crate::{TaskAwaitable, block_on_db, db_runtime_handle, spawn_rust_db_task};
 
 // SAFETY: C-ABI callback registered inside `GcpTokenCacheCapsule`; callers must supply a live
 // `Arc<GcpTokenCache>` pointer as `ctx`, valid `out_ctx`, and valid `complete_cb` pointer.

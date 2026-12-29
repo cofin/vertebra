@@ -8,7 +8,7 @@ The native bundler uses Oxc to resolve and link ESM, CommonJS, and JSON module g
 
 In `vtb dev`, load `/__vertebra/hmr-boot.js` as a module to connect the browser to `/__vertebra/hmr`. The server sends a ping every 20 seconds. The watcher can refresh a stylesheet, signal new types or reload the page. With code generation enabled, changes to Python sources and stubs regenerate types in a fresh interpreter before the browser gets the update.
 
-`DevMiddleware` adds the script before the closing body tag in uncompressed HTML up to 8 MiB. Larger streams, partial responses and encoded bodies pass through unchanged. Remove any custom connection to the old development socket at `/__vertebra/ws`. Public realtime topics under `/__vertebra/ws/{topic}` are separate.
+`DevMiddleware` adds the script before the closing body tag in uncompressed HTML up to 8 MiB. Larger streams, partial responses, and encoded bodies pass through unchanged. Public realtime topics use `/__vertebra/ws/{topic}`.
 
 ## QuickJS Server-Side Rendering Pool
 
@@ -20,15 +20,4 @@ The `vertebra-bundler` extension runs an in-process pool of QuickJS runtimes.
 
 ## TypeScript Client Subpaths
 
-`@vertebra/client` exposes tree-shakeable ESM entry points:
-
-| Subpath | Responsibility |
-| --- | --- |
-| `@vertebra/client` | Core HTTP client, typed error classes, SSE and WebSocket clients, and root re-exports |
-| `@vertebra/client/live` | Binary live-state sync, hybrid logical clocks, offline delta queuing, and FNV-1a hashing |
-| `@vertebra/client/agent` | MCP, A2A, agent streaming, and workflow live-state clients |
-| `@vertebra/client/apex` | Oracle APEX island mounting and offline mutation outbox |
-| `@vertebra/client/arrow` | Binary Apache Arrow IPC stream fetcher |
-| `@vertebra/client/wasm` | Browser WebAssembly module loader and execution client |
-| `@vertebra/client/telemetry` | W3C `traceparent` parser, generator, and header injector |
-| `@vertebra/client/react`, `/vue`, `/svelte`, `/angular`, `/htmx`, `/vite` | Framework hooks, stores, services, HTMX request helper, and Vite plugin |
+`@vertebra/client` exposes tree-shakeable ESM entry points for the core client, realtime transports, agent protocols, APEX, Arrow, Wasm, telemetry, and framework adapters. See the complete table in [TypeScript Client SDK — Package Subpath Exports](../reference/typescript-client.md#package-subpath-exports).

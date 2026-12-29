@@ -10,6 +10,7 @@ import sys
 import sysconfig
 import tarfile
 import tempfile
+import tomllib
 import venv
 import zipfile
 from pathlib import Path
@@ -18,6 +19,12 @@ __all__ = (
     "NATIVE_SUFFIXES",
     "assert_zero_native_linkage",
     "build_dist",
+    "crate_dir_for_package",
+    "discover_companion_packages",
+    "discover_extension_manifests",
+    "extension_binary_prefix",
+    "extension_module_name",
+    "extension_stub_entry",
     "verify_core_wheel_excludes",
     "verify_extension_wheel_contents",
     "verify_isolated_wheel_pair",
@@ -26,6 +33,8 @@ __all__ = (
     "verify_slim_core_wheel",
     "verify_standalone_extension_wheel",
 )
+
+_RS_WORKSPACE = Path(__file__).resolve().parents[2] / "src" / "rs"
 
 NATIVE_SUFFIXES: tuple[str, ...] = (".so", ".pyd", ".dylib")
 _DIST_SPLIT_RE = re.compile(r"[<>=!~;\[\s@]")
@@ -102,6 +111,61 @@ _SERVER_REQUIRED_ENTRY_POINT_GROUPS: frozenset[str] = frozenset(
         "vertebra.server.lifespan_hooks",
     }
 )
+
+
+def crate_dir_for_package(package: str) -> str:
+    """Return the crate directory name under ``src/rs`` for a distribution slug."""
+    if package == "server":
+        return "vertebra-http"
+    if package == "core":
+        return "vertebra-py"
+    return f"vertebra-{package}"
+
+
+def discover_companion_packages(repo_root: Path) -> tuple[str, ...]:
+    """Discover optional companion package slugs from ``src/rs/vertebra-*/pyproject.toml``."""
+    rs_workspace = repo_root / "src" / "rs"
+    slugs = sorted(
+        pyproject.parent.name.removeprefix("vertebra-")
+        for pyproject in rs_workspace.glob("vertebra-*/pyproject.toml")
+        if pyproject.parent.name != "vertebra-http" and (pyproject.parent / "Cargo.toml").is_file()
+    )
+    return tuple(slugs)
+
+
+def discover_extension_manifests(rs_workspace: Path = _RS_WORKSPACE) -> tuple[Path, ...]:
+    """Return PyO3 extension manifests: root-configured ``vertebra-py`` plus every companion crate."""
+    optional = sorted(
+        pyproject.parent / "Cargo.toml"
+        for pyproject in rs_workspace.glob("vertebra-*/pyproject.toml")
+        if pyproject.parent.name != "vertebra-http" and (pyproject.parent / "Cargo.toml").is_file()
+    )
+    return (rs_workspace / "vertebra-py" / "Cargo.toml", *optional)
+
+
+def extension_module_name(manifest_path: Path) -> str:
+    """Return the importable Python module declared for a PyO3 crate manifest."""
+    crate_dir = manifest_path.parent
+    if crate_dir.name == "vertebra-py":
+        return "vertebra._vertebra"
+    pyproject = crate_dir / "pyproject.toml"
+    if pyproject.is_file():
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        module_name = data.get("tool", {}).get("maturin", {}).get("module-name")
+        if isinstance(module_name, str) and module_name:
+            return module_name
+    msg = f"Cannot determine [tool.maturin].module-name for {manifest_path}"
+    raise ValueError(msg)
+
+
+def extension_binary_prefix(module_name: str) -> str:
+    """Return the archive path prefix matching a native extension module name."""
+    return module_name.replace(".", "/")
+
+
+def extension_stub_entry(module_name: str) -> str:
+    """Return the archive path for a native extension's ``.pyi`` stub."""
+    return f"{extension_binary_prefix(module_name)}.pyi"
 
 
 def build_dist(repo_root: Path, package_dir: Path, out_dir: Path, *, kind: str) -> Path:

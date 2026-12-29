@@ -13,7 +13,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
 use super::resolve::{AddressDenied, PolicyResolver, is_non_link_local, is_public};
-use super::sigv4::{SigV4Credentials, sign_headers};
+use crate::sigv4::{SigV4Credentials, sign_headers};
 use crate::tls::TlsProfile;
 
 /// Which resolved addresses a client may connect to.

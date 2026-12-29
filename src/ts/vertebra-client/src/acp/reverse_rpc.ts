@@ -1,4 +1,4 @@
-import { rpcObject } from "../agent/json";
+import { isPlainObject } from "../internal/http";
 import {
   decodeSocketPayload,
   extractRpcError,
@@ -7,6 +7,8 @@ import {
   parsePermissionRequest,
   parseSessionUpdate,
   requestKey,
+  settlePendingFrame,
+  toAcpError,
 } from "./parsers";
 import {
   ACPClientError,
@@ -47,6 +49,15 @@ export interface ReverseRpcHost {
   readonly getUpdateHandlers: (sessionId: string) => readonly ACPUpdateHandler[];
   readonly onProtocolError?: ACPProtocolErrorHandler;
 }
+
+const TERMINAL_METHOD_KEYS = {
+  "terminal/output": "output",
+  "terminal/wait_for_exit": "waitForExit",
+  "terminal/kill": "kill",
+  "terminal/release": "release",
+} as const;
+
+type TerminalCommandMethod = keyof typeof TERMINAL_METHOD_KEYS;
 
 const MAX_PENDING_NOTIFICATIONS = 256;
 const NOTIFICATION_WAIT_TIMEOUT_MS = 5_000;
@@ -175,7 +186,7 @@ export class ACPReverseRpcDispatcher {
       this.reportProtocolError(JSONRPC_INVALID_REQUEST, "JSON-RPC batch requests are not supported by ACP");
       return;
     }
-    if (!rpcObject(parsed)) {
+    if (!isPlainObject(parsed)) {
       this.reportProtocolError(JSONRPC_INVALID_REQUEST, "Invalid Request");
       return;
     }
@@ -211,15 +222,7 @@ export class ACPReverseRpcDispatcher {
       if (gen !== this.generation || this.host.isClosed()) {
         return;
       }
-      const pending = this.host.takePending(key);
-      if (!pending) {
-        return;
-      }
-      if ("error" in frame && frame.error !== null && frame.error !== undefined) {
-        pending.reject(extractRpcError(frame.error));
-      } else {
-        pending.resolve(frame.result);
-      }
+      settlePendingFrame(this.host.takePending(key), frame);
     };
 
     if (this.pendingSlots === 0) {
@@ -251,7 +254,7 @@ export class ACPReverseRpcDispatcher {
     let params: Record<string, unknown>;
     if (rawParams === undefined || rawParams === null) {
       params = {};
-    } else if (rpcObject(rawParams)) {
+    } else if (isPlainObject(rawParams)) {
       params = rawParams;
     } else {
       this.reportProtocolError(JSONRPC_INVALID_PARAMS, "Invalid params: expected JSON object", replyId);
@@ -297,33 +300,33 @@ export class ACPReverseRpcDispatcher {
     this.queueOrderedNotification(sessionId, update);
   }
 
-  private trackActiveNotification(pending: Promise<void>): void {
-    const gen = this.generation;
-    this.pendingSlots += 1;
-    const slot = this.waitBounded(pending, () => {
+  private finishNotification(gen: number): void {
+    if (gen === this.generation) {
+      this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
+    }
+  }
+
+  private waitForNotificationTimeout(gen: number, pending: Promise<void>): Promise<void> {
+    return this.waitBounded(pending, () => {
       if (gen === this.generation && !this.host.isClosed()) {
         this.host.onProtocolError?.(
           new ACPClientError("ACP session/update handler timed out", { code: JSONRPC_INTERNAL_ERROR }),
         );
       }
-    }).finally(() => {
+    });
+  }
+
+  private trackActiveNotification(pending: Promise<void>): void {
+    const gen = this.generation;
+    this.pendingSlots += 1;
+    const slot = this.waitForNotificationTimeout(gen, pending).finally(() => {
       if (gen === this.generation) {
         this.pendingSlots = Math.max(0, this.pendingSlots - 1);
       }
     });
     this.notificationChain = slot.catch(() => undefined);
-    void pending.then(
-      () => {
-        if (gen === this.generation) {
-          this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
-        }
-      },
-      () => {
-        if (gen === this.generation) {
-          this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
-        }
-      },
-    );
+    const done = () => this.finishNotification(gen);
+    void pending.then(done, done);
   }
 
   private queueOrderedNotification(sessionId: string, update: ACPSessionUpdate): void {
@@ -358,38 +361,18 @@ export class ACPReverseRpcDispatcher {
         pending = this.dispatchSessionUpdate(sessionId, update);
       } catch (error) {
         this.reportUpdateHandlerError(error);
-        if (gen === this.generation) {
-          this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
-        }
+        this.finishNotification(gen);
         finishSlot();
         return;
       }
       if (!pending) {
-        if (gen === this.generation) {
-          this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
-        }
+        this.finishNotification(gen);
         finishSlot();
         return;
       }
-      void this.waitBounded(pending, () => {
-        if (gen === this.generation && !this.host.isClosed()) {
-          this.host.onProtocolError?.(
-            new ACPClientError("ACP session/update handler timed out", { code: JSONRPC_INTERNAL_ERROR }),
-          );
-        }
-      }).then(finishSlot, finishSlot);
-      void pending.then(
-        () => {
-          if (gen === this.generation) {
-            this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
-          }
-        },
-        () => {
-          if (gen === this.generation) {
-            this.unfinishedNotifications = Math.max(0, this.unfinishedNotifications - 1);
-          }
-        },
-      );
+      void this.waitForNotificationTimeout(gen, pending).then(finishSlot, finishSlot);
+      const done = () => this.finishNotification(gen);
+      void pending.then(done, done);
     };
     void prev.then(runQueued, runQueued);
   }
@@ -428,11 +411,23 @@ export class ACPReverseRpcDispatcher {
   }
 
   private reportUpdateHandlerError(error: unknown): void {
-    const failure =
-      error instanceof ACPClientError
-        ? error
-        : new ACPClientError(error instanceof Error ? error.message : String(error), { code: JSONRPC_INTERNAL_ERROR });
-    this.host.onProtocolError?.(failure);
+    this.host.onProtocolError?.(toAcpError(error, JSONRPC_INTERNAL_ERROR));
+  }
+
+  private missingMethod(id: RequestId, method: string): void {
+    this.host.sendErrorReply(id, JSONRPC_METHOD_NOT_FOUND, `Unsupported client RPC method: ${method}`);
+  }
+
+  private invalidParams(id: RequestId, message: string): void {
+    this.host.sendErrorReply(id, JSONRPC_INVALID_PARAMS, message);
+  }
+
+  private checkOptionalInt(id: RequestId, method: string, name: string, value: unknown): boolean {
+    if (value !== undefined && value !== null && (typeof value !== "number" || !Number.isInteger(value))) {
+      this.invalidParams(id, `Invalid ${method} params: ${name} must be an integer`);
+      return false;
+    }
+    return true;
   }
 
   private async handleServerRequest(id: RequestId, method: string, params: Record<string, unknown>): Promise<void> {
@@ -456,14 +451,14 @@ export class ACPReverseRpcDispatcher {
         await this.handleTerminalCommand(id, method, params);
         return;
       default:
-        this.host.sendErrorReply(id, JSONRPC_METHOD_NOT_FOUND, `Unsupported client RPC method: ${method}`);
+        this.missingMethod(id, method);
     }
   }
 
   private async handlePermissionRequest(id: RequestId, params: Record<string, unknown>): Promise<void> {
     const request = parsePermissionRequest(params);
     if (!request) {
-      this.host.sendErrorReply(id, JSONRPC_INVALID_PARAMS, "Invalid session/request_permission params");
+      this.invalidParams(id, "Invalid session/request_permission params");
       return;
     }
 
@@ -490,9 +485,8 @@ export class ACPReverseRpcDispatcher {
       const result = await execute();
       this.host.sendSuccessReply(id, result);
     } catch (error) {
-      const code = error instanceof ACPClientError && error.code !== undefined ? error.code : JSONRPC_INTERNAL_ERROR;
-      const message = error instanceof Error ? error.message : String(error);
-      this.host.sendErrorReply(id, code, message, error instanceof ACPClientError ? error.data : undefined);
+      const acpError = toAcpError(error, JSONRPC_INTERNAL_ERROR);
+      this.host.sendErrorReply(id, acpError.code ?? JSONRPC_INTERNAL_ERROR, acpError.message, acpError.data);
     }
   }
 
@@ -500,68 +494,44 @@ export class ACPReverseRpcDispatcher {
     const handler = this.host.getFilesystemHandler();
     const readTextFile = handler?.readTextFile;
     if (!handler || typeof readTextFile !== "function") {
-      this.host.sendErrorReply(id, JSONRPC_METHOD_NOT_FOUND, "Unsupported client RPC method: fs/read_text_file");
+      this.missingMethod(id, "fs/read_text_file");
       return;
     }
     if (typeof params.path !== "string" || params.path.length === 0) {
-      this.host.sendErrorReply(
-        id,
-        JSONRPC_INVALID_PARAMS,
-        "Invalid fs/read_text_file params: path must be a non-empty string",
-      );
+      this.invalidParams(id, "Invalid fs/read_text_file params: path must be a non-empty string");
       return;
     }
     if (
-      params.line !== undefined &&
-      params.line !== null &&
-      (typeof params.line !== "number" || !Number.isInteger(params.line))
+      !this.checkOptionalInt(id, "fs/read_text_file", "line", params.line) ||
+      !this.checkOptionalInt(id, "fs/read_text_file", "limit", params.limit)
     ) {
-      this.host.sendErrorReply(id, JSONRPC_INVALID_PARAMS, "Invalid fs/read_text_file params: line must be an integer");
-      return;
-    }
-    if (
-      params.limit !== undefined &&
-      params.limit !== null &&
-      (typeof params.limit !== "number" || !Number.isInteger(params.limit))
-    ) {
-      this.host.sendErrorReply(
-        id,
-        JSONRPC_INVALID_PARAMS,
-        "Invalid fs/read_text_file params: limit must be an integer",
-      );
       return;
     }
     const readParams: ACPReadTextFileParams = {
       sessionId: typeof params.sessionId === "string" ? params.sessionId : "",
       path: params.path,
     };
-    if (typeof params.line === "number") {
-      readParams.line = params.line;
-    }
-    if (typeof params.limit === "number") {
-      readParams.limit = params.limit;
-    }
+    if (typeof params.line === "number") readParams.line = params.line;
+    if (typeof params.limit === "number") readParams.limit = params.limit;
     await this.runClientRpc(id, async () => {
       const outcome = await readTextFile.call(handler, readParams);
-      const content = typeof outcome === "string" ? outcome : outcome.content;
-      return { content };
+      return { content: typeof outcome === "string" ? outcome : outcome.content };
     });
   }
 
   private async handleWriteTextFile(id: RequestId, params: Record<string, unknown>): Promise<void> {
     const handler = this.host.getFilesystemHandler();
-    if (!handler || typeof handler.writeTextFile !== "function") {
-      this.host.sendErrorReply(id, JSONRPC_METHOD_NOT_FOUND, "Unsupported client RPC method: fs/write_text_file");
+    const writeTextFile = handler?.writeTextFile;
+    if (!handler || typeof writeTextFile !== "function") {
+      this.missingMethod(id, "fs/write_text_file");
       return;
     }
     if (typeof params.path !== "string" || params.path.length === 0 || typeof params.content !== "string") {
-      this.host.sendErrorReply(id, JSONRPC_INVALID_PARAMS, "Invalid fs/write_text_file params");
+      this.invalidParams(id, "Invalid fs/write_text_file params");
       return;
     }
-    const writeTextFile = handler.writeTextFile;
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
-    const path = params.path;
-    const content = params.content;
+    const { path, content } = params;
     await this.runClientRpc(id, async () => {
       await writeTextFile.call(handler, { sessionId, path, content });
       return {};
@@ -571,35 +541,27 @@ export class ACPReverseRpcDispatcher {
   private async handleTerminalCreate(id: RequestId, params: Record<string, unknown>): Promise<void> {
     const handler = this.host.getTerminalHandler();
     if (!handler || typeof handler.create !== "function") {
-      this.host.sendErrorReply(id, JSONRPC_METHOD_NOT_FOUND, "Unsupported client RPC method: terminal/create");
+      this.missingMethod(id, "terminal/create");
       return;
     }
     if (typeof params.command !== "string" || params.command.length === 0) {
-      this.host.sendErrorReply(
-        id,
-        JSONRPC_INVALID_PARAMS,
-        "Invalid terminal/create params: command must be a non-empty string",
-      );
+      this.invalidParams(id, "Invalid terminal/create params: command must be a non-empty string");
       return;
     }
     if (params.args !== undefined && params.args !== null && !Array.isArray(params.args)) {
-      this.host.sendErrorReply(id, JSONRPC_INVALID_PARAMS, "Invalid terminal/create params: args must be an array");
+      this.invalidParams(id, "Invalid terminal/create params: args must be an array");
       return;
     }
     const createParams: ACPTerminalCreateParams = {
       sessionId: typeof params.sessionId === "string" ? params.sessionId : "",
       command: params.command,
     };
-    if (Array.isArray(params.args)) {
-      createParams.args = params.args.map((entry) => String(entry));
-    }
-    if (typeof params.cwd === "string") {
-      createParams.cwd = params.cwd;
-    }
+    if (Array.isArray(params.args)) createParams.args = params.args.map((entry) => String(entry));
+    if (typeof params.cwd === "string") createParams.cwd = params.cwd;
     if (Array.isArray(params.env)) {
       createParams.env = params.env.filter(
         (entry): entry is { name: string; value: string } =>
-          rpcObject(entry) && typeof entry.name === "string" && typeof entry.value === "string",
+          isPlainObject(entry) && typeof entry.name === "string" && typeof entry.value === "string",
       );
     }
     if (typeof params.outputByteLimit === "number" && Number.isInteger(params.outputByteLimit)) {
@@ -608,28 +570,25 @@ export class ACPReverseRpcDispatcher {
     const create = handler.create;
     await this.runClientRpc(id, async () => {
       const created = await create.call(handler, createParams);
-      const terminalId = typeof created === "string" ? created : created.terminalId;
-      return { terminalId };
+      return { terminalId: typeof created === "string" ? created : created.terminalId };
     });
   }
 
   private async handleTerminalCommand(
     id: RequestId,
-    method: "terminal/output" | "terminal/wait_for_exit" | "terminal/kill" | "terminal/release",
+    method: TerminalCommandMethod,
     params: Record<string, unknown>,
   ): Promise<void> {
     const handler = this.host.getTerminalHandler();
-    const invoke = this.resolveTerminalInvoker(handler, method);
-    if (!invoke) {
-      this.host.sendErrorReply(id, JSONRPC_METHOD_NOT_FOUND, `Unsupported client RPC method: ${method}`);
+    const fn = handler?.[TERMINAL_METHOD_KEYS[method]] as
+      | ((callParams: { sessionId: string; terminalId: string }) => unknown)
+      | undefined;
+    if (!handler || typeof fn !== "function") {
+      this.missingMethod(id, method);
       return;
     }
     if (typeof params.terminalId !== "string" || params.terminalId.length === 0) {
-      this.host.sendErrorReply(
-        id,
-        JSONRPC_INVALID_PARAMS,
-        `Invalid ${method} params: terminalId must be a non-empty string`,
-      );
+      this.invalidParams(id, `Invalid ${method} params: terminalId must be a non-empty string`);
       return;
     }
     const callParams = {
@@ -637,35 +596,8 @@ export class ACPReverseRpcDispatcher {
       terminalId: params.terminalId,
     };
     await this.runClientRpc(id, async () => {
-      const outcome = await invoke(callParams);
+      const outcome = await fn.call(handler, callParams);
       return outcome === undefined ? {} : outcome;
     });
-  }
-
-  private resolveTerminalInvoker(
-    handler: ACPTerminalHandler | undefined,
-    method: "terminal/output" | "terminal/wait_for_exit" | "terminal/kill" | "terminal/release",
-  ): ((callParams: { sessionId: string; terminalId: string }) => unknown) | null {
-    if (!handler) {
-      return null;
-    }
-    switch (method) {
-      case "terminal/output": {
-        const fn = handler.output;
-        return typeof fn === "function" ? (callParams) => fn.call(handler, callParams) : null;
-      }
-      case "terminal/wait_for_exit": {
-        const fn = handler.waitForExit;
-        return typeof fn === "function" ? (callParams) => fn.call(handler, callParams) : null;
-      }
-      case "terminal/kill": {
-        const fn = handler.kill;
-        return typeof fn === "function" ? (callParams) => fn.call(handler, callParams) : null;
-      }
-      case "terminal/release": {
-        const fn = handler.release;
-        return typeof fn === "function" ? (callParams) => fn.call(handler, callParams) : null;
-      }
-    }
   }
 }

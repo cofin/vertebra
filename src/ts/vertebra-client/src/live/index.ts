@@ -1,6 +1,7 @@
 import type { HttpClient } from "../client/client";
 import { ClientError, TimeoutError } from "../client/errors";
 import { abortReason } from "../internal/abort";
+import { isPlainObject } from "../internal/http";
 import { type WebSocketBinaryFrame, WebSocketClient, type WebSocketClientOptions } from "../websocket";
 
 export const StateOpcode = {
@@ -738,7 +739,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     next: Record<string, unknown> | null,
   ): { accepted: boolean; next: Record<string, unknown> | null } {
     const { timestampNs, value } = delta;
-    if (timestampNs === undefined || !isFieldRecord(value)) {
+    if (timestampNs === undefined || !isPlainObject(value)) {
       return { accepted: false, next };
     }
     const keys = Object.keys(value);
@@ -776,7 +777,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     next: Record<string, unknown> | null,
   ): { accepted: boolean; next: Record<string, unknown> | null } {
     const { timestampNs, value } = delta;
-    if (timestampNs === undefined || !isFieldRecord(value)) {
+    if (timestampNs === undefined || !isPlainObject(value)) {
       return { accepted: false, next };
     }
     const keys = Object.keys(value);
@@ -817,7 +818,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     delta: StateDeltaMessage,
     replace: boolean,
   ): { accepted: boolean; changed: boolean } {
-    if (delta.stateId !== this.stateId || !isFieldRecord(delta.value)) {
+    if (delta.stateId !== this.stateId || !isPlainObject(delta.value)) {
       return { accepted: false, changed: false };
     }
     if (replace && this.transport !== null && this.syncMark === null) {
@@ -888,7 +889,7 @@ function extractActionError(value: unknown): unknown {
   if (value instanceof Error) {
     return value;
   }
-  if (!isFieldRecord(value)) {
+  if (!isPlainObject(value)) {
     return undefined;
   }
   const errorValue = value.error;
@@ -900,7 +901,7 @@ function extractActionError(value: unknown): unknown {
     if (typeof errorValue === "string") {
       return new ClientError(errorValue, status);
     }
-    if (isFieldRecord(errorValue) && typeof errorValue.message === "string") {
+    if (isPlainObject(errorValue) && typeof errorValue.message === "string") {
       const nestedStatus = typeof errorValue.status === "number" ? errorValue.status : status;
       return new ClientError(errorValue.message, nestedStatus);
     }
@@ -967,10 +968,6 @@ function overlayKeptFields(
     else delete cloned[key];
   }
   return cloned;
-}
-
-function isFieldRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function validateTicketPath(path: string, origin: string): void {

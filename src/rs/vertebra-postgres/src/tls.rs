@@ -9,9 +9,6 @@ use vertebra_db::connection::{ConnectOptions, EndpointTarget, TlsMode, Transport
 use crate::config::{ChannelBindingPolicy, PostgresConfig};
 use crate::errors::PostgresError;
 
-/// PostgreSQL `SSLRequest` protocol code (`80877103`, `0x04d2_162f`).
-pub const SSL_REQUEST_CODE: i32 = 80_877_103;
-
 /// Canonical 8-byte PostgreSQL `SSLRequest` packet (`[0, 0, 0, 8, 4, 210, 22, 47]`).
 pub const SSL_REQUEST_FRAME: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
 

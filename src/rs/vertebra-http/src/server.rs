@@ -491,12 +491,6 @@ impl ServerState {
         self
     }
 
-    /// Install an explicit [`JwksVerifier`] for inbound Bearer token verification.
-    pub fn with_jwks(mut self, jwks: Arc<JwksVerifier>) -> Self {
-        self.jwks = Some(jwks);
-        self
-    }
-
     /// Configure allowed `Origin` values for `/__vertebra/ws/{topic}`.
     pub fn with_ws_allowed_origins(mut self, origins: Vec<String>) -> Self {
         self.ws_allowed_origins = origins;

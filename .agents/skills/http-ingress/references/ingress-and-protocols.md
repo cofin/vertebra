@@ -11,8 +11,8 @@
   - Frame format: 1-byte compression flag (`0` or `1`) + 4-byte big-endian message length.
   - Emit HTTP/2 trailing headers (`grpc-status`, `grpc-message`) using standard status codes (`0` OK, `8` RESOURCE_EXHAUSTED, `12` UNIMPLEMENTED, `13` INTERNAL).
 
-## Realtime Pub/Sub & MCP Bridge (`ws_mount.rs`, `sse.rs`, `pubsub.rs`, `mcp_bridge.rs`)
+## Realtime Pub/Sub & MCP Bridge (`ws_mount.rs`, `sse.rs`, `pubsub.rs`, `response/encode.rs`)
 
 - **WebSockets (`ws_mount.rs`)**: Enforce `max_frame_size` and `max_message_size`, respond to ping frames, and clean up topic subscriptions in `Drop`/disconnect paths.
 - **SSE & PubSub (`sse.rs`, `pubsub.rs`)**: Emit `id:`, `event:`, `data:`, and `retry:` fields with `\n\n` framing, bounded per-subscriber buffers, and periodic keep-alive comments (`: keepalive\n\n`).
-- **MCP Bridge (`mcp_bridge.rs`)**: Extract JSON-RPC 2.0 `method` and `params.name` observability headers (`extract_mcp_observability_headers`) on `/mcp` requests while Python `vertebra.agent.mcp` and `discovery.rs` serve discovery and stdio/SSE transports.
+- **MCP Bridge (`response/encode.rs`)**: Extract JSON-RPC 2.0 `method` and `params.name` observability headers (`extract_mcp_observability_headers`) on `/mcp` requests while Python `vertebra.agent.mcp` and `discovery.rs` serve discovery and stdio/SSE transports.

@@ -114,7 +114,7 @@ async fn spawn_test_server_with(bp: Option<BackpressureConfig>) -> TestServer {
                     .collect();
 
                 if let Some(bridge) = BatchBridge::get() {
-                    let _ = bridge.submit_responses_async(responses).await;
+                    let _ = bridge.submit_responses(responses);
                 }
             }
         }
@@ -475,7 +475,7 @@ async fn test_server_executes_rust_cors_compression_and_static_mounts() {
                     })
                     .collect();
                 if let Some(bridge) = BatchBridge::get() {
-                    let _ = bridge.submit_responses_async(responses).await;
+                    let _ = bridge.submit_responses(responses);
                 }
             }
         }
@@ -711,7 +711,7 @@ async fn test_server_enforces_payload_limits_profile_discovery_and_access_log() 
                     })
                     .collect();
                 if let Some(bridge) = BatchBridge::get() {
-                    let _ = bridge.submit_responses_async(responses).await;
+                    let _ = bridge.submit_responses(responses);
                 }
             }
         }
@@ -1646,7 +1646,7 @@ async fn test_server_enforces_multipart_limits_and_boundary_before_worker_dispat
                     .collect();
 
                 if let Some(bridge) = BatchBridge::get() {
-                    let _ = bridge.submit_responses_async(responses).await;
+                    let _ = bridge.submit_responses(responses);
                 }
             }
         }
@@ -2047,7 +2047,7 @@ async fn test_withdrawn_discovery_dispatches_to_discovery_handler_id() {
                     .collect();
 
                 if let Some(bridge) = BatchBridge::get() {
-                    let _ = bridge.submit_responses_async(responses).await;
+                    let _ = bridge.submit_responses(responses);
                 }
             }
         }

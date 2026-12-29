@@ -626,13 +626,6 @@ impl<T> AsyncCompletionQueue<T> {
         self.notifier.as_ref()
     }
 
-    /// Clear any pending readiness state on the underlying [`Notifier`].
-    pub fn clear_notifier(&self) {
-        if let Some(ref notifier) = self.notifier {
-            let _ = notifier.clear();
-        }
-    }
-
     /// Push a completed item onto the queue.
     ///
     /// Returns `true` if this push transitioned `wake_armed` from `false` to `true`

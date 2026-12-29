@@ -88,8 +88,8 @@ sources:
     resource: repo:src/rs/vertebra-http/src/server.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/server.rs)"
   - id: src-vertebra-http-src-routing-rs
-    resource: repo:src/rs/vertebra-http/src/routing.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/routing.rs)"
+    resource: repo:src/rs/vertebra-core/src/router.rs
+    title: "Rust implementation module (src/rs/vertebra-core/src/router.rs)"
   - id: src-vertebra-http-src-dispatcher-shm-rs
     resource: repo:src/rs/vertebra-http/src/dispatcher/shm.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm.rs)"
@@ -158,7 +158,7 @@ Provenance sources: [^src-vertebra-http-src-dispatcher-shm-rs].
 [^src-vertebra-core-src-router-rs]: `src/rs/vertebra-core/src/router.rs` — Rust implementation module (src/rs/vertebra-core/src/router.rs).
 [^src-vertebra-http-src-backpressure-rs]: `src/rs/vertebra-http/src/backpressure.rs` — Rust implementation module (src/rs/vertebra-http/src/backpressure.rs).
 [^src-vertebra-http-src-server-rs]: `src/rs/vertebra-http/src/server.rs` — Rust implementation module (src/rs/vertebra-http/src/server.rs).
-[^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-http/src/routing.rs` — Rust implementation module (src/rs/vertebra-http/src/routing.rs).
+[^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-core/src/router.rs` — Re-exported as `vertebra_http::routing`.
 [^src-vertebra-http-src-dispatcher-shm-rs]: `src/rs/vertebra-http/src/dispatcher/shm.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm.rs).
 [^py-router]: `src/rs/vertebra-py/src/router.rs::PyRouter` — Python binding to the shared Rust router.
 [^handler-id]: `src/py/vertebra/server/routing/paths.py::make_handler_id` — FNV-1a handler identity.

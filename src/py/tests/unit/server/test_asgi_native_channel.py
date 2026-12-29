@@ -70,8 +70,10 @@ def test_sse_encoding() -> None:
         encode_sse_message(
             {"comment": "c\nd", "id": "i\0d\r", "event": "e\nv", "retry": 0, "data": "a\r\nb\rc\u2028d\n"}
         )
-        == b": c\r\n: d\r\nid: id\r\nevent: ev\r\nretry: 0\r\ndata: a\r\ndata: b\r\ndata: c\r\ndata: d\r\n\r\n"
+        == b": c\r\n: d\r\nid: id\r\nevent: ev\r\nretry: 0\r\ndata: a\r\ndata: b\r\ndata: c\xe2\x80\xa8d\r\ndata: \r\n\r\n"
     )
+    assert encode_sse_message({"event": "ping", "id": "1"}) == b"id: 1\r\nevent: ping\r\n\r\n"
+    assert encode_sse_message({"data": None, "event": "ping", "id": "1"}) == b"id: 1\r\nevent: ping\r\n\r\n"
 
 
 @pytest.mark.parametrize("inbound", [True, False])

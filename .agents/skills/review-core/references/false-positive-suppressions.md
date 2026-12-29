@@ -30,7 +30,7 @@ Consult this catalog before reporting any review finding. If a candidate finding
 
 ### FP-HTTP-04: Matchit route path syntax
 - **Applies to**: HTTP-10
-- **Scope**: src/rs/vertebra-http/src/routing.rs
+- **Scope**: src/rs/vertebra-core/src/router.rs
 - **Do not flag**: matchit 0.9 `{name}` and `{*rest}` parameter syntax in route definitions.
 - **Why**: Vertebra HTTP uses matchit 0.9 syntax paired with Python typed router normalization; see [ingress routing](../../../bundles/knowledge/architecture/http/ingress-and-routing.md).
 

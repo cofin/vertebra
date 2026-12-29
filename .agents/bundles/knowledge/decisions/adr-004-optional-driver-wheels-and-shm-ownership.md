@@ -58,7 +58,7 @@ sources:
 
 <!-- truth: start -->
 - Core install extras select 14 optional database and cache wheels. `vertebra-bundler` and `vertebra-storage` bring the companion count to 16 [^src-python-packaging][^extension-builds].
-- Every companion crate pins `vertebra-core==<version>` via `bumpversion`, sets `python-packages = []`, includes only its own relocated `_native.pyi` stub (`vertebra/build/_native.pyi`, `vertebra/storage/_native.pyi`, or `vertebra/db/adapters/<engine>/_native.pyi`), and excludes all `.py`, `.so`, `.pyd`, `.dylib`, `py.typed`, and sibling `.pyi` files.
+- Every companion crate pins `vertebra-core==<version>` via `tools/scripts/bump_version.py`, sets `python-packages = []`, includes only its own relocated `_native.pyi` stub (`vertebra/build/_native.pyi`, `vertebra/storage/_native.pyi`, or `vertebra/db/adapters/<engine>/_native.pyi`), and excludes all `.py`, `.so`, `.pyd`, `.dylib`, `py.typed`, and sibling `.pyi` files.
 - `vertebra._vertebra` owns canonical database exception classes and `ArrowCursor`; extension modules resolve those Python objects at runtime.
 - Cross-extension Arrow handoff uses a named `vertebra.ShmCapsule` with an atomic ownership context and producer-owned cleanup callbacks; each extension uses its own event-loop completion drainer attribute.
 <!-- truth: end -->

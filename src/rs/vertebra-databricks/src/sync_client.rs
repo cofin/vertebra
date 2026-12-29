@@ -11,8 +11,8 @@ use vertebra_db::py_async::{
 };
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::wire_encode::{
-    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_rows,
-    validate_json, write_json_cell,
+    RowWireEncoder, WireCell, WireCellSink, WireQuery, encode_wire_result, extract_raw_json_value,
+    write_json_cell,
 };
 
 use crate::client::{DatabricksClient, DatabricksClientConfig, WorkspaceTls};
@@ -294,19 +294,6 @@ struct DatabricksResultWireEncoder<'a> {
     result: &'a DatabricksQueryResult,
 }
 
-impl DatabricksResultWireEncoder<'_> {
-    fn encode_row_with<S: WireCellSink + ?Sized>(
-        &self,
-        row_idx: usize,
-        sink: &mut S,
-    ) -> Result<(), String> {
-        for (idx, cell) in self.result.rows[row_idx].iter().enumerate() {
-            emit_databricks_cell(cell, |wc| sink.write_cell(idx, wc))?;
-        }
-        Ok(())
-    }
-}
-
 impl RowWireEncoder for DatabricksResultWireEncoder<'_> {
     fn column_names(&self) -> &[String] {
         &self.result.columns
@@ -317,11 +304,10 @@ impl RowWireEncoder for DatabricksResultWireEncoder<'_> {
     }
 
     fn encode_row(&self, row_idx: usize, sink: &mut dyn WireCellSink) -> Result<(), String> {
-        self.encode_row_with(row_idx, sink)
-    }
-
-    fn encode_row_into<S: WireCellSink>(&self, row_idx: usize, sink: &mut S) -> Result<(), String> {
-        self.encode_row_with(row_idx, sink)
+        for (idx, cell) in self.result.rows[row_idx].iter().enumerate() {
+            emit_databricks_cell(cell, |wc| sink.write_cell(idx, wc))?;
+        }
+        Ok(())
     }
 }
 
@@ -344,27 +330,16 @@ fn emit_databricks_cell(
 fn extract_databricks_raw_json_value(
     result: &DatabricksQueryResult,
 ) -> Result<Option<Vec<u8>>, String> {
-    if result.rows.is_empty() {
-        return Ok(None);
-    }
-    if result.columns.len() != 1 || result.rows.len() > 1 {
-        return Err("Expected one column and at most one row for a JSON value".to_owned());
-    }
-    let Some(cell) = result.rows[0].first() else {
-        return Err("Expected one JSON column".to_owned());
-    };
-    let data = match cell {
-        DatabricksCellValue::Json(s) | DatabricksCellValue::String(s) => {
-            validate_json(s.as_bytes())?;
-            s.as_bytes().to_vec()
-        }
-        other => {
-            let mut out = Vec::new();
-            emit_databricks_cell(other, |c| write_json_cell(&mut out, c))?;
-            out
-        }
-    };
-    Ok(Some(data))
+    extract_raw_json_value(
+        result.columns.len(),
+        &result.rows,
+        |row| row.first(),
+        |cell| match cell {
+            DatabricksCellValue::Json(s) | DatabricksCellValue::String(s) => Some(s.as_str()),
+            _ => None,
+        },
+        |other, out| emit_databricks_cell(other, |c| write_json_cell(out, c)),
+    )
 }
 
 pub(crate) fn encode_databricks_wire(
@@ -380,21 +355,599 @@ pub(crate) fn encode_databricks_wire(
         result.rows.len() as u64
     };
     let encoder = DatabricksResultWireEncoder { result };
-    let (format, payload) = match query {
-        WireQuery::Rows(format) => (format, encode_rows(&encoder, format).map(Some)),
-        WireQuery::JsonValue => (
-            WireOutputFormat::JsonBytes,
-            extract_databricks_raw_json_value(result),
-        ),
-    };
-    WireResult {
-        payload,
-        format,
-        row_count,
-    }
+    encode_wire_result(&encoder, row_count, query, || {
+        extract_databricks_raw_json_value(result)
+    })
 }
 
+macro_rules! impl_databricks_client_pymethods {
+    (
+        $client:ident,
+        cursor = $cursor:ident,
+        any_ret = $any_ret:ty,
+        list_ret = $list_ret:ty,
+        unit_ret = $unit_ret:ty
+    ) => {
+        #[pymethods]
+        impl $client {
+            #[new]
+            #[pyo3(signature = (
+                host,
+                http_path="",
+                *,
+                token=None,
+                token_provider=None,
+                warehouse_id=None,
+                catalog=None,
+                schema=None,
+                protocol="auto",
+                wait_timeout_secs=30,
+                query_timeout_ms=None,
+                disposition="external_links",
+                ca_pem=None,
+                user_agent=None,
+                client_cert_pem=None,
+                client_key_pem=None,
+                tls_profile="compatible"
+            ))]
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "matches the documented Databricks client constructor in _native.pyi"
+            )]
+            fn new(
+                py: Python<'_>,
+                host: String,
+                http_path: &str,
+                token: Option<String>,
+                token_provider: Option<&Bound<'_, PyAny>>,
+                warehouse_id: Option<String>,
+                catalog: Option<String>,
+                schema: Option<String>,
+                protocol: &str,
+                wait_timeout_secs: u64,
+                query_timeout_ms: Option<u64>,
+                disposition: &str,
+                ca_pem: Option<&Bound<'_, PyAny>>,
+                user_agent: Option<String>,
+                client_cert_pem: Option<&Bound<'_, PyAny>>,
+                client_key_pem: Option<&Bound<'_, PyAny>>,
+                tls_profile: &str,
+            ) -> PyResult<Self> {
+                let inner = $crate::sync_client::build_client(
+                    py,
+                    $crate::sync_client::ClientArgs {
+                        host,
+                        http_path: http_path.to_string(),
+                        token,
+                        token_provider,
+                        warehouse_id,
+                        catalog,
+                        schema,
+                        protocol: protocol.to_string(),
+                        wait_timeout_secs,
+                        query_timeout_ms,
+                        disposition: disposition.to_string(),
+                        ca_pem,
+                        user_agent,
+                        client_cert_pem,
+                        client_key_pem,
+                        tls_profile: tls_profile.to_string(),
+                    },
+                )?;
+                Ok(Self { inner })
+            }
+
+            #[getter]
+            fn host(&self) -> &str {
+                self.inner.host()
+            }
+
+            #[getter]
+            fn http_path(&self) -> &str {
+                self.inner.http_path()
+            }
+
+            #[getter]
+            fn warehouse_id(&self) -> Option<&str> {
+                self.inner.warehouse_id()
+            }
+
+            #[getter]
+            fn protocol(&self) -> &'static str {
+                self.inner.protocol_name()
+            }
+
+            #[getter]
+            fn closed(&self) -> bool {
+                self.inner.is_closed()
+            }
+
+            #[pyo3(signature = (
+                sql,
+                *,
+                parameters_json=None,
+                catalog=None,
+                schema=None,
+                wait_timeout_secs=None,
+                query_timeout_ms=None,
+                disposition=None,
+                byte_limit=None,
+                row_limit=None
+            ))]
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "matches the documented Databricks client query signature in _native.pyi"
+            )]
+            fn query(
+                &self,
+                py: Python<'_>,
+                sql: String,
+                parameters_json: Option<&str>,
+                catalog: Option<String>,
+                schema: Option<String>,
+                wait_timeout_secs: Option<u64>,
+                query_timeout_ms: Option<u64>,
+                disposition: Option<&str>,
+                byte_limit: Option<u64>,
+                row_limit: Option<u64>,
+            ) -> PyResult<$any_ret> {
+                self.inner
+                    .ensure_open()
+                    .map_err(|e| $crate::errors::databricks_error_to_py(py, e))?;
+                let opts = $crate::sync_client::build_query_options(
+                    py,
+                    parameters_json,
+                    catalog,
+                    schema,
+                    wait_timeout_secs,
+                    query_timeout_ms,
+                    disposition,
+                    byte_limit,
+                    row_limit,
+                )?;
+                self.run_query(py, sql, opts)
+            }
+
+            #[pyo3(signature = (
+                sql,
+                *,
+                parameters_json=None,
+                catalog=None,
+                schema=None,
+                wait_timeout_secs=None,
+                query_timeout_ms=None,
+                disposition=None,
+                byte_limit=None,
+                row_limit=None
+            ))]
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "matches the documented Databricks client query_arrow signature in _native.pyi"
+            )]
+            fn query_arrow(
+                &self,
+                py: Python<'_>,
+                sql: String,
+                parameters_json: Option<&str>,
+                catalog: Option<String>,
+                schema: Option<String>,
+                wait_timeout_secs: Option<u64>,
+                query_timeout_ms: Option<u64>,
+                disposition: Option<&str>,
+                byte_limit: Option<u64>,
+                row_limit: Option<u64>,
+            ) -> PyResult<$any_ret> {
+                self.inner
+                    .ensure_open()
+                    .map_err(|e| $crate::errors::databricks_error_to_py(py, e))?;
+                let opts = $crate::sync_client::build_query_options(
+                    py,
+                    parameters_json,
+                    catalog,
+                    schema,
+                    wait_timeout_secs,
+                    query_timeout_ms,
+                    disposition,
+                    byte_limit,
+                    row_limit,
+                )?;
+                self.run_query_arrow(py, sql, opts)
+            }
+
+            #[pyo3(signature = (
+                sql,
+                *,
+                parameters_json=None,
+                catalog=None,
+                schema=None,
+                query_timeout_ms=None
+            ))]
+            fn fetch_rows(
+                &self,
+                py: Python<'_>,
+                sql: String,
+                parameters_json: Option<&str>,
+                catalog: Option<String>,
+                schema: Option<String>,
+                query_timeout_ms: Option<u64>,
+            ) -> PyResult<$list_ret> {
+                self.inner
+                    .ensure_open()
+                    .map_err(|e| $crate::errors::databricks_error_to_py(py, e))?;
+                let opts = $crate::sync_client::build_query_options(
+                    py,
+                    parameters_json,
+                    catalog,
+                    schema,
+                    None,
+                    query_timeout_ms,
+                    None,
+                    None,
+                    None,
+                )?;
+                self.run_fetch_rows(py, sql, opts)
+            }
+
+            #[pyo3(signature = (
+                sql,
+                *,
+                parameters_json=None,
+                catalog=None,
+                schema=None,
+                query_timeout_ms=None,
+                status=200
+            ))]
+            fn fetch_json_bytes(
+                &self,
+                py: Python<'_>,
+                sql: String,
+                parameters_json: Option<&str>,
+                catalog: Option<String>,
+                schema: Option<String>,
+                query_timeout_ms: Option<u64>,
+                status: i64,
+            ) -> PyResult<$any_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    parameters_json,
+                    catalog,
+                    schema,
+                    query_timeout_ms,
+                    status,
+                    vertebra_db::wire_encode::WireQuery::Rows(
+                        vertebra_db::wire_encode::WireOutputFormat::JsonBytes,
+                    ),
+                )
+            }
+
+            #[pyo3(signature = (
+                sql,
+                *,
+                parameters_json=None,
+                catalog=None,
+                schema=None,
+                query_timeout_ms=None,
+                status=200
+            ))]
+            fn fetch_msgpack_bytes(
+                &self,
+                py: Python<'_>,
+                sql: String,
+                parameters_json: Option<&str>,
+                catalog: Option<String>,
+                schema: Option<String>,
+                query_timeout_ms: Option<u64>,
+                status: i64,
+            ) -> PyResult<$any_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    parameters_json,
+                    catalog,
+                    schema,
+                    query_timeout_ms,
+                    status,
+                    vertebra_db::wire_encode::WireQuery::Rows(
+                        vertebra_db::wire_encode::WireOutputFormat::MsgPackBytes,
+                    ),
+                )
+            }
+
+            #[pyo3(signature = (
+                sql,
+                *,
+                parameters_json=None,
+                catalog=None,
+                schema=None,
+                query_timeout_ms=None,
+                status=200
+            ))]
+            fn fetch_raw_json_value(
+                &self,
+                py: Python<'_>,
+                sql: String,
+                parameters_json: Option<&str>,
+                catalog: Option<String>,
+                schema: Option<String>,
+                query_timeout_ms: Option<u64>,
+                status: i64,
+            ) -> PyResult<$any_ret> {
+                self.fetch_wire(
+                    py,
+                    sql,
+                    parameters_json,
+                    catalog,
+                    schema,
+                    query_timeout_ms,
+                    status,
+                    vertebra_db::wire_encode::WireQuery::JsonValue,
+                )
+            }
+
+            #[pyo3(signature = (
+                sql,
+                *,
+                parameters_json=None,
+                catalog=None,
+                schema=None,
+                query_timeout_ms=None
+            ))]
+            fn fetch_dicts(
+                &self,
+                py: Python<'_>,
+                sql: String,
+                parameters_json: Option<&str>,
+                catalog: Option<String>,
+                schema: Option<String>,
+                query_timeout_ms: Option<u64>,
+            ) -> PyResult<$list_ret> {
+                self.inner
+                    .ensure_open()
+                    .map_err(|e| $crate::errors::databricks_error_to_py(py, e))?;
+                let opts = $crate::sync_client::build_query_options(
+                    py,
+                    parameters_json,
+                    catalog,
+                    schema,
+                    None,
+                    query_timeout_ms,
+                    None,
+                    None,
+                    None,
+                )?;
+                self.run_fetch_dicts(py, sql, opts)
+            }
+
+            #[pyo3(signature = (
+                sql,
+                *,
+                parameters_json=None,
+                catalog=None,
+                schema=None,
+                query_timeout_ms=None
+            ))]
+            fn fetch_value(
+                &self,
+                py: Python<'_>,
+                sql: String,
+                parameters_json: Option<&str>,
+                catalog: Option<String>,
+                schema: Option<String>,
+                query_timeout_ms: Option<u64>,
+            ) -> PyResult<$any_ret> {
+                self.inner
+                    .ensure_open()
+                    .map_err(|e| $crate::errors::databricks_error_to_py(py, e))?;
+                let opts = $crate::sync_client::build_query_options(
+                    py,
+                    parameters_json,
+                    catalog,
+                    schema,
+                    None,
+                    query_timeout_ms,
+                    None,
+                    None,
+                    None,
+                )?;
+                self.run_fetch_value(py, sql, opts)
+            }
+
+            #[pyo3(signature = (
+                sql,
+                *,
+                parameters_json=None,
+                catalog=None,
+                schema=None,
+                query_timeout_ms=None
+            ))]
+            fn execute_dml(
+                &self,
+                py: Python<'_>,
+                sql: String,
+                parameters_json: Option<&str>,
+                catalog: Option<String>,
+                schema: Option<String>,
+                query_timeout_ms: Option<u64>,
+            ) -> PyResult<$any_ret> {
+                self.inner
+                    .ensure_open()
+                    .map_err(|e| $crate::errors::databricks_error_to_py(py, e))?;
+                let opts = $crate::sync_client::build_query_options(
+                    py,
+                    parameters_json,
+                    catalog,
+                    schema,
+                    None,
+                    query_timeout_ms,
+                    None,
+                    None,
+                    None,
+                )?;
+                self.run_execute_dml(py, sql, opts)
+            }
+
+            #[pyo3(signature = (statement_id=None))]
+            fn cancel(&self, py: Python<'_>, statement_id: Option<String>) -> PyResult<$unit_ret> {
+                self.run_cancel(py, statement_id)
+            }
+
+            fn attach_lease(&self, py: Python<'_>, release: &Bound<'_, PyAny>) -> PyResult<()> {
+                $crate::sync_client::attach_client_lease(py, &self.inner, release)
+            }
+
+            fn close(&self, py: Python<'_>) -> PyResult<$unit_ret> {
+                self.run_close(py)
+            }
+
+            #[pyo3(signature = (
+                *,
+                catalog=None,
+                schema=None,
+                wait_timeout_secs=None,
+                query_timeout_ms=None,
+                disposition=None,
+                param_encoder=None,
+                lazy_begin=false
+            ))]
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "matches the documented Databricks client cursor signature in _native.pyi"
+            )]
+            fn cursor(
+                &self,
+                py: Python<'_>,
+                catalog: Option<String>,
+                schema: Option<String>,
+                wait_timeout_secs: Option<u64>,
+                query_timeout_ms: Option<u64>,
+                disposition: Option<&str>,
+                param_encoder: Option<&Bound<'_, PyAny>>,
+                lazy_begin: bool,
+            ) -> PyResult<$cursor> {
+                let _ = lazy_begin;
+                self.inner
+                    .ensure_open()
+                    .map_err(|e| $crate::errors::databricks_error_to_py(py, e))?;
+                let (opts, encoder) = $crate::sync_client::build_cursor_options(
+                    py,
+                    catalog,
+                    schema,
+                    wait_timeout_secs,
+                    query_timeout_ms,
+                    disposition,
+                    param_encoder,
+                )?;
+                Ok($cursor::new(Arc::clone(&self.inner), opts, encoder))
+            }
+        }
+    };
+}
+
+pub(crate) use impl_databricks_client_pymethods;
+
 impl SyncDatabricksClient {
+    fn run_statement<R>(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        opts: DatabricksQueryOptions,
+        map_ok: impl FnOnce(Python<'_>, &DatabricksQueryResult) -> PyResult<R>,
+    ) -> PyResult<R> {
+        let client = Arc::clone(&self.inner);
+        let result = run_sync_with_completion_queue(py, async move {
+            client.execute_statement(&sql, &opts).await
+        })
+        .map_err(|e| databricks_error_to_py(py, e))?;
+        map_ok(py, &result)
+    }
+
+    fn run_query(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        opts: DatabricksQueryOptions,
+    ) -> PyResult<Py<PyAny>> {
+        self.run_statement(py, sql, opts, query_result_to_py)
+    }
+
+    fn run_query_arrow(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        opts: DatabricksQueryOptions,
+    ) -> PyResult<Py<PyAny>> {
+        let client = Arc::clone(&self.inner);
+        let outcome = run_sync_with_completion_queue(py, async move {
+            client.execute_arrow_shm(&sql, &opts).await
+        })
+        .map_err(|e| databricks_error_to_py(py, e))?;
+        construct_py_arrow_cursor(
+            py,
+            &outcome.shm_name,
+            outcome.byte_len,
+            outcome.row_count,
+            outcome.region,
+        )
+    }
+
+    fn run_fetch_rows(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        opts: DatabricksQueryOptions,
+    ) -> PyResult<Py<PyList>> {
+        self.run_statement(py, sql, opts, |py, result| {
+            let tuples = rows_to_tuples(py, result)?;
+            Ok(PyList::new(py, tuples)?.unbind())
+        })
+    }
+
+    fn run_fetch_dicts(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        opts: DatabricksQueryOptions,
+    ) -> PyResult<Py<PyList>> {
+        self.run_statement(py, sql, opts, |py, result| {
+            let dicts = rows_to_dicts(py, result)?;
+            Ok(PyList::new(py, dicts)?.unbind())
+        })
+    }
+
+    fn run_fetch_value(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        opts: DatabricksQueryOptions,
+    ) -> PyResult<Py<PyAny>> {
+        self.run_statement(py, sql, opts, extract_first_value)
+    }
+
+    fn run_execute_dml(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        opts: DatabricksQueryOptions,
+    ) -> PyResult<Py<PyAny>> {
+        self.run_statement(py, sql, opts, extract_dml_outcome)
+    }
+
+    fn run_cancel(&self, py: Python<'_>, statement_id: Option<String>) -> PyResult<()> {
+        let client = Arc::clone(&self.inner);
+        run_sync_with_completion_queue(py, async move {
+            client.cancel_active(statement_id.as_deref()).await
+        })
+        .map_err(|e| databricks_error_to_py(py, e))
+    }
+
+    fn run_close(&self, py: Python<'_>) -> PyResult<()> {
+        let client = Arc::clone(&self.inner);
+        let res = run_sync_with_completion_queue(py, async move { client.close_async().await });
+        self.inner.release_lease(py);
+        res.map_err(|e| databricks_error_to_py(py, e))
+    }
+
     fn fetch_wire(
         &self,
         py: Python<'_>,
@@ -431,524 +984,13 @@ impl SyncDatabricksClient {
     }
 }
 
-#[pymethods]
-impl SyncDatabricksClient {
-    #[new]
-    #[pyo3(signature = (
-        host,
-        http_path="",
-        *,
-        token=None,
-        token_provider=None,
-        warehouse_id=None,
-        catalog=None,
-        schema=None,
-        protocol="auto",
-        wait_timeout_secs=30,
-        query_timeout_ms=None,
-        disposition="external_links",
-        ca_pem=None,
-        user_agent=None,
-        client_cert_pem=None,
-        client_key_pem=None,
-        tls_profile="compatible"
-    ))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "matches the documented SyncDatabricksClient constructor in _databricks.pyi"
-    )]
-    fn new(
-        py: Python<'_>,
-        host: String,
-        http_path: &str,
-        token: Option<String>,
-        token_provider: Option<&Bound<'_, PyAny>>,
-        warehouse_id: Option<String>,
-        catalog: Option<String>,
-        schema: Option<String>,
-        protocol: &str,
-        wait_timeout_secs: u64,
-        query_timeout_ms: Option<u64>,
-        disposition: &str,
-        ca_pem: Option<&Bound<'_, PyAny>>,
-        user_agent: Option<String>,
-        client_cert_pem: Option<&Bound<'_, PyAny>>,
-        client_key_pem: Option<&Bound<'_, PyAny>>,
-        tls_profile: &str,
-    ) -> PyResult<Self> {
-        let inner = build_client(
-            py,
-            ClientArgs {
-                host,
-                http_path: http_path.to_string(),
-                token,
-                token_provider,
-                warehouse_id,
-                catalog,
-                schema,
-                protocol: protocol.to_string(),
-                wait_timeout_secs,
-                query_timeout_ms,
-                disposition: disposition.to_string(),
-                ca_pem,
-                user_agent,
-                client_cert_pem,
-                client_key_pem,
-                tls_profile: tls_profile.to_string(),
-            },
-        )?;
-        Ok(Self { inner })
-    }
-
-    #[getter]
-    fn host(&self) -> &str {
-        self.inner.host()
-    }
-
-    #[getter]
-    fn http_path(&self) -> &str {
-        self.inner.http_path()
-    }
-
-    #[getter]
-    fn warehouse_id(&self) -> Option<&str> {
-        self.inner.warehouse_id()
-    }
-
-    #[getter]
-    fn protocol(&self) -> &'static str {
-        self.inner.protocol_name()
-    }
-
-    #[getter]
-    fn closed(&self) -> bool {
-        self.inner.is_closed()
-    }
-
-    #[pyo3(signature = (
-        sql,
-        *,
-        parameters_json=None,
-        catalog=None,
-        schema=None,
-        wait_timeout_secs=None,
-        query_timeout_ms=None,
-        disposition=None,
-        byte_limit=None,
-        row_limit=None
-    ))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "matches the documented SyncDatabricksClient.query signature in _databricks.pyi"
-    )]
-    fn query(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        parameters_json: Option<&str>,
-        catalog: Option<String>,
-        schema: Option<String>,
-        wait_timeout_secs: Option<u64>,
-        query_timeout_ms: Option<u64>,
-        disposition: Option<&str>,
-        byte_limit: Option<u64>,
-        row_limit: Option<u64>,
-    ) -> PyResult<Py<PyAny>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| databricks_error_to_py(py, e))?;
-        let opts = build_query_options(
-            py,
-            parameters_json,
-            catalog,
-            schema,
-            wait_timeout_secs,
-            query_timeout_ms,
-            disposition,
-            byte_limit,
-            row_limit,
-        )?;
-        let client = Arc::clone(&self.inner);
-        let result = run_sync_with_completion_queue(py, async move {
-            client.execute_statement(&sql, &opts).await
-        })
-        .map_err(|e| databricks_error_to_py(py, e))?;
-        query_result_to_py(py, &result)
-    }
-
-    #[pyo3(signature = (
-        sql,
-        *,
-        parameters_json=None,
-        catalog=None,
-        schema=None,
-        wait_timeout_secs=None,
-        query_timeout_ms=None,
-        disposition=None,
-        byte_limit=None,
-        row_limit=None
-    ))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "matches the documented SyncDatabricksClient.query_arrow signature in _databricks.pyi"
-    )]
-    fn query_arrow(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        parameters_json: Option<&str>,
-        catalog: Option<String>,
-        schema: Option<String>,
-        wait_timeout_secs: Option<u64>,
-        query_timeout_ms: Option<u64>,
-        disposition: Option<&str>,
-        byte_limit: Option<u64>,
-        row_limit: Option<u64>,
-    ) -> PyResult<Py<PyAny>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| databricks_error_to_py(py, e))?;
-        let opts = build_query_options(
-            py,
-            parameters_json,
-            catalog,
-            schema,
-            wait_timeout_secs,
-            query_timeout_ms,
-            disposition,
-            byte_limit,
-            row_limit,
-        )?;
-        let client = Arc::clone(&self.inner);
-        let outcome = run_sync_with_completion_queue(py, async move {
-            client.execute_arrow_shm(&sql, &opts).await
-        })
-        .map_err(|e| databricks_error_to_py(py, e))?;
-        construct_py_arrow_cursor(
-            py,
-            &outcome.shm_name,
-            outcome.byte_len,
-            outcome.row_count,
-            outcome.region,
-        )
-    }
-
-    #[pyo3(signature = (
-        sql,
-        *,
-        parameters_json=None,
-        catalog=None,
-        schema=None,
-        query_timeout_ms=None
-    ))]
-    fn fetch_rows(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        parameters_json: Option<&str>,
-        catalog: Option<String>,
-        schema: Option<String>,
-        query_timeout_ms: Option<u64>,
-    ) -> PyResult<Py<PyList>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| databricks_error_to_py(py, e))?;
-        let opts = build_query_options(
-            py,
-            parameters_json,
-            catalog,
-            schema,
-            None,
-            query_timeout_ms,
-            None,
-            None,
-            None,
-        )?;
-        let client = Arc::clone(&self.inner);
-        let result = run_sync_with_completion_queue(py, async move {
-            client.execute_statement(&sql, &opts).await
-        })
-        .map_err(|e| databricks_error_to_py(py, e))?;
-        let tuples = rows_to_tuples(py, &result)?;
-        Ok(PyList::new(py, tuples)?.unbind())
-    }
-
-    #[pyo3(signature = (
-        sql,
-        *,
-        parameters_json=None,
-        catalog=None,
-        schema=None,
-        query_timeout_ms=None,
-        status=200
-    ))]
-    fn fetch_json_bytes(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        parameters_json: Option<&str>,
-        catalog: Option<String>,
-        schema: Option<String>,
-        query_timeout_ms: Option<u64>,
-        status: i64,
-    ) -> PyResult<Py<PyAny>> {
-        self.fetch_wire(
-            py,
-            sql,
-            parameters_json,
-            catalog,
-            schema,
-            query_timeout_ms,
-            status,
-            WireQuery::Rows(WireOutputFormat::JsonBytes),
-        )
-    }
-
-    #[pyo3(signature = (
-        sql,
-        *,
-        parameters_json=None,
-        catalog=None,
-        schema=None,
-        query_timeout_ms=None,
-        status=200
-    ))]
-    fn fetch_msgpack_bytes(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        parameters_json: Option<&str>,
-        catalog: Option<String>,
-        schema: Option<String>,
-        query_timeout_ms: Option<u64>,
-        status: i64,
-    ) -> PyResult<Py<PyAny>> {
-        self.fetch_wire(
-            py,
-            sql,
-            parameters_json,
-            catalog,
-            schema,
-            query_timeout_ms,
-            status,
-            WireQuery::Rows(WireOutputFormat::MsgPackBytes),
-        )
-    }
-
-    #[pyo3(signature = (
-        sql,
-        *,
-        parameters_json=None,
-        catalog=None,
-        schema=None,
-        query_timeout_ms=None,
-        status=200
-    ))]
-    fn fetch_raw_json_value(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        parameters_json: Option<&str>,
-        catalog: Option<String>,
-        schema: Option<String>,
-        query_timeout_ms: Option<u64>,
-        status: i64,
-    ) -> PyResult<Py<PyAny>> {
-        self.fetch_wire(
-            py,
-            sql,
-            parameters_json,
-            catalog,
-            schema,
-            query_timeout_ms,
-            status,
-            WireQuery::JsonValue,
-        )
-    }
-
-    #[pyo3(signature = (
-        sql,
-        *,
-        parameters_json=None,
-        catalog=None,
-        schema=None,
-        query_timeout_ms=None
-    ))]
-    fn fetch_dicts(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        parameters_json: Option<&str>,
-        catalog: Option<String>,
-        schema: Option<String>,
-        query_timeout_ms: Option<u64>,
-    ) -> PyResult<Py<PyList>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| databricks_error_to_py(py, e))?;
-        let opts = build_query_options(
-            py,
-            parameters_json,
-            catalog,
-            schema,
-            None,
-            query_timeout_ms,
-            None,
-            None,
-            None,
-        )?;
-        let client = Arc::clone(&self.inner);
-        let result = run_sync_with_completion_queue(py, async move {
-            client.execute_statement(&sql, &opts).await
-        })
-        .map_err(|e| databricks_error_to_py(py, e))?;
-        let dicts = rows_to_dicts(py, &result)?;
-        Ok(PyList::new(py, dicts)?.unbind())
-    }
-
-    #[pyo3(signature = (
-        sql,
-        *,
-        parameters_json=None,
-        catalog=None,
-        schema=None,
-        query_timeout_ms=None
-    ))]
-    fn fetch_value(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        parameters_json: Option<&str>,
-        catalog: Option<String>,
-        schema: Option<String>,
-        query_timeout_ms: Option<u64>,
-    ) -> PyResult<Py<PyAny>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| databricks_error_to_py(py, e))?;
-        let opts = build_query_options(
-            py,
-            parameters_json,
-            catalog,
-            schema,
-            None,
-            query_timeout_ms,
-            None,
-            None,
-            None,
-        )?;
-        let client = Arc::clone(&self.inner);
-        let result = run_sync_with_completion_queue(py, async move {
-            client.execute_statement(&sql, &opts).await
-        })
-        .map_err(|e| databricks_error_to_py(py, e))?;
-        extract_first_value(py, &result)
-    }
-
-    #[pyo3(signature = (
-        sql,
-        *,
-        parameters_json=None,
-        catalog=None,
-        schema=None,
-        query_timeout_ms=None
-    ))]
-    fn execute_dml(
-        &self,
-        py: Python<'_>,
-        sql: String,
-        parameters_json: Option<&str>,
-        catalog: Option<String>,
-        schema: Option<String>,
-        query_timeout_ms: Option<u64>,
-    ) -> PyResult<Py<PyAny>> {
-        self.inner
-            .ensure_open()
-            .map_err(|e| databricks_error_to_py(py, e))?;
-        let opts = build_query_options(
-            py,
-            parameters_json,
-            catalog,
-            schema,
-            None,
-            query_timeout_ms,
-            None,
-            None,
-            None,
-        )?;
-        let client = Arc::clone(&self.inner);
-        let result = run_sync_with_completion_queue(py, async move {
-            client.execute_statement(&sql, &opts).await
-        })
-        .map_err(|e| databricks_error_to_py(py, e))?;
-        extract_dml_outcome(py, &result)
-    }
-
-    #[pyo3(signature = (statement_id=None))]
-    fn cancel(&self, py: Python<'_>, statement_id: Option<String>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        run_sync_with_completion_queue(py, async move {
-            client.cancel_active(statement_id.as_deref()).await
-        })
-        .map_err(|e| databricks_error_to_py(py, e))
-    }
-
-    fn attach_lease(&self, py: Python<'_>, release: &Bound<'_, PyAny>) -> PyResult<()> {
-        attach_client_lease(py, &self.inner, release)
-    }
-
-    fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let client = Arc::clone(&self.inner);
-        let res = run_sync_with_completion_queue(py, async move { client.close_async().await });
-        self.inner.release_lease(py);
-        res.map_err(|e| databricks_error_to_py(py, e))
-    }
-
-    #[pyo3(signature = (
-        *,
-        catalog=None,
-        schema=None,
-        wait_timeout_secs=None,
-        query_timeout_ms=None,
-        disposition=None,
-        param_encoder=None,
-        lazy_begin=false
-    ))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "matches the documented SyncDatabricksClient.cursor signature in _databricks.pyi"
-    )]
-    fn cursor(
-        &self,
-        py: Python<'_>,
-        catalog: Option<String>,
-        schema: Option<String>,
-        wait_timeout_secs: Option<u64>,
-        query_timeout_ms: Option<u64>,
-        disposition: Option<&str>,
-        param_encoder: Option<&Bound<'_, PyAny>>,
-        lazy_begin: bool,
-    ) -> PyResult<SyncDatabricksCursor> {
-        let _ = lazy_begin;
-        self.inner
-            .ensure_open()
-            .map_err(|e| databricks_error_to_py(py, e))?;
-        let (opts, encoder) = build_cursor_options(
-            py,
-            catalog,
-            schema,
-            wait_timeout_secs,
-            query_timeout_ms,
-            disposition,
-            param_encoder,
-        )?;
-        Ok(SyncDatabricksCursor::new(
-            Arc::clone(&self.inner),
-            opts,
-            encoder,
-        ))
-    }
-}
+impl_databricks_client_pymethods!(
+    SyncDatabricksClient,
+    cursor = SyncDatabricksCursor,
+    any_ret = Py<PyAny>,
+    list_ret = Py<PyList>,
+    unit_ret = ()
+);
 
 /// Register `SyncDatabricksClient` on `vertebra.db.adapters.databricks._native`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1161,6 +1203,8 @@ mod tests {
 
 #[cfg(test)]
 mod wire_encode_tests {
+    use vertebra_db::wire_encode::WireOutputFormat;
+
     use super::*;
 
     #[test]

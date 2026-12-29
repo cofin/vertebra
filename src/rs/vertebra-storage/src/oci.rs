@@ -36,7 +36,7 @@ use crate::store::{
     validate_tls_profile_endpoint,
 };
 
-pub use crate::r2::{R2_UNIFORM_PART_SIZE, chunk_uniform_parts};
+pub use crate::store::{R2_UNIFORM_PART_SIZE, chunk_uniform_parts};
 
 /// Base64 SHA-256 of an empty 0-byte body (`""`), required by OCI on 0-byte `POST`/`PUT` requests.
 pub const EMPTY_BODY_SHA256_BASE64: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";

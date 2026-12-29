@@ -20,11 +20,9 @@ use vertebra_core::outbound::{
     OutboundError, OutboundRequest, SigV4Credentials, SseDecoder, StreamingResponse,
 };
 
-use crate::async_bridge::{
-    block_on_db, db_runtime_handle, ready_err, ready_ok, spawn_rust_db_task,
-};
 use crate::errors::{HttpExceptionTypes, http_exception_types};
 use crate::provider_stream::PyProviderStream;
+use crate::{block_on_db, db_runtime_handle, ready_err, ready_ok, spawn_rust_db_task};
 
 const STREAM_BUFFER_BYTES: usize = 1024 * 1024;
 const SSE_FRAME_BYTES: usize = 16 * 1024 * 1024;

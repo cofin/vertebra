@@ -5,13 +5,11 @@ Supports both ``vertebra`` (Vertebra SQLSpec adapters and SQLAlchemy ``+vtb`` /
 (upstream ``sqlspec`` and vanilla SQLAlchemy) flavors across SQLite and PostgreSQL.
 """
 
-import asyncio
 import inspect
 import logging
 import threading
-import weakref
 from collections.abc import Callable, Mapping
-from typing import Any, Final
+from typing import Any
 
 import msgspec
 
@@ -25,9 +23,19 @@ from tools.benchmarks.apps._data_backend import (
     clamp_query_count,
 )
 from tools.benchmarks.apps.db.core import (
+    PG_SELECT_ITEMS_DOLLAR_SQL,
+    PG_SELECT_ITEMS_PERCENT_SQL,
+    PG_SELECT_WORLD_DOLLAR_SQL,
+    PG_SELECT_WORLD_PERCENT_SQL,
+    PG_UPDATE_WORLD_DOLLAR_SQL,
+    PG_UPDATE_WORLD_PERCENT_SQL,
     POSTGRES_BENCH_INSTALL_HINT,
+    SELECT_FORTUNES_SQL,
+    SQLITE_SELECT_ITEMS_SQL,
+    SQLITE_SELECT_WORLD_SQL,
+    SQLITE_UPDATE_WORLD_SQL,
+    LoopResourceCache,
     WorldDriver,
-    _LoopInitLocks,
     mapping_to_world_row,
     normalize_sqlite_target,
     parse_item_tags,
@@ -80,27 +88,6 @@ async def _invoke_close_callbacks(callbacks: list[Callable[[], Any]]) -> None:
                 first_error = exc
     if first_error is not None:
         raise first_error
-
-
-_SQLITE_SELECT_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = ?"
-_SQLITE_UPDATE_SQL: Final[str] = "UPDATE world SET randomnumber = ? WHERE id = ?"
-_PG_SELECT_DOLLAR_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = $1"
-_PG_UPDATE_DOLLAR_SQL: Final[str] = "UPDATE world SET randomnumber = $1 WHERE id = $2"
-_PG_SELECT_PERCENT_SQL: Final[str] = "SELECT id, randomnumber FROM world WHERE id = %s"
-_PG_UPDATE_PERCENT_SQL: Final[str] = "UPDATE world SET randomnumber = %s WHERE id = %s"
-_SELECT_FORTUNES_SQL: Final[str] = "SELECT id, message FROM fortune"
-_SQLITE_SELECT_ITEMS_SQL: Final[str] = (
-    "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count "
-    "FROM items WHERE price BETWEEN ? AND ? ORDER BY id LIMIT ?"
-)
-_PG_SELECT_ITEMS_DOLLAR_SQL: Final[str] = (
-    "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count "
-    "FROM items WHERE price BETWEEN $1 AND $2 ORDER BY id LIMIT $3"
-)
-_PG_SELECT_ITEMS_PERCENT_SQL: Final[str] = (
-    "SELECT id, name, category, price, quantity, active, tags, rating_score, rating_count "
-    "FROM items WHERE price BETWEEN %s AND %s ORDER BY id LIMIT %s"
-)
 
 
 def rewrite_sqlalchemy_url(
@@ -211,10 +198,9 @@ class SQLSpecWorldDriver:
         self.pool_size = max(1, pool_size)
         self.share_pool = config.broker_mode.strip().lower() == "shm_broker"
         self._sync_lock = threading.Lock()
-        self._loop_locks = _LoopInitLocks()
         self._sync_cfg: Any = None
         self._sync_brokers: list[Any] = []
-        self._async_cfgs: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
+        self._async_cache: LoopResourceCache[Any] = LoopResourceCache()
         self._async_brokers: list[Any] = []
         self._pg_seeded = False
 
@@ -321,7 +307,7 @@ class SQLSpecWorldDriver:
                 raise RuntimeError(msg)
             async_broker = resolve_async_broker_transport(self.config.broker_mode, pool_size=self.pool_size)
             if async_broker is not None:
-                with self._loop_locks.guard:
+                with self._async_cache.guard:
                     self._async_brokers.append(async_broker)
             return pg_mod.PostgresAsyncConfig(
                 connection_config={
@@ -370,7 +356,7 @@ class SQLSpecWorldDriver:
                 if proxy_mod is None or not hasattr(proxy_mod, "ProxyAsyncConfig"):
                     msg = "vertebra.extensions.sqlspec.plugin.ProxyAsyncConfig is required for shm_broker SQLSpec"
                     raise RuntimeError(msg)
-                with self._loop_locks.guard:
+                with self._async_cache.guard:
                     self._async_brokers.append(async_broker)
                 return proxy_mod.ProxyAsyncConfig(upstream_cfg, broker=async_broker)
         return upstream_cfg
@@ -385,20 +371,14 @@ class SQLSpecWorldDriver:
             return self._sync_cfg
 
     async def _ensure_async_cfg(self) -> Any:
-        loop = asyncio.get_running_loop()
-        existing = self._async_cfgs.get(loop)
-        if existing is not None:
-            return existing
-        async with self._loop_locks.for_loop(loop):
-            existing = self._async_cfgs.get(loop)
-            if existing is not None:
-                return existing
+        async def _create() -> Any:
             cfg = self._build_async_config()
             if self.backend == "postgres" and not self._pg_seeded:
                 await seed_postgres_world_async(self.db_target)
                 self._pg_seeded = True
-            self._async_cfgs[loop] = cfg
             return cfg
+
+        return await self._async_cache.get_or_create_async(_create)
 
     def _uses_percent_placeholders(self, *, is_async: bool) -> bool:
         if self.backend != "postgres":
@@ -409,21 +389,29 @@ class SQLSpecWorldDriver:
 
     def _select_sql(self, *, is_async: bool) -> str:
         if self.backend == "sqlite":
-            return _SQLITE_SELECT_SQL
-        return _PG_SELECT_PERCENT_SQL if self._uses_percent_placeholders(is_async=is_async) else _PG_SELECT_DOLLAR_SQL
+            return SQLITE_SELECT_WORLD_SQL
+        return (
+            PG_SELECT_WORLD_PERCENT_SQL
+            if self._uses_percent_placeholders(is_async=is_async)
+            else PG_SELECT_WORLD_DOLLAR_SQL
+        )
 
     def _update_sql(self, *, is_async: bool) -> str:
         if self.backend == "sqlite":
-            return _SQLITE_UPDATE_SQL
-        return _PG_UPDATE_PERCENT_SQL if self._uses_percent_placeholders(is_async=is_async) else _PG_UPDATE_DOLLAR_SQL
+            return SQLITE_UPDATE_WORLD_SQL
+        return (
+            PG_UPDATE_WORLD_PERCENT_SQL
+            if self._uses_percent_placeholders(is_async=is_async)
+            else PG_UPDATE_WORLD_DOLLAR_SQL
+        )
 
     def _items_sql(self, *, is_async: bool) -> str:
         if self.backend == "sqlite":
-            return _SQLITE_SELECT_ITEMS_SQL
+            return SQLITE_SELECT_ITEMS_SQL
         return (
-            _PG_SELECT_ITEMS_PERCENT_SQL
+            PG_SELECT_ITEMS_PERCENT_SQL
             if self._uses_percent_placeholders(is_async=is_async)
-            else _PG_SELECT_ITEMS_DOLLAR_SQL
+            else PG_SELECT_ITEMS_DOLLAR_SQL
         )
 
     def fetch_world_sync(self, row_id: int) -> WorldRow:
@@ -465,7 +453,7 @@ class SQLSpecWorldDriver:
         with cfg.provide_session() as session:
             if self.is_memory:
                 _seed_sqlite_session_sqlspec_sync(session)
-            recs = session.select(_SELECT_FORTUNES_SQL)
+            recs = session.select(SELECT_FORTUNES_SQL)
         return [record_to_fortune_row(rec) for rec in recs]
 
     def query_items_sync(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
@@ -525,7 +513,7 @@ class SQLSpecWorldDriver:
         async with cfg.provide_session() as session:
             if self.is_memory:
                 await _seed_sqlite_session_sqlspec_async(session)
-            recs = await session.select(_SELECT_FORTUNES_SQL)
+            recs = await session.select(SELECT_FORTUNES_SQL)
         return [record_to_fortune_row(rec) for rec in recs]
 
     async def query_items_async(self, min_price: int, max_price: int, limit: int) -> list[AsyncDbItem]:
@@ -558,14 +546,14 @@ class SQLSpecWorldDriver:
             close_fn = getattr(broker, "close", None)
             if callable(close_fn):
                 close_fn()
-        with self._loop_locks.guard:
-            self._async_cfgs.clear()
+        with self._async_cache.guard:
+            self._async_cache.entries.clear()
             self._async_brokers.clear()
 
     async def aclose(self) -> None:
-        with self._loop_locks.guard:
-            cfgs = list(self._async_cfgs.values())
-            self._async_cfgs.clear()
+        with self._async_cache.guard:
+            cfgs = list(self._async_cache.entries.values())
+            self._async_cache.entries.clear()
             async_brokers = list(self._async_brokers)
             self._async_brokers.clear()
         callbacks: list[Callable[[], Any]] = []
@@ -803,6 +791,40 @@ def _item_model_to_row(model: Any) -> AsyncDbItem:
     )
 
 
+def _sqlite_world_seed_dicts() -> list[dict[str, Any]]:
+    return [{"id": row_id, "rn": rn} for row_id, rn in world_seed_rows()]
+
+
+def _sqlite_fortune_seed_dicts() -> list[dict[str, Any]]:
+    return [{"id": row_id, "message": message} for row_id, message in fortune_seed_rows()]
+
+
+def _sqlite_item_seed_dicts() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": row[0],
+            "name": row[1],
+            "category": row[2],
+            "price": row[3],
+            "quantity": row[4],
+            "active": row[5],
+            "tags": row[6],
+            "rating_score": row[7],
+            "rating_count": row[8],
+        }
+        for row in item_seed_rows()
+    ]
+
+
+_SA_INSERT_WORLD_SQL = "INSERT OR IGNORE INTO world (id, randomnumber) VALUES (:id, :rn)"
+_SA_INSERT_FORTUNE_SQL = "INSERT OR IGNORE INTO fortune (id, message) VALUES (:id, :message)"
+_SA_INSERT_ITEMS_SQL = (
+    "INSERT OR IGNORE INTO items "
+    "(id, name, category, price, quantity, active, tags, rating_score, rating_count) "
+    "VALUES (:id, :name, :category, :price, :quantity, :active, :tags, :rating_score, :rating_count)"
+)
+
+
 class AdvancedAlchemyWorldDriver:
     """Advanced Alchemy ``WorldDriver`` supporting Vertebra ``+vtb``/``+vtb_async`` and vanilla SQLAlchemy."""
 
@@ -826,13 +848,10 @@ class AdvancedAlchemyWorldDriver:
         self.pool_size = max(1, pool_size)
         self.use_broker_pool = self.flavor == "vertebra" and config.broker_mode.strip().lower() == "shm_broker"
         self._sync_lock = threading.Lock()
-        self._loop_locks = _LoopInitLocks()
         self._sync_engine: Any = None
         self._sync_sessionmaker: Any = None
         self._sync_brokers: list[Any] = []
-        self._async_engines: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[Any, Any]] = (
-            weakref.WeakKeyDictionary()
-        )
+        self._async_cache: LoopResourceCache[tuple[Any, Any]] = LoopResourceCache()
         self._async_brokers: list[Any] = []
         self._pg_seeded = False
 
@@ -855,80 +874,22 @@ class AdvancedAlchemyWorldDriver:
     def _seed_sqlite_engine_sync(self, engine: Any) -> None:
         self._base_cls.metadata.create_all(engine)
         with engine.begin() as conn:
-            existing_world = int(conn.execute(self._sa.text("SELECT COUNT(*) FROM world")).scalar_one())
-            if existing_world < WORLD_ROW_COUNT:
-                conn.execute(
-                    self._sa.text("INSERT OR IGNORE INTO world (id, randomnumber) VALUES (:id, :rn)"),
-                    [{"id": row_id, "rn": rn} for row_id, rn in world_seed_rows()],
-                )
-            existing_fortunes = int(conn.execute(self._sa.text("SELECT COUNT(*) FROM fortune")).scalar_one())
-            if existing_fortunes < 12:
-                conn.execute(
-                    self._sa.text("INSERT OR IGNORE INTO fortune (id, message) VALUES (:id, :message)"),
-                    [{"id": row_id, "message": message} for row_id, message in fortune_seed_rows()],
-                )
-            existing_items = int(conn.execute(self._sa.text("SELECT COUNT(*) FROM items")).scalar_one())
-            if existing_items < 100:
-                conn.execute(
-                    self._sa.text(
-                        "INSERT OR IGNORE INTO items "
-                        "(id, name, category, price, quantity, active, tags, rating_score, rating_count) "
-                        "VALUES (:id, :name, :category, :price, :quantity, :active, :tags, :rating_score, :rating_count)"
-                    ),
-                    [
-                        {
-                            "id": row[0],
-                            "name": row[1],
-                            "category": row[2],
-                            "price": row[3],
-                            "quantity": row[4],
-                            "active": row[5],
-                            "tags": row[6],
-                            "rating_score": row[7],
-                            "rating_count": row[8],
-                        }
-                        for row in item_seed_rows()
-                    ],
-                )
+            if int(conn.execute(self._sa.text("SELECT COUNT(*) FROM world")).scalar_one()) < WORLD_ROW_COUNT:
+                conn.execute(self._sa.text(_SA_INSERT_WORLD_SQL), _sqlite_world_seed_dicts())
+            if int(conn.execute(self._sa.text("SELECT COUNT(*) FROM fortune")).scalar_one()) < 12:
+                conn.execute(self._sa.text(_SA_INSERT_FORTUNE_SQL), _sqlite_fortune_seed_dicts())
+            if int(conn.execute(self._sa.text("SELECT COUNT(*) FROM items")).scalar_one()) < 100:
+                conn.execute(self._sa.text(_SA_INSERT_ITEMS_SQL), _sqlite_item_seed_dicts())
 
     async def _seed_sqlite_engine_async(self, engine: Any) -> None:
         async with engine.begin() as conn:
             await conn.run_sync(self._base_cls.metadata.create_all)
-            existing_world = int((await conn.execute(self._sa.text("SELECT COUNT(*) FROM world"))).scalar_one())
-            if existing_world < WORLD_ROW_COUNT:
-                await conn.execute(
-                    self._sa.text("INSERT OR IGNORE INTO world (id, randomnumber) VALUES (:id, :rn)"),
-                    [{"id": row_id, "rn": rn} for row_id, rn in world_seed_rows()],
-                )
-            existing_fortunes = int((await conn.execute(self._sa.text("SELECT COUNT(*) FROM fortune"))).scalar_one())
-            if existing_fortunes < 12:
-                await conn.execute(
-                    self._sa.text("INSERT OR IGNORE INTO fortune (id, message) VALUES (:id, :message)"),
-                    [{"id": row_id, "message": message} for row_id, message in fortune_seed_rows()],
-                )
-            existing_items = int((await conn.execute(self._sa.text("SELECT COUNT(*) FROM items"))).scalar_one())
-            if existing_items < 100:
-                await conn.execute(
-                    self._sa.text(
-                        "INSERT OR IGNORE INTO items "
-                        "(id, name, category, price, quantity, active, tags, rating_score, rating_count) "
-                        "VALUES (:id, :name, :category, :price, :quantity, :active, :tags, :rating_score, :rating_count)"
-                    ),
-                    [
-                        {
-                            "id": row[0],
-                            "name": row[1],
-                            "category": row[2],
-                            "price": row[3],
-                            "quantity": row[4],
-                            "active": row[5],
-                            "tags": row[6],
-                            "rating_score": row[7],
-                            "rating_count": row[8],
-                        }
-                        for row in item_seed_rows()
-                    ],
-                )
+            if int((await conn.execute(self._sa.text("SELECT COUNT(*) FROM world"))).scalar_one()) < WORLD_ROW_COUNT:
+                await conn.execute(self._sa.text(_SA_INSERT_WORLD_SQL), _sqlite_world_seed_dicts())
+            if int((await conn.execute(self._sa.text("SELECT COUNT(*) FROM fortune"))).scalar_one()) < 12:
+                await conn.execute(self._sa.text(_SA_INSERT_FORTUNE_SQL), _sqlite_fortune_seed_dicts())
+            if int((await conn.execute(self._sa.text("SELECT COUNT(*) FROM items"))).scalar_one()) < 100:
+                await conn.execute(self._sa.text(_SA_INSERT_ITEMS_SQL), _sqlite_item_seed_dicts())
 
     def _ensure_sync_sessionmaker(self) -> Any:
         with self._sync_lock:
@@ -968,14 +929,7 @@ class AdvancedAlchemyWorldDriver:
             return self._sync_sessionmaker
 
     async def _ensure_async_sessionmaker(self) -> Any:
-        loop = asyncio.get_running_loop()
-        existing = self._async_engines.get(loop)
-        if existing is not None:
-            return existing[1]
-        async with self._loop_locks.for_loop(loop):
-            existing = self._async_engines.get(loop)
-            if existing is not None:
-                return existing[1]
+        async def _create() -> tuple[Any, Any]:
             if self.backend == "sqlite" and self.flavor != "vertebra" and import_optional("aiosqlite") is None:
                 msg = "aiosqlite is required for upstream async Advanced Alchemy SQLite"
                 raise RuntimeError(msg)
@@ -1000,7 +954,7 @@ class AdvancedAlchemyWorldDriver:
                 assert vtb_pool is not None
                 async_transport = resolve_async_broker_transport(self.config.broker_mode, pool_size=self.pool_size)
                 assert async_transport is not None
-                with self._loop_locks.guard:
+                with self._async_cache.guard:
                     self._async_brokers.append(async_transport)
                 engine_kwargs["poolclass"] = vtb_pool.AsyncBrokerPool.bind_class(
                     broker=async_transport,
@@ -1016,8 +970,10 @@ class AdvancedAlchemyWorldDriver:
                 await seed_postgres_world_async(self.db_target)
                 self._pg_seeded = True
             sessionmaker = sa_async.async_sessionmaker(bind=engine, expire_on_commit=False)
-            self._async_engines[loop] = (engine, sessionmaker)
-            return sessionmaker
+            return engine, sessionmaker
+
+        _, sessionmaker = await self._async_cache.get_or_create_async(_create)
+        return sessionmaker
 
     def fetch_world_sync(self, row_id: int) -> WorldRow:
         session_factory = self._ensure_sync_sessionmaker()
@@ -1133,14 +1089,14 @@ class AdvancedAlchemyWorldDriver:
             close_fn = getattr(broker, "close", None)
             if callable(close_fn):
                 close_fn()
-        with self._loop_locks.guard:
-            self._async_engines.clear()
+        with self._async_cache.guard:
+            self._async_cache.entries.clear()
             self._async_brokers.clear()
 
     async def aclose(self) -> None:
-        with self._loop_locks.guard:
-            entries = list(self._async_engines.values())
-            self._async_engines.clear()
+        with self._async_cache.guard:
+            entries = list(self._async_cache.entries.values())
+            self._async_cache.entries.clear()
             async_brokers = list(self._async_brokers)
             self._async_brokers.clear()
         callbacks: list[Callable[[], Any]] = [engine.dispose for engine, _ in entries]
