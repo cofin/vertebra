@@ -1,9 +1,8 @@
 """Unit tests for Google Cloud Spanner transactions, abort retries, and commit delay propagation."""
 
 import asyncio
-import contextlib
 import time as _time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
@@ -287,53 +286,6 @@ async def test_spanner_driver_base_and_generic_run_in_transaction() -> None:
     await async_driver.close()
 
 
-@contextlib.contextmanager
-def _lazy_tx_wire_server() -> Iterator[tuple[str, str, Any, dict[str, list[Any]]]]:
-    """Wrap the in-process Spanner wire server to track Begin/Rollback and streaming inline tx metadata."""
-    with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
-        tracked: dict[str, list[Any]] = {
-            "begin_requests": [],
-            "rollback_requests": [],
-        }
-        orig_begin = handler._begin_transaction
-        orig_rollback = handler._rollback
-        orig_streaming = handler._execute_streaming_sql
-
-        def _wrapped_begin(request_bytes: bytes, context: Any) -> bytes:
-            req = handler._spanner_pb.BeginTransactionRequest.deserialize(request_bytes)
-            with handler.lock:
-                tracked["begin_requests"].append(req)
-            return bytes(orig_begin(request_bytes, context))
-
-        def _wrapped_rollback(request_bytes: bytes, context: Any) -> bytes:
-            req = handler._spanner_pb.RollbackRequest.deserialize(request_bytes)
-            with handler.lock:
-                tracked["rollback_requests"].append(req)
-            return bytes(orig_rollback(request_bytes, context))
-
-        def _wrapped_streaming(request_bytes: bytes, context: Any) -> Any:
-            pb = handler._spanner_pb
-            req = pb.ExecuteSqlRequest.deserialize(request_bytes)
-            selector = req.transaction._pb.WhichOneof("selector")
-            if selector != "begin":
-                yield from orig_streaming(request_bytes, context)
-                return
-            meta, values, row_count_exact = handler._handle_sql_common(req, context)
-            if meta is None:
-                meta = pb.ResultSetMetadata(transaction=pb.Transaction(id=b"tx-stream-1"))
-            else:
-                meta.transaction = pb.Transaction(id=b"tx-stream-1")
-            stats = pb.ResultSetStats(row_count_exact=row_count_exact) if row_count_exact is not None else None
-            chunk = pb.PartialResultSet(metadata=meta, stats=stats)
-            chunk._pb.values.extend(values)
-            yield bytes(pb.PartialResultSet.serialize(chunk))
-
-        handler._begin_transaction = _wrapped_begin
-        handler._rollback = _wrapped_rollback
-        handler._execute_streaming_sql = _wrapped_streaming
-        yield endpoint, admin_endpoint, handler, tracked
-
-
 @asynccontextmanager
 async def _sync_cm(cm: Any) -> AsyncIterator[Any]:
     with cm as value:
@@ -348,7 +300,7 @@ async def test_spanner_lazy_begin_transactions_defer_rpc_and_commit_or_rollback(
 ) -> None:
     """Verify begin(lazy_begin=True), transaction(lazy_begin=True), and cursor(lazy_begin=True) defer BeginTransaction."""
     driver_cls: Any = {"sync": SyncSpannerDriver, "async": AsyncSpannerDriver}[mode]
-    with _lazy_tx_wire_server() as (endpoint, admin_endpoint, handler, tracked):
+    with _in_process_spanner_wire_server(track_lazy=True) as (endpoint, admin_endpoint, handler, tracked):
         cfg = SpannerConfig(
             project_id="p",
             instance_id="i",
@@ -458,7 +410,7 @@ async def test_spanner_lazy_begin_transactions_defer_rpc_and_commit_or_rollback(
 async def test_spanner_lazy_begin_rejects_non_strong_staleness(mode: Literal["sync", "async"]) -> None:
     """Verify non-strong staleness with lazy_begin=True raises NotSupportedError even inside an active transaction."""
     driver_cls: Any = {"sync": SyncSpannerDriver, "async": AsyncSpannerDriver}[mode]
-    with _lazy_tx_wire_server() as (endpoint, admin_endpoint, handler, _tracked):
+    with _in_process_spanner_wire_server(track_lazy=True) as (endpoint, admin_endpoint, handler, _tracked):
         cfg = SpannerConfig(
             project_id="p",
             instance_id="i",

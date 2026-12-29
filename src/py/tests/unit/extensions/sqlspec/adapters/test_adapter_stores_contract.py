@@ -1,13 +1,18 @@
 """Litestar, event-queue, reconcile, and migration store contract tests for SQLSpec adapters."""
 
+import asyncio
 import contextlib
 import re
-from collections.abc import AsyncGenerator, Mapping, Sequence
+import threading
+from collections import deque
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
+from sqlspec.data_dictionary import VersionInfo
+from sqlspec.exceptions import MigrationError
 from sqlspec.migrations.context import MigrationContext
 from sqlspec.migrations.runner import SyncMigrationRunner
 from sqlspec.migrations.schema import DropStatement, SchemaTarget
@@ -23,8 +28,12 @@ from tests._support.sql import (
     SimulatedSyncCoreDriver,
     StoreFakeSpannerClient,
 )
+from tests._support.sql_adapters.oracle import StubAsyncOracleClient
 from tests._support.sql_adapters.spanner import FakeAsyncSpannerClient
+from vertebra.db.adapters.oracle import AsyncOracleDriver, OracleConfig
+from vertebra.db.adapters.oracle.notify import AsyncOracleNotificationSource, OracleNotifyConfig
 from vertebra.db.adapters.spanner import AsyncSpannerDriver, SpannerConfig, SyncSpannerDriver
+from vertebra.db.driver import NotificationEvent
 from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQueryAsyncConfig,
     BigQueryAsyncDriver,
@@ -34,6 +43,7 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQuerySyncDriver,
 )
 from vertebra.extensions.sqlspec.adapters.bigquery import reconcile as bigquery_reconcile
+from vertebra.extensions.sqlspec.adapters.bigquery.core import bigquery_partition_clauses
 from vertebra.extensions.sqlspec.adapters.databricks import (
     DatabricksAsyncConfig,
     DatabricksEventQueueStore,
@@ -48,6 +58,33 @@ from vertebra.extensions.sqlspec.adapters.db2 import reconcile as db2_reconcile
 from vertebra.extensions.sqlspec.adapters.db2.config import DB2AsyncConfig, DB2SyncConfig
 from vertebra.extensions.sqlspec.adapters.db2.driver import DB2AsyncDriver, DB2SyncDriver
 from vertebra.extensions.sqlspec.adapters.db2.litestar import DB2LitestarStore
+from vertebra.extensions.sqlspec.adapters.duckdb import (
+    DuckDBAsyncConfig,
+    DuckDBLitestarStore,
+    DuckDBSyncConfig,
+)
+from vertebra.extensions.sqlspec.adapters.duckdb import reconcile as duckdb_reconcile
+from vertebra.extensions.sqlspec.adapters.mssql import (
+    MSSQLAsyncConfig,
+    MSSQLAsyncDriver,
+    MSSQLSyncConfig,
+    MSSQLSyncDriver,
+)
+from vertebra.extensions.sqlspec.adapters.mssql import reconcile as mssql_reconcile
+from vertebra.extensions.sqlspec.adapters.mysql import (
+    MySQLAsyncConfig,
+    MySQLAsyncDriver,
+    MySQLSyncConfig,
+    MySQLSyncDriver,
+)
+from vertebra.extensions.sqlspec.adapters.mysql import reconcile as mysql_reconcile
+from vertebra.extensions.sqlspec.adapters.oracle import (
+    OracleAsyncConfig,
+    OracleAsyncEventsBackend,
+    OracleEventQueueStore,
+    OracleSyncConfig,
+    OracleSyncEventsBackend,
+)
 from vertebra.extensions.sqlspec.adapters.spanner import (
     SpangresAsyncConfig,
     SpangresSyncConfig,
@@ -58,6 +95,12 @@ from vertebra.extensions.sqlspec.adapters.spanner import (
     SpannerSyncConfig,
 )
 from vertebra.extensions.sqlspec.adapters.spanner import reconcile as spanner_reconcile
+from vertebra.extensions.sqlspec.adapters.sqlite import (
+    SQLiteAsyncConfig,
+    SQLiteLitestarStore,
+    SQLiteSyncConfig,
+)
+from vertebra.extensions.sqlspec.adapters.sqlite import reconcile as sqlite_reconcile
 from vertebra.extensions.sqlspec.adapters.sybase.config import SybaseAsyncConfig, SybaseSyncConfig
 from vertebra.extensions.sqlspec.adapters.sybase.events import SybaseEventQueueStore
 from vertebra.extensions.sqlspec.adapters.sybase.litestar import SybaseLitestarStore
@@ -108,6 +151,34 @@ async def test_bigquery_litestar_and_event_stores_contract(mode: Literal["sync",
     eq_ddls = eq_store.create_statements()
     assert any("PARTITION BY DATE(available_at)" in ddl and "CLUSTER BY" in ddl for ddl in eq_ddls)
     assert eq_store.drop_statements() == ["DROP TABLE IF EXISTS `test-proj`.`app_ds`.`vertebra_event_queue`"]
+
+    partition_clause, options_clause = bigquery_partition_clauses(
+        "available_at", enabled=True, expiration_days=14, require_filter=True
+    )
+    assert "PARTITION BY DATE(available_at)" in partition_clause
+    assert "partition_expiration_days = 14" in options_clause
+    assert "require_partition_filter = TRUE" in options_clause
+    if mode == "sync":
+        part_cfg = BigQuerySyncConfig(
+            project_id="proj-test",
+            dataset_id="ds_test",
+            connection_instance=SimulatedSyncCoreDriver(engine),
+            extension_config={
+                "events": {"with_partitioning": True, "require_partition_filter": True},
+                "litestar": {"with_partitioning": True, "partition_expiration_days": 7},
+            },
+        )
+        assert any(
+            "PARTITION BY DATE(available_at)" in s and "CLUSTER BY" in s
+            for s in BigQueryEventQueueStore(part_cfg).create_statements()
+        )
+        part_lit_store = BigQueryLitestarStore(part_cfg)
+        part_lit_ddl = part_lit_store._table_ddl()
+        assert "BYTES NOT NULL" in part_lit_ddl and "PARTITION BY DATE(expires_at)" in part_lit_ddl
+        assert part_lit_store._drop_table_sql() == ["DROP TABLE IF EXISTS `proj-test`.`ds_test`.`litestar_session`"]
+        await part_lit_store.create_table()
+        await part_lit_store.set("sid-part", b"val-bytes", expires_in=timedelta(seconds=30))
+        assert any("MERGE" in sql for sql, _ in engine.executed_sql)
 
 
 async def test_bigquery_reconcile_and_downgrade_litestar_events(mode: Literal["sync", "async"]) -> None:
@@ -749,9 +820,24 @@ async def test_spanner_stores_kv_and_event_queue(mode: Literal["sync", "async"])
 
     eq_store = SpannerEventQueueStore(config)
     eq_ddls = eq_store.ddl_statements()
-    assert "ROW DELETION POLICY" in eq_ddls[0]
+    assert "FARM_FINGERPRINT" in eq_ddls[0] and "ROW DELETION POLICY" in eq_ddls[0]
     assert "STORING" in eq_ddls[1]
+    assert 0 <= eq_store.compute_shard_id("evt-123") < 16
+    assert 0 <= kv_store.compute_shard_id("sess-1") < 16
+    assert "BYTES(MAX)" in kv_store._table_ddl() and "ROW DELETION POLICY" in kv_store._table_ddl()
     if mode == "sync":
+        pg_cfg = SpangresSyncConfig(
+            project_id="proj-spanner",
+            instance_id="inst-spanner",
+            database_id="db-spanner",
+            share_pool=False,
+        )
+        assert any(
+            "TIMESTAMPTZ" in stmt and "TTL INTERVAL" in stmt
+            for stmt in SpannerEventQueueStore(pg_cfg).create_statements()
+        )
+        pg_lit_ddl = SpannerLitestarStore(pg_cfg)._table_ddl()
+        assert "BYTEA NOT NULL" in pg_lit_ddl and "TTL INTERVAL" in pg_lit_ddl
         eq_store.create_tables_sync()
         pub = eq_store.publish_sync("orders", {"order_id": "o-100"}, metadata={"attempt": 2})
         pending = eq_store.consume_sync("orders")
@@ -1252,3 +1338,840 @@ def test_sybase_event_queue_sanitizes_index_names(qtable: str) -> None:
     assert idx_name == store._index_name()
     assert len(idx_name) <= 28
     assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", idx_name) is not None
+
+
+async def _list_live_tables(
+    mode: Literal["sync", "async"], engine: Literal["sqlite", "duckdb"], driver: Any
+) -> set[str]:
+    """Return user table names without paying repeated information_schema view scans in DuckDB debug builds."""
+    if engine == "duckdb":
+        rows = await settle(mode, driver.select("SELECT table_name FROM duckdb_tables() WHERE NOT internal"))
+        return {row["table_name"] for row in rows}
+    return {row["table_name"] for row in await settle(mode, driver.data_dictionary.get_tables(driver))}
+
+
+@pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
+async def test_sqlite_and_duckdb_reconcile_and_downgrade_live_stores(
+    tmp_path: Path,
+    engine: Literal["sqlite", "duckdb"],
+    mode: Literal["sync", "async"],
+) -> None:
+    """Run live SQLite/DuckDB reconcile -> companion indexes -> Litestar & Events CRUD -> downgrade."""
+    ext_cfg: dict[str, Any] = (
+        {
+            "litestar": {"session_table": "vtb_sessions", "pragma_profile": True},
+            "events": {"queue_table": "vtb_events", "pragma_profile": True},
+        }
+        if engine == "sqlite"
+        else {"litestar": {"session_table": "vtb_sessions"}, "events": {"queue_table": "vtb_events"}}
+    )
+    if engine == "sqlite":
+        cfg_cls: type[Any] = SQLiteAsyncConfig if mode == "async" else SQLiteSyncConfig
+        cfg = cfg_cls(database=str(tmp_path / f"reconcile_{mode}.db"), extension_config=ext_cfg)
+        reconcile_mod: Any = sqlite_reconcile
+        lit_store_cls: type[Any] = SQLiteLitestarStore
+    else:
+        cfg_cls = DuckDBAsyncConfig if mode == "async" else DuckDBSyncConfig
+        cfg = cfg_cls(database=f":memory:duck_reconcile_{mode}", threads=1, extension_config=ext_cfg)
+        reconcile_mod = duckdb_reconcile
+        lit_store_cls = DuckDBLitestarStore
+
+    try:
+        async with enter_context(mode, cfg.provide_session()) as driver:
+            ctx = MigrationContext(config=cfg, driver=driver)
+            assert await settle(mode, reconcile_mod.reconcile(ctx)) is None
+            await settle(mode, driver.commit())
+
+            if engine == "sqlite":
+                fk_row = await settle(mode, driver.select_one("PRAGMA foreign_keys"))
+                assert next(iter(fk_row.values())) == 1
+            tables = await _list_live_tables(mode, engine, driver)
+            assert {"vtb_sessions", "vtb_events"} <= tables
+
+            await settle(mode, driver.execute_script("DROP INDEX idx_vtb_sessions_expires_at;"))
+            await settle(mode, driver.execute_script("DROP INDEX idx_vtb_events_channel_status;"))
+            assert await settle(mode, reconcile_mod.reconcile(ctx)) is None
+            await settle(mode, driver.commit())
+
+            lit_idx = await settle(mode, driver.data_dictionary.get_indexes(driver, table="vtb_sessions"))
+            ev_idx = await settle(mode, driver.data_dictionary.get_indexes(driver, table="vtb_events"))
+            assert any(
+                row["index_name"] == "idx_vtb_sessions_expires_at"
+                and (engine != "sqlite" or bool(row.get("is_partial")))
+                for row in lit_idx
+            )
+            assert any(row["index_name"] == "idx_vtb_events_channel_status" for row in ev_idx)
+
+            await settle(
+                mode,
+                driver.execute(
+                    "INSERT INTO vtb_events (event_id, channel, payload_json, status) VALUES (?, ?, ?, ?)",
+                    ("ev-1", "ch-a", '{"ok":true}', "pending"),
+                ),
+            )
+            await settle(mode, driver.commit())
+            assert await settle(
+                mode, driver.select_one("SELECT channel, status FROM vtb_events WHERE event_id = ?", ("ev-1",))
+            ) == {
+                "channel": "ch-a",
+                "status": "pending",
+            }
+
+        lit_store = lit_store_cls(cfg)
+        await lit_store.set("sess-a", b"hello", expires_in=timedelta(seconds=60))
+        if engine == "duckdb":
+            assert await lit_store.exists("sess-a") is True
+        assert await lit_store.get("sess-a") == b"hello"
+        await lit_store.delete("sess-a")
+        assert await lit_store.get("sess-a") is None
+
+        async with enter_context(mode, cfg.provide_session()) as driver:
+            assert await settle(mode, reconcile_mod.downgrade(MigrationContext(config=cfg, driver=driver))) is None
+            await settle(mode, driver.commit())
+            tables_after = await _list_live_tables(mode, engine, driver)
+            assert "vtb_sessions" not in tables_after and "vtb_events" not in tables_after
+    finally:
+        await settle(mode, cfg.close())
+
+
+@pytest.mark.parametrize("engine", ["sqlite", "duckdb"])
+async def test_sqlite_and_duckdb_add_extension_migrations_runner_integration(
+    tmp_path: Path,
+    engine: Literal["sqlite", "duckdb"],
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify `add_extension_migrations` discovers and runs SQLite/DuckDB reconcile/downgrade via MigrationCommands."""
+    migrations_dir = tmp_path / f"{engine}_migrations"
+    migrations_dir.mkdir()
+    if engine == "sqlite":
+        cfg_cls: type[Any] = SQLiteAsyncConfig if mode == "async" else SQLiteSyncConfig
+        cfg = cfg_cls(database=":memory:", migration_config={"script_location": str(migrations_dir)})
+    else:
+        cfg_cls = DuckDBAsyncConfig if mode == "async" else DuckDBSyncConfig
+        cfg = cfg_cls(
+            database=f":memory:duck_runner_{mode}",
+            threads=1,
+            migration_config={"script_location": str(migrations_dir)},
+        )
+    target = f"vertebra.extensions.sqlspec:adapters/{engine}"
+    cfg.add_extension_migrations(
+        "litestar", target, settings={"session_table": "runner_sessions"}, migration_mode="reconcile"
+    )
+    cfg.add_extension_migrations(
+        "events", target, settings={"queue_table": "runner_events"}, migration_mode="reconcile"
+    )
+    try:
+        commands = cfg.get_migration_commands()
+        assert [desc.name for desc in commands.extension_reconcilers] == ["litestar", "events"]
+        await settle(mode, commands.upgrade())
+        async with enter_context(mode, cfg.provide_session()) as driver:
+            tables = await _list_live_tables(mode, engine, driver)
+            assert {"runner_sessions", "runner_events"} <= tables
+        await settle(mode, commands.downgrade("base"))
+        async with enter_context(mode, cfg.provide_session()) as driver:
+            tables_after = await _list_live_tables(mode, engine, driver)
+            assert not ({"runner_sessions", "runner_events"} & tables_after)
+    finally:
+        await settle(mode, cfg.close())
+
+
+def _mysql_catalog_result(
+    existing_indexes: list[dict[str, Any]], sql: str, parameters: Any
+) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    lowered = sql.lower()
+    if "information_schema.tables" in lowered:
+        return [], ("schema_name", "table_name")
+    if "information_schema.statistics" in lowered:
+        cols = ("index_name", "table_name", "is_unique", "is_primary", "columns")
+        table_param = parameters[-1] if isinstance(parameters, (tuple, list)) and parameters else None
+        matched = [row for row in existing_indexes if table_param is None or row["table_name"] == table_param]
+        return [tuple(row[c] for c in cols) for row in matched], cols
+    return [("8.4.3",)], ("version",)
+
+
+def _mssql_catalog_result(
+    existing_indexes: list[dict[str, Any]], sql: str, parameters: Any
+) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+    lowered = sql.lower()
+    if "from sys.tables" in lowered or "from information_schema.tables" in lowered:
+        return [], ("schema_name", "table_name")
+    if "from sys.indexes" in lowered:
+        cols = ("schema_name", "table_name", "index_name", "type_desc", "is_unique", "is_primary")
+        table_param = parameters[-1] if isinstance(parameters, (tuple, list)) and parameters else None
+        matched = [row for row in existing_indexes if table_param is None or row["table_name"] == table_param]
+        return [tuple(row[c] for c in cols) for row in matched], cols
+    return [], ("value",)
+
+
+_CatalogResolver = Callable[[list[dict[str, Any]], str, Any], tuple[list[tuple[Any, ...]], tuple[str, ...]]]
+
+
+class _CatalogReconcileSyncConn(RecordingSyncConn):
+    """Recording sync connection serving catalog table/index metadata for reconcile tests."""
+
+    def __init__(
+        self,
+        resolver: _CatalogResolver,
+        existing_indexes: list[dict[str, Any]] | None = None,
+        *,
+        scalar: Any = None,
+    ) -> None:
+        super().__init__(scalar=scalar)
+        self._resolver = resolver
+        self.existing_indexes = list(existing_indexes or [])
+
+    def execute_with_description(
+        self, sql: str, parameters: Any = None, **kwargs: Any
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        _ = kwargs
+        self.calls.append(("execute_with_description", sql, parameters))
+        return self._resolver(self.existing_indexes, sql, parameters)
+
+
+class _CatalogReconcileAsyncConn(RecordingAsyncConn):
+    """Recording async connection serving catalog table/index metadata for reconcile tests."""
+
+    def __init__(
+        self,
+        resolver: _CatalogResolver,
+        existing_indexes: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__()
+        self._resolver = resolver
+        self.existing_indexes = list(existing_indexes or [])
+
+    async def execute_with_description(
+        self, sql: str, parameters: Any = None, **kwargs: Any
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
+        _ = kwargs
+        self.calls.append(("execute_with_description", sql, parameters))
+        return self._resolver(self.existing_indexes, sql, parameters)
+
+
+@pytest.mark.parametrize("index_already_present", [False, True])
+async def test_mysql_reconcile_companion_index_metadata_and_downgrade(
+    mode: Literal["sync", "async"],
+    index_already_present: bool,
+) -> None:
+    """Verify MySQL reconcile checks `get_indexes()` via `metadata_has_index` and downgrades in reverse order."""
+    existing_indexes = (
+        [
+            {
+                "index_name": "idx_vtb_sessions_expires_at",
+                "table_name": "vtb_sessions",
+                "is_unique": 0,
+                "is_primary": 0,
+                "columns": "expires_at",
+            },
+            {
+                "index_name": "idx_vtb_events_channel_status",
+                "table_name": "vtb_events",
+                "is_unique": 0,
+                "is_primary": 0,
+                "columns": "channel,status,available_at",
+            },
+        ]
+        if index_already_present
+        else []
+    )
+    ext_cfg: dict[str, Any] = {
+        "litestar": {"session_table": "vtb_sessions"},
+        "events": {"queue_table": "vtb_events", "table_options": "ENGINE=InnoDB"},
+    }
+    conn: Any = (
+        _CatalogReconcileAsyncConn(_mysql_catalog_result, existing_indexes=existing_indexes)
+        if mode == "async"
+        else _CatalogReconcileSyncConn(_mysql_catalog_result, existing_indexes=existing_indexes, scalar="8.4.3")
+    )
+    cfg_cls: type[Any] = MySQLAsyncConfig if mode == "async" else MySQLSyncConfig
+    driver_cls: type[Any] = MySQLAsyncDriver if mode == "async" else MySQLSyncDriver
+    cfg = cfg_cls(
+        url="mysql://user:pw@127.0.0.1:3306/app",
+        share_pool=False,
+        connection_instance=conn,
+        extension_config=ext_cfg,
+    )
+    ctx = MigrationContext(config=cfg, driver=driver_cls(conn))
+    reconcile_fn: Any = mysql_reconcile.reconcile
+    downgrade_fn: Any = mysql_reconcile.downgrade
+    assert await settle(mode, reconcile_fn(ctx)) is None
+
+    executed = [*conn.scripts, *(c[1] for c in conn.calls)]
+    all_sql = "\n".join(executed)
+    assert "CREATE TABLE IF NOT EXISTS vtb_sessions" in all_sql
+    assert "CREATE TABLE IF NOT EXISTS vtb_events" in all_sql
+    assert "ENGINE=InnoDB" in all_sql
+    assert any("CREATE INDEX idx_vtb_sessions_expires_at" in s for s in executed) is (not index_already_present)
+    assert any("ALTER TABLE vtb_events ADD INDEX idx_vtb_events_channel_status" in s for s in executed) is (
+        not index_already_present
+    )
+
+    conn.scripts.clear()
+    conn.calls.clear()
+    assert await settle(mode, downgrade_fn(ctx)) is None
+    assert [c[1] for c in conn.calls if "DROP TABLE" in c[1]] == [
+        "DROP TABLE IF EXISTS vtb_events",
+        "DROP TABLE IF EXISTS vtb_sessions",
+    ]
+
+
+@pytest.mark.parametrize("index_already_present", [False, True])
+async def test_mssql_reconcile_companion_index_metadata_and_downgrade(
+    mode: Literal["sync", "async"],
+    index_already_present: bool,
+) -> None:
+    """Verify MSSQL reconcile checks `get_indexes()` via `metadata_has_index` and emits guarded T-SQL DDL."""
+    existing_indexes = (
+        [
+            {
+                "schema_name": "dbo",
+                "table_name": "vtb_sessions",
+                "index_name": "IX_vtb_sessions_expires_at",
+                "type_desc": "NONCLUSTERED",
+                "is_unique": 0,
+                "is_primary": 0,
+            },
+            {
+                "schema_name": "dbo",
+                "table_name": "vtb_events",
+                "index_name": "idx_vtb_events_channel_status",
+                "type_desc": "NONCLUSTERED",
+                "is_unique": 0,
+                "is_primary": 0,
+            },
+        ]
+        if index_already_present
+        else []
+    )
+    ext_cfg: dict[str, Any] = {
+        "litestar": {"session_table": "vtb_sessions"},
+        "events": {"queue_table": "vtb_events"},
+    }
+    conn: Any = (
+        _CatalogReconcileAsyncConn(_mssql_catalog_result, existing_indexes=existing_indexes)
+        if mode == "async"
+        else _CatalogReconcileSyncConn(_mssql_catalog_result, existing_indexes=existing_indexes)
+    )
+    cfg_cls: type[Any] = MSSQLAsyncConfig if mode == "async" else MSSQLSyncConfig
+    driver_cls: type[Any] = MSSQLAsyncDriver if mode == "async" else MSSQLSyncDriver
+    cfg = cfg_cls(
+        url="mssql://sa:pw@127.0.0.1:1433/app",
+        share_pool=False,
+        connection_instance=conn,
+        extension_config=ext_cfg,
+    )
+    ctx = MigrationContext(config=cfg, driver=driver_cls(conn))
+    reconcile_fn: Any = mssql_reconcile.reconcile
+    downgrade_fn: Any = mssql_reconcile.downgrade
+    assert await settle(mode, reconcile_fn(ctx)) is None
+
+    executed = [*conn.scripts, *(c[1] for c in conn.calls)]
+    all_sql = "\n".join(executed)
+    assert "CREATE TABLE [dbo].[vtb_sessions]" in all_sql
+    assert "IF OBJECT_ID(N'[dbo].[vtb_events]', N'U') IS NULL BEGIN CREATE TABLE vtb_events" in all_sql
+    assert any(
+        "CREATE INDEX [IX_vtb_sessions_expires_at]" in s and "sys.indexes" in s and "CREATE TABLE" not in s
+        for s in executed
+    ) is (not index_already_present)
+    assert any("CREATE INDEX idx_vtb_events_channel_status" in s and "sys.indexes" in s for s in executed) is (
+        not index_already_present
+    )
+
+    conn.scripts.clear()
+    conn.calls.clear()
+    assert await settle(mode, downgrade_fn(ctx)) is None
+    drop_sql = [c[1] for c in conn.calls if "DROP TABLE" in c[1]]
+    assert len(drop_sql) == 2
+    assert "[dbo].[vtb_events]" in drop_sql[0]
+    assert "[dbo].[vtb_sessions]" in drop_sql[1]
+
+
+def test_oracle_event_queue_store_native_backend_targets() -> None:
+    """Verify OracleEventQueueStore validates and expands aq / txeventq native targets."""
+    default_cfg = OracleSyncConfig(
+        dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
+        share_pool=False,
+        extension_config={"events": {"backend": "aq"}},
+    )
+    assert OracleEventQueueStore(default_cfg).native_backend_targets("poll_queue") == ()
+    assert OracleEventQueueStore(default_cfg).native_backend_targets("aq") == ("SQLSPEC_EVENTS_QUEUE",)
+
+    templated_cfg = OracleSyncConfig(
+        dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
+        share_pool=False,
+        extension_config={
+            "events": {
+                "backend": "txeventq",
+                "aq_queue": "vtb_q_{channel}",
+                "aq_channels": ["orders", "alerts", "orders"],
+            }
+        },
+    )
+    assert OracleEventQueueStore(templated_cfg).native_backend_targets("txeventq") == (
+        "VTB_Q_ORDERS",
+        "VTB_Q_ALERTS",
+    )
+
+    missing_channels_cfg = OracleSyncConfig(
+        dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
+        share_pool=False,
+        extension_config={"events": {"backend": "aq", "aq_queue": "vtb_q_{channel}"}},
+    )
+    with pytest.raises(MigrationError, match="aq_channels"):
+        OracleEventQueueStore(missing_channels_cfg).native_backend_targets("aq")
+
+    qualified_queue_cfg = OracleSyncConfig(
+        dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
+        share_pool=False,
+        extension_config={"events": {"backend": "aq", "aq_queue": "schema.bad_queue"}},
+    )
+    with pytest.raises(MigrationError, match="bare unquoted"):
+        OracleEventQueueStore(qualified_queue_cfg).native_backend_targets("aq")
+
+    old_oracle_cfg = OracleSyncConfig(
+        dsn="oracle://scott:tiger@localhost:1521/FREEPDB1",
+        share_pool=False,
+        extension_config={"events": {"backend": "aq"}},
+    )
+    old_oracle_cfg._oracle_version_cache.set(VersionInfo(19, 3, 0))
+    with pytest.raises(MigrationError, match="Oracle 21c"):
+        OracleEventQueueStore(old_oracle_cfg).native_backend_targets("aq")
+
+
+class _InMemoryOracleEventTableState:
+    """In-memory Oracle event queue table double for table-backed ack and nack tests."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+        self.commits: int = 0
+        self.rollbacks: int = 0
+        self.executed: list[tuple[str, dict[str, Any] | None]] = []
+
+    def select_pending(self, channel: str) -> dict[str, Any] | None:
+        now = datetime.now(UTC)
+        for row in sorted(self.rows, key=lambda r: r["available_at"]):
+            if row["channel"] == channel and row["status"] == "pending" and row["available_at"] <= now:
+                return dict(row)
+        return None
+
+    def execute(self, sql: str, params: dict[str, Any] | None = None) -> int:
+        self.executed.append((sql, params))
+        bind = params or {}
+        upper = sql.lstrip().upper()
+        if upper.startswith("INSERT INTO"):
+            now = datetime.now(UTC)
+            self.rows.append(
+                {
+                    "event_id": bind["event_id"],
+                    "channel": bind["channel"],
+                    "payload_json": bind["payload_json"],
+                    "metadata_json": bind["metadata_json"],
+                    "status": "pending",
+                    "attempts": 0,
+                    "available_at": now,
+                    "created_at": now,
+                }
+            )
+            return 1
+        if "SET STATUS = 'LEASED'" in upper:
+            ev_id = bind["event_id"]
+            for row in self.rows:
+                if row["event_id"] == ev_id and row["status"] == "pending":
+                    row["status"] = "leased"
+                    row["attempts"] += 1
+                    return 1
+            return 0
+        if "SET STATUS = 'ACKED'" in upper:
+            ev_id = bind["event_id"]
+            for row in self.rows:
+                if row["event_id"] == ev_id:
+                    row["status"] = "acked"
+                    return 1
+            return 0
+        if "SET STATUS = 'PENDING'" in upper:
+            ev_id = bind["event_id"]
+            backoff = float(bind.get("backoff_seconds", 0.0))
+            next_available = datetime.now(UTC) + timedelta(seconds=backoff)
+            for row in self.rows:
+                if row["event_id"] == ev_id:
+                    row["status"] = "pending"
+                    row["available_at"] = next_available
+                    return 1
+            return 0
+        return 0
+
+
+class _InMemoryOracleTableEventsConfig:
+    """Sync or async config double providing sessions against `_InMemoryOracleEventTableState`."""
+
+    def __init__(
+        self,
+        state: _InMemoryOracleEventTableState,
+        extension_config: dict[str, Any] | None = None,
+        *,
+        asynchronous: bool = False,
+    ) -> None:
+        self._state = state
+        self.extension_config: dict[str, Any] = extension_config or {}
+        self._asynchronous = asynchronous
+
+    def provide_session(self, *_args: Any, **_kwargs: Any) -> Any:
+        state = self._state
+        if not self._asynchronous:
+
+            class _SyncDriver:
+                def select_one_or_none(self, sql: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+                    state.executed.append((sql, params))
+                    return state.select_pending((params or {})["channel"])
+
+                def execute(self, sql: str, params: dict[str, Any] | None = None) -> int:
+                    return state.execute(sql, params)
+
+                def commit(self) -> None:
+                    state.commits += 1
+
+                def rollback(self) -> None:
+                    state.rollbacks += 1
+
+            @contextlib.contextmanager
+            def _sync_ctx() -> Iterator[_SyncDriver]:
+                yield _SyncDriver()
+
+            return _sync_ctx()
+
+        class _AsyncDriver:
+            async def select_one_or_none(self, sql: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+                state.executed.append((sql, params))
+                return state.select_pending((params or {})["channel"])
+
+            async def execute(self, sql: str, params: dict[str, Any] | None = None) -> int:
+                return state.execute(sql, params)
+
+            async def commit(self) -> None:
+                state.commits += 1
+
+            async def rollback(self) -> None:
+                state.rollbacks += 1
+
+        @contextlib.asynccontextmanager
+        async def _async_ctx() -> AsyncIterator[_AsyncDriver]:
+            yield _AsyncDriver()
+
+        return _async_ctx()
+
+
+class _TxAQSyncSource:
+    """Sync transactional AQ source double tracking commit, rollback, and publish_aq calls."""
+
+    def __init__(self, *, transactional: bool = True, expose_publish: bool = False) -> None:
+        self.queue: deque[NotificationEvent] = deque()
+        self.commits = 0
+        self.rollbacks = 0
+        self.publish_calls: list[tuple[str, bytes | str]] = []
+        self.publish_aq_calls: list[tuple[str, bytes | str]] = []
+        self._transactional = transactional
+        if transactional:
+            self.session: Any = _SyncTxSession(self)
+        if expose_publish:
+            self.publish: Any = self._publish_impl
+
+    def _enqueue(self, channel: str, payload: bytes | str) -> None:
+        raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+        self.queue.append(NotificationEvent(channel=channel, payload=raw))
+
+    def _publish_impl(self, channel: str, payload: bytes | str) -> None:
+        self.publish_calls.append((channel, payload))
+        self._enqueue(channel, payload)
+
+    def publish_aq(self, queue_name: str, payload: bytes | str) -> str:
+        self.publish_aq_calls.append((queue_name, payload))
+        self._enqueue(queue_name, payload)
+        return "MSG0001"
+
+    def subscribe(self, channels: Any) -> None:
+        _ = channels
+
+    def listen(self) -> Iterator[NotificationEvent]:
+        while self.queue:
+            yield self.queue.popleft()
+
+
+class _SyncTxSession:
+    """Sync transactional session double counting commit and rollback calls."""
+
+    def __init__(self, owner: "_TxAQSyncSource") -> None:
+        self._owner = owner
+
+    def commit(self) -> None:
+        self._owner.commits += 1
+
+    def rollback(self) -> None:
+        self._owner.rollbacks += 1
+
+
+class _TxAQAsyncSource:
+    """Async transactional AQ source double delegating to `_TxAQSyncSource`."""
+
+    def __init__(self, *, transactional: bool = True, expose_publish: bool = False) -> None:
+        self._sync = _TxAQSyncSource(transactional=False, expose_publish=False)
+        if transactional:
+            self.session: Any = _AsyncTxSession(self._sync)
+        if expose_publish:
+            self.publish: Any = self._publish_impl
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sync, name)
+
+    async def _publish_impl(self, channel: str, payload: bytes | str) -> None:
+        self._sync._publish_impl(channel, payload)
+
+    async def publish_aq(self, queue_name: str, payload: bytes | str) -> str:
+        return self._sync.publish_aq(queue_name, payload)
+
+    async def subscribe(self, channels: Any) -> None:
+        _ = channels
+
+    async def listen(self) -> AsyncIterator[NotificationEvent]:
+        while self._sync.queue:
+            yield self._sync.queue.popleft()
+            await asyncio.sleep(0)
+
+
+class _AsyncTxSession:
+    """Async transactional session double delegating to `_TxAQSyncSource`."""
+
+    def __init__(self, owner: _TxAQSyncSource) -> None:
+        self._owner = owner
+
+    async def commit(self) -> None:
+        self._owner.commits += 1
+
+    async def rollback(self) -> None:
+        self._owner.rollbacks += 1
+
+
+async def test_oracle_table_events_ack_and_nack_transactional_redelivery(mode: Literal["sync", "async"]) -> None:
+    """Table-backed nack resets status to pending without double-incrementing attempts or buffering locally."""
+    state = _InMemoryOracleEventTableState()
+    backoff_state = _InMemoryOracleEventTableState()
+    is_async = mode == "async"
+    backend_cls: type[Any] = OracleAsyncEventsBackend if is_async else OracleSyncEventsBackend
+
+    cfg = _InMemoryOracleTableEventsConfig(state, asynchronous=is_async)
+    worker_a = backend_cls(cfg)
+    worker_b = backend_cls(cfg)
+    try:
+        event_id = await settle(mode, worker_a.publish("orders", {"order_id": 10}, {"trace": "t1"}))
+        claimed_a = await settle(mode, worker_a.dequeue("orders", poll_interval=0.01))
+        assert claimed_a is not None and claimed_a.event_id == event_id and claimed_a.attempts == 1
+        assert state.rows[0]["status"] == "leased" and state.rows[0]["attempts"] == 1
+
+        await settle(mode, worker_a.nack(event_id))
+        assert not hasattr(worker_a, "_buffers")
+        assert state.rows[0]["status"] == "pending" and state.rows[0]["attempts"] == 1
+        await settle(mode, worker_a.nack(event_id))
+        await settle(mode, worker_a.nack("unknown-event-id"))
+
+        claimed_b = await settle(mode, worker_b.dequeue("orders", poll_interval=0.01))
+        assert claimed_b is not None and claimed_b.event_id == event_id
+        assert claimed_b.payload == {"order_id": 10} and claimed_b.metadata == {"trace": "t1"}
+        assert claimed_b.attempts == 2
+        assert state.rows[0]["status"] == "leased" and state.rows[0]["attempts"] == 2
+
+        await settle(mode, worker_b.ack(event_id))
+        assert state.rows[0]["status"] == "acked"
+        await settle(mode, worker_b.ack("unknown-event-id"))
+        assert state.rows[0]["status"] == "acked"
+        assert await settle(mode, worker_a.dequeue("orders", poll_interval=0.0)) is None
+
+        backoff_worker = backend_cls(
+            _InMemoryOracleTableEventsConfig(
+                backoff_state, extension_config={"events": {"retry_backoff_seconds": 5.0}}, asynchronous=is_async
+            )
+        )
+        try:
+            backoff_id = await settle(mode, backoff_worker.publish("orders", {"order_id": 20}))
+            assert await settle(mode, backoff_worker.dequeue("orders", poll_interval=0.01)) is not None
+            await settle(mode, backoff_worker.nack(backoff_id))
+            assert backoff_state.rows[0]["status"] == "pending" and backoff_state.rows[0]["attempts"] == 1
+            last_sql, last_params = backoff_state.executed[-1]
+            assert "NUMTODSINTERVAL" in last_sql
+            assert last_params is not None and last_params["backoff_seconds"] == 5.0
+            assert await settle(mode, backoff_worker.dequeue("orders", poll_interval=0.0)) is None
+        finally:
+            await settle(mode, backoff_worker.shutdown())
+    finally:
+        await settle(mode, worker_a.shutdown())
+        await settle(mode, worker_b.shutdown())
+
+
+async def test_oracle_aq_events_ack_commit_and_nack_rollback_or_reenqueue(mode: Literal["sync", "async"]) -> None:
+    """AQ ack commits transactional sessions; nack rolls back or re-enqueues with incremented attempts."""
+    notify_cfg = OracleNotifyConfig(poll_timeout=0.05)
+    cfg_cls: type[Any] = OracleAsyncConfig if mode == "async" else OracleSyncConfig
+    src_cls: type[Any] = _TxAQAsyncSource if mode == "async" else _TxAQSyncSource
+    backend_cls: type[Any] = OracleAsyncEventsBackend if mode == "async" else OracleSyncEventsBackend
+    cfg = cfg_cls(dsn="oracle://scott:tiger@localhost:1521/FREEPDB1", share_pool=False)
+
+    tx_source = src_cls(transactional=True, expose_publish=True)
+    tx_backend = backend_cls(cfg, source=cast("Any", tx_source))
+    try:
+        ev1 = await settle(mode, tx_backend.publish("orders", {"step": 1}))
+        msg1 = await settle(mode, tx_backend.dequeue("orders", poll_interval=0.2))
+        assert msg1 is not None and msg1.event_id == ev1
+        await settle(mode, tx_backend.ack("unknown-event-id"))
+        await settle(mode, tx_backend.nack("unknown-event-id"))
+        assert tx_source.commits == 0 and tx_source.rollbacks == 0
+
+        await settle(mode, tx_backend.nack(ev1))
+        assert tx_source.rollbacks == 1 and len(tx_source.publish_calls) == 1
+
+        ev2 = await settle(mode, tx_backend.publish("orders", {"step": 2}))
+        msg2 = await settle(mode, tx_backend.dequeue("orders", poll_interval=0.2))
+        assert msg2 is not None and msg2.event_id == ev2
+        await settle(mode, tx_backend.ack(ev2))
+        assert tx_source.commits == 1
+        await settle(mode, tx_backend.ack(ev2))
+        assert tx_source.commits == 1
+    finally:
+        await settle(mode, tx_backend.shutdown())
+
+    if mode == "sync":
+        shared_source: Any = _TxAQSyncSource(transactional=False, expose_publish=True)
+        src1, src2 = shared_source, shared_source
+    else:
+        c1, c2 = StubAsyncOracleClient(), StubAsyncOracleClient()
+        c2._sync.aq_queues = c1._sync.aq_queues
+        src1 = AsyncOracleNotificationSource(AsyncOracleDriver(OracleConfig(), client=c1), config=notify_cfg)
+        src2 = AsyncOracleNotificationSource(AsyncOracleDriver(OracleConfig(), client=c2), config=notify_cfg)
+    consumer1, consumer2 = backend_cls(cfg, source=cast("Any", src1)), backend_cls(cfg, source=cast("Any", src2))
+    try:
+        ev_aq = await settle(mode, consumer1.publish("orders", {"order_id": 42}, {"origin": "aq"}))
+        first = await settle(mode, consumer1.dequeue("orders", poll_interval=0.2))
+        assert first is not None and first.event_id == ev_aq and first.attempts == 1
+        await settle(mode, consumer1.nack(ev_aq))
+        assert not hasattr(consumer1, "_buffers")
+    finally:
+        await settle(mode, consumer1.shutdown())
+    try:
+        redelivered = await settle(mode, consumer2.dequeue("orders", poll_interval=0.2))
+        assert redelivered is not None and redelivered.event_id == ev_aq
+        assert redelivered.payload == {"order_id": 42} and redelivered.metadata == {"origin": "aq"}
+        assert redelivered.attempts == 2
+        await settle(mode, consumer2.ack(ev_aq))
+    finally:
+        await settle(mode, consumer2.shutdown())
+
+    aq_only = src_cls(transactional=False, expose_publish=False)
+    await settle(mode, aq_only.publish_aq("orders", '{"event_id": "aq-only-1", "payload": {"k": "v"}}'))
+    aq_c1, aq_c2 = backend_cls(cfg, source=cast("Any", aq_only)), backend_cls(cfg, source=cast("Any", aq_only))
+    try:
+        d1 = await settle(mode, aq_c1.dequeue("orders", poll_interval=0.2))
+        assert d1 is not None and d1.attempts == 1
+        await settle(mode, aq_c1.nack(d1.event_id))
+        if mode == "async":
+            assert len(aq_only.publish_aq_calls) == 2
+    finally:
+        await settle(mode, aq_c1.shutdown())
+    try:
+        d2 = await settle(mode, aq_c2.dequeue("orders", poll_interval=0.2))
+        assert d2 is not None and d2.event_id == "aq-only-1" and d2.attempts == 2
+        await settle(mode, aq_c2.ack(d2.event_id))
+    finally:
+        await settle(mode, aq_c2.shutdown())
+
+
+async def test_oracle_events_preserve_unacked_on_transient_failure_and_restart_pump(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ack/nack preserve _unacked on transient failure and sync dequeue restarts finished pumps."""
+    is_async = mode == "async"
+    cfg_cls: type[Any] = OracleAsyncConfig if is_async else OracleSyncConfig
+    src_cls: type[Any] = _TxAQAsyncSource if is_async else _TxAQSyncSource
+    backend_cls: type[Any] = OracleAsyncEventsBackend if is_async else OracleSyncEventsBackend
+    cfg = cfg_cls(dsn="oracle://scott:tiger@localhost:1521/FREEPDB1", share_pool=False)
+    tx_source = src_cls(transactional=True, expose_publish=True)
+    backend = backend_cls(cfg, source=cast("Any", tx_source))
+    expected_commits = 0
+    try:
+        if not is_async:
+            assert backend.dequeue("orders", poll_interval=0.05) is None
+            keep_alive = threading.Event()
+            alive_pump = threading.Thread(target=keep_alive.wait, args=(2.0,), daemon=True)
+            alive_pump.start()
+            with backend._cond:
+                backend._pump_thread = alive_pump
+                backend._pump_done = True
+            try:
+                ev_race = backend.publish("orders", {"step": "race"})
+                msg_race = backend.dequeue("orders", poll_interval=0.2)
+                assert msg_race is not None and msg_race.event_id == ev_race
+                backend.ack(ev_race)
+                expected_commits = 1
+            finally:
+                keep_alive.set()
+                alive_pump.join(timeout=1.0)
+
+        ev1 = await settle(mode, backend.publish("orders", {"step": 1}))
+        msg1 = await settle(mode, backend.dequeue("orders", poll_interval=0.2))
+        assert msg1 is not None and msg1.event_id == ev1
+
+        orig_commit = tx_source.session.commit
+        orig_rollback = tx_source.session.rollback
+        fail_once = {"commit": True, "rollback": True}
+
+        flaky_commit: Any
+        flaky_rollback: Any
+        if is_async:
+
+            async def _flaky_commit_async() -> None:
+                if fail_once["commit"]:
+                    fail_once["commit"] = False
+                    raise RuntimeError("transient commit error")
+                await orig_commit()
+
+            async def _flaky_rollback_async() -> None:
+                if fail_once["rollback"]:
+                    fail_once["rollback"] = False
+                    raise RuntimeError("transient rollback error")
+                await orig_rollback()
+
+            flaky_commit, flaky_rollback = _flaky_commit_async, _flaky_rollback_async
+        else:
+
+            def _flaky_commit_sync() -> None:
+                if fail_once["commit"]:
+                    fail_once["commit"] = False
+                    raise RuntimeError("transient commit error")
+                orig_commit()
+
+            def _flaky_rollback_sync() -> None:
+                if fail_once["rollback"]:
+                    fail_once["rollback"] = False
+                    raise RuntimeError("transient rollback error")
+                orig_rollback()
+
+            flaky_commit, flaky_rollback = _flaky_commit_sync, _flaky_rollback_sync
+
+        monkeypatch.setattr(tx_source.session, "commit", flaky_commit)
+        with pytest.raises(RuntimeError, match="transient commit error"):
+            await settle(mode, backend.ack(ev1))
+        assert tx_source.commits == expected_commits
+        await settle(mode, backend.ack(ev1))
+        assert tx_source.commits == expected_commits + 1
+        await settle(mode, backend.ack(ev1))
+        assert tx_source.commits == expected_commits + 1
+
+        ev2 = await settle(mode, backend.publish("orders", {"step": 2}))
+        msg2 = await settle(mode, backend.dequeue("orders", poll_interval=0.2))
+        assert msg2 is not None and msg2.event_id == ev2
+
+        monkeypatch.setattr(tx_source.session, "rollback", flaky_rollback)
+        with pytest.raises(RuntimeError, match="transient rollback error"):
+            await settle(mode, backend.nack(ev2))
+        assert tx_source.rollbacks == 0
+        await settle(mode, backend.nack(ev2))
+        assert tx_source.rollbacks == 1
+    finally:
+        await settle(mode, backend.shutdown())

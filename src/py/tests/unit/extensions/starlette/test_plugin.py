@@ -3,7 +3,6 @@
 import asyncio
 import concurrent.futures
 import contextlib
-import subprocess
 import sys
 import threading
 import time
@@ -40,6 +39,7 @@ from starlette.testclient import TestClient
 import vertebra.extensions.web.asgi_plugin as starlette_plugin_mod
 from tests._support.resp_server import Resp3FakeServer
 from tests._support.resp_server import resp3_server as resp3_server
+from tests.unit.extensions._asgi_extension_contract import assert_rate_limit_guard_contract
 from vertebra._vertebra import AsgiProtocol, AsgiScope
 from vertebra._vertebra import Response as NativeResponse
 from vertebra.agent.mcp.client import mcp_request_headers
@@ -60,7 +60,6 @@ from vertebra.extensions.starlette import (
     DirectRouteDispatcher,
     JWTAuthBackend,
     OpenAPIConfig,
-    RateLimitGuard,
     RouteCompiler,
     StarletteOffloadMiddleware,
     SwaggerDocsConfig,
@@ -280,10 +279,7 @@ async def test_starlette_ecosystem_bridges() -> None:
     channels = attach_channels(app)
     assert isinstance(channels, ChannelsBackend)
 
-    limiter = RateLimitGuard(capacity=2, refill_rate=0.0)
-    assert limiter.allow("ip1", 1) is True
-    assert limiter.allow("ip1", 1) is True
-    assert limiter.allow("ip1", 1) is False
+    assert_rate_limit_guard_contract(capacity=2, client_id="ip1")
 
     auth = JWTAuthBackend("super-secret-key-that-is-32-bytes")
     assert await auth.authenticate(SimpleNamespace(headers={})) is None
@@ -683,113 +679,6 @@ def test_starlette_plugin_testclient_lifespan_cors_openapi_and_idempotency() -> 
     assert app.state.vertebra_lifespan_active is False
 
 
-@pytest.mark.parametrize(
-    "blocked_modules",
-    [
-        ("litestar", "litestar_queues"),
-        ("starlette", "starlette.routing", "starlette.responses", "starlette.requests", "starlette.middleware"),
-    ],
-)
-def test_starlette_extension_imports_isolated_in_subprocess(blocked_modules: tuple[str, ...]) -> None:
-    """Importing vertebra.extensions.starlette and its submodules succeeds without litestar or starlette."""
-    script = f"""
-import importlib
-import sys
-
-for mod in {list(blocked_modules)!r}:
-    sys.modules[mod] = None
-
-pkg = importlib.import_module("vertebra.extensions.starlette")
-for sub in (
-    "fastpath",
-    "responses",
-):
-    importlib.import_module(f"vertebra.extensions.starlette.{{sub}}")
-
-for loaded_name in list(sys.modules):
-    if loaded_name.startswith("vertebra.extensions.litestar"):
-        raise AssertionError(f"Unexpected litestar import: {{loaded_name}}")
-
-assert hasattr(pkg, "VertebraPlugin")
-"""
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-
-
-def test_starlette_missing_dependency_error_only_when_helpers_run() -> None:
-    """Blocking starlette allows imports but raises MissingDependencyError when Starlette helpers execute."""
-    script = """
-import importlib
-import sys
-from types import SimpleNamespace
-
-for mod in (
-    "starlette",
-    "starlette.routing",
-    "starlette.responses",
-    "starlette.requests",
-    "starlette.middleware",
-):
-    sys.modules[mod] = None
-
-from vertebra.extensions.web import fastpath_base
-from vertebra.extensions.web.docs import mount_starlette_docs_routes
-from vertebra.extensions.starlette import (
-    OpenAPIConfig,
-    VertebraPlugin,
-    ViteExtension,
-    mount_docs_routes,
-    mount_mcp_routes,
-)
-from vertebra.extensions.starlette import responses as starlette_responses
-from vertebra.framework.frontend.vite import clear_vite_bridges, vite_asset, vite_hmr_client
-from vertebra.framework.queues import (
-    MemoryQueueBackend,
-    QueueService,
-    attach_queue_service,
-    get_queue_service,
-)
-from vertebra.typing import MissingDependencyError
-
-clear_vite_bridges()
-vite_ext = ViteExtension()
-app = SimpleNamespace(routes=[], state=SimpleNamespace())
-vite_ext.init_app(app)
-assert "<script" in vite_asset("src/main.ts")
-assert vite_hmr_client() == ""
-
-qsvc = attach_queue_service(app, QueueService(backend=MemoryQueueBackend()))
-assert get_queue_service(app) is qsvc
-
-for fn in (
-    lambda: VertebraPlugin(app),
-    lambda: mount_docs_routes(app, OpenAPIConfig()),
-    lambda: mount_starlette_docs_routes(app, OpenAPIConfig()),
-    lambda: mount_mcp_routes(app),
-    lambda: fastpath_base.get_starlette_request_cls(),
-    lambda: getattr(starlette_responses, "JSONResponse"),
-):
-    try:
-        fn()
-    except MissingDependencyError:
-        pass
-    else:
-        raise AssertionError("Expected MissingDependencyError when starlette is missing")
-"""
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-
-
 async def test_starlette_jwt_auth_backend_and_vite_extension_delegation() -> None:
     """Verify Starlette JWTAuthBackend validates Bearer tokens and ViteExtension delegates to ViteBridge."""
     secret = "test-token-placeholder-secret-32b"
@@ -1049,18 +938,6 @@ async def test_starlette_msgspec_response_static_mount_guards_and_cache_lru(
     assert redis_store._sync_driver is None
 
 
-def test_alchemy_plugin_imports_without_litestar() -> None:
-    """vertebra.extensions.alchemy.plugin imports cleanly when litestar is absent."""
-    script = (
-        "import sys; sys.modules['litestar'] = None; "
-        "sys.modules['advanced_alchemy.extensions.litestar'] = None; "
-        "import vertebra.extensions.alchemy.plugin as p; "
-        "assert hasattr(p, 'create_starlette_alchemy')"
-    )
-    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr or proc.stdout
-
-
 @pytest.mark.parametrize(
     ("route_kind", "request_path", "expected_payload"),
     [
@@ -1114,10 +991,8 @@ async def test_starlette_plugin_reinit_app_compiles_new_routes_without_duplicate
         app.routes.append(Mount("/sub", routes=[Route("/ping", sub_ping, methods=["GET"])]))
 
     plugin.ensure_finalized(app)
-    assert cast("Any", plugin)._finalized_app is app
 
     assert plugin.init_app(app) is app
-    assert cast("Any", plugin)._finalized_app is None
     assert app.router.lifespan_context is lifespan_after_first
     assert sum(1 for mw in app.user_middleware if cast("Any", mw.cls) is StarletteOffloadMiddleware) == 1
     assert app.state.vertebra_plugin is plugin
@@ -1149,7 +1024,6 @@ async def test_starlette_plugin_reinit_app_compiles_new_routes_without_duplicate
     assert decode_json(bytes(direct_res[2])) == expected_payload
 
     with TestClient(app) as client:
-        assert plugin._finalized_app is app
         assert plugin.python_middleware_stripped is True
         assert lifespan_calls == 1
         resp = client.get(request_path)

@@ -62,6 +62,8 @@ __all__ = (
     "LazyAsyncStreamDriver",
     "LazySyncStreamDriver",
     "NativeBindConnection",
+    "ProtocolFakeAsyncCursor",
+    "ProtocolFakeSyncCursor",
     "RecordingAsyncConn",
     "RecordingAsyncCursor",
     "RecordingAsyncNativeDriver",
@@ -77,6 +79,10 @@ __all__ = (
     "SimulatedAsyncCoreDriver",
     "SimulatedSyncCoreDriver",
     "StoreFakeSpannerClient",
+    "StubConnection",
+    "StubCursor",
+    "StubDBAPI",
+    "StubQmarkDBAPI",
     "ToggleRollbackSyncDriver",
     "TrackingStream",
     "enter_context",
@@ -2235,3 +2241,235 @@ class ToggleRollbackSyncDriver(SQLiteSyncDriver):
         if should_fail:
             raise self._rollback_error
         super().rollback()
+
+
+class StubCursor:
+    """Offline PEP 249 cursor double recording executed SQL and serving scripted rows."""
+
+    def __init__(
+        self,
+        rows: "Sequence[tuple[Any, ...]] | None" = None,
+        *,
+        description: "Sequence[tuple[Any, ...]] | None" = None,
+        select_column: str | None = None,
+        lastrowid: int | None = None,
+        rowcount: int = 1,
+        result_sets: "Sequence[Sequence[tuple[Any, ...]]] | None" = None,
+        fail_on_substring: str | None = None,
+        drain: bool = True,
+        record_executemany_in_executed: bool = False,
+    ) -> None:
+        self._rows: list[tuple[Any, ...]] = list(rows or ())
+        self._select_column = select_column
+        self._result_sets: list[list[tuple[Any, ...]]] | None = (
+            [list(rs) for rs in result_sets] if result_sets is not None else None
+        )
+        self._fail_on_substring = fail_on_substring
+        self._drain = drain
+        self._record_executemany_in_executed = record_executemany_in_executed
+        self.description: list[tuple[Any, ...]] | None = list(description) if description is not None else None
+        self.rowcount: int = rowcount
+        self.lastrowid: int | None = lastrowid
+        self.arraysize: int = 1
+        self.executed: list[tuple[str, Any]] = []
+        self.executemany_calls: list[tuple[str, list[Any]]] = []
+        self.closed: bool = False
+
+    def execute(self, statement: str, parameters: Any = None) -> None:
+        """Record ``statement`` and update description or active result set."""
+        self.executed.append((statement, parameters))
+        if self._fail_on_substring and self._fail_on_substring in statement:
+            msg = f"Injected execution failure for {self._fail_on_substring}"
+            raise RuntimeError(msg)
+        if self._select_column is not None:
+            if statement.strip().upper().startswith("SELECT"):
+                self.description = [(self._select_column, None, None, None, None, None, None)]
+            else:
+                self.description = None
+        if self._result_sets is not None:
+            self._rows = self._result_sets.pop(0) if self._result_sets else []
+
+    def executemany(self, statement: str, seq_of_parameters: "Iterable[Any]") -> None:
+        """Record batched execution parameters and update ``rowcount``."""
+        batch = list(seq_of_parameters)
+        self.executemany_calls.append((statement, batch))
+        if self._record_executemany_in_executed:
+            self.executed.append((statement, batch))
+        self.description = None
+        self.rowcount = len(batch)
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        """Return the next buffered row, popping it when ``drain`` is enabled."""
+        if not self._rows:
+            return None
+        return self._rows.pop(0) if self._drain else self._rows[0]
+
+    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        """Return up to ``size`` (or ``arraysize``) buffered rows."""
+        count = self.arraysize if size is None else size
+        chunk = self._rows[:count]
+        if self._drain:
+            self._rows = self._rows[count:]
+        return chunk
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        """Return buffered rows, clearing them when ``drain`` is enabled."""
+        rows = list(self._rows)
+        if self._drain:
+            self._rows.clear()
+        return rows
+
+    def close(self) -> None:
+        """Mark the cursor closed."""
+        self.closed = True
+
+    def __enter__(self) -> Self:
+        """Enter the cursor context manager."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: "TracebackType | None" = None,
+    ) -> None:
+        """Close the cursor on context exit."""
+        self.close()
+
+
+class StubConnection:
+    """Offline PEP 249 connection double returning a shared ``StubCursor``."""
+
+    def __init__(self, cursor: StubCursor, *, mode: str = "rest", autocommit: bool = True) -> None:
+        self._cursor = cursor
+        self.mode = mode
+        self.autocommit = autocommit
+        self.closed: bool = False
+        self.committed: int = 0
+        self.rolled_back: int = 0
+
+    def cursor(self) -> StubCursor:
+        """Return the configured stub cursor."""
+        return self._cursor
+
+    def commit(self) -> None:
+        """Record a commit call."""
+        self.committed += 1
+
+    def rollback(self) -> None:
+        """Record a rollback call."""
+        self.rolled_back += 1
+
+    def close(self) -> None:
+        """Mark the connection closed."""
+        self.closed = True
+
+
+class StubDBAPI:
+    """Minimal PEP 249 module double for offline SQLAlchemy dialect tests."""
+
+    paramstyle: str = "named"
+
+    class Error(Exception):
+        """Base DB-API error class."""
+
+
+class StubQmarkDBAPI(StubDBAPI):
+    """Minimal PEP 249 module double using ``qmark`` parameter style."""
+
+    paramstyle: str = "qmark"
+
+
+class ProtocolFakeSyncCursor:
+    """PEP 249 sync cursor delegating ``execute`` to ``driver.execute_with_description``."""
+
+    def __init__(self, driver: Any) -> None:
+        self._driver = driver
+        self._rows: list[tuple[Any, ...]] = []
+        self.description: tuple[tuple[Any, ...], ...] | None = None
+        self.rowcount: int = 0
+        self.lastrowid: int | None = None
+        self.arraysize: int = 1
+
+    def execute(self, sql: str, parameters: Any = ()) -> None:
+        """Execute ``sql`` through the driver double and buffer returned rows."""
+        rows, desc = self._driver.execute_with_description(sql, parameters)
+        self._rows = list(rows)
+        self.description = desc
+        self.rowcount = len(self._rows) if desc else 1
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        """Pop and return the next buffered row, or ``None`` when exhausted."""
+        if not self._rows:
+            return None
+        return self._rows.pop(0)
+
+    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        """Pop and return up to ``size`` (or ``arraysize``) buffered rows."""
+        count = self.arraysize if size is None else size
+        out = self._rows[:count]
+        self._rows = self._rows[count:]
+        return out
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        """Return and clear all remaining buffered rows."""
+        rows = list(self._rows)
+        self._rows.clear()
+        return rows
+
+    def close(self) -> None:
+        """No-op close."""
+        return
+
+
+class ProtocolFakeAsyncCursor:
+    """PEP 249 async cursor wrapping a ``ProtocolFakeSyncCursor``."""
+
+    def __init__(self, sync_cursor: ProtocolFakeSyncCursor) -> None:
+        self._cursor = sync_cursor
+
+    @property
+    def description(self) -> tuple[tuple[Any, ...], ...] | None:
+        """Return the underlying cursor description."""
+        return self._cursor.description
+
+    @property
+    def rowcount(self) -> int:
+        """Return the underlying cursor rowcount."""
+        return self._cursor.rowcount
+
+    @property
+    def lastrowid(self) -> int | None:
+        """Return the underlying cursor lastrowid."""
+        return self._cursor.lastrowid
+
+    @property
+    def arraysize(self) -> int:
+        """Return the underlying cursor arraysize."""
+        return self._cursor.arraysize
+
+    @arraysize.setter
+    def arraysize(self, value: int) -> None:
+        """Set the underlying cursor arraysize."""
+        self._cursor.arraysize = value
+
+    async def execute(self, sql: str, parameters: Any = ()) -> Self:
+        """Execute ``sql`` through the wrapped sync cursor."""
+        self._cursor.execute(sql, parameters)
+        return self
+
+    async def fetchone(self) -> tuple[Any, ...] | None:
+        """Pop and return the next buffered row."""
+        return self._cursor.fetchone()
+
+    async def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        """Pop and return up to ``size`` buffered rows."""
+        return self._cursor.fetchmany(size)
+
+    async def fetchall(self) -> list[tuple[Any, ...]]:
+        """Return and clear all remaining buffered rows."""
+        return self._cursor.fetchall()
+
+    async def close(self) -> None:
+        """Close the wrapped cursor."""
+        self._cursor.close()

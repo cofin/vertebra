@@ -1,11 +1,14 @@
 """Shared HTTP, server, agent, MCP, A2A, SSE, and security test doubles."""
 
 import asyncio
+import contextlib
 import inspect
+import ssl
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from typing import Any, cast
 
 import jwt as pyjwt
@@ -48,6 +51,8 @@ __all__ = (
     "YieldingCacheStore",
     "a2a_caller",
     "a2a_message",
+    "await_tls_peer_close",
+    "clear_ambient_cloud_env",
     "cleared_cookie_names",
     "dispatch_collect",
     "drain_stream",
@@ -61,6 +66,7 @@ __all__ = (
     "rsa_key_pair",
     "run_threads",
     "sample_a2a_card",
+    "serve_http_loopback",
     "stateless_mcp_json",
     "stateless_mcp_request",
     "status_route",
@@ -551,3 +557,87 @@ def rsa_key_pair(kid: str = "rsa-1") -> tuple[Any, dict[str, Any]]:
     jwk = cast("dict[str, Any]", decode_json(RSAAlgorithm.to_jwk(private_key.public_key())))
     jwk.update(kid=kid, alg="RS256", use="sig")
     return private_key, jwk
+
+
+_AMBIENT_CLOUD_ENV_KEYS: tuple[str, ...] = (
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_ENDPOINT_URL_STS",
+    "AWS_ENDPOINT_URL_SSO",
+    "AWS_ENDPOINT_URL",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_EC2_METADATA_DISABLED",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
+    "AZURE_TENANT_ID",
+    "AZURE_CLIENT_ID",
+    "AZURE_CLIENT_SECRET",
+    "AZURE_FEDERATED_TOKEN_FILE",
+    "AZURE_AUTHORITY_HOST",
+    "IDENTITY_ENDPOINT",
+    "IDENTITY_HEADER",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+)
+
+
+def clear_ambient_cloud_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clear ambient AWS, Azure, and HTTP proxy variables for isolated credential-chain tests."""
+    for env_key in _AMBIENT_CLOUD_ENV_KEYS:
+        monkeypatch.delenv(env_key, raising=False)
+
+
+def await_tls_peer_close(tls_conn: ssl.SSLSocket) -> None:
+    """Read until the client closes its side of a TLS connection.
+
+    Closing the server socket while the client is still sending its ``close_notify`` makes macOS
+    answer with a TCP reset, which surfaces as ``ConnectionResetError`` from the client's
+    ``StreamWriter.wait_closed()``. Draining to EOF keeps the shutdown orderly on every platform.
+
+    Args:
+        tls_conn: Server-side TLS socket that has finished writing its response.
+    """
+    tls_conn.settimeout(2.0)
+    with contextlib.suppress(OSError):
+        while tls_conn.recv(1024):
+            pass
+
+
+@contextlib.contextmanager
+def serve_http_loopback(
+    handler_cls: type[BaseHTTPRequestHandler],
+    *,
+    threaded: bool = True,
+    poll_interval: float = 0.01,
+) -> Iterator[tuple[HTTPServer, int, str]]:
+    """Serve ``handler_cls`` on an ephemeral ``127.0.0.1`` port and yield ``(server, port, base_url)``."""
+    server_cls: type[HTTPServer] = ThreadingHTTPServer if threaded else HTTPServer
+    server = server_cls(("127.0.0.1", 0), handler_cls)
+    port = server.server_port
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": poll_interval},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        yield server, port, f"http://127.0.0.1:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

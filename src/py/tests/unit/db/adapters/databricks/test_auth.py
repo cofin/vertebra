@@ -71,7 +71,11 @@ def start_oauth_server() -> "Iterator[Any]":
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         servers.append(server)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         thread.start()
         return f"http://127.0.0.1:{server.server_port}", state
 
@@ -322,7 +326,7 @@ def test_cli_provider_gcloud_caches_with_fallback_ttl(monkeypatch: pytest.Monkey
 
     def _fake_run(argv: Any, *, timeout_s: float) -> str:
         calls.append((list(argv), timeout_s))
-        return f"ya29.gcloud-{len(calls)}\n"
+        return f"test-gcloud-token-placeholder-{len(calls)}\n"
 
     monkeypatch.setattr(auth_module, "run_cli_token_command", _fake_run)
     monkeypatch.setattr(cli_module, "run_cli_token_command", _fake_run)
@@ -335,18 +339,18 @@ def test_cli_provider_gcloud_caches_with_fallback_ttl(monkeypatch: pytest.Monkey
         environ={},
     )
     assert provider.is_static() is False
-    assert provider.get_token() == "ya29.gcloud-1"
+    assert provider.get_token() == "test-gcloud-token-placeholder-1"
     assert calls == [(["gcloud", "auth", "print-access-token"], 7.5)]
 
     clock[0] += DEFAULT_CLI_FALLBACK_TTL_SECONDS - 60.0
-    assert provider.get_token() == "ya29.gcloud-1"
+    assert provider.get_token() == "test-gcloud-token-placeholder-1"
     assert len(calls) == 1
 
     clock[0] += 40.0
-    assert provider.get_token() == "ya29.gcloud-2"
+    assert provider.get_token() == "test-gcloud-token-placeholder-2"
     assert len(calls) == 2
 
-    assert provider.get_token(force_refresh=True) == "ya29.gcloud-3"
+    assert provider.get_token(force_refresh=True) == "test-gcloud-token-placeholder-3"
     assert len(calls) == 3
 
 

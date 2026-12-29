@@ -6,12 +6,14 @@ from typing import Any
 
 import jwt as pyjwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from tests._support.http import JWT_ISSUER, JWT_SECRET, hs256_token, rsa_key_pair
-from tests.unit._wire import StubRequester, SyncStubRequester
+from tests.unit._wire import StubRequester, SyncStubRequester, WireResponse, WireServer
 from vertebra._vertebra import HttpResponse
 from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException
 from vertebra.framework.security import (
+    AuthenticatedPrincipal,
     JWKSConfig,
     JWKSUnavailableError,
     JWKSVerifier,
@@ -401,3 +403,293 @@ def test_jwks_verifier_o1_kid_lookup_and_multi_loop_safety() -> None:
     assert single_snapshot is not None
     assert single_snapshot[1] is not None
     assert single_verifier._lookup_key(None) is single_snapshot[1]
+
+
+async def test_jwks_verifier_caches_keys_and_coalesces_kid_rotation() -> None:
+    """JWKSVerifier caches keys, handles Basic/None headers, and coalesces concurrent ES256 kid rotation fetches."""
+    rsa_priv_1, rsa_jwk_1 = rsa_key_pair("kid-1")
+    ec_priv_2 = ec.generate_private_key(ec.SECP256R1())
+    ec_jwk_2 = pyjwt.algorithms.ECAlgorithm.to_jwk(ec_priv_2.public_key(), as_dict=True)
+    ec_jwk_2["kid"] = "kid-2"
+    ec_jwk_2["use"] = "sig"
+    ec_jwk_2["alg"] = "ES256"
+
+    active_keys: list[dict[str, Any]] = [rsa_jwk_1]
+    fetch_count = 0
+    now_value = 1000.0
+
+    def handler(*_: Any) -> HttpResponse:
+        nonlocal fetch_count
+        fetch_count += 1
+        return HttpResponse(200, content=encode_json_bytes({"keys": active_keys}))
+
+    verifier = JWKSVerifier(
+        JWKSConfig(
+            jwks_url="https://idp.example.com/.well-known/jwks.json",
+            issuer="https://idp.example.com",
+            audience="vertebra-api",
+            cache_ttl_seconds=300.0,
+            min_refresh_interval_seconds=5.0,
+        ),
+        async_client=StubRequester(handler),
+        clock=lambda: now_value,
+    )
+    try:
+        future_exp = int(time.time()) + 300
+        tok1 = pyjwt.encode(
+            {
+                "sub": "user-1",
+                "iss": "https://idp.example.com",
+                "aud": "vertebra-api",
+                "exp": future_exp,
+                "scope": "read write",
+            },
+            rsa_priv_1,
+            algorithm="RS256",
+            headers={"kid": "kid-1"},
+        )
+        p1 = await verifier.verify_token(tok1)
+        p2 = await verifier.verify_header(f"Bearer {tok1}")
+        assert isinstance(p1, AuthenticatedPrincipal)
+        assert p1.sub == "user-1"
+        assert p1.scopes == ("read", "write")
+        assert p1.is_authenticated is True
+        assert p1.display_name == "user-1"
+        assert p2 == p1
+        assert fetch_count == 1
+        assert await verifier.verify_header(None) is None
+        assert await verifier.verify_header("Basic test-token-placeholder") is None
+
+        active_keys = [rsa_jwk_1, ec_jwk_2]
+        now_value += 10.0
+        tok2 = pyjwt.encode(
+            {
+                "sub": "user-2",
+                "iss": "https://idp.example.com",
+                "aud": "vertebra-api",
+                "exp": future_exp,
+                "scopes": ["admin"],
+            },
+            ec_priv_2,
+            algorithm="ES256",
+            headers={"kid": "kid-2"},
+        )
+        results = await asyncio.gather(*(verifier.verify_token(tok2) for _ in range(5)))
+        assert fetch_count == 2
+        assert all(item.sub == "user-2" and item.scopes == ("admin",) for item in results)
+    finally:
+        await verifier.aclose()
+
+
+@pytest.mark.parametrize(
+    ("alg", "key_kind"),
+    [
+        ("ES384", "p384"),
+        ("ES512", "p521"),
+        ("RS384", "rsa"),
+        ("RS512", "rsa"),
+        ("PS384", "rsa"),
+        ("PS512", "rsa"),
+    ],
+)
+def test_jwks_default_algorithms_accept_stronger_asymmetric_tokens(alg: str, key_kind: str) -> None:
+    """Default JWKSConfig accepts P-384/P-521 ECDSA and SHA-384/512 RSA/RSA-PSS tokens."""
+    if key_kind == "p384":
+        priv_key: Any = ec.generate_private_key(ec.SECP384R1())
+        jwk = pyjwt.algorithms.ECAlgorithm.to_jwk(priv_key.public_key(), as_dict=True)
+    elif key_kind == "p521":
+        priv_key = ec.generate_private_key(ec.SECP521R1())
+        jwk = pyjwt.algorithms.ECAlgorithm.to_jwk(priv_key.public_key(), as_dict=True)
+    else:
+        priv_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+        jwk = pyjwt.algorithms.RSAAlgorithm.to_jwk(priv_key.public_key(), as_dict=True)
+    jwk["kid"] = f"kid-{alg}"
+    jwk["use"] = "sig"
+    jwk["alg"] = alg
+
+    verifier = JWKSVerifier(
+        JWKSConfig(
+            jwks_url="https://idp.example.com/jwks.json",
+            issuer="https://idp.example.com",
+            audience="api-svc",
+        ),
+        sync_client=SyncStubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [jwk]}))),
+    )
+    try:
+        token = pyjwt.encode(
+            {"sub": "user-pq", "iss": "https://idp.example.com", "aud": "api-svc", "exp": int(time.time()) + 60},
+            priv_key,
+            algorithm=alg,
+            headers={"kid": jwk["kid"]},
+        )
+        assert verifier.verify_token_sync(token).sub == "user-pq"
+    finally:
+        verifier.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["unknown-kid", "tampered-sig", "wrong-iss", "wrong-aud", "expired", "premature", "alg-none"],
+)
+def test_jwks_verifier_rejects_invalid_tokens_and_sync_fetch_errors(case: str) -> None:
+    """JWKSVerifier rejects unknown kids, tampered signatures, wrong claims, expired/premature tokens, and alg=none."""
+    rsa_priv, rsa_jwk = rsa_key_pair("kid-main")
+    other_priv, _ = rsa_key_pair("kid-other")
+    verifier = JWKSVerifier(
+        JWKSConfig(
+            jwks_url="https://idp.example.com/jwks.json",
+            issuer="https://idp.example.com",
+            audience="api-svc",
+        ),
+        sync_client=SyncStubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [rsa_jwk]}))),
+    )
+    try:
+        now = int(time.time())
+        if case == "unknown-kid":
+            token = pyjwt.encode(
+                {"sub": "u", "iss": "https://idp.example.com", "aud": "api-svc", "exp": now + 60},
+                rsa_priv,
+                algorithm="RS256",
+                headers={"kid": "missing-kid"},
+            )
+        elif case == "tampered-sig":
+            token = pyjwt.encode(
+                {"sub": "u", "iss": "https://idp.example.com", "aud": "api-svc", "exp": now + 60},
+                other_priv,
+                algorithm="RS256",
+                headers={"kid": "kid-main"},
+            )
+        elif case == "wrong-iss":
+            token = pyjwt.encode(
+                {"sub": "u", "iss": "https://evil.example.com", "aud": "api-svc", "exp": now + 60},
+                rsa_priv,
+                algorithm="RS256",
+                headers={"kid": "kid-main"},
+            )
+        elif case == "wrong-aud":
+            token = pyjwt.encode(
+                {"sub": "u", "iss": "https://idp.example.com", "aud": "wrong-aud", "exp": now + 60},
+                rsa_priv,
+                algorithm="RS256",
+                headers={"kid": "kid-main"},
+            )
+        elif case == "expired":
+            token = pyjwt.encode(
+                {"sub": "u", "iss": "https://idp.example.com", "aud": "api-svc", "exp": now - 60},
+                rsa_priv,
+                algorithm="RS256",
+                headers={"kid": "kid-main"},
+            )
+        elif case == "premature":
+            token = pyjwt.encode(
+                {"sub": "u", "iss": "https://idp.example.com", "aud": "api-svc", "exp": now + 600, "nbf": now + 300},
+                rsa_priv,
+                algorithm="RS256",
+                headers={"kid": "kid-main"},
+            )
+        else:
+            token = pyjwt.encode(
+                {"sub": "u", "iss": "https://idp.example.com", "aud": "api-svc", "exp": now + 60},
+                "",
+                algorithm="none",
+                headers={"kid": "kid-main"},
+            )
+
+        with pytest.raises(ValueError):
+            verifier.verify_token_sync(token)
+    finally:
+        verifier.close()
+
+
+@pytest.mark.parametrize(
+    ("config_audience", "call_audience", "token_audience", "accepted"),
+    [
+        pytest.param(None, None, None, True, id="no-audience-anywhere"),
+        pytest.param(None, None, "api-svc", False, id="unexpected-audience-claim"),
+        pytest.param(None, "api-svc", "api-svc", True, id="per-call-audience-matches"),
+        pytest.param(None, "api-svc", "other-svc", False, id="per-call-audience-differs"),
+        pytest.param("api-svc", None, "api-svc", True, id="configured-audience-matches"),
+        pytest.param("api-svc", None, None, False, id="configured-audience-missing-from-token"),
+        pytest.param("api-svc", "billing-svc", "billing-svc", True, id="per-call-audience-replaces-configured"),
+        pytest.param("api-svc", "billing-svc", "api-svc", False, id="configured-audience-not-used-with-per-call"),
+    ],
+)
+def test_jwks_verifier_checks_audience_against_configured_or_per_call_value(
+    config_audience: str | None, call_audience: str | None, token_audience: str | None, accepted: bool
+) -> None:
+    """A token's aud claim must match the expected audience and is refused when no audience is expected."""
+    rsa_priv, rsa_jwk = rsa_key_pair("kid-main")
+    verifier = JWKSVerifier(
+        JWKSConfig(jwks_url="https://idp.example.com/jwks.json", audience=config_audience),
+        sync_client=SyncStubRequester(lambda *_: HttpResponse(200, content=encode_json_bytes({"keys": [rsa_jwk]}))),
+    )
+    claims: dict[str, Any] = {"sub": "u", "exp": int(time.time()) + 60}
+    if token_audience is not None:
+        claims["aud"] = token_audience
+    token = pyjwt.encode(claims, rsa_priv, algorithm="RS256", headers={"kid": "kid-main"})
+    try:
+        if accepted:
+            assert verifier.verify_token_sync(token, audience=call_audience).sub == "u"
+        else:
+            with pytest.raises(ValueError, match="JWT verification failed"):
+                verifier.verify_token_sync(token, audience=call_audience)
+    finally:
+        verifier.close()
+
+
+async def test_jwks_verifier_fetches_over_native_client() -> None:
+    """A verifier without an injected client fetches its key set over the native client."""
+    rsa_priv, rsa_jwk = rsa_key_pair("kid-native")
+    async with WireServer(
+        lambda _: WireResponse(
+            headers=(("Content-Type", "application/json"),), chunks=(encode_json_bytes({"keys": [rsa_jwk]}),)
+        )
+    ) as server:
+        verifier = JWKSVerifier(
+            JWKSConfig(jwks_url=f"{server.url}/jwks.json", audience="api", allow_loopback_http=True)
+        )
+        token = pyjwt.encode(
+            {"sub": "u", "aud": "api", "exp": int(time.time()) + 60},
+            rsa_priv,
+            algorithm="RS256",
+            headers={"kid": "kid-native"},
+        )
+        principal = await verifier.verify_token(token)
+        await verifier.aclose()
+    assert principal.claims["sub"] == "u"
+    assert [(request.method, request.target, request.header("accept")) for request in server.requests] == [
+        ("GET", "/jwks.json", "application/json")
+    ]
+
+
+async def test_jwks_verifier_rejects_invalid_json_and_jwt_guard_bearer_edges() -> None:
+    """JWKSVerifier rejects invalid JSON responses and JWTAuthGuard handles Basic, scopes, and malformed bearer."""
+    rsa_priv, _ = rsa_key_pair("kid-1")
+    token = pyjwt.encode(
+        {"sub": "u", "exp": int(time.time()) + 60},
+        rsa_priv,
+        algorithm="RS256",
+        headers={"kid": "kid-1"},
+    )
+    bad_json_verifier = JWKSVerifier(
+        JWKSConfig(jwks_url="https://idp.example.com/jwks"),
+        async_client=StubRequester(lambda *_: HttpResponse(200, content=b"not-json")),
+    )
+    try:
+        with pytest.raises(ValueError):
+            await bad_json_verifier.verify_token(token)
+    finally:
+        await bad_json_verifier.aclose()
+
+    secret = b"test-token-placeholder-secret-32-bytes"
+    hmac_token = pyjwt.encode(
+        {"sub": "hmac-user", "scope": "items:read", "exp": int(time.time()) + 60}, secret, algorithm="HS256"
+    )
+    guard = JWTAuthGuard(secret)
+    assert guard.verify_header("Basic test-token-placeholder") is None
+    principal = guard.verify_header(f"Bearer {hmac_token}")
+    assert principal is not None
+    assert principal.sub == "hmac-user"
+    assert principal.scopes == ("items:read",)
+    with pytest.raises(ValueError):
+        guard.verify_header("Bearer test-token-placeholder")

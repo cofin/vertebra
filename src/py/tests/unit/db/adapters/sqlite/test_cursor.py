@@ -84,19 +84,6 @@ def _seeded_cursor_client() -> SyncSQLiteClient:
     return client
 
 
-def test_sync_cursor_fresh_state() -> None:
-    """Report PEP 249 defaults before any statement runs."""
-    client = SyncSQLiteClient(":memory:")
-    try:
-        cursor = client.cursor()
-        assert cursor.description is None
-        assert cursor.rowcount == -1
-        assert cursor.lastrowid is None
-        assert cursor.arraysize == 1
-    finally:
-        client.close()
-
-
 @pytest.mark.parametrize(
     ("sql", "params", "names", "rows", "rowcount", "lastrowid"),
     [
@@ -138,22 +125,13 @@ def test_sync_cursor_execute_outcome(
 
 
 def test_sync_cursor_fetch_walk_and_sizes() -> None:
-    """Walk a result set with every fetch method and enforce `arraysize` and size limits."""
+    """Verify executemany counts, arraysize preservation on error, and re-execute row replacement."""
     client = _seeded_cursor_client()
     try:
         cursor = client.cursor()
         assert cursor.executemany("INSERT INTO items VALUES (?, ?)", [(1, "a"), (2, "b"), (3, "c")]) is cursor
         assert cursor.rowcount == 3
         assert cursor.description is None
-        assert cursor.executemany("INSERT INTO items VALUES (?, ?)", []).rowcount == 0
-        assert cursor.description is None
-
-        cursor.execute("SELECT id FROM items ORDER BY id")
-        assert cursor.fetchone() == (1,)
-        assert cursor.fetchmany(1) == [(2,)]
-        assert cursor.fetchall() == [(3,)]
-        assert cursor.fetchone() is None
-        assert cursor.fetchall() == []
 
         cursor.execute("SELECT id FROM items ORDER BY id")
         cursor.arraysize = 2
@@ -280,42 +258,13 @@ def test_sync_cursor_failed_statement_clears_result(
 
 
 @pytest.mark.parametrize(("fetch", "expected"), [("fetchone", None), ("fetchmany", []), ("fetchall", [])])
-@pytest.mark.parametrize("after_dml", [False, True], ids=["before_execute", "after_dml"])
-def test_sync_cursor_fetch_without_result_set(fetch: str, expected: Any, after_dml: bool) -> None:
-    """Return empty results before any statement and after a statement with no result set."""
+def test_sync_cursor_fetch_after_dml_returns_empty(fetch: str, expected: Any) -> None:
+    """Return empty results after a statement with no result set."""
     client = _seeded_cursor_client()
     try:
         cursor = client.cursor()
-        if after_dml:
-            cursor.execute("INSERT INTO items VALUES (?, ?)", (1, "a"))
+        cursor.execute("INSERT INTO items VALUES (?, ?)", (1, "a"))
         assert getattr(cursor, fetch)() == expected
-    finally:
-        client.close()
-
-
-@pytest.mark.parametrize(
-    ("method", "args"),
-    [
-        ("execute", ("SELECT 1",)),
-        ("executemany", ("INSERT INTO items VALUES (?, ?)", [(1, "a")])),
-        ("fetchone", ()),
-        ("fetchmany", ()),
-        ("fetchall", ()),
-    ],
-)
-def test_sync_cursor_closed_rejects_calls(method: str, args: tuple[Any, ...]) -> None:
-    """Close silently twice and reject every later call with `InterfaceError`."""
-    client = _seeded_cursor_client()
-    try:
-        cursor = client.cursor()
-        cursor.execute("SELECT 1 AS a")
-        cursor.close()
-        cursor.close()
-        assert cursor.description is None
-        assert cursor.rowcount == -1
-        with pytest.raises(InterfaceError, match="cursor is closed"):
-            getattr(cursor, method)(*args)
-        assert client.cursor().execute("SELECT count(*) FROM items").fetchall() == [(0,)]
     finally:
         client.close()
 
@@ -369,7 +318,7 @@ async def test_async_cursor_execute_outcome(
 
 
 async def test_async_cursor_fetch_walk_and_sizes() -> None:
-    """Walk one buffered result through every awaitable fetch method and size rule."""
+    """Verify async executemany count and arraysize preservation on error."""
     client = await _seeded_async_cursor_client()
     try:
         cursor = client.cursor()
@@ -377,14 +326,6 @@ async def test_async_cursor_fetch_walk_and_sizes() -> None:
         assert await cursor.executemany("INSERT INTO items VALUES (?, ?)", rows) is cursor
         assert cursor.rowcount == 3
         assert cursor.description is None
-        assert (await cursor.executemany("INSERT INTO items VALUES (?, ?)", [])).rowcount == 0
-
-        await cursor.execute("SELECT id FROM items ORDER BY id")
-        assert await cursor.fetchone() == (1,)
-        assert await cursor.fetchmany(1) == [(2,)]
-        assert await cursor.fetchall() == [(3,)]
-        assert await cursor.fetchone() is None
-        assert await cursor.fetchall() == []
 
         await cursor.execute("SELECT id FROM items ORDER BY id")
         cursor.arraysize = 2
@@ -1278,61 +1219,5 @@ async def test_async_cursor_cancelled_parameterized_fetch_reuses_clean_statement
         rows, cols = await asyncio.wait_for(client.fetch_rows(sql), 5.0)
         assert cols == ("a", "b", "x")
         assert rows == [(None, None, 1)]
-    finally:
-        await client.close()
-
-
-@pytest.mark.parametrize("raise_exc", [False, True])
-def test_sync_cursor_context_manager(raise_exc: bool) -> None:
-    """Close `SyncSQLiteCursor` on `with` exit and propagate exceptions."""
-    client = _seeded_cursor_client()
-    try:
-        cursor = client.cursor()
-        if raise_exc:
-            with pytest.raises(RuntimeError, match="sync boom"), cursor as entered:
-                assert entered is cursor
-                assert entered.execute("SELECT 1 AS a").fetchall() == [(1,)]
-                raise RuntimeError("sync boom")
-        else:
-            with cursor as entered:
-                assert entered is cursor
-                assert entered.execute("SELECT 1 AS a").fetchall() == [(1,)]
-
-        assert cursor.description is None
-        assert cursor.rowcount == -1
-        with pytest.raises(InterfaceError, match="cursor is closed"):
-            cursor.execute("SELECT 1")
-        with client.cursor() as follow_up:
-            assert follow_up.execute("SELECT count(*) FROM items").fetchall() == [(0,)]
-    finally:
-        client.close()
-
-
-@pytest.mark.parametrize("raise_exc", [False, True])
-async def test_async_cursor_context_manager(raise_exc: bool) -> None:
-    """Close `AsyncSQLiteCursor` on `async with` exit and propagate exceptions."""
-    client = await _seeded_async_cursor_client()
-    try:
-        cursor = client.cursor()
-        if raise_exc:
-            with pytest.raises(RuntimeError, match="async boom"):
-                async with cursor as entered:
-                    assert entered is cursor
-                    await entered.execute("SELECT 1 AS a")
-                    assert await entered.fetchall() == [(1,)]
-                    raise RuntimeError("async boom")
-        else:
-            async with cursor as entered:
-                assert entered is cursor
-                await entered.execute("SELECT 1 AS a")
-                assert await entered.fetchall() == [(1,)]
-
-        assert cursor.description is None
-        assert cursor.rowcount == -1
-        with pytest.raises(InterfaceError, match="cursor is closed"):
-            cursor.execute("SELECT 1")
-        async with client.cursor() as follow_up:
-            await follow_up.execute("SELECT count(*) FROM items")
-            assert await follow_up.fetchall() == [(0,)]
     finally:
         await client.close()

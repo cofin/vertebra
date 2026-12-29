@@ -1443,11 +1443,61 @@ class SpannerWireState:
 
 
 @contextlib.contextmanager
-def in_process_spanner_wire_server() -> Any:
-    """Start an in-process Spanner gRPC data server and REST admin DDL server."""
+def in_process_spanner_wire_server(*, track_lazy: bool = False) -> Any:
+    """Start an in-process Spanner gRPC data server and REST admin DDL server.
+
+    Args:
+        track_lazy: When ``True``, wrap ``BeginTransaction``, ``Rollback``, and streaming SQL
+            handlers to record begin/rollback requests and emit inline transaction metadata,
+            yielding a 4-tuple ending in the tracking dictionary.
+    """
     grpc_mod: Any = pytest.importorskip("grpc")
     pytest.importorskip("google.cloud.spanner_v1.types")
     rpc_handler = SpannerWireState()
+    tracked: dict[str, list[Any]] | None = None
+    if track_lazy:
+        tracked = {
+            "begin_requests": [],
+            "rollback_requests": [],
+        }
+        orig_begin = rpc_handler._begin_transaction
+        orig_rollback = rpc_handler._rollback
+        orig_streaming = rpc_handler._execute_streaming_sql
+
+        def _wrapped_begin(request_bytes: bytes, context: Any) -> bytes:
+            req = rpc_handler._spanner_pb.BeginTransactionRequest.deserialize(request_bytes)
+            with rpc_handler.lock:
+                tracked["begin_requests"].append(req)
+            return bytes(orig_begin(request_bytes, context))
+
+        def _wrapped_rollback(request_bytes: bytes, context: Any) -> bytes:
+            req = rpc_handler._spanner_pb.RollbackRequest.deserialize(request_bytes)
+            with rpc_handler.lock:
+                tracked["rollback_requests"].append(req)
+            return bytes(orig_rollback(request_bytes, context))
+
+        def _wrapped_streaming(request_bytes: bytes, context: Any) -> Any:
+            pb = rpc_handler._spanner_pb
+            req = pb.ExecuteSqlRequest.deserialize(request_bytes)
+            selector = req.transaction._pb.WhichOneof("selector")
+            if selector != "begin":
+                yield from orig_streaming(request_bytes, context)
+                return
+            meta, values, row_count_exact = rpc_handler._handle_sql_common(req, context)
+            if meta is None:
+                meta = pb.ResultSetMetadata(transaction=pb.Transaction(id=b"tx-stream-1"))
+            else:
+                meta.transaction = pb.Transaction(id=b"tx-stream-1")
+            stats = pb.ResultSetStats(row_count_exact=row_count_exact) if row_count_exact is not None else None
+            chunk = pb.PartialResultSet(metadata=meta, stats=stats)
+            chunk._pb.values.extend(values)
+            yield bytes(pb.PartialResultSet.serialize(chunk))
+
+        handler_any: Any = rpc_handler
+        handler_any._begin_transaction = _wrapped_begin
+        handler_any._rollback = _wrapped_rollback
+        handler_any._execute_streaming_sql = _wrapped_streaming
+
     grpc_server = grpc_mod.server(ThreadPoolExecutor(max_workers=4))
     grpc_server.add_generic_rpc_handlers((rpc_handler,))
     grpc_port = grpc_server.add_insecure_port("127.0.0.1:0")
@@ -1474,7 +1524,11 @@ def in_process_spanner_wire_server() -> Any:
 
     admin_server = ThreadingHTTPServer(("127.0.0.1", 0), _AdminHandler)
     admin_port = admin_server.server_address[1]
-    admin_thread = threading.Thread(target=admin_server.serve_forever, daemon=True)
+    admin_thread = threading.Thread(
+        target=admin_server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     admin_thread.start()
 
     try:
@@ -1483,11 +1537,19 @@ def in_process_spanner_wire_server() -> Any:
             {"NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"},
             clear=False,
         ):
-            yield (
-                f"http://127.0.0.1:{grpc_port}",
-                f"http://127.0.0.1:{admin_port}",
-                rpc_handler,
-            )
+            if tracked is not None:
+                yield (
+                    f"http://127.0.0.1:{grpc_port}",
+                    f"http://127.0.0.1:{admin_port}",
+                    rpc_handler,
+                    tracked,
+                )
+            else:
+                yield (
+                    f"http://127.0.0.1:{grpc_port}",
+                    f"http://127.0.0.1:{admin_port}",
+                    rpc_handler,
+                )
     finally:
         grpc_server.stop(grace=0)
         admin_server.shutdown()

@@ -2,9 +2,12 @@
 
 import asyncio
 import contextlib
+import json
 import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import msgspec
@@ -14,15 +17,33 @@ from advanced_alchemy.repository import SQLAlchemyAsyncRepository
 from advanced_alchemy.service import SQLAlchemyAsyncRepositoryService
 from advanced_alchemy.types.file_object import FileObject, StoredObject
 from sqlalchemy import (
+    ARRAY,
+    BINARY,
+    DECIMAL,
     JSON,
+    NUMERIC,
+    REAL,
+    TIMESTAMP,
+    VARBINARY,
+    BigInteger,
+    Boolean,
     CheckConstraint,
     Column,
+    Date,
+    DateTime,
+    Double,
+    Float,
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     MetaData,
+    Numeric,
+    SmallInteger,
     String,
     Table,
+    Time,
+    bindparam,
     create_engine,
     delete,
     insert,
@@ -31,21 +52,35 @@ from sqlalchemy import (
     text,
     update,
 )
+from sqlalchemy import Sequence as SASequence
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.dialects import registry
 from sqlalchemy.dialects.postgresql.base import PGExecutionContext as _BasePGExecutionContext
+from sqlalchemy.engine import Engine
 from sqlalchemy.engine.default import DefaultDialect
 from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import AsyncAdaptedQueuePool, QueuePool, StaticPool
+from sqlalchemy.schema import CreateTable
 from sqlalchemy.sql import quoted_name
+from sqlalchemy.types import NullType
 from sqlalchemy.util.concurrency import greenlet_spawn
 
 import vertebra.db.adapters.oracle._native as _oracle_native
 from tests._support import settle
-from tests._support.sql import NativeBindConnection
+from tests._support.broker import MockBroker
+from tests._support.sql import (
+    NativeBindConnection,
+    ProtocolFakeAsyncCursor,
+    ProtocolFakeSyncCursor,
+    StubConnection,
+    StubCursor,
+    StubDBAPI,
+    StubQmarkDBAPI,
+)
 from tests._support.sql_adapters.oracle import StubAsyncOracleClient, StubSyncOracleClient
+from vertebra._vertebra import ConnectionFailure, SerializationFailure
 from vertebra.db import (
     DatabaseRegistry,
 )
@@ -69,6 +104,7 @@ from vertebra.db.dbapi import (
     NUMBER,
     AsyncDBAPIConnection,
     InterfaceError,
+    NotSupportedError,
     OperationalError,
     ProgrammingError,
     SyncDBAPIConnection,
@@ -79,11 +115,18 @@ from vertebra.extensions.alchemy import (
     create_async_alchemy_config,
     create_sync_alchemy_config,
 )
-from vertebra.extensions.broker.transport import BrokerConfig, SyncBrokerTransport
+from vertebra.extensions.broker.transport import AsyncBrokerTransport, BrokerConfig, SyncBrokerTransport
 from vertebra.extensions.sqlalchemy import (
+    AsyncBigQueryDialect,
+    AsyncSpangresDialect,
+    AsyncSpannerDialect,
+    BigQueryGeography,
+    SyncBigQueryDialect,
     SyncMySQLDialect,
     SyncOracleDialect,
     SyncPostgreSQLDialect,
+    SyncSpangresDialect,
+    SyncSpannerDialect,
     SyncSQLiteDialect,
 )
 from vertebra.extensions.sqlalchemy.async_adapter import (
@@ -92,20 +135,42 @@ from vertebra.extensions.sqlalchemy.async_adapter import (
 )
 from vertebra.extensions.sqlalchemy.dialects import (
     ALL_DIALECT_SCHEMES,
+    AsyncDatabricksDialect,
+    AsyncDB2Dialect,
     AsyncDuckDBDialect,
     AsyncMSSQLDialect,
     AsyncMySQLDialect,
     AsyncOracleDialect,
     AsyncPostgreSQLDialect,
     AsyncSQLiteDialect,
+    AsyncSybaseDialect,
     NullPool,
+    SyncDatabricksDialect,
+    SyncDB2Dialect,
     SyncDuckDBDialect,
     SyncMSSQLDialect,
+    SyncSybaseDialect,
 )
 from vertebra.extensions.sqlalchemy.dialects._base import (
     _DeclarativeTypeCompiler,
     _extract_vendor_code,
     _NamedBindSQLCompiler,
+)
+from vertebra.extensions.sqlalchemy.dialects.databricks import (
+    MAP,
+    STRUCT,
+    TIMESTAMP_NTZ,
+    TINYINT,
+    VARIANT,
+    DatabricksExecutionContext,
+    DatabricksTypeCompiler,
+)
+from vertebra.extensions.sqlalchemy.dialects.db2 import (
+    DECFLOAT,
+    XML,
+)
+from vertebra.extensions.sqlalchemy.dialects.db2 import (
+    TIMESTAMP as DB2_TIMESTAMP,
 )
 from vertebra.extensions.sqlalchemy.dialects.duckdb import (
     DuckDBExecutionContext,
@@ -113,8 +178,17 @@ from vertebra.extensions.sqlalchemy.dialects.duckdb import (
     DuckDBInspector,
 )
 from vertebra.extensions.sqlalchemy.dialects.mssql import MSSQLExecutionContext
+from vertebra.extensions.sqlalchemy.dialects.sybase import (
+    BIGDATETIME,
+    BIT,
+    IMAGE,
+    MONEY,
+    UNITEXT,
+    UNIVARCHAR,
+)
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.storage import SyncObjectStore
+from vertebra.typing import ImproperConfigurationError
 
 _DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is not built"
 
@@ -498,21 +572,18 @@ def test_alchemy_config_injects_broker_connect_args_only_for_vtb_urls(
         transport.close()
 
 
-@pytest.mark.parametrize(
-    "module_name",
-    [
+def test_sqlalchemy_and_alchemy_extensions_import_without_sqlspec() -> None:
+    """Verify SQLAlchemy and Advanced Alchemy extensions operate cleanly with sqlspec blocked."""
+    modules = (
         "vertebra.extensions.sqlalchemy",
         "vertebra.extensions.sqlalchemy.pool",
         "vertebra.extensions.sqlalchemy.dialects",
         "vertebra.extensions.alchemy",
-    ],
-)
-def test_sqlalchemy_and_alchemy_extensions_import_without_sqlspec(module_name: str) -> None:
-    """Verify SQLAlchemy and Advanced Alchemy extensions operate cleanly with sqlspec blocked."""
+    )
     script = (
         "import importlib, sys; "
         "sys.modules['sqlspec'] = None; "
-        f"importlib.import_module({module_name!r}); "
+        f"[importlib.import_module(name) for name in {modules!r}]; "
         "from vertebra.extensions.alchemy import create_sync_alchemy_config; "
         "from vertebra.extensions.sqlalchemy.pool import SyncBrokerPool; "
         "from vertebra.extensions.broker import BrokerConfig, SyncBrokerTransport; "
@@ -1509,88 +1580,6 @@ async def test_sqlite_sqlalchemy_begin_nested_savepoint_and_outer_rollback(tmp_p
         await async_engine.dispose()
 
 
-class _MockLeaseGrant:
-    __slots__ = ("_broker", "generation", "slot_index")
-
-    def __init__(self, broker: "_MockBroker | None" = None, slot_index: int = 0, generation: int = 1) -> None:
-        self._broker = broker
-        self.slot_index = slot_index
-        self.generation = generation
-
-    def release(self) -> None:
-        if self._broker is not None:
-            self._broker.release(self.slot_index, self.generation)
-
-
-class _MockStatementEntry:
-    __slots__ = ("compiled_sql", "param_count", "param_plan")
-
-    def __init__(self, param_count: int, compiled_sql: bytes, param_plan: bytes) -> None:
-        self.param_count = param_count
-        self.compiled_sql = compiled_sql
-        self.param_plan = param_plan
-
-
-class _MockStatementCache:
-    def __init__(self) -> None:
-        self.entries: dict[tuple[int, bytes], _MockStatementEntry] = {}
-        self.hits: int = 0
-        self.misses: int = 0
-
-    def lookup(self, dialect_tag: int, raw_sql: object) -> _MockStatementEntry | None:
-        if not isinstance(raw_sql, bytes):
-            msg = "raw_sql must be bytes"
-            raise TypeError(msg)
-        key = (dialect_tag, raw_sql)
-        if key in self.entries:
-            self.hits += 1
-            return self.entries[key]
-        self.misses += 1
-        return None
-
-    def insert(
-        self,
-        dialect_tag: int,
-        raw_sql: object,
-        param_count: int,
-        compiled_sql: bytes,
-        param_plan: bytes,
-    ) -> bool:
-        if not isinstance(raw_sql, bytes):
-            msg = "raw_sql must be bytes"
-            raise TypeError(msg)
-        self.entries[(dialect_tag, raw_sql)] = _MockStatementEntry(param_count, compiled_sql, param_plan)
-        return True
-
-
-class _MockBroker:
-    def __init__(self) -> None:
-        self.acquired: int = 0
-        self.released: int = 0
-        self._statement_cache = _MockStatementCache()
-
-    def acquire(
-        self,
-        *,
-        bind_key: str | None = "default",
-        worker_id: int | None = None,
-    ) -> _MockLeaseGrant:
-        _ = (bind_key, worker_id)
-        self.acquired += 1
-        return _MockLeaseGrant(self, slot_index=0, generation=self.acquired)
-
-    def release(self, slot_index: int, generation: int) -> bool:
-        _ = (slot_index, generation)
-        self.released += 1
-        return True
-
-    def quarantine(self, lease: Any, /) -> None:
-        _ = lease
-
-    def statement_cache(self) -> _MockStatementCache:
-        return self._statement_cache
-
-
 @pytest.mark.parametrize(
     "dialect_name",
     [
@@ -1626,7 +1615,7 @@ def test_sqlalchemy_dbapi_embedded_engines_take_no_broker_lease(url: str) -> Non
     """Verify embedded DB-API connections run statements on the native cursor and take no broker lease."""
     if url.startswith("duckdb"):
         pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
-    broker = _MockBroker()
+    broker = MockBroker()
     conn = SyncDBAPIConnection(url, broker=broker)
     cur = conn.cursor()
     cur.execute("CREATE TABLE items (id INTEGER, name TEXT)")
@@ -2396,6 +2385,3158 @@ def test_declarative_type_compiler_two_level_subclass_preserves_override() -> No
     compiled = cast("Any", _GrandchildTypes(DefaultDialect()))
     assert compiled.visit_WIDGET(None) == "CHILD_WIDGET"
     assert compiled.visit_GADGET(None) == "BASE_GADGET"
+
+
+class _ProtocolError(Exception):
+    """Test exception carrying optional SQLSTATE, vendor, HTTP, SQLCODE, or gRPC code attributes."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sqlstate: str | None = None,
+        code: Any = None,
+        http_status: int | None = None,
+        vendor_code: int | None = None,
+        sqlcode: int | str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        self.code = code
+        if http_status is not None:
+            self.http_status = http_status
+        if vendor_code is not None:
+            self.vendor_code = vendor_code
+        if sqlcode is not None:
+            self.sqlcode = sqlcode
+
+
+class _FakeGrpcStatusCode:
+    """Stub mimicking grpc.StatusCode with a .name attribute."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _BrokenStrProtocolError(Exception):
+    """Exception whose __str__ raises to verify is_disconnect never propagates formatting errors."""
+
+    def __str__(self) -> str:
+        raise RuntimeError("broken string formatting")
+
+
+def _col_desc(*names: str) -> tuple[tuple[Any, ...], ...]:
+    return tuple((name, None, None, None, None, None, None) for name in names)
+
+
+class _AsyncDelegateDriver:
+    """Generic async protocol-fake wrapper delegating cursor and execution methods to a sync fake driver."""
+
+    def __init__(self, sync_delegate: Any) -> None:
+        self.sync_delegate = sync_delegate
+        self.closed: bool = False
+
+    def cursor(self, **kwargs: Any) -> ProtocolFakeAsyncCursor:
+        _ = kwargs
+        return ProtocolFakeAsyncCursor(self.sync_delegate.cursor())
+
+    @property
+    def queries(self) -> list[tuple[str, Any]]:
+        return cast("list[tuple[str, Any]]", self.sync_delegate.queries)
+
+    @property
+    def begins(self) -> int:
+        return int(getattr(self.sync_delegate, "begins", 0))
+
+    @property
+    def commits(self) -> int:
+        return int(getattr(self.sync_delegate, "commits", 0))
+
+    @property
+    def rollbacks(self) -> int:
+        return int(getattr(self.sync_delegate, "rollbacks", 0))
+
+    @property
+    def current_isolation(self) -> Any:
+        return self.sync_delegate.current_isolation
+
+    @property
+    def server_version_info(self) -> Any:
+        return getattr(self.sync_delegate, "server_version_info", None)
+
+    async def execute_with_description(self, sql: str, parameters: Any = ()) -> tuple[list[tuple[Any, ...]], Any]:
+        return cast("tuple[list[tuple[Any, ...]], Any]", self.sync_delegate.execute_with_description(sql, parameters))
+
+    async def execute(self, sql: str, parameters: Any = ()) -> int:
+        return int(self.sync_delegate.execute(sql, parameters))
+
+    async def begin(self) -> None:
+        if hasattr(self.sync_delegate, "begin"):
+            self.sync_delegate.begin()
+
+    async def commit(self) -> None:
+        self.sync_delegate.commit()
+
+    async def rollback(self) -> None:
+        self.sync_delegate.rollback()
+
+    async def close(self) -> None:
+        self.closed = True
+        self.sync_delegate.close()
+
+
+class _ProtocolFakeGCPDriver:
+    """Protocol-fake synchronous SQL driver for BigQuery, Spanner, and Spangres SQLAlchemy tests."""
+
+    def __init__(self, *, version_string: str = "PostgreSQL 14.1 on spangres") -> None:
+        self.queries: list[tuple[str, Any]] = []
+        self.version_string = version_string
+        self.rows: list[tuple[Any, ...]] = [(1, "alpha")]
+
+    def cursor(self, **kwargs: Any) -> ProtocolFakeSyncCursor:
+        _ = kwargs
+        return ProtocolFakeSyncCursor(self)
+
+    def execute_with_description(self, sql: str, parameters: Any = ()) -> tuple[list[tuple[Any, ...]], Any]:
+        self.queries.append((sql, parameters))
+        lowered = sql.lower()
+        if "pg_catalog.version" in lowered:
+            return [(self.version_string,)], _col_desc("version")
+        if "current_schema" in lowered:
+            return [("public",)], _col_desc("current_schema")
+        if "show transaction isolation level" in lowered:
+            return [("serializable",)], _col_desc("transaction_isolation")
+        if "select 1" in lowered:
+            return [(1,)], _col_desc("col_0")
+        return list(self.rows), _col_desc("id", "name")
+
+    def execute(self, sql: str, parameters: Any = ()) -> int:
+        self.queries.append((sql, parameters))
+        return 1
+
+    def commit(self) -> None:
+        return None
+
+    def rollback(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+class _BigQueryReflectionFakeDriver(_ProtocolFakeGCPDriver):
+    """Protocol-fake BigQuery driver serving INFORMATION_SCHEMA reflection queries."""
+
+    def execute_with_description(self, sql: str, parameters: Any = ()) -> tuple[list[tuple[Any, ...]], Any]:
+        self.queries.append((sql, parameters))
+        params = parameters if isinstance(parameters, dict) else {}
+        upper = sql.upper()
+        if "INFORMATION_SCHEMA.SCHEMATA" in upper:
+            return [("reporting",), ("warehouse",)], _col_desc("schema_name")
+        if "INFORMATION_SCHEMA.VIEWS" in upper:
+            if "VIEW_DEFINITION" in upper:
+                if params.get("view_name") == "active_events":
+                    return [("SELECT id, label FROM warehouse.events",)], _col_desc("view_definition")
+                return [], _col_desc("view_definition")
+            return [("active_events",)], _col_desc("table_name")
+        if "INFORMATION_SCHEMA.TABLES" in upper:
+            if "SELECT 1" in upper:
+                exists = params.get("table_name") in {"events", "active_events", "users", "daily_summary"}
+                return ([(1,)] if exists else []), _col_desc("col_0")
+            if "REPORTING.INFORMATION_SCHEMA.TABLES" in upper:
+                return [("daily_summary",)], _col_desc("table_name")
+            return [("events",), ("users",)], _col_desc("table_name")
+        if "INFORMATION_SCHEMA.COLUMNS" in upper:
+            cols_desc = _col_desc("column_name", "data_type", "is_nullable", "column_default")
+            if params.get("table_name") == "events":
+                return [
+                    ("id", "INT64", "NO", None),
+                    ("score", "FLOAT64", "NO", None),
+                    ("active", "BOOL", "YES", "TRUE"),
+                    ("label", "STRING(64)", "YES", None),
+                    ("payload", "BYTES(16)", "YES", None),
+                    ("amount", "NUMERIC(12, 2)", "YES", None),
+                    ("big_amount", "BIGNUMERIC(50, 10)", "YES", None),
+                    ("event_date", "DATE", "YES", None),
+                    ("event_dt", "DATETIME", "YES", None),
+                    ("event_time", "TIME", "YES", None),
+                    ("created_at", "TIMESTAMP", "NO", None),
+                    ("attrs", "JSON", "YES", None),
+                    ("geo", "GEOGRAPHY", "YES", None),
+                    ("tags", "ARRAY<INT64>", "YES", None),
+                ], cols_desc
+            return [], cols_desc
+        if "PRIMARY KEY" in upper:
+            pk_desc = _col_desc("constraint_name", "column_name")
+            return ([("pk_events", "id")] if params.get("table_name") == "events" else []), pk_desc
+        if "REFERENTIAL_CONSTRAINTS" in upper:
+            fk_desc = _col_desc(
+                "constraint_name",
+                "column_name",
+                "referred_schema",
+                "referred_table",
+                "referred_column",
+            )
+            if params.get("table_name") == "events":
+                return [
+                    ("fk_events_user", "user_id", "warehouse", "users", "id"),
+                    ("fk_events_org", "org_id", "shared", "orgs", "id"),
+                ], fk_desc
+            return [], fk_desc
+        if "INFORMATION_SCHEMA.SEARCH_INDEXES" in upper:
+            idx_desc = _col_desc("index_name", "column_name")
+            return ([("idx_events_label", "label")] if params.get("table_name") == "events" else []), idx_desc
+        if "INFORMATION_SCHEMA.TABLE_OPTIONS" in upper:
+            opt_desc = _col_desc("option_value")
+            return ([('"Event store table"',)] if params.get("table_name") == "events" else []), opt_desc
+        return super().execute_with_description(sql, parameters)
+
+
+class _SpannerReflectionFakeDriver(_ProtocolFakeGCPDriver):
+    """Protocol-fake Spanner GoogleSQL driver serving INFORMATION_SCHEMA reflection queries."""
+
+    def execute_with_description(self, sql: str, parameters: Any = ()) -> tuple[list[tuple[Any, ...]], Any]:
+        self.queries.append((sql, parameters))
+        params = parameters if isinstance(parameters, dict) else {}
+        upper = sql.upper()
+        if "INFORMATION_SCHEMA.SCHEMATA" in upper:
+            return [("",), ("analytics",)], _col_desc("schema_name")
+        if "INFORMATION_SCHEMA.VIEWS" in upper:
+            if "VIEW_DEFINITION" in upper:
+                if params.get("view_name") == "active_singers":
+                    return [("SELECT SingerId, Name FROM Singers",)], _col_desc("view_definition")
+                return [], _col_desc("view_definition")
+            return [("active_singers",)], _col_desc("table_name")
+        if "INFORMATION_SCHEMA.TABLES" in upper:
+            if "SELECT 1" in upper:
+                exists = params.get("table_name") in {"Singers", "Albums", "active_singers", "AuditLog"}
+                return ([(1,)] if exists else []), _col_desc("col_0")
+            if params.get("schema_name") == "analytics":
+                return [("AuditLog",)], _col_desc("table_name")
+            return [("Albums",), ("Singers",)], _col_desc("table_name")
+        if "INFORMATION_SCHEMA.COLUMNS" in upper:
+            cols_desc = _col_desc(
+                "column_name",
+                "spanner_type",
+                "is_nullable",
+                "column_default",
+                "is_generated",
+                "generation_expression",
+                "is_identity",
+            )
+            if params.get("table_name") == "Singers":
+                return [
+                    ("SingerId", "INT64", "NO", None, "NEVER", None, "YES"),
+                    ("Score", "FLOAT64", "YES", None, "NEVER", None, "NO"),
+                    ("Rating", "FLOAT32", "YES", None, "NEVER", None, "NO"),
+                    ("Active", "BOOL", "NO", "true", "NEVER", None, "NO"),
+                    ("Name", "STRING(64)", "NO", None, "NEVER", None, "NO"),
+                    ("Bio", "STRING(MAX)", "YES", None, "NEVER", None, "NO"),
+                    ("Avatar", "BYTES(16)", "YES", None, "NEVER", None, "NO"),
+                    ("BlobData", "BYTES(MAX)", "YES", None, "NEVER", None, "NO"),
+                    ("Balance", "NUMERIC", "YES", None, "NEVER", None, "NO"),
+                    ("BirthDate", "DATE", "YES", None, "NEVER", None, "NO"),
+                    ("UpdatedAt", "TIMESTAMP", "YES", None, "NEVER", None, "NO"),
+                    ("Meta", "JSON", "YES", None, "NEVER", None, "NO"),
+                    ("Tags", "ARRAY<INT64>", "YES", None, "NEVER", None, "NO"),
+                    ("Embedding", "ARRAY<FLOAT32>(vector_length=>768)", "YES", None, "NEVER", None, "NO"),
+                    ("FullLabel", "STRING(MAX)", "YES", None, "ALWAYS", "CONCAT(Name, '!')", "NO"),
+                ], cols_desc
+            return [], cols_desc
+        if "INFORMATION_SCHEMA.INDEX_COLUMNS" in upper and "PRIMARY_KEY" in upper and "INDEXES" not in upper:
+            pk_desc = _col_desc("column_name")
+            if params.get("table_name") == "Albums":
+                return [("SingerId",), ("AlbumId",)], pk_desc
+            if params.get("table_name") == "Singers":
+                return [("SingerId",)], pk_desc
+            return [], pk_desc
+        if "REFERENTIAL_CONSTRAINTS" in upper:
+            fk_desc = _col_desc(
+                "constraint_name",
+                "column_name",
+                "referred_schema",
+                "referred_table",
+                "referred_column",
+                "delete_rule",
+            )
+            if params.get("table_name") == "Albums":
+                return [
+                    ("fk_albums_singer", "SingerId", "", "Singers", "SingerId", "CASCADE"),
+                    ("fk_albums_org", "OrgId", "analytics", "Orgs", "OrgId", "NO ACTION"),
+                ], fk_desc
+            return [], fk_desc
+        if "INFORMATION_SCHEMA.INDEXES" in upper:
+            idx_desc = _col_desc(
+                "index_name",
+                "is_unique",
+                "is_null_filtered",
+                "column_name",
+                "ordinal_position",
+                "column_ordering",
+            )
+            if params.get("table_name") == "Albums":
+                return [
+                    ("idx_albums_title", True, True, "Title", 1, "ASC"),
+                    ("idx_albums_title", True, True, "Rating", None, None),
+                ], idx_desc
+            return [], idx_desc
+        if "INFORMATION_SCHEMA.SEQUENCES" in upper:
+            if "SELECT 1" in upper:
+                exists = params.get("sequence_name") == "singer_seq"
+                return ([(1,)] if exists else []), _col_desc("col_0")
+            return [("album_seq",), ("singer_seq",)], _col_desc("name")
+        return super().execute_with_description(sql, parameters)
+
+
+class _DDLRecordingDriver(_ProtocolFakeGCPDriver):
+    """Protocol fake GCP driver recording autocommit transitions during DDL execution."""
+
+    def __init__(self, observed: list[tuple[str, bool]], *, fail_ddl: bool = False) -> None:
+        super().__init__()
+        self.observed = observed
+        self.conn_ref: Any = None
+        self.commits: int = 0
+        self.rollbacks: int = 0
+        self.in_transaction: bool = False
+        self.fail_ddl = fail_ddl
+
+    def commit(self) -> None:
+        self.commits += 1
+        self.in_transaction = False
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+        self.in_transaction = False
+
+    def execute(self, sql: str, parameters: Any = ()) -> int:
+        if self.conn_ref is not None:
+            self.observed.append(("execute", bool(self.conn_ref.autocommit)))
+            if not self.conn_ref.autocommit:
+                self.in_transaction = True
+        if self.fail_ddl and sql.lstrip().upper().startswith("CREATE"):
+            raise RuntimeError("ddl failed")
+        return super().execute(sql, parameters)
+
+    def execute_with_description(self, sql: str, parameters: Any = ()) -> tuple[list[tuple[Any, ...]], Any]:
+        if self.conn_ref is not None:
+            self.observed.append(("execute", bool(self.conn_ref.autocommit)))
+            if not self.conn_ref.autocommit:
+                self.in_transaction = True
+        if self.fail_ddl and sql.lstrip().upper().startswith("CREATE"):
+            raise RuntimeError("ddl failed")
+        return super().execute_with_description(sql, parameters)
+
+    def cursor(self, **kwargs: Any) -> ProtocolFakeSyncCursor:
+        if self.conn_ref is not None:
+            self.observed.append(("cursor", bool(self.conn_ref.autocommit)))
+        return super().cursor(**kwargs)
+
+
+class _ProtocolFakeDatabricksDriver:
+    """Protocol-fake synchronous Databricks SQL driver for execution and Unity Catalog reflection."""
+
+    def __init__(
+        self,
+        *,
+        dbr_version: str | None = "15.4.x-scala2.12",
+        raise_on_version: bool = False,
+        current_schema: str = "default",
+        protocol: str = "rest",
+    ) -> None:
+        self.queries: list[tuple[str, Any]] = []
+        self.begins: int = 0
+        self.commits: int = 0
+        self.rollbacks: int = 0
+        self.closed: bool = False
+        self.dbr_version = dbr_version
+        self.raise_on_version = raise_on_version
+        self.current_schema = current_schema
+        self.protocol = protocol
+        self.rows: list[tuple[Any, ...]] = [(1, "alpha")]
+
+    def cursor(self, **kwargs: Any) -> ProtocolFakeSyncCursor:
+        _ = kwargs
+        return ProtocolFakeSyncCursor(self)
+
+    @staticmethod
+    def _param(parameters: Any, key: str) -> Any:
+        return parameters.get(key) if isinstance(parameters, dict) else None
+
+    def execute_with_description(self, sql: str, parameters: Any = None) -> tuple[list[tuple[Any, ...]], Any]:
+        self.queries.append((sql, parameters))
+        upper = " ".join(sql.split()).upper()
+        if "CURRENT_VERSION().DBR_VERSION" in upper:
+            if self.raise_on_version:
+                raise RuntimeError("current_version() unavailable on stub")
+            return [(self.dbr_version,)], _col_desc("dbr_version")
+        if "SELECT CURRENT_SCHEMA()" in upper:
+            return [(self.current_schema,)], _col_desc("current_schema")
+        if upper == "SELECT 1":
+            return [(1,)], _col_desc("col_0")
+        if "INFORMATION_SCHEMA.SCHEMATA" in upper:
+            if "LIMIT 1" in upper:
+                schema_arg = str(self._param(parameters, "schema_name") or "")
+                return ([(1,)] if schema_arg in {"default", "analytics"} else []), _col_desc("col_0")
+            if "`MAIN`.INFORMATION_SCHEMA.SCHEMATA" in upper:
+                return [("analytics",), ("default",), ("staging",)], _col_desc("schema_name")
+            return [("analytics",), ("default",)], _col_desc("schema_name")
+        if "INFORMATION_SCHEMA.TABLES" in upper:
+            schema_arg = str(self._param(parameters, "schema_name") or "")
+            is_main = "`MAIN`.INFORMATION_SCHEMA.TABLES" in upper
+            if "SELECT COMMENT" in upper:
+                table_arg = str(self._param(parameters, "table_name") or "")
+                if is_main and schema_arg == "analytics" and table_arg == "events":
+                    return [("Analytics event stream",)], _col_desc("comment")
+                if not is_main and schema_arg == "default" and table_arg == "items":
+                    return [(None,)], _col_desc("comment")
+                return [], _col_desc("comment")
+            if "SELECT 1" in upper:
+                table_arg = str(self._param(parameters, "table_name") or "")
+                exists = (is_main and schema_arg == "analytics" and table_arg in {"events", "tenants"}) or (
+                    not is_main and schema_arg == "default" and table_arg in {"items", "active_items"}
+                )
+                return ([(1,)] if exists else []), _col_desc("col_0")
+            if is_main and schema_arg == "analytics":
+                return [("events",), ("tenants",)], _col_desc("table_name")
+            return ([("items",)] if not is_main and schema_arg == "default" else []), _col_desc("table_name")
+        if "INFORMATION_SCHEMA.VIEWS" in upper:
+            schema_arg = str(self._param(parameters, "schema_name") or "")
+            is_main = "`MAIN`.INFORMATION_SCHEMA.VIEWS" in upper
+            if "VIEW_DEFINITION" in upper:
+                view_arg = str(self._param(parameters, "view_name") or "")
+                if is_main and schema_arg == "analytics" and view_arg == "active_events":
+                    return [("SELECT id, name FROM `main`.`analytics`.`events`",)], _col_desc("view_definition")
+                if not is_main and schema_arg == "default" and view_arg == "active_items":
+                    return [("SELECT id, name FROM `items`",)], _col_desc("view_definition")
+                return [], _col_desc("view_definition")
+            if is_main and schema_arg == "analytics":
+                return [("active_events",)], _col_desc("table_name")
+            return ([("active_items",)] if not is_main and schema_arg == "default" else []), _col_desc("table_name")
+        if "INFORMATION_SCHEMA.COLUMNS" in upper:
+            schema_arg = str(self._param(parameters, "schema_name") or "")
+            table_arg = str(self._param(parameters, "table_name") or "")
+            is_main = "`MAIN`.INFORMATION_SCHEMA.COLUMNS" in upper
+            col_desc = _col_desc(
+                "column_name",
+                "data_type",
+                "full_data_type",
+                "is_nullable",
+                "column_default",
+                "character_maximum_length",
+                "numeric_precision",
+                "numeric_scale",
+                "is_identity",
+                "identity_generation",
+                "identity_start",
+                "identity_increment",
+                "comment",
+            )
+            if is_main and schema_arg == "analytics" and table_arg == "events":
+                return [
+                    ("id", "BIGINT", "BIGINT", "NO", None, None, None, None, "YES", "ALWAYS", 10, 2, "Event ID"),
+                    ("tenant_id", "LONG", "LONG", "NO", None, None, None, None, "NO", None, None, None, None),
+                    ("flag", "BOOLEAN", "BOOLEAN", "NO", "true", None, None, None, "NO", None, None, None, None),
+                    ("tiny_b", "TINYINT", "TINYINT", "YES", None, None, None, None, "NO", None, None, None, None),
+                    ("byte_b", "BYTE", "BYTE", "YES", None, None, None, None, "NO", None, None, None, None),
+                    ("small_s", "SMALLINT", "SMALLINT", "YES", None, None, None, None, "NO", None, None, None, None),
+                    ("short_s", "SHORT", "SHORT", "YES", None, None, None, None, "NO", None, None, None, None),
+                    ("count_i", "INT", "INT", "YES", None, None, None, None, "NO", None, None, None, None),
+                    (
+                        "count_integer",
+                        "INTEGER",
+                        "INTEGER",
+                        "YES",
+                        None,
+                        None,
+                        None,
+                        None,
+                        "NO",
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    ("flt", "FLOAT", "FLOAT", "YES", None, None, None, None, "NO", None, None, None, None),
+                    ("rl", "REAL", "REAL", "YES", None, None, None, None, "NO", None, None, None, None),
+                    ("dbl", "DOUBLE", "DOUBLE", "YES", None, None, None, None, "NO", None, None, None, None),
+                    ("amount", "DECIMAL", "DECIMAL(18, 4)", "NO", "0", None, 18, 4, "NO", None, None, None, None),
+                    ("label", "STRING", "STRING", "YES", None, None, None, None, "NO", None, None, None, None),
+                    ("raw_bytes", "BINARY", "BINARY", "YES", None, None, None, None, "NO", None, None, None, None),
+                    ("event_date", "DATE", "DATE", "YES", None, None, None, None, "NO", None, None, None, None),
+                    ("event_ts", "TIMESTAMP", "TIMESTAMP", "YES", None, None, None, None, "NO", None, None, None, None),
+                    (
+                        "event_ntz",
+                        "TIMESTAMP_NTZ",
+                        "TIMESTAMP_NTZ",
+                        "YES",
+                        None,
+                        None,
+                        None,
+                        None,
+                        "NO",
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    ("payload", "VARIANT", "VARIANT", "YES", None, None, None, None, "NO", None, None, None, None),
+                    ("empty_col", "VOID", "VOID", "YES", None, None, None, None, "NO", None, None, None, None),
+                    ("tags", "ARRAY", "ARRAY<STRING>", "YES", None, None, None, None, "NO", None, None, None, None),
+                    (
+                        "attrs",
+                        "MAP",
+                        "MAP<STRING, BIGINT>",
+                        "YES",
+                        None,
+                        None,
+                        None,
+                        None,
+                        "NO",
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    (
+                        "profile",
+                        "STRUCT",
+                        "STRUCT<id: BIGINT, tags: ARRAY<STRING>, meta: MAP<STRING, DECIMAL(10, 2)>, nested: STRUCT<`a:b`: INT>>",
+                        "YES",
+                        None,
+                        None,
+                        None,
+                        None,
+                        "NO",
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    ("bare_struct", "STRUCT", "STRUCT", "YES", None, None, None, None, "NO", None, None, None, None),
+                ], col_desc
+            if not is_main and schema_arg == "default" and table_arg == "items":
+                return [
+                    ("id", "BIGINT", "BIGINT", "NO", None, None, None, None, "YES", "BY DEFAULT", 1, 1, None),
+                    ("name", "STRING", "STRING", "YES", None, None, None, None, "NO", None, None, None, None),
+                ], col_desc
+            return [], col_desc
+        if "INFORMATION_SCHEMA.TABLE_CONSTRAINTS" in upper:
+            schema_arg = str(self._param(parameters, "schema_name") or "")
+            table_arg = str(self._param(parameters, "table_name") or "")
+            is_main = "`MAIN`.INFORMATION_SCHEMA.TABLE_CONSTRAINTS" in upper
+            if is_main and schema_arg == "analytics" and table_arg == "events":
+                return [("pk_events", "id")], _col_desc("constraint_name", "column_name")
+            if not is_main and schema_arg == "default" and table_arg == "items":
+                return [("pk_items", "id")], _col_desc("constraint_name", "column_name")
+            return [], _col_desc("constraint_name", "column_name")
+        if "INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS" in upper:
+            schema_arg = str(self._param(parameters, "schema_name") or "")
+            table_arg = str(self._param(parameters, "table_name") or "")
+            is_main = "`MAIN`.INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS" in upper
+            fk_desc = _col_desc(
+                "constraint_name",
+                "column_name",
+                "table_catalog",
+                "referred_catalog",
+                "referred_schema",
+                "referred_table",
+                "referred_column",
+            )
+            if is_main and schema_arg == "analytics" and table_arg == "events":
+                return [("fk_events_tenant", "tenant_id", "main", "main", "analytics", "tenants", "id")], fk_desc
+            if not is_main and schema_arg == "default" and table_arg == "items":
+                return [
+                    ("fk_items_self", "parent_id", "main", "main", "default", "items", "id"),
+                    ("fk_items_analytics", "event_id", "main", "main", "analytics", "events", "id"),
+                    ("fk_items_other_cat", "ext_id", "main", "other_cat", "shared", "external_refs", "id"),
+                ], fk_desc
+            return [], fk_desc
+        if upper.startswith(("INSERT ", "UPDATE ", "DELETE ")):
+            return [], None
+        return list(self.rows), _col_desc("id", "name")
+
+    def execute(self, sql: str, parameters: Any = None) -> int:
+        self.queries.append((sql, parameters))
+        return 1
+
+    def begin(self) -> None:
+        if self.protocol == "rest":
+            msg = "Databricks transactions are not supported in stateless 'rest' mode"
+            raise NotSupportedError(msg)
+        self.begins += 1
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _ProtocolFakeDB2Driver:
+    """Protocol-fake synchronous IBM Db2 driver supporting execution, isolation, and SYSCAT reflection."""
+
+    def __init__(
+        self,
+        *,
+        service_level: str | None = "DB2 v11.5.9.0",
+        raise_on_sysproc: bool = False,
+        server_version_info: tuple[int, ...] | None = None,
+    ) -> None:
+        self.queries: list[tuple[str, Any]] = []
+        self.commits: int = 0
+        self.rollbacks: int = 0
+        self.closed: bool = False
+        self.current_isolation: str = "CS"
+        self.current_schema: str = "DB2INST1"
+        self.service_level = service_level
+        self.raise_on_sysproc = raise_on_sysproc
+        if server_version_info is not None:
+            self.server_version_info = server_version_info
+        self.rows: list[tuple[Any, ...]] = [(1, "alpha")]
+
+    def cursor(self, **kwargs: Any) -> ProtocolFakeSyncCursor:
+        _ = kwargs
+        return ProtocolFakeSyncCursor(self)
+
+    @staticmethod
+    def _param(parameters: Any, index: int) -> Any:
+        return parameters[index] if isinstance(parameters, (list, tuple)) and len(parameters) > index else None
+
+    def execute_with_description(self, sql: str, parameters: Any = ()) -> tuple[list[tuple[Any, ...]], Any]:
+        self.queries.append((sql, parameters))
+        upper = " ".join(sql.split()).upper()
+        if "SYSPROC.ENV_GET_INST_INFO" in upper:
+            if self.raise_on_sysproc:
+                raise RuntimeError("SYSPROC.ENV_GET_INST_INFO is unavailable on stub")
+            return [(self.service_level,)], _col_desc("service_level")
+        if "SELECT CURRENT SCHEMA FROM SYSIBM.SYSDUMMY1" in upper:
+            return [(self.current_schema,)], _col_desc("current_schema")
+        if "SELECT CURRENT ISOLATION FROM SYSIBM.SYSDUMMY1" in upper:
+            return [(self.current_isolation,)], _col_desc("current_isolation")
+        if upper.startswith("SET CURRENT ISOLATION = "):
+            self.current_isolation = upper.rsplit("=", 1)[-1].strip()
+            return [], None
+        if "SELECT 1 FROM SYSIBM.SYSDUMMY1" in upper:
+            return [(1,)], _col_desc("col_0")
+        if "FROM SYSCAT.SCHEMATA" in upper:
+            if "FETCH FIRST 1 ROWS ONLY" in upper:
+                schema_arg = str(self._param(parameters, 0) or "")
+                return ([(1,)] if schema_arg in {"DB2INST1", "APP"} else []), _col_desc("col_0")
+            return [("APP",), ("DB2INST1",)], _col_desc("schemaname")
+        if "FROM SYSCAT.TABLES" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            if "TYPE IN ('T', 'V')" in upper:
+                table_arg = str(self._param(parameters, 1) or "")
+                exists = schema_arg == "APP" and table_arg in {"ORDERS", "ACTIVE_ORDERS"}
+                return ([(1,)] if exists else []), _col_desc("col_0")
+            if "TYPE = 'V'" in upper:
+                return ([("ACTIVE_ORDERS",)] if schema_arg == "APP" else []), _col_desc("tabname")
+            return ([("CUSTOMERS",), ("ORDERS",)] if schema_arg == "APP" else []), _col_desc("tabname")
+        if "FROM SYSCAT.VIEWS" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            view_arg = str(self._param(parameters, 1) or "")
+            if schema_arg == "APP" and view_arg == "ACTIVE_ORDERS":
+                return [("SELECT ID, TOTAL FROM APP.ORDERS WHERE STATUS = 'OPEN'",)], _col_desc("text")
+            return [], _col_desc("text")
+        if "FROM SYSCAT.COLUMNS" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            table_arg = str(self._param(parameters, 1) or "")
+            col_desc = _col_desc(
+                "colname",
+                "typename",
+                "length",
+                "scale",
+                "nulls",
+                "default",
+                "identity",
+                "generated",
+                "text",
+                "remarks",
+                "codepage",
+            )
+            if schema_arg == "APP" and table_arg == "ORDERS":
+                return [
+                    ("ID", "BIGINT", 8, 0, "N", None, "Y", "A", None, "Primary order identifier", 0),
+                    ("CUSTOMER_ID", "INTEGER", 4, 0, "N", None, "N", " ", None, None, 0),
+                    ("TOTAL", "DECIMAL", 12, 2, "N", "0.00", "N", " ", None, None, 0),
+                    ("TAG", "VARCHAR", 64, 0, "Y", None, "N", " ", None, None, 1208),
+                    ("IS_ACTIVE", "BOOLEAN", 1, 0, "N", None, "N", " ", None, None, 0),
+                    ("WEIGHT", "DECFLOAT", 8, 0, "Y", None, "N", " ", None, None, 0),
+                    ("PRECISE_WEIGHT", "DECFLOAT", 16, 0, "Y", None, "N", " ", None, None, 0),
+                    ("PAYLOAD", "XML", 0, 0, "Y", None, "N", " ", None, None, 1208),
+                    ("CREATED_AT", "TIMESTAMP", 10, 6, "N", "CURRENT TIMESTAMP", "N", " ", None, None, 0),
+                    ("DOUBLE_TOTAL", "DECIMAL", 12, 2, "Y", None, "N", "A", "TOTAL * 2", None, 0),
+                    ("FIXED_HASH", "CHARACTER", 16, 0, "N", None, "N", " ", None, None, 0),
+                    ("RAW_TOKEN", "VARCHAR", 32, 0, "Y", None, "N", " ", None, None, 0),
+                ], col_desc
+            return [], col_desc
+        if "FROM SYSCAT.TABCONST" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            table_arg = str(self._param(parameters, 1) or "")
+            if schema_arg == "APP" and table_arg == "ORDERS":
+                if "TC.TYPE = 'P'" in upper:
+                    return [("PK_ORDERS", "ID")], _col_desc("constname", "colname")
+                if "TC.TYPE = 'U'" in upper:
+                    return [("UQ_ORDERS_TAG", "TAG")], _col_desc("constname", "colname")
+            return [], _col_desc("constname", "colname")
+        if "FROM SYSCAT.REFERENCES" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            table_arg = str(self._param(parameters, 1) or "")
+            fk_desc = _col_desc(
+                "constname",
+                "colname",
+                "reftabschema",
+                "reftabname",
+                "pk_col",
+                "deleterule",
+                "updaterule",
+            )
+            if schema_arg == "APP" and table_arg == "ORDERS":
+                return [("FK_ORDERS_CUSTOMER", "CUSTOMER_ID", "APP", "CUSTOMERS", "ID", "C", "A")], fk_desc
+            return [], fk_desc
+        if "FROM SYSCAT.INDEXES" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            table_arg = str(self._param(parameters, 1) or "")
+            idx_desc = _col_desc("indname", "uniquerule", "colname", "colorder")
+            if schema_arg == "APP" and table_arg == "ORDERS":
+                return [
+                    ("IDX_ORDERS_CUSTOMER_CREATED", "D", "CUSTOMER_ID", "A"),
+                    ("IDX_ORDERS_CUSTOMER_CREATED", "D", "CREATED_AT", "D"),
+                    ("IDX_ORDERS_CUSTOMER_CREATED", "D", "TOTAL", "I"),
+                    ("IDX_ORDERS_TAG", "U", "TAG", "A"),
+                ], idx_desc
+            return [], idx_desc
+        if "FROM SYSCAT.CHECKS" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            table_arg = str(self._param(parameters, 1) or "")
+            if schema_arg == "APP" and table_arg == "ORDERS":
+                return [("CK_ORDERS_TOTAL", "TOTAL >= 0")], _col_desc("constname", "text")
+            return [], _col_desc("constname", "text")
+        if "FROM SYSCAT.SEQUENCES" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            if "FETCH FIRST 1 ROWS ONLY" in upper:
+                seq_arg = str(self._param(parameters, 1) or "")
+                found = schema_arg == "APP" and seq_arg == "ORDER_SEQ"
+                return ([(1,)] if found else []), _col_desc("col_0")
+            return ([("ORDER_SEQ",)] if schema_arg == "APP" else []), _col_desc("seqname")
+        if upper.startswith(("INSERT ", "UPDATE ", "DELETE ")):
+            return [], None
+        return list(self.rows), _col_desc("id", "name")
+
+    def execute(self, sql: str, parameters: Any = ()) -> int:
+        self.queries.append((sql, parameters))
+        return 1
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _ProtocolFakeSybaseDriver:
+    """Protocol-fake synchronous SAP ASE driver supporting execution, @@identity, isolation, and catalog reflection."""
+
+    def __init__(
+        self,
+        *,
+        version_banner: Any = "Adaptive Server Enterprise/16.0.4/EBF 30456 SMP/P/x86_64/64-bit",
+        raise_on_version: bool = False,
+        server_version_info: Any = None,
+    ) -> None:
+        self.queries: list[tuple[str, Any]] = []
+        self.commits: int = 0
+        self.rollbacks: int = 0
+        self.closed: bool = False
+        self.current_isolation: int = 1
+        self.next_identity: int = 100
+        self.version_banner = version_banner
+        self.raise_on_version = raise_on_version
+        if server_version_info is not None:
+            self.server_version_info = server_version_info
+        self.rows: list[tuple[Any, ...]] = [(1, "alpha")]
+
+    def cursor(self, **kwargs: Any) -> ProtocolFakeSyncCursor:
+        _ = kwargs
+        return ProtocolFakeSyncCursor(self)
+
+    @staticmethod
+    def _param(parameters: Any, index: int) -> Any:
+        return parameters[index] if isinstance(parameters, (list, tuple)) and len(parameters) > index else None
+
+    def execute_with_description(self, sql: str, parameters: Any = ()) -> tuple[list[tuple[Any, ...]], Any]:
+        self.queries.append((sql, parameters))
+        upper = " ".join(sql.split()).upper()
+        if "SELECT @@VERSION" in upper:
+            if self.raise_on_version:
+                raise RuntimeError("@@version unavailable on stub")
+            return [(self.version_banner,)], _col_desc("version")
+        if "SELECT @@IDENTITY" in upper:
+            return [(Decimal(self.next_identity),)], _col_desc("identity")
+        if "SELECT @@ISOLATION" in upper:
+            return [(self.current_isolation,)], _col_desc("isolation")
+        if upper.startswith("SET TRANSACTION ISOLATION LEVEL "):
+            self.current_isolation = int(upper.rsplit(" ", 1)[-1].strip())
+            return [], None
+        if upper == "SELECT 1":
+            return [(1,)], _col_desc("col_0")
+        if "FROM SYSUSERS" in upper and "SYSOBJECTS" not in upper:
+            return [("dbo",), ("sales",)], _col_desc("name")
+        if "FROM SYSOBJECTS AS O JOIN SYSUSERS AS U" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            if "O.TYPE IN ('U', 'V')" in upper:
+                table_arg = str(self._param(parameters, 1) or "")
+                exists = schema_arg == "sales" and table_arg in {"orders", "customers", "active_orders"}
+                return ([(1,)] if exists else []), _col_desc("col_0")
+            if "O.TYPE = 'V'" in upper:
+                return ([("active_orders",)] if schema_arg == "sales" else []), _col_desc("name")
+            return ([("customers",), ("orders",)] if schema_arg == "sales" else []), _col_desc("name")
+        if "FROM SYSCOMMENTS AS C JOIN SYSOBJECTS AS O" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            view_arg = str(self._param(parameters, 1) or "")
+            if schema_arg == "sales" and view_arg == "active_orders":
+                return [("SELECT id, total ",), ("FROM sales.orders WHERE is_active = 1",)], _col_desc("text")
+            return [], _col_desc("text")
+        if "FROM SYSCOLUMNS AS C JOIN SYSOBJECTS AS O" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            table_arg = str(self._param(parameters, 1) or "")
+            col_desc = _col_desc("name", "type_name", "length", "prec", "scale", "status", "default_text")
+            if schema_arg == "sales" and table_arg == "orders":
+                return [
+                    ("id", "int", 4, 0, 0, 128, None),
+                    ("customer_id", "int", 4, 0, 0, 0, None),
+                    ("total", "numeric", 9, 12, 2, 0, "DEFAULT 0.00"),
+                    ("tag", "univarchar", 64, 0, 0, 8, None),
+                    ("is_active", "bit", 1, 0, 0, 0, "DEFAULT 1"),
+                    ("amount", "money", 8, 0, 0, 8, None),
+                    ("created_at", "bigdatetime", 8, 0, 0, 0, None),
+                    ("notes", "unitext", 16, 0, 0, 8, None),
+                    ("payload", "image", 16, 0, 0, 8, None),
+                ], col_desc
+            return [], col_desc
+        if "FROM SYSINDEXES AS I" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            table_arg = str(self._param(parameters, 1) or "")
+            col_desc = _col_desc(
+                "name", "indid", "status", "keycnt", "status2", *(f"col_{pos}" for pos in range(1, 32))
+            )
+            if schema_arg == "sales" and table_arg == "orders":
+                idx_key_cols: dict[int, tuple[str, ...]] = {
+                    1: ("id",),
+                    2: ("tag",),
+                    3: ("customer_id", "created_at"),
+                }
+                base_rows: list[tuple[Any, ...]] = [
+                    ("pk_orders", 1, 2050, 1, 2),
+                    ("uq_orders_tag", 2, 2, 1, 2),
+                    ("ix_orders_cust_created", 3, 0, 3, 0),
+                ]
+                return [
+                    (*row, *idx_key_cols[row[1]], *((None,) * (31 - len(idx_key_cols[row[1]])))) for row in base_rows
+                ], col_desc
+            return [], col_desc
+        if "FROM SYSREFERENCES AS R" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            table_arg = str(self._param(parameters, 1) or "")
+            fk_desc = tuple((f"col_{i}", None, None, None, None, None, None) for i in range(38))
+            if schema_arg == "sales" and table_arg == "orders":
+                fk_row: tuple[Any, ...] = (
+                    "fk_orders_customer",
+                    "customers",
+                    "sales",
+                    1,
+                    101,
+                    102,
+                    2,
+                    *((0,) * 15),
+                    1,
+                    *((0,) * 15),
+                )
+                return [fk_row], fk_desc
+            return [], fk_desc
+        if "SELECT C.COLID, C.NAME FROM SYSCOLUMNS AS C WHERE C.ID =" in upper:
+            obj_id = int(self._param(parameters, 0) or 0)
+            col_maps: dict[int, list[tuple[int, str]]] = {
+                101: [(1, "id"), (2, "customer_id")],
+                102: [(1, "id"), (2, "email")],
+            }
+            return col_maps.get(obj_id, []), _col_desc("colid", "name")
+        if "FROM SYSCONSTRAINTS AS C" in upper:
+            schema_arg = str(self._param(parameters, 0) or "")
+            table_arg = str(self._param(parameters, 1) or "")
+            if schema_arg == "sales" and table_arg == "orders":
+                return [("ck_orders_total", "CHECK (total >= "), ("ck_orders_total", "0)")], _col_desc("name", "text")
+            return [], _col_desc("name", "text")
+        if upper.startswith("INSERT "):
+            self.next_identity += 1
+            return [], None
+        if upper.startswith(("UPDATE ", "DELETE ")):
+            return [], None
+        return list(self.rows), _col_desc("id", "name")
+
+    def execute(self, sql: str, parameters: Any = ()) -> int:
+        self.queries.append((sql, parameters))
+        return 1
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    ("scheme", "dialect_cls", "default_pool", "broker_base", "url_suffix"),
+    [
+        pytest.param(
+            "bigquery+vtb",
+            SyncBigQueryDialect,
+            NullPool,
+            SyncBrokerPool,
+            "analytics-proj/warehouse",
+            id="bigquery-sync",
+        ),
+        pytest.param(
+            "bigquery+vtb_async",
+            AsyncBigQueryDialect,
+            NullPool,
+            AsyncBrokerPool,
+            "analytics-proj/warehouse",
+            id="bigquery-async",
+        ),
+        pytest.param(
+            "spanner+vtb",
+            SyncSpannerDialect,
+            NullPool,
+            SyncBrokerPool,
+            "core-proj/prod-inst/music-db",
+            id="spanner-sync",
+        ),
+        pytest.param(
+            "spanner+vtb_async",
+            AsyncSpannerDialect,
+            NullPool,
+            AsyncBrokerPool,
+            "core-proj/prod-inst/music-db",
+            id="spanner-async",
+        ),
+        pytest.param(
+            "spangres+vtb",
+            SyncSpangresDialect,
+            NullPool,
+            SyncBrokerPool,
+            "core-proj/prod-inst/music-db",
+            id="spangres-sync",
+        ),
+        pytest.param(
+            "spangres+vtb_async",
+            AsyncSpangresDialect,
+            NullPool,
+            AsyncBrokerPool,
+            "core-proj/prod-inst/music-db",
+            id="spangres-async",
+        ),
+        pytest.param(
+            "databricks+vtb",
+            SyncDatabricksDialect,
+            NullPool,
+            SyncBrokerPool,
+            "token:test-token-placeholder@adb-12345.azuredatabricks.net/main/analytics",
+            id="databricks-sync",
+        ),
+        pytest.param(
+            "databricks+vtb_async",
+            AsyncDatabricksDialect,
+            NullPool,
+            AsyncBrokerPool,
+            "token:test-token-placeholder@adb-12345.azuredatabricks.net/main/analytics",
+            id="databricks-async",
+        ),
+        pytest.param(
+            "db2+vtb",
+            SyncDB2Dialect,
+            QueuePool,
+            SyncBrokerPool,
+            "db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+            id="db2-sync",
+        ),
+        pytest.param(
+            "db2+vtb_async",
+            AsyncDB2Dialect,
+            AsyncAdaptedQueuePool,
+            AsyncBrokerPool,
+            "db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+            id="db2-async",
+        ),
+        pytest.param(
+            "sybase+vtb",
+            SyncSybaseDialect,
+            QueuePool,
+            SyncBrokerPool,
+            "sa:test-token-placeholder@127.0.0.1:5000/master",
+            id="sybase-sync",
+        ),
+        pytest.param(
+            "sybase+vtb_async",
+            AsyncSybaseDialect,
+            AsyncAdaptedQueuePool,
+            AsyncBrokerPool,
+            "sa:test-token-placeholder@127.0.0.1:5000/master",
+            id="sybase-async",
+        ),
+    ],
+)
+@pytest.mark.parametrize("query_param", ["broker=true", "broker_pool=true"])
+def test_extended_dialects_broker_pool_selection_and_shm_broker(
+    monkeypatch: pytest.MonkeyPatch,
+    scheme: str,
+    dialect_cls: type[Any],
+    default_pool: type[Any],
+    broker_base: type[Any],
+    url_suffix: str,
+    query_param: str,
+) -> None:
+    """Verify GCP, Databricks, Db2, and Sybase dialects select default, NullPool, and bound broker pools."""
+    base_url = f"{scheme}://{url_suffix}"
+    assert dialect_cls.get_pool_class(make_url(base_url)) is default_pool
+    assert dialect_cls.get_pool_class(make_url(f"{base_url}?shm_broker=true")) is NullPool
+
+    if scheme.startswith(("db2", "sybase")):
+        dialect = dialect_cls(dbapi=cast("Any", StubQmarkDBAPI))
+        args, kwargs = dialect.create_connect_args(make_url(f"{base_url}?shm_broker=true"))
+        assert args == []
+        assert "shm_broker" not in kwargs["url"]
+
+    fake_broker = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    try:
+        monkeypatch.setattr(DatabaseRegistry, "default_broker", classmethod(lambda cls: fake_broker))
+        bound_cls = dialect_cls.get_pool_class(make_url(f"{base_url}?{query_param}"))
+        assert issubclass(bound_cls, broker_base)
+        assert bound_cls._bound_broker is fake_broker
+
+        monkeypatch.setattr(DatabaseRegistry, "default_broker", classmethod(lambda cls: None))
+        with pytest.raises(ImproperConfigurationError, match="default broker"):
+            dialect_cls.get_pool_class(make_url(f"{base_url}?broker=true"))
+    finally:
+        fake_broker.close()
+
+
+async def test_gcp_alchemy_configs_use_broker_pool_and_stripped_dialects_module() -> None:
+    """Verify BigQuery/Spanner configs wire SyncBrokerPool/AsyncBrokerPool and dialects expose PEP 249 interfaces."""
+    assert SyncBigQueryDialect.import_dbapi().paramstyle == "named"
+    assert AsyncSpannerDialect.import_dbapi().paramstyle == "named"
+
+    sync_broker = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    async_broker = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))
+    bq_engine = None
+    sp_engine = None
+    try:
+        bq_cfg = create_sync_alchemy_config("bigquery://analytics-proj/ds", broker=sync_broker)
+        sp_cfg = create_async_alchemy_config("spanner://core-proj/prod-inst/orders", broker=async_broker)
+        assert isinstance(bq_cfg.engine_config.poolclass, type)
+        assert issubclass(bq_cfg.engine_config.poolclass, SyncBrokerPool)
+        assert isinstance(sp_cfg.engine_config.poolclass, type)
+        assert issubclass(sp_cfg.engine_config.poolclass, AsyncBrokerPool)
+        assert isinstance(bq_cfg.engine_config.connect_args, dict)
+        assert bq_cfg.engine_config.connect_args["broker"] is sync_broker
+        assert isinstance(sp_cfg.engine_config.connect_args, dict)
+        assert sp_cfg.engine_config.connect_args["broker"] is async_broker
+        bq_engine = bq_cfg.get_engine()
+        sp_engine = sp_cfg.get_engine()
+        assert isinstance(bq_engine.pool, SyncBrokerPool)
+        assert isinstance(sp_engine.pool, AsyncBrokerPool)
+        assert SyncBigQueryDialect().create_connect_args(bq_engine.url) == (
+            [],
+            {"url": "bigquery+vtb://analytics-proj/ds"},
+        )
+        assert AsyncSpannerDialect().create_connect_args(sp_engine.url) == (
+            [],
+            {"url": "spanner+vtb_async://core-proj/prod-inst/orders"},
+        )
+    finally:
+        if bq_engine is not None:
+            bq_engine.dispose()
+        if sp_engine is not None:
+            await sp_engine.dispose()
+        sync_broker.close()
+        await async_broker.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_bigquery_sqlalchemy21_compilation_and_execution(asynchronous: bool) -> None:
+    """Verify BigQuery SQLAlchemy 2.1 compilation, identifier quoting, JSON serializers, and execution."""
+    events = Table(
+        "user-events",
+        MetaData(),
+        Column("id", Integer, primary_key=True),
+        Column("name", String(64)),
+    )
+    if asynchronous:
+        async_driver = _AsyncDelegateDriver(_ProtocolFakeGCPDriver())
+        async_engine = create_async_engine(
+            "bigquery+vtb_async://analytics-proj/warehouse",
+            json_serializer=json.dumps,
+            json_deserializer=json.loads,
+            async_creator=lambda: AsyncDBAPIConnection(
+                "bigquery+vtb_async://analytics-proj/warehouse",
+                driver=async_driver,
+            ),
+        )
+        try:
+            assert isinstance(async_engine.dialect, AsyncBigQueryDialect)
+            assert async_engine.dialect._json_serializer is json.dumps
+            assert async_engine.dialect._json_deserializer is json.loads
+            assert async_engine.dialect.identifier_preparer.quote_identifier("user-events") == "`user-events`"
+            assert "`user-events`" in str(select(events).where(events.c.id == 1).compile(dialect=async_engine.dialect))
+            async with async_engine.connect() as aconn:
+                assert (await aconn.execute(select(events).where(events.c.id == 1))).fetchall() == [(1, "alpha")]
+                assert async_engine.dialect.server_version_info is None
+                ping_ok = await aconn.run_sync(
+                    lambda sc: (
+                        sc.connection.dbapi_connection is not None
+                        and async_engine.dialect.do_ping(sc.connection.dbapi_connection)
+                    )
+                )
+                assert ping_ok is True
+                await aconn.execute(insert(events).values(id=2, name="beta"))
+            assert any("INSERT INTO `user-events`" in sql for sql, _ in async_driver.queries)
+        finally:
+            await async_engine.dispose()
+        return
+
+    sync_driver = _ProtocolFakeGCPDriver()
+    sync_engine = create_engine(
+        "bigquery+vtb://analytics-proj/warehouse",
+        json_serializer=json.dumps,
+        json_deserializer=json.loads,
+        creator=lambda: SyncDBAPIConnection("bigquery+vtb://analytics-proj/warehouse", driver=sync_driver),
+    )
+    try:
+        assert isinstance(sync_engine.dialect, SyncBigQueryDialect)
+        assert sync_engine.dialect._json_serializer is json.dumps
+        assert sync_engine.dialect._json_deserializer is json.loads
+        assert sync_engine.dialect.identifier_preparer.quote_identifier("user-events") == "`user-events`"
+        assert "`user-events`" in str(select(events).where(events.c.id == 1).compile(dialect=sync_engine.dialect))
+        with sync_engine.connect() as conn:
+            assert conn.execute(select(events).where(events.c.id == 1)).fetchall() == [(1, "alpha")]
+            assert sync_engine.dialect.server_version_info is None
+            dbapi_conn = conn.connection.dbapi_connection
+            assert dbapi_conn is not None
+            assert sync_engine.dialect.do_ping(dbapi_conn) is True
+            conn.execute(insert(events).values(id=2, name="beta"))
+        assert any("INSERT INTO `user-events`" in sql for sql, _ in sync_driver.queries)
+    finally:
+        sync_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("scheme_prefix", "asynchronous"),
+    [
+        pytest.param("spanner", False, id="spanner-sync"),
+        pytest.param("spanner", True, id="spanner-async"),
+        pytest.param("spangres", False, id="spangres-sync"),
+        pytest.param("spangres", True, id="spangres-async"),
+    ],
+)
+async def test_spanner_and_spangres_sqlalchemy21_execution_and_pool(
+    scheme_prefix: str,
+    asynchronous: bool,
+) -> None:
+    """Verify Spanner and Spangres SQLAlchemy 2.1 engines execute queries, ping, and use NullPool by default."""
+    items = Table("singers", MetaData(), Column("id", Integer, primary_key=True), Column("name", String(64)))
+    dsn = f"{scheme_prefix}+{'vtb_async' if asynchronous else 'vtb'}://core-proj/prod-inst/music-db"
+    if asynchronous:
+        async_driver = _AsyncDelegateDriver(_ProtocolFakeGCPDriver())
+        async_engine = create_async_engine(dsn, async_creator=lambda: AsyncDBAPIConnection(dsn, driver=async_driver))
+        try:
+            assert isinstance(async_engine.pool, NullPool)
+            async with async_engine.connect() as aconn:
+                assert (await aconn.execute(select(items).where(items.c.id == 1))).fetchall() == [(1, "alpha")]
+                ping_ok = await aconn.run_sync(
+                    lambda sc: (
+                        sc.connection.dbapi_connection is not None
+                        and async_engine.dialect.do_ping(sc.connection.dbapi_connection)
+                    )
+                )
+                assert ping_ok is True
+                await aconn.execute(insert(items).values(id=2, name="beta"))
+            assert any("INSERT INTO singers" in sql for sql, _ in async_driver.queries)
+        finally:
+            await async_engine.dispose()
+        return
+
+    sync_driver = _ProtocolFakeGCPDriver()
+    sync_engine = create_engine(dsn, creator=lambda: SyncDBAPIConnection(dsn, driver=sync_driver))
+    try:
+        assert isinstance(sync_engine.pool, NullPool)
+        with sync_engine.connect() as conn:
+            assert conn.execute(select(items).where(items.c.id == 1)).fetchall() == [(1, "alpha")]
+            dbapi_conn = conn.connection.dbapi_connection
+            assert dbapi_conn is not None
+            assert sync_engine.dialect.do_ping(dbapi_conn) is True
+            assert sync_engine.dialect.get_isolation_level(dbapi_conn) in {"AUTOCOMMIT", "SERIALIZABLE"}
+            conn.execute(insert(items).values(id=2, name="beta"))
+        assert any("INSERT INTO singers" in sql for sql, _ in sync_driver.queries)
+    finally:
+        sync_engine.dispose()
+
+
+async def test_spangres_rejects_twophase_and_spanner_is_disconnect() -> None:
+    """Verify Spangres rejects two-phase commit loudly without emitting PREPARE TRANSACTION."""
+    assert SyncSpangresDialect.supports_twophase is False
+    assert AsyncSpangresDialect.supports_twophase is False
+    sync_driver = _ProtocolFakeGCPDriver()
+    sync_engine = create_engine(
+        "spangres+vtb://core-proj/prod-inst/music-db",
+        creator=lambda: SyncDBAPIConnection("spangres+vtb://core-proj/prod-inst/music-db", driver=sync_driver),
+    )
+    try:
+        with sync_engine.connect() as conn, pytest.raises(sa_exc.NotSupportedError, match="two-phase"):
+            conn.begin_twophase()
+        with sync_engine.connect() as conn:
+            with pytest.raises(sa_exc.NotSupportedError, match="two-phase"):
+                conn.recover_twophase()
+            with pytest.raises(sa_exc.NotSupportedError, match="two-phase"):
+                sync_engine.dialect.do_begin_twophase(conn, "xid-1")
+            with pytest.raises(sa_exc.NotSupportedError, match="two-phase"):
+                sync_engine.dialect.do_prepare_twophase(conn, "xid-1")
+            with pytest.raises(sa_exc.NotSupportedError, match="two-phase"):
+                sync_engine.dialect.do_commit_twophase(conn, "xid-1")
+            with pytest.raises(sa_exc.NotSupportedError, match="two-phase"):
+                sync_engine.dialect.do_rollback_twophase(conn, "xid-1")
+            with pytest.raises(sa_exc.NotSupportedError, match="two-phase"):
+                sync_engine.dialect.do_recover_twophase(conn)
+        assert not any("PREPARE TRANSACTION" in sql.upper() for sql, _ in sync_driver.queries)
+    finally:
+        sync_engine.dispose()
+
+    async_driver = _AsyncDelegateDriver(_ProtocolFakeGCPDriver())
+    async_engine = create_async_engine(
+        "spangres+vtb_async://core-proj/prod-inst/music-db",
+        async_creator=lambda: AsyncDBAPIConnection(
+            "spangres+vtb_async://core-proj/prod-inst/music-db", driver=async_driver
+        ),
+    )
+    try:
+        async with async_engine.connect() as aconn:
+            with pytest.raises(sa_exc.NotSupportedError, match="two-phase"):
+                await aconn.run_sync(lambda sc: sc.begin_twophase())
+            with pytest.raises(sa_exc.NotSupportedError, match="two-phase"):
+                await aconn.run_sync(lambda sc: sc.recover_twophase())
+        assert not any("PREPARE TRANSACTION" in sql.upper() for sql, _ in async_driver.queries)
+    finally:
+        await async_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "dialect_cls",
+    [
+        pytest.param(SyncBigQueryDialect, id="bigquery-sync"),
+        pytest.param(AsyncBigQueryDialect, id="bigquery-async"),
+        pytest.param(SyncSpannerDialect, id="spanner-sync"),
+        pytest.param(AsyncSpannerDialect, id="spanner-async"),
+        pytest.param(SyncSpangresDialect, id="spangres-sync"),
+        pytest.param(AsyncSpangresDialect, id="spangres-async"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("exc_factory", "closed", "expected"),
+    [
+        (lambda: _ProtocolError("socket lost", sqlstate="08006"), False, True),
+        (lambda: _ProtocolError("comm link", sqlstate="08S01"), False, True),
+        (lambda: _ProtocolError("admin shutdown", sqlstate="57P01"), False, True),
+        (lambda: _ProtocolError("endpoint unavailable", code=14), False, True),
+        (lambda: _ProtocolError("rpc failed", code=_FakeGrpcStatusCode("UNAVAILABLE")), False, True),
+        (lambda: _ProtocolError("503 UNAVAILABLE: channel closed"), False, True),
+        (lambda: _ProtocolError("connection reset by peer"), False, True),
+        (lambda: _ProtocolError("generic query error"), True, True),
+        (lambda: _ProtocolError("aborted", sqlstate="40001"), False, False),
+        (lambda: _ProtocolError("duplicate key", sqlstate="23505"), False, False),
+        (lambda: type("SerializationFailure", (Exception,), {})("concurrent update"), False, False),
+        (_BrokenStrProtocolError, False, False),
+    ],
+)
+def test_gcp_dialects_is_disconnect_classification(
+    dialect_cls: type[Any],
+    exc_factory: Any,
+    closed: bool,
+    expected: bool,
+) -> None:
+    """Verify BigQuery, Spanner, and Spangres dialects classify 08*, gRPC UNAVAILABLE, and non-disconnects."""
+    dialect = dialect_cls()
+    assert dialect.is_disconnect(exc_factory(), SimpleNamespace(closed=closed)) is expected
+
+
+def test_bigquery_execution_context_defaults_and_pre_exec() -> None:
+    """Verify BigQueryExecutionContext evaluates column insert defaults and executes DML without lastrowid."""
+    driver = _ProtocolFakeGCPDriver()
+    engine = create_engine(
+        "bigquery+vtb://analytics-proj/warehouse",
+        creator=lambda: SyncDBAPIConnection("bigquery+vtb://analytics-proj/warehouse", driver=driver),
+    )
+    try:
+        events = Table(
+            "user-events",
+            MetaData(),
+            Column("id", Integer, primary_key=True),
+            Column("status", String(32), default="pending"),
+        )
+        with engine.connect() as conn:
+            result = conn.execute(insert(events).values(id=11))
+            assert getattr(result, "lastrowid", None) is None
+        assert driver.queries == [
+            ("INSERT INTO `user-events` (`id`, `status`) VALUES (@id, @status)", {"id": 11, "status": "pending"})
+        ]
+    finally:
+        engine.dispose()
+
+
+def test_bigquery_information_schema_reflection() -> None:
+    """Verify SyncBigQueryDialect INFORMATION_SCHEMA reflection through sqlalchemy.inspect."""
+    driver = _BigQueryReflectionFakeDriver()
+    engine = create_engine(
+        "bigquery+vtb://analytics-proj/warehouse",
+        creator=lambda: SyncDBAPIConnection("bigquery+vtb://analytics-proj/warehouse", driver=driver),
+    )
+    try:
+        inspector = inspect(engine)
+        assert inspector.get_schema_names() == ["reporting", "warehouse"]
+        assert any("`analytics-proj`.`region-us`.INFORMATION_SCHEMA.SCHEMATA" in sql for sql, _ in driver.queries)
+        assert inspector.get_table_names() == ["events", "users"]
+        assert any("`analytics-proj.warehouse.INFORMATION_SCHEMA.TABLES`" in sql for sql, _ in driver.queries)
+        assert inspector.get_table_names(schema="reporting") == ["daily_summary"]
+        assert any("`analytics-proj.reporting.INFORMATION_SCHEMA.TABLES`" in sql for sql, _ in driver.queries)
+        assert inspector.get_table_names(schema="other-proj.reporting") == ["daily_summary"]
+        assert any("`other-proj.reporting.INFORMATION_SCHEMA.TABLES`" in sql for sql, _ in driver.queries)
+        assert inspector.get_view_names() == ["active_events"]
+        assert inspector.get_view_definition("active_events") == "SELECT id, label FROM warehouse.events"
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_view_definition("missing_view")
+        assert inspector.has_table("events") is True
+        assert inspector.has_table("missing_table") is False
+
+        columns = inspector.get_columns("events")
+        col_map = {col["name"]: col for col in columns}
+        assert len(columns) == 14
+        assert isinstance(col_map["id"]["type"], BigInteger)
+        assert col_map["id"]["nullable"] is False
+        assert isinstance(col_map["score"]["type"], Float)
+        assert isinstance(col_map["active"]["type"], Boolean)
+        assert col_map["active"]["nullable"] is True
+        assert col_map["active"]["default"] == "TRUE"
+        assert isinstance(col_map["label"]["type"], String)
+        assert col_map["label"]["type"].length == 64
+        assert isinstance(col_map["payload"]["type"], LargeBinary)
+        assert isinstance(col_map["amount"]["type"], Numeric)
+        assert col_map["amount"]["type"].precision == 12
+        assert col_map["amount"]["type"].scale == 2
+        assert isinstance(col_map["big_amount"]["type"], Numeric)
+        assert col_map["big_amount"]["type"].precision == 50
+        assert col_map["big_amount"]["type"].scale == 10
+        assert isinstance(col_map["event_date"]["type"], Date)
+        assert isinstance(col_map["event_dt"]["type"], DateTime)
+        assert isinstance(col_map["event_time"]["type"], Time)
+        assert isinstance(col_map["created_at"]["type"], TIMESTAMP)
+        assert isinstance(col_map["attrs"]["type"], JSON)
+        assert isinstance(col_map["geo"]["type"], BigQueryGeography)
+        assert isinstance(col_map["tags"]["type"], ARRAY)
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_columns("missing_table")
+
+        assert inspector.get_pk_constraint("events") == {"constrained_columns": ["id"], "name": "pk_events"}
+        assert inspector.get_pk_constraint("users") == {"constrained_columns": [], "name": None}
+        assert inspector.get_foreign_keys("events") == [
+            {
+                "name": "fk_events_user",
+                "constrained_columns": ["user_id"],
+                "referred_schema": None,
+                "referred_table": "users",
+                "referred_columns": ["id"],
+            },
+            {
+                "name": "fk_events_org",
+                "constrained_columns": ["org_id"],
+                "referred_schema": "shared",
+                "referred_table": "orgs",
+                "referred_columns": ["id"],
+            },
+        ]
+        assert inspector.get_indexes("events") == [
+            {"name": "idx_events_label", "column_names": ["label"], "unique": False}
+        ]
+        assert inspector.get_table_comment("events") == {"text": "Event store table"}
+        assert inspector.get_table_comment("users") == {"text": None}
+
+        queries_before = len(driver.queries)
+        assert inspector.get_unique_constraints("events") == []
+        assert inspector.get_check_constraints("events") == []
+        assert all(
+            "UNIQUE" not in sql.upper() and "CHECK" not in sql.upper() for sql, _ in driver.queries[queries_before:]
+        )
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_unique_constraints("missing_table")
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_check_constraints("missing_table")
+        with engine.connect() as conn:
+            engine.dialect.do_rollback(conn.connection)
+    finally:
+        engine.dispose()
+
+
+async def test_async_bigquery_information_schema_reflection() -> None:
+    """Verify AsyncBigQueryDialect reflection works through AsyncEngine.run_sync."""
+    async_driver = _AsyncDelegateDriver(_BigQueryReflectionFakeDriver())
+    async_engine = create_async_engine(
+        "bigquery+vtb_async://analytics-proj/warehouse",
+        async_creator=lambda: AsyncDBAPIConnection(
+            "bigquery+vtb_async://analytics-proj/warehouse", driver=async_driver
+        ),
+    )
+    try:
+        async with async_engine.connect() as aconn:
+            assert await aconn.run_sync(lambda sc: inspect(sc).get_table_names()) == ["events", "users"]
+    finally:
+        await async_engine.dispose()
+
+
+def test_bigquery_info_schema_without_dataset_uses_region_qualifier() -> None:
+    """Dataset-less BigQuery reflection queries use region-<location>.INFORMATION_SCHEMA."""
+    dialect = SyncBigQueryDialect()
+
+    class _StubResult:
+        def scalar(self) -> Any:
+            return None
+
+        def mappings(self) -> Any:
+            return SimpleNamespace(first=lambda: None)
+
+    class _StubConn:
+        def __init__(self, url_str: str) -> None:
+            self.engine = SimpleNamespace(url=make_url(url_str))
+            self.queries: list[str] = []
+
+        def execute(self, stmt: Any, params: Any = None) -> _StubResult:
+            _ = params
+            self.queries.append(str(stmt))
+            return _StubResult()
+
+        def scalar(self, stmt: Any, params: Any = None) -> Any:
+            _ = params
+            self.queries.append(str(stmt))
+            return None
+
+    conn = _StubConn("bigquery+vtb:///solo-proj?location=europe-west1")
+    with pytest.raises(sa_exc.NoSuchTableError):
+        dialect.get_table_comment(cast("Any", conn), "missing_tbl")
+    assert "`solo-proj.region-europe-west1.INFORMATION_SCHEMA.TABLE_OPTIONS`" in conn.queries[0]
+    assert "`solo-proj.region-europe-west1.INFORMATION_SCHEMA.TABLES`" in conn.queries[1]
+
+
+def test_spanner_execution_context_fire_sequence_and_pre_exec() -> None:
+    """Verify SpannerExecutionContext executes fire_sequence and forwards execution options in pre_exec."""
+
+    class _SpannerSeqFakeCursor(ProtocolFakeSyncCursor):
+        def __init__(self, driver: "_SpannerSeqFakeDriver") -> None:
+            super().__init__(driver)
+            self._seq_driver = driver
+            self.request_tag: str | None = None
+            self.timeout: float | None = None
+
+        def execute(self, sql: str, parameters: Any = None) -> None:
+            self._seq_driver.cursor_options.append((self.request_tag, self.timeout))
+            super().execute(sql, parameters)
+
+    class _SpannerSeqFakeDriver(_ProtocolFakeGCPDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cursor_options: list[tuple[str | None, float | None]] = []
+
+        def cursor(self, **kwargs: Any) -> _SpannerSeqFakeCursor:
+            _ = kwargs
+            return _SpannerSeqFakeCursor(self)
+
+        def execute_with_description(self, sql: str, parameters: Any = ()) -> tuple[list[tuple[Any, ...]], Any]:
+            upper = sql.upper()
+            if "GET_NEXT_SEQUENCE_VALUE" in upper or "THEN RETURN" in upper:
+                self.queries.append((sql, parameters))
+                return [(7001,)], _col_desc("SingerId")
+            return super().execute_with_description(sql, parameters)
+
+    driver = _SpannerSeqFakeDriver()
+    engine = create_engine(
+        "spanner+vtb://core-proj/prod-inst/music-db",
+        creator=lambda: SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=driver),
+    )
+    try:
+        seq = SASequence("singer_seq")
+        singers = Table(
+            "Singers",
+            MetaData(),
+            Column("SingerId", Integer, seq, primary_key=True),
+            Column("Status", String(32), default="active"),
+        )
+        with engine.connect() as conn:
+            assert conn.scalar(seq) == 7001
+            result = conn.execute(insert(singers).values().execution_options(request_tag="seed-singer", timeout=5.0))
+            assert result.inserted_primary_key == (7001,)
+        assert any(sql == "SELECT GET_NEXT_SEQUENCE_VALUE(SEQUENCE singer_seq)" for sql, _ in driver.queries)
+        assert any(
+            "INSERT INTO `Singers` (`SingerId`, `Status`) VALUES (GET_NEXT_SEQUENCE_VALUE(SEQUENCE singer_seq), @Status) THEN RETURN `SingerId`"
+            in sql
+            and params == {"Status": "active"}
+            for sql, params in driver.queries
+        )
+        assert ("seed-singer", 5.0) in driver.cursor_options
+    finally:
+        engine.dispose()
+
+
+def test_spanner_information_schema_reflection() -> None:
+    """Verify SyncSpannerDialect INFORMATION_SCHEMA reflection and empty default schema."""
+    driver = _SpannerReflectionFakeDriver()
+    engine = create_engine(
+        "spanner+vtb://core-proj/prod-inst/music-db",
+        creator=lambda: SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=driver),
+    )
+    try:
+        inspector = inspect(engine)
+        assert inspector.default_schema_name == ""
+        assert not any("current_schema" in sql.lower() for sql, _ in driver.queries)
+        assert inspector.get_schema_names() == ["", "analytics"]
+        assert inspector.get_table_names() == ["Albums", "Singers"]
+        assert inspector.get_table_names(schema="analytics") == ["AuditLog"]
+        assert inspector.get_view_names() == ["active_singers"]
+        assert inspector.get_view_definition("active_singers") == "SELECT SingerId, Name FROM Singers"
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_view_definition("missing_view")
+        assert inspector.has_table("Singers") is True
+        assert inspector.has_table("missing_table") is False
+
+        columns = inspector.get_columns("Singers")
+        col_map = {col["name"]: col for col in columns}
+        assert len(columns) == 15
+        assert isinstance(col_map["SingerId"]["type"], BigInteger)
+        assert col_map["SingerId"]["nullable"] is False
+        assert col_map["SingerId"].get("autoincrement") is True
+        assert isinstance(col_map["Score"]["type"], Float)
+        assert isinstance(col_map["Rating"]["type"], REAL)
+        assert isinstance(col_map["Active"]["type"], Boolean)
+        assert col_map["Active"]["default"] == "true"
+        assert isinstance(col_map["Name"]["type"], String)
+        assert col_map["Name"]["type"].length == 64
+        assert isinstance(col_map["Bio"]["type"], String)
+        assert col_map["Bio"]["type"].length is None
+        assert isinstance(col_map["Avatar"]["type"], LargeBinary)
+        assert col_map["Avatar"]["type"].length == 16
+        assert isinstance(col_map["BlobData"]["type"], LargeBinary)
+        assert col_map["BlobData"]["type"].length is None
+        assert isinstance(col_map["Balance"]["type"], Numeric)
+        assert isinstance(col_map["BirthDate"]["type"], Date)
+        assert isinstance(col_map["UpdatedAt"]["type"], TIMESTAMP)
+        assert isinstance(col_map["Meta"]["type"], JSON)
+        assert isinstance(col_map["Tags"]["type"], ARRAY)
+        assert isinstance(col_map["Embedding"]["type"], ARRAY)
+        assert col_map["FullLabel"].get("computed") == {"sqltext": "CONCAT(Name, '!')", "persisted": True}
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_columns("missing_table")
+
+        assert inspector.get_pk_constraint("Albums") == {
+            "constrained_columns": ["SingerId", "AlbumId"],
+            "name": "PRIMARY_KEY",
+        }
+        assert inspector.get_pk_constraint("AuditLog") == {"constrained_columns": [], "name": None}
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_pk_constraint("missing_table")
+        assert inspector.get_foreign_keys("Albums") == [
+            {
+                "name": "fk_albums_singer",
+                "constrained_columns": ["SingerId"],
+                "referred_schema": None,
+                "referred_table": "Singers",
+                "referred_columns": ["SingerId"],
+                "options": {"ondelete": "CASCADE"},
+            },
+            {
+                "name": "fk_albums_org",
+                "constrained_columns": ["OrgId"],
+                "referred_schema": "analytics",
+                "referred_table": "Orgs",
+                "referred_columns": ["OrgId"],
+            },
+        ]
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_foreign_keys("missing_table")
+        assert inspector.get_indexes("Albums") == [
+            {
+                "name": "idx_albums_title",
+                "column_names": ["Title"],
+                "unique": True,
+                "include_columns": ["Rating"],
+                "dialect_options": {"spanner_null_filtered": True, "spanner_storing": ["Rating"]},
+            }
+        ]
+        assert any(
+            "INFORMATION_SCHEMA.INDEXES" in sql and "COALESCE(idx.spanner_is_managed, FALSE) = FALSE" in sql
+            for sql, _ in driver.queries
+        )
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_indexes("missing_table")
+        assert inspector.get_unique_constraints("Albums") == []
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_unique_constraints("missing_table")
+        assert inspector.get_sequence_names() == ["album_seq", "singer_seq"]
+        assert inspector.has_sequence("singer_seq") is True
+        assert inspector.has_sequence("missing_seq") is False
+        assert engine.dialect.server_version_info is None
+    finally:
+        engine.dispose()
+
+
+async def test_async_spanner_information_schema_reflection() -> None:
+    """Verify AsyncSpannerDialect reflection works through AsyncEngine.run_sync."""
+    async_driver = _AsyncDelegateDriver(_SpannerReflectionFakeDriver())
+    async_engine = create_async_engine(
+        "spanner+vtb_async://core-proj/prod-inst/music-db",
+        async_creator=lambda: AsyncDBAPIConnection(
+            "spanner+vtb_async://core-proj/prod-inst/music-db", driver=async_driver
+        ),
+    )
+    try:
+        async with async_engine.connect() as aconn:
+            assert await aconn.run_sync(lambda sc: inspect(sc).get_table_names()) == ["Albums", "Singers"]
+            assert await aconn.run_sync(lambda sc: inspect(sc).get_sequence_names()) == ["album_seq", "singer_seq"]
+    finally:
+        await async_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("level", "expected_autocommit"),
+    [
+        ("AUTOCOMMIT", True),
+        ("SERIALIZABLE", False),
+        ("REPEATABLE READ", False),
+    ],
+)
+def test_spanner_isolation_levels(level: str, expected_autocommit: bool) -> None:
+    """Verify Spanner dialect isolation-level enumeration, application, and invalid-level rejection."""
+    dialect = SyncSpannerDialect()
+    conn_stub = SimpleNamespace(autocommit=False, isolation_level=None)
+    assert dialect.get_isolation_level_values(conn_stub) == ("AUTOCOMMIT", "SERIALIZABLE", "REPEATABLE READ")
+    dialect.set_isolation_level(conn_stub, level)
+    assert dialect.detect_autocommit_setting(conn_stub) is expected_autocommit
+    assert dialect.get_isolation_level(conn_stub) == level
+    with pytest.raises(sa_exc.ArgumentError, match="Invalid Cloud Spanner isolation level"):
+        dialect.set_isolation_level(conn_stub, "READ UNCOMMITTED")
+
+
+def test_spanner_isolation_levels_slotted_dbapi_connection() -> None:
+    """Verify Spanner isolation levels persist and clear cleanly on slotted SyncDBAPIConnection objects."""
+    dialect = SyncSpannerDialect()
+    conn = SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=_ProtocolFakeGCPDriver())
+    assert not hasattr(conn, "__dict__")
+    assert dialect.get_isolation_level(conn) == "SERIALIZABLE"
+    with pytest.raises(NotImplementedError, match="SERIALIZABLE"):
+        dialect.set_isolation_level(conn, "REPEATABLE READ")
+    assert dialect.get_isolation_level(conn) == "SERIALIZABLE"
+    dialect.set_isolation_level(conn, "SERIALIZABLE")
+    assert dialect.detect_autocommit_setting(conn) is False
+    dialect.set_isolation_level(conn, "AUTOCOMMIT")
+    assert dialect.detect_autocommit_setting(conn) is True
+    assert dialect.get_isolation_level(conn) == "AUTOCOMMIT"
+    dialect.set_isolation_level(conn, "SERIALIZABLE")
+    assert dialect.get_isolation_level(conn) == "SERIALIZABLE"
+    dialect.do_close(conn)
+    assert not hasattr(dialect, "_slotted_isolation_levels")
+    assert conn not in dialect._isolation_levels
+
+
+def test_spanner_execution_context_restores_connection_options_in_post_exec() -> None:
+    """Verify SpannerExecutionContext.pre_exec applies connection options and post_exec restores originals."""
+    observed_during_exec: list[tuple[Any, Any, Any, Any]] = []
+
+    class _OptionRecordingDriver(_ProtocolFakeGCPDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conn_ref: Any = None
+
+        def execute_with_description(self, sql: str, parameters: Any = ()) -> tuple[list[tuple[Any, ...]], Any]:
+            if self.conn_ref is not None:
+                observed_during_exec.append(
+                    (
+                        self.conn_ref.read_only,
+                        self.conn_ref.staleness,
+                        self.conn_ref.request_priority,
+                        self.conn_ref.transaction_tag,
+                    )
+                )
+            return super().execute_with_description(sql, parameters)
+
+    class _OptionConn(SyncDBAPIConnection):
+        def __init__(self, dsn: str, driver: Any) -> None:
+            super().__init__(dsn, driver=driver)
+            self.read_only: bool = False
+            self.staleness: str | None = "strong"
+            self.request_priority: str = "PRIORITY_HIGH"
+            self.transaction_tag: str | None = None
+
+    driver = _OptionRecordingDriver()
+    created_conns: list[_OptionConn] = []
+
+    def _creator() -> _OptionConn:
+        conn_obj = _OptionConn("spanner+vtb://core-proj/prod-inst/music-db", driver=driver)
+        driver.conn_ref = conn_obj
+        created_conns.append(conn_obj)
+        return conn_obj
+
+    engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=_creator)
+    try:
+        tbl = Table("singers", MetaData(), Column("id", Integer, primary_key=True), Column("name", String(32)))
+        with engine.connect() as conn:
+            conn.execute(
+                select(tbl).execution_options(
+                    read_only=True,
+                    staleness="exact_staleness:5s",
+                    request_priority="PRIORITY_LOW",
+                    transaction_tag="tx-report",
+                )
+            ).fetchall()
+            raw_conn = created_conns[0]
+            assert observed_during_exec == [(True, "exact_staleness:5s", "PRIORITY_LOW", "tx-report")]
+            assert raw_conn.read_only is False
+            assert raw_conn.staleness == "strong"
+            assert raw_conn.request_priority == "PRIORITY_HIGH"
+            assert raw_conn.transaction_tag is None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("fail_ddl", [False, True])
+def test_spanner_execution_context_commits_and_toggles_autocommit_for_ddl(fail_ddl: bool) -> None:
+    """Verify SpannerExecutionContext enables autocommit during DDL and restores it on success or failure."""
+    observed: list[tuple[str, bool]] = []
+    driver = _DDLRecordingDriver(observed, fail_ddl=fail_ddl)
+    created_conns: list[SyncDBAPIConnection] = []
+
+    def _creator() -> SyncDBAPIConnection:
+        conn_obj = SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=driver)
+        conn_obj.autocommit = False
+        driver.conn_ref = conn_obj
+        created_conns.append(conn_obj)
+        return conn_obj
+
+    engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=_creator)
+    try:
+        tbl = Table("ddl_check", MetaData(), Column("id", Integer, primary_key=True))
+        with engine.connect() as conn:
+            if fail_ddl:
+                with pytest.raises(RuntimeError, match="ddl failed"):
+                    conn.execute(CreateTable(tbl))
+            else:
+                conn.execute(CreateTable(tbl))
+            assert driver.commits == 0
+            assert ("cursor", True) in observed
+            assert ("execute", True) in observed
+            assert created_conns[0].autocommit is False
+    finally:
+        engine.dispose()
+
+
+def test_spanner_execution_context_rejects_ddl_in_active_transaction() -> None:
+    """Verify SpannerExecutionContext rolls back read-only implicit transactions and rejects dirty-write DDL."""
+    observed: list[tuple[str, bool]] = []
+    active_driver = _DDLRecordingDriver(observed)
+    active_conns: list[SyncDBAPIConnection] = []
+
+    def _active_creator() -> SyncDBAPIConnection:
+        conn_obj = SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=active_driver)
+        conn_obj.autocommit = False
+        active_driver.conn_ref = conn_obj
+        active_conns.append(conn_obj)
+        return conn_obj
+
+    active_engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=_active_creator)
+    try:
+        tbl = Table("ddl_active", MetaData(), Column("id", Integer, primary_key=True))
+        with active_engine.connect() as conn:
+            active_driver.in_transaction = True
+            with pytest.raises(sa_exc.StatementError, match="active transaction") as exc_info:
+                conn.execute(CreateTable(tbl))
+            assert isinstance(exc_info.value.orig, sa_exc.InvalidRequestError)
+            assert active_driver.commits == 0
+            assert active_conns[0].autocommit is False
+    finally:
+        active_engine.dispose()
+
+    ro_driver = _DDLRecordingDriver(observed)
+    ro_conns: list[SyncDBAPIConnection] = []
+
+    def _ro_creator() -> SyncDBAPIConnection:
+        conn_obj = SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=ro_driver)
+        conn_obj.autocommit = False
+        ro_driver.conn_ref = conn_obj
+        ro_conns.append(conn_obj)
+        return conn_obj
+
+    ro_engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=_ro_creator)
+    try:
+        tbl = Table("ddl_after_ro", MetaData(), Column("id", Integer, primary_key=True))
+        with ro_engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+            assert bool(ro_driver.in_transaction) is True
+            rollbacks_before = ro_driver.rollbacks
+            conn.execute(CreateTable(tbl))
+            assert ro_driver.commits == 0
+            assert ro_driver.rollbacks == rollbacks_before + 1
+            assert ro_conns[0].autocommit is False
+
+            conn.execute(text("INSERT INTO ddl_after_ro (id) VALUES (1)"))
+            assert bool(ro_driver.in_transaction) is True
+            with pytest.raises(sa_exc.StatementError, match="active transaction") as dml_exc:
+                conn.execute(CreateTable(tbl))
+            assert isinstance(dml_exc.value.orig, sa_exc.InvalidRequestError)
+            assert ro_driver.commits == 0
+    finally:
+        ro_engine.dispose()
+
+
+def test_spanner_execution_options_restored_on_execution_error() -> None:
+    """Connection-level Spanner execution options must restore in finally even when cursor.execute raises."""
+
+    class _FailingSpannerDriver:
+        def execute(self, sql: str, params: Any = None, **kwargs: Any) -> Any:
+            _ = (sql, params, kwargs)
+            raise RuntimeError("boom")
+
+    class _RichConn:
+        def __init__(self, driver: Any) -> None:
+            self._driver = driver
+            self.autocommit = True
+            self.read_only = False
+            self.staleness = None
+            self.request_priority = "LOW"
+            self.transaction_tag = None
+
+        @property
+        def driver_connection(self) -> "_RichConn":
+            return self
+
+        def cursor(self) -> Any:
+            outer = self
+
+            class _Cur:
+                arraysize = 1
+
+                def execute(self, sql: str, params: Any = None) -> None:
+                    outer._driver.execute(sql, params)
+
+                def close(self) -> None:
+                    return
+
+            return _Cur()
+
+        def commit(self) -> None:
+            return
+
+        def rollback(self) -> None:
+            return
+
+        def close(self) -> None:
+            return
+
+    conn_obj = _RichConn(_FailingSpannerDriver())
+    engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=lambda: conn_obj, poolclass=NullPool)
+    try:
+        with engine.connect() as conn, pytest.raises(RuntimeError, match="boom"):
+            conn.execution_options(read_only=True, request_priority="HIGH", transaction_tag="req-1").execute(
+                text("SELECT 1")
+            )
+        assert conn_obj.read_only is False
+        assert conn_obj.request_priority == "LOW"
+        assert conn_obj.transaction_tag is None
+    finally:
+        engine.dispose()
+
+
+def test_spangres_get_isolation_level_checks_autocommit_before_querying() -> None:
+    """SpangresDialect.get_isolation_level returns AUTOCOMMIT without querying when autocommit=True."""
+
+    class _FailIfQueriedConn:
+        autocommit = True
+
+        def cursor(self) -> Any:
+            raise AssertionError("SHOW TRANSACTION ISOLATION LEVEL should not run when autocommit=True")
+
+    assert cast("Any", SyncSpangresDialect)().get_isolation_level(cast("Any", _FailIfQueriedConn())) == "AUTOCOMMIT"
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT 1", True),
+        ("  -- leading line comment\n/* block comment */\n  select id, updated_at from users", True),
+        ("WITH active AS (SELECT id FROM users) SELECT * FROM active", True),
+        ("/* cte */ WITH c AS (SELECT 1) SELECT * FROM c", True),
+        ("SELECT * FROM users WHERE id = 1 FOR UPDATE", False),
+        ("WITH d AS (DELETE FROM users RETURNING id) SELECT * FROM d", False),
+        ("WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c", False),
+        ("WITH c AS (SELECT 1) UPDATE t SET x = 1", False),
+        ("INSERT INTO users (id) VALUES (1)", False),
+        ("DELETE FROM users WHERE id = 1", False),
+    ],
+)
+def test_spanner_is_readonly_statement_classification(sql: str, expected: bool) -> None:
+    """Verify Spanner _is_readonly_statement handles comments, CTEs, FOR UPDATE, and DML."""
+    ctx = SimpleNamespace(isddl=False, isinsert=False, isupdate=False, isdelete=False)
+    assert SyncSpannerDialect._is_readonly_statement(sql, ctx) is expected
+
+
+@pytest.mark.parametrize("mode", ["rest", "thrift"])
+def test_databricks_execution_context_pre_exec_and_insert_defaults(mode: str) -> None:
+    """Verify DatabricksExecutionContext handles pre_exec and insert defaults in REST and Thrift modes."""
+    cursor = StubCursor(rowcount=1, select_column="VAL")
+    stub_conn = StubConnection(cursor, mode=mode)
+    dialect = SyncDatabricksDialect(arraysize=250, dbapi=cast("Any", StubDBAPI))
+    engine = Engine(StaticPool(cast("Any", lambda: stub_conn)), dialect, make_url("databricks://"))
+    tbl = Table(
+        "items",
+        MetaData(),
+        Column("id", BigInteger, primary_key=True),
+        Column("label", String(), default="default-label"),
+        Column("token", String(), default=lambda: "test-token-placeholder"),
+    )
+    with engine.begin() as conn:
+        assert conn.execute(insert(tbl).values(id=1)).rowcount == 1
+    assert cursor.arraysize == 250
+    assert len(cursor.executed) == 1
+    assert "INSERT INTO `items`" in cursor.executed[0][0]
+    assert cursor.executed[0][1] == {"id": 1, "label": "default-label", "token": "test-token-placeholder"}
+
+    ctx = DatabricksExecutionContext.__new__(DatabricksExecutionContext)
+    ctx.cursor = cast("Any", SimpleNamespace(lastrowid=None))
+    assert ctx.get_lastrowid() == 0
+    ctx.cursor = cast("Any", SimpleNamespace(lastrowid=42))
+    assert ctx.get_lastrowid() == 42
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_databricks_engine_execution_ping_rollback_and_version(asynchronous: bool) -> None:
+    """Verify SyncDatabricksDialect and AsyncDatabricksDialect execute SELECT/:name INSERT, ping, and rollback."""
+    items = Table("items", MetaData(), Column("id", BigInteger, primary_key=True), Column("name", String()))
+    dsn_sync = "databricks+vtb://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    dsn_async = "databricks+vtb_async://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    if asynchronous:
+        async_driver = _AsyncDelegateDriver(_ProtocolFakeDatabricksDriver(protocol="thrift"))
+        async_engine = create_async_engine(
+            dsn_async, async_creator=lambda: AsyncDBAPIConnection(dsn_async, driver=async_driver)
+        )
+        try:
+            assert isinstance(async_engine.dialect, AsyncDatabricksDialect)
+            assert async_engine.dialect.positional is False
+            assert async_engine.dialect.paramstyle == "named"
+            assert async_engine.pool.__class__ is NullPool
+            async with async_engine.connect() as aconn:
+                assert (
+                    await aconn.execute(select(items).where(items.c.id == bindparam("item_id", value=1)))
+                ).fetchall() == [(1, "alpha")]
+                assert async_engine.dialect.server_version_info == (15, 4)
+                assert async_engine.dialect.default_schema_name == "default"
+                ping_ok = await aconn.run_sync(
+                    lambda sc: (
+                        sc.connection.dbapi_connection is not None
+                        and async_engine.dialect.do_ping(sc.connection.dbapi_connection)
+                    )
+                )
+                assert ping_ok is True
+                await aconn.execute(insert(items).values(id=2, name="beta"))
+                await aconn.rollback()
+            assert async_driver.rollbacks >= 1
+            assert any(
+                "INSERT INTO `items`" in sql and params == {"id": 2, "name": "beta"}
+                for sql, params in async_driver.queries
+            )
+            assert any(sql == "SELECT 1" for sql, _ in async_driver.queries)
+        finally:
+            await async_engine.dispose()
+        return
+
+    sync_driver = _ProtocolFakeDatabricksDriver(protocol="thrift")
+    sync_engine = create_engine(dsn_sync, creator=lambda: SyncDBAPIConnection(dsn_sync, driver=sync_driver))
+    try:
+        assert isinstance(sync_engine.dialect, SyncDatabricksDialect)
+        assert sync_engine.dialect.positional is False
+        assert sync_engine.dialect.paramstyle == "named"
+        assert sync_engine.pool.__class__ is NullPool
+        with sync_engine.connect() as conn:
+            assert conn.execute(select(items).where(items.c.id == bindparam("item_id", value=1))).fetchall() == [
+                (1, "alpha")
+            ]
+            assert sync_engine.dialect.server_version_info == (15, 4)
+            assert sync_engine.dialect.default_schema_name == "default"
+            dbapi_conn = conn.connection.dbapi_connection
+            assert dbapi_conn is not None
+            assert sync_engine.dialect.do_ping(dbapi_conn) is True
+            conn.execute(insert(items).values(id=2, name="beta"))
+            conn.rollback()
+        assert sync_driver.rollbacks >= 1
+        assert any(
+            "INSERT INTO `items`" in sql and params == {"id": 2, "name": "beta"} for sql, params in sync_driver.queries
+        )
+        assert any(sql == "SELECT 1" for sql, _ in sync_driver.queries)
+    finally:
+        sync_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("driver_kwargs", "expected_version"),
+    [
+        ({"dbr_version": "15.4.x-scala2.12"}, (15, 4)),
+        ({"dbr_version": "14.3.2"}, (14, 3, 2)),
+        ({"dbr_version": None}, None),
+        ({"raise_on_version": True}, None),
+    ],
+)
+def test_databricks_server_version_info_and_fallback(
+    driver_kwargs: dict[str, Any],
+    expected_version: tuple[int, ...] | None,
+) -> None:
+    """Verify server_version_info parses current_version().dbr_version and falls back safely to None."""
+    dsn = "databricks+vtb://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    driver = _ProtocolFakeDatabricksDriver(**driver_kwargs)
+    engine = create_engine(dsn, creator=lambda: SyncDBAPIConnection(dsn, driver=driver, autocommit=True))
+    try:
+        with engine.connect():
+            assert engine.dialect.server_version_info == expected_version
+    finally:
+        engine.dispose()
+
+
+async def test_databricks_unity_catalog_reflection_two_and_three_part() -> None:
+    """Verify active INFORMATION_SCHEMA and 3-part catalog.schema reflection across sync and async dialects."""
+    dsn_sync = "databricks+vtb://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    dsn_async = "databricks+vtb_async://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    sync_driver = _ProtocolFakeDatabricksDriver()
+    sync_engine = create_engine(
+        dsn_sync, creator=lambda: SyncDBAPIConnection(dsn_sync, driver=sync_driver, autocommit=True)
+    )
+    try:
+        inspector = inspect(sync_engine)
+        assert inspector.default_schema_name == "default"
+        assert inspector.get_schema_names() == ["analytics", "default"]
+        assert inspector.has_schema("analytics") is True
+        assert inspector.has_schema("missing_schema") is False
+        assert inspector.get_table_names() == ["items"]
+        assert inspector.get_view_names() == ["active_items"]
+        assert inspector.get_view_definition("active_items") == "SELECT id, name FROM `items`"
+        assert inspector.has_table("items") is True
+        assert inspector.has_table("missing_tbl") is False
+        assert inspector.get_table_comment("items") == {"text": None}
+        assert inspector.get_indexes("items") == []
+        assert inspector.get_pk_constraint("items") == {"constrained_columns": ["id"], "name": "pk_items"}
+        assert inspector.get_foreign_keys("items") == [
+            {
+                "name": "fk_items_self",
+                "constrained_columns": ["parent_id"],
+                "referred_schema": None,
+                "referred_table": "items",
+                "referred_columns": ["id"],
+            },
+            {
+                "name": "fk_items_analytics",
+                "constrained_columns": ["event_id"],
+                "referred_schema": "analytics",
+                "referred_table": "events",
+                "referred_columns": ["id"],
+            },
+            {
+                "name": "fk_items_other_cat",
+                "constrained_columns": ["ext_id"],
+                "referred_schema": "other_cat.shared",
+                "referred_table": "external_refs",
+                "referred_columns": ["id"],
+            },
+        ]
+        assert inspector.get_foreign_keys("items", schema="default") == [
+            {
+                "name": "fk_items_self",
+                "constrained_columns": ["parent_id"],
+                "referred_schema": "default",
+                "referred_table": "items",
+                "referred_columns": ["id"],
+            },
+            {
+                "name": "fk_items_analytics",
+                "constrained_columns": ["event_id"],
+                "referred_schema": "analytics",
+                "referred_table": "events",
+                "referred_columns": ["id"],
+            },
+            {
+                "name": "fk_items_other_cat",
+                "constrained_columns": ["ext_id"],
+                "referred_schema": "other_cat.shared",
+                "referred_table": "external_refs",
+                "referred_columns": ["id"],
+            },
+        ]
+        assert inspector.get_table_names(schema="main.analytics") == ["events", "tenants"]
+        assert any("`main`.INFORMATION_SCHEMA.TABLES" in sql for sql, _ in sync_driver.queries)
+        assert inspector.get_view_names(schema="main.analytics") == ["active_events"]
+        assert (
+            inspector.get_view_definition("active_events", schema="main.analytics")
+            == "SELECT id, name FROM `main`.`analytics`.`events`"
+        )
+        assert inspector.has_table("events", schema="main.analytics") is True
+        assert inspector.get_table_comment("events", schema="main.analytics") == {"text": "Analytics event stream"}
+        assert inspector.get_indexes("events", schema="main.analytics") == []
+        assert inspector.get_unique_constraints("events", schema="main.analytics") == []
+        assert inspector.get_check_constraints("events", schema="main.analytics") == []
+
+        col_map = {col["name"]: col for col in inspector.get_columns("events", schema="main.analytics")}
+        assert isinstance(col_map["id"]["type"], BigInteger)
+        assert col_map["id"].get("autoincrement") is True
+        id_identity = col_map["id"].get("identity")
+        assert id_identity is not None
+        assert id_identity["always"] is True
+        assert id_identity["start"] == 10
+        assert id_identity["increment"] == 2
+        assert col_map["id"].get("comment") == "Event ID"
+        assert isinstance(col_map["tenant_id"]["type"], BigInteger)
+        assert isinstance(col_map["flag"]["type"], Boolean)
+        assert isinstance(col_map["tiny_b"]["type"], TINYINT)
+        assert isinstance(col_map["byte_b"]["type"], TINYINT)
+        assert isinstance(col_map["small_s"]["type"], SmallInteger)
+        assert isinstance(col_map["short_s"]["type"], SmallInteger)
+        assert isinstance(col_map["count_i"]["type"], Integer)
+        assert isinstance(col_map["count_integer"]["type"], Integer)
+        assert isinstance(col_map["flt"]["type"], Float)
+        assert isinstance(col_map["rl"]["type"], REAL)
+        assert isinstance(col_map["dbl"]["type"], Double)
+        assert isinstance(col_map["amount"]["type"], Numeric)
+        assert col_map["amount"]["type"].precision == 18
+        assert col_map["amount"]["type"].scale == 4
+        assert isinstance(col_map["label"]["type"], String)
+        assert isinstance(col_map["raw_bytes"]["type"], LargeBinary)
+        assert isinstance(col_map["event_date"]["type"], Date)
+        assert isinstance(col_map["event_ts"]["type"], TIMESTAMP)
+        assert isinstance(col_map["event_ntz"]["type"], TIMESTAMP_NTZ)
+        assert isinstance(col_map["payload"]["type"], VARIANT)
+        assert isinstance(col_map["empty_col"]["type"], NullType)
+        assert isinstance(col_map["tags"]["type"], ARRAY)
+        assert isinstance(col_map["attrs"]["type"], MAP)
+        profile_type = col_map["profile"]["type"]
+        assert isinstance(profile_type, STRUCT)
+        assert [name for name, _ in profile_type.fields] == ["id", "tags", "meta", "nested"]
+        assert isinstance(profile_type.fields[0][1], BigInteger)
+        assert isinstance(profile_type.fields[1][1], ARRAY)
+        assert isinstance(profile_type.fields[2][1], MAP)
+        assert isinstance(profile_type.fields[3][1], STRUCT)
+        assert profile_type.fields[3][1].fields[0][0] == "a:b"
+        assert isinstance(profile_type.fields[3][1].fields[0][1], Integer)
+        assert isinstance(col_map["bare_struct"]["type"], STRUCT)
+        assert col_map["bare_struct"]["type"].fields == ()
+        assert DatabricksTypeCompiler(sync_engine.dialect).process(profile_type) == (
+            "STRUCT<`id`: BIGINT, `tags`: ARRAY<STRING>, `meta`: MAP<STRING, DECIMAL(10, 2)>, `nested`: STRUCT<`a:b`: INT>>"
+        )
+        assert inspector.get_pk_constraint("events", schema="main.analytics") == {
+            "constrained_columns": ["id"],
+            "name": "pk_events",
+        }
+        assert inspector.get_foreign_keys("events", schema="main.analytics") == [
+            {
+                "name": "fk_events_tenant",
+                "constrained_columns": ["tenant_id"],
+                "referred_schema": "main.analytics",
+                "referred_table": "tenants",
+                "referred_columns": ["id"],
+            }
+        ]
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_columns("missing_tbl", schema="main.analytics")
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_indexes("missing_tbl", schema="main.analytics")
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_view_definition("missing_view", schema="main.analytics")
+    finally:
+        sync_engine.dispose()
+
+    async_driver = _AsyncDelegateDriver(_ProtocolFakeDatabricksDriver())
+    async_engine = create_async_engine(
+        dsn_async, async_creator=lambda: AsyncDBAPIConnection(dsn_async, driver=async_driver, autocommit=True)
+    )
+    try:
+        async with async_engine.connect() as aconn:
+            assert await aconn.run_sync(lambda sc: inspect(sc).get_table_names(schema="main.analytics")) == [
+                "events",
+                "tenants",
+            ]
+    finally:
+        await async_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_autocommit"),
+    [
+        ("?shm_broker=true", True),
+        ("?protocol=rest", True),
+        ("?http_path=/sql/1.0/warehouses/abc123", True),
+        ("?protocol=thrift", None),
+        ("?http_path=/sql/protocolv1/o/123/456", None),
+        ("?autocommit=false", None),
+    ],
+)
+@pytest.mark.parametrize(
+    ("scheme", "dialect_cls"),
+    [
+        pytest.param("databricks+vtb", SyncDatabricksDialect, id="databricks-sync"),
+        pytest.param("databricks+vtb_async", AsyncDatabricksDialect, id="databricks-async"),
+    ],
+)
+def test_databricks_create_connect_args_autocommit_defaults(
+    scheme: str,
+    dialect_cls: type[Any],
+    query: str,
+    expected_autocommit: bool | None,
+) -> None:
+    """Verify Databricks create_connect_args strips shm_broker and defaults REST/warehouse mode to autocommit=True."""
+    url = f"{scheme}://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/analytics{query}"
+    args, kwargs = dialect_cls(dbapi=cast("Any", StubDBAPI)).create_connect_args(make_url(url))
+    assert args == []
+    assert "shm_broker" not in kwargs["url"]
+    if expected_autocommit is None:
+        assert "autocommit" not in kwargs
+    else:
+        assert kwargs.get("autocommit") is expected_autocommit
+
+
+async def test_databricks_rest_autocommit_default_avoids_begin_error_while_thrift_begins() -> None:
+    """Verify REST mode defaults to autocommit=True (no NotSupportedError on begin) while Thrift retains transactions."""
+    rest_dsn = "databricks+vtb://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    rest_driver = _ProtocolFakeDatabricksDriver(protocol="rest")
+    rest_dialect = SyncDatabricksDialect(dbapi=cast("Any", StubDBAPI))
+    _, rest_kwargs = rest_dialect.create_connect_args(make_url(rest_dsn))
+    assert rest_kwargs.get("autocommit") is True
+
+    rest_conn = SyncDBAPIConnection(rest_kwargs["url"], driver=rest_driver, autocommit=rest_kwargs.get("autocommit"))
+    rest_conn.begin()
+    assert rest_driver.begins == 0
+    rest_conn.close()
+
+    rest_tx_conn = SyncDBAPIConnection(
+        rest_dsn, driver=_ProtocolFakeDatabricksDriver(protocol="rest"), autocommit=False
+    )
+    with pytest.raises(NotSupportedError, match="stateless 'rest' mode"):
+        rest_tx_conn.begin()
+    rest_tx_conn.close()
+
+    thrift_driver = _ProtocolFakeDatabricksDriver(protocol="thrift")
+    _, thrift_kwargs = rest_dialect.create_connect_args(make_url(f"{rest_dsn}?protocol=thrift"))
+    assert "autocommit" not in thrift_kwargs
+    thrift_conn = SyncDBAPIConnection(
+        thrift_kwargs["url"], driver=thrift_driver, autocommit=thrift_kwargs.get("autocommit")
+    )
+    thrift_conn.begin()
+    assert thrift_driver.begins == 1
+    thrift_conn.close()
+
+    async_rest_dsn = "databricks+vtb_async://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    async_rest_driver = _AsyncDelegateDriver(_ProtocolFakeDatabricksDriver(protocol="rest"))
+    _, async_rest_kwargs = AsyncDatabricksDialect(dbapi=cast("Any", StubDBAPI)).create_connect_args(
+        make_url(async_rest_dsn)
+    )
+    assert async_rest_kwargs.get("autocommit") is True
+    async_rest_conn = AsyncDBAPIConnection(
+        async_rest_kwargs["url"], driver=async_rest_driver, autocommit=async_rest_kwargs.get("autocommit")
+    )
+    await async_rest_conn.begin()
+    assert async_rest_driver.begins == 0
+    await async_rest_conn.close()
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "closed_conn", "expected"),
+    [
+        (lambda: ConnectionFailure("network dropped"), False, True),
+        (
+            lambda: sa_exc.OperationalError("SELECT 1", {}, cast("Any", ConnectionFailure("transport lost"))),
+            False,
+            True,
+        ),
+        (lambda: _ProtocolError("connection link failure", sqlstate="08001"), False, True),
+        (lambda: _ProtocolError("connection failure", sqlstate="08006"), False, True),
+        (lambda: _ProtocolError("communication link failure", sqlstate="08S01"), False, True),
+        (lambda: _ProtocolError("Databricks API error (HTTP 502): Bad Gateway", http_status=502), False, True),
+        (lambda: _ProtocolError("Databricks API error (HTTP 503): Service Unavailable"), False, True),
+        (lambda: _ProtocolError("Gateway timeout", http_status=504), False, True),
+        (lambda: _ProtocolError("Databricks Thrift error: transport closed"), False, True),
+        (lambda: _ProtocolError("TTransportException: Thrift transport closed"), False, True),
+        (lambda: _ProtocolError("HTTP transport error: connection reset by peer"), False, True),
+        (lambda: _ProtocolError("Databricks client is closed"), False, True),
+        (
+            lambda: sa_exc.OperationalError("SELECT 1", {}, cast("Any", _ProtocolError("Thrift transport closed"))),
+            False,
+            True,
+        ),
+        (lambda: _ProtocolError("query cancelled", sqlstate="57014"), False, False),
+        (lambda: _ProtocolError("deadlock", sqlstate="40001"), False, False),
+        (lambda: _ProtocolError("unauthorized", http_status=401), False, False),
+        (lambda: _ProtocolError("forbidden", http_status=403), False, False),
+        (lambda: _ProtocolError("syntax error", http_status=400, sqlstate="42601"), False, False),
+        (lambda: _ProtocolError("connection dropped"), True, True),
+        (_BrokenStrProtocolError, False, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "dialect_cls",
+    [
+        pytest.param(SyncDatabricksDialect, id="databricks-sync"),
+        pytest.param(AsyncDatabricksDialect, id="databricks-async"),
+    ],
+)
+def test_databricks_is_disconnect_classification(
+    dialect_cls: type[Any],
+    exc_factory: Any,
+    closed_conn: bool,
+    expected: bool,
+) -> None:
+    """Verify Databricks disconnect classification for 08* SQLSTATEs, HTTP 502/503/504, and Thrift transport errors."""
+    dialect = dialect_cls(dbapi=cast("Any", StubDBAPI))
+    assert dialect.is_disconnect(exc_factory(), connection=SimpleNamespace(closed=closed_conn)) is expected
+
+
+def test_db2_execution_context_fire_sequence_and_lastrowid() -> None:
+    """Verify DB2ExecutionContext fires NEXT VALUE FOR sequences and falls back to IDENTITY_VAL_LOCAL()."""
+    val_desc = _col_desc("VAL")
+    seq_cursor = StubCursor(rows=[(42,)], description=val_desc)
+    seq_engine = Engine(
+        StaticPool(cast("Any", lambda: StubConnection(seq_cursor))),
+        SyncDB2Dialect(dbapi=cast("Any", StubQmarkDBAPI)),
+        make_url("db2://user@host/db"),
+    )
+    with seq_engine.connect() as conn:
+        assert conn.scalar(SASequence("seq_orders")) == 42
+    assert seq_cursor.executed == [("SELECT NEXT VALUE FOR seq_orders FROM SYSIBM.SYSDUMMY1", ())]
+
+    items = Table("items", MetaData(), Column("id", Integer, primary_key=True), Column("name", String(50)))
+    fallback_cursor = StubCursor(rows=[(Decimal(99),)], description=val_desc, lastrowid=None)
+    fallback_engine = Engine(
+        StaticPool(cast("Any", lambda: StubConnection(fallback_cursor))),
+        SyncDB2Dialect(dbapi=cast("Any", StubQmarkDBAPI)),
+        make_url("db2://user@host/db"),
+    )
+    fallback_engine.dialect.insert_returning = False
+    with fallback_engine.connect() as conn:
+        assert conn.execute(insert(items).values(name="widget")).inserted_primary_key == (99,)
+    assert fallback_cursor.executed == [
+        ("INSERT INTO items (name) VALUES (?)", ("widget",)),
+        ("SELECT IDENTITY_VAL_LOCAL() FROM SYSIBM.SYSDUMMY1", ()),
+    ]
+
+    direct_cursor = StubCursor(description=val_desc, lastrowid=17)
+    direct_engine = Engine(
+        StaticPool(cast("Any", lambda: StubConnection(direct_cursor))),
+        SyncDB2Dialect(dbapi=cast("Any", StubQmarkDBAPI)),
+        make_url("db2://user@host/db"),
+    )
+    direct_engine.dialect.insert_returning = False
+    with direct_engine.connect() as conn:
+        assert conn.execute(insert(items).values(name="gadget")).inserted_primary_key == (17,)
+    assert direct_cursor.executed == [("INSERT INTO items (name) VALUES (?)", ("gadget",))]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_db2_engine_execution_ping_transactions_and_version(asynchronous: bool) -> None:
+    """Verify SyncDB2Dialect and AsyncDB2Dialect execute SELECT/INSERT, commit/rollback, ping, and detect version."""
+    items = Table("items", MetaData(), Column("id", Integer, primary_key=True), Column("name", String(50)))
+    if asynchronous:
+        async_driver = _AsyncDelegateDriver(_ProtocolFakeDB2Driver())
+        async_engine = create_async_engine(
+            "db2+vtb_async://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+            async_creator=lambda: AsyncDBAPIConnection(
+                "db2+vtb_async://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+                driver=async_driver,
+            ),
+        )
+        try:
+            assert isinstance(async_engine.dialect, AsyncDB2Dialect)
+            assert async_engine.dialect.positional is True
+            assert async_engine.dialect.paramstyle == "qmark"
+            async with async_engine.connect() as aconn:
+                assert (await aconn.execute(select(items).where(items.c.id == 1))).fetchall() == [(1, "alpha")]
+                assert async_engine.dialect.server_version_info == (11, 5, 9, 0)
+                assert async_engine.dialect.default_schema_name == "db2inst1"
+                ping_ok = await aconn.run_sync(
+                    lambda sc: (
+                        sc.connection.dbapi_connection is not None
+                        and async_engine.dialect.do_ping(sc.connection.dbapi_connection)
+                    )
+                )
+                assert ping_ok is True
+                await aconn.execute(insert(items).values(id=2, name="beta"))
+                await aconn.commit()
+                await aconn.execute(insert(items).values(id=3, name="gamma"))
+                await aconn.rollback()
+            assert async_driver.commits >= 1
+            assert async_driver.rollbacks >= 1
+            assert any("INSERT INTO items" in sql and params == (2, "beta") for sql, params in async_driver.queries)
+            assert any("SELECT 1 FROM SYSIBM.SYSDUMMY1" in sql for sql, _ in async_driver.queries)
+        finally:
+            await async_engine.dispose()
+        return
+
+    sync_driver = _ProtocolFakeDB2Driver()
+    sync_engine = create_engine(
+        "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+        creator=lambda: SyncDBAPIConnection(
+            "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+            driver=sync_driver,
+        ),
+    )
+    try:
+        assert isinstance(sync_engine.dialect, SyncDB2Dialect)
+        assert sync_engine.dialect.positional is True
+        assert sync_engine.dialect.paramstyle == "qmark"
+        with sync_engine.connect() as conn:
+            assert conn.execute(select(items).where(items.c.id == 1)).fetchall() == [(1, "alpha")]
+            assert sync_engine.dialect.server_version_info == (11, 5, 9, 0)
+            assert sync_engine.dialect.default_schema_name == "db2inst1"
+            dbapi_conn = conn.connection.dbapi_connection
+            assert dbapi_conn is not None
+            assert sync_engine.dialect.do_ping(dbapi_conn) is True
+            conn.execute(insert(items).values(id=2, name="beta"))
+            conn.commit()
+            conn.execute(insert(items).values(id=3, name="gamma"))
+            conn.rollback()
+        assert sync_driver.commits >= 1
+        assert sync_driver.rollbacks >= 1
+        assert any("INSERT INTO items" in sql and params == (2, "beta") for sql, params in sync_driver.queries)
+        assert any("SELECT 1 FROM SYSIBM.SYSDUMMY1" in sql for sql, _ in sync_driver.queries)
+    finally:
+        sync_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("driver_kwargs", "expected_version"),
+    [
+        ({"server_version_info": (12, 1, 0)}, (12, 1, 0)),
+        ({"service_level": "DB2 v11.5.9.0"}, (11, 5, 9, 0)),
+        ({"raise_on_sysproc": True}, (11, 5, 0)),
+        ({"service_level": None}, (11, 5, 0)),
+    ],
+)
+def test_db2_server_version_info_detection_and_fallback(
+    driver_kwargs: dict[str, Any],
+    expected_version: tuple[int, ...],
+) -> None:
+    """Verify server_version_info uses driver metadata, SYSPROC.ENV_GET_INST_INFO, or (11, 5, 0) fallback."""
+    driver = _ProtocolFakeDB2Driver(**driver_kwargs)
+    engine = create_engine(
+        "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+        creator=lambda: SyncDBAPIConnection(
+            "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=driver
+        ),
+    )
+    try:
+        with engine.connect():
+            assert engine.dialect.server_version_info == expected_version
+    finally:
+        engine.dispose()
+
+
+def test_db2_syscat_reflection() -> None:
+    """Verify SYSCAT.* reflection for schemas, tables, views, columns, PKs, FKs, indexes, checks, and sequences."""
+    driver = _ProtocolFakeDB2Driver()
+    engine = create_engine(
+        "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+        creator=lambda: SyncDBAPIConnection(
+            "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=driver
+        ),
+    )
+    try:
+        inspector = inspect(engine)
+        assert inspector.get_schema_names() == ["app", "db2inst1"]
+        assert inspector.has_schema("app") is True
+        assert inspector.has_schema("MISSING") is False
+        assert inspector.get_table_names(schema="app") == ["customers", "orders"]
+        assert inspector.get_view_names(schema="APP") == ["active_orders"]
+        assert inspector.has_table("orders", schema="app") is True
+        assert inspector.has_table("active_orders", schema="APP") is True
+        assert inspector.has_table("missing_tbl", schema="app") is False
+        assert (
+            inspector.get_view_definition("active_orders", schema="app")
+            == "SELECT ID, TOTAL FROM APP.ORDERS WHERE STATUS = 'OPEN'"
+        )
+        assert inspector.get_sequence_names(schema="app") == ["order_seq"]
+        assert inspector.has_sequence("order_seq", schema="app") is True
+
+        columns = inspector.get_columns("orders", schema="app")
+        assert [col["name"] for col in columns] == [
+            "id",
+            "customer_id",
+            "total",
+            "tag",
+            "is_active",
+            "weight",
+            "precise_weight",
+            "payload",
+            "created_at",
+            "double_total",
+            "fixed_hash",
+            "raw_token",
+        ]
+        assert isinstance(columns[0]["type"], BigInteger)
+        assert columns[0].get("autoincrement") is True
+        identity_info = columns[0].get("identity")
+        assert identity_info is not None
+        assert identity_info["always"] is True
+        assert columns[0].get("comment") == "Primary order identifier"
+        assert isinstance(columns[2]["type"], DECIMAL)
+        assert columns[2]["type"].precision == 12
+        assert columns[2]["type"].scale == 2
+        assert columns[2]["default"] == "0.00"
+        assert isinstance(columns[3]["type"], String)
+        assert columns[3]["type"].length == 64
+        assert isinstance(columns[5]["type"], DECFLOAT)
+        assert columns[5]["type"].precision == 16
+        assert isinstance(columns[6]["type"], DECFLOAT)
+        assert columns[6]["type"].precision == 34
+        assert isinstance(columns[7]["type"], XML)
+        assert isinstance(columns[8]["type"], DB2_TIMESTAMP)
+        assert columns[8]["type"].precision == 6
+        assert columns[9].get("computed") == {"sqltext": "TOTAL * 2", "persisted": True}
+        assert isinstance(columns[10]["type"], BINARY)
+        assert columns[10]["type"].length == 16
+        assert isinstance(columns[11]["type"], VARBINARY)
+        assert columns[11]["type"].length == 32
+        assert inspector.get_pk_constraint("orders", schema="app") == {
+            "constrained_columns": ["id"],
+            "name": "pk_orders",
+        }
+        assert inspector.get_foreign_keys("orders", schema="app") == [
+            {
+                "name": "fk_orders_customer",
+                "constrained_columns": ["customer_id"],
+                "referred_schema": "app",
+                "referred_table": "customers",
+                "referred_columns": ["id"],
+                "options": {"ondelete": "CASCADE"},
+            }
+        ]
+        assert inspector.get_indexes("orders", schema="app") == [
+            {
+                "name": "idx_orders_customer_created",
+                "column_names": ["customer_id", "created_at"],
+                "unique": False,
+                "include_columns": ["total"],
+                "column_sorting": {"created_at": ("desc",)},
+            },
+            {
+                "name": "idx_orders_tag",
+                "column_names": ["tag"],
+                "unique": True,
+                "duplicates_constraint": "uq_orders_tag",
+            },
+        ]
+        assert inspector.get_unique_constraints("orders", schema="app") == [
+            {"name": "uq_orders_tag", "column_names": ["tag"]}
+        ]
+        assert inspector.get_check_constraints("orders", schema="app") == [
+            {"name": "ck_orders_total", "sqltext": "TOTAL >= 0"}
+        ]
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_columns("nonexistent", schema="app")
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_db2_isolation_level_switching(asynchronous: bool) -> None:
+    """Verify AUTOCOMMIT and UR/CS/RS/RR isolation level switching on sync and async Db2 dialects."""
+    expected_levels = ("AUTOCOMMIT", "READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE")
+    if asynchronous:
+        async_driver = _AsyncDelegateDriver(_ProtocolFakeDB2Driver())
+        async_engine = create_async_engine(
+            "db2+vtb_async://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+            async_creator=lambda: AsyncDBAPIConnection(
+                "db2+vtb_async://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=async_driver
+            ),
+        )
+        try:
+            assert async_engine.dialect.get_isolation_level_values(cast("Any", None)) == expected_levels
+            async with async_engine.connect() as aconn:
+                assert await aconn.run_sync(lambda sc: sc.get_isolation_level()) == "READ COMMITTED"
+                s_conn = await aconn.execution_options(isolation_level="SERIALIZABLE")
+                assert await s_conn.run_sync(lambda sc: sc.get_isolation_level()) == "SERIALIZABLE"
+                assert async_driver.current_isolation == "RR"
+                ur_conn = await s_conn.execution_options(isolation_level="READ UNCOMMITTED")
+                assert await ur_conn.run_sync(lambda sc: sc.get_isolation_level()) == "READ UNCOMMITTED"
+                assert async_driver.current_isolation == "UR"
+                ac_conn = await ur_conn.execution_options(isolation_level="AUTOCOMMIT")
+                assert await ac_conn.run_sync(lambda sc: sc.get_isolation_level()) == "AUTOCOMMIT"
+                rs_conn = await ac_conn.execution_options(isolation_level="REPEATABLE READ")
+                assert await rs_conn.run_sync(lambda sc: sc.get_isolation_level()) == "REPEATABLE READ"
+                assert async_driver.current_isolation == "RS"
+                with pytest.raises(sa_exc.ArgumentError, match="Invalid Db2 isolation level"):
+                    await rs_conn.run_sync(
+                        lambda sc: async_engine.dialect.set_isolation_level(
+                            cast("Any", sc.connection.dbapi_connection), cast("Any", "SNAPSHOT")
+                        )
+                    )
+        finally:
+            await async_engine.dispose()
+        return
+
+    sync_driver = _ProtocolFakeDB2Driver()
+    sync_engine = create_engine(
+        "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+        creator=lambda: SyncDBAPIConnection(
+            "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=sync_driver
+        ),
+    )
+    try:
+        assert sync_engine.dialect.get_isolation_level_values(cast("Any", None)) == expected_levels
+        with sync_engine.connect() as conn:
+            assert conn.get_isolation_level() == "READ COMMITTED"
+            sync_s_conn = conn.execution_options(isolation_level="SERIALIZABLE")
+            assert sync_s_conn.get_isolation_level() == "SERIALIZABLE"
+            assert sync_driver.current_isolation == "RR"
+            sync_ur_conn = sync_s_conn.execution_options(isolation_level="READ UNCOMMITTED")
+            assert sync_ur_conn.get_isolation_level() == "READ UNCOMMITTED"
+            assert sync_driver.current_isolation == "UR"
+            sync_ac_conn = sync_ur_conn.execution_options(isolation_level="AUTOCOMMIT")
+            assert sync_ac_conn.get_isolation_level() == "AUTOCOMMIT"
+            sync_rs_conn = sync_ac_conn.execution_options(isolation_level="REPEATABLE READ")
+            assert sync_rs_conn.get_isolation_level() == "REPEATABLE READ"
+            assert sync_driver.current_isolation == "RS"
+            assert sync_rs_conn.connection.dbapi_connection is not None
+            with pytest.raises(sa_exc.ArgumentError, match="Invalid Db2 isolation level"):
+                sync_engine.dialect.set_isolation_level(
+                    sync_rs_conn.connection.dbapi_connection, cast("Any", "SNAPSHOT")
+                )
+    finally:
+        sync_engine.dispose()
+
+
+def _make_serialization_failure(
+    message: str,
+    *,
+    sqlstate: str | None = None,
+    vendor_code: int | None = None,
+) -> SerializationFailure:
+    err = SerializationFailure(message)
+    if sqlstate is not None:
+        err.sqlstate = sqlstate
+    if vendor_code is not None:
+        err.vendor_code = vendor_code
+    return err
+
+
+def test_db2_quoted_name_preserved_for_case_sensitive_identifiers() -> None:
+    """Verify _get_default_schema_name and _norm_ident preserve quoted_name(quote=True) for lowercase Db2 names."""
+    dialect = SyncDB2Dialect(dbapi=cast("Any", StubQmarkDBAPI))
+    lower_ident = dialect._norm_ident("lowercase_col")
+    assert isinstance(lower_ident, quoted_name)
+    assert lower_ident.quote is True
+    assert lower_ident == "lowercase_col"
+    assert dialect._norm_ident("ORDERS") == "orders"
+
+    driver = _ProtocolFakeDB2Driver()
+    driver.current_schema = "lowercase_schema"
+    engine = create_engine(
+        "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+        creator=lambda: SyncDBAPIConnection(
+            "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=driver
+        ),
+    )
+    try:
+        with engine.connect():
+            default_schema = engine.dialect.default_schema_name
+            assert isinstance(default_schema, quoted_name)
+            assert default_schema.quote is True
+            assert default_schema == "lowercase_schema"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "closed_conn", "expected"),
+    [
+        (lambda: _ProtocolError("comm failure", vendor_code=-30081), False, True),
+        (lambda: _ProtocolError("db manager not available", sqlcode=-1224), False, True),
+        (lambda: _ProtocolError("rollback on disconnect", sqlcode="-1229"), False, True),
+        (lambda: _ProtocolError("connection failure", sqlstate="08006"), False, True),
+        (lambda: _ProtocolError("client unable to connect", sqlstate="08001"), False, True),
+        (lambda: _ProtocolError("unit of work rolled back", sqlstate="40003"), False, True),
+        (lambda: _ProtocolError("resource unavailable", sqlstate="57019"), False, True),
+        (lambda: _make_serialization_failure("uow rollback", sqlstate="40003"), False, True),
+        (lambda: _make_serialization_failure("session dropped", vendor_code=-1229), False, True),
+        (lambda: _make_serialization_failure("deadlock rollback", sqlstate="40001", vendor_code=-911), False, False),
+        (
+            lambda: sa_exc.OperationalError("SELECT 1", {}, cast("Any", _ProtocolError("dropped", vendor_code=-30081))),
+            False,
+            True,
+        ),
+        (lambda: _ProtocolError("query cancelled", vendor_code=-952, sqlstate="57014"), False, False),
+        (lambda: _ProtocolError("cancelled with transport state", vendor_code=-952, sqlstate="08001"), False, False),
+        (lambda: _ProtocolError("statement cancelled", sqlstate="57014"), False, False),
+        (lambda: _ProtocolError("auth failure", vendor_code=-30082, sqlstate="08001"), False, False),
+        (lambda: _ProtocolError("unique violation", vendor_code=-803, sqlstate="23505"), False, False),
+        (lambda: _ProtocolError("deadlock rollback", vendor_code=-911, sqlstate="40001"), False, False),
+        (lambda: _ProtocolError("lock timeout", vendor_code=-913), False, False),
+        (lambda: _ProtocolError("connection dropped"), True, True),
+        (_BrokenStrProtocolError, False, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "dialect_cls",
+    [
+        pytest.param(SyncDB2Dialect, id="db2-sync"),
+        pytest.param(AsyncDB2Dialect, id="db2-async"),
+    ],
+)
+def test_db2_is_disconnect_codes_and_sqlstates(
+    dialect_cls: type[Any],
+    exc_factory: Any,
+    closed_conn: bool,
+    expected: bool,
+) -> None:
+    """Verify Db2 disconnect rules handle negative SQLCODEs, SQLSTATEs, and non-disconnect overrides."""
+    dialect = dialect_cls(dbapi=cast("Any", StubQmarkDBAPI))
+    assert dialect.is_disconnect(exc_factory(), connection=SimpleNamespace(closed=closed_conn)) is expected
+
+
+def test_sybase_execution_context_identity_postfetch() -> None:
+    """Verify SybaseExecutionContext fetches SELECT @@identity only on implicit-PK inserts without cursor.lastrowid."""
+    items = Table("items", MetaData(), Column("id", Integer, primary_key=True), Column("name", String(50)))
+
+    def _sybase_engine(cursor: StubCursor) -> Engine:
+        return Engine(
+            StaticPool(cast("Any", lambda: StubConnection(cursor))),
+            SyncSybaseDialect(dbapi=cast("Any", StubQmarkDBAPI)),
+            make_url("sybase://sa@127.0.0.1:5000/master"),
+        )
+
+    fallback_cursor = StubCursor(rows=[(Decimal(42),)], select_column="IDENTITY")
+    with _sybase_engine(fallback_cursor).connect() as conn:
+        result = conn.execute(insert(items).values(name="widget"))
+        assert result.inserted_primary_key == (42,)
+        assert result.rowcount == 1
+    assert fallback_cursor.executed == [("INSERT INTO items (name) VALUES (?)", ("widget",)), ("SELECT @@identity", ())]
+
+    direct_cursor = StubCursor(lastrowid=17, select_column="IDENTITY")
+    with _sybase_engine(direct_cursor).connect() as conn:
+        assert conn.execute(insert(items).values(name="gadget")).inserted_primary_key == (17,)
+    assert direct_cursor.executed == [("INSERT INTO items (name) VALUES (?)", ("gadget",))]
+
+    explicit_cursor = StubCursor(rows=[(99,)], select_column="IDENTITY")
+    with _sybase_engine(explicit_cursor).connect() as conn:
+        assert conn.execute(insert(items).values(id=5, name="explicit")).inserted_primary_key == (5,)
+    assert explicit_cursor.executed == [("INSERT INTO items (id, name) VALUES (?, ?)", (5, "explicit"))]
+
+    non_insert_cursor = StubCursor(rows=[(1, "alpha")], select_column="IDENTITY")
+    with _sybase_engine(non_insert_cursor).connect() as conn:
+        conn.execute(update(items).where(items.c.id == 1).values(name="updated"))
+        conn.execute(delete(items).where(items.c.id == 1))
+        conn.execute(select(items.c.id, items.c.name))
+    assert [stmt for stmt, _ in non_insert_cursor.executed] == [
+        "UPDATE items SET name=? WHERE items.id = ?",
+        "DELETE FROM items WHERE items.id = ?",
+        "SELECT items.id, items.name \nFROM items",
+    ]
+
+    bulk_cursor = StubCursor(rows=[(77,)], select_column="IDENTITY", record_executemany_in_executed=True)
+    with _sybase_engine(bulk_cursor).connect() as conn:
+        conn.execute(insert(items), [{"name": "one"}, {"name": "two"}])
+    assert bulk_cursor.executed == [("INSERT INTO items (name) VALUES (?)", [("one",), ("two",)])]
+
+    composite_items = Table(
+        "composite_items",
+        MetaData(),
+        Column("tenant_id", Integer, primary_key=True, autoincrement=False),
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("name", String(50)),
+    )
+    comp_cursor = StubCursor(rows=[(Decimal(88),)], select_column="IDENTITY")
+    with _sybase_engine(comp_cursor).connect() as conn:
+        assert conn.execute(insert(composite_items).values(tenant_id=10, name="comp")).inserted_primary_key == (10, 88)
+    assert comp_cursor.executed == [
+        ("INSERT INTO composite_items (tenant_id, name) VALUES (?, ?)", (10, "comp")),
+        ("SELECT @@identity", ()),
+    ]
+
+    comp_explicit_cursor = StubCursor(rows=[(Decimal(99),)], select_column="IDENTITY")
+    with _sybase_engine(comp_explicit_cursor).connect() as conn:
+        assert conn.execute(
+            insert(composite_items).values(tenant_id=10, id=7, name="explicit")
+        ).inserted_primary_key == (10, 7)
+    assert comp_explicit_cursor.executed == [
+        ("INSERT INTO composite_items (tenant_id, id, name) VALUES (?, ?, ?)", (10, 7, "explicit")),
+    ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_sybase_engine_execution_identity_ping_and_transactions(asynchronous: bool) -> None:
+    """Verify SyncSybaseDialect and AsyncSybaseDialect execute SELECT/INSERT+identity, commit/rollback, and ping."""
+    items = Table("items", MetaData(), Column("id", Integer, primary_key=True), Column("name", String(50)))
+    if asynchronous:
+        async_driver = _AsyncDelegateDriver(_ProtocolFakeSybaseDriver())
+        async_engine = create_async_engine(
+            "sybase+vtb_async://sa:test-token-placeholder@127.0.0.1:5000/master",
+            async_creator=lambda: AsyncDBAPIConnection(
+                "sybase+vtb_async://sa:test-token-placeholder@127.0.0.1:5000/master", driver=async_driver
+            ),
+        )
+        try:
+            assert isinstance(async_engine.dialect, AsyncSybaseDialect)
+            assert async_engine.dialect.name == "sybase"
+            assert async_engine.dialect.driver == "vtb_async"
+            assert async_engine.dialect.positional is True
+            assert async_engine.dialect.paramstyle == "qmark"
+            async with async_engine.connect() as aconn:
+                assert (await aconn.execute(select(items).where(items.c.id == 1))).fetchall() == [(1, "alpha")]
+                assert async_engine.dialect.server_version_info == (16, 0, 4)
+                assert async_engine.dialect.default_schema_name == "dbo"
+                ping_ok = await aconn.run_sync(
+                    lambda sc: (
+                        sc.connection.dbapi_connection is not None
+                        and async_engine.dialect.do_ping(sc.connection.dbapi_connection)
+                    )
+                )
+                assert ping_ok is True
+                assert (await aconn.execute(insert(items).values(name="beta"))).inserted_primary_key == (101,)
+                await aconn.commit()
+                await aconn.execute(insert(items).values(name="gamma"))
+                await aconn.rollback()
+            assert async_driver.commits >= 1
+            assert async_driver.rollbacks >= 1
+            assert any("INSERT INTO items" in sql and params == ("beta",) for sql, params in async_driver.queries)
+            assert any("SELECT @@identity" in sql for sql, _ in async_driver.queries)
+            assert any(sql == "SELECT 1" for sql, _ in async_driver.queries)
+        finally:
+            await async_engine.dispose()
+        return
+
+    sync_driver = _ProtocolFakeSybaseDriver()
+    sync_engine = create_engine(
+        "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
+        creator=lambda: SyncDBAPIConnection(
+            "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master", driver=sync_driver
+        ),
+    )
+    try:
+        assert isinstance(sync_engine.dialect, SyncSybaseDialect)
+        assert sync_engine.dialect.name == "sybase"
+        assert sync_engine.dialect.driver == "vtb"
+        assert sync_engine.dialect.positional is True
+        assert sync_engine.dialect.paramstyle == "qmark"
+        with sync_engine.connect() as conn:
+            assert conn.execute(select(items).where(items.c.id == 1)).fetchall() == [(1, "alpha")]
+            assert sync_engine.dialect.server_version_info == (16, 0, 4)
+            assert sync_engine.dialect.default_schema_name == "dbo"
+            dbapi_conn = conn.connection.dbapi_connection
+            assert dbapi_conn is not None
+            assert sync_engine.dialect.do_ping(dbapi_conn) is True
+            assert conn.execute(insert(items).values(name="beta")).inserted_primary_key == (101,)
+            conn.commit()
+            conn.execute(insert(items).values(name="gamma"))
+            conn.rollback()
+        assert sync_driver.commits >= 1
+        assert sync_driver.rollbacks >= 1
+        assert any("INSERT INTO items" in sql and params == ("beta",) for sql, params in sync_driver.queries)
+        assert any("SELECT @@identity" in sql for sql, _ in sync_driver.queries)
+        assert any(sql == "SELECT 1" for sql, _ in sync_driver.queries)
+    finally:
+        sync_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("driver_kwargs", "expected_version"),
+    [
+        ({"server_version_info": (16, 0, 4, 2)}, (16, 0, 4, 2)),
+        ({"version_banner": "Adaptive Server Enterprise/16.0.4/EBF 30456"}, (16, 0, 4)),
+        ({"version_banner": "Adaptive Server Enterprise/15.7/EBF 24645 SMP"}, (15, 7)),
+        ({"version_banner": "Non-ASE Stub Banner 9.9"}, (16, 0, 0)),
+        ({"version_banner": None}, (16, 0, 0)),
+        ({"server_version_info": ("bad", "tuple"), "version_banner": "not-ase"}, (16, 0, 0)),
+        ({"raise_on_version": True}, (16, 0, 0)),
+    ],
+)
+def test_sybase_server_version_info_detection_and_fallback(
+    driver_kwargs: dict[str, Any],
+    expected_version: tuple[int, ...],
+) -> None:
+    """Verify server_version_info parses driver metadata and @@version safely, defaulting to (16, 0, 0)."""
+    driver = _ProtocolFakeSybaseDriver(**driver_kwargs)
+    engine = create_engine(
+        "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
+        creator=lambda: SyncDBAPIConnection(
+            "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master", driver=driver
+        ),
+    )
+    try:
+        with engine.connect():
+            assert engine.dialect.server_version_info == expected_version
+    finally:
+        engine.dispose()
+
+
+def test_sybase_catalog_reflection() -> None:
+    """Verify SAP ASE catalog reflection across sysusers, sysobjects, syscomments, syscolumns, sysindexes, and sysreferences."""
+    driver = _ProtocolFakeSybaseDriver()
+    engine = create_engine(
+        "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
+        creator=lambda: SyncDBAPIConnection(
+            "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master", driver=driver
+        ),
+    )
+    try:
+        inspector = inspect(engine)
+        assert inspector.get_schema_names() == ["dbo", "sales"]
+        assert inspector.get_table_names(schema="sales") == ["customers", "orders"]
+        assert inspector.get_view_names(schema="sales") == ["active_orders"]
+        assert inspector.has_table("orders", schema="sales") is True
+        assert inspector.has_table("active_orders", schema="sales") is True
+        assert inspector.has_table("missing_tbl", schema="sales") is False
+        assert (
+            inspector.get_view_definition("active_orders", schema="sales")
+            == "SELECT id, total FROM sales.orders WHERE is_active = 1"
+        )
+        columns = inspector.get_columns("orders", schema="sales")
+        assert [col["name"] for col in columns] == [
+            "id",
+            "customer_id",
+            "total",
+            "tag",
+            "is_active",
+            "amount",
+            "created_at",
+            "notes",
+            "payload",
+        ]
+        assert isinstance(columns[0]["type"], Integer)
+        assert columns[0]["nullable"] is False
+        assert columns[0].get("autoincrement") is True
+        assert columns[0].get("identity") is not None
+        assert isinstance(columns[2]["type"], NUMERIC)
+        assert columns[2]["type"].precision == 12
+        assert columns[2]["type"].scale == 2
+        assert columns[2]["default"] == "0.00"
+        assert isinstance(columns[3]["type"], UNIVARCHAR)
+        assert columns[3]["type"].length == 32
+        assert columns[3]["nullable"] is True
+        assert isinstance(columns[4]["type"], BIT)
+        assert columns[4]["default"] == "1"
+        assert isinstance(columns[5]["type"], MONEY)
+        assert isinstance(columns[6]["type"], BIGDATETIME)
+        assert isinstance(columns[7]["type"], UNITEXT)
+        assert isinstance(columns[8]["type"], IMAGE)
+        assert inspector.get_pk_constraint("orders", schema="sales") == {
+            "constrained_columns": ["id"],
+            "name": "pk_orders",
+        }
+        assert inspector.get_foreign_keys("orders", schema="sales") == [
+            {
+                "name": "fk_orders_customer",
+                "constrained_columns": ["customer_id"],
+                "referred_schema": "sales",
+                "referred_table": "customers",
+                "referred_columns": ["id"],
+            }
+        ]
+        assert inspector.get_indexes("orders", schema="sales") == [
+            {
+                "name": "uq_orders_tag",
+                "column_names": ["tag"],
+                "unique": True,
+                "duplicates_constraint": "uq_orders_tag",
+            },
+            {"name": "ix_orders_cust_created", "column_names": ["customer_id", "created_at"], "unique": False},
+        ]
+        assert inspector.get_unique_constraints("orders", schema="sales") == [
+            {"name": "uq_orders_tag", "column_names": ["tag"]}
+        ]
+        assert inspector.get_check_constraints("orders", schema="sales") == [
+            {"name": "ck_orders_total", "sqltext": "CHECK (total >= 0)"}
+        ]
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_columns("nonexistent", schema="sales")
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_check_constraints("nonexistent", schema="sales")
+        with pytest.raises(sa_exc.NoSuchTableError):
+            inspector.get_view_definition("nonexistent_view", schema="sales")
+        with pytest.raises(sa_exc.ArgumentError, match="Cross-database"):
+            inspector.get_table_names(schema="otherdb.sales")
+
+        col_queries = [sql for sql, _ in driver.queries if "FROM syscolumns AS c JOIN sysobjects AS o" in sql]
+        assert col_queries
+        assert all("o.type IN ('U', 'V')" in sql and "d.colid = 1 AND d.colid2 = 0" in sql for sql in col_queries)
+        idx_queries = [sql for sql, _ in driver.queries if "FROM sysindexes AS i" in sql]
+        assert idx_queries
+        assert all("o.type IN ('U', 'V')" in sql for sql in idx_queries)
+        index_col_queries = [sql for sql, _ in driver.queries if "index_col(" in sql]
+        assert index_col_queries
+        assert all("USER_ID(" in sql for sql in index_col_queries)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_sybase_isolation_level_switching(asynchronous: bool) -> None:
+    """Verify AUTOCOMMIT and SAP ASE 0..3 isolation levels on sync and async dialects."""
+    expected_levels = ("AUTOCOMMIT", "READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE")
+    if asynchronous:
+        async_driver = _AsyncDelegateDriver(_ProtocolFakeSybaseDriver())
+        async_engine = create_async_engine(
+            "sybase+vtb_async://sa:test-token-placeholder@127.0.0.1:5000/master",
+            async_creator=lambda: AsyncDBAPIConnection(
+                "sybase+vtb_async://sa:test-token-placeholder@127.0.0.1:5000/master", driver=async_driver
+            ),
+        )
+        try:
+            assert async_engine.dialect.get_isolation_level_values(cast("Any", None)) == expected_levels
+            async with async_engine.connect() as aconn:
+                assert await aconn.run_sync(lambda sc: sc.get_isolation_level()) == "READ COMMITTED"
+                s_conn = await aconn.execution_options(isolation_level="SERIALIZABLE")
+                assert await s_conn.run_sync(lambda sc: sc.get_isolation_level()) == "SERIALIZABLE"
+                assert async_driver.current_isolation == 3
+                ur_conn = await s_conn.execution_options(isolation_level="READ UNCOMMITTED")
+                assert await ur_conn.run_sync(lambda sc: sc.get_isolation_level()) == "READ UNCOMMITTED"
+                assert async_driver.current_isolation == 0
+                ac_conn = await ur_conn.execution_options(isolation_level="AUTOCOMMIT")
+                assert await ac_conn.run_sync(lambda sc: sc.get_isolation_level()) == "AUTOCOMMIT"
+                rr_conn = await ac_conn.execution_options(isolation_level="REPEATABLE READ")
+                assert await rr_conn.run_sync(lambda sc: sc.get_isolation_level()) == "REPEATABLE READ"
+                assert async_driver.current_isolation == 2
+                with pytest.raises(sa_exc.ArgumentError, match="Invalid SAP ASE / Sybase isolation level"):
+                    await rr_conn.run_sync(
+                        lambda sc: async_engine.dialect.set_isolation_level(
+                            cast("Any", sc.connection.dbapi_connection), cast("Any", "SNAPSHOT")
+                        )
+                    )
+        finally:
+            await async_engine.dispose()
+        return
+
+    sync_driver = _ProtocolFakeSybaseDriver()
+    sync_engine = create_engine(
+        "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
+        creator=lambda: SyncDBAPIConnection(
+            "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master", driver=sync_driver
+        ),
+    )
+    try:
+        assert sync_engine.dialect.get_isolation_level_values(cast("Any", None)) == expected_levels
+        with sync_engine.connect() as conn:
+            assert conn.get_isolation_level() == "READ COMMITTED"
+            sync_s_conn = conn.execution_options(isolation_level="SERIALIZABLE")
+            assert sync_s_conn.get_isolation_level() == "SERIALIZABLE"
+            assert sync_driver.current_isolation == 3
+            sync_ur_conn = sync_s_conn.execution_options(isolation_level="READ UNCOMMITTED")
+            assert sync_ur_conn.get_isolation_level() == "READ UNCOMMITTED"
+            assert sync_driver.current_isolation == 0
+            sync_ac_conn = sync_ur_conn.execution_options(isolation_level="AUTOCOMMIT")
+            assert sync_ac_conn.get_isolation_level() == "AUTOCOMMIT"
+            sync_rr_conn = sync_ac_conn.execution_options(isolation_level="REPEATABLE READ")
+            assert sync_rr_conn.get_isolation_level() == "REPEATABLE READ"
+            assert sync_driver.current_isolation == 2
+            assert sync_rr_conn.connection.dbapi_connection is not None
+            with pytest.raises(sa_exc.ArgumentError, match="Invalid SAP ASE / Sybase isolation level"):
+                sync_engine.dialect.set_isolation_level(
+                    sync_rr_conn.connection.dbapi_connection, cast("Any", "SNAPSHOT")
+                )
+    finally:
+        sync_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "closed_conn", "expected"),
+    [
+        (lambda: _ProtocolError("tds link dropped", sqlstate="08S01"), False, True),
+        (lambda: _ProtocolError("unable to connect", sqlstate="08001"), False, True),
+        (lambda: _ProtocolError("connection already closed", sqlstate="JZ0C0"), False, True),
+        (lambda: _ProtocolError("caught ioexception", sqlstate="JZ006"), False, True),
+        (lambda: _ProtocolError("network error", vendor_code=1608), False, True),
+        (lambda: _ProtocolError("tds pipe closed", vendor_code=2754), False, True),
+        (lambda: _ProtocolError("connection reset by peer", vendor_code=10054), False, True),
+        (
+            lambda: sa_exc.OperationalError("SELECT 1", {}, cast("Any", _ProtocolError("dropped", sqlstate="JZ0C0"))),
+            False,
+            True,
+        ),
+        (lambda: _ProtocolError("query cancelled", sqlstate="57014"), False, False),
+        (lambda: _ProtocolError("deadlock victim", vendor_code=1205, sqlstate="40001"), False, False),
+        (
+            lambda: sa_exc.OperationalError(
+                "UPDATE t SET x=1",
+                {},
+                cast("Any", _ProtocolError("deadlock victim", vendor_code=1205, sqlstate="08001")),
+            ),
+            False,
+            False,
+        ),
+        (lambda: _ProtocolError("login failed", vendor_code=4002, sqlstate="28000"), False, False),
+        (lambda: _ProtocolError("duplicate key", vendor_code=2601, sqlstate="23505"), False, False),
+        (lambda: _ProtocolError("connection dropped"), True, True),
+        (_BrokenStrProtocolError, False, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "dialect_cls",
+    [
+        pytest.param(SyncSybaseDialect, id="sybase-sync"),
+        pytest.param(AsyncSybaseDialect, id="sybase-async"),
+    ],
+)
+def test_sybase_is_disconnect_codes_and_sqlstates(
+    dialect_cls: type[Any],
+    exc_factory: Any,
+    closed_conn: bool,
+    expected: bool,
+) -> None:
+    """Verify Sybase / TDS disconnect rules handle 08*, JZ0C0, JZ006, and codes 1608/2754/10054."""
+    dialect = dialect_cls(dbapi=cast("Any", StubQmarkDBAPI))
+    assert dialect.is_disconnect(exc_factory(), connection=SimpleNamespace(closed=closed_conn)) is expected
+
+
+def test_sybase_batched_index_reflection_avoids_n_plus_one() -> None:
+    """Verify Sybase get_indexes, get_unique_constraints, and get_pk_constraint each execute one batched query."""
+    driver = _ProtocolFakeSybaseDriver()
+    engine = create_engine(
+        "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
+        creator=lambda: SyncDBAPIConnection(
+            "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master", driver=driver
+        ),
+    )
+    try:
+        inspector = inspect(engine)
+        driver.queries.clear()
+        indexes = inspector.get_indexes("orders", schema="sales")
+        assert len(indexes) == 2
+        assert indexes[1]["column_names"] == ["customer_id", "created_at"]
+        assert len(driver.queries) == 1
+
+        driver.queries.clear()
+        assert inspector.get_unique_constraints("orders", schema="sales") == [
+            {"name": "uq_orders_tag", "column_names": ["tag"]}
+        ]
+        assert len(driver.queries) == 1
+
+        driver.queries.clear()
+        assert inspector.get_pk_constraint("orders", schema="sales") == {
+            "name": "pk_orders",
+            "constrained_columns": ["id"],
+        }
+        assert len(driver.queries) == 1
+    finally:
+        engine.dispose()
 
 
 def test_named_bind_sql_compiler_normalizes_invalid_name_preserving_escaped_from() -> None:

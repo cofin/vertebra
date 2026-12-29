@@ -2,11 +2,18 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any, cast
 
 import msgspec
 
 from vertebra._vertebra import AsgiProtocol, AsgiScope
+from vertebra.framework.frontend.vite import (
+    AssetManifest,
+    get_vertebra_client_path,
+    get_vertebra_client_vite_aliases,
+)
+from vertebra.framework.security import AuthenticatedPrincipal, JWTAuthGuard, RateLimitGuard
 from vertebra.utils.serializers import decode_json
 
 type AsgiCallable = Callable[
@@ -283,3 +290,47 @@ async def assert_asgi_extension_contract(spec: AsgiExtensionContractSpec) -> Non
             spec.session_close_counter,
             root_path=spec.root_path,
         )
+
+
+def write_sample_vite_manifest(tmp_path: Path) -> AssetManifest:
+    """Write a minimal Vite manifest fixture and parse it into an ``AssetManifest``."""
+    manifest_file = tmp_path / "manifest.json"
+    manifest_file.write_text(
+        '{"src/main.ts":{"file":"assets/main-abc123.js","isEntry":true,"css":["assets/main-def456.css"]}}',
+        encoding="utf-8",
+    )
+    return AssetManifest.from_file(manifest_file)
+
+
+def assert_vite_manifest_and_client_contract(tags: str, hmr_tag: str) -> None:
+    """Assert rendered Vite manifest tags and client package alias helpers."""
+    assert "/static/assets/main-abc123.js" in tags
+    assert "/static/assets/main-def456.css" in tags
+    assert hmr_tag == ""
+    assert get_vertebra_client_path().name == "vertebra-client"
+    assert "@vertebra/client" in get_vertebra_client_vite_aliases()
+
+
+def assert_rate_limit_guard_contract(*, capacity: int = 1, client_id: str = "client-a") -> None:
+    """Assert ``RateLimitGuard`` permits ``capacity`` requests and rejects the next."""
+    limiter = RateLimitGuard(capacity=capacity, refill_rate=0.0)
+    for _ in range(capacity):
+        assert limiter.allow(client_id) is True
+    assert limiter.allow(client_id) is False
+
+
+def assert_jwt_guard_contract(
+    secret: bytes,
+    token: str,
+    *,
+    expected_sub: str,
+    expected_scopes: tuple[str, ...] | None = None,
+) -> AuthenticatedPrincipal:
+    """Assert ``JWTAuthGuard`` verifies a valid bearer token and returns the expected principal."""
+    guard = JWTAuthGuard(secret)
+    principal = guard.verify_header(f"Bearer {token}")
+    assert isinstance(principal, AuthenticatedPrincipal)
+    assert principal.sub == expected_sub
+    if expected_scopes is not None:
+        assert principal.scopes == expected_scopes
+    return principal

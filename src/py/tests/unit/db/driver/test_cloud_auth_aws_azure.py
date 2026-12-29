@@ -1,21 +1,19 @@
 """Unit tests for AWS IAM and Azure Entra token providers, signing, profiles, and validation."""
 
-import contextlib
 import hashlib
 import hmac
 import shlex
 import ssl
 import sys
-import threading
-from collections.abc import Generator
 from datetime import UTC, datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 
+from tests._support.http import clear_ambient_cloud_env, serve_http_loopback
 from vertebra._vertebra import (
     aws_rds_root_ca_pem,
 )
@@ -348,11 +346,7 @@ def test_azure_entra_token_provider_malformed_json_errors_redact_secrets(
             self.end_headers()
             self.wfile.write(response_body)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _MalformedHandler)
-    port = server.server_address[1]
-    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    srv_thread.start()
-    try:
+    with serve_http_loopback(_MalformedHandler) as (_server, port, _base_url):
         provider = AzureEntraTokenProvider(
             tenant_id="contoso.onmicrosoft.com",
             client_id="cid",
@@ -365,10 +359,6 @@ def test_azure_entra_token_provider_malformed_json_errors_redact_secrets(
         err_text = str(exc_info.value)
         assert "test-client-secret-placeholder" not in err_text
         assert "test-token-placeholder-secret" not in err_text
-    finally:
-        server.shutdown()
-        server.server_close()
-        srv_thread.join(timeout=2.0)
 
 
 def test_aws_rds_root_ca_pem_loads_into_ssl_context() -> None:
@@ -394,46 +384,6 @@ def test_aws_rds_root_ca_pem_loads_into_ssl_context() -> None:
     assert any("ECC384 G1" in cn for cn in common_names)
 
 
-def _clear_ambient_cloud_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Clear ambient AWS, Azure, and HTTP proxy variables for isolated credential-chain tests."""
-    for env_key in (
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "AWS_REGION",
-        "AWS_DEFAULT_REGION",
-        "AWS_PROFILE",
-        "AWS_DEFAULT_PROFILE",
-        "AWS_SHARED_CREDENTIALS_FILE",
-        "AWS_CONFIG_FILE",
-        "AWS_WEB_IDENTITY_TOKEN_FILE",
-        "AWS_ROLE_ARN",
-        "AWS_ROLE_SESSION_NAME",
-        "AWS_ENDPOINT_URL_STS",
-        "AWS_ENDPOINT_URL_SSO",
-        "AWS_ENDPOINT_URL",
-        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-        "AWS_EC2_METADATA_DISABLED",
-        "AWS_EC2_METADATA_SERVICE_ENDPOINT",
-        "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
-        "AZURE_TENANT_ID",
-        "AZURE_CLIENT_ID",
-        "AZURE_CLIENT_SECRET",
-        "AZURE_FEDERATED_TOKEN_FILE",
-        "AZURE_AUTHORITY_HOST",
-        "IDENTITY_ENDPOINT",
-        "IDENTITY_HEADER",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "http_proxy",
-        "https_proxy",
-    ):
-        monkeypatch.delenv(env_key, raising=False)
-
-
 @pytest.mark.parametrize(
     ("provider_kind", "token_ttl_seconds", "refresh_margin_seconds", "should_succeed"),
     [
@@ -456,7 +406,7 @@ def test_aws_rds_and_dsql_ttl_bounds_and_ambient_region_fallback(
     should_succeed: bool,
 ) -> None:
     """Verify RDS (<=900s) vs DSQL (<=604800s) TTL ceilings, DBUser omission on DSQL, and ambient region fallback."""
-    _clear_ambient_cloud_env(monkeypatch)
+    clear_ambient_cloud_env(monkeypatch)
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "missing-credentials"))
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "missing-config"))
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
@@ -510,7 +460,7 @@ async def test_aws_shared_credentials_and_config_profiles_and_precedence(
     profile_name: str,
 ) -> None:
     """Verify ~/.aws/credentials + ~/.aws/config profile parsing, % escaping, and explicit/env precedence."""
-    _clear_ambient_cloud_env(monkeypatch)
+    clear_ambient_cloud_env(monkeypatch)
     creds_file = tmp_path / "credentials"
     config_file = tmp_path / "config"
     creds_file.write_text(
@@ -596,7 +546,7 @@ def test_aws_ecs_container_credentials_rejects_disallowed_uris(
     uri_value: str,
 ) -> None:
     """Verify ECS container credential provider rejects non-HTTPS remote hosts and malformed relative paths."""
-    _clear_ambient_cloud_env(monkeypatch)
+    clear_ambient_cloud_env(monkeypatch)
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-creds"))
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-config"))
     monkeypatch.setenv(uri_env_name, uri_value)
@@ -661,26 +611,12 @@ def test_azure_entra_ambient_validation_errors(
     provider_kwargs: dict[str, Any],
 ) -> None:
     """Verify partial Managed Identity, missing client_id, and non-HTTPS remote authority hosts fail closed."""
-    _clear_ambient_cloud_env(monkeypatch)
+    clear_ambient_cloud_env(monkeypatch)
     for k, v in env_updates.items():
         monkeypatch.setenv(k, v)
     provider = AzureEntraTokenProvider(**provider_kwargs)
     with pytest.raises(ImproperConfigurationError):
         provider.resolve_sync()
-
-
-@contextlib.contextmanager
-def _loopback_http_server(handler: type[BaseHTTPRequestHandler]) -> Generator[int]:
-    """Serve `handler` on an ephemeral 127.0.0.1 port and yield the bound port."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    srv_thread.start()
-    try:
-        yield server.server_address[1]
-    finally:
-        server.shutdown()
-        server.server_close()
-        srv_thread.join(timeout=2.0)
 
 
 @pytest.mark.parametrize(
@@ -724,7 +660,7 @@ def test_aws_assume_role_profile_falls_through_to_next_credential_source(
     profile_body: str,
 ) -> None:
     """Verify an unsupported `role_arn` + `credential_source` profile falls through instead of raising a Web Identity error."""
-    _clear_ambient_cloud_env(monkeypatch)
+    clear_ambient_cloud_env(monkeypatch)
     config_file = tmp_path / "config"
     config_file.write_text(f"[default]\nregion = us-east-1\n{profile_body}", encoding="utf-8")
     monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
@@ -748,7 +684,7 @@ def test_aws_assume_role_profile_falls_through_to_next_credential_source(
             self.end_headers()
             self.wfile.write(payload)
 
-    with _loopback_http_server(_EcsHandler) as port:
+    with serve_http_loopback(_EcsHandler) as (_server, port, _base_url):
         monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"http://127.0.0.1:{port}/v2/credentials/task")
         provider = AWSRDSIAMTokenProvider(
             endpoint_host="rds.profile.internal",
@@ -776,7 +712,7 @@ def test_aws_incomplete_web_identity_profile_still_raises(
     profile_body: str,
 ) -> None:
     """Verify a profile declaring half of a Web Identity pair fails closed with the Web Identity error."""
-    _clear_ambient_cloud_env(monkeypatch)
+    clear_ambient_cloud_env(monkeypatch)
     config_file = tmp_path / "config"
     config_file.write_text(f"[default]\nregion = us-east-1\n{profile_body}", encoding="utf-8")
     monkeypatch.setenv("AWS_CONFIG_FILE", str(config_file))
@@ -837,7 +773,7 @@ async def test_aws_source_profile_assume_role_chain_and_sigv4_signing(
     external_id: str | None,
 ) -> None:
     """Verify multi-hop `source_profile` chains, `external_id` forwarding, and SigV4 STS `AssumeRole` signing."""
-    _clear_ambient_cloud_env(monkeypatch)
+    clear_ambient_cloud_env(monkeypatch)
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
 
@@ -928,7 +864,7 @@ async def test_aws_source_profile_assume_role_chain_and_sigv4_signing(
             self.end_headers()
             self.wfile.write(xml_body)
 
-    with _loopback_http_server(_AssumeRoleHandler) as port:
+    with serve_http_loopback(_AssumeRoleHandler) as (_server, port, _base_url):
         provider = AWSRDSIAMTokenProvider(
             endpoint_host="rds.chain.internal",
             username="chain_user",
@@ -988,7 +924,7 @@ def test_aws_source_profile_cycle_depth_and_missing_profile_rejection(
     case: str,
 ) -> None:
     """Verify cycle detection, depth > 8 bound, missing source profiles, and conflicting fields fail closed."""
-    _clear_ambient_cloud_env(monkeypatch)
+    clear_ambient_cloud_env(monkeypatch)
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
     config_file = tmp_path / "config"
     creds_file = tmp_path / "credentials"
@@ -1043,7 +979,7 @@ async def test_aws_sso_cached_token_and_get_role_credentials(
     endpoint_via: str,
 ) -> None:
     """Verify legacy and `sso-session` AWS SSO cache hashing, expiry validation, and `GetRoleCredentials` exchange."""
-    _clear_ambient_cloud_env(monkeypatch)
+    clear_ambient_cloud_env(monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
@@ -1125,7 +1061,7 @@ async def test_aws_sso_cached_token_and_get_role_credentials(
             self.end_headers()
             self.wfile.write(payload)
 
-    with _loopback_http_server(_SsoPortalHandler) as port:
+    with serve_http_loopback(_SsoPortalHandler) as (_server, port, _base_url):
         endpoint = f"http://127.0.0.1:{port}"
         if endpoint_via == "env":
             monkeypatch.setenv("AWS_ENDPOINT_URL_SSO", endpoint)
@@ -1170,7 +1106,7 @@ def test_aws_sso_cached_token_rejects_expired_missing_and_insecure_inputs(
     failure_mode: str,
 ) -> None:
     """Verify expired/missing/malformed SSO caches, missing `sso-session`, and non-loopback HTTP endpoints fail closed."""
-    _clear_ambient_cloud_env(monkeypatch)
+    clear_ambient_cloud_env(monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-creds"))
 
@@ -1236,7 +1172,7 @@ async def test_aws_credential_process_disabled_by_default_and_opt_in_execution(
     exec_mode: str,
 ) -> None:
     """Verify `credential_process` fails closed by default and executes without shell interpolation when opted in."""
-    _clear_ambient_cloud_env(monkeypatch)
+    clear_ambient_cloud_env(monkeypatch)
     script_path = tmp_path / "cred_helper.py"
     script_path.write_text(
         "import json, sys\n"
@@ -1303,7 +1239,7 @@ def test_aws_credential_process_rejects_timeouts_errors_and_leaks(
     failure_case: str,
 ) -> None:
     """Verify `credential_process` enforces timeouts, `Version == 1`, and never leaks stdout or secrets in errors."""
-    _clear_ambient_cloud_env(monkeypatch)
+    clear_ambient_cloud_env(monkeypatch)
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-creds"))
     config_file = tmp_path / "config"
 

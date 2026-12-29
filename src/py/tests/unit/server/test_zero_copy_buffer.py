@@ -1372,14 +1372,28 @@ def test_orm_to_struct_vectorcall_synthetic_django_descriptors_no_lazy_load() ->
 
 def test_orm_to_struct_vectorcall_dynamic_class_gc_invalidation() -> None:
     """Verify dynamically created ORM and schema classes invalidate cached plans cleanly after gc.collect()."""
+    schema_refs: list[weakref.ReferenceType[Any]] = []
+    orm_refs: list[weakref.ReferenceType[Any]] = []
     for idx in range(6):
         dyn_schema = msgspec.defstruct(f"DynOrmSchema_{idx}", [("id", int), ("name", str)])
         dyn_orm = type(f"DynOrmModel_{idx}", (), {})
+        schema_refs.append(weakref.ref(dyn_schema))
+        orm_refs.append(weakref.ref(dyn_orm))
         obj = dyn_orm()
         obj.id = idx
         obj.name = f"row-{idx}"
         hydrated = orm_to_struct_vectorcall(dyn_schema, obj)
         assert hydrated.id == idx
         assert hydrated.name == f"row-{idx}"
-        del obj, dyn_orm, dyn_schema
-        gc.collect()
+        del hydrated, obj, dyn_orm, dyn_schema
+    gc.collect()
+    assert all(ref() is None for ref in schema_refs)
+    assert all(ref() is None for ref in orm_refs)
+    fresh_schema = msgspec.defstruct("DynOrmSchema_fresh", [("id", int), ("name", str)])
+    fresh_orm = type("DynOrmModel_fresh", (), {})
+    fresh_obj = fresh_orm()
+    fresh_obj.id = 99
+    fresh_obj.name = "row-fresh"
+    fresh_hydrated = orm_to_struct_vectorcall(fresh_schema, fresh_obj)
+    assert fresh_hydrated.id == 99
+    assert fresh_hydrated.name == "row-fresh"

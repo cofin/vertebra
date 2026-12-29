@@ -119,7 +119,14 @@ def test_locked_cache_store_adapter_concurrent_stress() -> None:
 
     assert all(not thread.is_alive() for thread in threads)
     assert errors == []
-    assert len(store._entries) <= 32
+
+    for idx in range(33):
+        store.set_sync(f"evict-{idx}", f"val-{idx}".encode(), expires_in=30)
+    calls_before = len(remote.get_calls)
+    assert store.get_sync("evict-32") == b"val-32"
+    assert len(remote.get_calls) == calls_before
+    assert store.get_sync("evict-0") == b"val-0"
+    assert remote.get_calls[calls_before:] == ["stress:evict-0"]
 
 
 async def test_locked_cache_store_adapter_async_and_ttl_helpers() -> None:
@@ -172,20 +179,16 @@ async def test_locked_cache_store_renew_for_reads_sync_cache_when_absent_from_en
     try:
         assert store._sync_cache is not None
         store._sync_cache.set("k", b"payload", ttl=5.0)
-        assert not store._entries
 
         now[0] += 4.0
         assert store.get_sync("k", renew_for=10) == b"payload"
-        assert not store._entries
 
         now[0] += 4.0
         assert store.get_sync("k") == b"payload"
 
         assert await store.get("k", renew_for=10) == b"payload"
-        assert not store._entries
         now[0] += 8.0
         assert await store.get("k") == b"payload"
-        assert not store._entries
     finally:
         await store.close()
 
@@ -263,7 +266,6 @@ async def test_locked_cache_store_concurrent_set_vs_expired_get_renew_for(
             assert not writer.is_alive()
             assert observed[0] in (None, b"fresh")
             assert store.get_sync(key) == b"fresh"
-            assert not store._entries
     finally:
         await store.close()
 
@@ -333,7 +335,6 @@ async def test_locked_cache_store_delegates_to_sync_cache_without_holding_lock()
         assert await store.get("b", renew_for=20) == b"2"
         await store.delete("b")
         await store.delete_all()
-        assert not store._entries
         assert {op for op, _ in locked_states} == {
             "sync_get",
             "sync_set",

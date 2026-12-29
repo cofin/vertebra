@@ -3,8 +3,6 @@
 import asyncio
 import logging
 import multiprocessing
-import subprocess
-import sys
 import time
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from datetime import UTC, datetime, timedelta
@@ -1480,41 +1478,6 @@ async def test_store_queue_backend_claim_task_fallback_releases_other_entries_wi
     assert first_entry is not None
     assert first_entry.attempt == 1
     assert await store.get_entry_status(str(first_id)) == "ready"
-
-
-def test_shm_backend_imports_cleanly_without_litestar_queues_and_fails_on_backend_access() -> None:
-    """Verify shm_backend imports and constructs SharedQueueBackendConfig when litestar_queues is blocked."""
-    script = (
-        "import importlib, sys\n"
-        "from vertebra.typing import MissingDependencyError\n"
-        "for mod in (\n"
-        "    'litestar_queues',\n"
-        "    'litestar_queues.backends',\n"
-        "    'litestar_queues.backends.base',\n"
-        "    'litestar_queues.backends.factory',\n"
-        "    'litestar_queues.execution',\n"
-        "    'litestar_queues.execution.base',\n"
-        "    'litestar_queues.models',\n"
-        "):\n"
-        "    sys.modules[mod] = None\n"
-        "shm_mod = importlib.import_module('vertebra.extensions.litestar.queues.shm_backend')\n"
-        "cfg = shm_mod.SharedQueueBackendConfig(segment_name='isolated_ring')\n"
-        "assert cfg.segment_name == 'isolated_ring'\n"
-        "assert 'vertebra.extensions.litestar.queues.backend' not in sys.modules\n"
-        "try:\n"
-        "    getattr(shm_mod, 'SharedQueueBackend')\n"
-        "except MissingDependencyError as exc:\n"
-        "    assert exc.install_package == 'litestar-queues'\n"
-        "else:\n"
-        "    raise AssertionError('Expected MissingDependencyError when accessing SharedQueueBackend')\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
 @task("vertebra_test_di_exclusion_unique", unique_by="arguments")

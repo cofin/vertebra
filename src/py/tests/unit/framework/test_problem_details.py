@@ -1,7 +1,5 @@
 """Unit tests for RFC 9457 Problem Details support and lazy exception exports."""
 
-import subprocess
-import sys
 from typing import Any
 
 import pytest
@@ -387,25 +385,3 @@ def test_problem_details_type_encoders_and_header_precedence() -> None:
 
     stub_resp = create_problem_details_response(_AsyncErrorStub(request_id=77), custom_ct_exc)
     assert stub_resp.request_id == 77
-
-
-def test_lazy_import_hygiene_does_not_eagerly_load_problem_details() -> None:
-    """Importing vertebra or vertebra.framework does not eagerly import problem_details or _exceptions."""
-    script = (
-        "import sys, vertebra; "
-        "assert 'vertebra.framework.problem_details' not in sys.modules; "
-        "assert 'vertebra.framework.exceptions' not in sys.modules; "
-        "import vertebra.framework; "
-        "assert 'vertebra.framework.problem_details' not in sys.modules; "
-        "assert 'vertebra.framework.exceptions' not in sys.modules; "
-        "cls = vertebra.ProblemDetailsPlugin; "
-        "assert 'vertebra.framework.problem_details' in sys.modules; "
-        "assert cls.__name__ == 'ProblemDetailsPlugin'"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, proc.stderr

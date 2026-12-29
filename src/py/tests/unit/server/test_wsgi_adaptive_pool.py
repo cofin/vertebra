@@ -38,7 +38,7 @@ def _make_requests(count: int, *, prefix: str = "/work") -> list[Request]:
 def test_auto_mode_blocking_io_runs_concurrently_under_wall_clock_ceiling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify 16 x 30 ms blocking WSGI requests complete in parallel under 150 ms."""
+    """Verify 16 blocking WSGI requests synchronize simultaneously on a barrier under 150 ms."""
     monkeypatch.setenv("VERTEBRA_WSGI_MODE", "auto")
     monkeypatch.setenv("VERTEBRA_WSGI_THREADS", "16")
     monkeypatch.setenv("VERTEBRA_WSGI_STALL_US", "250")
@@ -47,10 +47,11 @@ def test_auto_mode_blocking_io_runs_concurrently_under_wall_clock_ceiling(
     lock = threading.Lock()
     all_done = threading.Event()
     total = 16
+    barrier = threading.Barrier(total, timeout=1.5)
 
     def blocking_app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
         path_info = str(environ["PATH_INFO"])
-        time.sleep(0.03)
+        barrier.wait()
         start_response("200 OK", [("Content-Type", "text/plain")])
         with lock:
             completed_paths.append(path_info)
@@ -268,11 +269,12 @@ def test_shutdown_wsgi_executor_drains_inflight_without_gil_deadlock_and_reiniti
     completed = 0
     lock = threading.Lock()
     total = 8
+    barrier = threading.Barrier(total, timeout=1.5)
 
     def blocking_app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
         nonlocal completed
         del environ
-        time.sleep(0.025)
+        barrier.wait()
         start_response("200 OK", [])
         with lock:
             completed += 1

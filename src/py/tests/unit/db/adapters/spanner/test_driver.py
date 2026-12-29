@@ -1,8 +1,7 @@
 """Unit tests for Google Cloud Spanner sync and async drivers, Arrow scans, embedders, and DataFusion."""
 
-import contextlib
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import Any, Literal
 
 import pyarrow as pa
@@ -806,53 +805,6 @@ async def test_spanner_load_from_arrow_routes_c_data_interface_and_wire_commit(s
             wire_driver.close()
 
 
-@contextlib.contextmanager
-def _lazy_wire_server() -> Iterator[tuple[str, str, Any, dict[str, list[Any]]]]:
-    """Wrap the in-process Spanner wire server to record Begin/Rollback and emit streaming inline tx metadata."""
-    with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
-        tracked: dict[str, list[Any]] = {
-            "begin_requests": [],
-            "rollback_requests": [],
-        }
-        orig_begin = handler._begin_transaction
-        orig_rollback = handler._rollback
-        orig_streaming = handler._execute_streaming_sql
-
-        def _wrapped_begin(request_bytes: bytes, context: Any) -> bytes:
-            req = handler._spanner_pb.BeginTransactionRequest.deserialize(request_bytes)
-            with handler.lock:
-                tracked["begin_requests"].append(req)
-            return bytes(orig_begin(request_bytes, context))
-
-        def _wrapped_rollback(request_bytes: bytes, context: Any) -> bytes:
-            req = handler._spanner_pb.RollbackRequest.deserialize(request_bytes)
-            with handler.lock:
-                tracked["rollback_requests"].append(req)
-            return bytes(orig_rollback(request_bytes, context))
-
-        def _wrapped_streaming(request_bytes: bytes, context: Any) -> Any:
-            pb = handler._spanner_pb
-            req = pb.ExecuteSqlRequest.deserialize(request_bytes)
-            selector = req.transaction._pb.WhichOneof("selector")
-            if selector != "begin":
-                yield from orig_streaming(request_bytes, context)
-                return
-            meta, values, row_count_exact = handler._handle_sql_common(req, context)
-            if meta is None:
-                meta = pb.ResultSetMetadata(transaction=pb.Transaction(id=b"tx-stream-1"))
-            else:
-                meta.transaction = pb.Transaction(id=b"tx-stream-1")
-            stats = pb.ResultSetStats(row_count_exact=row_count_exact) if row_count_exact is not None else None
-            chunk = pb.PartialResultSet(metadata=meta, stats=stats)
-            chunk._pb.values.extend(values)
-            yield bytes(pb.PartialResultSet.serialize(chunk))
-
-        handler._begin_transaction = _wrapped_begin
-        handler._rollback = _wrapped_rollback
-        handler._execute_streaming_sql = _wrapped_streaming
-        yield endpoint, admin_endpoint, handler, tracked
-
-
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("outcome", ["commit", "rollback"])
 async def test_spanner_driver_cursor_lazy_begin_lifecycle(
@@ -861,7 +813,7 @@ async def test_spanner_driver_cursor_lazy_begin_lifecycle(
 ) -> None:
     """Verify driver.cursor(lazy_begin=True) avoids BeginTransaction, sends inline begin, and commits or rolls back."""
     driver_cls: Any = {"sync": SyncSpannerDriver, "async": AsyncSpannerDriver}[mode]
-    with _lazy_wire_server() as (endpoint, admin_endpoint, handler, tracked):
+    with _in_process_spanner_wire_server(track_lazy=True) as (endpoint, admin_endpoint, handler, tracked):
         cfg = SpannerConfig(
             project_id="p",
             instance_id="i",
@@ -948,7 +900,7 @@ async def test_spanner_driver_cursor_lazy_begin_rejects_non_strong_staleness(
 ) -> None:
     """Verify driver.cursor(lazy_begin=True) rejects non-strong staleness bounds."""
     driver_cls: Any = {"sync": SyncSpannerDriver, "async": AsyncSpannerDriver}[mode]
-    with _lazy_wire_server() as (endpoint, admin_endpoint, handler, _tracked):
+    with _in_process_spanner_wire_server(track_lazy=True) as (endpoint, admin_endpoint, handler, _tracked):
         cfg = SpannerConfig(
             project_id="p",
             instance_id="i",

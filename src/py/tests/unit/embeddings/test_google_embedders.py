@@ -1251,7 +1251,11 @@ async def test_remote_embedder_default_http_transport_handles_http_401_and_retri
             )
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     thread.start()
     try:
         cache: Any = _LoopbackIdCache()
@@ -1446,7 +1450,11 @@ async def test_remote_embedder_reuses_pooled_async_http_client_and_closes() -> N
             _ = (format, args)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     thread.start()
     remote = RemoteEmbedder(endpoint=f"http://127.0.0.1:{server.server_port}", dimensions=4)
     try:

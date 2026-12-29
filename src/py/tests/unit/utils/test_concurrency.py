@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from tests.async_helpers import wait_all_tasks_blocked
+from tests.async_helpers import sleep_forever, wait_all_tasks_blocked
 from vertebra.utils.concurrency import (
     AsyncLoopShardedResource,
     BrokenResourceError,
@@ -317,7 +317,7 @@ def test_cancel_scope_edge_cases(backend: LoopBackend) -> None:
         pre = CancelScope()
         pre.cancel()
         async with pre:
-            await asyncio.sleep(10)
+            await sleep_forever()
         assert pre.cancelled_caught is True
 
         no_await = CancelScope()
@@ -334,7 +334,7 @@ def test_cancel_scope_edge_cases(backend: LoopBackend) -> None:
             async with CancelScope() as scope:
                 holder.append(scope)
                 ready.set()
-                await asyncio.sleep(10)
+                await sleep_forever()
             await checkpoint()
             return scope.cancelled_caught
 
@@ -350,7 +350,7 @@ def test_cancel_scope_edge_cases(backend: LoopBackend) -> None:
             async with CancelScope() as inner:
                 outer_holder.append(inner)
                 outer_ready.set()
-                await asyncio.sleep(10)
+                await sleep_forever()
 
         outer_task = asyncio.create_task(_outer_cancel_target())
         await outer_ready.wait()
@@ -375,7 +375,7 @@ def test_shield_cleanup_completes_sequential_steps_under_cancellation(backend: L
         async def _worker() -> None:
             try:
                 started.set()
-                await asyncio.sleep(10)
+                await sleep_forever()
             finally:
 
                 async def _rollback() -> None:
@@ -433,7 +433,7 @@ def test_task_group_cancel_and_exception_group(backend: LoopBackend) -> None:
         async def _background() -> None:
             nonlocal cleaned
             try:
-                await asyncio.sleep(10)
+                await sleep_forever()
             finally:
                 cleaned = True
 
@@ -452,7 +452,7 @@ def test_task_group_cancel_and_exception_group(backend: LoopBackend) -> None:
         with pytest.raises(ExceptionGroup) as exc_info:
             async with TaskGroup() as failing_tg:
                 failing_tg.start_soon(_boom)
-                await asyncio.sleep(10)
+                await sleep_forever()
         assert any(isinstance(err, ValueError) for err in exc_info.value.exceptions)
 
         spawned_results: list[str] = []
@@ -528,10 +528,10 @@ def test_fail_after_move_on_after_and_run_sync_no_abandon() -> None:
     async def _run() -> None:
         with pytest.raises(TimeoutError):
             async with fail_after(0.01):
-                await asyncio.sleep(1.0)
+                await sleep_forever()
 
         async with move_on_after(0.01) as scope:
-            await asyncio.sleep(1.0)
+            await sleep_forever()
         assert scope.cancelled_caught is True
 
         limiter = CapacityLimiter(1)
@@ -617,7 +617,7 @@ def test_task_group_outer_cancel_during_aexit_and_eager_child_failure(backend: L
 
         async def _slow_cleanup_child() -> None:
             try:
-                await asyncio.sleep(10)
+                await sleep_forever()
             except asyncio.CancelledError:
                 cleanup_started.set()
                 await release_cleanup.wait()
@@ -627,7 +627,7 @@ def test_task_group_outer_cancel_during_aexit_and_eager_child_failure(backend: L
             async with TaskGroup() as tg:
                 tg.start_soon(_slow_cleanup_child)
                 tg.start_soon(_sibling_cancels_group, tg)
-                await asyncio.sleep(10)
+                await sleep_forever()
 
         outer_task = asyncio.create_task(_host_cancelled_during_exit())
         await cleanup_started.wait()
@@ -652,7 +652,7 @@ def test_task_group_outer_cancel_during_aexit_and_eager_child_failure(backend: L
                 eager_tg.start_soon(_fail_immediately)
                 skipped = eager_tg.start_soon(_should_not_execute_eagerly)
                 assert skipped.cancelled()
-                await asyncio.sleep(10)
+                await sleep_forever()
         assert not eager_ran_after_abort
         assert [type(e) for e in exc_info.value.exceptions] == [ValueError]
 
@@ -689,7 +689,7 @@ def test_shield_cleanup_timeout_same_tick_and_task_id_isolation(backend: LoopBac
             await shield_cleanup(checkpoint(), timeout=math.nan)
 
         with pytest.raises(TimeoutError):
-            await shield_cleanup(asyncio.sleep(10), timeout=0.01)
+            await shield_cleanup(sleep_forever(), timeout=0.01)
 
         ready = asyncio.Event()
         release = asyncio.Event()
@@ -807,7 +807,7 @@ def test_cancel_scope_deadline_cross_thread_and_swallowed_cancel(backend: LoopBa
     async def _run() -> None:
         loop = asyncio.get_running_loop()
         async with CancelScope(deadline=loop.time() + 0.01) as timed:
-            await asyncio.sleep(10)
+            await sleep_forever()
         assert timed.cancelled_caught is True
 
         async with CancelScope(deadline=loop.time() + 60.0) as early:
@@ -815,7 +815,7 @@ def test_cancel_scope_deadline_cross_thread_and_swallowed_cancel(backend: LoopBa
             assert original_handle is not None
             early.cancel()
             assert original_handle.cancelled()
-            await asyncio.sleep(10)
+            await sleep_forever()
         assert early.cancelled_caught is True
 
         ready = asyncio.Event()
@@ -825,7 +825,7 @@ def test_cancel_scope_deadline_cross_thread_and_swallowed_cancel(backend: LoopBa
             async with CancelScope() as scope:
                 holder.append(scope)
                 ready.set()
-                await asyncio.sleep(10)
+                await sleep_forever()
             return scope.cancelled_caught
 
         target = asyncio.create_task(_cross_thread_target())
@@ -841,7 +841,7 @@ def test_cancel_scope_deadline_cross_thread_and_swallowed_cancel(backend: LoopBa
         async with CancelScope() as swallowed:
             swallowed.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.sleep(10)
+                await sleep_forever()
         assert current.cancelling() == base_cancelling
 
     run_async(_run(), backend=backend)

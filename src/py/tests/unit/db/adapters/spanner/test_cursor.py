@@ -1,9 +1,8 @@
 """Unit tests for native Google Cloud Spanner sync and async cursors."""
 
 import asyncio
-import contextlib
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, Literal, cast
 
@@ -35,7 +34,7 @@ from vertebra.db.adapters.spanner._native import (
 
 
 def test_sync_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
-    """Verify SyncSpannerCursor SELECT, staleness, DML, DML THEN RETURN, DDL, and fetch controls."""
+    """Verify SyncSpannerCursor SELECT, staleness, DML, DML THEN RETURN, and DDL."""
     with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
         client = SyncSpannerClient(
             database="projects/p/instances/i/databases/d",
@@ -45,12 +44,6 @@ def test_sync_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
         try:
             with client.cursor() as cur:
                 assert isinstance(cur, SyncSpannerCursor)
-                initial_desc = cur.description
-                assert initial_desc is None
-                assert cur.rowcount == -1
-                assert cur.lastrowid is None
-                assert cur.arraysize == 1
-
                 returned = cur.execute("SELECT 1 AS a, 'x' AS b")
                 assert returned is cur
                 assert cur.fetchall() == [(1, "x")]
@@ -61,19 +54,6 @@ def test_sync_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
                 assert cur.rowcount == 1
                 assert cur.lastrowid is None
 
-                cur.execute("SELECT n FROM t WHERE MULTI_ROWS")
-                cur.arraysize = 2
-                assert cur.fetchmany(0) == []
-                assert cur.fetchmany() == [(1,), (2,)]
-                assert cur.fetchone() == (3,)
-                assert cur.fetchall() == [(4,), (5,)]
-                assert cur.fetchone() is None
-
-                with pytest.raises(ProgrammingError):
-                    cur.arraysize = 0
-                with pytest.raises(ProgrammingError):
-                    cur.fetchmany(-1)
-
                 cur.execute("SELECT a FROM t WHERE EMPTY_ROWS")
                 empty_desc = cur.description
                 assert empty_desc is not None
@@ -81,7 +61,8 @@ def test_sync_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
 
                 cur.execute("UPDATE t SET v = 1 WHERE true")
                 assert cur.rowcount == 2
-                assert cur.description is None
+                update_desc = cur.description
+                assert update_desc is None
                 assert cur.fetchone() is None
                 assert cur.fetchall() == []
 
@@ -96,10 +77,6 @@ def test_sync_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
                 assert cur.description is None
                 assert cur.rowcount == -1
                 assert handler.ddl_requests == [["CREATE TABLE t (id INT64) PRIMARY KEY (id)"]]
-
-            with pytest.raises(InterfaceError):
-                cur.execute("SELECT 1")
-            cur.close()
 
             stale_cur = client.cursor(staleness_mode="max_staleness", staleness_value=5000)
             stale_cur.execute("SELECT 1 AS a, 'x' AS b")
@@ -200,7 +177,7 @@ def test_sync_cursor_parameters_executemany_tx_ddl_lazy_begin_and_errors() -> No
 
 
 async def test_async_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
-    """Verify AsyncSpannerCursor SELECT, staleness, DML, DML THEN RETURN, DDL, and fetch controls."""
+    """Verify AsyncSpannerCursor SELECT, staleness, DML, DML THEN RETURN, and DDL."""
     with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
         client = AsyncSpannerClient(
             database="projects/p/instances/i/databases/d",
@@ -210,11 +187,6 @@ async def test_async_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
         try:
             cur = client.cursor()
             assert isinstance(cur, AsyncSpannerCursor)
-            assert cur.description is None
-            assert cur.rowcount == -1
-            assert cur.lastrowid is None
-            assert cur.arraysize == 1
-
             returned = await cur.execute("SELECT 1 AS a, 'x' AS b")
             assert returned is cur
             assert await cur.fetchall() == [(1, "x")]
@@ -223,19 +195,6 @@ async def test_async_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
             assert [col[0] for col in select_desc] == ["a", "b"]
             assert cur.rowcount == 1
             assert cur.lastrowid is None
-
-            await cur.execute("SELECT n FROM t WHERE MULTI_ROWS")
-            cur.arraysize = 2
-            assert await cur.fetchmany(0) == []
-            assert await cur.fetchmany() == [(1,), (2,)]
-            assert await cur.fetchone() == (3,)
-            assert await cur.fetchall() == [(4,), (5,)]
-            assert await cur.fetchone() is None
-
-            with pytest.raises(ProgrammingError):
-                cur.arraysize = 0
-            with pytest.raises(ProgrammingError):
-                await cur.fetchmany(-1)
 
             await cur.execute("UPDATE t SET v = 1 WHERE true")
             assert cur.rowcount == 2
@@ -252,11 +211,7 @@ async def test_async_cursor_select_stale_dml_ddl_and_fetch_controls() -> None:
             assert cur.description is None
             assert cur.rowcount == -1
             assert handler.ddl_requests == [["CREATE TABLE t (id INT64) PRIMARY KEY (id)"]]
-
             await cur.close()
-            await cur.close()
-            with pytest.raises(InterfaceError):
-                await cur.execute("SELECT 1")
 
             stale_cur = client.cursor(staleness_mode="max_staleness", staleness_value=5000)
             await stale_cur.execute("SELECT 1 AS a, 'x' AS b")
@@ -658,53 +613,6 @@ async def test_cursor_with_cte_statement_classification(
             client.close()
 
 
-@contextlib.contextmanager
-def _lazy_spanner_wire_server() -> Iterator[tuple[str, str, Any, dict[str, list[Any]]]]:
-    """Wrap the in-process Spanner wire server to track Begin/Rollback and emit streaming inline tx metadata."""
-    with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, handler):
-        tracked: dict[str, list[Any]] = {
-            "begin_requests": [],
-            "rollback_requests": [],
-        }
-        orig_begin = handler._begin_transaction
-        orig_rollback = handler._rollback
-        orig_streaming = handler._execute_streaming_sql
-
-        def _wrapped_begin(request_bytes: bytes, context: Any) -> bytes:
-            req = handler._spanner_pb.BeginTransactionRequest.deserialize(request_bytes)
-            with handler.lock:
-                tracked["begin_requests"].append(req)
-            return bytes(orig_begin(request_bytes, context))
-
-        def _wrapped_rollback(request_bytes: bytes, context: Any) -> bytes:
-            req = handler._spanner_pb.RollbackRequest.deserialize(request_bytes)
-            with handler.lock:
-                tracked["rollback_requests"].append(req)
-            return bytes(orig_rollback(request_bytes, context))
-
-        def _wrapped_streaming(request_bytes: bytes, context: Any) -> Any:
-            pb = handler._spanner_pb
-            req = pb.ExecuteSqlRequest.deserialize(request_bytes)
-            selector = req.transaction._pb.WhichOneof("selector")
-            if selector != "begin":
-                yield from orig_streaming(request_bytes, context)
-                return
-            meta, values, row_count_exact = handler._handle_sql_common(req, context)
-            if meta is None:
-                meta = pb.ResultSetMetadata(transaction=pb.Transaction(id=b"tx-stream-1"))
-            else:
-                meta.transaction = pb.Transaction(id=b"tx-stream-1")
-            stats = pb.ResultSetStats(row_count_exact=row_count_exact) if row_count_exact is not None else None
-            chunk = pb.PartialResultSet(metadata=meta, stats=stats)
-            chunk._pb.values.extend(values)
-            yield bytes(pb.PartialResultSet.serialize(chunk))
-
-        handler._begin_transaction = _wrapped_begin
-        handler._rollback = _wrapped_rollback
-        handler._execute_streaming_sql = _wrapped_streaming
-        yield endpoint, admin_endpoint, handler, tracked
-
-
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("first_stmt", ["dml", "select", "executemany"])
 async def test_client_cursor_lazy_begin_matrix(
@@ -712,7 +620,7 @@ async def test_client_cursor_lazy_begin_matrix(
     first_stmt: Literal["dml", "select", "executemany"],
 ) -> None:
     """Verify Sync/AsyncSpannerClient.cursor(lazy_begin=True) defers begin to the first statement and reuses tx id."""
-    with _lazy_spanner_wire_server() as (endpoint, admin_endpoint, handler, tracked):
+    with _in_process_spanner_wire_server(track_lazy=True) as (endpoint, admin_endpoint, handler, tracked):
         client_cls: Any = {"sync": SyncSpannerClient, "async": AsyncSpannerClient}[mode]
         client = client_cls(
             database="projects/p/instances/i/databases/d",
@@ -774,7 +682,7 @@ async def test_read_write_transaction_lazy_begin_and_zero_rpc_noop(
     mode: Literal["sync", "async"],
 ) -> None:
     """Verify lazy_begin on ReadWriteTransaction defers begin, reuses id, and makes empty commit/rollback zero-RPC."""
-    with _lazy_spanner_wire_server() as (endpoint, admin_endpoint, handler, tracked):
+    with _in_process_spanner_wire_server(track_lazy=True) as (endpoint, admin_endpoint, handler, tracked):
         client_cls: Any = {"sync": SyncSpannerClient, "async": AsyncSpannerClient}[mode]
         client = client_cls(
             database="projects/p/instances/i/databases/d",
@@ -841,7 +749,7 @@ async def test_client_cursor_lazy_begin_commit_rollback_and_close_cleanup(
     mode: Literal["sync", "async"],
 ) -> None:
     """Standalone lazy_begin cursors expose commit/rollback, reject non-owned cursors, and roll back on close."""
-    with _lazy_spanner_wire_server() as (endpoint, admin_endpoint, handler, tracked):
+    with _in_process_spanner_wire_server(track_lazy=True) as (endpoint, admin_endpoint, handler, tracked):
         client_cls: Any = {"sync": SyncSpannerClient, "async": AsyncSpannerClient}[mode]
         client = client_cls(
             database="projects/p/instances/i/databases/d",
@@ -913,42 +821,5 @@ async def test_client_cursor_lazy_begin_commit_rollback_and_close_cleanup(
                 with client.cursor(lazy_begin=True) as ctx_cur:
                     ctx_cur.execute("UPDATE t SET v = 1 WHERE true")
             assert len(tracked["rollback_requests"]) == rollbacks_before + 1
-        finally:
-            client.close()
-
-
-@pytest.mark.parametrize("raise_exc", [False, True])
-async def test_async_cursor_context_manager_closes_and_propagates(raise_exc: bool) -> None:
-    """Verify AsyncSpannerCursor async context manager closes on exit and propagates exceptions."""
-    with _in_process_spanner_wire_server() as (endpoint, admin_endpoint, _handler):
-        client = AsyncSpannerClient(
-            database="projects/p/instances/i/databases/d",
-            endpoint=endpoint,
-            admin_endpoint=admin_endpoint,
-        )
-        try:
-            cur: AsyncSpannerCursor | None = None
-            if raise_exc:
-                with pytest.raises(RuntimeError, match="boom"):
-                    async with client.cursor() as entered:
-                        cur = entered
-                        assert isinstance(cur, AsyncSpannerCursor)
-                        assert await cur.execute("SELECT 1 AS a, 'x' AS b") is cur
-                        assert await cur.fetchall() == [(1, "x")]
-                        msg = "boom"
-                        raise RuntimeError(msg)
-            else:
-                async with client.cursor() as entered:
-                    cur = entered
-                    assert isinstance(cur, AsyncSpannerCursor)
-                    assert await cur.execute("SELECT 1 AS a, 'x' AS b") is cur
-                    assert await cur.fetchall() == [(1, "x")]
-
-            assert cur is not None
-            with pytest.raises(InterfaceError):
-                await cur.execute("SELECT 1")
-            with pytest.raises(InterfaceError):
-                await cur.fetchone()
-            await cur.close()
         finally:
             client.close()

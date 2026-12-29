@@ -945,3 +945,76 @@ def test_sqlspec_resolve_share_pool_memory_defaults() -> None:
     assert _AdapterLifecycleMixin._resolve_share_pool(None, {"database": ":memory:", "share_pool": True}) is True
     assert _AdapterLifecycleMixin._resolve_share_pool(None, {"database": "/tmp/app.db"}) is True
     assert _AdapterLifecycleMixin._resolve_share_pool(False, {"database": "/tmp/app.db"}) is False
+
+
+@pytest.mark.parametrize(
+    ("engine", "symbol_name", "target_module", "expected_module"),
+    [
+        ("mssql", "SyncMSSQLDriver", "vertebra.db.adapters.mssql", "vertebra.db.adapters.mssql.driver"),
+        ("mssql", "AsyncMSSQLDriver", "vertebra.db.adapters.mssql", "vertebra.db.adapters.mssql.driver"),
+        ("mssql", "SyncMSSQLPipeline", "vertebra.db.adapters.mssql", "vertebra.db.adapters.mssql.driver"),
+        ("mssql", "AsyncMSSQLPipeline", "vertebra.db.adapters.mssql", "vertebra.db.adapters.mssql.driver"),
+        ("duckdb", "SyncDuckDBDriver", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.driver"),
+        ("duckdb", "AsyncDuckDBDriver", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.driver"),
+        ("duckdb", "SyncDuckDBPipeline", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.driver"),
+        ("duckdb", "AsyncDuckDBPipeline", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.driver"),
+        ("oracle", "SyncOracleDriver", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.driver"),
+        ("oracle", "AsyncOracleDriver", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.driver"),
+        ("oracle", "SyncOraclePipeline", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.pipeline"),
+        ("oracle", "SyncOraclePipeline", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.pipeline"),
+        ("oracle", "AsyncOraclePipeline", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.pipeline"),
+        ("oracle", "AsyncOraclePipeline", "vertebra.db.adapters.oracle.driver", "vertebra.db.adapters.oracle.pipeline"),
+        ("oracle", "SyncOraclePool", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.driver"),
+        ("oracle", "AsyncOraclePool", "vertebra.db.adapters.oracle", "vertebra.db.adapters.oracle.driver"),
+        ("bigquery", "SyncBigQueryDriver", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.driver"),
+        ("bigquery", "AsyncBigQueryDriver", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.driver"),
+        ("bigquery", "BigQueryCore", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.core"),
+        ("bigquery", "ObjectRef", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.object_tables"),
+        (
+            "bigquery",
+            "ObjectTableConfig",
+            "vertebra.db.adapters.bigquery",
+            "vertebra.db.adapters.bigquery.object_tables",
+        ),
+        ("spanner", "SyncSpannerDriver", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.driver"),
+        ("spanner", "AsyncSpannerDriver", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.driver"),
+        ("spanner", "Mutation", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.mutations"),
+        ("spanner", "MutationGroup", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.mutations"),
+        ("spanner", "StalenessBound", "vertebra.db.adapters.spanner", "vertebra.db.adapters.spanner.mutations"),
+        (
+            "spanner",
+            "SyncSpannerSnapshot",
+            "vertebra.db.adapters.spanner",
+            "vertebra.db.adapters.spanner.transactions",
+        ),
+        (
+            "spanner",
+            "AsyncSpannerSnapshot",
+            "vertebra.db.adapters.spanner",
+            "vertebra.db.adapters.spanner.transactions",
+        ),
+        (
+            "spanner",
+            "SyncSpannerTransaction",
+            "vertebra.db.adapters.spanner",
+            "vertebra.db.adapters.spanner.transactions",
+        ),
+        (
+            "spanner",
+            "AsyncSpannerTransaction",
+            "vertebra.db.adapters.spanner",
+            "vertebra.db.adapters.spanner.transactions",
+        ),
+    ],
+)
+def test_adapter_export_resolution_identity(
+    engine: str,
+    symbol_name: str,
+    target_module: str,
+    expected_module: str,
+) -> None:
+    """Adapter package and re-export modules resolve identically to each symbol's owning submodule."""
+    assert engine in expected_module
+    mod = importlib.import_module(target_module)
+    exp_mod = importlib.import_module(expected_module)
+    assert getattr(mod, symbol_name) is getattr(exp_mod, symbol_name)

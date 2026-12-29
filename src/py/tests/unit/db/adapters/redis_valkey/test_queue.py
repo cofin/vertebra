@@ -8,8 +8,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
-import vertebra.db.driver.resp_queue as resp_scripts_mod
-import vertebra.db.driver.resp_queue as resp_store_mod
+import vertebra.db.driver.resp_queue as resp_queue_store_mod
 import vertebra.framework.queues.backends.resp as resp_queue_mod
 from tests._support import settle
 from vertebra.db.adapters.valkey import (
@@ -106,7 +105,7 @@ class _ValkeyInMemoryRESPDriver:
         args: Sequence[Any] = (),
     ) -> Any:
         """Execute a simulated Lua queue-store script atomically."""
-        if script is resp_scripts_mod._STORE_ENQUEUE_LUA:
+        if script is resp_queue_store_mod._STORE_ENQUEUE_LUA:
             jobs_key, order_key, _seq_key, sched_key, exp_key, by_key_hash, ready_key = keys
             jid, queue, record_json, now_ms_s, sched_s, prio_s, exp_s, idem_key = (str(a) for a in args)
             self.seq += 1
@@ -125,7 +124,7 @@ class _ValkeyInMemoryRESPDriver:
                 self.hashes[by_key_hash][f"q:{queue}:{idem_key}"] = jid
             return jid
 
-        if script is resp_scripts_mod._STORE_CLAIM_LUA:
+        if script is resp_queue_store_mod._STORE_CLAIM_LUA:
             jobs_key, claimed_key, *ready_keys = keys
             limit, worker_id, lease_until_s, now_ms_val = (
                 int(args[0]),
@@ -156,7 +155,7 @@ class _ValkeyInMemoryRESPDriver:
                         claimed.append(encoded)
             return claimed
 
-        if script is resp_scripts_mod._STORE_ACK_LUA:
+        if script is resp_queue_store_mod._STORE_ACK_LUA:
             jobs_key, claimed_key, terminal_key, exp_key = keys
             jid, attempt, now_ms = str(args[0]), int(args[1]), int(args[2])
             raw = self.hashes[jobs_key].get(jid)
@@ -179,7 +178,7 @@ class _ValkeyInMemoryRESPDriver:
             self.zsets[terminal_key][jid] = float(comp_ms)
             return 1
 
-        if script is resp_scripts_mod._STORE_NACK_LUA:
+        if script is resp_queue_store_mod._STORE_NACK_LUA:
             jobs_key, claimed_key, sched_key, terminal_key, exp_key = keys
             jid, attempt, error_msg, delay_ms_s, now_ms, tag = (
                 str(args[0]),
@@ -223,7 +222,7 @@ class _ValkeyInMemoryRESPDriver:
             self.hashes[jobs_key][jid] = encode_json(data)
             return 1
 
-        if script is resp_scripts_mod._STORE_CLEANUP_TERMINAL_LUA:
+        if script is resp_queue_store_mod._STORE_CLEANUP_TERMINAL_LUA:
             jobs_key, order_key, terminal_key, exp_key, claimed_key, by_key_hash = keys
             before_ms, limit = int(args[0]), int(args[1])
             eligible = [
@@ -246,7 +245,7 @@ class _ValkeyInMemoryRESPDriver:
                 self.zsets[claimed_key].pop(jid, None)
             return len(eligible)
 
-        if script is resp_scripts_mod._STORE_RESERVE_IDENTITY_LUA:
+        if script is resp_queue_store_mod._STORE_RESERVE_IDENTITY_LUA:
             res_key = keys[0]
             key_name, jid, task_name, now_ms, ttl_ms = (
                 str(args[0]),
@@ -277,7 +276,7 @@ class _ValkeyInMemoryRESPDriver:
                 self.kv[res_key] = (payload, None)
             return None
 
-        if script is resp_scripts_mod._STORE_RESET_IDENTITY_LUA:
+        if script is resp_queue_store_mod._STORE_RESET_IDENTITY_LUA:
             res_key = keys[0]
             expected_job_id = str(args[0])
             existing = self._get_kv(res_key)
@@ -290,7 +289,7 @@ class _ValkeyInMemoryRESPDriver:
             self.kv.pop(res_key, None)
             return 1
 
-        if script is resp_scripts_mod._STORE_EXPIRE_OVERDUE_LUA:
+        if script is resp_queue_store_mod._STORE_EXPIRE_OVERDUE_LUA:
             jobs_key, exp_key, sched_key, terminal_key = keys
             now_ms, limit, tag = int(args[0]), int(args[1]), str(args[2])
             eligible = [
@@ -323,7 +322,7 @@ class _ValkeyInMemoryRESPDriver:
                     expired += 1
             return expired
 
-        if script is resp_scripts_mod._STORE_REPLACE_PAYLOAD_LUA:
+        if script is resp_queue_store_mod._STORE_REPLACE_PAYLOAD_LUA:
             jobs_key = keys[0]
             jid, attempt, expected_b64, payload_b64, now_ms = (
                 str(args[0]),
@@ -349,7 +348,7 @@ class _ValkeyInMemoryRESPDriver:
             self.hashes[jobs_key][jid] = encode_json(data)
             return 1
 
-        if script is resp_scripts_mod._STORE_GET_STATISTICS_LUA:
+        if script is resp_queue_store_mod._STORE_GET_STATISTICS_LUA:
             jobs_key = keys[0]
             queue_filter, now_ms = str(args[0]), int(args[1])
             ready_cnt = scheduled_cnt = claimed_cnt = completed_cnt = 0
@@ -389,7 +388,7 @@ class _ValkeyInMemoryRESPDriver:
                 total_cnt,
             ]
 
-        if script is resp_scripts_mod._STORE_ASSIGN_WORKER_LUA:
+        if script is resp_queue_store_mod._STORE_ASSIGN_WORKER_LUA:
             jobs_key = keys[0]
             jid, worker_id, attempt, now_ms = str(args[0]), str(args[1]), int(args[2]), int(args[3])
             raw = self.hashes[jobs_key].get(jid)
@@ -403,7 +402,7 @@ class _ValkeyInMemoryRESPDriver:
             self.hashes[jobs_key][jid] = encode_json(data)
             return 1
 
-        if script is resp_scripts_mod._STORE_TOUCH_HEARTBEATS_LUA:
+        if script is resp_queue_store_mod._STORE_TOUCH_HEARTBEATS_LUA:
             jobs_key = keys[0]
             hb_ms, now_ms = int(args[0]), int(args[1])
             touched = 0
@@ -419,7 +418,7 @@ class _ValkeyInMemoryRESPDriver:
                     touched += 1
             return touched
 
-        if script is resp_scripts_mod._STORE_NULL_HEARTBEATS_LUA:
+        if script is resp_queue_store_mod._STORE_NULL_HEARTBEATS_LUA:
             jobs_key = keys[0]
             now_ms = int(args[0])
             cleared = 0
@@ -435,7 +434,7 @@ class _ValkeyInMemoryRESPDriver:
                     cleared += 1
             return cleared
 
-        if script is resp_scripts_mod._STORE_INTERRUPT_TASK_LUA:
+        if script is resp_queue_store_mod._STORE_INTERRUPT_TASK_LUA:
             jobs_key, claimed_key, sched_key, terminal_key, exp_key = keys
             jid, has_err, err_msg, now_ms, tag = (
                 str(args[0]),
@@ -466,7 +465,7 @@ class _ValkeyInMemoryRESPDriver:
             self.zsets[terminal_key][jid] = float(comp_ms)
             return 1
 
-        if script is resp_scripts_mod._STORE_CANCEL_CLAIMED_LUA:
+        if script is resp_queue_store_mod._STORE_CANCEL_CLAIMED_LUA:
             jobs_key, claimed_key, terminal_key, exp_key = keys
             jid, attempt, has_err, err_msg, now_ms = (
                 str(args[0]),
@@ -499,7 +498,7 @@ class _ValkeyInMemoryRESPDriver:
             self.zsets[terminal_key][jid] = float(comp_ms)
             return 1
 
-        if script is resp_scripts_mod._STORE_ACQUIRE_LEASE_LUA:
+        if script is resp_queue_store_mod._STORE_ACQUIRE_LEASE_LUA:
             lease_key = keys[0]
             owner_id, ttl_ms = str(args[0]), int(args[1])
             cur = self._get_kv(lease_key)
@@ -508,7 +507,7 @@ class _ValkeyInMemoryRESPDriver:
                 return 1
             return 0
 
-        if script is resp_scripts_mod._STORE_RELEASE_LEASE_LUA:
+        if script is resp_queue_store_mod._STORE_RELEASE_LEASE_LUA:
             lease_key = keys[0]
             owner_id = str(args[0])
             if self._get_kv(lease_key) == owner_id:
@@ -516,7 +515,7 @@ class _ValkeyInMemoryRESPDriver:
                 return 1
             return 0
 
-        if script is resp_scripts_mod._STORE_RELEASE_LUA:
+        if script is resp_queue_store_mod._STORE_RELEASE_LUA:
             jobs_key, claimed_key, sched_key = keys
             jid, attempt, delay_ms_s, now_ms, tag = (
                 str(args[0]),
@@ -553,7 +552,7 @@ class _ValkeyInMemoryRESPDriver:
             self.hashes[jobs_key][jid] = encode_json(data)
             return 1
 
-        if script is resp_scripts_mod._STORE_HEARTBEAT_LUA:
+        if script is resp_queue_store_mod._STORE_HEARTBEAT_LUA:
             jobs_key, claimed_key = keys
             worker_id, lease_until_ms, now_ms = str(args[0]), int(args[1]), int(args[2])
             touched = 0
@@ -570,7 +569,7 @@ class _ValkeyInMemoryRESPDriver:
                     touched += 1
             return touched
 
-        if script is resp_scripts_mod._STORE_REQUEST_CANCEL_LUA:
+        if script is resp_queue_store_mod._STORE_REQUEST_CANCEL_LUA:
             jobs_key = keys[0]
             jid, now_ms = str(args[0]), int(args[1])
             raw = self.hashes[jobs_key].get(jid)
@@ -584,7 +583,7 @@ class _ValkeyInMemoryRESPDriver:
             self.hashes[jobs_key][jid] = encode_json(data)
             return 1
 
-        if script is resp_scripts_mod._STORE_RENEW_CLAIMS_LUA:
+        if script is resp_queue_store_mod._STORE_RENEW_CLAIMS_LUA:
             jobs_key, claimed_key = keys
             worker_id, lease_until_ms, now_ms = str(args[0]), int(args[1]), int(args[2])
             touched_ids: list[str] = []
@@ -678,7 +677,7 @@ async def test_valkey_queue_store_full_lifecycle(mode: Literal["sync", "async"])
     """Verify Sync/AsyncValkeyQueueStore exports and full QueueStore lifecycle."""
     store_cls, direct_cls, driver_cls, protocol_cls = _VALKEY_QUEUE_STORE_SPECS[mode]
     assert store_cls is direct_cls
-    assert issubclass(store_cls, resp_store_mod.RESPQueueStoreBase)
+    assert issubclass(store_cls, resp_queue_store_mod.RESPQueueStoreBase)
     fake_driver = driver_cls()
     store = store_cls(cast("Any", fake_driver), key_prefix=f"test:{mode}:valkey")
     assert isinstance(store, protocol_cls)
@@ -747,15 +746,17 @@ async def test_valkey_queue_store_full_lifecycle(mode: Literal["sync", "async"])
         assert fake_driver.closed is True
 
 
+def _make_resp_store(mode: Literal["sync", "async"], key_prefix: str) -> tuple[Any, Any]:
+    """Create an in-memory RESP driver and matching sync or async queue store."""
+    driver: Any = _ValkeyInMemoryRESPDriver() if mode == "sync" else _ValkeyInMemoryAsyncRESPDriver()
+    store_cls = resp_queue_store_mod.SyncRESPQueueStore if mode == "sync" else resp_queue_store_mod.AsyncRESPQueueStore
+    return driver, store_cls(cast("Any", driver), key_prefix=key_prefix)
+
+
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_resp_queue_store_metadata_roundtrip_and_legacy_default(mode: Literal["sync", "async"]) -> None:
     """Verify Sync/AsyncRESPQueueStore round-trip metadata and default missing metadata to {}."""
-    driver = _ValkeyInMemoryRESPDriver() if mode == "sync" else _ValkeyInMemoryAsyncRESPDriver()
-    store: Any = (
-        resp_store_mod.SyncRESPQueueStore(cast("Any", driver), key_prefix=f"test:{mode}:resp-meta")
-        if mode == "sync"
-        else resp_store_mod.AsyncRESPQueueStore(cast("Any", driver), key_prefix=f"test:{mode}:resp-meta")
-    )
+    driver, store = _make_resp_store(mode, f"test:{mode}:resp-meta")
     meta = {"tenant": "acme", "flags": ["fast", "retry"], "nested": {"depth": 2}}
     await settle(
         mode,
@@ -805,12 +806,7 @@ async def test_resp_queue_store_metadata_roundtrip_and_legacy_default(mode: Lite
 @pytest.mark.parametrize("mode", ["sync", "async"])
 async def test_resp_queue_store_request_cancel_and_renew_claims(mode: Literal["sync", "async"]) -> None:
     """Verify Sync/AsyncRESPQueueStore request_cancel, renew_claims, and cancel flag clearing."""
-    driver = _ValkeyInMemoryRESPDriver() if mode == "sync" else _ValkeyInMemoryAsyncRESPDriver()
-    store: Any = (
-        resp_store_mod.SyncRESPQueueStore(cast("Any", driver), key_prefix=f"test:{mode}:resp-cancel")
-        if mode == "sync"
-        else resp_store_mod.AsyncRESPQueueStore(cast("Any", driver), key_prefix=f"test:{mode}:resp-cancel")
-    )
+    driver, store = _make_resp_store(mode, f"test:{mode}:resp-cancel")
     expected_proto = SyncQueueCancelRequestCapable if mode == "sync" else AsyncQueueCancelRequestCapable
     proto_target: object = store
     assert isinstance(proto_target, expected_proto)

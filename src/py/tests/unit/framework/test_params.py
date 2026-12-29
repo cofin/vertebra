@@ -1,8 +1,6 @@
 """Unit tests for unified parameter/body markers, one-shot msgspec compiler, and codegen unification."""
 
 import re
-import subprocess
-import sys
 import typing
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -675,22 +673,6 @@ def test_handler_with_two_header_parameters_reads_native_request_headers() -> No
     spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/ceremony")])
     request = Request.from_parts("GET", "/ceremony", b"", headers=[("Session-Id", "s1"), ("Challenge-Id", "c1")])
     assert spec.invoker(request) == {"session": "s1", "challenge": "c1"}
-
-
-@pytest.mark.parametrize(
-    "statement",
-    [
-        "from vertebra import FromHeader",
-        "from vertebra import JSONBody",
-        "import vertebra.framework.params",
-        "import vertebra.di",
-        "from vertebra.di.registry import DIRegistry",
-    ],
-)
-def test_parameter_markers_import_first_in_a_fresh_interpreter(statement: str) -> None:
-    """Parameter markers and the DI package import in either order without a partially initialised module."""
-    result = subprocess.run([sys.executable, "-c", statement], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
 
 
 def test_kwarg_definition_caches_msgspec_meta_and_body_part_limit() -> None:

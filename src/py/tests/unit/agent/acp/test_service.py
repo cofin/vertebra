@@ -17,6 +17,7 @@ import pytest
 
 import vertebra.agent.acp.service as acp_service_mod
 import vertebra.utils.serializers as serializers_mod
+from tests.async_helpers import sleep_forever
 from vertebra.agent.acp.client import ACPClient
 from vertebra.agent.acp.connection import ACPProtocolError, create_memory_acp_pair
 from vertebra.agent.acp.models import (
@@ -432,8 +433,7 @@ async def test_acp_service_session_cancel_scopes_permission_rpc_to_single_sessio
     async def handle_permission(req: ACPPermissionRequest) -> ACPPermissionOutcome:
         if req.session_id == sid_holder["a"]:
             perm_a_seen.set()
-            await asyncio.sleep(30)
-            return ACPPermissionOutcome(outcome="selected", option_id="allow_once")
+            await sleep_forever()
         perm_b_seen.set()
         await release_b.wait()
         return ACPPermissionOutcome(outcome="selected", option_id="allow_once")
@@ -450,8 +450,12 @@ async def test_acp_service_session_cancel_scopes_permission_rpc_to_single_sessio
             sid_holder["a"] = sid_a
             sid_holder["b"] = sid_b
 
+            a_done = asyncio.Event()
+
             async def run_prompt(key: str, sid: str, text: str) -> None:
                 results[key] = await client.prompt(sid, text)
+                if key == "a":
+                    a_done.set()
 
             async with TaskGroup() as prompt_tg:
                 prompt_tg.start_soon(run_prompt, "a", sid_a, "task-a")
@@ -459,8 +463,7 @@ async def test_acp_service_session_cancel_scopes_permission_rpc_to_single_sessio
                 await perm_a_seen.wait()
                 await perm_b_seen.wait()
                 await client.cancel(sid_a)
-                while "a" not in results:
-                    await asyncio.sleep(0.01)
+                await a_done.wait()
                 assert results["a"]["stopReason"] == "cancelled"
                 assert "b" not in results
                 release_b.set()
@@ -486,7 +489,7 @@ async def test_acp_service_disconnect_mid_turn_cancels_prompt_promptly() -> None
             _ = (messages, tools, system_instruction, context)
             turn_started.set()
             try:
-                await asyncio.sleep(30)
+                await asyncio.Event().wait()
             except BaseException:
                 turn_cancelled.set()
                 raise

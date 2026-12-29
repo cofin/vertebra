@@ -2,14 +2,21 @@
 
 import asyncio
 import contextlib
+import importlib.util
 import os
+import signal
+import socket
+import subprocess
 import sys
+import sysconfig
 import threading
+import time
+import urllib.request
 from collections.abc import AsyncIterator, Callable
 from contextvars import Context
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Final
 
 import click
 import msgspec
@@ -1328,3 +1335,132 @@ def test_launch_env_preserves_inherited_vertebra_loop_and_factory_case() -> None
 
     defaulted = ServerLaunchEnv(app_path="app:app", host="127.0.0.1", port=8000).to_environ(base={})
     assert defaulted["VERTEBRA_LOOP"] == "auto"
+
+
+REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[4]
+
+
+class _DuckDbProbePayload(msgspec.Struct, frozen=True):
+    """Decoded subprocess payload for ``AsyncDuckDBClient.__aenter__`` verification."""
+
+    awaitable: str
+    names: list[str]
+
+
+def _pick_loopback_port() -> int:
+    """Bind an ephemeral loopback TCP port and return its assigned port number."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_sqlite_subprocess_names_tokio_threads_and_uses_single_reactor() -> None:
+    """Verify sqlite configures its Tokio runtime label and single-worker default."""
+    if not sys.platform.startswith("linux") or importlib.util.find_spec("vertebra.db.adapters.sqlite._native") is None:
+        pytest.skip("requires Linux and built vertebra.db.adapters.sqlite._native")
+    env = os.environ.copy()
+    env.pop("VERTEBRA_IO_THREADS", None)
+    script = (
+        "import asyncio; from pathlib import Path; "
+        "from vertebra.db.adapters.sqlite._native import AsyncSQLiteClient; "
+        "from vertebra.utils.serializers import encode_json\n"
+        "async def main():\n"
+        "    c = AsyncSQLiteClient(':memory:')\n"
+        "    assert await c.fetch_value('SELECT 1') == 1\n"
+        "    names = [p.read_text(encoding='utf-8').strip() for p in Path('/proc/self/task').glob('*/comm')]\n"
+        "    await c.close()\n"
+        "    print(encode_json(names))\n"
+        "asyncio.run(main())\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, env=env, check=True, timeout=30
+    )
+    names = decode_json(proc.stdout.strip().splitlines()[-1], type=list[str])
+    sqlite_threads = [name for name in names if name == "vtb-sqlite"]
+    assert 1 <= len(sqlite_threads) <= 2, names
+    assert "vtb-core-rt" not in names
+
+
+def test_duckdb_aenter_returns_ready_awaitable_without_spawning_runtime() -> None:
+    """Verify AsyncDuckDBClient.__aenter__ returns ReadyAwaitable without booting Tokio."""
+    if not sys.platform.startswith("linux") or importlib.util.find_spec("vertebra.db.adapters.duckdb._native") is None:
+        pytest.skip("requires Linux and built vertebra.db.adapters.duckdb._native")
+    script = (
+        "import asyncio; from pathlib import Path; "
+        "from vertebra.db.adapters.duckdb._native import AsyncDuckDBClient; "
+        "from vertebra.utils.serializers import encode_json\n"
+        "async def main():\n"
+        "    c = AsyncDuckDBClient(':memory:')\n"
+        "    aw = c.__aenter__()\n"
+        "    aw_name = type(aw).__name__\n"
+        "    entered = await aw\n"
+        "    assert entered is c\n"
+        "    names = [p.read_text(encoding='utf-8').strip() for p in Path('/proc/self/task').glob('*/comm')]\n"
+        "    await c.close()\n"
+        "    print(encode_json({'awaitable': aw_name, 'names': names}))\n"
+        "asyncio.run(main())\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, timeout=30)
+    payload = decode_json(proc.stdout.strip().splitlines()[-1], type=_DuckDbProbePayload)
+    assert payload.awaitable == "ReadyAwaitable"
+    assert "vtb-duckdb" not in payload.names
+    assert "vtb-core-rt" not in payload.names
+
+
+def test_embedded_server_names_vtb_http_and_omits_vtb_py() -> None:
+    """Verify embedded vertebra-server exposes vtb-http workers without spawning vtb-py."""
+    if not sys.platform.startswith("linux"):
+        pytest.skip("requires Linux /proc thread inspection")
+    server_bin = Path(sys.executable).parent / "vertebra-server"
+    if not server_bin.is_file():
+        pytest.skip("requires installed vertebra-server binary")
+    port = _pick_loopback_port()
+    env = os.environ.copy()
+    for proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+        env.pop(proxy_key, None)
+    env.update(
+        {
+            "VERTEBRA_APP": "tools.benchmarks.apps.vertebra_app:native_app",
+            "VERTEBRA_HOST": "127.0.0.1",
+            "VERTEBRA_PORT": str(port),
+            "VERTEBRA_TOPOLOGY": "embedded",
+            "VERTEBRA_WORKERS": "0",
+            "VERTEBRA_TOKIO_THREADS": "2",
+            "VERTEBRA_LOG_LEVEL": "error",
+            "PYTHONHOME": sys.base_prefix,
+        }
+    )
+    existing_py_path = env.get("PYTHONPATH", "")
+    py_entries = [str(REPO_ROOT / "src" / "py"), str(REPO_ROOT), *sys.path]
+    if existing_py_path:
+        py_entries.insert(0, existing_py_path)
+    env["PYTHONPATH"] = os.pathsep.join(entry for entry in dict.fromkeys(py_entries) if entry)
+    libdir = sysconfig.get_config_var("LIBDIR")
+    if libdir:
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{libdir}{os.pathsep}{existing_ld}" if existing_ld else str(libdir)
+    proc = subprocess.Popen([str(server_bin)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 10.0
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=5)
+                msg = f"vertebra-server exited early ({proc.returncode}): {out.decode()} {err.decode()}"
+                raise AssertionError(msg)
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/hello-async", timeout=0.5) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except OSError:
+                time.sleep(0.05)
+        assert ready, "vertebra-server did not serve /hello-async before timeout"
+        names = [p.read_text(encoding="utf-8").strip() for p in Path(f"/proc/{proc.pid}/task").glob("*/comm")]
+        assert names.count("vtb-http") == 2, names
+        assert "vtb-py" not in names, names
+        assert "vtb-core-rt" not in names, names
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=10)

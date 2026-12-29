@@ -1,6 +1,5 @@
 """Unit tests for Vertebra SQLSpec base drivers, dispatch, projections, and Arrow helpers."""
 
-import subprocess
 import sys
 import threading
 from collections.abc import AsyncIterator, Iterator
@@ -546,107 +545,6 @@ async def test_dispatch_execute_many_normalizes_bool_and_negative_rowcount(
     stmt = SQL("INSERT INTO items (x) VALUES (?)", [[1], [2]], is_many=True)
     result = await settle(mode, adapter.dispatch_execute_many(cursor, stmt))
     assert result.rowcount_override == expected_rowcount
-
-
-def test_sqlspec_core_and_events_do_not_require_litestar() -> None:
-    """Verify non-Litestar SQLSpec modules, Oracle/Postgres configs, and event stores import without Litestar."""
-    script = """
-import importlib
-import sys
-
-sys.modules["litestar"] = None
-
-modules = [
-    "vertebra.extensions.sqlspec",
-    "vertebra.extensions.sqlspec.plugin",
-    "vertebra.extensions.sqlspec.provider",
-    "vertebra.extensions.sqlspec.proxy",
-    "vertebra.extensions.sqlspec.storage",
-    "vertebra.extensions.sqlspec.driver",
-    "vertebra.extensions.sqlspec.reconcile",
-]
-adapters = (
-    "bigquery",
-    "databricks",
-    "datafusion",
-    "db2",
-    "duckdb",
-    "mssql",
-    "mysql",
-    "oracle",
-    "postgres",
-    "spanner",
-    "sqlite",
-    "sybase",
-)
-merged_dd = {"db2", "duckdb", "mssql", "mysql", "postgres", "sqlite"}
-for adapter in adapters:
-    suffixes = ("", ".config", ".driver", ".core", ".events", ".reconcile")
-    if adapter not in merged_dd:
-        suffixes = (*suffixes, ".data_dictionary")
-    for suffix in suffixes:
-        modules.append(f"vertebra.extensions.sqlspec.adapters.{adapter}{suffix}")
-
-for mod_name in modules:
-    importlib.import_module(mod_name)
-
-import vertebra.extensions.sqlspec as sqlspec_ext
-import vertebra.extensions.sqlspec.plugin as plugin_mod
-from vertebra.extensions.sqlspec.adapters.oracle.config import OracleSyncConfig
-from vertebra.extensions.sqlspec.adapters.oracle.events import OracleEventQueueStore
-from vertebra.extensions.sqlspec.adapters.postgres.config import PostgresSyncConfig
-from vertebra.extensions.sqlspec.adapters.postgres.events import PostgresEventQueueStore
-from vertebra.extensions.sqlspec.adapters.sqlite.config import SQLiteSyncConfig
-from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-
-oracle_idx = OracleEventQueueStore(
-    OracleSyncConfig(dsn="oracle://scott:tiger@localhost:1521/FREEPDB1", share_pool=False)
-).get_companion_indexes()
-assert len(oracle_idx) == 1 and oracle_idx[0].table and oracle_idx[0].ddl
-
-pg_idx = PostgresEventQueueStore(
-    PostgresSyncConfig(dsn="postgresql://localhost:5432/app", share_pool=False)
-).get_companion_indexes()
-assert len(pg_idx) == 1 and pg_idx[0].table and pg_idx[0].ddl
-
-assert sqlspec_ext.SQLSpecPlugin is plugin_mod.SQLSpecPlugin
-native_plugin = plugin_mod.create_sqlspec_plugin(
-    SQLiteSyncConfig(path=":memory:", share_pool=False),
-    framework="vertebra",
-)
-assert isinstance(native_plugin, sqlspec_ext.SQLSpecPlugin)
-
-try:
-    plugin_mod.create_sqlspec_plugin()
-except ImproperConfigurationError:
-    pass
-else:
-    raise AssertionError("Expected ImproperConfigurationError for an empty default-framework call")
-
-try:
-    plugin_mod.create_sqlspec_plugin(framework="flask")
-except ValueError as exc:
-    assert "Unsupported framework host" in str(exc), str(exc)
-else:
-    raise AssertionError("Expected ValueError for unsupported framework='flask'")
-
-probes = (
-    (lambda: SQLiteSyncConfig.litestar_store_class, "litestar", "litestar"),
-    (lambda: OracleSyncConfig.litestar_store_class, "litestar", "litestar"),
-    (lambda: PostgresSyncConfig.litestar_store_class, "litestar", "litestar"),
-    (lambda: plugin_mod.create_sqlspec_plugin(framework="litestar"), "litestar", "litestar"),
-)
-for probe, expected_install, expected_pkg in probes:
-    try:
-        probe()
-    except MissingDependencyError as exc:
-        assert exc.install_package == expected_install, (exc.install_package, expected_install)
-        assert expected_pkg in str(exc), str(exc)
-    else:
-        raise AssertionError(f"Expected MissingDependencyError for {expected_install}")
-"""
-    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
 async def test_sqlspec_bases_reuse_one_exception_handler(mode: Literal["sync", "async"]) -> None:

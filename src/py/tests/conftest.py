@@ -9,6 +9,7 @@ import contextlib
 import glob
 import inspect
 import os
+import sys
 import uuid
 from collections.abc import AsyncGenerator, Generator, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -234,6 +235,29 @@ def _teardown_shm(issued: Sequence[str], *, root: Path = _SHM_ROOT, is_worker: b
             unlink_shm(name)
             unlinked += 1
     return unlinked
+
+
+def _noop() -> None:
+    """No-op hook used to skip process-wide GC freeze during unit tests."""
+    return
+
+
+@pytest.fixture(autouse=True)
+def _skip_worker_gc_freeze(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Avoid full-heap gc.collect/gc.freeze scans whenever unit tests start a Worker."""
+    if request.node.originalname == "test_worker_gc_freeze_refcount":
+        return
+    try:
+        rel_parts = request.path.relative_to(Path(__file__).parent).parts
+    except ValueError:
+        return
+    if "unit" not in rel_parts:
+        return
+    runner_mod = sys.modules.get("vertebra.server.worker.runner")
+    if runner_mod is None:
+        return
+    monkeypatch.setattr(runner_mod, "_acquire_gc_freeze", _noop)
+    monkeypatch.setattr(runner_mod, "_release_gc_freeze", _noop)
 
 
 @pytest.fixture(autouse=True)

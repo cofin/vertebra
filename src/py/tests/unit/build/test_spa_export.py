@@ -408,7 +408,11 @@ if (!sessionStorage.getItem(key)) {
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=dist)) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         thread.start()
         profile = tmp_path / "firefox-profile"
         profile.mkdir()

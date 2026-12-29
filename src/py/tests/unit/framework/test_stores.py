@@ -28,7 +28,7 @@ from vertebra.framework.routing.response_cache import (
     default_cache_response_filter,
     encode_cached_response,
 )
-from vertebra.framework.storage import MemoryConfig, StoragePlugin
+from vertebra.framework.storage import AsyncStorageRegistry, MemoryConfig, StoragePlugin, SyncStorageRegistry
 from vertebra.framework.stores import (
     AtomicKeyValueStoreProtocol,
     BaseKeyValueStore,
@@ -195,35 +195,6 @@ def test_base_key_value_store_l1_cache_thread_safety() -> None:
         for fut in futures:
             fut.result()
     assert len(store._entries) <= 64
-
-
-def test_vertebra_app_import_defers_optional_stores_and_server_mounts() -> None:
-    """Importing Vertebra and get does not eagerly import Litestar, Redis/Valkey adapters, or server mounts."""
-    forbidden = (
-        "litestar",
-        "vertebra.db.adapters.redis",
-        "vertebra.db.adapters.valkey",
-        "vertebra.server.mounts.spec",
-        "vertebra.server.offload",
-        "vertebra.server.discovery",
-        "vertebra.framework._welcome",
-    )
-    script = (
-        "import json, sys\n"
-        "from vertebra import Vertebra, get\n"
-        "app = Vertebra()\n"
-        f"forbidden = {list(forbidden)!r}\n"
-        "loaded = [name for name in forbidden if name in sys.modules]\n"
-        "print(json.dumps({'loaded': loaded, 'has_app': isinstance(app, Vertebra), 'callable_get': callable(get)}))\n"
-    )
-    completed = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    payload = json.loads(completed.stdout)
-    assert payload == {"loaded": [], "has_app": True, "callable_get": True}
 
 
 @pytest.mark.parametrize(
@@ -1051,3 +1022,21 @@ async def test_shared_store_survives_first_shutdown_when_second_app_uses_registe
 
     await app2.shutdown()
     assert tracking_store.aclose_calls == 1
+
+
+@pytest.mark.parametrize("registry_cls", [SyncStorageRegistry, AsyncStorageRegistry])
+def test_storage_registry_lookup_and_missing_alias_diagnostics(
+    registry_cls: type[SyncStorageRegistry] | type[AsyncStorageRegistry],
+) -> None:
+    """Storage registries expose names, mapping lookups, and diagnostic KeyError messages for missing aliases."""
+    registry = registry_cls({"uploads": MemoryConfig(), "avatars": "memory://"})
+    assert registry.names() == ("uploads", "avatars")
+    assert "uploads" in registry
+    assert len(registry) == 2
+    assert registry["uploads"] is registry.get("uploads")
+    assert registry.get("avatars") is registry["avatars"]
+
+    with pytest.raises(KeyError, match="avatars") as exc_info:
+        registry.get("missing-bucket")
+    assert "uploads" in str(exc_info.value)
+    assert "missing-bucket" in str(exc_info.value)

@@ -4,7 +4,6 @@ import base64
 import contextlib
 import gc
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -17,7 +16,7 @@ from typing import Any
 import pytest
 
 import vertebra.storage._native as native_storage_mod
-from tests._support.storage import MockIamHandler
+from tests._support.storage import MockIamHandler, generate_rsa_key_pair_pem
 from vertebra.storage import (
     AsyncObjectStore,
     AzureConfig,
@@ -153,7 +152,11 @@ def test_gcs_adc_authorized_user_and_impersonation_flow(
     )
     server = HTTPServer(("127.0.0.1", 0), handler)
     port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     thread.start()
 
     try:
@@ -199,11 +202,7 @@ def test_gcs_adc_authorized_user_and_impersonation_flow(
 
 def test_gcs_v4_local_rsa_presigning_without_network() -> None:
     """SyncObjectStore signs GCS V4 URLs locally via RSA-SHA256 when private_key_pem is provided."""
-    pem_key = subprocess.check_output(
-        ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    pem_key, _ = generate_rsa_key_pair_pem()
     store = SyncObjectStore(
         "gs://ml-artifacts",
         signing=SigningConfig(
@@ -416,7 +415,11 @@ def test_azure_config_sas_and_entra_options_roundtrip() -> None:
     _MockAzureSasBlobHandler.seen_paths = []
     server = HTTPServer(("127.0.0.1", 0), _MockAzureSasBlobHandler)
     port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     thread.start()
     try:
         live_sas_cfg = AzureConfig(
@@ -570,7 +573,11 @@ def test_gcs_cmek_config_and_per_write_override_headers(tmp_path: Path) -> None:
 
     server = HTTPServer(("127.0.0.1", 0), _GcsCmekHandler)
     port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     thread.start()
     try:
         store = SyncObjectStore.from_gcs(

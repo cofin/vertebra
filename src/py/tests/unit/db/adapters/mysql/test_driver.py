@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from tests._support import settle
 from tests._support.broker import AsyncRecordingBroker, RecordingBroker
+from tests._support.sql import DelegatingAsyncCursor, DelegatingSyncCursor
 from tests._support.sql_adapters.mysql import (
     extract_handshake_auth_data,
     mysql_err_packet,
@@ -890,121 +891,6 @@ def test_mysql_extract_error_code_and_disconnect(
     assert dialect.is_disconnect(err) is expected_disconnect
 
 
-class _FakeMySQLProtocolCursor:
-    """Minimal PEP 249 sync cursor backed by _FakeMySQLSyncProtocolDriver."""
-
-    description: tuple[tuple[Any, ...], ...] | None
-    rowcount: int
-    lastrowid: int | None
-    arraysize: int
-
-    def __init__(self, driver: "_FakeMySQLSyncProtocolDriver") -> None:
-        self._driver = driver
-        self._rows: list[tuple[Any, ...]] = []
-        self._pos = 0
-        self.description = None
-        self.rowcount = -1
-        self.lastrowid = None
-        self.arraysize = 1
-
-    def execute(self, sql: str, parameters: Any = ()) -> "_FakeMySQLProtocolCursor":
-        """Execute a statement through the backing driver and buffer returned rows."""
-        self._rows, self.description = self._driver.execute_with_description(sql, parameters)
-        self._pos = 0
-        self.rowcount = len(self._rows)
-        return self
-
-    def executemany(self, sql: str, seq_of_parameters: Any) -> "_FakeMySQLProtocolCursor":
-        """Execute a statement once per parameter set and record the batch size."""
-        count = 0
-        for params in seq_of_parameters:
-            self.execute(sql, params)
-            count += 1
-        self._rows = []
-        self._pos = 0
-        self.description = None
-        self.rowcount = count
-        return self
-
-    def fetchone(self) -> tuple[Any, ...] | None:
-        """Return the next buffered row, or `None` when exhausted."""
-        if self._pos >= len(self._rows):
-            return None
-        row = self._rows[self._pos]
-        self._pos += 1
-        return row
-
-    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
-        """Return up to `size` buffered rows."""
-        n = self.arraysize if size is None else size
-        batch = self._rows[self._pos : self._pos + n]
-        self._pos += len(batch)
-        return batch
-
-    def fetchall(self) -> list[tuple[Any, ...]]:
-        """Return all remaining buffered rows."""
-        rest = self._rows[self._pos :]
-        self._pos = len(self._rows)
-        return rest
-
-    def close(self) -> None:
-        """Release any buffered rows."""
-        self._rows = []
-
-
-class _FakeMySQLAsyncProtocolCursor:
-    """Minimal PEP 249 async cursor delegating to _FakeMySQLProtocolCursor."""
-
-    def __init__(self, sync_cursor: _FakeMySQLProtocolCursor) -> None:
-        self._sync = sync_cursor
-
-    @property
-    def description(self) -> tuple[tuple[Any, ...], ...] | None:
-        """Return PEP 249 column metadata tuples from the backing cursor."""
-        return self._sync.description
-
-    @property
-    def rowcount(self) -> int:
-        """Return the affected or buffered row count from the backing cursor."""
-        return self._sync.rowcount
-
-    @property
-    def lastrowid(self) -> int | None:
-        """Return the last inserted row identifier from the backing cursor."""
-        return self._sync.lastrowid
-
-    @property
-    def arraysize(self) -> int:
-        """Return the default batch size from the backing cursor."""
-        return self._sync.arraysize
-
-    async def execute(self, sql: str, parameters: Any = ()) -> "_FakeMySQLAsyncProtocolCursor":
-        """Execute a statement asynchronously via the backing sync cursor."""
-        self._sync.execute(sql, parameters)
-        return self
-
-    async def executemany(self, sql: str, seq_of_parameters: Any) -> "_FakeMySQLAsyncProtocolCursor":
-        """Execute a statement across parameter sets asynchronously via the backing cursor."""
-        self._sync.executemany(sql, seq_of_parameters)
-        return self
-
-    async def fetchone(self) -> tuple[Any, ...] | None:
-        """Return the next buffered row asynchronously."""
-        return self._sync.fetchone()
-
-    async def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
-        """Return up to `size` buffered rows asynchronously."""
-        return self._sync.fetchmany(size)
-
-    async def fetchall(self) -> list[tuple[Any, ...]]:
-        """Return all remaining buffered rows asynchronously."""
-        return self._sync.fetchall()
-
-    async def close(self) -> None:
-        """Release any buffered rows asynchronously."""
-        self._sync.close()
-
-
 class _FakeMySQLSyncProtocolDriver:
     """Protocol-fake sync MySQL driver supporting initialize(), do_ping(), and isolation levels."""
 
@@ -1012,10 +898,10 @@ class _FakeMySQLSyncProtocolDriver:
         self.isolation_level = "REPEATABLE-READ"
         self.statements: list[str] = []
 
-    def cursor(self, *, lazy_begin: bool = False) -> _FakeMySQLProtocolCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> DelegatingSyncCursor:
         """Create a sync cursor backed by this driver double."""
         _ = lazy_begin
-        return _FakeMySQLProtocolCursor(self)
+        return DelegatingSyncCursor(self)
 
     def begin(self, isolation_level: str | None = None) -> None:
         _ = isolation_level
@@ -1029,32 +915,43 @@ class _FakeMySQLSyncProtocolDriver:
     def close(self) -> None:
         return None
 
+    def execute(self, sql: str, parameters: Any = ()) -> int:
+        self.execute_with_description(sql, parameters)
+        return 0
+
+    def execute_many(self, sql: str, param_sets: Any) -> int:
+        count = 0
+        for params in param_sets:
+            self.execute_with_description(sql, params)
+            count += 1
+        return count
+
     def execute_with_description(
         self,
         sql: str,
         parameters: Any = (),
-    ) -> tuple[list[tuple[Any, ...]], tuple[tuple[Any, ...], ...] | None]:
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         _ = parameters
         self.statements.append(sql)
         upper = sql.strip().upper()
         if upper == "SELECT VERSION()":
-            return [("8.0.36",)], (("version", None, None, None, None, None, None),)
+            return [("8.0.36",)], ("version",)
         if upper == "SELECT DATABASE()":
-            return [("appdb",)], (("database", None, None, None, None, None, None),)
+            return [("appdb",)], ("database",)
         if upper == "SELECT @@CHARACTER_SET_CLIENT":
-            return [("utf8mb4",)], (("charset", None, None, None, None, None, None),)
+            return [("utf8mb4",)], ("charset",)
         if upper == "SELECT @@TRANSACTION_ISOLATION":
-            return [(self.isolation_level,)], (("isolation", None, None, None, None, None, None),)
+            return [(self.isolation_level,)], ("isolation",)
         if upper == "SELECT @@SQL_MODE":
-            return [("STRICT_TRANS_TABLES",)], (("sql_mode", None, None, None, None, None, None),)
+            return [("STRICT_TRANS_TABLES",)], ("sql_mode",)
         if upper == "SELECT @@LOWER_CASE_TABLE_NAMES":
-            return [(0,)], (("lctn", None, None, None, None, None, None),)
+            return [(0,)], ("lctn",)
         if upper.startswith("SET SESSION TRANSACTION ISOLATION LEVEL "):
             self.isolation_level = upper.removeprefix("SET SESSION TRANSACTION ISOLATION LEVEL ").replace(" ", "-")
-            return [], None
+            return [], ()
         if upper == "SELECT 1":
-            return [(1,)], (("1", None, None, None, None, None, None),)
-        return [], None
+            return [(1,)], ("1",)
+        return [], ()
 
 
 class _FakeMySQLAsyncProtocolDriver:
@@ -1063,10 +960,10 @@ class _FakeMySQLAsyncProtocolDriver:
     def __init__(self, sync_driver: _FakeMySQLSyncProtocolDriver) -> None:
         self._sync = sync_driver
 
-    def cursor(self, *, lazy_begin: bool = False) -> _FakeMySQLAsyncProtocolCursor:
+    def cursor(self, *, lazy_begin: bool = False) -> DelegatingAsyncCursor:
         """Create an async cursor backed by this driver double."""
         _ = lazy_begin
-        return _FakeMySQLAsyncProtocolCursor(_FakeMySQLProtocolCursor(self._sync))
+        return DelegatingAsyncCursor(self)
 
     async def begin(self, isolation_level: str | None = None) -> None:
         self._sync.begin(isolation_level)
@@ -1080,11 +977,17 @@ class _FakeMySQLAsyncProtocolDriver:
     async def close(self) -> None:
         self._sync.close()
 
+    async def execute(self, sql: str, parameters: Any = ()) -> int:
+        return self._sync.execute(sql, parameters)
+
+    async def execute_many(self, sql: str, param_sets: Any) -> int:
+        return self._sync.execute_many(sql, param_sets)
+
     async def execute_with_description(
         self,
         sql: str,
         parameters: Any = (),
-    ) -> tuple[list[tuple[Any, ...]], tuple[tuple[Any, ...], ...] | None]:
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
         return self._sync.execute_with_description(sql, parameters)
 
 

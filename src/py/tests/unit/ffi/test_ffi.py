@@ -1261,11 +1261,13 @@ def test_task_awaitable_future_protocol_and_direct_request_task_resume(
         with _native.TestResponseSink() as sink:
             drive_native_batch([(777, _handler(), 200), (778, _gc_during_suspend_handler(), 200)], loop_obj=loop)
             gc.collect()
-            gc.collect()
             assert await done_fut == 0
             deadline = time.monotonic() + 5.0
+            collected_in_wait = False
             while len(sink.responses) < 2 and time.monotonic() < deadline:
-                gc.collect()
+                if not collected_in_wait:
+                    gc.collect()
+                    collected_in_wait = True
                 await asyncio.sleep(0.01)
         assert observed_future_checks == [True]
         assert fifo_events == ["cb", "after_await"]

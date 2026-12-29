@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import types
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -26,41 +27,16 @@ from vertebra.server.platform import HealthProbeServer, LameDuckController, ZPag
 from vertebra.server.worker import Worker
 from vertebra.server.worker.runtime import resolve_colocated_queue_service
 from vertebra.telemetry.otel import EventLoopRecorder
-from vertebra.utils.serializers import decode_json
-
-
-@pytest.fixture
-def runner() -> CliRunner:
-    """Return a Click CLI test runner."""
-    return CliRunner()
-
-
-def _register_stub_app(monkeypatch: pytest.MonkeyPatch, module_name: str, *, with_queue: bool = True) -> None:
-    dependencies: dict[Any, Any] = {}
-    if with_queue:
-        qs = QueueService(QueueConfig(backend_url="memory://"))
-        dependencies[QueueService] = Provider.value(qs, key=QueueService, scope="app")
-    mod = types.ModuleType(module_name)
-    mod.__dict__["app"] = Vertebra(dependencies=dependencies)
-    monkeypatch.setitem(sys.modules, module_name, mod)
 
 
 def test_vtb_run_with_workers_cli_flags_populate_server_launch_env(
     runner: CliRunner,
-    monkeypatch: pytest.MonkeyPatch,
+    register_stub_app: Callable[..., Vertebra],
+    fake_supervisor: Callable[..., dict[str, Any]],
 ) -> None:
     """Verify vtb run --with-workers --queues --lane-concurrency populates ServerLaunchEnv."""
-    captured: dict[str, Any] = {}
-    _register_stub_app(monkeypatch, "sample_app")
-
-    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
-
-    def fake_supervisor(*, server_cmd: list[str], env: dict[str, str], **_kwargs: Any) -> int:
-        captured["cmd"] = server_cmd
-        captured["env"] = dict(env)
-        return 0
-
-    monkeypatch.setattr(cli_run_mod, "run_supervisor", fake_supervisor)
+    register_stub_app("sample_app", with_queue=True)
+    captured = fake_supervisor(cli_run_mod)
 
     res = runner.invoke(
         cli,
@@ -84,20 +60,13 @@ def test_vtb_run_with_workers_cli_flags_populate_server_launch_env(
 def test_vtb_dev_with_workers_cli_flags_populate_server_launch_env(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
+    register_stub_app: Callable[..., Vertebra],
+    fake_supervisor: Callable[..., dict[str, Any]],
 ) -> None:
     """Verify vtb dev --with-workers --queues --lane-concurrency populates ServerLaunchEnv."""
-    captured: dict[str, Any] = {}
-    _register_stub_app(monkeypatch, "sample_app")
-
-    monkeypatch.setattr(cli_dev_mod, "build_server_command", lambda: ["vertebra-server"])
+    register_stub_app("sample_app", with_queue=True)
     monkeypatch.setattr(cli_dev_mod, "_start_frontend_dev", lambda *args, **kwargs: (None, None))
-
-    def fake_supervisor(*, server_cmd: list[str], env: dict[str, str], **_kwargs: Any) -> int:
-        captured["cmd"] = server_cmd
-        captured["env"] = dict(env)
-        return 0
-
-    monkeypatch.setattr(cli_dev_mod, "run_supervisor", fake_supervisor)
+    captured = fake_supervisor(cli_dev_mod)
 
     res = runner.invoke(
         cli,
@@ -122,6 +91,8 @@ def test_pyproject_tool_vertebra_workers_config_resolution(
     runner: CliRunner,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    register_stub_app: Callable[..., Vertebra],
+    fake_supervisor: Callable[..., dict[str, Any]],
 ) -> None:
     """Verify [tool.vertebra.workers] in pyproject.toml configures ServerLaunchEnv by default."""
     pyproject = tmp_path / "pyproject.toml"
@@ -165,15 +136,8 @@ lanes = { default = 8, embeddings = 1 }
     assert by_name["embeddings"].concurrency == 1
 
     monkeypatch.chdir(tmp_path)
-    _register_stub_app(monkeypatch, "demo")
-    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
-    captured: dict[str, Any] = {}
-
-    def _fake_run_supervisor(*, env: dict[str, str], **_kw: Any) -> int:
-        captured["env"] = dict(env)
-        return 0
-
-    monkeypatch.setattr(cli_run_mod, "run_supervisor", _fake_run_supervisor)
+    register_stub_app("demo", with_queue=True)
+    captured = fake_supervisor(cli_run_mod)
     res = runner.invoke(cli, ["run", "demo:app", "--no-banner"])
     assert res.exit_code == 0, res.output
     assert captured["env"]["VERTEBRA_WITH_WORKERS"] == "1"
@@ -489,20 +453,12 @@ def test_server_launch_env_zpages_options(
 
 def test_vtb_run_zpages_cli_flags_populate_server_launch_env(
     runner: CliRunner,
-    monkeypatch: pytest.MonkeyPatch,
+    register_stub_app: Callable[..., Vertebra],
+    fake_supervisor: Callable[..., dict[str, Any]],
 ) -> None:
     """Verify vtb run --zpages --zpages-token forwards Z-Pages env vars to the supervisor."""
-    captured: dict[str, Any] = {}
-    _register_stub_app(monkeypatch, "sample_app")
-
-    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
-
-    def fake_supervisor(*, server_cmd: list[str], env: dict[str, str], **_kwargs: Any) -> int:
-        captured["cmd"] = server_cmd
-        captured["env"] = dict(env)
-        return 0
-
-    monkeypatch.setattr(cli_run_mod, "run_supervisor", fake_supervisor)
+    register_stub_app("sample_app", with_queue=True)
+    captured = fake_supervisor(cli_run_mod)
 
     res = runner.invoke(
         cli,
@@ -536,25 +492,6 @@ def test_vtb_run_worker_only_rejects_zpages_token(runner: CliRunner) -> None:
     assert "--zpages-token cannot be combined with --worker-only" in res.output
 
 
-def _http_get_json(port: int, path: str) -> tuple[int, dict[str, Any]]:
-    """Perform a simple HTTP/1.1 GET request against 127.0.0.1 and decode the JSON body."""
-    with socket.create_connection(("127.0.0.1", port), timeout=2.0) as client:
-        client.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii"))
-        chunks: list[bytes] = []
-        while True:
-            chunk = client.recv(4096)
-            if not chunk:
-                break
-            chunks.append(chunk)
-    raw = b"".join(chunks)
-    header_bytes, _, body_bytes = raw.partition(b"\r\n\r\n")
-    status_line = header_bytes.split(b"\r\n", 1)[0].decode("ascii")
-    status_code = int(status_line.split(" ", 2)[1])
-    payload = decode_json(body_bytes)
-    assert isinstance(payload, dict)
-    return status_code, payload
-
-
 def _allocate_ephemeral_port() -> int:
     """Bind an ephemeral localhost TCP port and return its port number."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -565,6 +502,7 @@ def _allocate_ephemeral_port() -> int:
 @pytest.mark.parametrize("telemetry_env", ["1", "true"])
 def test_vtb_run_worker_only_exports_loop_telemetry_when_enabled(
     monkeypatch: pytest.MonkeyPatch,
+    http_get_json: Callable[[int, str], tuple[int, dict[str, Any]]],
     telemetry_env: str,
 ) -> None:
     """execute_worker_cli samples loop lag and exports loop_telemetry on /varz when enabled."""
@@ -607,7 +545,7 @@ def test_vtb_run_worker_only_exports_loop_telemetry_when_enabled(
         deadline = time.monotonic() + 2.0
         payload: dict[str, Any] = {}
         while time.monotonic() < deadline:
-            status_code, payload = _http_get_json(probe_port, "/varz")
+            status_code, payload = http_get_json(probe_port, "/varz")
             assert status_code == 200
             worker_telemetry = payload.get("loop_telemetry", {}).get("worker", {})
             if "0" in worker_telemetry.get("shards", {}):
@@ -639,6 +577,7 @@ def test_vtb_run_worker_only_exports_loop_telemetry_when_enabled(
 @pytest.mark.parametrize("telemetry_env", [None, "0", "false"])
 def test_vtb_run_worker_only_omits_loop_telemetry_when_disabled(
     monkeypatch: pytest.MonkeyPatch,
+    http_get_json: Callable[[int, str], tuple[int, dict[str, Any]]],
     telemetry_env: str | None,
 ) -> None:
     """execute_worker_cli omits loop_telemetry from /varz and state when VERTEBRA_LOOP_TELEMETRY is off."""
@@ -680,7 +619,7 @@ def test_vtb_run_worker_only_omits_loop_telemetry_when_disabled(
     thread.start()
     try:
         assert probe_ready.wait(timeout=5.0)
-        status_code, payload = _http_get_json(probe_port, "/varz")
+        status_code, payload = http_get_json(probe_port, "/varz")
         assert status_code == 200
         assert "loop_telemetry" not in payload
         assert "vertebra_loop_recorder" not in app_state
@@ -702,6 +641,7 @@ def test_vtb_run_worker_only_omits_loop_telemetry_when_disabled(
 @pytest.mark.parametrize("raw_interval", ["invalid", "0", "-1", "nan", "inf"])
 def test_vtb_run_worker_only_invalid_loop_telemetry_interval_falls_back(
     monkeypatch: pytest.MonkeyPatch,
+    http_get_json: Callable[[int, str], tuple[int, dict[str, Any]]],
     raw_interval: str,
 ) -> None:
     """Invalid VERTEBRA_LOOP_TELEMETRY_INTERVAL values fall back to 1.0s and still attach recorder."""
@@ -749,7 +689,7 @@ def test_vtb_run_worker_only_invalid_loop_telemetry_interval_falls_back(
     thread.start()
     try:
         assert probe_ready.wait(timeout=5.0)
-        status_code, payload = _http_get_json(probe_port, "/varz")
+        status_code, payload = http_get_json(probe_port, "/varz")
         assert status_code == 200
         assert "loop_telemetry" in payload
         assert "worker" in payload["loop_telemetry"]
@@ -894,105 +834,63 @@ def test_worker_resolves_app_di_queue_service_even_with_stateful_mount_lacking_q
 
 def test_vtb_run_with_workers_preflight_rejects_app_without_queue_before_supervisor(
     runner: CliRunner,
-    monkeypatch: pytest.MonkeyPatch,
+    register_stub_app: Callable[..., Vertebra],
+    fake_supervisor: Callable[..., dict[str, Any]],
 ) -> None:
     """Vtb run --with-workers fails with EXIT_CONFIG_ERROR before run_supervisor when no QueueService is configured."""
     mod_name = "_vtb_test_run_no_queue"
-    mod = types.ModuleType(mod_name)
-    mod.__dict__["app"] = Vertebra()
-    monkeypatch.setitem(sys.modules, mod_name, mod)
-    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
-
-    supervisor_called = False
-
-    def fail_if_called(**_kwargs: Any) -> int:
-        nonlocal supervisor_called
-        supervisor_called = True
-        return 0
-
-    monkeypatch.setattr(cli_run_mod, "run_supervisor", fail_if_called)
+    register_stub_app(mod_name, with_queue=False)
+    captured = fake_supervisor(cli_run_mod)
 
     res = runner.invoke(cli, ["run", f"{mod_name}:app", "--with-workers", "--no-banner"])
     assert res.exit_code == EXIT_CONFIG_ERROR, res.output
-    assert supervisor_called is False
+    assert captured["calls"] == []
     assert "QueuePlugin" in res.output
 
 
 def test_vtb_run_with_workers_preflight_accepts_di_registered_queue_service(
     runner: CliRunner,
-    monkeypatch: pytest.MonkeyPatch,
+    register_stub_app: Callable[..., Vertebra],
+    fake_supervisor: Callable[..., dict[str, Any]],
 ) -> None:
     """Vtb run --with-workers passes preflight and invokes run_supervisor for DI-registered QueueService."""
-    qs = QueueService(QueueConfig(backend_url="memory://"))
     mod_name = "_vtb_test_run_di_queue"
-    mod = types.ModuleType(mod_name)
-    mod.__dict__["app"] = Vertebra(
-        dependencies={QueueService: Provider.value(qs, key=QueueService, scope="app")},
-    )
-    monkeypatch.setitem(sys.modules, mod_name, mod)
-    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
-
-    called: list[dict[str, str]] = []
-
-    def fake_supervisor(*, env: dict[str, str], **_kwargs: Any) -> int:
-        called.append(dict(env))
-        return 0
-
-    monkeypatch.setattr(cli_run_mod, "run_supervisor", fake_supervisor)
+    register_stub_app(mod_name, with_queue=True)
+    captured = fake_supervisor(cli_run_mod)
 
     res = runner.invoke(cli, ["run", f"{mod_name}:app", "--with-workers", "--no-banner"])
     assert res.exit_code == 0, res.output
-    assert len(called) == 1
-    assert called[0]["VERTEBRA_WITH_WORKERS"] == "1"
+    assert len(captured["calls"]) == 1
+    assert captured["env"]["VERTEBRA_WITH_WORKERS"] == "1"
 
 
 def test_vtb_run_with_workers_preflight_checks_mounted_apps(
     runner: CliRunner,
-    monkeypatch: pytest.MonkeyPatch,
+    register_stub_app: Callable[..., Vertebra],
+    fake_supervisor: Callable[..., dict[str, Any]],
 ) -> None:
     """Vtb run --with-workers --mount passes when a mount provides QueueService and fails when none do."""
     base_mod_name = "_vtb_test_run_mount_base"
-    base_mod = types.ModuleType(base_mod_name)
-    base_mod.__dict__["app"] = Vertebra()
-
-    qs = QueueService(QueueConfig(backend_url="memory://"))
     sub_with_q_name = "_vtb_test_run_mount_with_queue"
-    sub_with_q = types.ModuleType(sub_with_q_name)
-    sub_with_q.__dict__["app"] = Vertebra(
-        dependencies={QueueService: Provider.value(qs, key=QueueService, scope="app")},
-    )
-
     sub_no_q_name = "_vtb_test_run_mount_no_queue"
-    sub_no_q = types.ModuleType(sub_no_q_name)
-    sub_no_q.__dict__["app"] = Vertebra()
-
-    monkeypatch.setitem(sys.modules, base_mod_name, base_mod)
-    monkeypatch.setitem(sys.modules, sub_with_q_name, sub_with_q)
-    monkeypatch.setitem(sys.modules, sub_no_q_name, sub_no_q)
-    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
-
-    supervisor_calls = 0
-
-    def fake_supervisor(**_kwargs: Any) -> int:
-        nonlocal supervisor_calls
-        supervisor_calls += 1
-        return 0
-
-    monkeypatch.setattr(cli_run_mod, "run_supervisor", fake_supervisor)
+    register_stub_app(base_mod_name, with_queue=False)
+    register_stub_app(sub_with_q_name, with_queue=True)
+    register_stub_app(sub_no_q_name, with_queue=False)
+    captured = fake_supervisor(cli_run_mod)
 
     ok_res = runner.invoke(
         cli,
         ["run", f"{base_mod_name}:app", "--mount", f"/sub={sub_with_q_name}:app", "--with-workers", "--no-banner"],
     )
     assert ok_res.exit_code == 0, ok_res.output
-    assert supervisor_calls == 1
+    assert len(captured["calls"]) == 1
 
     fail_res = runner.invoke(
         cli,
         ["run", f"{base_mod_name}:app", "--mount", f"/sub={sub_no_q_name}:app", "--with-workers", "--no-banner"],
     )
     assert fail_res.exit_code == EXIT_CONFIG_ERROR, fail_res.output
-    assert supervisor_calls == 1
+    assert len(captured["calls"]) == 1
 
 
 @pytest.mark.parametrize(
@@ -1005,6 +903,7 @@ def test_vtb_run_with_workers_preflight_checks_mounted_apps(
 def test_vtb_run_with_workers_preflight_fails_closed_on_malformed_or_broken_mount(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
+    fake_supervisor: Callable[..., dict[str, Any]],
     mount_target: str,
     expected_fragment: str,
 ) -> None:
@@ -1026,20 +925,11 @@ def test_vtb_run_with_workers_preflight_fails_closed_on_malformed_or_broken_moun
 
     monkeypatch.setitem(sys.modules, broken_mod_name, broken_mod)
     monkeypatch.setitem(sys.modules, base_mod_name, base_mod)
-    monkeypatch.setattr(cli_run_mod, "build_server_command", lambda: ["vertebra-server"])
-
-    supervisor_called = False
-
-    def fail_if_called(**_kwargs: Any) -> int:
-        nonlocal supervisor_called
-        supervisor_called = True
-        return 0
-
-    monkeypatch.setattr(cli_run_mod, "run_supervisor", fail_if_called)
+    captured = fake_supervisor(cli_run_mod)
 
     res = runner.invoke(cli, ["run", f"{base_mod_name}:app", "--with-workers", "--no-banner"])
     assert res.exit_code == EXIT_CONFIG_ERROR, res.output
-    assert supervisor_called is False
+    assert captured["calls"] == []
     assert expected_fragment in res.output
 
 

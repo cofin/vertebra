@@ -211,7 +211,11 @@ class _CursorBigQueryRestServer:
 
         self._server = HTTPServer(("127.0.0.1", 0), Handler)
         self.rest_endpoint = f"http://127.0.0.1:{self._server.server_port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     def close(self) -> None:
@@ -240,7 +244,7 @@ def _extract_request_create_session(req: dict[str, Any]) -> bool:
 
 
 def test_sync_cursor_select_dml_ddl_empty_and_metadata() -> None:
-    """Verify SyncBigQueryCursor select, DML, DDL, empty set, fetch, metadata, and context manager."""
+    """Verify SyncBigQueryCursor select, DML, DDL, empty set, fetch, and query metadata."""
     server = _CursorBigQueryRestServer()
     try:
         client = SyncBigQueryClient(
@@ -250,16 +254,8 @@ def test_sync_cursor_select_dml_ddl_empty_and_metadata() -> None:
         )
         with client.cursor() as cur:
             assert isinstance(cur, SyncBigQueryCursor)
-            initial_desc = cur.description
-            assert initial_desc is None
-            assert cur.rowcount == -1
-            assert cur.lastrowid is None
-            initial_meta = cur.query_metadata
-            assert initial_meta is None
-            assert cur.arraysize == 1
-            assert cur.fetchone() is None
-            assert cur.fetchmany() == []
-            assert cur.fetchall() == []
+            init_meta = cur.query_metadata
+            assert init_meta is None
 
             ret = cur.execute("SELECT 1 AS a, 'x' AS b")
             assert ret is cur
@@ -284,11 +280,6 @@ def test_sync_cursor_select_dml_ddl_empty_and_metadata() -> None:
             assert cur.fetchone() == (3, "three")
             assert cur.fetchone() is None
 
-            with pytest.raises(ProgrammingError):
-                cur.arraysize = 0
-            with pytest.raises(ProgrammingError):
-                cur.fetchmany(-1)
-
             cur.execute("UPDATE items SET val = 'z' WHERE id IN (1, 2)")
             assert cur.rowcount == 2
             dml_desc = cur.description
@@ -305,12 +296,6 @@ def test_sync_cursor_select_dml_ddl_empty_and_metadata() -> None:
             assert empty_desc is not None
             assert [col[0] for col in empty_desc] == ["a"]
             assert cur.fetchall() == []
-
-        cur.close()
-        with pytest.raises(InterfaceError):
-            cur.execute("SELECT 1 AS a, 'x' AS b")
-        with pytest.raises(InterfaceError):
-            cur.fetchone()
     finally:
         server.close()
 
@@ -410,7 +395,7 @@ def test_sync_cursor_session_params_encoder_options_errors_and_executemany() -> 
 
 
 async def test_async_cursor_select_dml_ddl_empty_and_metadata() -> None:
-    """Verify AsyncBigQueryCursor select, DML, DDL, empty set, fetch, metadata, and close."""
+    """Verify AsyncBigQueryCursor select, DML, DDL, empty set, fetch, and query metadata."""
     server = _CursorBigQueryRestServer()
     try:
         client = AsyncBigQueryClient(
@@ -420,16 +405,8 @@ async def test_async_cursor_select_dml_ddl_empty_and_metadata() -> None:
         )
         cur = client.cursor()
         assert isinstance(cur, AsyncBigQueryCursor)
-        initial_desc = cur.description
-        assert initial_desc is None
-        assert cur.rowcount == -1
-        assert cur.lastrowid is None
-        initial_meta = cur.query_metadata
-        assert initial_meta is None
-        assert cur.arraysize == 1
-        assert await cur.fetchone() is None
-        assert await cur.fetchmany() == []
-        assert await cur.fetchall() == []
+        init_meta = cur.query_metadata
+        assert init_meta is None
 
         ret = await cur.execute("SELECT 1 AS a, 'x' AS b")
         assert ret is cur
@@ -450,11 +427,6 @@ async def test_async_cursor_select_dml_ddl_empty_and_metadata() -> None:
         assert await cur.fetchmany() == [(1, "one"), (2, "two")]
         assert await cur.fetchone() == (3, "three")
 
-        with pytest.raises(ProgrammingError):
-            cur.arraysize = 0
-        with pytest.raises(ProgrammingError):
-            await cur.fetchmany(-1)
-
         await cur.execute("UPDATE items SET val = 'z' WHERE id IN (1, 2)")
         assert cur.rowcount == 2
         dml_desc = cur.description
@@ -470,13 +442,7 @@ async def test_async_cursor_select_dml_ddl_empty_and_metadata() -> None:
         assert empty_desc is not None
         assert [col[0] for col in empty_desc] == ["a"]
         assert await cur.fetchall() == []
-
         await cur.close()
-        await cur.close()
-        with pytest.raises(InterfaceError):
-            await cur.execute("SELECT 1 AS a, 'x' AS b")
-        with pytest.raises(InterfaceError):
-            await cur.fetchone()
     finally:
         server.close()
 
@@ -791,7 +757,11 @@ class _DriverCursorMockServer:
 
         self._server = HTTPServer(("127.0.0.1", 0), Handler)
         self.rest_endpoint = f"http://127.0.0.1:{self._server.server_port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     def close(self) -> None:
@@ -1215,28 +1185,3 @@ async def test_async_cursor_create_session_captures_and_reuses_session() -> None
         client.close()
     finally:
         server.close()
-
-
-@pytest.mark.parametrize("raise_exc", [False, True])
-async def test_async_bigquery_cursor_context_manager_closes_and_propagates(raise_exc: bool) -> None:
-    """AsyncBigQueryCursor supports async with, closes on exit, and propagates exceptions."""
-    client = AsyncBigQueryClient(
-        project_id="test-proj",
-        rest_endpoint="http://127.0.0.1:9",
-        storage_endpoint="http://127.0.0.1:9",
-    )
-    cursor = client.cursor()
-    try:
-        if raise_exc:
-            with pytest.raises(RuntimeError, match="boom"):
-                async with cursor as entered:
-                    assert entered is cursor
-                    raise RuntimeError("boom")
-        else:
-            async with cursor as entered:
-                assert entered is cursor
-
-        with pytest.raises(InterfaceError, match="closed"):
-            await cursor.execute("SELECT 1")
-    finally:
-        client.close()

@@ -1,7 +1,6 @@
 """Unit tests for core plugin protocols, PluginRegistry, MsgspecDIPlugin, and AppConfig."""
 
 import inspect
-import subprocess
 import sys
 import threading
 import uuid
@@ -233,21 +232,6 @@ def test_base_plugin_default_hooks_are_safe_noops() -> None:
     with cli_plugin.server_lifespan(object()):
         entered = True
     assert entered is True
-
-
-def test_importing_plugins_module_does_not_import_click() -> None:
-    """Importing vertebra.framework.plugins avoids loading Click at runtime."""
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys, vertebra.framework.plugins; assert 'click' not in sys.modules",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
 
 
 def test_plugin_registry_multi_protocol_bucketing_and_deduplication() -> None:

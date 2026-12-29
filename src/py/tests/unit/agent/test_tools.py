@@ -1,7 +1,5 @@
 """Unit tests for agent provider tools, MCP UI metadata decorators, and agent module import order."""
 
-import subprocess
-import sys
 from collections.abc import Mapping
 from typing import Annotated, Any, cast
 
@@ -230,31 +228,6 @@ def test_mcp_tool_rejects_invalid_ui_visibility(bad_visibility: Any) -> None:
     """Invalid SEP-1865 ui_visibility tokens raise ValueError at decoration time."""
     with pytest.raises(ValueError, match="ui_visibility"):
         mcp_tool(ui_visibility=bad_visibility)
-
-
-@pytest.mark.parametrize(
-    "import_order",
-    [
-        ("vertebra.agent.planning", "vertebra.agent.workflow"),
-        ("vertebra.agent.workflow", "vertebra.agent.planning"),
-        ("vertebra.agent", "vertebra.agent.agents", "vertebra.agent.planning", "vertebra.agent.workflow"),
-    ],
-)
-def test_agent_planning_and_workflow_fresh_interpreter_import_order(import_order: tuple[str, ...]) -> None:
-    """Verify planning and workflow import cleanly in any order in a fresh interpreter."""
-    imports_stmt = "; ".join(f"import {mod}" for mod in import_order)
-    code = (
-        f"{imports_stmt}; "
-        "from vertebra.agent.planning import PlanNode, PlanTree; "
-        "from vertebra.agent.workflow import Workflow; "
-        "tree = PlanTree(root_id='root'); "
-        "tree.add_node(PlanNode(id='step1', title='Step 1')); "
-        "wf = tree.to_workflow(); "
-        "assert isinstance(wf, Workflow); "
-        "assert 'step1' in wf.nodes"
-    )
-    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-    assert res.returncode == 0, res.stderr
 
 
 async def test_schema_builder_strips_native_di_annotations_and_rejects_spoofing() -> None:

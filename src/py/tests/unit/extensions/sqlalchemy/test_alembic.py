@@ -1,5 +1,8 @@
 """Unit tests for SQLAlchemy Alembic impls, column comparators, and DDL operations."""
 
+import io
+from collections.abc import Sequence
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -10,12 +13,15 @@ from alembic.operations import Operations
 from alembic.operations.ops import AlterColumnOp, ModifyTableOps, UpgradeOps
 from alembic.runtime.migration import MigrationContext as AlembicMigrationContext
 from alembic.util import PriorityDispatchResult
-from sqlalchemy import Column, Integer, MetaData, Table, create_engine, text
+from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, insert, text
+from sqlalchemy.schema import CreateTable
 from sqlalchemy.types import UserDefinedType
 
+from tests._support.sql_adapters.spanner import ClosableFakeSpannerClient
 from vertebra.db.adapters.postgres import (
     PostgreSQLConfig,
 )
+from vertebra.db.adapters.spanner import SpannerConfig, SyncSpannerDriver
 from vertebra.db.dbapi import (
     SyncDBAPIModule,
 )
@@ -318,3 +324,80 @@ def test_alembic_duckdb_vector_reflection_comparison() -> None:
     )
     assert non_vector_op.modify_type is non_vector_meta
     assert SybaseAlembicImpl.transactional_ddl is False
+
+
+def test_spanner_alembic_impl_batches_ddl_in_exec_and_offline_sql() -> None:
+    """Verify SpannerAlembicImpl._exec batches online DDL until emit_commit/DML and emits offline SQL."""
+    batched_calls: list[list[str]] = []
+    executed_dml: list[Any] = []
+
+    class _RecordingSpannerClient(ClosableFakeSpannerClient):
+        def update_ddl(self, statements: Sequence[str] | str) -> str:
+            stmt_list = [statements] if isinstance(statements, str) else list(statements)
+            batched_calls.append(stmt_list)
+            return super().update_ddl(stmt_list)
+
+    sp_driver = SyncSpannerDriver(
+        SpannerConfig(
+            project_id="core-proj",
+            instance_id="prod-inst",
+            database_id="music-db",
+            endpoint="http://localhost:9010",
+        ),
+        client=_RecordingSpannerClient(),
+    )
+
+    class _FakeSAConnection:
+        def __init__(self, driver_obj: Any) -> None:
+            self.connection = SimpleNamespace(dbapi_connection=SimpleNamespace(driver=driver_obj))
+
+        def execution_options(self, **_kw: Any) -> "_FakeSAConnection":
+            return self
+
+        def execute(self, construct: Any, params: Any = None) -> None:
+            executed_dml.append((str(construct), params))
+
+    sp_dialect: Any = SyncSpannerDialect()
+    fake_conn: Any = _FakeSAConnection(sp_driver)
+    online_impl = SpannerAlembicImpl(sp_dialect, fake_conn, False, False, None, {})
+
+    meta = MetaData()
+    singers = Table("Singers", meta, Column("SingerId", Integer, primary_key=True))
+    albums = Table("Albums", meta, Column("AlbumId", Integer, primary_key=True), Column("Title", String(64)))
+    version_tbl = online_impl.version_table_impl(
+        version_table="alembic_version",
+        version_table_schema=None,
+        version_table_pk=True,
+    )
+
+    online_impl._exec(CreateTable(singers))
+    online_impl._exec(CreateTable(albums))
+    assert len(online_impl._ddl_buffer) == 2
+    assert batched_calls == []
+
+    online_impl.emit_commit()
+    assert not online_impl._ddl_buffer
+    assert len(batched_calls) == 1
+    assert len(batched_calls[0]) == 2
+    assert "CREATE TABLE" in batched_calls[0][0]
+    assert "Singers" in batched_calls[0][0]
+    assert "Albums" in batched_calls[0][1]
+
+    online_impl._exec(CreateTable(singers))
+    assert len(online_impl._ddl_buffer) == 1
+    online_impl._exec(insert(version_tbl).values(version_num="rev001"))
+    assert not online_impl._ddl_buffer
+    assert len(batched_calls) == 2
+    assert len(executed_dml) == 1
+    assert "alembic_version" in executed_dml[0][0]
+
+    sql_buf = io.StringIO()
+    offline_impl = SpannerAlembicImpl(sp_dialect, None, True, False, sql_buf, {})
+    offline_impl._exec(CreateTable(singers))
+    offline_impl.emit_commit()
+    offline_sql = sql_buf.getvalue()
+    assert not offline_impl._ddl_buffer
+    assert "CREATE TABLE" in offline_sql
+    assert "Singers" in offline_sql
+    assert ";" in offline_sql
+    assert "COMMIT;" in offline_sql

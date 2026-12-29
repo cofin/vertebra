@@ -3,15 +3,14 @@
 import gc
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 import msgspec
 import pytest
 
-from tests.unit.wasm._fake_wasmtime import build_fake_wasmtime_module
 from vertebra import wasm as wasm_mod
 from vertebra._vertebra import Request
 from vertebra.extensions.litestar import VertebraConfig, VertebraPlugin
@@ -187,6 +186,245 @@ _PRODUCTION_POLICY = WASMSandboxPolicy(
     allow_network=False,
 )
 _requires_wasmtime = pytest.mark.skipif(wasm_mod._wasmtime is None, reason="wasmtime extra is not installed")
+
+
+_UNSET: Any = object()
+
+
+def build_fake_wasmtime_module(
+    *,
+    epoch_interruption: bool = False,
+    wasi: bool = False,
+    wasi_http: bool = False,
+    component: bool = False,
+    on_increment: Callable[[], object] | None = None,
+    set_limits_failures: int = 0,
+    exports: Mapping[str, Any] | None = None,
+    linker_exports: Mapping[str, Any] | None = None,
+    imports_spec: Sequence[Any] = (),
+    component_imports: Mapping[str, Any] | Mapping[bytes, Mapping[str, Any]] | None = None,
+    component_type: Any = _UNSET,
+    component_funcs: Mapping[str, Callable[..., Any]] | None = None,
+    events: list[tuple[str, Any]] | None = None,
+) -> SimpleNamespace:
+    """Build a slim drop-in ``wasmtime`` namespace covering features exercised by this module."""
+    recorded: list[tuple[str, Any]] = events if events is not None else []
+    epoch_writes: list[bool] = []
+    limit_failures = iter(range(set_limits_failures))
+    core_exports = dict(exports) if exports is not None else {}
+    wasi_linker_exports = dict(linker_exports) if linker_exports is not None else core_exports
+    comp_funcs = dict(component_funcs) if component_funcs is not None else {}
+
+    class _Config:
+        def __init__(self) -> None:
+            self.consume_fuel = False
+            self._epoch_interruption = False
+
+    if epoch_interruption:
+
+        def _set_epoch(self: _Config, value: bool) -> None:
+            self._epoch_interruption = value
+            epoch_writes.append(value)
+
+        cast("Any", _Config).epoch_interruption = property(fset=_set_epoch)
+
+    class _Engine:
+        def __init__(self, config: _Config) -> None:
+            self.config = config
+            recorded.append(("engine_init", (config.consume_fuel, config._epoch_interruption)))
+
+    if epoch_interruption:
+
+        def _inc_epoch(self: _Engine) -> None:
+            _ = self
+            recorded.append(("increment_epoch", None))
+            if on_increment is not None:
+                on_increment()
+
+        cast("Any", _Engine).increment_epoch = _inc_epoch
+
+    class _Module:
+        imports: tuple[Any, ...] = tuple(imports_spec)
+
+        def __init__(self, engine: _Engine, raw: bytes) -> None:
+            self.engine = engine
+            self.raw = raw
+
+    class _Store:
+        def __init__(self, engine: _Engine) -> None:
+            self.engine = engine
+
+        def set_fuel(self, fuel: int) -> None:
+            recorded.append(("set_fuel", fuel))
+
+        def set_limits(self, *, memory_size: int, table_elements: int = -1) -> None:
+            if next(limit_failures, None) is not None:
+                msg = f"limits rejected {memory_size}"
+                raise RuntimeError(msg)
+            recorded.append(("set_limits", (memory_size, table_elements)))
+
+    if epoch_interruption:
+
+        def _set_deadline(self: _Store, ticks: int) -> None:
+            _ = self
+            recorded.append(("set_epoch_deadline", ticks))
+
+        cast("Any", _Store).set_epoch_deadline = _set_deadline
+
+    if wasi:
+
+        def _set_wasi(self: _Store, wasi_cfg: Any) -> None:
+            _ = self
+            recorded.append(("set_wasi", wasi_cfg.inherited_env))
+
+        cast("Any", _Store).set_wasi = _set_wasi
+
+    if wasi_http:
+
+        def _set_wasi_http(self: _Store) -> None:
+            _ = self
+            recorded.append(("set_wasi_http", None))
+
+        cast("Any", _Store).set_wasi_http = _set_wasi_http
+
+    class _Instance:
+        def __init__(
+            self,
+            store: _Store,
+            module: _Module,
+            imports: list[Any],
+            *,
+            table: dict[str, Any] | None = None,
+            event: str = "direct_instance",
+        ) -> None:
+            _ = (store, module, imports)
+            self._table = core_exports if table is None else table
+            recorded.append((event, None))
+
+        def exports(self, _store: _Store) -> dict[str, Any]:
+            return dict(self._table)
+
+    namespace: dict[str, Any] = {
+        "Config": _Config,
+        "Engine": _Engine,
+        "Module": _Module,
+        "Store": _Store,
+        "Instance": _Instance,
+        "events": recorded,
+        "epoch_interruption_writes": epoch_writes,
+    }
+
+    if wasi:
+
+        class _WasiConfig:
+            def __init__(self) -> None:
+                self.inherited_env = False
+                recorded.append(("wasi_init", None))
+
+            def inherit_env(self) -> None:
+                self.inherited_env = True
+                recorded.append(("inherit_env", None))
+
+            def inherit_network(self, allow: bool) -> None:
+                recorded.append(("inherit_network", allow))
+
+            def _set_env(self, pairs: Sequence[tuple[str, str]]) -> None:
+                recorded.append(("env", list(pairs)))
+
+            env = property(fset=_set_env)
+
+            def preopen_dir(self, host_path: str, guest_path: str, fs_mutable: bool = True) -> None:
+                recorded.append(("preopen_dir", (host_path, guest_path, fs_mutable)))
+
+        class _InstancePre:
+            def __init__(self, module: _Module, table: dict[str, Any]) -> None:
+                self._module = module
+                self._table = table
+
+            def instantiate(self, store: _Store) -> _Instance:
+                recorded.append(("instance_pre_instantiate", None))
+                return _Instance(store, self._module, [], table=self._table)
+
+        class _Linker:
+            def __init__(self, engine: _Engine) -> None:
+                self.engine = engine
+                self.defined_wasi = False
+
+            def define_wasi(self) -> None:
+                self.defined_wasi = True
+                recorded.append(("define_wasi", None))
+
+            def instantiate_pre(self, module: _Module) -> _InstancePre:
+                recorded.append(("linker_instantiate_pre", self.defined_wasi))
+                return _InstancePre(module, wasi_linker_exports if self.defined_wasi else core_exports)
+
+            def instantiate(self, store: _Store, module: _Module) -> _Instance:
+                table = wasi_linker_exports if self.defined_wasi else core_exports
+                return _Instance(store, module, [], table=table, event="linker_instantiate")
+
+        namespace["WasiConfig"] = _WasiConfig
+        namespace["Linker"] = _Linker
+
+    if component:
+
+        class _CompType:
+            def __init__(self, raw: bytes) -> None:
+                self._raw = raw
+
+            def imports(self, _engine: _Engine) -> dict[str, Any]:
+                if component_imports is None:
+                    return {}
+                if component_imports and isinstance(next(iter(component_imports)), bytes):
+                    by_bytes = cast("Mapping[bytes, Mapping[str, Any]]", component_imports)
+                    return dict(by_bytes[self._raw])
+                by_name = cast("Mapping[str, Any]", component_imports)
+                return dict(by_name)
+
+        class _Component:
+            def __init__(self, engine: _Engine, raw: bytes) -> None:
+                self.engine = engine
+                self.raw = raw
+                if component_type != "missing":
+                    self.type = _CompType(raw) if component_type is _UNSET else component_type
+
+        class _CompInstance:
+            def get_export_index(self, _store: _Store, name: str, instance: Any = None) -> Any:
+                if instance is None:
+                    if any(key.startswith(f"{name}#") for key in comp_funcs):
+                        return ("iface", name)
+                    return ("func", name) if name in comp_funcs else None
+                full = f"{instance[1]}#{name}"
+                return ("member", full) if full in comp_funcs else None
+
+            def get_func(self, _store: _Store, index: Any) -> Callable[..., Any] | None:
+                if isinstance(index, str):
+                    return comp_funcs.get(index)
+                if isinstance(index, tuple):
+                    return comp_funcs.get(index[1])
+                return None
+
+        class _CompLinker:
+            def __init__(self, engine: _Engine) -> None:
+                self.engine = engine
+
+            def add_wasip2(self) -> None:
+                recorded.append(("add_wasip2", None))
+
+            def instantiate(self, _store: _Store, _component: _Component) -> _CompInstance:
+                recorded.append(("component_instantiate", None))
+                return _CompInstance()
+
+        if wasi_http:
+
+            def _add_wasi_http(self: _CompLinker) -> None:
+                _ = self
+                recorded.append(("add_wasi_http", None))
+
+            cast("Any", _CompLinker).add_wasi_http = _add_wasi_http
+
+        namespace["component"] = SimpleNamespace(Component=_Component, Linker=_CompLinker)
+
+    return SimpleNamespace(**namespace)
 
 
 class MyStruct(msgspec.Struct):

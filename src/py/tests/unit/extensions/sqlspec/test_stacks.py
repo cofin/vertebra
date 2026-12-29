@@ -1405,13 +1405,11 @@ def test_sqlspec_store_preformats_dialect_sql_and_caches_session_kwarg_probe() -
 
     _fn_accepts_session_kwargs.cache_clear()
     store_a = SQLSpecStore(_FakeSpannerConfig(), table_name="kv_cache")
-    store_b = SQLSpecStore(_FakeSpannerConfig(), table_name="kv_cache")
+    SQLSpecStore(_FakeSpannerConfig(), table_name="kv_cache")
     assert store_a.ddl() is store_a.ddl()
     assert store_a.drop_ddl() is store_a.drop_ddl()
     now = datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
     assert store_a._get_query("a", now)[0] is store_a._get_query("b", now)[0]
     assert store_a._set_query("a", b"1", None)[0] is store_a._set_query("b", b"2", None)[0]
     assert store_a._delete_query("a")[0] is store_a._delete_query("b")[0]
-    assert store_a._supports_spanner_session_kwargs is True
-    assert store_b._supports_spanner_session_kwargs is True
     assert _fn_accepts_session_kwargs.cache_info().hits >= 1

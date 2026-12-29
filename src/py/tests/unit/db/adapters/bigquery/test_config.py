@@ -162,42 +162,6 @@ def test_bigquery_core_arrow_ipc_coercion_preserves_bytes_casts_dictionaries_and
         assert batch_sink.getvalue().size <= 9 * 1024 * 1024
 
 
-@pytest.mark.parametrize(
-    ("symbol_name", "target_module", "expected_module"),
-    [
-        ("SyncBigQueryDriver", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.driver"),
-        ("SyncBigQueryDriver", "vertebra.db.adapters.bigquery.driver", "vertebra.db.adapters.bigquery.driver"),
-        ("SyncBigQueryDriver", "vertebra.db.adapters.bigquery.driver", "vertebra.db.adapters.bigquery.driver"),
-        ("AsyncBigQueryDriver", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.driver"),
-        ("AsyncBigQueryDriver", "vertebra.db.adapters.bigquery.driver", "vertebra.db.adapters.bigquery.driver"),
-        ("AsyncBigQueryDriver", "vertebra.db.adapters.bigquery.driver", "vertebra.db.adapters.bigquery.driver"),
-        ("BigQueryCore", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.core"),
-        ("BigQueryTableIdentifier", "vertebra.db.adapters.bigquery.core", "vertebra.db.adapters.bigquery.core"),
-        ("ObjectRef", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.object_tables"),
-        ("ObjectTableConfig", "vertebra.db.adapters.bigquery", "vertebra.db.adapters.bigquery.object_tables"),
-        (
-            "hydrate_object_refs_sync",
-            "vertebra.db.adapters.bigquery.object_tables",
-            "vertebra.db.adapters.bigquery.object_tables",
-        ),
-        (
-            "hydrate_object_refs_async",
-            "vertebra.db.adapters.bigquery.object_tables",
-            "vertebra.db.adapters.bigquery.object_tables",
-        ),
-    ],
-)
-def test_bigquery_submodule_import_identity(
-    symbol_name: str,
-    target_module: str,
-    expected_module: str,
-) -> None:
-    """Verify BigQuery package exports resolve identically to their owning submodules."""
-    mod = importlib.import_module(target_module)
-    exp_mod = importlib.import_module(expected_module)
-    assert getattr(mod, symbol_name) is getattr(exp_mod, symbol_name)
-
-
 def test_bigquery_package_import_is_lazy() -> None:
     """Verify importing vertebra.db.adapters.bigquery defers driver and object_tables loading."""
     saved = {

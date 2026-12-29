@@ -1,14 +1,21 @@
 """Shared test doubles for cloud storage, GCP OAuth2, metadata server, IAM, and GCS endpoints."""
 
 import base64
+import functools
+import ipaddress
 import threading
 import time
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -20,6 +27,9 @@ __all__ = (
     "RecordingNativeStore",
     "RecordingUpload",
     "b64url_encode",
+    "cached_self_signed_tls_pem",
+    "generate_rsa_key_pair_pem",
+    "generate_self_signed_tls_pem",
     "make_mock_jwt",
     "token_server",
 )
@@ -372,7 +382,11 @@ class MockTokenServer:
         self._server = _HighConcurrencyHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self._server.server_port
         self.base_url = f"http://127.0.0.1:{self.port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     def close(self) -> None:
@@ -643,3 +657,93 @@ class MockIamHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+@functools.lru_cache(maxsize=1)
+def generate_rsa_key_pair_pem() -> tuple[str, str]:
+    """Generate and cache a 2048-bit RSA PKCS#8 private key and SubjectPublicKeyInfo public key PEM pair."""
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    public_pem = (
+        private_key.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("ascii")
+    )
+    return private_pem, public_pem
+
+
+def generate_self_signed_tls_pem(
+    common_name: str,
+    *,
+    subject_alt_names: tuple[str, ...] = (),
+    is_ca: bool | None = None,
+    days: int = 1,
+) -> tuple[str, str]:
+    """Generate a fresh self-signed X.509 certificate and RSA 2048-bit private key PEM pair.
+
+    Args:
+        common_name: Subject and issuer ``CN`` attribute.
+        subject_alt_names: Optional SAN entries prefixed with ``DNS:`` or ``IP:``.
+        is_ca: When set, adds a critical ``BasicConstraints`` extension with ``ca=is_ca``.
+        days: Validity duration in days starting five minutes in the past.
+
+    Returns:
+        Tuple of ``(cert_pem, key_pem)`` UTF-8 strings.
+    """
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+    now = datetime.now(UTC)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=days))
+    )
+    if subject_alt_names:
+        general_names: list[x509.GeneralName] = []
+        for entry in subject_alt_names:
+            if entry.startswith("DNS:"):
+                general_names.append(x509.DNSName(entry[4:]))
+            elif entry.startswith("IP:"):
+                general_names.append(x509.IPAddress(ipaddress.ip_address(entry[3:])))
+            else:
+                msg = f"Unsupported SubjectAltName entry: {entry!r}"
+                raise ValueError(msg)
+        builder = builder.add_extension(x509.SubjectAlternativeName(general_names), critical=False)
+    if is_ca is not None:
+        builder = builder.add_extension(x509.BasicConstraints(ca=is_ca, path_length=None), critical=True)
+    cert = builder.sign(private_key, hashes.SHA256())
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+    key_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    return cert_pem, key_pem
+
+
+@functools.lru_cache(maxsize=32)
+def cached_self_signed_tls_pem(
+    common_name: str,
+    *,
+    subject_alt_names: tuple[str, ...] = (),
+    is_ca: bool | None = None,
+    days: int = 1,
+) -> tuple[str, str]:
+    """Return a cached self-signed X.509 certificate and private key PEM pair keyed by parameters."""
+    return generate_self_signed_tls_pem(
+        common_name,
+        subject_alt_names=subject_alt_names,
+        is_ca=is_ca,
+        days=days,
+    )

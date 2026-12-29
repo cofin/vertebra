@@ -6,6 +6,7 @@ import sys
 import tarfile
 import tomllib
 import zipfile
+from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -28,11 +29,27 @@ from tools.scripts.verify_wheels import (
 )
 
 from vertebra import _vertebra
+from vertebra.build import _bundler
+from vertebra.db.adapters.bigquery import AsyncBigQueryDriver, SyncBigQueryDriver
 from vertebra.db.adapters.databricks import AsyncDatabricksDriver, DatabricksConfig, SyncDatabricksDriver
+from vertebra.db.adapters.databricks.core import DatabricksCore
 from vertebra.db.adapters.db2 import AsyncDB2Driver, DB2Config, SyncDB2Driver
+from vertebra.db.adapters.db2.core import DB2Core
 from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuckDBDriver
+from vertebra.db.adapters.mongodb import AsyncMongoDBDriver, MongoDBConfig, SyncMongoDBDriver
+from vertebra.db.adapters.mongodb.core import load_native_mongodb
+from vertebra.db.adapters.mssql import AsyncMSSQLDriver, SyncMSSQLDriver
+from vertebra.db.adapters.mysql import AsyncMySQLDriver, SyncMySQLDriver
+from vertebra.db.adapters.oracle import AsyncOracleDriver, SyncOracleDriver
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
+from vertebra.db.adapters.redis import AsyncRedisDriver, SyncRedisDriver
+from vertebra.db.adapters.spanner import AsyncSpannerDriver, SyncSpannerDriver
+from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
+from vertebra.db.adapters.sybase import AsyncSybaseDriver, SyncSybaseDriver
+from vertebra.db.adapters.sybase.core import SybaseCore
+from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver
 from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
+from vertebra.storage.signing import _ensure_native_module as storage_ensure_native
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
 
@@ -181,23 +198,257 @@ def test_vertebra_duckdb_wheel_pyproject_includes_only_duckdb_stub() -> None:
     assert any("bigquery" in pat and "duckdb" not in pat for pat in excludes)
 
 
-@pytest.mark.parametrize(
-    "driver_cls",
-    [SyncDuckDBDriver, AsyncDuckDBDriver],
-    ids=["sync_driver", "async_driver"],
+_DATABRICKS_TEST_CFG = DatabricksConfig(
+    host="example.cloud.databricks.com",
+    http_path="/sql/1.0/warehouses/wh1",
+    token="test-token-placeholder",
 )
-def test_duckdb_drivers_raise_missing_dependency_error_when_wheel_absent(
-    driver_cls: type[Any],
+_DB2_TEST_CFG = DB2Config(host="127.0.0.1", port=50000, database="testdb", user="db2inst1")
+
+_OPTIONAL_NATIVE_MISSING_PROBES: tuple[tuple[str, str, str, Callable[[], Any]], ...] = (
+    (
+        "bigquery-sync",
+        "vertebra.db.adapters.bigquery._native",
+        "vertebra-core[bigquery]",
+        lambda: SyncBigQueryDriver(project_id="test-proj")._ensure_client(),
+    ),
+    (
+        "bigquery-async",
+        "vertebra.db.adapters.bigquery._native",
+        "vertebra-core[bigquery]",
+        lambda: AsyncBigQueryDriver(project_id="test-proj")._ensure_client(),
+    ),
+    (
+        "bundler",
+        "vertebra.build._native",
+        "vertebra-core[bundler]",
+        lambda: _bundler.Bundler,
+    ),
+    (
+        "databricks-core",
+        "vertebra.db.adapters.databricks._native",
+        "vertebra-core[databricks]",
+        DatabricksCore.load_native_module,
+    ),
+    (
+        "databricks-sync",
+        "vertebra.db.adapters.databricks._native",
+        "vertebra-core[databricks]",
+        lambda: SyncDatabricksDriver(_DATABRICKS_TEST_CFG).connect(),
+    ),
+    (
+        "databricks-async",
+        "vertebra.db.adapters.databricks._native",
+        "vertebra-core[databricks]",
+        lambda: asyncio.run(AsyncDatabricksDriver(_DATABRICKS_TEST_CFG).connect()),
+    ),
+    (
+        "db2-core",
+        "vertebra.db.adapters.db2._native",
+        "vertebra-core[db2]",
+        DB2Core.require_native_module,
+    ),
+    (
+        "db2-sync",
+        "vertebra.db.adapters.db2._native",
+        "vertebra-core[db2]",
+        lambda: SyncDB2Driver(_DB2_TEST_CFG).connect(),
+    ),
+    (
+        "db2-async",
+        "vertebra.db.adapters.db2._native",
+        "vertebra-core[db2]",
+        lambda: asyncio.run(AsyncDB2Driver(_DB2_TEST_CFG).connect()),
+    ),
+    (
+        "duckdb-sync",
+        "vertebra.db.adapters.duckdb._native",
+        "vertebra-core[duckdb]",
+        lambda: SyncDuckDBDriver(DuckDBConfig()),
+    ),
+    (
+        "duckdb-async",
+        "vertebra.db.adapters.duckdb._native",
+        "vertebra-core[duckdb]",
+        lambda: AsyncDuckDBDriver(DuckDBConfig()),
+    ),
+    (
+        "mongodb-loader",
+        "vertebra.db.adapters.mongodb._native",
+        "vertebra-core[mongodb]",
+        load_native_mongodb,
+    ),
+    (
+        "mongodb-sync",
+        "vertebra.db.adapters.mongodb._native",
+        "vertebra-core[mongodb]",
+        lambda: SyncMongoDBDriver(MongoDBConfig())._ensure_client(),
+    ),
+    (
+        "mongodb-async",
+        "vertebra.db.adapters.mongodb._native",
+        "vertebra-core[mongodb]",
+        lambda: AsyncMongoDBDriver(MongoDBConfig())._ensure_client(),
+    ),
+    (
+        "mssql-sync",
+        "vertebra.db.adapters.mssql._native",
+        "vertebra-core[mssql]",
+        SyncMSSQLDriver,
+    ),
+    (
+        "mssql-async",
+        "vertebra.db.adapters.mssql._native",
+        "vertebra-core[mssql]",
+        AsyncMSSQLDriver,
+    ),
+    (
+        "mysql-sync",
+        "vertebra.db.adapters.mysql._native",
+        "vertebra-core[mysql]",
+        lambda: SyncMySQLDriver().connect(),
+    ),
+    (
+        "mysql-async",
+        "vertebra.db.adapters.mysql._native",
+        "vertebra-core[mysql]",
+        lambda: asyncio.run(AsyncMySQLDriver().connect()),
+    ),
+    (
+        "oracle-sync",
+        "vertebra.db.adapters.oracle._native",
+        "vertebra-core[oracle]",
+        SyncOracleDriver,
+    ),
+    (
+        "oracle-async",
+        "vertebra.db.adapters.oracle._native",
+        "vertebra-core[oracle]",
+        AsyncOracleDriver,
+    ),
+    (
+        "postgres-sync",
+        "vertebra.db.adapters.postgres._native",
+        "vertebra-core[postgres]",
+        lambda: SyncPostgreSQLDriver().connect(),
+    ),
+    (
+        "postgres-async",
+        "vertebra.db.adapters.postgres._native",
+        "vertebra-core[postgres]",
+        lambda: asyncio.run(AsyncPostgreSQLDriver().connect()),
+    ),
+    (
+        "postgres-queue",
+        "vertebra.db.adapters.postgres._native",
+        "vertebra-core[postgres]",
+        PostgreSQLQueueBackend,
+    ),
+    (
+        "redis-sync",
+        "vertebra.db.adapters.redis._native",
+        "vertebra-core[redis]",
+        SyncRedisDriver,
+    ),
+    (
+        "redis-async",
+        "vertebra.db.adapters.redis._native",
+        "vertebra-core[redis]",
+        AsyncRedisDriver,
+    ),
+    (
+        "spanner-sync",
+        "vertebra.db.adapters.spanner._native",
+        "vertebra-core[spanner]",
+        lambda: SyncSpannerDriver(
+            project_id="test-proj", instance_id="test-inst", database_id="test-db"
+        )._ensure_client(),
+    ),
+    (
+        "spanner-async",
+        "vertebra.db.adapters.spanner._native",
+        "vertebra-core[spanner]",
+        lambda: AsyncSpannerDriver(
+            project_id="test-proj", instance_id="test-inst", database_id="test-db"
+        )._ensure_client(),
+    ),
+    (
+        "sqlite-sync",
+        "vertebra.db.adapters.sqlite._native",
+        "vertebra-core[sqlite]",
+        lambda: SyncSQLiteDriver().connect(),
+    ),
+    (
+        "sqlite-async",
+        "vertebra.db.adapters.sqlite._native",
+        "vertebra-core[sqlite]",
+        lambda: asyncio.run(AsyncSQLiteDriver().connect()),
+    ),
+    (
+        "storage-signing",
+        "vertebra.storage._native",
+        "vertebra-core[storage]",
+        storage_ensure_native,
+    ),
+    (
+        "sybase-core",
+        "vertebra.db.adapters.sybase._native",
+        "vertebra-core[sybase]",
+        SybaseCore.require_native_module,
+    ),
+    (
+        "sybase-sync",
+        "vertebra.db.adapters.sybase._native",
+        "vertebra-core[sybase]",
+        lambda: SyncSybaseDriver().connect(),
+    ),
+    (
+        "sybase-async",
+        "vertebra.db.adapters.sybase._native",
+        "vertebra-core[sybase]",
+        lambda: asyncio.run(AsyncSybaseDriver().connect()),
+    ),
+    (
+        "valkey-sync",
+        "vertebra.db.adapters.valkey._native",
+        "vertebra-core[valkey]",
+        SyncValkeyDriver,
+    ),
+    (
+        "valkey-async",
+        "vertebra.db.adapters.valkey._native",
+        "vertebra-core[valkey]",
+        AsyncValkeyDriver,
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("probe_id", "module_name", "expected_install", "probe"),
+    _OPTIONAL_NATIVE_MISSING_PROBES,
+    ids=[item[0] for item in _OPTIONAL_NATIVE_MISSING_PROBES],
+)
+def test_optional_native_wheels_raise_missing_dependency_error_when_absent(
+    probe_id: str,
+    module_name: str,
+    expected_install: str,
+    probe: Callable[[], Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`SyncDuckDBDriver` and `AsyncDuckDBDriver` raise `MissingDependencyError` naming `vertebra-core[duckdb]`."""
-    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.duckdb._native", None)
-    reset_dependency_cache("vertebra.db.adapters.duckdb._native")
+    """Every optional native extension raises MissingDependencyError with its install extra when blocked."""
+    monkeypatch.setitem(sys.modules, module_name, None)
+    if probe_id == "bundler":
+        monkeypatch.delitem(_bundler.__dict__, "Bundler", raising=False)
+    reset_dependency_cache(module_name)
     try:
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[duckdb\]"):
-            driver_cls(DuckDBConfig())
+        with pytest.raises(MissingDependencyError) as exc_info:
+            probe()
+        assert exc_info.value.install_package == expected_install, probe_id
+        if probe_id != "storage-signing":
+            assert exc_info.value.package == expected_install, probe_id
+        assert expected_install in exc_info.value.hint, probe_id
     finally:
-        reset_dependency_cache("vertebra.db.adapters.duckdb._native")
+        reset_dependency_cache(module_name)
 
 
 @pytest.mark.parametrize(
@@ -240,39 +491,6 @@ def test_vertebra_mysql_runtime_module_surface() -> None:
     assert hasattr(mysql_mod, "MySQLWireTestServer")
 
 
-@pytest.mark.parametrize(
-    ("driver_cls", "is_async"),
-    [
-        (SyncDatabricksDriver, False),
-        (AsyncDatabricksDriver, True),
-    ],
-    ids=["sync_driver", "async_driver"],
-)
-def test_databricks_drivers_raise_missing_dependency_error_when_wheel_absent(
-    driver_cls: type[Any],
-    is_async: bool,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """`SyncDatabricksDriver` and `AsyncDatabricksDriver` raise `MissingDependencyError` naming `vertebra-core[databricks]`."""
-    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.databricks._native", None)
-    reset_dependency_cache("vertebra.db.adapters.databricks._native")
-    cfg = DatabricksConfig(
-        host="example.cloud.databricks.com",
-        http_path="/sql/1.0/warehouses/wh1",
-        token="test-token-placeholder",
-    )
-    try:
-        driver = driver_cls(cfg)
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[databricks\]") as exc_info:
-            if is_async:
-                asyncio.run(driver.connect())
-            else:
-                driver.connect()
-        assert exc_info.value.install_package == "vertebra-core[databricks]"
-    finally:
-        reset_dependency_cache("vertebra.db.adapters.databricks._native")
-
-
 def test_vertebra_databricks_runtime_module_surface() -> None:
     """`vertebra.db.adapters.databricks._native` exposes sync/async clients and cursors with `GIL_USED=False`."""
     databricks_mod = pytest.importorskip("vertebra.db.adapters.databricks._native")
@@ -281,35 +499,6 @@ def test_vertebra_databricks_runtime_module_surface() -> None:
     assert hasattr(databricks_mod, "AsyncDatabricksClient")
     assert hasattr(databricks_mod, "SyncDatabricksCursor")
     assert hasattr(databricks_mod, "AsyncDatabricksCursor")
-
-
-@pytest.mark.parametrize(
-    ("driver_cls", "is_async"),
-    [
-        (SyncDB2Driver, False),
-        (AsyncDB2Driver, True),
-    ],
-    ids=["sync_driver", "async_driver"],
-)
-def test_db2_drivers_raise_missing_dependency_error_when_wheel_absent(
-    driver_cls: type[Any],
-    is_async: bool,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """`SyncDB2Driver` and `AsyncDB2Driver` raise `MissingDependencyError` naming `vertebra-core[db2]`."""
-    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.db2._native", None)
-    reset_dependency_cache("vertebra.db.adapters.db2._native")
-    cfg = DB2Config(host="127.0.0.1", port=50000, database="testdb", user="db2inst1")
-    try:
-        driver = driver_cls(cfg)
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[db2\]") as exc_info:
-            if is_async:
-                asyncio.run(driver.connect())
-            else:
-                driver.connect()
-        assert exc_info.value.install_package == "vertebra-core[db2]"
-    finally:
-        reset_dependency_cache("vertebra.db.adapters.db2._native")
 
 
 def _write_wheel_archive(path: Path, entries: dict[str, bytes]) -> Path:
@@ -560,27 +749,6 @@ def test_postgres_sdist_verifier_rejects_missing_files(tmp_path: Path, sdist_ent
     )
     with pytest.raises(RuntimeError, match="missing required entries"):
         verify_companion_sdist_contents(bad_sdist, package="postgres")
-
-
-def test_postgres_missing_dependency_fail_loud_probes_without_native_extension(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sync connect, async connect, and PostgreSQLQueueBackend raise MissingDependencyError without postgres `_native`."""
-    reset_dependency_cache()
-    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.postgres._native", None)
-    try:
-        with pytest.raises(MissingDependencyError) as sync_exc:
-            SyncPostgreSQLDriver().connect()
-        assert sync_exc.value.package == "vertebra-core[postgres]"
-        assert sync_exc.value.install_package == "vertebra-core[postgres]"
-
-        with pytest.raises(MissingDependencyError) as async_exc:
-            asyncio.run(AsyncPostgreSQLDriver().connect())
-        assert async_exc.value.package == "vertebra-core[postgres]"
-
-        with pytest.raises(MissingDependencyError) as queue_exc:
-            PostgreSQLQueueBackend()
-        assert queue_exc.value.package == "vertebra-core[postgres]"
-    finally:
-        reset_dependency_cache()
 
 
 def test_root_pyproject_isolates_postgres_bench_comparators() -> None:

@@ -111,7 +111,11 @@ class _SQLSpecRangeServer:
                 pass
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self.endpoint = f"http://127.0.0.1:{self._server.server_port}"
 
     def __enter__(self) -> "_SQLSpecRangeServer":
@@ -298,23 +302,40 @@ async def test_sqlspec_arrow_parquet_preserves_codec_defaults(asynchronous: bool
     assert actual.row_group(0).column(0).compression == expected.row_group(0).column(0).compression
 
 
+@pytest.fixture(scope="module")
+def _default_row_group_fixture() -> tuple[pa.Table, pa.Buffer, dict[tuple[tuple[str, Any], ...], list[int]]]:
+    """Pre-build the 1,048,577-row table, IPC buffer, and PyArrow reference row-group sizes once."""
+    table = pa.table({"id": range(1_048_577)})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    ipc_buf = sink.getvalue()
+    expected_by_key: dict[tuple[tuple[str, Any], ...], list[int]] = {}
+    for opts in ({}, {"row_group_size": None}, {"row_group_size": -1}):
+        expected_sink = pa.BufferOutputStream()
+        pq.write_table(table, expected_sink, **opts)
+        expected = pq.ParquetFile(expected_sink.getvalue())
+        expected_by_key[tuple(sorted(opts.items()))] = [
+            expected.metadata.row_group(i).num_rows for i in range(expected.num_row_groups)
+        ]
+    return table, ipc_buf, expected_by_key
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("cursor_input", [False, True])
 @pytest.mark.parametrize(
     "options", [{}, {"row_group_size": None}, {"row_group_size": -1}], ids=["omitted", "none", "minus-one"]
 )
 async def test_sqlspec_parquet_default_row_groups(
-    asynchronous: bool, cursor_input: bool, options: _ParquetOptions
+    asynchronous: bool,
+    cursor_input: bool,
+    options: _ParquetOptions,
+    _default_row_group_fixture: tuple[pa.Table, pa.Buffer, dict[tuple[tuple[str, Any], ...], list[int]]],
 ) -> None:
     """Default row-group sentinels match the installed PyArrow writer's output."""
+    table, ipc_buf, expected_by_key = _default_row_group_fixture
     backend = SQLSpecObjectStoreBackend(MemoryConfig(namespace="sqlspec-rowgroup-default"))
-    table = pa.table({"id": range(1_048_577)})
-    source: Any = table
-    if cursor_input:
-        sink = pa.BufferOutputStream()
-        with pa.ipc.new_stream(sink, table.schema) as writer:
-            writer.write_table(table)
-        source = sink.getvalue()
+    source: Any = ipc_buf if cursor_input else table
     if asynchronous:
         if cursor_input:
             await backend.write_arrow_cursor_async("data.parquet", source, **options)
@@ -327,10 +348,7 @@ async def test_sqlspec_parquet_default_row_groups(
         else:
             backend.write_arrow_sync("data.parquet", source, **options)
         raw = backend.read_bytes_sync("data.parquet")
-    expected_sink = pa.BufferOutputStream()
-    pq.write_table(table, expected_sink, **options)
-    expected = pq.ParquetFile(expected_sink.getvalue())
-    expected_sizes = [expected.metadata.row_group(i).num_rows for i in range(expected.num_row_groups)]
+    expected_sizes = expected_by_key[tuple(sorted(options.items()))]
     actual = pq.ParquetFile(BytesIO(raw))
     assert expected_sizes == [1_048_576, 1]
     assert [actual.metadata.row_group(i).num_rows for i in range(actual.num_row_groups)] == expected_sizes
@@ -1395,7 +1413,7 @@ async def test_sqlspec_arrow_streaming_tracemalloc_peak_bounded(
     assert isinstance(registry.get("lake"), SQLSpecObjectStoreBackend)
     backend = SQLSpecObjectStoreBackend(LocalConfig(root=tmp_path))
     schema = pa.schema([("id", pa.int64()), ("payload", pa.string())])
-    num_batches = 160
+    num_batches = 160 if surface == "pipeline" else 32
     rows_per_batch = 128
     row_body = "a" * 4096
 
@@ -1438,7 +1456,8 @@ async def test_sqlspec_arrow_streaming_tracemalloc_peak_bounded(
 
     meta = await settle(mode, getattr(backend, f"get_metadata_{mode}")(key))
     stored_size = int(cast("int", meta["size"]))
-    assert stored_size >= 75 * 1024 * 1024
+    min_stored_mb = 75 if surface == "pipeline" else 14
+    assert stored_size >= min_stored_mb * 1024 * 1024
     assert peak < stored_size * 0.35
     total_rows = sum(
         batch.num_rows

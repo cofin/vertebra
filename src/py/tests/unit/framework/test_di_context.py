@@ -4,8 +4,6 @@ import asyncio
 import contextvars
 import inspect
 import sqlite3
-import subprocess
-import sys
 import threading
 import time
 from collections.abc import AsyncGenerator, Generator, MutableMapping
@@ -2106,46 +2104,6 @@ def test_single_request_di_concurrent_values_init_and_setdefault_contention() ->
     asyncio.run(_run_raced())
 
 
-def test_standalone_vertebra_di_import_without_framework_or_anyio() -> None:
-    """vertebra.di exports load and resolve sync and async graphs without importing vertebra.framework or anyio."""
-    script = """
-import asyncio
-import sys
-import vertebra.di as di
-
-for name in di.__all__:
-    getattr(di, name)
-
-assert "vertebra.framework" not in sys.modules, [k for k in sys.modules if "vertebra.framework" in k]
-assert "anyio" not in sys.modules
-
-def sync_val() -> str:
-    return "sync-ok"
-
-async def async_val() -> str:
-    return "async-ok"
-
-reg = di.DIRegistry(
-    "standalone",
-    [
-        di.Provider(sync_val, key="sync_val", scope="app", sync_to_thread=False),
-        di.Provider(async_val, key="async_val", scope="app"),
-    ],
-).freeze()
-
-async def main() -> None:
-    async with di.DIContext(reg, "app") as ctx:
-        assert ctx.solve_sync("sync_val") == "sync-ok"
-        assert await ctx.solve("async_val") == "async-ok"
-
-asyncio.run(main())
-assert "vertebra.framework" not in sys.modules
-assert "anyio" not in sys.modules
-"""
-    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-
-
 async def test_sync_generator_teardown_uses_dedicated_executor_and_copies_contextvars() -> None:
     """Sync generator teardown finishes on a dedicated executor even when the default pool is saturated."""
     var: contextvars.ContextVar[str] = contextvars.ContextVar("dedicated_exec_var", default="before")
@@ -2153,8 +2111,9 @@ async def test_sync_generator_teardown_uses_dedicated_executor_and_copies_contex
     pool_worker_tids: list[int] = []
     enter_tids: list[int] = []
     teardown_tids: list[int] = []
-    blocker_started = threading.Event()
+    blocker_started = asyncio.Event()
     release_blocker = threading.Event()
+    loop = asyncio.get_running_loop()
 
     def make_gen() -> Generator[str, None, None]:
         enter_tids.append(threading.get_ident())
@@ -2166,7 +2125,7 @@ async def test_sync_generator_teardown_uses_dedicated_executor_and_copies_contex
 
     def block_default_pool() -> None:
         pool_worker_tids.append(threading.get_ident())
-        blocker_started.set()
+        loop.call_soon_threadsafe(blocker_started.set)
         release_blocker.wait(timeout=5.0)
 
     registry = DIRegistry(
@@ -2174,7 +2133,6 @@ async def test_sync_generator_teardown_uses_dedicated_executor_and_copies_contex
         [Provider(make_gen, key="gen", scope="request")],
         scopes=("request",),
     ).freeze()
-    loop = asyncio.get_running_loop()
     custom_pool = ThreadPoolExecutor(max_workers=1)
     loop.set_default_executor(custom_pool)
     ctx = DIContext(registry, "request")
@@ -2185,7 +2143,7 @@ async def test_sync_generator_teardown_uses_dedicated_executor_and_copies_contex
         assert var.get() == "from-gen"
 
         blocker_future = loop.run_in_executor(None, block_default_pool)
-        assert await asyncio.to_thread(blocker_started.wait, 2.0)
+        await asyncio.wait_for(blocker_started.wait(), timeout=2.0)
 
         await asyncio.wait_for(ctx.aclose(), timeout=2.0)
         assert len(enter_tids) == 1

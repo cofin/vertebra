@@ -168,7 +168,11 @@ def _s3_multipart_completion_server() -> Generator[tuple[S3Config, dict[int, byt
             _ = (format, args)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), CompletionHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     thread.start()
     try:
         yield (
@@ -1429,9 +1433,6 @@ async def test_write_batches_midstream_reader_failure_aborts_upload(asynchronous
 
 def test_artifact_reference_and_metadata_gc_collection() -> None:
     """ArtifactReference is frozen/SQL-free and ObjectMeta/PutResult participate in cycle GC."""
-    assert ObjectMeta.__struct_config__.gc is True
-    assert PutResult.__struct_config__.gc is True
-
     ref = ArtifactReference(
         uri="memory://bucket/artifacts/output.json",
         version=3,

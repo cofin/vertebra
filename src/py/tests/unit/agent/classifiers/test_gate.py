@@ -1,11 +1,7 @@
 """Unit tests for ClassifierToolGate fail-closed authorization and classifier lazy exports."""
 
 import asyncio
-import os
-import subprocess
-import sys
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -322,27 +318,3 @@ def test_classifiers_unknown_attribute_raises_attribute_error() -> None:
     """Accessing an unknown attribute on ``vertebra.agent.classifiers`` raises ``AttributeError``."""
     with pytest.raises(AttributeError, match="no_such_classifier_symbol"):
         _ = vertebra.agent.classifiers.no_such_classifier_symbol
-
-
-def test_agent_import_keeps_classifiers_strictly_lazy() -> None:
-    """Importing ``vertebra.agent`` does not eagerly import ``vertebra.agent.classifiers`` until accessed."""
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[4])
-    code = (
-        "import sys\n"
-        "import vertebra.agent\n"
-        "assert 'vertebra.agent.classifiers' not in sys.modules\n"
-        "gate_cls = vertebra.agent.ClassifierToolGate\n"
-        "assert gate_cls.__name__ == 'ClassifierToolGate'\n"
-        "assert 'vertebra.agent.classifiers' in sys.modules\n"
-        "assert 'vertebra.agent.classifiers.gate' in sys.modules\n"
-        "assert 'vertebra.agent.classifiers.gemini' not in sys.modules\n"
-    )
-    subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=True,
-        timeout=60,
-    )

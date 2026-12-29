@@ -96,10 +96,15 @@ def _read_exact(conn: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def _read_startup(conn: socket.socket) -> None:
-    """Consume StartupMessage packet."""
+def _read_startup_or_cancel(conn: socket.socket) -> tuple[int, int] | None:
+    """Consume StartupMessage, or return ``(pid, secret_key)`` for a CancelRequest packet."""
     (length,) = struct.unpack("!i", _read_exact(conn, 4))
-    _read_exact(conn, length - 4)
+    body = _read_exact(conn, length - 4)
+    if length == 16 and len(body) == 12:
+        code, pid, secret_key = struct.unpack("!iii", body)
+        if code == 80877102:
+            return (pid, secret_key)
+    return None
 
 
 def _read_command_group(conn: socket.socket) -> list[tuple[bytes, bytes]]:
@@ -156,7 +161,7 @@ class _ScriptedPidServer:
         tx = b"I"
         with conn:
             try:
-                _read_startup(conn)
+                _read_startup_or_cancel(conn)
                 conn.sendall(_auth_ok_and_ready(pid))
                 while not self._stop.is_set():
                     frames = _read_command_group(conn)
@@ -217,7 +222,7 @@ def test_sync_pool_pid_reuse_transaction_pinning_saturation_and_reset_replacemen
             channel_binding="disable",
             min_size=1,
             max_size=1,
-            acquire_timeout=1.0,
+            acquire_timeout=0.15,
             reset_timeout=2.0,
             close_timeout=2.0,
         )
@@ -258,6 +263,9 @@ def test_sync_pool_pid_reuse_transaction_pinning_saturation_and_reset_replacemen
             channel_binding="disable",
             min_size=1,
             max_size=1,
+            connect_timeout=0.5,
+            reset_timeout=0.3,
+            close_timeout=0.3,
         )
         first = pool2.acquire()
         pid_a = first.query("SELECT pg_backend_pid() AS pid").rows[0][0]
@@ -518,7 +526,7 @@ class _ScriptedCursorPoolServer:
         prepared: dict[str, str] = {}
         with conn:
             try:
-                _read_startup(conn)
+                _read_startup_or_cancel(conn)
                 conn.sendall(_auth_ok_and_ready(pid))
                 while not self._stop.is_set():
                     frames = _read_command_group(conn)
@@ -586,8 +594,9 @@ def _make_sync_pool(port: int, *, max_size: int = 1) -> SyncPostgresPool:
         min_size=1,
         max_size=max_size,
         acquire_timeout=2.0,
-        reset_timeout=2.0,
-        close_timeout=2.0,
+        reset_timeout=0.3,
+        close_timeout=0.3,
+        connect_timeout=0.5,
     )
 
 
@@ -603,8 +612,9 @@ def _make_async_pool(port: int, *, max_size: int = 1) -> AsyncPostgresPool:
         min_size=1,
         max_size=max_size,
         acquire_timeout=2.0,
-        reset_timeout=2.0,
-        close_timeout=2.0,
+        reset_timeout=0.3,
+        close_timeout=0.3,
+        connect_timeout=0.5,
     )
 
 
@@ -849,6 +859,7 @@ class _ScriptedSingleCallPoolServer:
         self.discard_count = 0
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._cancels: dict[tuple[int, int], threading.Event] = {}
         self._workers: list[threading.Thread] = []
         self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._accept_thread.start()
@@ -872,9 +883,21 @@ class _ScriptedSingleCallPoolServer:
     def _serve_conn(self, conn: socket.socket, pid: int) -> None:
         """Answer single-call matrix queries per-frame on one pooled connection."""
         prepared: dict[str, str] = {}
+        cancel_key = (pid, 9000 + pid)
+        cancel_event = threading.Event()
+        registered = False
         with conn:
             try:
-                _read_startup(conn)
+                cancel_req = _read_startup_or_cancel(conn)
+                if cancel_req is not None:
+                    with self._lock:
+                        target_event = self._cancels.get(cancel_req)
+                    if target_event is not None:
+                        target_event.set()
+                    return
+                with self._lock:
+                    self._cancels[cancel_key] = cancel_event
+                    registered = True
                 conn.sendall(_auth_ok_and_ready(pid))
                 while not self._stop.is_set():
                     frames = _read_command_group(conn)
@@ -900,7 +923,9 @@ class _ScriptedSingleCallPoolServer:
                             stmt_name, _, _ = _bind_frame_stmt_params_and_formats(body)
                             sql_text = prepared.get(stmt_name, "")
                     if "PG_SLEEP" in sql_text.upper():
-                        self._stop.wait(timeout=5.0)
+                        cancel_event.wait(timeout=1.0)
+                        if not self._stop.is_set():
+                            conn.sendall(_error_response(b"57014", b"canceling statement due to user request"))
                         return
                     if "FAIL_DROP_CONN" in sql_text.upper():
                         return
@@ -933,10 +958,18 @@ class _ScriptedSingleCallPoolServer:
                         conn.sendall(_reply_pool_per_frame_extended(frames, (), (("v", 23),), [("1",)], "SELECT 1"))
             except (EOFError, OSError):
                 return
+            finally:
+                if registered:
+                    with self._lock:
+                        self._cancels.pop(cancel_key, None)
 
     def stop(self) -> None:
         """Stop accepting and close listener."""
         self._stop.set()
+        with self._lock:
+            cancel_events = list(self._cancels.values())
+        for ev in cancel_events:
+            ev.set()
         self._sock.close()
         self._accept_thread.join(timeout=2.0)
         for worker in self._workers:

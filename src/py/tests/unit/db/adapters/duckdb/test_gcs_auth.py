@@ -53,10 +53,18 @@ def test_duckdb_multi_session_token_generation_secret_rotation(
     assert provider_b.token_cache is cache
 
     driver_a = SyncDuckDBDriver(
-        DuckDBConfig(secrets=(DuckDBSecretConfig(name="lake_bearer", secret_type="http", value_provider=provider_a),))
+        DuckDBConfig(
+            threads=1,
+            pool_max_size=1,
+            secrets=(DuckDBSecretConfig(name="lake_bearer", secret_type="http", value_provider=provider_a),),
+        )
     )
     driver_b = SyncDuckDBDriver(
-        DuckDBConfig(secrets=(DuckDBSecretConfig(name="lake_bearer", secret_type="http", value_provider=provider_b),))
+        DuckDBConfig(
+            threads=1,
+            pool_max_size=1,
+            secrets=(DuckDBSecretConfig(name="lake_bearer", secret_type="http", value_provider=provider_b),),
+        )
     )
     try:
         rows_a1 = driver_a.select("SELECT 1 AS v")
@@ -116,7 +124,9 @@ async def test_async_duckdb_driver_token_generation_rotation(
 
     drv = AsyncDuckDBDriver(
         DuckDBConfig(
-            secrets=(DuckDBSecretConfig(name="lake_sync_bearer", secret_type="http", value_provider=sync_provider),)
+            threads=1,
+            pool_max_size=1,
+            secrets=(DuckDBSecretConfig(name="lake_sync_bearer", secret_type="http", value_provider=sync_provider),),
         )
     )
     try:
@@ -138,7 +148,9 @@ async def test_async_duckdb_driver_token_generation_rotation(
 
     async_drv = AsyncDuckDBDriver(
         DuckDBConfig(
-            secrets=(DuckDBSecretConfig(name="lake_async_bearer", secret_type="http", value_provider=async_provider),)
+            threads=1,
+            pool_max_size=1,
+            secrets=(DuckDBSecretConfig(name="lake_async_bearer", secret_type="http", value_provider=async_provider),),
         )
     )
     try:
@@ -205,9 +217,11 @@ async def test_gcs_bearer_secret_provider_from_config_error_and_sync_driver_reje
             with pytest.raises(ImproperConfigurationError, match="requires a synchronous"):
                 SyncDuckDBDriver(
                     DuckDBConfig(
+                        threads=1,
+                        pool_max_size=1,
                         secrets=(
                             DuckDBSecretConfig(name="bad_async_secret", secret_type="http", value_provider=provider),
-                        )
+                        ),
                     )
                 )
     else:
@@ -383,9 +397,13 @@ async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers
             await self._inner.close()
 
     sync_provider = SyncGcsBearerSecretProvider.from_config(gcs_cfg)
-    sync_proxy = _SyncClientFaultProxy(native_duckdb.SyncDuckDBClient(":memory:"))
+    sync_proxy = _SyncClientFaultProxy(native_duckdb.SyncDuckDBClient(":memory:", max_connections=1))
     sync_driver = SyncDuckDBDriver(
-        DuckDBConfig(secrets=(DuckDBSecretConfig(name="gcs_sec", secret_type="http", value_provider=sync_provider),)),
+        DuckDBConfig(
+            threads=1,
+            pool_max_size=1,
+            secrets=(DuckDBSecretConfig(name="gcs_sec", secret_type="http", value_provider=sync_provider),),
+        ),
         _client=cast("Any", sync_proxy),
     )
     try:
@@ -406,9 +424,13 @@ async def test_duckdb_driver_401_and_403_invalidates_gcs_bearer_secret_providers
         sync_driver.close()
 
     async_provider = AsyncGcsBearerSecretProvider.from_config(gcs_cfg)
-    async_proxy = _AsyncClientFaultProxy(native_duckdb.AsyncDuckDBClient(":memory:"))
+    async_proxy = _AsyncClientFaultProxy(native_duckdb.AsyncDuckDBClient(":memory:", max_connections=1))
     async_driver = AsyncDuckDBDriver(
-        DuckDBConfig(secrets=(DuckDBSecretConfig(name="gcs_asec", secret_type="http", value_provider=async_provider),)),
+        DuckDBConfig(
+            threads=1,
+            pool_max_size=1,
+            secrets=(DuckDBSecretConfig(name="gcs_asec", secret_type="http", value_provider=async_provider),),
+        ),
         _client=cast("Any", async_proxy),
     )
     try:

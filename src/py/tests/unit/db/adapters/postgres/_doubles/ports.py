@@ -9,7 +9,7 @@ import threading
 import weakref
 from collections import deque
 from collections.abc import Buffer, Callable, Mapping, Sequence
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pyarrow as pa
 
@@ -858,11 +858,12 @@ class FakeSyncPostgresCursor(_BaseFakePostgresCursor):
         self._close_sync()
 
 
-class FakeSyncPostgresClient(_BaseFakeSession):
-    """Protocol-faithful synchronous ``SyncPostgresClient`` double."""
+class _FakeSyncQueryMixin:
+    """Shared synchronous single-call query helpers for fake Postgres client and pool doubles."""
 
-    def cursor(self, *, lazy_begin: bool = False) -> FakeSyncPostgresCursor:
-        return FakeSyncPostgresCursor(client=self, lazy_begin=lazy_begin)
+    if TYPE_CHECKING:
+
+        def cursor(self, *, lazy_begin: bool = False) -> FakeSyncPostgresCursor: ...
 
     def fetch_rows(
         self,
@@ -968,6 +969,126 @@ class FakeSyncPostgresClient(_BaseFakeSession):
             return (max(cur.rowcount, 0), None)
         finally:
             cur.close()
+
+
+class _FakeAsyncQueryMixin:
+    """Shared asynchronous single-call query helpers for fake Postgres client and pool doubles."""
+
+    if TYPE_CHECKING:
+
+        def cursor(self, *, lazy_begin: bool = False) -> "FakeAsyncPostgresCursor": ...
+
+    async def fetch_rows(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+        list_names: bool = False,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
+        """Run one statement and return its rows and column names."""
+        cur = self.cursor()
+        try:
+            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+            if cur.description is None:
+                return ([], [] if list_names else ())
+            names: tuple[str, ...] | list[str] = (
+                [col[0] for col in cur.description] if list_names else tuple(col[0] for col in cur.description)
+            )
+            return (await cur.fetchall(), names)
+        finally:
+            await cur.close()
+
+    async def fetch_structs(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None,
+        schema_type: type[Any],
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        json_decode_mode: Literal["decode", "raw"] = "decode",
+        timeout: float | None = None,
+        return_raw_on_mismatch: bool = False,
+    ) -> Any:
+        """Run one statement and hydrate rows into ``schema_type`` instances."""
+        _ = json_decode_mode
+        cur = self.cursor()
+        try:
+            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+            if cur.description is None:
+                return []
+            names = tuple(col[0] for col in cur.description)
+            return _hydrate_fake_structs(
+                await cur.fetchall(), names, schema_type, return_raw_on_mismatch=return_raw_on_mismatch
+            )
+        finally:
+            await cur.close()
+
+    async def fetch_dicts(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Run one statement and return one dictionary per row."""
+        cur = self.cursor()
+        try:
+            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+            if cur.description is None:
+                return []
+            names = tuple(col[0] for col in cur.description)
+            return [dict(zip(names, row, strict=False)) for row in await cur.fetchall()]
+        finally:
+            await cur.close()
+
+    async def fetch_value(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Run one statement and return the first column of the first row."""
+        cur = self.cursor()
+        try:
+            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+            if cur.description is None:
+                msg = "Query returned no rows"
+                raise NotFoundError(msg)
+            row = await cur.fetchone()
+            if row is None:
+                msg = "Query returned no rows"
+                raise NotFoundError(msg)
+            return row[0] if row else None
+        finally:
+            await cur.close()
+
+    async def execute_dml(
+        self,
+        sql: str,
+        params: Sequence[Any] | Mapping[str, Any] | None = (),
+        *,
+        parameter_oids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[int, None]:
+        """Run one statement and return its row count and no last row id."""
+        cur = self.cursor()
+        try:
+            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
+            return (max(cur.rowcount, 0), None)
+        finally:
+            await cur.close()
+
+
+class FakeSyncPostgresClient(_FakeSyncQueryMixin, _BaseFakeSession):
+    """Protocol-faithful synchronous ``SyncPostgresClient`` double."""
+
+    def cursor(self, *, lazy_begin: bool = False) -> FakeSyncPostgresCursor:
+        return FakeSyncPostgresCursor(client=self, lazy_begin=lazy_begin)
 
     def attach_lease(self, release: Callable[[], None]) -> None:
         self.release_lease()
@@ -1163,7 +1284,7 @@ class _BaseFakePostgresPool:
         self.idle.clear()
 
 
-class FakeSyncPostgresPool(_BaseFakePostgresPool):
+class FakeSyncPostgresPool(_FakeSyncQueryMixin, _BaseFakePostgresPool):
     """Bounded synchronous ``SyncPostgresPool`` double tracking leases, idle state, and eviction."""
 
     _pool_label = "FakeSyncPostgresPool"
@@ -1174,111 +1295,6 @@ class FakeSyncPostgresPool(_BaseFakePostgresPool):
         if lazy_begin:
             raise InterfaceError("lazy_begin is not supported on a pooled cursor")
         return FakeSyncPostgresCursor(pool=self)
-
-    def fetch_rows(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        timeout: float | None = None,
-        list_names: bool = False,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
-        """Run one statement and return its rows and column names."""
-        cur = self.cursor()
-        try:
-            cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            if cur.description is None:
-                return ([], [] if list_names else ())
-            names: tuple[str, ...] | list[str] = (
-                [col[0] for col in cur.description] if list_names else tuple(col[0] for col in cur.description)
-            )
-            return (cur.fetchall(), names)
-        finally:
-            cur.close()
-
-    def fetch_structs(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None,
-        schema_type: type[Any],
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        json_decode_mode: Literal["decode", "raw"] = "decode",
-        timeout: float | None = None,
-        return_raw_on_mismatch: bool = False,
-    ) -> Any:
-        """Run one statement and hydrate rows into ``schema_type`` instances."""
-        _ = json_decode_mode
-        cur = self.cursor()
-        try:
-            cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            if cur.description is None:
-                return []
-            names = tuple(col[0] for col in cur.description)
-            return _hydrate_fake_structs(
-                cur.fetchall(), names, schema_type, return_raw_on_mismatch=return_raw_on_mismatch
-            )
-        finally:
-            cur.close()
-
-    def fetch_dicts(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        timeout: float | None = None,
-    ) -> list[dict[str, Any]]:
-        """Run one statement and return one dictionary per row."""
-        cur = self.cursor()
-        try:
-            cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            if cur.description is None:
-                return []
-            names = tuple(col[0] for col in cur.description)
-            return [dict(zip(names, row, strict=False)) for row in cur.fetchall()]
-        finally:
-            cur.close()
-
-    def fetch_value(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        timeout: float | None = None,
-    ) -> Any:
-        """Run one statement and return the first column of the first row."""
-        cur = self.cursor()
-        try:
-            cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            if cur.description is None:
-                msg = "Query returned no rows"
-                raise NotFoundError(msg)
-            row = cur.fetchone()
-            if row is None:
-                msg = "Query returned no rows"
-                raise NotFoundError(msg)
-            return row[0] if row else None
-        finally:
-            cur.close()
-
-    def execute_dml(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        timeout: float | None = None,
-    ) -> tuple[int, None]:
-        """Run one statement and return its row count and no last row id."""
-        cur = self.cursor()
-        try:
-            cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            return (max(cur.rowcount, 0), None)
-        finally:
-            cur.close()
 
     def acquire(self) -> FakeSyncPostgresClient:
         return cast("FakeSyncPostgresClient", self._acquire_client(FakeSyncPostgresClient))
@@ -1564,7 +1580,7 @@ class FakeAsyncPostgresCursor(_BaseFakePostgresCursor):
         self._close_sync()
 
 
-class FakeAsyncPostgresClient(_BaseFakeSession):
+class FakeAsyncPostgresClient(_FakeAsyncQueryMixin, _BaseFakeSession):
     """Protocol-faithful asynchronous ``AsyncPostgresClient`` double."""
 
     def __init__(
@@ -1579,111 +1595,6 @@ class FakeAsyncPostgresClient(_BaseFakeSession):
 
     def cursor(self, *, lazy_begin: bool = False) -> FakeAsyncPostgresCursor:
         return FakeAsyncPostgresCursor(client=self, lazy_begin=lazy_begin)
-
-    async def fetch_rows(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        timeout: float | None = None,
-        list_names: bool = False,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
-        """Run one statement and return its rows and column names."""
-        cur = self.cursor()
-        try:
-            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            if cur.description is None:
-                return ([], [] if list_names else ())
-            names: tuple[str, ...] | list[str] = (
-                [col[0] for col in cur.description] if list_names else tuple(col[0] for col in cur.description)
-            )
-            return (await cur.fetchall(), names)
-        finally:
-            await cur.close()
-
-    async def fetch_structs(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None,
-        schema_type: type[Any],
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        json_decode_mode: Literal["decode", "raw"] = "decode",
-        timeout: float | None = None,
-        return_raw_on_mismatch: bool = False,
-    ) -> Any:
-        """Run one statement and hydrate rows into ``schema_type`` instances."""
-        _ = json_decode_mode
-        cur = self.cursor()
-        try:
-            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            if cur.description is None:
-                return []
-            names = tuple(col[0] for col in cur.description)
-            return _hydrate_fake_structs(
-                await cur.fetchall(), names, schema_type, return_raw_on_mismatch=return_raw_on_mismatch
-            )
-        finally:
-            await cur.close()
-
-    async def fetch_dicts(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        timeout: float | None = None,
-    ) -> list[dict[str, Any]]:
-        """Run one statement and return one dictionary per row."""
-        cur = self.cursor()
-        try:
-            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            if cur.description is None:
-                return []
-            names = tuple(col[0] for col in cur.description)
-            return [dict(zip(names, row, strict=False)) for row in await cur.fetchall()]
-        finally:
-            await cur.close()
-
-    async def fetch_value(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        timeout: float | None = None,
-    ) -> Any:
-        """Run one statement and return the first column of the first row."""
-        cur = self.cursor()
-        try:
-            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            if cur.description is None:
-                msg = "Query returned no rows"
-                raise NotFoundError(msg)
-            row = await cur.fetchone()
-            if row is None:
-                msg = "Query returned no rows"
-                raise NotFoundError(msg)
-            return row[0] if row else None
-        finally:
-            await cur.close()
-
-    async def execute_dml(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        timeout: float | None = None,
-    ) -> tuple[int, None]:
-        """Run one statement and return its row count and no last row id."""
-        cur = self.cursor()
-        try:
-            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            return (max(cur.rowcount, 0), None)
-        finally:
-            await cur.close()
 
     def attach_lease(self, release: Callable[[], None]) -> None:
         self.release_lease()
@@ -1871,7 +1782,7 @@ class FakeAsyncPostgresClient(_BaseFakeSession):
         )
 
 
-class FakeAsyncPostgresPool(_BaseFakePostgresPool):
+class FakeAsyncPostgresPool(_FakeAsyncQueryMixin, _BaseFakePostgresPool):
     """Bounded asynchronous ``AsyncPostgresPool`` double tracking leases and eviction."""
 
     _pool_label = "FakeAsyncPostgresPool"
@@ -1882,111 +1793,6 @@ class FakeAsyncPostgresPool(_BaseFakePostgresPool):
         if lazy_begin:
             raise InterfaceError("lazy_begin is not supported on a pooled cursor")
         return FakeAsyncPostgresCursor(pool=self)
-
-    async def fetch_rows(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        timeout: float | None = None,
-        list_names: bool = False,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...] | list[str]]:
-        """Run one statement and return its rows and column names."""
-        cur = self.cursor()
-        try:
-            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            if cur.description is None:
-                return ([], [] if list_names else ())
-            names: tuple[str, ...] | list[str] = (
-                [col[0] for col in cur.description] if list_names else tuple(col[0] for col in cur.description)
-            )
-            return (await cur.fetchall(), names)
-        finally:
-            await cur.close()
-
-    async def fetch_structs(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None,
-        schema_type: type[Any],
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        json_decode_mode: Literal["decode", "raw"] = "decode",
-        timeout: float | None = None,
-        return_raw_on_mismatch: bool = False,
-    ) -> Any:
-        """Run one statement and hydrate rows into ``schema_type`` instances."""
-        _ = json_decode_mode
-        cur = self.cursor()
-        try:
-            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            if cur.description is None:
-                return []
-            names = tuple(col[0] for col in cur.description)
-            return _hydrate_fake_structs(
-                await cur.fetchall(), names, schema_type, return_raw_on_mismatch=return_raw_on_mismatch
-            )
-        finally:
-            await cur.close()
-
-    async def fetch_dicts(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        timeout: float | None = None,
-    ) -> list[dict[str, Any]]:
-        """Run one statement and return one dictionary per row."""
-        cur = self.cursor()
-        try:
-            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            if cur.description is None:
-                return []
-            names = tuple(col[0] for col in cur.description)
-            return [dict(zip(names, row, strict=False)) for row in await cur.fetchall()]
-        finally:
-            await cur.close()
-
-    async def fetch_value(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        timeout: float | None = None,
-    ) -> Any:
-        """Run one statement and return the first column of the first row."""
-        cur = self.cursor()
-        try:
-            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            if cur.description is None:
-                msg = "Query returned no rows"
-                raise NotFoundError(msg)
-            row = await cur.fetchone()
-            if row is None:
-                msg = "Query returned no rows"
-                raise NotFoundError(msg)
-            return row[0] if row else None
-        finally:
-            await cur.close()
-
-    async def execute_dml(
-        self,
-        sql: str,
-        params: Sequence[Any] | Mapping[str, Any] | None = (),
-        *,
-        parameter_oids: Sequence[int] | None = None,
-        timeout: float | None = None,
-    ) -> tuple[int, None]:
-        """Run one statement and return its row count and no last row id."""
-        cur = self.cursor()
-        try:
-            await cur.execute(sql, params, parameter_oids=parameter_oids, timeout=timeout)
-            return (max(cur.rowcount, 0), None)
-        finally:
-            await cur.close()
 
     async def acquire(self) -> FakeAsyncPostgresClient:
         return cast("FakeAsyncPostgresClient", self._acquire_client(FakeAsyncPostgresClient))

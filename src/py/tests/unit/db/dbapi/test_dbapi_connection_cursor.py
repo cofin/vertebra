@@ -1350,3 +1350,24 @@ async def test_async_db_drivers_and_dbapi_connection_expose_aclose_parity() -> N
     assert conn.closed is False
     await conn.aclose()
     assert conn.closed is True
+
+
+async def test_async_dbapi_begin_skips_driver_without_begin() -> None:
+    """Verify AsyncDBAPIConnection.begin leaves transaction state untouched when the driver has no begin hook."""
+
+    class _NoBeginDriver:
+        dialect = "sqlite"
+        closed = False
+
+        def cursor(self, **_kwargs: Any) -> Any:
+            return None
+
+        async def close(self) -> None:
+            self.closed = True
+
+    driver = _NoBeginDriver()
+    conn = AsyncDBAPIConnection(driver=driver, autocommit=False)
+    await conn.begin()
+    assert conn._in_transaction is False
+    await conn.aclose()
+    assert driver.closed is True

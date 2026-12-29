@@ -2327,66 +2327,6 @@ def test_resolve_live_config_checks_native_module_before_credentials(
     assert str(skip_exc.value) == "bigquery conformance requires the vertebra._vtb_conformance_absent native module"
 
 
-def test_mssql_driver_raises_missing_dependency_when_wheel_absent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify SyncMSSQLDriver and AsyncMSSQLDriver fail loud with MissingDependencyError when vertebra.db.adapters.mssql._native is absent."""
-    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.mssql._native", None)
-    reset_dependency_cache("vertebra.db.adapters.mssql._native")
-    try:
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"):
-            SyncMSSQLDriver()
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[mssql\]"):
-            AsyncMSSQLDriver()
-    finally:
-        reset_dependency_cache("vertebra.db.adapters.mssql._native")
-
-
-async def test_sybase_driver_raises_missing_dependency_when_wheel_absent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify SyncSybaseDriver and AsyncSybaseDriver fail loud with MissingDependencyError when vertebra.db.adapters.sybase._native is absent."""
-    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.sybase._native", None)
-    reset_dependency_cache("vertebra.db.adapters.sybase._native")
-    try:
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[sybase\]"):
-            SyncSybaseDriver().connect()
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[sybase\]"):
-            await AsyncSybaseDriver().connect()
-    finally:
-        reset_dependency_cache("vertebra.db.adapters.sybase._native")
-
-
-def test_redis_driver_raises_missing_dependency_when_wheel_absent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify SyncRedisDriver and AsyncRedisDriver fail loud with MissingDependencyError when vertebra.db.adapters.redis._native is absent."""
-    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.redis._native", None)
-    reset_dependency_cache("vertebra.db.adapters.redis._native")
-    try:
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[redis\]"):
-            SyncRedisDriver()
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[redis\]"):
-            AsyncRedisDriver()
-    finally:
-        reset_dependency_cache("vertebra.db.adapters.redis._native")
-
-
-def test_valkey_driver_raises_missing_dependency_when_wheel_absent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify SyncValkeyDriver and AsyncValkeyDriver fail loud with MissingDependencyError when vertebra.db.adapters.valkey._native is absent."""
-    monkeypatch.setitem(sys.modules, "vertebra.db.adapters.valkey._native", None)
-    reset_dependency_cache("vertebra.db.adapters.valkey._native")
-    try:
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[valkey\]"):
-            SyncValkeyDriver()
-        with pytest.raises(MissingDependencyError, match=r"vertebra-core\[valkey\]"):
-            AsyncValkeyDriver()
-    finally:
-        reset_dependency_cache("vertebra.db.adapters.valkey._native")
-
-
 @pytest.mark.parametrize("spec", ENGINE_SPECS, ids=[spec.engine for spec in ENGINE_SPECS])
 def test_engine_conformance_spec_matches_pipeline_capability(spec: EngineConformanceSpec) -> None:
     """Every SQL conformance spec matches whether its sync and async drivers expose pipeline()."""
